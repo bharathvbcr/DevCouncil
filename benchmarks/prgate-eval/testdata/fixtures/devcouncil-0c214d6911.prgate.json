@@ -1,0 +1,791 @@
+{
+  "schema": "devcouncil.pr_gate/v1",
+  "outcome": "failure",
+  "exit_code": 1,
+  "should_post": true,
+  "status_context": "devcouncil/pr-gate",
+  "status_state": "failure",
+  "status_description": "devcouncil pr-gate: 12 blocking finding(s), 33 degraded",
+  "mode": "enforce",
+  "base_sha": "44288a2b6c5c8bf4b6f0dc60c23d3ce52d92d675",
+  "head_sha": "0c214d6911b5430bbe9427675bdebdd25f8b8b4e",
+  "merge_base_sha": "44288a2b6c5c8bf4b6f0dc60c23d3ce52d92d675",
+  "blast_completeness_tier": "tiered",
+  "full_suite_fallback": "none",
+  "summary": {
+    "changed_files": 30,
+    "blocking_findings": 12,
+    "advisory_findings": 10,
+    "hard_safety": 0,
+    "stub_allowed": 0,
+    "degraded": 33,
+    "notices": 8,
+    "sensitive_paths": 3,
+    "dependency_paths": 0,
+    "affected_tests": 47,
+    "mutating_seeds": 16,
+    "readonly_seeds": 3,
+    "unrecorded_sites": 347
+  },
+  "gates_run": [
+    "assert_free_test",
+    "devmap_diff_check",
+    "devmap_preview",
+    "devmap_shape_check",
+    "runner_hijack",
+    "secret_scan",
+    "skipped_test",
+    "structural_diagnostics",
+    "stub_detection",
+    "substance"
+  ],
+  "coverage": {
+    "measured": false,
+    "status": "not measured"
+  },
+  "blast": {
+    "available": true,
+    "complete": false,
+    "completeness_tier": "tiered",
+    "full_suite_fallback": "none",
+    "head_sha": "0c214d6911b5430bbe9427675bdebdd25f8b8b4e",
+    "changed_files_count": 30,
+    "seeds_count": 103,
+    "impacted_count": 92,
+    "affected_tests": [
+      "backend/go_orchestrator/cmd/devcouncil/component_resolution_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/dispatch_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/grep_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/hook_compat_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/hook_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/integrate_check_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/liveness_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/mcpprobe_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/presentation_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/project_root_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/review_cli_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/search_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/skills_cli_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/spec_export_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/task_status_alias_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/tool_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/verify_flags_test.go",
+      "backend/go_orchestrator/cmd/devcouncil/version_test.go",
+      "backend/go_orchestrator/devcouncil/mcp/budget_test.go",
+      "backend/go_orchestrator/devcouncil/mcp/framing_test.go",
+      "backend/go_orchestrator/devcouncil/mcp/lifecycle_test.go",
+      "backend/go_orchestrator/devcouncil/mcp/protocol_test.go",
+      "backend/go_orchestrator/devcouncil/mcp/server_identity_test.go",
+      "backend/go_orchestrator/devcouncil/mcp/server_internal_test.go",
+      "backend/go_orchestrator/devcouncil/mcp/server_test.go",
+      "backend/go_orchestrator/devcouncil/mcp/signal_test.go",
+      "backend/go_orchestrator/devcouncil/toolanswer_test.go",
+      "backend/go_orchestrator/policy/command_bindings_test.go",
+      "backend/go_orchestrator/policy/command_devtool_test.go",
+      "backend/go_orchestrator/policy/command_hardening_test.go",
+      "backend/go_orchestrator/policy/command_harnessonly_test.go",
+      "backend/go_orchestrator/policy/command_readonly_args_test.go",
+      "backend/go_orchestrator/policy/command_secretread_test.go",
+      "backend/go_orchestrator/policy/command_test.go",
+      "backend/go_orchestrator/policy/commandfuzz_test.go",
+      "backend/go_orchestrator/policy/engine_oracle_test.go",
+      "backend/go_orchestrator/policy/exec_boundary_test.go",
+      "backend/go_orchestrator/policy/git_read_argument_test.go",
+      "backend/go_orchestrator/policy/git_worktree_test.go",
+      "backend/go_orchestrator/policy/matcher_test.go",
+      "backend/go_orchestrator/policy/reparse_test.go",
+      "backend/go_orchestrator/policy/root_dev_cli_test.go",
+      "backend/go_orchestrator/policy/split_quotes_test.go",
+      "backend/go_orchestrator/policy/subject_test.go",
+      "backend/go_orchestrator/policy/substitution_redirect_test.go",
+      "backend/go_orchestrator/policy/unmodelled_operands_test.go",
+      "backend/go_orchestrator/policy/unreadable_construct_test.go"
+    ],
+    "affected_subsystems": [
+      {
+        "subsystem": ".claude/agents",
+        "layer": "orchestration",
+        "changed_files": 3,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": ".codex/agents",
+        "layer": "orchestration",
+        "changed_files": 3,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": ".devcouncil/claude-plugin/devcouncil/agents",
+        "layer": "orchestration",
+        "changed_files": 3,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": "agents/antigravity",
+        "layer": "orchestration",
+        "changed_files": 1,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": "backend/go_orchestrator/cmd/devcouncil",
+        "layer": "cli",
+        "changed_files": 6,
+        "seeds": 68,
+        "impacted": 72
+      },
+      {
+        "subsystem": "backend/go_orchestrator/devcouncil",
+        "layer": "orchestration",
+        "changed_files": 2,
+        "seeds": 20,
+        "impacted": 0
+      },
+      {
+        "subsystem": "backend/go_orchestrator/devcouncil/agents/library",
+        "layer": "orchestration",
+        "changed_files": 3,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": "backend/go_orchestrator/devcouncil/agents/library/rules",
+        "layer": "orchestration",
+        "changed_files": 1,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": "backend/go_orchestrator/devcouncil/mcp",
+        "layer": "orchestration",
+        "changed_files": 2,
+        "seeds": 11,
+        "impacted": 18
+      },
+      {
+        "subsystem": "backend/go_orchestrator/devcouncil/skills/library",
+        "layer": "orchestration",
+        "changed_files": 3,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": "backend/go_orchestrator/gate",
+        "layer": "policy",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 1
+      },
+      {
+        "subsystem": "backend/go_orchestrator/policy",
+        "layer": "policy",
+        "changed_files": 2,
+        "seeds": 4,
+        "impacted": 1
+      },
+      {
+        "subsystem": "docs",
+        "layer": "docs",
+        "changed_files": 1,
+        "seeds": 0,
+        "impacted": 0
+      }
+    ],
+    "affected_layers": [
+      "cli",
+      "docs",
+      "orchestration",
+      "policy"
+    ],
+    "unattributed_count": 26,
+    "degraded": [
+      {
+        "code": "blast_affected_tests_incomplete",
+        "message": "Affected-test walk stopped at limit; full-suite verification is required."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": ".claude/agents/devcouncil-implementer.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": ".claude/agents/devcouncil-reviewer.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": ".claude/agents/devcouncil-verifier.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": ".codex/agents/devcouncil-implementer.toml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": ".codex/agents/devcouncil-reviewer.toml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": ".codex/agents/devcouncil-verifier.toml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": ".devcouncil/claude-plugin/devcouncil/agents/devcouncil-implementer.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": ".devcouncil/claude-plugin/devcouncil/agents/devcouncil-reviewer.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": ".devcouncil/claude-plugin/devcouncil/agents/devcouncil-verifier.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "agents/antigravity/rule.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "backend/go_orchestrator/devcouncil/agents/library/devcouncil-implementer.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "backend/go_orchestrator/devcouncil/agents/library/devcouncil-reviewer.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "backend/go_orchestrator/devcouncil/agents/library/devcouncil-verifier.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "backend/go_orchestrator/devcouncil/agents/library/rules/devcouncil.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "backend/go_orchestrator/devcouncil/skills/library/devcouncil-hero-loop.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "backend/go_orchestrator/devcouncil/skills/library/devcouncil-verification.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "backend/go_orchestrator/devcouncil/skills/library/devcouncil.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "backend/go_orchestrator/devcouncil/skills/library/devcouncil.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "docs/cli-reference.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "docs/cli-reference.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "docs/cli-reference.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "docs/cli-reference.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "docs/cli-reference.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_impact_incomplete",
+        "message": "Impact walk stopped at depth 3 (92 symbols reached); full-suite verification is required."
+      }
+    ],
+    "notices": [
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "backend/go_orchestrator/devcouncil/mcp/server.go",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "backend/go_orchestrator/policy/command.go",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "backend/go_orchestrator/policy/command.go",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      }
+    ]
+  },
+  "breaking": {
+    "available": true,
+    "schema": "dc.breaking_check/v1",
+    "verdict": "pass",
+    "blocking_count": 0,
+    "advisory_count": 0,
+    "broken_callers_count": 0,
+    "transitive_broken_callers_count": 0,
+    "updated_callers_count": 0,
+    "route_mismatches_count": 0,
+    "file_cache_misses": 47
+  },
+  "diff_check": {
+    "available": true,
+    "complete": false,
+    "head_sha": "0c214d6911b5430bbe9427675bdebdd25f8b8b4e",
+    "files_checked": 12,
+    "findings_count": 0
+  },
+  "structural": {
+    "available": true,
+    "degraded": true,
+    "generation_id": 1,
+    "unwired_files": 0,
+    "dead_symbols": 2,
+    "stranded_clusters": 0,
+    "duplicate_groups": 0,
+    "structural_bloat": 0,
+    "degraded_codes": [
+      "structural_diagnostics_degraded"
+    ]
+  },
+  "findings": [
+    {
+      "id": "GAP--DEADbackendgoorc-0e5c291300",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/policy/command.go",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADbackendgoorc-48559b3dd1",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/policy/command.go",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADbackendgoorc-fe8f9a8b52",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/devcouncil/mcp/server.go",
+      "line": 91,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADbackendgoorc-34dfc63f15",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/devcouncil/mcp/server.go",
+      "line": 37,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADbackendgoorc-c4c145c338",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/devcouncil/mcp/server.go",
+      "line": 70,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADbackendgoorc-daf96fe2a0",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/policy/command.go",
+      "line": 521,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADbackendgoorc-79bc2beba3",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/policy/command.go",
+      "line": 566,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADbackendgoorc-99ba31a8bf",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/policy/command.go",
+      "line": 1221,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADbackendgoorc-d4b988d9e5",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/policy/command.go",
+      "line": 301,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADbackendgoorc-4073a40bf3",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/policy/command.go",
+      "line": 661,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE9dc12bfd599-c2860a42e7",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/cmd/devcouncil/doctor.go",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEf872a2b5dd0-43027ec906",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/cmd/devcouncil/main.go",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE36c14f2f459-7d9dbd26b6",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/cmd/devcouncil/main.go",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE657a4a033e8-1fb8a8f7e1",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/policy/command.go",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE5fcc1943813-27995e9059",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/cmd/devcouncil/tool_test.go",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE5f6135e00ae-14d5bb0e85",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/policy/command.go",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE751dc3bf947-6d324b3465",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/cmd/devcouncil/mcpprobe.go",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE1fc84d02604-e84e7f1245",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/policy/command.go",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--DEADbackendgoorc-0e5c291300",
+      "gap_type": "dead_symbol",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/policy/command.go",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADbackendgoorc-48559b3dd1",
+      "gap_type": "dead_symbol",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/policy/command.go",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "breaking_symbol_removed_1",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/devcouncil/mcp/server.go",
+      "message": "Removed symbol still has un-updated callers in the repository."
+    },
+    {
+      "id": "breaking_symbol_removed_2",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "backend/go_orchestrator/devcouncil/mcp/server.go",
+      "message": "Removed symbol still has un-updated callers in the repository."
+    }
+  ],
+  "stub_allowed": [],
+  "degraded": [
+    {
+      "code": "blast_affected_tests_incomplete",
+      "message": "Affected-test walk stopped at limit; full-suite verification is required."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": ".claude/agents/devcouncil-implementer.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": ".claude/agents/devcouncil-reviewer.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": ".claude/agents/devcouncil-verifier.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": ".codex/agents/devcouncil-implementer.toml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": ".codex/agents/devcouncil-reviewer.toml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": ".codex/agents/devcouncil-verifier.toml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": ".devcouncil/claude-plugin/devcouncil/agents/devcouncil-implementer.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": ".devcouncil/claude-plugin/devcouncil/agents/devcouncil-reviewer.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": ".devcouncil/claude-plugin/devcouncil/agents/devcouncil-verifier.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "agents/antigravity/rule.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "backend/go_orchestrator/devcouncil/agents/library/devcouncil-implementer.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "backend/go_orchestrator/devcouncil/agents/library/devcouncil-reviewer.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "backend/go_orchestrator/devcouncil/agents/library/devcouncil-verifier.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "backend/go_orchestrator/devcouncil/agents/library/rules/devcouncil.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "backend/go_orchestrator/devcouncil/skills/library/devcouncil-hero-loop.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "backend/go_orchestrator/devcouncil/skills/library/devcouncil-verification.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "backend/go_orchestrator/devcouncil/skills/library/devcouncil.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "backend/go_orchestrator/devcouncil/skills/library/devcouncil.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "docs/cli-reference.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "docs/cli-reference.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "docs/cli-reference.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "docs/cli-reference.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "docs/cli-reference.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_impact_incomplete",
+      "message": "Impact walk stopped at depth 3 (92 symbols reached); full-suite verification is required."
+    },
+    {
+      "code": "diagnostics_clones_incomplete",
+      "message": "DevMap duplicate-code analysis was incomplete or truncated."
+    },
+    {
+      "code": "diagnostics_dead_incomplete",
+      "message": "DevMap dead-symbol analysis was incomplete."
+    },
+    {
+      "code": "diagnostics_graph_intel_incomplete",
+      "message": "DevMap graph intelligence analysis was incomplete or truncated."
+    },
+    {
+      "code": "diff_check_route_scan_incomplete",
+      "message": "API route shape scan did not complete; route contract analysis is incomplete."
+    },
+    {
+      "code": "sensitive_path_changed",
+      "path": ".devcouncil/claude-plugin/devcouncil/agents/devcouncil-implementer.md",
+      "message": "Sensitive configuration or workflow file changed; manual review required."
+    },
+    {
+      "code": "sensitive_path_changed",
+      "path": ".devcouncil/claude-plugin/devcouncil/agents/devcouncil-reviewer.md",
+      "message": "Sensitive configuration or workflow file changed; manual review required."
+    },
+    {
+      "code": "sensitive_path_changed",
+      "path": ".devcouncil/claude-plugin/devcouncil/agents/devcouncil-verifier.md",
+      "message": "Sensitive configuration or workflow file changed; manual review required."
+    },
+    {
+      "code": "shape_check_incomplete",
+      "message": "DevMap API shape-check scan did not complete."
+    }
+  ],
+  "notices": [
+    {
+      "code": "access_mutating_seeds",
+      "message": "Advisory access provenance: 16 changed symbol seed(s) perform state mutations."
+    },
+    {
+      "code": "access_readonly_seeds",
+      "message": "Advisory access provenance: 3 changed symbol seed(s) had only read-only recorded accesses."
+    },
+    {
+      "code": "access_unrecorded_sites",
+      "message": "Advisory access provenance: 347 unrecorded access site(s) detected; treat unrecorded sites as unverified."
+    },
+    {
+      "code": "access_walk_truncated",
+      "message": "Advisory access provenance: 29 access walk(s) were truncated and 71 seed(s) omitted; mutation counts are a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "backend/go_orchestrator/devcouncil/mcp/server.go",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "backend/go_orchestrator/policy/command.go",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "backend/go_orchestrator/policy/command.go",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "structural_diagnostics_degraded",
+      "message": "DevMap structural diagnostics degraded or incomplete."
+    }
+  ],
+  "sensitive_paths": [
+    ".devcouncil/claude-plugin/devcouncil/agents/devcouncil-implementer.md",
+    ".devcouncil/claude-plugin/devcouncil/agents/devcouncil-reviewer.md",
+    ".devcouncil/claude-plugin/devcouncil/agents/devcouncil-verifier.md"
+  ],
+  "dependency_paths": []
+}

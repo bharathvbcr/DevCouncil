@@ -172,3 +172,40 @@ func TestRunAgainstCommittedResults(t *testing.T) {
 		}
 	}
 }
+
+func TestPRGateSummaryPlots(t *testing.T) {
+	tmp := t.TempDir()
+	runDir := filepath.Join(tmp, "benchmarks", "results", "prgate", "20261214-test")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sample := `{
+  "run_id": "20261214-test",
+  "corpus_size": 108,
+  "repositories": ["DevCouncil", "GitPulse", "Portfolio-VBCR"],
+  "pr_gate": {"arm": "pr_gate", "repeats": 1, "total_prs": 108, "precision": 0.45, "recall": 0.50, "ci_missed_recall": 0.42, "f1": 0.47, "false_positive_block_rate": 0.25, "degraded_rate": 0.30, "false_block_plus_degraded_rate": 0.40, "latency_seconds": {"min": 0.2, "median": 0.6, "p95": 2.1, "max": 5.0, "total": 90.0}},
+  "ci_linter": {"arm": "ci_linter", "repeats": 1, "total_prs": 108, "precision": 0.80, "recall": 0.15, "ci_missed_recall": 0.05, "f1": 0.25, "false_positive_block_rate": 0.02, "degraded_rate": 0.0, "false_block_plus_degraded_rate": 0.02, "latency_seconds": {"min": 0.01, "median": 0.03, "p95": 0.1, "max": 0.2, "total": 4.0}},
+  "vanilla_llm": {"arm": "vanilla_llm", "repeats": 3, "total_prs": 108, "precision": 0.40, "recall": 0.45, "ci_missed_recall": 0.40, "f1": 0.42, "false_positive_block_rate": 0.20, "degraded_rate": 0.0, "false_block_plus_degraded_rate": 0.20, "latency_seconds": {"min": 0.001, "median": 0.002, "p95": 0.005, "max": 0.01, "total": 0.3}},
+  "vanilla_llm_stochastic": {"repeats": 3, "precision": {"median": 0.40, "min": 0.35, "max": 0.45, "spread": 0.10}, "recall": {"median": 0.45, "min": 0.40, "max": 0.50, "spread": 0.10}, "ci_missed_recall": {"median": 0.40, "min": 0.35, "max": 0.45, "spread": 0.10}, "f1": {"median": 0.42, "min": 0.38, "max": 0.46, "spread": 0.08}, "false_positive_block_rate": {"median": 0.20, "min": 0.18, "max": 0.22, "spread": 0.04}},
+  "degraded_breakdown": {"total_degraded_prs": 32, "total_error_outcomes": 18, "by_code": {"blast_impact_incomplete": 20, "diagnostics_dead_incomplete": 12}, "by_repo": {"DevCouncil": 10, "GitPulse": 12, "Portfolio-VBCR": 10}, "by_language": {"go": 10, "rust": 12, "javascript": 10}},
+  "falsification": {"status": "refuted"}
+}`
+	if err := os.WriteFile(filepath.Join(runDir, "summary.json"), []byte(sample), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	w := &writer{dir: out}
+	if err := prGate(tmp, w); err != nil {
+		t.Fatalf("prGate render failed: %v", err)
+	}
+	for _, name := range []string{"prgate-quality.svg", "prgate-false-blocks-degraded.svg", "prgate-degraded-codes.svg", "prgate-latency.svg"} {
+		raw, err := os.ReadFile(filepath.Join(out, name))
+		if err != nil {
+			t.Fatalf("missing %s: %v", name, err)
+		}
+		s := string(raw)
+		if !strings.HasSuffix(strings.TrimSpace(s), "</svg>") || strings.Contains(s, "NaN") || strings.Contains(s, "Inf") {
+			t.Errorf("%s malformed", name)
+		}
+	}
+}

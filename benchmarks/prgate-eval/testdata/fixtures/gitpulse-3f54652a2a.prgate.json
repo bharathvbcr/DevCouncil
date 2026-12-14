@@ -1,0 +1,1010 @@
+{
+  "schema": "devcouncil.pr_gate/v1",
+  "outcome": "failure",
+  "exit_code": 1,
+  "should_post": true,
+  "status_context": "devcouncil/pr-gate",
+  "status_state": "failure",
+  "status_description": "devcouncil pr-gate: 15 blocking finding(s), 10 degraded",
+  "mode": "enforce",
+  "base_sha": "5ce1166efb4de3daa7d0bf8d193c91d7d4b4e6f7",
+  "head_sha": "3f54652a2ad8e2dd21e3c2df1e8e4a15c7910af8",
+  "merge_base_sha": "5ce1166efb4de3daa7d0bf8d193c91d7d4b4e6f7",
+  "blast_completeness_tier": "tiered",
+  "full_suite_fallback": "none",
+  "summary": {
+    "changed_files": 26,
+    "blocking_findings": 15,
+    "advisory_findings": 17,
+    "hard_safety": 0,
+    "stub_allowed": 0,
+    "degraded": 10,
+    "notices": 28,
+    "sensitive_paths": 0,
+    "dependency_paths": 0,
+    "affected_tests": 196,
+    "breaking_blocking": 3,
+    "breaking_broken_callers": 17,
+    "breaking_updated_callers": 18,
+    "mutating_seeds": 14,
+    "readonly_seeds": 2,
+    "unrecorded_sites": 154
+  },
+  "gates_run": [
+    "assert_free_test",
+    "devmap_diff_check",
+    "devmap_preview",
+    "devmap_shape_check",
+    "runner_hijack",
+    "secret_scan",
+    "skipped_test",
+    "structural_diagnostics",
+    "stub_detection",
+    "substance"
+  ],
+  "coverage": {
+    "measured": false,
+    "status": "not measured"
+  },
+  "blast": {
+    "available": true,
+    "complete": false,
+    "completeness_tier": "tiered",
+    "full_suite_fallback": "none",
+    "head_sha": "3f54652a2ad8e2dd21e3c2df1e8e4a15c7910af8",
+    "changed_files_count": 26,
+    "seeds_count": 131,
+    "impacted_count": 37,
+    "affected_tests": [
+      "scripts/agents-surface-contract.test.ts",
+      "scripts/fleet-surface-contract.test.ts",
+      "scripts/menu-state-contract.test.ts",
+      "scripts/task-materials-contract.test.ts",
+      "src/lib/__tests__/persistChurn.test.ts",
+      "src/lib/agents/plane.counts.test.ts",
+      "src/lib/authors/githubAvatars.test.ts",
+      "src/lib/branches/commitActions.test.ts",
+      "src/lib/browser/browseRequests.install.test.ts",
+      "src/lib/browser/browseRequests.test.ts",
+      "src/lib/codeintel/openSuspects.test.ts",
+      "src/lib/commit/agentCommit.stress.test.ts",
+      "src/lib/commit/agentCommit.test.ts",
+      "src/lib/commit/quickCommit.defaults.test.ts",
+      "src/lib/commit/quickCommit.test.ts",
+      "src/lib/components/AgentCommitMenu.test.ts",
+      "src/lib/components/AgentDefaults.ui.test.ts",
+      "src/lib/components/AgentModelSettings.ui.test.ts",
+      "src/lib/components/AgentsView.test.ts",
+      "src/lib/components/BlastRadiusPanel.test.ts",
+      "src/lib/components/BranchList.test.ts",
+      "src/lib/components/BranchNameSuggestion.test.ts",
+      "src/lib/components/BranchTagCleanup.test.ts",
+      "src/lib/components/CodeGraphCanvas.test.ts",
+      "src/lib/components/CodeStackViewer.test.ts",
+      "src/lib/components/CommitComposer.test.ts",
+      "src/lib/components/CommitDetails.test.ts",
+      "src/lib/components/CommitRow.test.ts",
+      "src/lib/components/CommitTable.test.ts",
+      "src/lib/components/ConflictEditor.test.ts",
+      "src/lib/components/CoverageViewer.test.ts",
+      "src/lib/components/FleetView.test.ts",
+      "src/lib/components/GitHubPanel.test.ts",
+      "src/lib/components/GraphNodeTooltip.test.ts",
+      "src/lib/components/HarnessBadge.test.ts",
+      "src/lib/components/HealthPanel.test.ts",
+      "src/lib/components/HistoryView.test.ts",
+      "src/lib/components/HostLoadSegment.test.ts",
+      "src/lib/components/IdentityPrompt.test.ts",
+      "src/lib/components/IdleMemorySetting.test.ts",
+      "src/lib/components/InterruptedAgentsNotice.test.ts",
+      "src/lib/components/IssueTaskActions.test.ts",
+      "src/lib/components/LanguageSegment.test.ts",
+      "src/lib/components/ManviConnection.test.ts",
+      "src/lib/components/ManviStewardSettings.test.ts",
+      "src/lib/components/OperationBanner.test.ts",
+      "src/lib/components/OutgoingCommitReview.test.ts",
+      "src/lib/components/PageSearch.test.ts",
+      "src/lib/components/PolicyActivity.test.ts",
+      "src/lib/components/RebaseModal.test.ts",
+      "src/lib/components/ReleasePublish.test.ts",
+      "src/lib/components/RepoMapPanel.test.ts",
+      "src/lib/components/RepoPanel.test.ts",
+      "src/lib/components/RepoTabBar.test.ts",
+      "src/lib/components/SessionNotificationBridge.test.ts",
+      "src/lib/components/SettingsModal.test.ts",
+      "src/lib/components/ShortcutsModal.platform.test.ts",
+      "src/lib/components/ShortcutsModal.test.ts",
+      "src/lib/components/Sidebar.test.ts",
+      "src/lib/components/StatusBar.fanout.test.ts",
+      "src/lib/components/StatusBar.statusUnavailable.test.ts",
+      "src/lib/components/StatusBar.terminalPill.test.ts",
+      "src/lib/components/StatusBar.test.ts",
+      "src/lib/components/StoragePanel.test.ts",
+      "src/lib/components/TerminalDock.test.ts",
+      "src/lib/components/TerminalPanel.test.ts",
+      "src/lib/components/TerminalSession.fit.test.ts",
+      "src/lib/components/TerminalSession.test.ts",
+      "src/lib/components/ViewBar.test.ts",
+      "src/lib/components/ViewBarGlance.test.ts",
+      "src/lib/components/ViewGuideCard.test.ts",
+      "src/lib/components/ViewTabBar.test.ts",
+      "src/lib/components/WorkOverviewPane.test.ts",
+      "src/lib/components/WorkView.test.ts",
+      "src/lib/components/WorkspaceActions.test.ts",
+      "src/lib/components/WorktreesPanel.test.ts",
+      "src/lib/components/__tests__/blameHardening.stress.test.ts",
+      "src/lib/components/files/CodeViewer.test.ts",
+      "src/lib/components/files/HtmlPreviewViewer.test.ts",
+      "src/lib/components/files/SvgPreviewViewer.test.ts",
+      "src/lib/components/health/HostLoadSection.test.ts",
+      "src/lib/components/health/SecretsSection.test.ts",
+      "src/lib/components/lazyLoaders.test.ts",
+      "src/lib/components/mavi/MaviAttachments.test.ts",
+      "src/lib/components/workStackMerge.contract.test.ts",
+      "src/lib/desktop/StatusPopover.test.ts",
+      "src/lib/desktop/menuCommands.defaults.test.ts",
+      "src/lib/desktop/menuCommands.test.ts",
+      "src/lib/desktop/menuContract.test.ts",
+      "src/lib/desktop/menuState.adversarial.test.ts",
+      "src/lib/desktop/menuState.test.ts",
+      "src/lib/desktop/menuStateStore.test.ts",
+      "src/lib/desktop/menuSync.test.ts",
+      "src/lib/desktop/nativeActions.test.ts",
+      "src/lib/desktop/nativeRendering.test.ts",
+      "src/lib/desktop/nativeShell.test.ts",
+      "src/lib/desktop/openInEditor.test.ts",
+      "src/lib/desktop/statusConnection.test.ts",
+      "src/lib/features/featureDoors.test.ts",
+      "src/lib/features/featureParity.test.ts",
+      "src/lib/features/featureStore.test.ts",
+      "src/lib/files/repoListing.test.ts",
+      "src/lib/health/agentPrompts.test.ts",
+      "src/lib/mavi/handoff.test.ts",
+      "src/lib/mavi/handoffFlow.test.ts",
+      "src/lib/palette/catalog.actions.test.ts",
+      "src/lib/palette/catalog.agentSend.test.ts",
+      "src/lib/palette/catalog.openInEditor.test.ts",
+      "src/lib/palette/catalog.test.ts",
+      "src/lib/repos/__tests__/stripFixtures.ts",
+      "src/lib/repos/branchUndo.adversarial.test.ts",
+      "src/lib/repos/branchUndo.test.ts",
+      "src/lib/repos/bulkOps.test.ts",
+      "src/lib/repos/stripNav.fuzz.test.ts",
+      "src/lib/repos/stripNav.test.ts",
+      "src/lib/repos/tabGroups.stacks.test.ts",
+      "src/lib/repos/tabGroups.stress.test.ts",
+      "src/lib/repos/tabGroups.test.ts",
+      "src/lib/repos/viewNavigation.features.test.ts",
+      "src/lib/runtime/idleShedderWiring.test.ts",
+      "src/lib/stores/__tests__/interfaceStore.actions.test.ts",
+      "src/lib/stores/__tests__/interfaceStore.appearance.test.ts",
+      "src/lib/stores/__tests__/interfaceStore.branchRowLayout.test.ts",
+      "src/lib/stores/__tests__/interfaceStore.preferredEditor.test.ts",
+      "src/lib/stores/__tests__/interfaceStore.test.ts",
+      "src/lib/stores/__tests__/interfaceStore.themes.test.ts",
+      "src/lib/stores/__tests__/interfaceStore.watchScope.test.ts",
+      "src/lib/stores/__tests__/repoStore.branchMutations.test.ts",
+      "src/lib/stores/__tests__/repoStore.closeRelease.test.ts",
+      "src/lib/stores/__tests__/repoStore.compare.test.ts",
+      "src/lib/stores/__tests__/repoStore.facetedHydration.stress.test.ts",
+      "src/lib/stores/__tests__/repoStore.hydrateFlight.test.ts",
+      "src/lib/stores/__tests__/repoStore.invalidateReads.test.ts",
+      "src/lib/stores/__tests__/repoStore.publish.bench.test.ts",
+      "src/lib/stores/__tests__/repoStore.readFailures.test.ts",
+      "src/lib/stores/__tests__/repoStore.retention.stress.test.ts",
+      "src/lib/stores/__tests__/repoStore.scale.stress.test.ts",
+      "src/lib/stores/__tests__/repoStore.statusPoll.test.ts",
+      "src/lib/stores/__tests__/repoStore.tabStateRaces.test.ts",
+      "src/lib/stores/__tests__/repoStore.terminalIdentity.test.ts",
+      "src/lib/stores/__tests__/repoStore.test.ts",
+      "src/lib/stores/__tests__/repoStore.trustInPlace.test.ts",
+      "src/lib/stores/__tests__/repoStore.watchPool.test.ts",
+      "src/lib/stores/__tests__/repoStore.worktreeStacks.test.ts",
+      "src/lib/stores/__tests__/repoStoreAdversarial.test.ts",
+      "src/lib/stores/__tests__/repoStoreSubscriberThrow.test.ts",
+      "src/lib/stores/headTip.test.ts",
+      "src/lib/stores/repoStoreEffects.contract.test.ts",
+      "src/lib/terminal/agentNotifyArgs.test.ts",
+      "src/lib/terminal/launchRequests.reference.test.ts",
+      "src/lib/terminal/launchRequests.test.ts",
+      "src/lib/terminal/sendFromPage.test.ts",
+      "src/lib/terminal/sessionFocus.defaults.test.ts",
+      "src/lib/terminal/sessionFocus.test.ts",
+      "src/lib/terminal/sessionLedger.children.test.ts",
+      "src/lib/terminal/tabs.browser.test.ts",
+      "src/lib/ui/macAppearance.test.ts",
+      "src/lib/ui/settingsCatalog.test.ts",
+      "src/lib/ui/settingsSections.test.ts",
+      "src/lib/ui/timestampFormat.test.ts",
+      "src/lib/ui/workConflicts.test.ts",
+      "src/lib/updates/updateCheck.test.ts",
+      "src/lib/views/viewGuide.test.ts",
+      "src/lib/views/viewRegistry.test.ts",
+      "src/lib/views/viewShortcuts.test.ts",
+      "src/lib/views/viewVisibility.test.ts",
+      "src/lib/work/focus.test.ts",
+      "src/lib/workbench/attemptMergeBatch.test.ts",
+      "src/lib/workbench/attemptMergeVerified.test.ts",
+      "src/lib/workbench/attemptStart.test.ts",
+      "src/lib/workbench/attemptWorktree.test.ts",
+      "src/lib/workbench/bellSurfaces.agreement.test.ts",
+      "src/lib/workbench/boardAgents.test.ts",
+      "src/lib/workbench/startPreparedAttempt.test.ts",
+      "src/lib/workbench/taskOpen.test.ts",
+      "src/lib/workbench/taskSessions.stress.test.ts",
+      "src/lib/workbench/taskSessions.test.ts",
+      "src/lib/workbench/taskTerminal.test.ts",
+      "src/lib/workbench/waveAdversarial.test.ts",
+      "src/lib/workbench/waveHost.deps.test.ts",
+      "src/lib/workbench/waveHost.merge.test.ts",
+      "src/lib/workbench/waveHost.test.ts",
+      "tests/e2e-r1-r4/browser/agents-fleet.ts",
+      "tests/e2e-r1-r4/browser/notifications-logo.ts",
+      "tests/e2e-r1-r4/browser/overview-conflicts.ts",
+      "tests/e2e-r1-r4/browser/status-popover.ts",
+      "tests/e2e-r1-r4/helpers/fixtures.ts",
+      "tests/e2e-r1-r4/tier1-r1-r3.test.ts",
+      "tests/e2e-r1-r4/tier1-r2-r4.test.ts",
+      "tests/e2e-r1-r4/tier2-r1-r3.test.ts",
+      "tests/e2e-r1-r4/tier2-r2-r4.test.ts",
+      "tests/e2e-r1-r4/tier3-cross-feature.test.ts",
+      "tests/e2e-r1-r4/tier4-application-scenarios.test.ts",
+      "tests/e2e/helpers/challenger-m2-stress.ts",
+      "tests/e2e/helpers/feature11_retention.stress.test.ts",
+      "tests/e2e/tier1-feature-coverage.test.ts"
+    ],
+    "affected_subsystems": [
+      {
+        "subsystem": "docs",
+        "layer": "docs",
+        "changed_files": 1,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": "src",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 4,
+        "impacted": 2
+      },
+      {
+        "subsystem": "src/lib/codeintel",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 1
+      },
+      {
+        "subsystem": "src/lib/commit",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 1
+      },
+      {
+        "subsystem": "src/lib/components",
+        "layer": "core",
+        "changed_files": 5,
+        "seeds": 17,
+        "impacted": 33
+      },
+      {
+        "subsystem": "src/lib/components/onboarding",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 3,
+        "impacted": 0
+      },
+      {
+        "subsystem": "src/lib/desktop",
+        "layer": "core",
+        "changed_files": 3,
+        "seeds": 6,
+        "impacted": 0
+      },
+      {
+        "subsystem": "src/lib/features",
+        "layer": "core",
+        "changed_files": 6,
+        "seeds": 77,
+        "impacted": 0
+      },
+      {
+        "subsystem": "src/lib/palette",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 3,
+        "impacted": 0
+      },
+      {
+        "subsystem": "src/lib/repos",
+        "layer": "core",
+        "changed_files": 2,
+        "seeds": 11,
+        "impacted": 0
+      },
+      {
+        "subsystem": "src/lib/stores",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 2,
+        "impacted": 0
+      },
+      {
+        "subsystem": "src/lib/ui",
+        "layer": "core",
+        "changed_files": 2,
+        "seeds": 3,
+        "impacted": 0
+      },
+      {
+        "subsystem": "src/lib/views",
+        "layer": "core",
+        "changed_files": 3,
+        "seeds": 5,
+        "impacted": 0
+      }
+    ],
+    "affected_layers": [
+      "core",
+      "docs"
+    ],
+    "unattributed_count": 25,
+    "degraded": [
+      {
+        "code": "blast_affected_tests_incomplete",
+        "message": "Affected-test walk stopped at limit; full-suite verification is required."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "docs/FEATURES.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "src/lib/features/featureParity.test.ts",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_impact_incomplete",
+        "message": "Impact walk stopped at depth 3 (37 symbols reached); full-suite verification is required."
+      }
+    ],
+    "notices": [
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/App.svelte",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/components/SettingsModal.svelte",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/components/SettingsModal.svelte",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/components/SettingsModal.svelte",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/components/ShortcutsModal.svelte",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/components/ViewSectionTabs.svelte",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/components/ViewTabBar.svelte",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/components/ViewTabBar.svelte",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/components/ViewTabBar.svelte",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/components/onboarding/ProductTour.svelte",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/components/onboarding/ProductTour.svelte",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/components/onboarding/ProductTour.svelte",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/desktop/menuCommands.ts",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/desktop/menuState.ts",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/desktop/menuStateStore.ts",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/palette/catalog.ts",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/repos/viewNavigation.ts",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/repos/viewNavigation.ts",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/repos/viewNavigation.ts",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/stores/repoStore.ts",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/views/viewShortcuts.test.ts",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/views/viewShortcuts.ts",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/views/viewVisibility.ts",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      }
+    ]
+  },
+  "breaking": {
+    "available": true,
+    "schema": "dc.breaking_check/v1",
+    "verdict": "blocking",
+    "blocking_count": 3,
+    "advisory_count": 3,
+    "broken_callers_count": 15,
+    "transitive_broken_callers_count": 2,
+    "updated_callers_count": 18,
+    "route_mismatches_count": 0,
+    "file_cache_misses": 44
+  },
+  "diff_check": {
+    "available": true,
+    "complete": false,
+    "head_sha": "3f54652a2ad8e2dd21e3c2df1e8e4a15c7910af8",
+    "files_checked": 25,
+    "findings_count": 6
+  },
+  "structural": {
+    "available": true,
+    "degraded": true,
+    "generation_id": 1,
+    "unwired_files": 0,
+    "dead_symbols": 0,
+    "stranded_clusters": 0,
+    "duplicate_groups": 0,
+    "structural_bloat": 0,
+    "degraded_codes": [
+      "structural_diagnostics_degraded"
+    ]
+  },
+  "findings": [
+    {
+      "id": "GAP--CLONE4fbae1a66c8-23c61acb4d",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/desktop/menuState.ts",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEa2ff7a0a46a-abf22946d8",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/features/clamp.ts",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE278d6302797-b13cc0545a",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/components/SettingsModal.svelte",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE9d321635c53-548a472139",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/repos/viewNavigation.ts",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE9d7da312cde-63dd0df632",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/components/onboarding/ProductTour.svelte",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEf5570ee1be5-ff6842ce03",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/desktop/menuState.ts",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE343105f0fa8-4c91260b29",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/components/SettingsModal.svelte",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE148a69e5ff2-99f3f8d071",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/components/SettingsModal.svelte",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEb125656e05b-edf0420924",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/components/SettingsModal.svelte",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATCYCLEsrclib-a9b71511f0",
+      "gap_type": "structural_bloat",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/desktop/menuState.ts",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATCYCLEsrclib-9b3115d459",
+      "gap_type": "structural_bloat",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/features/catalog.ts",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATGODsrclibst-7eb7ffd4eb",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/stores/repoStore.ts",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATGODsrcAppsv-324adbbb65",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/App.svelte",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTsrcl-1844a39cc0",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/stores/repoStore.ts",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "breaking_signature_change:src/lib/desktop/menuState.ts:src/lib/desktop/menuState.ts::buildMenuState",
+      "gap_type": "breaking_signature_change",
+      "severity": "blocking",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src/lib/desktop/menuState.ts",
+      "line": 499,
+      "message": "Changed symbol declaration has un-updated downstream callers."
+    },
+    {
+      "id": "breaking_signature_change:src/lib/views/viewVisibility.ts:src/lib/views/viewVisibility.ts::isViewVisible",
+      "gap_type": "breaking_signature_change",
+      "severity": "blocking",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src/lib/views/viewVisibility.ts",
+      "line": 56,
+      "message": "Changed symbol declaration has un-updated downstream callers."
+    },
+    {
+      "id": "breaking_signature_change:src/lib/views/viewVisibility.ts:src/lib/views/viewVisibility.ts::visibleViewNav",
+      "gap_type": "breaking_signature_change",
+      "severity": "blocking",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src/lib/views/viewVisibility.ts",
+      "line": 69,
+      "message": "Changed symbol declaration has un-updated downstream callers."
+    },
+    {
+      "id": "breaking_signature_change:src/lib/views/viewShortcuts.ts:src/lib/views/viewShortcuts.ts::sectionForChord",
+      "gap_type": "breaking_signature_change",
+      "severity": "advisory",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/views/viewShortcuts.ts",
+      "line": 118,
+      "message": "Changed symbol declaration has un-updated downstream callers."
+    },
+    {
+      "id": "breaking_signature_change:src/lib/views/viewShortcuts.ts:src/lib/views/viewShortcuts.ts::viewShortcutRows",
+      "gap_type": "breaking_signature_change",
+      "severity": "advisory",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/views/viewShortcuts.ts",
+      "line": 139,
+      "message": "Changed symbol declaration has un-updated downstream callers."
+    },
+    {
+      "id": "breaking_signature_change:src/lib/views/viewShortcuts.ts:src/lib/views/viewShortcuts.ts::sectionShortcutRows",
+      "gap_type": "breaking_signature_change",
+      "severity": "advisory",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/views/viewShortcuts.ts",
+      "line": 166,
+      "message": "Changed symbol declaration has un-updated downstream callers."
+    },
+    {
+      "id": "devmap-diff-check-001",
+      "gap_type": "breaking_signature_changed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src/lib/desktop/menuState.ts",
+      "line": 499,
+      "message": "Changed symbol signature affects callers in the repository."
+    },
+    {
+      "id": "devmap-diff-check-002",
+      "gap_type": "breaking_signature_changed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src/lib/views/viewShortcuts.ts",
+      "line": 118,
+      "message": "Changed symbol signature affects callers in the repository."
+    },
+    {
+      "id": "devmap-diff-check-004",
+      "gap_type": "breaking_signature_changed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src/lib/views/viewShortcuts.ts",
+      "line": 139,
+      "message": "Changed symbol signature affects callers in the repository."
+    },
+    {
+      "id": "devmap-diff-check-003",
+      "gap_type": "breaking_signature_changed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src/lib/views/viewShortcuts.ts",
+      "line": 166,
+      "message": "Changed symbol signature affects callers in the repository."
+    },
+    {
+      "id": "devmap-diff-check-005",
+      "gap_type": "breaking_signature_changed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src/lib/views/viewVisibility.ts",
+      "line": 56,
+      "message": "Changed symbol signature affects callers in the repository."
+    },
+    {
+      "id": "devmap-diff-check-006",
+      "gap_type": "breaking_signature_changed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src/lib/views/viewVisibility.ts",
+      "line": 69,
+      "message": "Changed symbol signature affects callers in the repository."
+    },
+    {
+      "id": "breaking_signature_changed_1",
+      "gap_type": "breaking_signature_changed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src/lib/desktop/menuState.ts",
+      "message": "Changed symbol signature affects callers in the repository."
+    },
+    {
+      "id": "breaking_signature_changed_2",
+      "gap_type": "breaking_signature_changed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src/lib/views/viewShortcuts.ts",
+      "message": "Changed symbol signature affects callers in the repository."
+    },
+    {
+      "id": "breaking_signature_changed_3",
+      "gap_type": "breaking_signature_changed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src/lib/views/viewShortcuts.ts",
+      "message": "Changed symbol signature affects callers in the repository."
+    },
+    {
+      "id": "breaking_signature_changed_4",
+      "gap_type": "breaking_signature_changed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src/lib/views/viewShortcuts.ts",
+      "message": "Changed symbol signature affects callers in the repository."
+    },
+    {
+      "id": "breaking_signature_changed_5",
+      "gap_type": "breaking_signature_changed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src/lib/views/viewVisibility.ts",
+      "message": "Changed symbol signature affects callers in the repository."
+    },
+    {
+      "id": "breaking_signature_changed_6",
+      "gap_type": "breaking_signature_changed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src/lib/views/viewVisibility.ts",
+      "message": "Changed symbol signature affects callers in the repository."
+    }
+  ],
+  "stub_allowed": [],
+  "degraded": [
+    {
+      "code": "blast_affected_tests_incomplete",
+      "message": "Affected-test walk stopped at limit; full-suite verification is required."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "docs/FEATURES.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "src/lib/features/featureParity.test.ts",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_impact_incomplete",
+      "message": "Impact walk stopped at depth 3 (37 symbols reached); full-suite verification is required."
+    },
+    {
+      "code": "diagnostics_clones_incomplete",
+      "message": "DevMap duplicate-code analysis was incomplete or truncated."
+    },
+    {
+      "code": "diagnostics_dead_incomplete",
+      "message": "DevMap dead-symbol analysis was incomplete."
+    },
+    {
+      "code": "diagnostics_graph_intel_incomplete",
+      "message": "DevMap graph intelligence analysis was incomplete or truncated."
+    },
+    {
+      "code": "diff_check_route_scan_incomplete",
+      "message": "API route shape scan did not complete; route contract analysis is incomplete."
+    },
+    {
+      "code": "shape_check_incomplete",
+      "message": "DevMap API shape-check scan did not complete."
+    },
+    {
+      "code": "stub_ast_degraded",
+      "message": "Stub AST parser degraded on one or more files; weaker line checks used."
+    }
+  ],
+  "notices": [
+    {
+      "code": "access_mutating_seeds",
+      "message": "Advisory access provenance: 14 changed symbol seed(s) perform state mutations."
+    },
+    {
+      "code": "access_readonly_seeds",
+      "message": "Advisory access provenance: 2 changed symbol seed(s) had only read-only recorded accesses."
+    },
+    {
+      "code": "access_unrecorded_sites",
+      "message": "Advisory access provenance: 154 unrecorded access site(s) detected; treat unrecorded sites as unverified."
+    },
+    {
+      "code": "access_walk_truncated",
+      "message": "Advisory access provenance: 21 access walk(s) were truncated and 99 seed(s) omitted; mutation counts are a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/App.svelte",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/components/SettingsModal.svelte",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/components/SettingsModal.svelte",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/components/SettingsModal.svelte",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/components/ShortcutsModal.svelte",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/components/ViewSectionTabs.svelte",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/components/ViewTabBar.svelte",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/components/ViewTabBar.svelte",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/components/ViewTabBar.svelte",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/components/onboarding/ProductTour.svelte",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/components/onboarding/ProductTour.svelte",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/components/onboarding/ProductTour.svelte",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/desktop/menuCommands.ts",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/desktop/menuState.ts",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/desktop/menuStateStore.ts",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/palette/catalog.ts",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/repos/viewNavigation.ts",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/repos/viewNavigation.ts",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/repos/viewNavigation.ts",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/stores/repoStore.ts",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/views/viewShortcuts.test.ts",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/views/viewShortcuts.ts",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/views/viewVisibility.ts",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "structural_diagnostics_degraded",
+      "message": "DevMap structural diagnostics degraded or incomplete."
+    }
+  ],
+  "sensitive_paths": [],
+  "dependency_paths": []
+}

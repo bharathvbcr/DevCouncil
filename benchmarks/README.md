@@ -1,14 +1,51 @@
-# DevCouncil Effectiveness Benchmark
+# DevCouncil Benchmarks
 
-A reproducible benchmark that measures whether DevCouncil's gated loop actually
-improves AI-generated code — and whether its **verdict can be trusted** — versus
-running the same coding agent alone.
+## PR Gate Evaluation Harness (`benchmarks/prgate-eval/`)
 
-It is deliberately *adversarial*: every task ships a **hidden** ground-truth test
-suite that encodes subtle requirements (edge cases, input mutation, error
-handling) which a terse natural-language goal omits. The agent never sees the
-hidden tests; they are applied only at scoring time. This is what separates
-"passes the happy path" from "actually correct".
+The active review-quality benchmark is the standalone Go module in
+[`benchmarks/prgate-eval/`](prgate-eval/README.md). It evaluates
+`devcouncil pr-gate --mode enforce --format json` across a versioned corpus of
+108 labeled real pull requests spanning three public repositories
+(`bharathvbcr/DevCouncil`, `bharathvbcr/GitPulse`, and
+`bharathvbcr/Portfolio-VBCR`) against two matched baselines:
+
+1. **Standard CI static linters** (`ci_linter`): native formatting/syntax checks
+   plus static diff rules.
+2. **Vanilla LLM diff reviewer** (`vanilla_llm`): repeated `>= 3` times per
+   corpus item under matched latency and cost budgets to report median, spread,
+   and noise floor alongside deterministic PR Gate outputs.
+
+### Fail-closed scoring & automatic falsification
+
+- Every `OutcomeError` (exit 2) or `DegradedItem` verdict is counted in the
+  degraded rate and (on clean PRs) in the false-positive block rate denominator;
+  degraded/error outcomes are never credited as defect catches.
+- A run is automatically marked **`refuted`** if any of three falsification
+  rules triggers:
+  1. Clean false blocks plus degraded outcomes exceed **10%**.
+  2. Recall on defects that passed standard CI falls below **30%**.
+  3. PR Gate F1 loses to the vanilla LLM reviewer median F1.
+
+### Running it
+
+```bash
+# Offline deterministic CI check (manifest validation, scoring unit tests, pinned fixture replay)
+cd benchmarks/prgate-eval
+GOWORK=off go vet ./...
+GOWORK=off go test ./... -count=1
+
+# Full corpus run with native binaries
+GOWORK=off go run . run \
+  -corpus corpus.json \
+  -repos DevCouncil=/path/to/DevCouncil,GitPulse=/path/to/GitPulse,Portfolio-VBCR=/path/to/Portfolio-VBCR \
+  -devcouncil /path/to/devcouncil \
+  -devmap /path/to/devmap \
+  -dcverify /path/to/dcverify \
+  -out ../results/prgate/YYYYMMDD-run
+```
+
+Committed PR Gate evaluation reports live under
+[`benchmarks/results/prgate/`](results/prgate/20261214-baseline/REPORT.md).
 
 ## What is tracked, and where raw runs live
 
@@ -22,167 +59,23 @@ under `.devcouncil/benchmarks/<run>/`, both local-only. A capture a report links
 by name is kept tracked so the link resolves; to cite another one, `git add -f`
 that single file and link it from the REPORT.
 
-Status of the Python here under the language policy: the scripts are throwaway
-analysis and reference harnesses, not shipped tooling. `map_bench.py`,
+Status of scripts here under the language policy: `benchmarks/prgate-eval/` and
+`benchmarks/plots/` are native Go modules verified by CI. `map_bench.py`,
 `competition_bench.py` and the three `*_ab.py` drivers (each carries its own copy
 of the ABBA `schedule()`) produced the published speed claims and stay as the
-provenance of those numbers until a Rust harness reproduces them. The
-effectiveness harness (`run_bench.py`, `tasks.py`, `analyze.py`, `_validate.py`,
-`calibration_dashboard.py`) drives the retired Python `dev` CLI from a project
-`.venv`. Nothing in CI runs any of it; CI runs only the Go plot program in
-`benchmarks/plots`.
+provenance of those numbers until a native harness reproduces them.
 
-## What it measures
+## Archived: Historical Python Effectiveness Benchmark (Retired)
 
-For the **same terse goal**, run two (optionally three) arms and score each arm's
-final code against the hidden ground truth:
-
-| Arm | Description |
-|-----|-------------|
-| **A. raw** | The coding agent alone, terse prompt (`claude -p`). The realistic baseline. |
-| **B. devcouncil** | `dev e2e --force` — full plan → gated execution → verify → report. |
-| **C. raw+spec** *(optional)* | The agent alone, but with an elaborated prompt that lists edge cases. Isolates whether DevCouncil's value is just "a better prompt" vs. the gating/verification. |
-
-### Metrics
-
-Per task:
-- **ground_truth_score** — `passed / total` hidden checks for each arm's final code.
-- **devcouncil_verdict** — `passed` / `blocked` (arm B only).
-- **cost_usd**, **wall_seconds** — planning cost (OpenRouter) and time.
-
-Aggregate (the headline numbers):
-- **Correctness lift** — `mean(B.score) − mean(A.score)`. Does the gated loop produce more-correct code?
-- **Verdict calibration** — of arm-B tasks DevCouncil reported `passed`, what
-  fraction actually scored `== 1.0` (precision); of those it `blocked`, what
-  fraction actually scored `< 1.0` (recall of real problems). This is the core
-  trust metric: *when DevCouncil says done, is it done?* Reported two ways:
-  - **Decisive-verdict accuracy** — over hard claims only (`passed`/`blocked`).
-  - **Verdict calibration incl. incomplete** — over *every* non-error task, so a
-    run is never silently dropped from the denominator. DevCouncil's third verdict,
-    `incomplete` (nothing failing, but some acceptance criterion lacks passing
-    evidence), is scored as *cautious-correct* when the code really wasn't full and
-    as an *under-credit* (too conservative) when the code actually scored `1.0`.
-    The summary also prints the incomplete breakdown (cautious vs. under-credited),
-    which typically rises when the reviewer model is too weak to prove the criteria.
-- **Silent-failure conversion** — fraction of tasks where the raw agent shipped
-  `< 1.0` (an undetected defect) that DevCouncil instead surfaced as `blocked`.
-  This is DevCouncil's headline value: turning false confidence into honest gaps.
-- **Overhead** — total cost and added wall-clock vs. the lift.
-
-## Running it
-
-Requires: `dev` on PATH (or in the project venv), a coding agent (`claude`),
-and `OPENROUTER_API_KEY` in the environment for DevCouncil planning.
-
-```bash
-export OPENROUTER_API_KEY=sk-or-...           # for DevCouncil planning (arm B)
-python benchmarks/run_bench.py \
-    --arms A,B \
-    --tasks all \
-    --model z-ai/glm-5.2 \                      # OpenRouter planner
-    --executor claude \                         # Claude Code
-    --out benchmarks/results
-```
-
-Defaults for arm B (OpenRouter planner + OpenRouter monitor + Claude executor):
-- `--model z-ai/glm-5.2` — OpenRouter planner for all council roles.
-- `--dc-timeout 2400` — generous e2e budget for planning + monitoring API calls.
-- `--monitor-model z-ai/glm-5.2` with `--monitor-provider openrouter`
-  (pass `--monitor-model ''` to skip per-role monitor routing).
-- `OPENROUTER_RPM=15` (unless set) — client-side request pacing so a run stays
-  under common ~20 RPM endpoint caps instead of tripping 429s mid-run; 429s that
-  still occur get their own retry budget (`DEVCOUNCIL_RATE_LIMIT_RETRIES`, default 8).
-- Executor infra failures (agent session/usage limits, exhausted credits, the
-  executor failing to launch) classify as `verdict=error`: retried on a fresh
-  workspace, and excluded from means/calibration — they measure the
-  infrastructure, not DevCouncil. Session/usage-limit errors are NOT retried
-  (an immediate retry fails identically after burning full planning cost).
-- Executor preflight & halt (`--executor-preflight`, on by default): one trivial
-  agent call before the sweep catches a session-limited/logged-out executor up
-  front; a mid-sweep executor infra failure re-probes the agent and halts the
-  sweep (results so far are kept, `"halted"` reason recorded in the JSON) if it
-  is still down. Disable with `--no-executor-preflight`.
-- A 429 response pushes a cooldown shared by ALL in-flight OpenRouter calls
-  (honoring `Retry-After`), so concurrent acceptance-check fan-out backs off
-  together instead of each call slamming the same exhausted window.
-- `--ac-samples 1` — single check per criterion (no per-criterion flag).
-- Loads `OPENROUTER_API_KEY` from `.devcouncil/secrets.env` when the env var is unset.
-- When `--monitor-provider ollama`, sets `OLLAMA_THINK=false` and `OLLAMA_TIMEOUT=900` unless
-  already set. Override per run with `--monitor-think false|true|low|medium|high` and
-  `--monitor-num-predict N` (recorded in results JSON as `ollama_env`).
-- Preflight: verifies `OPENROUTER_API_KEY` is set; when monitor provider is Ollama, also checks
-  that the local server is up and the model is pulled.
-- Harness timeouts surface as `verdict=timeout` and are **not** retried (planner/setup errors are).
-
-Useful flags:
-- `--tasks median,chunk` — run a subset.
-- `--arms A,B,C` — include the elaborated-prompt control.
-- `--repeats 3` — repeat each task to measure variance (agents are stochastic).
-- `--timeout 360` — per-arm raw-agent wall-clock cap.
-- `--dc-timeout 3600` — raise further if a larger local monitor still runs long.
-- `--keep-workspaces` — keep the temp repos for inspection.
-
-Arm-B acceptance-check tuning (how DevCouncil proves each acceptance criterion):
-- `--ac-samples N` — generate `N` *independent* per-criterion checks and decide by
-  **majority vote** (default `1` for the benchmark pass). A criterion is proven only
-  when a strict majority pass; an all-fail is a real defect (blocks); a split is
-  inconclusive (non-blocking). `>1` outvotes a single mis-generated check — useful
-  for local-monitor calibration, not the default e2e run.
-- `--ac-repair-attempts N` — when a compiled check *fails to run* (wrong import, broken
-  one-liner) feed the error back and regenerate the command up to `N` times (default
-  `1`). Rescues the under-credited `incomplete`; can never weaken the gate, since a
-  check that never ran proves nothing.
-- `--ac-per-criterion` — compile **one** acceptance check per model call instead of
-  batching every criterion into a single prompt. A weak/local monitor batching N criteria
-  into one JSON routinely omits or mis-attributes some (a false `incomplete`); a focused
-  single-criterion prompt is far more reliable. Costs N× the calls — cheap on a local
-  monitor. Compounds with `--ac-samples`.
-
-For calibrating a weak/local reviewer (not the default e2e pass), use
-the e2e flags
-`--ac-samples 3 --ac-repair-attempts 2 --ac-per-criterion` alongside a larger
-`--monitor-model`.
-
-## Calibration dashboard
-
-Track false-positive / false-negative rates over time across saved result files:
-
-```bash
-python benchmarks/calibration_dashboard.py
-python benchmarks/calibration_dashboard.py benchmarks/results/<run>.json
-```
-
-Reports decisive accuracy (passed/blocked), overall calibration including `incomplete`
-verdicts, and infra-error exclusions per run.
-
-The local-monitor probe (`local_monitor_probe.py`) was removed under ft-bc87301a:
-it drove the retired Python `devcouncil` package (including the removed
-OllamaProvider and AcceptanceTestCompiler classes), which no longer exists in this tree, so it could not
-run. Its recorded runs, `results/local_monitor_*.{json,md}`, stay and are still
-plotted; `git log -- benchmarks/local_monitor_probe.py` has the source.
-
-Output: a `results/<timestamp>.json` (raw per-run data, including the
-`acceptance_checks` settings used) and a printed Markdown summary table.
-
-## Methodology notes & honesty caveats
-
-- **Cheap planner, capable executor.** DevCouncil planning runs on a small model
-  (gemini-flash) to keep cost near-zero; execution uses the agent (Claude). The
-  brutal investigation showed *free* models break structured planning, so this
-  benchmark uses a cheap-but-capable planner by default. Run with
-  `--model <stronger>` to measure the ceiling.
-- **Stochasticity.** Coding agents are non-deterministic; use `--repeats` for
-  signal. A single run is illustrative, not conclusive.
-- **Small, self-contained tasks.** Tasks are single-module functions so the
-  ground truth is unambiguous and runs fast. This favors clarity over realism;
-  it does not measure large-codebase behavior.
-- **The hidden tests are the benchmark's bias.** They encode *one* reasonable
-  reading of each goal's full intent. They are intentionally strict about edge
-  cases a terse prompt omits — that strictness is the point, but it means the
-  absolute scores depend on how demanding the hidden suite is. Relative
-  arm-to-arm comparison is the trustworthy signal, not the absolute numbers.
-
-See `tasks.py` for the task suite and each task's hidden checks.
+> **Archived / Retired:** The legacy Python effectiveness CLI drivers
+> (`run_bench.py`, `tasks.py`, `analyze.py`, `_validate.py`,
+> `calibration_dashboard.py`) drove the retired Python `dev` CLI on 11 small
+> single-module tasks and have been **removed** from this repository. Do not
+> attempt to run the retired Python `dev` CLI. Historical result JSON/Markdown
+> records (`results/2026*.json`, `results/diag/`, `results/local_monitor_*.json`)
+> remain committed as archived provenance and are still rendered by
+> `benchmarks/plots/`. See git history (`git log -- benchmarks/run_bench.py`)
+> for the retired scripts.
 
 ## Plots of every recorded run
 
@@ -201,7 +94,14 @@ interleaved repeats, with a tick at the median and a whisker to the maximum.
 Score charts use the mean, as `analyze.py` does. Log axes are labelled. These
 runs were taken on a shared, loaded machine; read ratios, not absolutes.
 
-### Effectiveness: does the gated loop beat the raw agent?
+### PR Gate evaluation (`results/prgate/`)
+
+![PR Gate quality vs baselines](../docs/assets/benchmarks/prgate-quality.svg)
+![PR Gate false blocks and degraded rates](../docs/assets/benchmarks/prgate-false-blocks-degraded.svg)
+![PR Gate degraded verdicts by code](../docs/assets/benchmarks/prgate-degraded-codes.svg)
+![PR Gate per-PR latency comparison](../docs/assets/benchmarks/prgate-latency.svg)
+
+### Effectiveness (archived Python runs): does the gated loop beat the raw agent?
 
 ![Hidden-test score per run](../docs/assets/benchmarks/effectiveness-score.svg)
 
@@ -435,8 +335,8 @@ remain retired.
 The mapping engine's native gates use `verify.sh` and the kernel's own `--json`
 timings. The dated competitor comparison above adds a CLI wall-time recorder;
 the historical Python mapping harness described below remains retired. Where
-`run_bench.py` asks whether the gated loop produces better code, this section
-asks how long `devmap` takes and where the time goes.
+`prgate-eval` asks whether `devcouncil pr-gate` catches real defects without
+blocking clean PRs, this section asks how long `devmap` takes and where the time goes.
 
 A second of avoidable overhead on the map is paid hundreds of times a day —
 rebuilt by hooks, by the watcher, and by hand.

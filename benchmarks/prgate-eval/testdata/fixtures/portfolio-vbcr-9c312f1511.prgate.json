@@ -1,0 +1,333 @@
+{
+  "schema": "devcouncil.pr_gate/v1",
+  "outcome": "error",
+  "exit_code": 2,
+  "should_post": true,
+  "status_context": "devcouncil/pr-gate",
+  "status_state": "error",
+  "status_description": "devcouncil pr-gate: degraded (6 incomplete check(s))",
+  "mode": "enforce",
+  "base_sha": "64d9c6e940755c235be1854763c0a82cef251159",
+  "head_sha": "9c312f151105a5bc275c5e0b5f8e6f5981704988",
+  "merge_base_sha": "64d9c6e940755c235be1854763c0a82cef251159",
+  "error_code": "degraded",
+  "blast_completeness_tier": "tiered",
+  "full_suite_fallback": "none",
+  "summary": {
+    "changed_files": 5,
+    "blocking_findings": 0,
+    "advisory_findings": 2,
+    "hard_safety": 0,
+    "stub_allowed": 0,
+    "degraded": 6,
+    "notices": 16,
+    "sensitive_paths": 0,
+    "dependency_paths": 0,
+    "affected_tests": 3,
+    "mutating_seeds": 10,
+    "readonly_seeds": 3,
+    "unrecorded_sites": 8
+  },
+  "gates_run": [
+    "assert_free_test",
+    "devmap_diff_check",
+    "devmap_preview",
+    "devmap_shape_check",
+    "runner_hijack",
+    "secret_scan",
+    "skipped_test",
+    "structural_diagnostics",
+    "stub_detection",
+    "substance"
+  ],
+  "coverage": {
+    "measured": false,
+    "status": "not measured"
+  },
+  "blast": {
+    "available": true,
+    "complete": false,
+    "completeness_tier": "tiered",
+    "full_suite_fallback": "none",
+    "head_sha": "9c312f151105a5bc275c5e0b5f8e6f5981704988",
+    "changed_files_count": 5,
+    "seeds_count": 16,
+    "impacted_count": 2,
+    "affected_tests": [
+      "src/App.test.jsx",
+      "src/components/sections/__tests__/EcosystemMap.reducedMotion.test.jsx",
+      "src/components/sections/__tests__/EcosystemMap.test.jsx"
+    ],
+    "affected_subsystems": [
+      {
+        "subsystem": "config",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": "src",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 1,
+        "impacted": 2
+      },
+      {
+        "subsystem": "src/components/sections",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 13,
+        "impacted": 0
+      },
+      {
+        "subsystem": "src/components/sections/__tests__",
+        "layer": "core",
+        "changed_files": 2,
+        "seeds": 2,
+        "impacted": 0
+      }
+    ],
+    "affected_layers": [
+      "core"
+    ],
+    "unattributed_count": 13,
+    "degraded": [
+      {
+        "code": "blast_affected_tests_incomplete",
+        "message": "Affected-test walk stopped at limit; full-suite verification is required."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "src/components/sections/__tests__/EcosystemMap.reducedMotion.test.jsx",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_impact_incomplete",
+        "message": "Impact walk stopped at depth 3 (2 symbols reached); full-suite verification is required."
+      }
+    ],
+    "notices": [
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/components/sections/EcosystemMap.jsx",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/components/sections/EcosystemMap.jsx",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/components/sections/EcosystemMap.jsx",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/components/sections/EcosystemMap.jsx",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/components/sections/__tests__/EcosystemMap.test.jsx",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/components/sections/__tests__/EcosystemMap.test.jsx",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/components/sections/__tests__/EcosystemMap.test.jsx",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/components/sections/__tests__/EcosystemMap.test.jsx",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/components/sections/__tests__/EcosystemMap.test.jsx",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/components/sections/__tests__/EcosystemMap.test.jsx",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/components/sections/__tests__/EcosystemMap.test.jsx",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      }
+    ]
+  },
+  "breaking": {
+    "available": true,
+    "schema": "dc.breaking_check/v1",
+    "verdict": "pass",
+    "blocking_count": 0,
+    "advisory_count": 0,
+    "broken_callers_count": 0,
+    "transitive_broken_callers_count": 0,
+    "updated_callers_count": 0,
+    "route_mismatches_count": 0,
+    "file_cache_misses": 9
+  },
+  "diff_check": {
+    "available": true,
+    "complete": true,
+    "head_sha": "9c312f151105a5bc275c5e0b5f8e6f5981704988",
+    "files_checked": 3,
+    "findings_count": 0
+  },
+  "structural": {
+    "available": true,
+    "degraded": true,
+    "generation_id": 1,
+    "unwired_files": 0,
+    "dead_symbols": 0,
+    "stranded_clusters": 0,
+    "duplicate_groups": 0,
+    "structural_bloat": 1,
+    "degraded_codes": [
+      "structural_diagnostics_degraded"
+    ]
+  },
+  "findings": [
+    {
+      "id": "GAP--BLOATHOTSPOTconf-b26fc422b2",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "config/sitemap-lastmod.json",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTconf-b26fc422b2",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "config/sitemap-lastmod.json",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    }
+  ],
+  "stub_allowed": [],
+  "degraded": [
+    {
+      "code": "blast_affected_tests_incomplete",
+      "message": "Affected-test walk stopped at limit; full-suite verification is required."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "src/components/sections/__tests__/EcosystemMap.reducedMotion.test.jsx",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_impact_incomplete",
+      "message": "Impact walk stopped at depth 3 (2 symbols reached); full-suite verification is required."
+    },
+    {
+      "code": "diagnostics_dead_incomplete",
+      "message": "DevMap dead-symbol analysis was incomplete."
+    },
+    {
+      "code": "diagnostics_graph_intel_incomplete",
+      "message": "DevMap graph intelligence analysis was incomplete or truncated."
+    }
+  ],
+  "notices": [
+    {
+      "code": "access_mutating_seeds",
+      "message": "Advisory access provenance: 10 changed symbol seed(s) perform state mutations."
+    },
+    {
+      "code": "access_readonly_seeds",
+      "message": "Advisory access provenance: 3 changed symbol seed(s) had only read-only recorded accesses."
+    },
+    {
+      "code": "access_unrecorded_sites",
+      "message": "Advisory access provenance: 8 unrecorded access site(s) detected; treat unrecorded sites as unverified."
+    },
+    {
+      "code": "access_walk_truncated",
+      "message": "Advisory access provenance: 13 access walk(s) were truncated or bounded; mutation counts are a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/components/sections/EcosystemMap.jsx",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/components/sections/EcosystemMap.jsx",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/components/sections/EcosystemMap.jsx",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/components/sections/EcosystemMap.jsx",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/components/sections/__tests__/EcosystemMap.test.jsx",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/components/sections/__tests__/EcosystemMap.test.jsx",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/components/sections/__tests__/EcosystemMap.test.jsx",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/components/sections/__tests__/EcosystemMap.test.jsx",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/components/sections/__tests__/EcosystemMap.test.jsx",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/components/sections/__tests__/EcosystemMap.test.jsx",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/components/sections/__tests__/EcosystemMap.test.jsx",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "structural_diagnostics_degraded",
+      "message": "DevMap structural diagnostics degraded or incomplete."
+    }
+  ],
+  "sensitive_paths": [],
+  "dependency_paths": []
+}

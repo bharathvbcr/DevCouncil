@@ -570,3 +570,83 @@ func loadBuildCost(root string) (coldAB, teardownAB, editLatency, error) {
 	err := readJSON(filepath.Join(dir, "edit-latency/edit-latency.json"), &e)
 	return c, t, e, err
 }
+
+// ---- PR Gate evaluation (results/prgate/*/summary.json) ---------------------
+
+type prGateLatency struct {
+	Min    float64 `json:"min"`
+	Median float64 `json:"median"`
+	P95    float64 `json:"p95"`
+	Max    float64 `json:"max"`
+	Total  float64 `json:"total"`
+}
+
+type prGateArm struct {
+	Arm                        string        `json:"arm"`
+	Repeats                    int           `json:"repeats"`
+	TotalPRs                   int           `json:"total_prs"`
+	Precision                  float64       `json:"precision"`
+	Recall                     float64       `json:"recall"`
+	CIMissedRecall             float64       `json:"ci_missed_recall"`
+	F1                         float64       `json:"f1"`
+	FalsePositiveBlockRate     float64       `json:"false_positive_block_rate"`
+	DegradedRate               float64       `json:"degraded_rate"`
+	FalseBlockPlusDegradedRate float64       `json:"false_block_plus_degraded_rate"`
+	Latency                    prGateLatency `json:"latency_seconds"`
+	TotalCostUSD               float64       `json:"total_cost_usd"`
+}
+
+type prGateSpread struct {
+	Median float64 `json:"median"`
+	Min    float64 `json:"min"`
+	Max    float64 `json:"max"`
+	Spread float64 `json:"spread"`
+}
+
+// PRGateRun is one committed PR Gate benchmark summary loaded from results/prgate/*/summary.json.
+type PRGateRun struct {
+	RunID        string    `json:"run_id"`
+	CorpusSize   int       `json:"corpus_size"`
+	Repositories []string  `json:"repositories"`
+	PRGate       prGateArm `json:"pr_gate"`
+	CILinter     prGateArm `json:"ci_linter"`
+	VanillaLLM   prGateArm `json:"vanilla_llm"`
+	Stochastic   struct {
+		Repeats                int          `json:"repeats"`
+		Precision              prGateSpread `json:"precision"`
+		Recall                 prGateSpread `json:"recall"`
+		CIMissedRecall         prGateSpread `json:"ci_missed_recall"`
+		F1                     prGateSpread `json:"f1"`
+		FalsePositiveBlockRate prGateSpread `json:"false_positive_block_rate"`
+	} `json:"vanilla_llm_stochastic"`
+	DegradedBreakdown struct {
+		TotalDegradedPRs   int            `json:"total_degraded_prs"`
+		TotalErrorOutcomes int            `json:"total_error_outcomes"`
+		ByCode             map[string]int `json:"by_code"`
+		ByRepo             map[string]int `json:"by_repo"`
+		ByLanguage         map[string]int `json:"by_language"`
+	} `json:"degraded_breakdown"`
+	Falsification struct {
+		Status string `json:"status"`
+	} `json:"falsification"`
+}
+
+func loadPRGate(root string) ([]PRGateRun, error) {
+	paths, err := filepath.Glob(filepath.Join(root, "benchmarks/results/prgate/*/summary.json"))
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(paths)
+	var runs []PRGateRun
+	for _, p := range paths {
+		var r PRGateRun
+		if err := readJSON(p, &r); err != nil {
+			return nil, fmt.Errorf("%s: %w", p, err)
+		}
+		if r.RunID == "" {
+			r.RunID = filepath.Base(filepath.Dir(p))
+		}
+		runs = append(runs, r)
+	}
+	return runs, nil
+}

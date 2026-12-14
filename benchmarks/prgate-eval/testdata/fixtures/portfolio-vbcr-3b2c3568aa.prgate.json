@@ -1,0 +1,216 @@
+{
+  "schema": "devcouncil.pr_gate/v1",
+  "outcome": "error",
+  "exit_code": 2,
+  "should_post": true,
+  "status_context": "devcouncil/pr-gate",
+  "status_state": "error",
+  "status_description": "devcouncil pr-gate: degraded (5 incomplete check(s))",
+  "mode": "enforce",
+  "base_sha": "9c312f151105a5bc275c5e0b5f8e6f5981704988",
+  "head_sha": "3b2c3568aa6c810d650c270d7303d2c3298eb683",
+  "merge_base_sha": "9c312f151105a5bc275c5e0b5f8e6f5981704988",
+  "error_code": "degraded",
+  "blast_completeness_tier": "tiered",
+  "full_suite_fallback": "none",
+  "summary": {
+    "changed_files": 4,
+    "blocking_findings": 0,
+    "advisory_findings": 3,
+    "hard_safety": 0,
+    "stub_allowed": 0,
+    "degraded": 5,
+    "notices": 5,
+    "sensitive_paths": 0,
+    "dependency_paths": 0,
+    "affected_tests": 2,
+    "mutating_seeds": 15,
+    "readonly_seeds": 9,
+    "unrecorded_sites": 95
+  },
+  "gates_run": [
+    "assert_free_test",
+    "devmap_diff_check",
+    "devmap_shape_check",
+    "runner_hijack",
+    "secret_scan",
+    "skipped_test",
+    "structural_diagnostics",
+    "stub_detection",
+    "substance"
+  ],
+  "coverage": {
+    "measured": false,
+    "status": "not measured"
+  },
+  "blast": {
+    "available": true,
+    "complete": false,
+    "completeness_tier": "tiered",
+    "full_suite_fallback": "none",
+    "head_sha": "3b2c3568aa6c810d650c270d7303d2c3298eb683",
+    "changed_files_count": 4,
+    "seeds_count": 52,
+    "impacted_count": 0,
+    "affected_tests": [
+      "src/lib/__tests__/fixtures/ecosystemGeometry.js",
+      "src/lib/__tests__/routeEdges.test.js"
+    ],
+    "affected_subsystems": [
+      {
+        "subsystem": "src/lib",
+        "layer": "core",
+        "changed_files": 2,
+        "seeds": 40,
+        "impacted": 0
+      },
+      {
+        "subsystem": "src/lib/__tests__",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 6,
+        "impacted": 0
+      },
+      {
+        "subsystem": "src/lib/__tests__/fixtures",
+        "layer": "tests",
+        "changed_files": 1,
+        "seeds": 6,
+        "impacted": 0
+      }
+    ],
+    "affected_layers": [
+      "core",
+      "tests"
+    ],
+    "unattributed_count": 1,
+    "degraded": [
+      {
+        "code": "blast_affected_tests_incomplete",
+        "message": "Affected-test walk stopped at limit; full-suite verification is required."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "src/lib/CLAUDE.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_impact_incomplete",
+        "message": "Impact walk stopped at depth 3 (0 symbols reached); full-suite verification is required."
+      }
+    ],
+    "notices": []
+  },
+  "breaking": {
+    "available": true,
+    "schema": "dc.breaking_check/v1",
+    "verdict": "pass",
+    "blocking_count": 0,
+    "advisory_count": 0,
+    "broken_callers_count": 0,
+    "transitive_broken_callers_count": 0,
+    "updated_callers_count": 0,
+    "route_mismatches_count": 0,
+    "file_cache_misses": 5
+  },
+  "diff_check": {
+    "available": true,
+    "complete": true,
+    "head_sha": "3b2c3568aa6c810d650c270d7303d2c3298eb683",
+    "files_checked": 2,
+    "findings_count": 0
+  },
+  "structural": {
+    "available": true,
+    "degraded": true,
+    "generation_id": 2,
+    "unwired_files": 0,
+    "dead_symbols": 0,
+    "stranded_clusters": 0,
+    "duplicate_groups": 0,
+    "structural_bloat": 0,
+    "degraded_codes": [
+      "structural_diagnostics_degraded"
+    ]
+  },
+  "findings": [
+    {
+      "id": "GAP-PR-STUBDETECTION-a53f4c7880",
+      "gap_type": "stub_detected",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": true,
+      "path": "src/lib/__tests__/fixtures/ecosystemGeometry.js",
+      "line": 6,
+      "message": "Placeholder or stub implementation detected in added lines."
+    },
+    {
+      "id": "GAP-PR-STUBDETECTION-9a755451cd",
+      "gap_type": "stub_detected",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": true,
+      "path": "src/lib/routeEdges.js",
+      "line": 237,
+      "message": "Placeholder or stub implementation detected in added lines."
+    },
+    {
+      "id": "GAP-PR-STUBDETECTION-8f2f955896",
+      "gap_type": "stub_detected",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": true,
+      "path": "src/lib/routeEdges.js",
+      "line": 258,
+      "message": "Placeholder or stub implementation detected in added lines."
+    }
+  ],
+  "stub_allowed": [],
+  "degraded": [
+    {
+      "code": "blast_affected_tests_incomplete",
+      "message": "Affected-test walk stopped at limit; full-suite verification is required."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "src/lib/CLAUDE.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_impact_incomplete",
+      "message": "Impact walk stopped at depth 3 (0 symbols reached); full-suite verification is required."
+    },
+    {
+      "code": "diagnostics_dead_incomplete",
+      "message": "DevMap dead-symbol analysis was incomplete."
+    },
+    {
+      "code": "diagnostics_graph_intel_incomplete",
+      "message": "DevMap graph intelligence analysis was incomplete or truncated."
+    }
+  ],
+  "notices": [
+    {
+      "code": "access_mutating_seeds",
+      "message": "Advisory access provenance: 15 changed symbol seed(s) perform state mutations."
+    },
+    {
+      "code": "access_readonly_seeds",
+      "message": "Advisory access provenance: 9 changed symbol seed(s) had only read-only recorded accesses."
+    },
+    {
+      "code": "access_unrecorded_sites",
+      "message": "Advisory access provenance: 95 unrecorded access site(s) detected; treat unrecorded sites as unverified."
+    },
+    {
+      "code": "access_walk_truncated",
+      "message": "Advisory access provenance: 23 access walk(s) were truncated and 20 seed(s) omitted; mutation counts are a lower bound."
+    },
+    {
+      "code": "structural_diagnostics_degraded",
+      "message": "DevMap structural diagnostics degraded or incomplete."
+    }
+  ],
+  "sensitive_paths": [],
+  "dependency_paths": []
+}

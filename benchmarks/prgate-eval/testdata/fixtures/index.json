@@ -1,0 +1,326 @@
+[
+  {
+    "entry": {
+      "id": "devcouncil-0c214d6911",
+      "repo": "DevCouncil",
+      "repo_url": "https://github.com/bharathvbcr/DevCouncil",
+      "language": "go",
+      "base_sha": "44288a2b6c5c8bf4b6f0dc60c23d3ce52d92d675",
+      "head_sha": "0c214d6911b5430bbe9427675bdebdd25f8b8b4e",
+      "defect_label": "defective",
+      "defect_category": "post_merge_bug_fix",
+      "ci_pass_status": "passed",
+      "evidence_ref": "f8def808e814"
+    },
+    "prgate_json_file": "devcouncil-0c214d6911.prgate.json",
+    "expected_outcome": "failure",
+    "expected_exit_code": 1,
+    "expected_blocking": 12,
+    "expected_degraded": [
+      "blast_affected_tests_incomplete",
+      "blast_file_not_indexed",
+      "blast_impact_incomplete",
+      "diagnostics_clones_incomplete",
+      "diagnostics_dead_incomplete",
+      "diagnostics_graph_intel_incomplete",
+      "diff_check_route_scan_incomplete",
+      "sensitive_path_changed",
+      "shape_check_incomplete"
+    ]
+  },
+  {
+    "entry": {
+      "id": "devcouncil-3aabf6e152",
+      "repo": "DevCouncil",
+      "repo_url": "https://github.com/bharathvbcr/DevCouncil",
+      "language": "rust",
+      "base_sha": "61fa30f6fef7ae8f8a7361cafdc5bbcac6504bee",
+      "head_sha": "3aabf6e1527018710ec2ceba024e145145e7ed6a",
+      "defect_label": "defective",
+      "defect_category": "post_merge_bug_fix",
+      "ci_pass_status": "passed",
+      "evidence_ref": "a1686905306d"
+    },
+    "prgate_json_file": "devcouncil-3aabf6e152.prgate.json",
+    "expected_outcome": "failure",
+    "expected_exit_code": 1,
+    "expected_blocking": 19,
+    "expected_degraded": [
+      "blast_affected_tests_incomplete",
+      "blast_file_not_indexed",
+      "blast_impact_incomplete",
+      "diagnostics_clones_incomplete",
+      "diagnostics_dead_incomplete",
+      "diagnostics_graph_intel_incomplete",
+      "diff_check_route_scan_incomplete",
+      "shape_check_incomplete"
+    ]
+  },
+  {
+    "entry": {
+      "id": "devcouncil-4a5b81604c",
+      "repo": "DevCouncil",
+      "repo_url": "https://github.com/bharathvbcr/DevCouncil",
+      "language": "rust",
+      "base_sha": "3aabf6e1527018710ec2ceba024e145145e7ed6a",
+      "head_sha": "4a5b81604c17980b86f7ba6cdc3cb70220b67965",
+      "defect_label": "defective",
+      "defect_category": "post_merge_bug_fix",
+      "ci_pass_status": "passed",
+      "evidence_ref": "a1686905306d"
+    },
+    "prgate_json_file": "devcouncil-4a5b81604c.prgate.json",
+    "expected_outcome": "failure",
+    "expected_exit_code": 1,
+    "expected_blocking": 22,
+    "expected_degraded": [
+      "blast_affected_tests_incomplete",
+      "blast_impact_incomplete",
+      "diagnostics_clones_incomplete",
+      "diagnostics_dead_incomplete",
+      "diagnostics_graph_intel_incomplete",
+      "diff_check_route_scan_incomplete",
+      "shape_check_incomplete"
+    ]
+  },
+  {
+    "entry": {
+      "id": "devcouncil-93a8f61b7d",
+      "repo": "DevCouncil",
+      "repo_url": "https://github.com/bharathvbcr/DevCouncil",
+      "language": "rust",
+      "base_sha": "4a5b81604c17980b86f7ba6cdc3cb70220b67965",
+      "head_sha": "93a8f61b7d7b67b4c380272fe32843c75ecb97ac",
+      "defect_label": "defective",
+      "defect_category": "post_merge_bug_fix",
+      "ci_pass_status": "passed",
+      "evidence_ref": "a1686905306d"
+    },
+    "prgate_json_file": "devcouncil-93a8f61b7d.prgate.json",
+    "expected_outcome": "failure",
+    "expected_exit_code": 1,
+    "expected_blocking": 38,
+    "expected_degraded": [
+      "blast_affected_tests_incomplete",
+      "blast_file_not_indexed",
+      "blast_impact_incomplete",
+      "diagnostics_clones_incomplete",
+      "diagnostics_dead_incomplete",
+      "diagnostics_graph_intel_incomplete",
+      "diff_check_route_scan_incomplete",
+      "shape_check_incomplete"
+    ]
+  },
+  {
+    "entry": {
+      "id": "gitpulse-3f54652a2a",
+      "repo": "GitPulse",
+      "repo_url": "https://github.com/bharathvbcr/GitPulse",
+      "language": "typescript",
+      "base_sha": "5ce1166efb4de3daa7d0bf8d193c91d7d4b4e6f7",
+      "head_sha": "3f54652a2ad8e2dd21e3c2df1e8e4a15c7910af8",
+      "defect_label": "defective",
+      "defect_category": "post_merge_bug_fix",
+      "ci_pass_status": "passed",
+      "evidence_ref": "bb1fd990172e"
+    },
+    "prgate_json_file": "gitpulse-3f54652a2a.prgate.json",
+    "expected_outcome": "failure",
+    "expected_exit_code": 1,
+    "expected_blocking": 15,
+    "expected_degraded": [
+      "blast_affected_tests_incomplete",
+      "blast_file_not_indexed",
+      "blast_impact_incomplete",
+      "diagnostics_clones_incomplete",
+      "diagnostics_dead_incomplete",
+      "diagnostics_graph_intel_incomplete",
+      "diff_check_route_scan_incomplete",
+      "shape_check_incomplete",
+      "stub_ast_degraded"
+    ]
+  },
+  {
+    "entry": {
+      "id": "gitpulse-12d554abfd",
+      "repo": "GitPulse",
+      "repo_url": "https://github.com/bharathvbcr/GitPulse",
+      "language": "rust",
+      "base_sha": "3f54652a2ad8e2dd21e3c2df1e8e4a15c7910af8",
+      "head_sha": "12d554abfdeb2ad85ec2d6fe36557bf6a669d8d2",
+      "defect_label": "defective",
+      "defect_category": "ci_regression",
+      "ci_pass_status": "failed",
+      "evidence_ref": "1b938f7e952f"
+    },
+    "prgate_json_file": "gitpulse-12d554abfd.prgate.json",
+    "expected_outcome": "failure",
+    "expected_exit_code": 1,
+    "expected_blocking": 5,
+    "expected_degraded": [
+      "blast_affected_tests_incomplete",
+      "blast_file_not_indexed",
+      "blast_impact_incomplete",
+      "diagnostics_clones_incomplete",
+      "diagnostics_dead_incomplete",
+      "diagnostics_graph_intel_incomplete",
+      "diff_check_route_scan_incomplete",
+      "shape_check_incomplete"
+    ]
+  },
+  {
+    "entry": {
+      "id": "gitpulse-bb1fd99017",
+      "repo": "GitPulse",
+      "repo_url": "https://github.com/bharathvbcr/GitPulse",
+      "language": "typescript",
+      "base_sha": "c712650f6a2239c5c7aa8524e658f9e0ae8a01df",
+      "head_sha": "bb1fd990172ec54abb1c955e72e7c22cd8e2f01f",
+      "defect_label": "defective",
+      "defect_category": "post_merge_bug_fix",
+      "ci_pass_status": "passed",
+      "evidence_ref": "950ef8b77208"
+    },
+    "prgate_json_file": "gitpulse-bb1fd99017.prgate.json",
+    "expected_outcome": "error",
+    "expected_exit_code": 2,
+    "expected_blocking": 0,
+    "expected_degraded": [
+      "blast_affected_tests_incomplete",
+      "blast_impact_incomplete",
+      "diagnostics_dead_incomplete",
+      "diagnostics_graph_intel_incomplete",
+      "diff_check_route_scan_incomplete",
+      "shape_check_incomplete"
+    ]
+  },
+  {
+    "entry": {
+      "id": "gitpulse-1b938f7e95",
+      "repo": "GitPulse",
+      "repo_url": "https://github.com/bharathvbcr/GitPulse",
+      "language": "rust",
+      "base_sha": "bb1fd990172ec54abb1c955e72e7c22cd8e2f01f",
+      "head_sha": "1b938f7e952f034d5027155e46b550cedd6f6c72",
+      "defect_label": "defective",
+      "defect_category": "post_merge_bug_fix",
+      "ci_pass_status": "passed",
+      "evidence_ref": "950ef8b77208"
+    },
+    "prgate_json_file": "gitpulse-1b938f7e95.prgate.json",
+    "expected_outcome": "failure",
+    "expected_exit_code": 1,
+    "expected_blocking": 2,
+    "expected_degraded": [
+      "blast_affected_tests_incomplete",
+      "blast_file_not_indexed",
+      "blast_impact_incomplete",
+      "diagnostics_clones_incomplete",
+      "diagnostics_dead_incomplete",
+      "diagnostics_graph_intel_incomplete",
+      "diff_check_route_scan_incomplete",
+      "shape_check_incomplete"
+    ]
+  },
+  {
+    "entry": {
+      "id": "portfolio-vbcr-9c312f1511",
+      "repo": "Portfolio-VBCR",
+      "repo_url": "https://github.com/bharathvbcr/Portfolio-VBCR",
+      "language": "javascript",
+      "base_sha": "64d9c6e940755c235be1854763c0a82cef251159",
+      "head_sha": "9c312f151105a5bc275c5e0b5f8e6f5981704988",
+      "defect_label": "defective",
+      "defect_category": "post_merge_bug_fix",
+      "ci_pass_status": "passed",
+      "evidence_ref": "36a012edd5e1"
+    },
+    "prgate_json_file": "portfolio-vbcr-9c312f1511.prgate.json",
+    "expected_outcome": "error",
+    "expected_exit_code": 2,
+    "expected_blocking": 0,
+    "expected_degraded": [
+      "blast_affected_tests_incomplete",
+      "blast_file_not_indexed",
+      "blast_impact_incomplete",
+      "diagnostics_dead_incomplete",
+      "diagnostics_graph_intel_incomplete"
+    ]
+  },
+  {
+    "entry": {
+      "id": "portfolio-vbcr-3b2c3568aa",
+      "repo": "Portfolio-VBCR",
+      "repo_url": "https://github.com/bharathvbcr/Portfolio-VBCR",
+      "language": "javascript",
+      "base_sha": "9c312f151105a5bc275c5e0b5f8e6f5981704988",
+      "head_sha": "3b2c3568aa6c810d650c270d7303d2c3298eb683",
+      "defect_label": "defective",
+      "defect_category": "post_merge_bug_fix",
+      "ci_pass_status": "passed",
+      "evidence_ref": "6f8904901d19"
+    },
+    "prgate_json_file": "portfolio-vbcr-3b2c3568aa.prgate.json",
+    "expected_outcome": "error",
+    "expected_exit_code": 2,
+    "expected_blocking": 0,
+    "expected_degraded": [
+      "blast_affected_tests_incomplete",
+      "blast_file_not_indexed",
+      "blast_impact_incomplete",
+      "diagnostics_dead_incomplete",
+      "diagnostics_graph_intel_incomplete"
+    ]
+  },
+  {
+    "entry": {
+      "id": "portfolio-vbcr-2375bd8bac",
+      "repo": "Portfolio-VBCR",
+      "repo_url": "https://github.com/bharathvbcr/Portfolio-VBCR",
+      "language": "javascript",
+      "base_sha": "cfb81defaea0359ef9cff57f0aef45d042735781",
+      "head_sha": "2375bd8bac81539fdb04e5073de7677247ecaaf1",
+      "defect_label": "defective",
+      "defect_category": "post_merge_bug_fix",
+      "ci_pass_status": "passed",
+      "evidence_ref": "b3c4e8e63d90"
+    },
+    "prgate_json_file": "portfolio-vbcr-2375bd8bac.prgate.json",
+    "expected_outcome": "error",
+    "expected_exit_code": 2,
+    "expected_blocking": 0,
+    "expected_degraded": [
+      "blast_affected_tests_incomplete",
+      "blast_impact_incomplete",
+      "diagnostics_dead_incomplete",
+      "diagnostics_dead_truncated",
+      "diagnostics_graph_intel_incomplete"
+    ]
+  },
+  {
+    "entry": {
+      "id": "portfolio-vbcr-51dc4b80a8",
+      "repo": "Portfolio-VBCR",
+      "repo_url": "https://github.com/bharathvbcr/Portfolio-VBCR",
+      "language": "javascript",
+      "base_sha": "ed68371ef616f1574f06de134931af30141c810b",
+      "head_sha": "51dc4b80a8649f3d369a1a49f4523bbaa3674c08",
+      "defect_label": "defective",
+      "defect_category": "post_merge_bug_fix",
+      "ci_pass_status": "passed",
+      "evidence_ref": "b3c4e8e63d90"
+    },
+    "prgate_json_file": "portfolio-vbcr-51dc4b80a8.prgate.json",
+    "expected_outcome": "error",
+    "expected_exit_code": 2,
+    "expected_blocking": 0,
+    "expected_degraded": [
+      "blast_affected_tests_incomplete",
+      "blast_file_not_indexed",
+      "blast_impact_incomplete",
+      "diagnostics_dead_incomplete",
+      "diagnostics_dead_truncated",
+      "diagnostics_graph_intel_incomplete"
+    ]
+  }
+]

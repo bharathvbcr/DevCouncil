@@ -1,0 +1,1205 @@
+{
+  "schema": "devcouncil.pr_gate/v1",
+  "outcome": "failure",
+  "exit_code": 1,
+  "should_post": true,
+  "status_context": "devcouncil/pr-gate",
+  "status_state": "failure",
+  "status_description": "devcouncil pr-gate: 38 blocking finding(s), 8 degraded",
+  "mode": "enforce",
+  "base_sha": "4a5b81604c17980b86f7ba6cdc3cb70220b67965",
+  "head_sha": "93a8f61b7d7b67b4c380272fe32843c75ecb97ac",
+  "merge_base_sha": "4a5b81604c17980b86f7ba6cdc3cb70220b67965",
+  "blast_completeness_tier": "tiered",
+  "full_suite_fallback": "none",
+  "summary": {
+    "changed_files": 14,
+    "blocking_findings": 38,
+    "advisory_findings": 34,
+    "hard_safety": 0,
+    "stub_allowed": 0,
+    "degraded": 8,
+    "notices": 11,
+    "sensitive_paths": 0,
+    "dependency_paths": 0,
+    "affected_tests": 221,
+    "breaking_blocking": 1,
+    "breaking_broken_callers": 2,
+    "breaking_updated_callers": 2,
+    "mutating_seeds": 1,
+    "readonly_seeds": 11,
+    "unrecorded_sites": 52
+  },
+  "gates_run": [
+    "assert_free_test",
+    "devmap_diff_check",
+    "devmap_preview",
+    "devmap_shape_check",
+    "runner_hijack",
+    "secret_scan",
+    "skipped_test",
+    "structural_diagnostics",
+    "stub_detection",
+    "substance"
+  ],
+  "coverage": {
+    "measured": false,
+    "status": "not measured"
+  },
+  "blast": {
+    "available": true,
+    "complete": false,
+    "completeness_tier": "tiered",
+    "full_suite_fallback": "none",
+    "head_sha": "93a8f61b7d7b67b4c380272fe32843c75ecb97ac",
+    "changed_files_count": 14,
+    "seeds_count": 55,
+    "impacted_count": 94,
+    "affected_tests": [
+      "rust/devmap-cli/src/hook.rs",
+      "rust/devmap-cli/tests/a_budget_refused_file_is_re_extracted_by_the_next_build.rs",
+      "rust/devmap-cli/tests/a_held_delta_writer_lock_holds_off_sync_delta.rs",
+      "rust/devmap-cli/tests/a_resolution_budget_degrades_and_is_named.rs",
+      "rust/devmap-cli/tests/a_v94_python_extraction_is_not_served_after_the_bump.rs",
+      "rust/devmap-cli/tests/a_v96_swift_extraction_is_not_served_after_the_bump.rs",
+      "rust/devmap-cli/tests/a_v97_extraction_is_not_served_after_the_bump.rs",
+      "rust/devmap-cli/tests/a_v98_extraction_is_not_served_after_the_bump.rs",
+      "rust/devmap-cli/tests/an_ignore_file_binds_the_daemon.rs",
+      "rust/devmap-cli/tests/attack_build_cancel.rs",
+      "rust/devmap-cli/tests/budget_refusal_attack.rs",
+      "rust/devmap-cli/tests/build_ms_is_the_locked_build.rs",
+      "rust/devmap-cli/tests/crash_consistency.rs",
+      "rust/devmap-cli/tests/daemon_envelope_freshness_cycles.rs",
+      "rust/devmap-cli/tests/dependencies_attack.rs",
+      "rust/devmap-cli/tests/doctor_reports_edge_confidence.rs",
+      "rust/devmap-cli/tests/failure_class_gates.rs",
+      "rust/devmap-cli/tests/global_excludes_bind_the_daemon.rs",
+      "rust/devmap-cli/tests/it.rs",
+      "rust/devmap-cli/tests/kernel_defects.rs",
+      "rust/devmap-cli/tests/over_limit_daemon_agrees_with_build.rs",
+      "rust/devmap-cli/tests/refusal_freshness_parity_attack.rs",
+      "rust/devmap-cli/tests/status_names_budget_refused_files.rs",
+      "rust/devmap-cli/tests/status_names_what_it_could_not_read.rs",
+      "rust/devmap-cli/tests/status_reason_parity.rs",
+      "rust/devmap-cli/tests/support_ignored/mod.rs",
+      "rust/devmap-cli/tests/test_findings_suite.rs",
+      "rust/devmap-cli/tests/test_generation_retention.rs",
+      "rust/devmap-cli/tests/test_hardening.rs",
+      "rust/devmap-cli/tests/test_preview.rs",
+      "rust/devmap-cli/tests/test_process_recovery.rs",
+      "rust/devmap-cli/tests/test_query.rs",
+      "rust/devmap-cli/tests/test_scholarlm_findings.rs",
+      "rust/devmap-cli/tests/test_socket_path.rs",
+      "rust/devmap-cli/tests/test_store.rs",
+      "rust/devmap-cli/tests/test_stress.rs",
+      "rust/devmap-cli/tests/test_workspace.rs",
+      "rust/devmap-cli/tests/unchanged_skip.rs",
+      "rust/devmap-query/src/engine/tests/attribution_disclosure_tests.rs",
+      "rust/devmap-query/src/engine/tests/charged_scope_pairing.rs",
+      "rust/devmap-query/src/engine/tests/composition_cancellation_tests.rs",
+      "rust/devmap-query/src/engine/tests/corpus_read_cancellation_tests.rs",
+      "rust/devmap-query/src/engine/tests/indexed_start_equivalence_tests.rs",
+      "rust/devmap-query/src/engine/tests/pruned_generation_namesake.rs",
+      "rust/devmap-query/src/engine/tests/pruned_keyword_page.rs",
+      "rust/devmap-query/src/engine/tests/radius_key_bounds.rs",
+      "rust/devmap-query/src/engine/tests/search_bounds_tests.rs",
+      "rust/devmap-query/src/engine/tests/span_line_range_tests.rs",
+      "rust/devmap-query/src/engine/tests/tests.rs",
+      "rust/devmap-query/src/freshness.rs",
+      "rust/devmap-query/src/stacked.rs",
+      "rust/devmap-query/src/stat_memo.rs",
+      "rust/devmap-query/tests/a_bare_ruby_send_has_a_caller.rs",
+      "rust/devmap-query/tests/a_call_blind_target_is_unavailable_not_empty.rs",
+      "rust/devmap-query/tests/a_charged_hole_is_named_by_search.rs",
+      "rust/devmap-query/tests/a_cold_query_pays_for_its_answer_not_the_generation.rs",
+      "rust/devmap-query/tests/a_delete_this_list_reads_for_its_answer.rs",
+      "rust/devmap-query/tests/a_donor_is_checked_without_grammars.rs",
+      "rust/devmap-query/tests/a_dotted_query_can_name_a_symbol.rs",
+      "rust/devmap-query/tests/a_fan_out_pays_for_its_index_once_per_direction.rs",
+      "rust/devmap-query/tests/a_kernel_is_reached_from_its_host_by_name.rs",
+      "rust/devmap-query/tests/a_nan_floor_is_refused.rs",
+      "rust/devmap-query/tests/a_query_only_build_can_call_a_store_current.rs",
+      "rust/devmap-query/tests/a_refusal_carries_the_freshness_the_store_reports.rs",
+      "rust/devmap-query/tests/a_rendered_component_has_a_caller.rs",
+      "rust/devmap-query/tests/a_traversal_over_a_hole_says_so.rs",
+      "rust/devmap-query/tests/a_walk_names_only_the_gaps_it_touches.rs",
+      "rust/devmap-query/tests/a_wrapped_callback_is_a_function.rs",
+      "rust/devmap-query/tests/affected_counts_inline_tests.rs",
+      "rust/devmap-query/tests/ambiguous_impact_seeds.rs",
+      "rust/devmap-query/tests/answers_agree_with_each_other.rs",
+      "rust/devmap-query/tests/ask_evidence.rs",
+      "rust/devmap-query/tests/ask_ranking.rs",
+      "rust/devmap-query/tests/ask_scope.rs",
+      "rust/devmap-query/tests/attack2_exit_close.rs",
+      "rust/devmap-query/tests/attack3_verdict_pin.rs",
+      "rust/devmap-query/tests/coupling_spans_inheritance.rs",
+      "rust/devmap-query/tests/dead_clusters_reach_a_query.rs",
+      "rust/devmap-query/tests/dependencies_are_outbound.rs",
+      "rust/devmap-query/tests/dependencies_attack.rs",
+      "rust/devmap-query/tests/dependencies_close_attack.rs",
+      "rust/devmap-query/tests/documentation_visibility.rs",
+      "rust/devmap-query/tests/dynamic_references_clear_unwired.rs",
+      "rust/devmap-query/tests/edge_index_under_writes.rs",
+      "rust/devmap-query/tests/every_emitted_field_says_whether_it_ran.rs",
+      "rust/devmap-query/tests/every_store_answer_leaves_with_the_stores_verdict.rs",
+      "rust/devmap-query/tests/explore_and_affected.rs",
+      "rust/devmap-query/tests/git_is_bounded_on_the_artifact_path.rs",
+      "rust/devmap-query/tests/graph_intel_is_emitted.rs",
+      "rust/devmap-query/tests/impact_layers_come_from_the_kernel.rs",
+      "rust/devmap-query/tests/impact_names_its_unresolved_callers.rs",
+      "rust/devmap-query/tests/incomplete_answers_say_so.rs",
+      "rust/devmap-query/tests/it.rs",
+      "rust/devmap-query/tests/literal_sites.rs",
+      "rust/devmap-query/tests/name_query_filters.rs",
+      "rust/devmap-query/tests/neighbors_adversarial.rs",
+      "rust/devmap-query/tests/neighbors_composition.rs",
+      "rust/devmap-query/tests/paired_reads_are_one_generation.rs",
+      "rust/devmap-query/tests/persisted_engine_answers.rs",
+      "rust/devmap-query/tests/preview_containment.rs",
+      "rust/devmap-query/tests/preview_unreadable_file.rs",
+      "rust/devmap-query/tests/query_cancellation.rs",
+      "rust/devmap-query/tests/query_work_is_bounded_by_the_answer.rs",
+      "rust/devmap-query/tests/refusal_cost_probe.rs",
+      "rust/devmap-query/tests/refusal_freshness_attack.rs",
+      "rust/devmap-query/tests/repository_git_config.rs",
+      "rust/devmap-query/tests/retired_python_claims_have_kernel_tests.rs",
+      "rust/devmap-query/tests/routes_under_hostile_input.rs",
+      "rust/devmap-query/tests/rung_filter.rs",
+      "rust/devmap-query/tests/search_counts_under_concurrent_writes.rs",
+      "rust/devmap-query/tests/search_hostile_queries.rs",
+      "rust/devmap-query/tests/search_partial_attack.rs",
+      "rust/devmap-query/tests/search_partial_close_attack.rs",
+      "rust/devmap-query/tests/search_ranks_before_paging.rs",
+      "rust/devmap-query/tests/search_zero_is_not_absence.rs",
+      "rust/devmap-query/tests/secret_paths_are_withheld.rs",
+      "rust/devmap-query/tests/skeleton_envelopes.rs",
+      "rust/devmap-query/tests/snapshot_budget.rs",
+      "rust/devmap-query/tests/source_read_security.rs",
+      "rust/devmap-query/tests/stacked_cstyle_family_split.rs",
+      "rust/devmap-query/tests/stat_memo_spawns_are_test_only.rs",
+      "rust/devmap-query/tests/stored_edge_resolution_is_read_not_guessed.rs",
+      "rust/devmap-query/tests/stored_edges_keep_the_confidence_their_evidence_earned.rs",
+      "rust/devmap-query/tests/subsystem_handoff_paths_are_computed.rs",
+      "rust/devmap-query/tests/subsystem_neighbours_are_computed.rs",
+      "rust/devmap-query/tests/subsystem_roles_and_file_kinds_are_computed.rs",
+      "rust/devmap-query/tests/the_core_graph_is_the_artifacts_nodes_and_edges.rs",
+      "rust/devmap-query/tests/the_freshness_inventory_counts_only_what_discovery_can_index.rs",
+      "rust/devmap-query/tests/the_repository_inventory_bounds_are_honest.rs",
+      "rust/devmap-query/tests/workspace_search_totals.rs",
+      "rust/devmap-serve/src/blast_cancel_tests.rs",
+      "rust/devmap-serve/src/daemon.rs",
+      "rust/devmap-serve/src/protocol.rs",
+      "rust/devmap-serve/tests/attack2_daemon_verdict_on_every_part.rs",
+      "rust/devmap-serve/tests/daemon_binary_retirement.rs",
+      "rust/devmap-serve/tests/daemon_discovery_refusals.rs",
+      "rust/devmap-serve/tests/daemon_drain_races.rs",
+      "rust/devmap-serve/tests/daemon_resolver_epoch.rs",
+      "rust/devmap-serve/tests/dependencies_attack.rs",
+      "rust/devmap-serve/tests/dependencies_close_attack.rs",
+      "rust/devmap-serve/tests/discovery_refusal_inventory.rs",
+      "rust/devmap-serve/tests/drain_kernel_defects.rs",
+      "rust/devmap-serve/tests/ipc_fuzz.rs",
+      "rust/devmap-serve/tests/ipc_write_security.rs",
+      "rust/devmap-serve/tests/mcp_adversarial.rs",
+      "rust/devmap-serve/tests/mcp_binary_retirement.rs",
+      "rust/devmap-serve/tests/mcp_concurrency.rs",
+      "rust/devmap-serve/tests/mcp_corrupt_handle.rs",
+      "rust/devmap-serve/tests/mcp_fuzz_and_bounds.rs",
+      "rust/devmap-serve/tests/mcp_http_modern.rs",
+      "rust/devmap-serve/tests/mcp_lane_damage.rs",
+      "rust/devmap-serve/tests/mcp_protocol.rs",
+      "rust/devmap-serve/tests/mcp_repo_scope.rs",
+      "rust/devmap-serve/tests/mcp_revision_injection.rs",
+      "rust/devmap-serve/tests/mcp_spec_conformance.rs",
+      "rust/devmap-serve/tests/one_symlink_rule_end_to_end.rs",
+      "rust/devmap-serve/tests/phase1_freshness_reach.rs",
+      "rust/devmap-serve/tests/serve_stress.rs",
+      "rust/devmap-serve/tests/support/mod.rs",
+      "rust/devmap-store/src/db/generation.rs",
+      "rust/devmap-store/src/db/tests/agentic_queue_regressions.rs",
+      "rust/devmap-store/src/db/tests/attack2_persist_serialize_tests.rs",
+      "rust/devmap-store/src/db/tests/bounded_claim_tests.rs",
+      "rust/devmap-store/src/db/tests/carry_forward_tests.rs",
+      "rust/devmap-store/src/db/tests/connection_tests.rs",
+      "rust/devmap-store/src/db/tests/delta_bucket_tests.rs",
+      "rust/devmap-store/src/db/tests/git_head_tests.rs",
+      "rust/devmap-store/src/db/tests/hostile_store_tests.rs",
+      "rust/devmap-store/src/db/tests/ledger_read_plan_tests.rs",
+      "rust/devmap-store/src/db/tests/payload_serialization_tests.rs",
+      "rust/devmap-store/src/db/tests/sidecar_link_tests.rs",
+      "rust/devmap-store/src/db/tests/symbol_identity_tests.rs",
+      "rust/devmap-store/src/seed.rs",
+      "rust/devmap-store/tests/a_budget_refusal_is_not_reused_from_a_generation.rs",
+      "rust/devmap-store/tests/a_corrupt_analysis_is_not_an_absent_one.rs",
+      "rust/devmap-store/tests/a_damaged_full_text_index_is_named.rs",
+      "rust/devmap-store/tests/a_differential_write_trusts_what_it_read.rs",
+      "rust/devmap-store/tests/a_recovered_file_replaces_its_stored_budget_refusal.rs",
+      "rust/devmap-store/tests/a_second_open_keeps_the_first_connections_locks.rs",
+      "rust/devmap-store/tests/a_shared_payload_row_does_not_misreport_a_generation.rs",
+      "rust/devmap-store/tests/a_store_created_beside_foreign_sidecars_removes_them.rs",
+      "rust/devmap-store/tests/adversarial_storage_batching_stress.rs",
+      "rust/devmap-store/tests/adversarial_store.rs",
+      "rust/devmap-store/tests/adversarial_store_without_grammars.rs",
+      "rust/devmap-store/tests/atk_s_r4_staged_lock.rs",
+      "rust/devmap-store/tests/attack_build_cancel.rs",
+      "rust/devmap-store/tests/attack_v29_zstd.rs",
+      "rust/devmap-store/tests/b_series_schema_cost_properties.rs",
+      "rust/devmap-store/tests/coverage_gap_inventory.rs",
+      "rust/devmap-store/tests/creation_sweep_holds_the_writer_lock.rs",
+      "rust/devmap-store/tests/digest_scoped_delta.rs",
+      "rust/devmap-store/tests/embedded_reader.rs",
+      "rust/devmap-store/tests/full_text_damage_open.rs",
+      "rust/devmap-store/tests/git_head_validates.rs",
+      "rust/devmap-store/tests/head_stamp.rs",
+      "rust/devmap-store/tests/head_stamp_without_grammars.rs",
+      "rust/devmap-store/tests/kernel_defects.rs",
+      "rust/devmap-store/tests/kernel_defects_from_source.rs",
+      "rust/devmap-store/tests/ledger_write.rs",
+      "rust/devmap-store/tests/managed_write_security.rs",
+      "rust/devmap-store/tests/migration_ladder.rs",
+      "rust/devmap-store/tests/one_schema_no_shadow_tables.rs",
+      "rust/devmap-store/tests/one_symlink_rule.rs",
+      "rust/devmap-store/tests/page_size_and_index_contracts.rs",
+      "rust/devmap-store/tests/read_only_store.rs",
+      "rust/devmap-store/tests/reader_floor.rs",
+      "rust/devmap-store/tests/reader_memory.rs",
+      "rust/devmap-store/tests/resolver_epoch_attack.rs",
+      "rust/devmap-store/tests/resolver_epoch_stamp.rs",
+      "rust/devmap-store/tests/retention_churn.rs",
+      "rust/devmap-store/tests/store_hardening.rs",
+      "rust/devmap-store/tests/store_hardening_without_grammars.rs",
+      "rust/devmap-store/tests/strict_csr_sidecar.rs",
+      "rust/devmap-store/tests/symbols_for_file.rs",
+      "rust/devmap-store/tests/test_fault_injection.rs",
+      "rust/devmap-store/tests/v28_payload_scoped_rows.rs",
+      "rust/devmap-store/tests/v29_compressed_extractions.rs",
+      "rust/devmap-store/tests/v29_size_and_hot_path.rs",
+      "rust/devmap-store/tests/validity_ranges.rs",
+      "rust/devmap-store/tests/write_breakdown.rs",
+      "rust/devmap-store/tests/write_breakdown_without_grammars.rs"
+    ],
+    "affected_subsystems": [
+      {
+        "subsystem": "rust/devmap-cli/src",
+        "layer": "cli",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 34
+      },
+      {
+        "subsystem": "rust/devmap-cli/src/commands",
+        "layer": "cli",
+        "changed_files": 4,
+        "seeds": 5,
+        "impacted": 10
+      },
+      {
+        "subsystem": "rust/devmap-cli/tests",
+        "layer": "tests",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 11
+      },
+      {
+        "subsystem": "rust/devmap-cli/tests/support_ignored",
+        "layer": "tests",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 1
+      },
+      {
+        "subsystem": "rust/devmap-query/src",
+        "layer": "analysis",
+        "changed_files": 2,
+        "seeds": 2,
+        "impacted": 15
+      },
+      {
+        "subsystem": "rust/devmap-query/src/engine",
+        "layer": "analysis",
+        "changed_files": 1,
+        "seeds": 4,
+        "impacted": 2
+      },
+      {
+        "subsystem": "rust/devmap-query/src/engine/tests",
+        "layer": "tests",
+        "changed_files": 1,
+        "seeds": 8,
+        "impacted": 0
+      },
+      {
+        "subsystem": "rust/devmap-query/tests",
+        "layer": "tests",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 1
+      },
+      {
+        "subsystem": "rust/devmap-serve/src",
+        "layer": "analysis",
+        "changed_files": 2,
+        "seeds": 17,
+        "impacted": 18
+      },
+      {
+        "subsystem": "rust/devmap-store/src",
+        "layer": "storage",
+        "changed_files": 2,
+        "seeds": 6,
+        "impacted": 0
+      },
+      {
+        "subsystem": "rust/devmap-store/src/db",
+        "layer": "storage",
+        "changed_files": 2,
+        "seeds": 13,
+        "impacted": 2
+      }
+    ],
+    "affected_layers": [
+      "analysis",
+      "cli",
+      "storage",
+      "tests"
+    ],
+    "unattributed_count": 7,
+    "degraded": [
+      {
+        "code": "blast_affected_tests_incomplete",
+        "message": "Affected-test walk stopped at limit; full-suite verification is required."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "rust/devmap-store/src/lib.rs",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_impact_incomplete",
+        "message": "Impact walk stopped at depth 3 (94 symbols reached); full-suite verification is required."
+      }
+    ],
+    "notices": [
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "rust/devmap-query/src/engine.rs",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "rust/devmap-serve/src/protocol.rs",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "rust/devmap-serve/src/protocol.rs",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "rust/devmap-serve/src/protocol.rs",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "rust/devmap-serve/src/protocol.rs",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "rust/devmap-serve/src/protocol.rs",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      }
+    ]
+  },
+  "breaking": {
+    "available": true,
+    "schema": "dc.breaking_check/v1",
+    "verdict": "blocking",
+    "blocking_count": 1,
+    "advisory_count": 0,
+    "broken_callers_count": 0,
+    "transitive_broken_callers_count": 2,
+    "updated_callers_count": 2,
+    "route_mismatches_count": 0,
+    "file_cache_hits": 3,
+    "file_cache_misses": 24
+  },
+  "diff_check": {
+    "available": true,
+    "complete": false,
+    "head_sha": "93a8f61b7d7b67b4c380272fe32843c75ecb97ac",
+    "files_checked": 14,
+    "findings_count": 5
+  },
+  "structural": {
+    "available": true,
+    "degraded": true,
+    "generation_id": 4,
+    "unwired_files": 0,
+    "dead_symbols": 0,
+    "stranded_clusters": 0,
+    "duplicate_groups": 3,
+    "structural_bloat": 10,
+    "degraded_codes": [
+      "structural_diagnostics_degraded"
+    ]
+  },
+  "findings": [
+    {
+      "id": "GAP--DEADrustdevmapse-c9da727b8b",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/daemon.rs",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapse-fba999c2a5",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/daemon.rs",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapse-10478e27bb",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/daemon.rs",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapst-c1c68179b1",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db.rs",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapst-de735dcabb",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db.rs",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapst-13172c3b19",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db.rs",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapst-26210b85f6",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db.rs",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapst-a2b7559bdd",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db.rs",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapst-a92fbb231f",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/generation.rs",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapcl-06c5713304",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-cli/src/commands/build.rs",
+      "line": 109,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapcl-36aa02fca5",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-cli/src/commands/build.rs",
+      "line": 2471,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapcl-bee9c68ae0",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-cli/src/commands/build.rs",
+      "line": 1351,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapqu-1ae2f448dd",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine.rs",
+      "line": 1970,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapqu-5499bc66cb",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine/gaps.rs",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapqu-4a3899d0eb",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine/gaps.rs",
+      "line": 1785,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapqu-a59dd90ed2",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine/gaps.rs",
+      "line": 1,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapqu-ed0793c5a7",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine/gaps.rs",
+      "line": 709,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapqu-dffa80d1a8",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine/gaps.rs",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapqu-59a5eb1531",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine/gaps.rs",
+      "line": 683,
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapqu-f309512496",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine/gaps.rs",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapqu-5be3fa1b7b",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine/gaps.rs",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--DEADrustdevmapqu-b72eebd862",
+      "gap_type": "dead_symbol",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine/gaps.rs",
+      "message": "Unreferenced symbol detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEb175cc1370f-d819b98ae7",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/daemon.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEac4e73f0847-570d9f9d62",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/daemon.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE4ae7f64dff9-d1dec94918",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine/tests/charged_scope_pairing.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE5aacd755bb7-0877443761",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/generation.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE154d35568f5-0e90270916",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/daemon.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEee903918e5f-e527f95b6c",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/daemon.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEec35644a94b-fd54f870f7",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/protocol.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEaaaca38f08f-6da5f8175a",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/daemon.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE1a7e3df89ee-0cc7d983ca",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/protocol.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEb30d76aa81c-70c1d9becf",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/daemon.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEdfee6f61cc5-78a75dee01",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/protocol.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEd25fd80bde7-81dc2b33a3",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/daemon.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEce7758ed63f-ddab816ba2",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATCYCLErustde-53ec7571e4",
+      "gap_type": "structural_bloat",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATCYCLErustde-cf312c68a3",
+      "gap_type": "structural_bloat",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATGODrustdevm-979192077f",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATGODrustdevm-98578a4cf7",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/lib.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATGODrustdevm-58b0020fa7",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTrust-64bd52669b",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTrust-f0630509fa",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTrust-46f3b5ab35",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/generation.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEb175cc1370f-d819b98ae7",
+      "gap_type": "duplicate_code",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/daemon.rs",
+      "line": 313282,
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEac4e73f0847-570d9f9d62",
+      "gap_type": "duplicate_code",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/daemon.rs",
+      "line": 161232,
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE5aacd755bb7-0877443761",
+      "gap_type": "duplicate_code",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/generation.rs",
+      "line": 159720,
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATGODrustdevm-f334c069dd",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATGODrustdevm-ad5201619c",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/lib.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATGODrustdevm-ded224a658",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATCYCLErustde-eb6702e8e5",
+      "gap_type": "structural_bloat",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATCYCLErustde-3c2db803eb",
+      "gap_type": "structural_bloat",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTrust-f0630509fa",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-query/src/engine.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTrust-46f3b5ab35",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/generation.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTrust-64bd52669b",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTrust-1079eaa924",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-cli/src/commands/build.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTrust-ec14d7109d",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/protocol.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "breaking_signature_change:rust/devmap-store/src/db/query.rs:rust/devmap-store/src/db/query.rs::Store.generation_repo_root_in",
+      "gap_type": "breaking_signature_change",
+      "severity": "blocking",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/query.rs",
+      "line": 219,
+      "message": "Changed symbol declaration has un-updated downstream callers."
+    },
+    {
+      "id": "devmap-diff-check-001",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/daemon.rs",
+      "line": 2492,
+      "message": "Removed symbol still has un-updated callers in the repository."
+    },
+    {
+      "id": "devmap-diff-check-002",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/protocol.rs",
+      "line": 1267,
+      "message": "Removed symbol still has un-updated callers in the repository."
+    },
+    {
+      "id": "devmap-diff-check-003",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/generation.rs",
+      "line": 4026,
+      "message": "Removed symbol still has un-updated callers in the repository."
+    },
+    {
+      "id": "devmap-diff-check-004",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/generation.rs",
+      "line": 4027,
+      "message": "Removed symbol still has un-updated callers in the repository."
+    },
+    {
+      "id": "devmap-diff-check-005",
+      "gap_type": "breaking_signature_changed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/query.rs",
+      "line": 219,
+      "message": "Changed symbol signature affects callers in the repository."
+    },
+    {
+      "id": "breaking_symbol_removed_1",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/daemon.rs",
+      "message": "Removed symbol still has un-updated callers in the repository."
+    },
+    {
+      "id": "breaking_symbol_removed_2",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-serve/src/protocol.rs",
+      "message": "Removed symbol still has un-updated callers in the repository."
+    },
+    {
+      "id": "breaking_symbol_removed_3",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/generation.rs",
+      "message": "Removed symbol still has un-updated callers in the repository."
+    },
+    {
+      "id": "breaking_symbol_removed_4",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/generation.rs",
+      "message": "Removed symbol still has un-updated callers in the repository."
+    },
+    {
+      "id": "breaking_symbol_removed_5",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/generation.rs",
+      "message": "Removed symbol still has un-updated callers in the repository."
+    },
+    {
+      "id": "breaking_symbol_removed_6",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/generation.rs",
+      "message": "Removed symbol still has un-updated callers in the repository."
+    },
+    {
+      "id": "breaking_symbol_removed_7",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/generation.rs",
+      "message": "Removed symbol still has un-updated callers in the repository."
+    },
+    {
+      "id": "breaking_symbol_removed_8",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/generation.rs",
+      "message": "Removed symbol still has un-updated callers in the repository."
+    },
+    {
+      "id": "breaking_symbol_removed_9",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/generation.rs",
+      "message": "Removed symbol still has un-updated callers in the repository."
+    },
+    {
+      "id": "breaking_signature_changed_10",
+      "gap_type": "breaking_signature_changed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "rust/devmap-store/src/db/query.rs",
+      "message": "Changed symbol signature affects callers in the repository."
+    }
+  ],
+  "stub_allowed": [],
+  "degraded": [
+    {
+      "code": "blast_affected_tests_incomplete",
+      "message": "Affected-test walk stopped at limit; full-suite verification is required."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "rust/devmap-store/src/lib.rs",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_impact_incomplete",
+      "message": "Impact walk stopped at depth 3 (94 symbols reached); full-suite verification is required."
+    },
+    {
+      "code": "diagnostics_clones_incomplete",
+      "message": "DevMap duplicate-code analysis was incomplete or truncated."
+    },
+    {
+      "code": "diagnostics_dead_incomplete",
+      "message": "DevMap dead-symbol analysis was incomplete."
+    },
+    {
+      "code": "diagnostics_graph_intel_incomplete",
+      "message": "DevMap graph intelligence analysis was incomplete or truncated."
+    },
+    {
+      "code": "diff_check_route_scan_incomplete",
+      "message": "API route shape scan did not complete; route contract analysis is incomplete."
+    },
+    {
+      "code": "shape_check_incomplete",
+      "message": "DevMap API shape-check scan did not complete."
+    }
+  ],
+  "notices": [
+    {
+      "code": "access_mutating_seeds",
+      "message": "Advisory access provenance: 1 changed symbol seed(s) perform state mutations."
+    },
+    {
+      "code": "access_readonly_seeds",
+      "message": "Advisory access provenance: 11 changed symbol seed(s) had only read-only recorded accesses."
+    },
+    {
+      "code": "access_unrecorded_sites",
+      "message": "Advisory access provenance: 52 unrecorded access site(s) detected; treat unrecorded sites as unverified."
+    },
+    {
+      "code": "access_walk_truncated",
+      "message": "Advisory access provenance: 22 access walk(s) were truncated and 23 seed(s) omitted; mutation counts are a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "rust/devmap-query/src/engine.rs",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "rust/devmap-serve/src/protocol.rs",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "rust/devmap-serve/src/protocol.rs",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "rust/devmap-serve/src/protocol.rs",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "rust/devmap-serve/src/protocol.rs",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "rust/devmap-serve/src/protocol.rs",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "structural_diagnostics_degraded",
+      "message": "DevMap structural diagnostics degraded or incomplete."
+    }
+  ],
+  "sensitive_paths": [],
+  "dependency_paths": []
+}

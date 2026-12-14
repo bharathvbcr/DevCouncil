@@ -1,0 +1,346 @@
+{
+  "schema": "devcouncil.pr_gate/v1",
+  "outcome": "error",
+  "exit_code": 2,
+  "should_post": true,
+  "status_context": "devcouncil/pr-gate",
+  "status_state": "error",
+  "status_description": "devcouncil pr-gate: degraded (6 incomplete check(s))",
+  "mode": "enforce",
+  "base_sha": "c712650f6a2239c5c7aa8524e658f9e0ae8a01df",
+  "head_sha": "bb1fd990172ec54abb1c955e72e7c22cd8e2f01f",
+  "merge_base_sha": "c712650f6a2239c5c7aa8524e658f9e0ae8a01df",
+  "error_code": "degraded",
+  "blast_completeness_tier": "tiered",
+  "full_suite_fallback": "none",
+  "summary": {
+    "changed_files": 5,
+    "blocking_findings": 0,
+    "advisory_findings": 2,
+    "hard_safety": 0,
+    "stub_allowed": 0,
+    "degraded": 6,
+    "notices": 8,
+    "sensitive_paths": 0,
+    "dependency_paths": 0,
+    "affected_tests": 79,
+    "mutating_seeds": 1,
+    "readonly_seeds": 3,
+    "unrecorded_sites": 52
+  },
+  "gates_run": [
+    "assert_free_test",
+    "devmap_diff_check",
+    "devmap_preview",
+    "devmap_shape_check",
+    "runner_hijack",
+    "secret_scan",
+    "skipped_test",
+    "structural_diagnostics",
+    "stub_detection",
+    "substance"
+  ],
+  "coverage": {
+    "measured": false,
+    "status": "not measured"
+  },
+  "blast": {
+    "available": true,
+    "complete": false,
+    "completeness_tier": "tiered",
+    "full_suite_fallback": "none",
+    "head_sha": "bb1fd990172ec54abb1c955e72e7c22cd8e2f01f",
+    "changed_files_count": 5,
+    "seeds_count": 14,
+    "impacted_count": 40,
+    "affected_tests": [
+      "src/lib/components/BranchList.test.ts",
+      "src/lib/components/CommitDetails.test.ts",
+      "src/lib/components/FleetView.test.ts",
+      "src/lib/components/HistoryView.test.ts",
+      "src/lib/components/PageSearch.test.ts",
+      "src/lib/components/RepoTabBar.test.ts",
+      "src/lib/components/SettingsModal.test.ts",
+      "src/lib/components/ShortcutsModal.platform.test.ts",
+      "src/lib/components/ShortcutsModal.test.ts",
+      "src/lib/components/Sidebar.test.ts",
+      "src/lib/components/StatusBar.fanout.test.ts",
+      "src/lib/components/StatusBar.statusUnavailable.test.ts",
+      "src/lib/components/StatusBar.terminalPill.test.ts",
+      "src/lib/components/StatusBar.test.ts",
+      "src/lib/components/ViewBar.test.ts",
+      "src/lib/components/ViewTabBar.test.ts",
+      "src/lib/components/WorkOverviewPane.test.ts",
+      "src/lib/components/WorkView.test.ts",
+      "src/lib/components/WorkspaceActions.test.ts",
+      "src/lib/components/WorktreesPanel.test.ts",
+      "src/lib/components/__tests__/blameHardening.stress.test.ts",
+      "src/lib/components/workStackMerge.contract.test.ts",
+      "src/lib/desktop/menuCommands.defaults.test.ts",
+      "src/lib/desktop/menuCommands.test.ts",
+      "src/lib/desktop/menuContract.test.ts",
+      "src/lib/desktop/menuState.test.ts",
+      "src/lib/desktop/menuStateStore.test.ts",
+      "src/lib/desktop/menuSync.test.ts",
+      "src/lib/features/featureDoors.test.ts",
+      "src/lib/features/featureStore.test.ts",
+      "src/lib/palette/catalog.actions.test.ts",
+      "src/lib/palette/catalog.agentSend.test.ts",
+      "src/lib/palette/catalog.openInEditor.test.ts",
+      "src/lib/palette/catalog.test.ts",
+      "src/lib/repos/__tests__/stripFixtures.ts",
+      "src/lib/repos/bulkOps.test.ts",
+      "src/lib/repos/stripNav.fuzz.test.ts",
+      "src/lib/repos/stripNav.test.ts",
+      "src/lib/repos/tabGroups.stress.test.ts",
+      "src/lib/repos/tabGroups.test.ts",
+      "src/lib/repos/viewNavigation.features.test.ts",
+      "src/lib/stores/__tests__/repoStore.branchMutations.test.ts",
+      "src/lib/stores/__tests__/repoStore.closeRelease.test.ts",
+      "src/lib/stores/__tests__/repoStore.compare.test.ts",
+      "src/lib/stores/__tests__/repoStore.facetedHydration.stress.test.ts",
+      "src/lib/stores/__tests__/repoStore.hydrateFlight.test.ts",
+      "src/lib/stores/__tests__/repoStore.invalidateReads.test.ts",
+      "src/lib/stores/__tests__/repoStore.publish.bench.test.ts",
+      "src/lib/stores/__tests__/repoStore.readFailures.test.ts",
+      "src/lib/stores/__tests__/repoStore.retention.stress.test.ts",
+      "src/lib/stores/__tests__/repoStore.scale.stress.test.ts",
+      "src/lib/stores/__tests__/repoStore.statusPoll.test.ts",
+      "src/lib/stores/__tests__/repoStore.tabStateRaces.test.ts",
+      "src/lib/stores/__tests__/repoStore.terminalIdentity.test.ts",
+      "src/lib/stores/__tests__/repoStore.test.ts",
+      "src/lib/stores/__tests__/repoStore.trustInPlace.test.ts",
+      "src/lib/stores/__tests__/repoStore.watchPool.test.ts",
+      "src/lib/stores/__tests__/repoStore.worktreeStacks.test.ts",
+      "src/lib/stores/__tests__/repoStoreAdversarial.test.ts",
+      "src/lib/stores/__tests__/repoStoreSubscriberThrow.test.ts",
+      "src/lib/stores/headTip.test.ts",
+      "src/lib/stores/repoStoreEffects.contract.test.ts",
+      "src/lib/ui/macAppearance.test.ts",
+      "src/lib/ui/workConflicts.test.ts",
+      "src/lib/work/focus.test.ts",
+      "src/lib/workbench/attemptMergeBatch.test.ts",
+      "src/lib/workbench/attemptMergeVerified.test.ts",
+      "src/lib/workbench/attemptWorktree.test.ts",
+      "tests/e2e-r1-r4/browser/agents-fleet.ts",
+      "tests/e2e-r1-r4/browser/overview-conflicts.ts",
+      "tests/e2e-r1-r4/tier1-r1-r3.test.ts",
+      "tests/e2e-r1-r4/tier1-r2-r4.test.ts",
+      "tests/e2e-r1-r4/tier2-r1-r3.test.ts",
+      "tests/e2e-r1-r4/tier2-r2-r4.test.ts",
+      "tests/e2e-r1-r4/tier3-cross-feature.test.ts",
+      "tests/e2e-r1-r4/tier4-application-scenarios.test.ts",
+      "tests/e2e/helpers/challenger-m2-stress.ts",
+      "tests/e2e/helpers/feature11_retention.stress.test.ts",
+      "tests/e2e/tier1-feature-coverage.test.ts"
+    ],
+    "affected_subsystems": [
+      {
+        "subsystem": "src/lib/components",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 2,
+        "impacted": 14
+      },
+      {
+        "subsystem": "src/lib/components/files",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 1
+      },
+      {
+        "subsystem": "src/lib/desktop",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 5
+      },
+      {
+        "subsystem": "src/lib/features",
+        "layer": "core",
+        "changed_files": 2,
+        "seeds": 4,
+        "impacted": 0
+      },
+      {
+        "subsystem": "src/lib/repos",
+        "layer": "core",
+        "changed_files": 2,
+        "seeds": 8,
+        "impacted": 4
+      },
+      {
+        "subsystem": "src/lib/stores",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 1
+      },
+      {
+        "subsystem": "src/lib/stores/__tests__",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 14
+      },
+      {
+        "subsystem": "src/lib/workbench",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 1
+      }
+    ],
+    "affected_layers": [
+      "core"
+    ],
+    "unattributed_count": 3,
+    "degraded": [
+      {
+        "code": "blast_affected_tests_incomplete",
+        "message": "Affected-test walk stopped at limit; full-suite verification is required."
+      },
+      {
+        "code": "blast_impact_incomplete",
+        "message": "Impact walk stopped at depth 3 (40 symbols reached); full-suite verification is required."
+      }
+    ],
+    "notices": [
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/components/FeatureSettings.svelte",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/features/featureStore.test.ts",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/lib/repos/viewNavigation.features.test.ts",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      }
+    ]
+  },
+  "breaking": {
+    "available": true,
+    "schema": "dc.breaking_check/v1",
+    "verdict": "pass",
+    "blocking_count": 0,
+    "advisory_count": 0,
+    "broken_callers_count": 0,
+    "transitive_broken_callers_count": 0,
+    "updated_callers_count": 0,
+    "route_mismatches_count": 0,
+    "file_cache_hits": 5,
+    "file_cache_misses": 5
+  },
+  "diff_check": {
+    "available": true,
+    "complete": false,
+    "head_sha": "bb1fd990172ec54abb1c955e72e7c22cd8e2f01f",
+    "files_checked": 5,
+    "findings_count": 0
+  },
+  "structural": {
+    "available": true,
+    "degraded": true,
+    "generation_id": 3,
+    "unwired_files": 0,
+    "dead_symbols": 0,
+    "stranded_clusters": 0,
+    "duplicate_groups": 0,
+    "structural_bloat": 0,
+    "degraded_codes": [
+      "structural_diagnostics_degraded"
+    ]
+  },
+  "findings": [
+    {
+      "id": "GAP--CLONEf909994cbdc-15511deca2",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/repos/viewNavigation.ts",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATCYCLEsrclib-0bd9ab111c",
+      "gap_type": "structural_bloat",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/lib/features/featureStore.ts",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    }
+  ],
+  "stub_allowed": [],
+  "degraded": [
+    {
+      "code": "blast_affected_tests_incomplete",
+      "message": "Affected-test walk stopped at limit; full-suite verification is required."
+    },
+    {
+      "code": "blast_impact_incomplete",
+      "message": "Impact walk stopped at depth 3 (40 symbols reached); full-suite verification is required."
+    },
+    {
+      "code": "diagnostics_dead_incomplete",
+      "message": "DevMap dead-symbol analysis was incomplete."
+    },
+    {
+      "code": "diagnostics_graph_intel_incomplete",
+      "message": "DevMap graph intelligence analysis was incomplete or truncated."
+    },
+    {
+      "code": "diff_check_route_scan_incomplete",
+      "message": "API route shape scan did not complete; route contract analysis is incomplete."
+    },
+    {
+      "code": "shape_check_incomplete",
+      "message": "DevMap API shape-check scan did not complete."
+    }
+  ],
+  "notices": [
+    {
+      "code": "access_mutating_seeds",
+      "message": "Advisory access provenance: 1 changed symbol seed(s) perform state mutations."
+    },
+    {
+      "code": "access_readonly_seeds",
+      "message": "Advisory access provenance: 3 changed symbol seed(s) had only read-only recorded accesses."
+    },
+    {
+      "code": "access_unrecorded_sites",
+      "message": "Advisory access provenance: 52 unrecorded access site(s) detected; treat unrecorded sites as unverified."
+    },
+    {
+      "code": "access_walk_truncated",
+      "message": "Advisory access provenance: 11 access walk(s) were truncated or bounded; mutation counts are a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/components/FeatureSettings.svelte",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/features/featureStore.test.ts",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/lib/repos/viewNavigation.features.test.ts",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "structural_diagnostics_degraded",
+      "message": "DevMap structural diagnostics degraded or incomplete."
+    }
+  ],
+  "sensitive_paths": [],
+  "dependency_paths": []
+}

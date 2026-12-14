@@ -44,7 +44,7 @@ func run(root, out string) error {
 		return err
 	}
 	w := &writer{dir: out}
-	steps := []func(string, *writer) error{effectiveness, localMonitor, mapHistory, competition, competitionDrift, v022Detail, abCompare, buildCost}
+	steps := []func(string, *writer) error{effectiveness, localMonitor, mapHistory, competition, competitionDrift, v022Detail, abCompare, buildCost, prGate}
 	for _, s := range steps {
 		if err := s(root, w); err != nil {
 			return err
@@ -544,4 +544,144 @@ func buildCost(root string, w *writer) error {
 	return w.write("build-cost-edit-latency.svg", barChart(BarOpts{
 		Title: "Build cost: edit-to-query latency", Sub: fmt.Sprintf("Time to see an edit (and its restore) after touching a file; %d repeats; minimum (bar), median (tick), maximum (whisker).", edit.Repeat),
 		YLabel: "milliseconds (log)", Groups: g, Series: []Series{{"edit", "#2a78d6"}, {"restore", "#eb6834"}}, Cells: rows, Log: true, Fmt: ms, Labels: true}))
+}
+
+func prGate(root string, w *writer) error {
+	runs, err := loadPRGate(root)
+	if err != nil {
+		return err
+	}
+	if len(runs) == 0 {
+		return nil
+	}
+	latest := runs[len(runs)-1]
+	llmLabel := fmt.Sprintf("vanilla LLM (%dx median)", latest.Stochastic.Repeats)
+	arms := []Series{
+		{"devcouncil pr-gate", "#2a78d6"},
+		{"standard CI linters", "#898781"},
+		{llmLabel, "#eb6834"},
+	}
+
+	// 1. Quality comparison: Precision, Recall (all), CI-Missed Recall, F1
+	llmCell := func(s prGateSpread) Cell {
+		if latest.Stochastic.Repeats > 1 && s.Max > s.Min {
+			return Cell{s.Median, absent, s.Max}
+		}
+		return single(s.Median)
+	}
+	qGroups := []string{"Precision", "Recall (all)", "CI-missed recall", "F1"}
+	qCells := [][]Cell{
+		{single(latest.PRGate.Precision), single(latest.CILinter.Precision), llmCell(latest.Stochastic.Precision)},
+		{single(latest.PRGate.Recall), single(latest.CILinter.Recall), llmCell(latest.Stochastic.Recall)},
+		{single(latest.PRGate.CIMissedRecall), single(latest.CILinter.CIMissedRecall), llmCell(latest.Stochastic.CIMissedRecall)},
+		{single(latest.PRGate.F1), single(latest.CILinter.F1), llmCell(latest.Stochastic.F1)},
+	}
+	if err := w.write("prgate-quality.svg", barChart(BarOpts{
+		Title:  fmt.Sprintf("PR Gate quality vs baselines (%s, n=%d PRs)", latest.RunID, latest.CorpusSize),
+		Sub:    fmt.Sprintf("Falsification verdict: %s. CI-missed recall floor: 30%%. Whisker on vanilla LLM shows repeat maximum.", latest.Falsification.Status),
+		YLabel: "score (0-100%)",
+		Groups: qGroups,
+		Series: arms,
+		Cells:  qCells,
+		YMax:   1,
+		Fmt:    fmtPct,
+		Labels: true,
+	})); err != nil {
+		return err
+	}
+
+	// 2. False-block & degraded rates vs 10% falsification ceiling
+	fbGroups := []string{"False-block (clean)", "Degraded rate", "False-block + degraded"}
+	fbCells := [][]Cell{
+		{single(latest.PRGate.FalsePositiveBlockRate), single(latest.CILinter.FalsePositiveBlockRate), single(latest.VanillaLLM.FalsePositiveBlockRate)},
+		{single(latest.PRGate.DegradedRate), single(latest.CILinter.DegradedRate), single(latest.VanillaLLM.DegradedRate)},
+		{single(latest.PRGate.FalseBlockPlusDegradedRate), single(latest.CILinter.FalseBlockPlusDegradedRate), single(latest.VanillaLLM.FalseBlockPlusDegradedRate)},
+	}
+	if err := w.write("prgate-false-blocks-degraded.svg", barChart(BarOpts{
+		Title:  fmt.Sprintf("PR Gate false blocks & degraded rates (%s)", latest.RunID),
+		Sub:    "Fail-closed accounting: OutcomeError counts in both clean false-block and degraded rates (10% falsification ceiling).",
+		YLabel: "rate (lower is better)",
+		Groups: fbGroups,
+		Series: arms,
+		Cells:  fbCells,
+		YMax:   1,
+		Fmt:    fmtPct,
+		Labels: true,
+	})); err != nil {
+		return err
+	}
+
+	// 3. Degraded verdict breakdown by DegradedItem.Code
+	type codeCount struct {
+		code  string
+		count int
+	}
+	var codes []codeCount
+	for c, n := range latest.DegradedBreakdown.ByCode {
+		codes = append(codes, codeCount{c, n})
+	}
+	sort.Slice(codes, func(i, j int) bool {
+		if codes[i].count != codes[j].count {
+			return codes[i].count > codes[j].count
+		}
+		return codes[i].code < codes[j].code
+	})
+	if len(codes) == 0 {
+		codes = []codeCount{{"none", 0}}
+	}
+	cGroups := make([]string, len(codes))
+	cCells := make([][]Cell, len(codes))
+	for i, c := range codes {
+		cGroups[i] = c.code
+		cCells[i] = []Cell{single(float64(c.count))}
+	}
+	if err := w.write("prgate-degraded-codes.svg", barChart(BarOpts{
+		Title:  fmt.Sprintf("PR Gate degraded verdicts by code (%s)", latest.RunID),
+		Sub:    fmt.Sprintf("%d/%d PRs degraded (%d OutcomeError) across %d repositories.", latest.DegradedBreakdown.TotalDegradedPRs, latest.CorpusSize, latest.DegradedBreakdown.TotalErrorOutcomes, len(latest.Repositories)),
+		YLabel: "PRs with degraded code",
+		Groups: cGroups,
+		Series: []Series{{"degraded PR count", "#e34948"}},
+		Cells:  cCells,
+		Fmt:    func(v float64) string { return fmt.Sprintf("%.0f", v) },
+		Labels: true,
+	})); err != nil {
+		return err
+	}
+
+	// 4. Per-PR latency comparison (min/median/max, log scale)
+	latCell := func(l prGateLatency) Cell {
+		if l.Median <= 0 && l.Max <= 0 {
+			return missing()
+		}
+		v := l.Min
+		if v <= 0 {
+			v = 0.0001
+		}
+		med := l.Median
+		if med <= 0 {
+			med = v
+		}
+		mx := l.Max
+		if mx < med {
+			mx = med
+		}
+		return Cell{v, med, mx}
+	}
+	latGroups := []string{"devcouncil pr-gate", "standard CI linters", llmLabel}
+	latCells := [][]Cell{
+		{latCell(latest.PRGate.Latency)},
+		{latCell(latest.CILinter.Latency)},
+		{latCell(latest.VanillaLLM.Latency)},
+	}
+	return w.write("prgate-latency.svg", barChart(BarOpts{
+		Title:  fmt.Sprintf("PR Gate per-PR latency comparison (%s)", latest.RunID),
+		Sub:    "Seconds per PR: minimum (bar), median (tick), maximum (whisker). Log scale.",
+		YLabel: "seconds per PR (log)",
+		Groups: latGroups,
+		Series: []Series{{"per-PR latency", "#2a78d6"}},
+		Cells:  latCells,
+		Log:    true,
+		Fmt:    seconds,
+		Labels: true,
+	}))
 }

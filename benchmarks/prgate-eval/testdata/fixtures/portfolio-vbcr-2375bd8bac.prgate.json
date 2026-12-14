@@ -1,0 +1,188 @@
+{
+  "schema": "devcouncil.pr_gate/v1",
+  "outcome": "error",
+  "exit_code": 2,
+  "should_post": true,
+  "status_context": "devcouncil/pr-gate",
+  "status_state": "error",
+  "status_description": "devcouncil pr-gate: degraded (5 incomplete check(s))",
+  "mode": "enforce",
+  "base_sha": "cfb81defaea0359ef9cff57f0aef45d042735781",
+  "head_sha": "2375bd8bac81539fdb04e5073de7677247ecaaf1",
+  "merge_base_sha": "cfb81defaea0359ef9cff57f0aef45d042735781",
+  "error_code": "degraded",
+  "blast_completeness_tier": "tiered",
+  "full_suite_fallback": "none",
+  "summary": {
+    "changed_files": 2,
+    "blocking_findings": 0,
+    "advisory_findings": 1,
+    "hard_safety": 0,
+    "stub_allowed": 0,
+    "degraded": 5,
+    "notices": 5,
+    "sensitive_paths": 0,
+    "dependency_paths": 0,
+    "affected_tests": 1,
+    "mutating_seeds": 1,
+    "unrecorded_sites": 50
+  },
+  "gates_run": [
+    "assert_free_test",
+    "devmap_diff_check",
+    "devmap_preview",
+    "devmap_shape_check",
+    "runner_hijack",
+    "secret_scan",
+    "skipped_test",
+    "structural_diagnostics",
+    "stub_detection",
+    "substance"
+  ],
+  "coverage": {
+    "measured": false,
+    "status": "not measured"
+  },
+  "blast": {
+    "available": true,
+    "complete": false,
+    "completeness_tier": "tiered",
+    "full_suite_fallback": "none",
+    "head_sha": "2375bd8bac81539fdb04e5073de7677247ecaaf1",
+    "changed_files_count": 2,
+    "seeds_count": 1,
+    "impacted_count": 0,
+    "affected_tests": [
+      "scripts/viteConfig.test.js"
+    ],
+    "affected_subsystems": [
+      {
+        "subsystem": ".",
+        "layer": "root",
+        "changed_files": 1,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": "scripts",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 1,
+        "impacted": 0
+      }
+    ],
+    "affected_layers": [
+      "core",
+      "root"
+    ],
+    "unattributed_count": 1,
+    "degraded": [
+      {
+        "code": "blast_affected_tests_incomplete",
+        "message": "Affected-test walk stopped at limit; full-suite verification is required."
+      },
+      {
+        "code": "blast_impact_incomplete",
+        "message": "Impact walk stopped at depth 3 (0 symbols reached); full-suite verification is required."
+      }
+    ],
+    "notices": [
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "vite.config.js",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      }
+    ]
+  },
+  "breaking": {
+    "available": true,
+    "schema": "dc.breaking_check/v1",
+    "verdict": "pass",
+    "blocking_count": 0,
+    "advisory_count": 0,
+    "broken_callers_count": 0,
+    "transitive_broken_callers_count": 0,
+    "updated_callers_count": 0,
+    "route_mismatches_count": 0,
+    "file_cache_misses": 3
+  },
+  "diff_check": {
+    "available": true,
+    "complete": true,
+    "head_sha": "2375bd8bac81539fdb04e5073de7677247ecaaf1",
+    "files_checked": 2,
+    "findings_count": 0
+  },
+  "structural": {
+    "available": true,
+    "degraded": true,
+    "generation_id": 3,
+    "unwired_files": 0,
+    "dead_symbols": 0,
+    "stranded_clusters": 0,
+    "duplicate_groups": 0,
+    "structural_bloat": 0,
+    "degraded_codes": [
+      "structural_diagnostics_degraded"
+    ]
+  },
+  "findings": [
+    {
+      "id": "GAP--BLOATHOTSPOTvite-8737615c36",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "vite.config.js",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    }
+  ],
+  "stub_allowed": [],
+  "degraded": [
+    {
+      "code": "blast_affected_tests_incomplete",
+      "message": "Affected-test walk stopped at limit; full-suite verification is required."
+    },
+    {
+      "code": "blast_impact_incomplete",
+      "message": "Impact walk stopped at depth 3 (0 symbols reached); full-suite verification is required."
+    },
+    {
+      "code": "diagnostics_dead_incomplete",
+      "message": "DevMap dead-symbol analysis was incomplete."
+    },
+    {
+      "code": "diagnostics_dead_truncated",
+      "message": "DevMap dead-code results were truncated by a cap."
+    },
+    {
+      "code": "diagnostics_graph_intel_incomplete",
+      "message": "DevMap graph intelligence analysis was incomplete or truncated."
+    }
+  ],
+  "notices": [
+    {
+      "code": "access_mutating_seeds",
+      "message": "Advisory access provenance: 1 changed symbol seed(s) perform state mutations."
+    },
+    {
+      "code": "access_unrecorded_sites",
+      "message": "Advisory access provenance: 50 unrecorded access site(s) detected; treat unrecorded sites as unverified."
+    },
+    {
+      "code": "access_walk_truncated",
+      "message": "Advisory access provenance: 1 access walk(s) were truncated or bounded; mutation counts are a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "vite.config.js",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "structural_diagnostics_degraded",
+      "message": "DevMap structural diagnostics degraded or incomplete."
+    }
+  ],
+  "sensitive_paths": [],
+  "dependency_paths": []
+}

@@ -1,0 +1,1437 @@
+{
+  "schema": "devcouncil.pr_gate/v1",
+  "outcome": "error",
+  "exit_code": 2,
+  "should_post": true,
+  "status_context": "devcouncil/pr-gate",
+  "status_state": "error",
+  "status_description": "devcouncil pr-gate: degraded (81 incomplete check(s))",
+  "mode": "enforce",
+  "base_sha": "ed68371ef616f1574f06de134931af30141c810b",
+  "head_sha": "51dc4b80a8649f3d369a1a49f4523bbaa3674c08",
+  "merge_base_sha": "ed68371ef616f1574f06de134931af30141c810b",
+  "error_code": "degraded",
+  "blast_completeness_tier": "tiered",
+  "full_suite_fallback": "none",
+  "summary": {
+    "changed_files": 26,
+    "blocking_findings": 0,
+    "advisory_findings": 21,
+    "hard_safety": 0,
+    "stub_allowed": 0,
+    "degraded": 81,
+    "notices": 21,
+    "sensitive_paths": 0,
+    "dependency_paths": 0,
+    "affected_tests": 35,
+    "mutating_seeds": 18,
+    "unrecorded_sites": 39
+  },
+  "gates_run": [
+    "assert_free_test",
+    "devmap_diff_check",
+    "devmap_preview",
+    "devmap_shape_check",
+    "runner_hijack",
+    "secret_scan",
+    "skipped_test",
+    "structural_diagnostics",
+    "stub_detection",
+    "substance"
+  ],
+  "coverage": {
+    "measured": false,
+    "status": "not measured"
+  },
+  "blast": {
+    "available": true,
+    "complete": false,
+    "completeness_tier": "tiered",
+    "full_suite_fallback": "none",
+    "head_sha": "51dc4b80a8649f3d369a1a49f4523bbaa3674c08",
+    "changed_files_count": 26,
+    "seeds_count": 54,
+    "impacted_count": 47,
+    "affected_tests": [
+      "scripts/generate_sitemap.test.js",
+      "scripts/optimize_app_cards.test.js",
+      "scripts/optimize_images_incremental.test.js",
+      "scripts/viteConfig.test.js",
+      "src/App.test.jsx",
+      "src/components/__tests__/AppCardMedia.test.jsx",
+      "src/components/__tests__/SkillInsightBubble.test.jsx",
+      "src/components/assistant/__tests__/AssistantSurface.test.jsx",
+      "src/components/projectShell/__tests__/ProjectShell.test.jsx",
+      "src/components/sections/__tests__/AppsShowcase.test.jsx",
+      "src/components/sections/__tests__/ChatbotSection.test.jsx",
+      "src/components/sections/__tests__/Contact.validation.test.jsx",
+      "src/components/sections/__tests__/EcosystemMap.reducedMotion.test.jsx",
+      "src/components/sections/__tests__/EcosystemMap.test.jsx",
+      "src/components/sections/__tests__/MonthlyDigest.test.jsx",
+      "src/components/sections/__tests__/Projects.aiStates.test.jsx",
+      "src/components/waylode/__tests__/HeroStage.test.jsx",
+      "src/data/__tests__/appCatalog.test.js",
+      "src/data/__tests__/digests.test.js",
+      "src/data/__tests__/ecosystem.test.js",
+      "src/data/__tests__/projectProfiles.test.js",
+      "src/data/__tests__/scholarlm.test.js",
+      "src/hooks/__tests__/usePortfolioData.test.js",
+      "src/lib/__tests__/geminiApi.test.js",
+      "src/lib/__tests__/routeEdges.test.js",
+      "src/lib/__tests__/sortProjects.test.js",
+      "src/lib/__tests__/storageResilience.test.jsx",
+      "src/lib/a2ui/__tests__/assistantUi.test.js",
+      "src/pages/__tests__/AppsHub.test.jsx",
+      "src/pages/__tests__/Chronicle.test.jsx",
+      "src/pages/__tests__/Company.test.jsx",
+      "src/pages/__tests__/DevCouncil.test.jsx",
+      "src/pages/__tests__/GitPulse.test.jsx",
+      "src/pages/__tests__/ResearchHub.interactions.test.jsx",
+      "src/pages/__tests__/projectPages.links.test.jsx"
+    ],
+    "affected_subsystems": [
+      {
+        "subsystem": ".",
+        "layer": "root",
+        "changed_files": 2,
+        "seeds": 10,
+        "impacted": 0
+      },
+      {
+        "subsystem": "config",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": "docs",
+        "layer": "docs",
+        "changed_files": 1,
+        "seeds": 6,
+        "impacted": 0
+      },
+      {
+        "subsystem": "functions",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": "public",
+        "layer": "core",
+        "changed_files": 3,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": "public/assets/appcards",
+        "layer": "core",
+        "changed_files": 4,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": "public/assets/waylode",
+        "layer": "core",
+        "changed_files": 3,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": "scripts",
+        "layer": "core",
+        "changed_files": 3,
+        "seeds": 17,
+        "impacted": 5
+      },
+      {
+        "subsystem": "src",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 2
+      },
+      {
+        "subsystem": "src/components/assistant/__tests__",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 1
+      },
+      {
+        "subsystem": "src/components/company",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 1
+      },
+      {
+        "subsystem": "src/components/demos",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 1
+      },
+      {
+        "subsystem": "src/components/projectShell",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 2
+      },
+      {
+        "subsystem": "src/components/sections",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 2
+      },
+      {
+        "subsystem": "src/components/sections/__tests__",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 1
+      },
+      {
+        "subsystem": "src/data",
+        "layer": "core",
+        "changed_files": 6,
+        "seeds": 7,
+        "impacted": 12
+      },
+      {
+        "subsystem": "src/pages",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 14,
+        "impacted": 15
+      },
+      {
+        "subsystem": "src/pages/__tests__",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 0,
+        "impacted": 5
+      }
+    ],
+    "affected_layers": [
+      "core",
+      "docs",
+      "root"
+    ],
+    "unattributed_count": 93,
+    "degraded": [
+      {
+        "code": "blast_affected_tests_incomplete",
+        "message": "Affected-test walk stopped at limit; full-suite verification is required."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "config/sitemap-lastmod.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "firebase.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "functions/knowledge.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "functions/knowledge.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "functions/knowledge.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "functions/knowledge.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "functions/knowledge.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "functions/knowledge.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "functions/knowledge.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "functions/knowledge.json",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/llms-full.txt",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/llms-full.txt",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/llms-full.txt",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/llms.txt",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "public/sitemap.xml",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_impact_incomplete",
+        "message": "Impact walk stopped at depth 3 (47 symbols reached); full-suite verification is required."
+      }
+    ],
+    "notices": [
+      {
+        "code": "blast_no_post_image_lines",
+        "path": "public/assets/appcards/ojas-1280w.webp",
+        "message": "Changed binary file has no post-image lines to map to a symbol."
+      },
+      {
+        "code": "blast_no_post_image_lines",
+        "path": "public/assets/appcards/ojas-640w.webp",
+        "message": "Changed binary file has no post-image lines to map to a symbol."
+      },
+      {
+        "code": "blast_no_post_image_lines",
+        "path": "public/assets/appcards/waylode-1280w.webp",
+        "message": "Changed binary file has no post-image lines to map to a symbol."
+      },
+      {
+        "code": "blast_no_post_image_lines",
+        "path": "public/assets/appcards/waylode-640w.webp",
+        "message": "Changed binary file has no post-image lines to map to a symbol."
+      },
+      {
+        "code": "blast_no_post_image_lines",
+        "path": "public/assets/waylode/waylode-social-banner.jpg",
+        "message": "Changed binary file has no post-image lines to map to a symbol."
+      },
+      {
+        "code": "blast_no_post_image_lines",
+        "path": "public/assets/waylode/waylode-social-banner.png",
+        "message": "Changed binary file has no post-image lines to map to a symbol."
+      },
+      {
+        "code": "blast_no_post_image_lines",
+        "path": "public/assets/waylode/waylode-social-banner.webp",
+        "message": "Changed binary file has no post-image lines to map to a symbol."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "docs/knowledge.html",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "docs/knowledge.html",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "docs/knowledge.html",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "docs/knowledge.html",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "docs/knowledge.html",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "docs/knowledge.html",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "docs/knowledge.html",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/pages/GitPulse.css",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "src/pages/__tests__/projectClaims.test.js",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      },
+      {
+        "code": "blast_outside_every_symbol",
+        "path": "vite.config.js",
+        "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+      }
+    ]
+  },
+  "breaking": {
+    "available": true,
+    "schema": "dc.breaking_check/v1",
+    "verdict": "pass",
+    "blocking_count": 0,
+    "advisory_count": 0,
+    "broken_callers_count": 0,
+    "transitive_broken_callers_count": 0,
+    "updated_callers_count": 0,
+    "route_mismatches_count": 0,
+    "file_cache_hits": 2,
+    "file_cache_misses": 29
+  },
+  "diff_check": {
+    "available": true,
+    "complete": true,
+    "head_sha": "51dc4b80a8649f3d369a1a49f4523bbaa3674c08",
+    "files_checked": 11,
+    "findings_count": 0
+  },
+  "structural": {
+    "available": true,
+    "degraded": true,
+    "generation_id": 4,
+    "unwired_files": 0,
+    "dead_symbols": 0,
+    "stranded_clusters": 0,
+    "duplicate_groups": 0,
+    "structural_bloat": 9,
+    "degraded_codes": [
+      "structural_diagnostics_degraded"
+    ]
+  },
+  "findings": [
+    {
+      "id": "GAP-PR-STUBDETECTION-6e8e7cddfa",
+      "gap_type": "stub_detected",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": true,
+      "path": "scripts/viteConfig.test.js",
+      "line": 34,
+      "message": "Placeholder or stub implementation detected in added lines."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTsrcd-c66f9d686f",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/data/projectData.js",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTsrcd-4c01b853c6",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/data/projectProfiles.js",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTsrcd-34d5106e34",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/data/ecosystem.js",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTconf-b26fc422b2",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "config/sitemap-lastmod.json",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTscri-55810356d1",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "scripts/generate_sitemap.js",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTfunc-c03cbc8d6a",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "functions/knowledge.json",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTsrcd-89e260d0dc",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/data/scholarlm.js",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTdocs-3dd45c7577",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "docs/knowledge.html",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTsrcd-6c1c54d3b7",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/data/appCatalog.js",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTsrcp-d55888f9e8",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/pages/GitPulse.css",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTvite-8737615c36",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "vite.config.js",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTsrcd-c66f9d686f",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/data/projectData.js",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTsrcd-4c01b853c6",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/data/projectProfiles.js",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTsrcd-34d5106e34",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/data/ecosystem.js",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTconf-b26fc422b2",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "config/sitemap-lastmod.json",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTscri-55810356d1",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "scripts/generate_sitemap.js",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTfunc-c03cbc8d6a",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "functions/knowledge.json",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTsrcd-89e260d0dc",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/data/scholarlm.js",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTdocs-3dd45c7577",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "docs/knowledge.html",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTsrcd-6c1c54d3b7",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src/data/appCatalog.js",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    }
+  ],
+  "stub_allowed": [],
+  "degraded": [
+    {
+      "code": "blast_affected_tests_incomplete",
+      "message": "Affected-test walk stopped at limit; full-suite verification is required."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "config/sitemap-lastmod.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "firebase.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "functions/knowledge.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "functions/knowledge.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "functions/knowledge.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "functions/knowledge.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "functions/knowledge.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "functions/knowledge.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "functions/knowledge.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "functions/knowledge.json",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/llms-full.txt",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/llms-full.txt",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/llms-full.txt",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/llms.txt",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "public/sitemap.xml",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_impact_incomplete",
+      "message": "Impact walk stopped at depth 3 (47 symbols reached); full-suite verification is required."
+    },
+    {
+      "code": "diagnostics_dead_incomplete",
+      "message": "DevMap dead-symbol analysis was incomplete."
+    },
+    {
+      "code": "diagnostics_dead_truncated",
+      "message": "DevMap dead-code results were truncated by a cap."
+    },
+    {
+      "code": "diagnostics_graph_intel_incomplete",
+      "message": "DevMap graph intelligence analysis was incomplete or truncated."
+    }
+  ],
+  "notices": [
+    {
+      "code": "access_mutating_seeds",
+      "message": "Advisory access provenance: 18 changed symbol seed(s) perform state mutations."
+    },
+    {
+      "code": "access_unrecorded_sites",
+      "message": "Advisory access provenance: 39 unrecorded access site(s) detected; treat unrecorded sites as unverified."
+    },
+    {
+      "code": "access_walk_truncated",
+      "message": "Advisory access provenance: 33 access walk(s) were truncated and 22 seed(s) omitted; mutation counts are a lower bound."
+    },
+    {
+      "code": "blast_no_post_image_lines",
+      "path": "public/assets/appcards/ojas-1280w.webp",
+      "message": "Changed binary file has no post-image lines to map to a symbol."
+    },
+    {
+      "code": "blast_no_post_image_lines",
+      "path": "public/assets/appcards/ojas-640w.webp",
+      "message": "Changed binary file has no post-image lines to map to a symbol."
+    },
+    {
+      "code": "blast_no_post_image_lines",
+      "path": "public/assets/appcards/waylode-1280w.webp",
+      "message": "Changed binary file has no post-image lines to map to a symbol."
+    },
+    {
+      "code": "blast_no_post_image_lines",
+      "path": "public/assets/appcards/waylode-640w.webp",
+      "message": "Changed binary file has no post-image lines to map to a symbol."
+    },
+    {
+      "code": "blast_no_post_image_lines",
+      "path": "public/assets/waylode/waylode-social-banner.jpg",
+      "message": "Changed binary file has no post-image lines to map to a symbol."
+    },
+    {
+      "code": "blast_no_post_image_lines",
+      "path": "public/assets/waylode/waylode-social-banner.png",
+      "message": "Changed binary file has no post-image lines to map to a symbol."
+    },
+    {
+      "code": "blast_no_post_image_lines",
+      "path": "public/assets/waylode/waylode-social-banner.webp",
+      "message": "Changed binary file has no post-image lines to map to a symbol."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "docs/knowledge.html",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "docs/knowledge.html",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "docs/knowledge.html",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "docs/knowledge.html",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "docs/knowledge.html",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "docs/knowledge.html",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "docs/knowledge.html",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/pages/GitPulse.css",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "src/pages/__tests__/projectClaims.test.js",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "blast_outside_every_symbol",
+      "path": "vite.config.js",
+      "message": "Changed lines lie outside any indexed symbol; impact is a lower bound."
+    },
+    {
+      "code": "structural_diagnostics_degraded",
+      "message": "DevMap structural diagnostics degraded or incomplete."
+    }
+  ],
+  "sensitive_paths": [],
+  "dependency_paths": []
+}

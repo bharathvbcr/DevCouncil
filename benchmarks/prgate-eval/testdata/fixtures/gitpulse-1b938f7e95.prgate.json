@@ -1,0 +1,517 @@
+{
+  "schema": "devcouncil.pr_gate/v1",
+  "outcome": "failure",
+  "exit_code": 1,
+  "should_post": true,
+  "status_context": "devcouncil/pr-gate",
+  "status_state": "failure",
+  "status_description": "devcouncil pr-gate: 2 blocking finding(s), 10 degraded",
+  "mode": "enforce",
+  "base_sha": "bb1fd990172ec54abb1c955e72e7c22cd8e2f01f",
+  "head_sha": "1b938f7e952f034d5027155e46b550cedd6f6c72",
+  "merge_base_sha": "bb1fd990172ec54abb1c955e72e7c22cd8e2f01f",
+  "blast_completeness_tier": "tiered",
+  "full_suite_fallback": "none",
+  "summary": {
+    "changed_files": 6,
+    "blocking_findings": 2,
+    "advisory_findings": 16,
+    "hard_safety": 0,
+    "stub_allowed": 0,
+    "degraded": 10,
+    "notices": 4,
+    "sensitive_paths": 0,
+    "dependency_paths": 0,
+    "affected_tests": 106,
+    "readonly_seeds": 4,
+    "unrecorded_sites": 10
+  },
+  "gates_run": [
+    "assert_free_test",
+    "devmap_diff_check",
+    "devmap_preview",
+    "devmap_shape_check",
+    "runner_hijack",
+    "secret_scan",
+    "skipped_test",
+    "structural_diagnostics",
+    "stub_detection",
+    "substance"
+  ],
+  "coverage": {
+    "measured": false,
+    "status": "not measured"
+  },
+  "blast": {
+    "available": true,
+    "complete": false,
+    "completeness_tier": "tiered",
+    "full_suite_fallback": "none",
+    "head_sha": "1b938f7e952f034d5027155e46b550cedd6f6c72",
+    "changed_files_count": 6,
+    "seeds_count": 11,
+    "impacted_count": 51,
+    "affected_tests": [
+      "src-tauri/src/adv_b2073_tests.rs",
+      "src-tauri/src/adv_w3gb2_tests.rs",
+      "src-tauri/src/ai/tests/manvi_route_tests.rs",
+      "src-tauri/src/alerts/intake_adv_tests.rs",
+      "src-tauri/src/alerts/intake_tests.rs",
+      "src-tauri/src/alerts/limits_tests.rs",
+      "src-tauri/src/alerts/tests.rs",
+      "src-tauri/src/commands/adv_l5_tests.rs",
+      "src-tauri/src/commands/remote_adv_l1_tests.rs",
+      "src-tauri/src/desktop/instance_tests.rs",
+      "src-tauri/src/devmap/cli.rs",
+      "src-tauri/src/devmap/live.rs",
+      "src-tauri/src/docs/rename_tests.rs",
+      "src-tauri/src/engine/cow_clone/worktree_include/tests.rs",
+      "src-tauri/src/engine/git_cli/run_errors_adversarial_tests.rs",
+      "src-tauri/src/engine/git_writer_adv_l1_tests.rs",
+      "src-tauri/src/engine/git_writer_adv_tests.rs",
+      "src-tauri/src/engine/git_writer_commit_graph_adv_tests.rs",
+      "src-tauri/src/engine/git_writer_commit_graph_tests.rs",
+      "src-tauri/src/engine/git_writer_op_deadline_tests.rs",
+      "src-tauri/src/engine/process/budget_adversarial_tests.rs",
+      "src-tauri/src/engine/process/budget_churn_tests.rs",
+      "src-tauri/src/engine/process/read_cancel_tests.rs",
+      "src-tauri/src/engine/remotes_adv_tests.rs",
+      "src-tauri/src/engine/worktree_cow_tests.rs",
+      "src-tauri/src/engine/worktree_family_adversarial_tests.rs",
+      "src-tauri/src/harness/steward/live_key_tests.rs",
+      "src-tauri/src/hooks/a2a_loop_tests.rs",
+      "src-tauri/src/hooks/adv_l5_tests.rs",
+      "src-tauri/src/hooks/adv_w3c_tests.rs",
+      "src-tauri/src/hooks/cursor_peer_inbox_tests.rs",
+      "src-tauri/src/hooks/deliver/tests.rs",
+      "src-tauri/src/hooks/lease_wrapper_tests.rs",
+      "src-tauri/src/hooks/load_gate_tests.rs",
+      "src-tauri/src/hooks/notify_adv_tests.rs",
+      "src-tauri/src/hooks/notify_input_attack_tests.rs",
+      "src-tauri/src/hooks/notify_input_tests.rs",
+      "src-tauri/src/hooks/notify_protocol_tests.rs",
+      "src-tauri/src/hooks/notify_record_tests.rs",
+      "src-tauri/src/hooks/peer_inbox_tests.rs",
+      "src-tauri/src/hooks/tests/adv_w6_tests.rs",
+      "src-tauri/src/hooks/worktree/tests.rs",
+      "src-tauri/src/ingest/catch_up_progress_tests.rs",
+      "src-tauri/src/ingest/event_time_tests.rs",
+      "src-tauri/src/ingest/family_tests.rs",
+      "src-tauri/src/ingest/reanchor_tests.rs",
+      "src-tauri/src/ingest/reflog_bench_tests.rs",
+      "src-tauri/src/ingest/reflog_coverage_tests.rs",
+      "src-tauri/src/ingest/reflog_replay_tests.rs",
+      "src-tauri/src/ingest/under_adv2_tests.rs",
+      "src-tauri/src/insights/adv_l1_tests.rs",
+      "src-tauri/src/insights/app_facets_tests.rs",
+      "src-tauri/src/insights/entity_collision/tests/adv_w6_entity_tests.rs",
+      "src-tauri/src/insights/head_divergence_tests.rs",
+      "src-tauri/src/insights/merge_adv_tests.rs",
+      "src-tauri/src/insights/merge_conflicts_bench_tests.rs",
+      "src-tauri/src/insights/merge_conflicts_tests.rs",
+      "src-tauri/src/leak_scan/range_tests.rs",
+      "src-tauri/src/leak_scan/staged_tests.rs",
+      "src-tauri/src/leak_scan/worktree_tests.rs",
+      "src-tauri/src/ledger/attribution_tests.rs",
+      "src-tauri/src/ledger/bindings/adversarial2_tests.rs",
+      "src-tauri/src/ledger/bindings/adversarial_tests.rs",
+      "src-tauri/src/ledger/bindings/authority_tests.rs",
+      "src-tauri/src/ledger/freshness_tests.rs",
+      "src-tauri/src/ledger/reliability_tests.rs",
+      "src-tauri/src/mcp/handoff_tests.rs",
+      "src-tauri/src/mcp/ledger_honesty_tests.rs",
+      "src-tauri/src/mcp/ledger_wire_adv_tests.rs",
+      "src-tauri/src/mcp/ledger_wire_golden_tests.rs",
+      "src-tauri/src/mcp/merge_conflicts_adv_tests.rs",
+      "src-tauri/src/mcp/merge_conflicts_tool_tests.rs",
+      "src-tauri/src/mcp/mod.rs",
+      "src-tauri/src/mcp/resources.rs",
+      "src-tauri/src/mcp/turn_checkpoints_tool_tests.rs",
+      "src-tauri/src/remote/tests.rs",
+      "src-tauri/src/secrets/primary_tests.rs",
+      "src-tauri/src/sysload/relief_tests.rs",
+      "src-tauri/src/test_support.rs",
+      "src-tauri/src/test_support/fs_time_tests.rs",
+      "src-tauri/src/test_support/pin_adversary_tests.rs",
+      "src-tauri/src/tool_config.rs",
+      "src-tauri/src/tool_config_turn_checkpoint_tests.rs",
+      "src-tauri/src/workbench/ci_watch_tests.rs",
+      "src-tauri/src/workbench/head_cache_adversarial_tests.rs",
+      "src-tauri/src/workbench/intake_proposals_tests.rs",
+      "src-tauri/src/workbench/notifications/graft/tests.rs",
+      "src-tauri/src/workbench/profile_owner_tests.rs",
+      "src-tauri/src/workbench/profile_upgrade_tests.rs",
+      "src-tauri/src/workbench/reconcile_tests.rs",
+      "src-tauri/src/workbench/verification_driver_tests.rs",
+      "src-tauri/tests/adv_w4a_signal_guard.rs",
+      "src-tauri/tests/adv_w5b_mac_diff.rs",
+      "src-tauri/tests/adv_w5b_signal_guard.rs",
+      "src-tauri/tests/catch_up_integration.rs",
+      "src-tauri/tests/codeintel_real_store.rs",
+      "src-tauri/tests/devcouncil_auto_init.rs",
+      "src-tauri/tests/devmap_embedding.rs",
+      "src-tauri/tests/devmap_serve.rs",
+      "src-tauri/tests/fork_lane.rs",
+      "src-tauri/tests/hook_deadline_reap.rs",
+      "src-tauri/tests/insights_worktree_scale.rs",
+      "src-tauri/tests/mcp_sessions.rs",
+      "src-tauri/tests/process_admission_stress.rs",
+      "src-tauri/tests/repository_trust.rs",
+      "src-tauri/tests/session_ledger_s2.rs"
+    ],
+    "affected_subsystems": [
+      {
+        "subsystem": "specs/005-feature-enablement-and-mods",
+        "layer": "docs",
+        "changed_files": 1,
+        "seeds": 0,
+        "impacted": 0
+      },
+      {
+        "subsystem": "src-tauri/benches",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 2
+      },
+      {
+        "subsystem": "src-tauri/src",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 3,
+        "impacted": 7
+      },
+      {
+        "subsystem": "src-tauri/src/commands",
+        "layer": "core",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 3
+      },
+      {
+        "subsystem": "src-tauri/src/devmap",
+        "layer": "analysis",
+        "changed_files": 1,
+        "seeds": 5,
+        "impacted": 36
+      },
+      {
+        "subsystem": "src-tauri/src/mcp",
+        "layer": "orchestration",
+        "changed_files": 0,
+        "seeds": 0,
+        "impacted": 2
+      },
+      {
+        "subsystem": "src-tauri/src/workbench",
+        "layer": "core",
+        "changed_files": 2,
+        "seeds": 3,
+        "impacted": 1
+      },
+      {
+        "subsystem": "src/lib/features",
+        "layer": "core",
+        "changed_files": 1,
+        "seeds": 0,
+        "impacted": 0
+      }
+    ],
+    "affected_layers": [
+      "analysis",
+      "core",
+      "docs",
+      "orchestration"
+    ],
+    "unattributed_count": 3,
+    "degraded": [
+      {
+        "code": "blast_affected_tests_incomplete",
+        "message": "Affected-test walk stopped at limit; full-suite verification is required."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "specs/005-feature-enablement-and-mods/data-model.md",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "src/lib/features/featureParity.test.ts",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_file_not_indexed",
+        "path": "src/lib/features/featureParity.test.ts",
+        "message": "Changed file is not indexed by DevMap."
+      },
+      {
+        "code": "blast_impact_incomplete",
+        "message": "Impact walk stopped at depth 3 (51 symbols reached); full-suite verification is required."
+      }
+    ],
+    "notices": []
+  },
+  "breaking": {
+    "available": true,
+    "schema": "dc.breaking_check/v1",
+    "verdict": "pass",
+    "blocking_count": 0,
+    "advisory_count": 0,
+    "broken_callers_count": 0,
+    "transitive_broken_callers_count": 0,
+    "updated_callers_count": 0,
+    "route_mismatches_count": 0,
+    "file_cache_hits": 5,
+    "file_cache_misses": 7
+  },
+  "diff_check": {
+    "available": true,
+    "complete": false,
+    "head_sha": "1b938f7e952f034d5027155e46b550cedd6f6c72",
+    "files_checked": 5,
+    "findings_count": 0
+  },
+  "structural": {
+    "available": true,
+    "degraded": true,
+    "generation_id": 4,
+    "unwired_files": 0,
+    "dead_symbols": 0,
+    "stranded_clusters": 0,
+    "duplicate_groups": 0,
+    "structural_bloat": 0,
+    "degraded_codes": [
+      "structural_diagnostics_degraded"
+    ]
+  },
+  "findings": [
+    {
+      "id": "GAP--CLONE18646d57b8a-a0535e65eb",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/devmap/live.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE1752d425445-d468cb6ad3",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/tool_config.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE5759fdb2fd6-23e2a8de13",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/devmap/live.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE4278b06f77e-087473921e",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/tool_config.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE4e6d340acbc-01949fae15",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/workbench/ci_watch_tests.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE7925dbcab1a-dafae9fdaa",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/devmap/live.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE767f6c81285-e71f1ba944",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/devmap/live.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE83a097dda7a-272f3cf9e5",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/tool_config.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE5ffdcb33696-817d65e74f",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/tool_config.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONEf89ddf41d37-f56f0c181f",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/devmap/live.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE5ce82cbfb84-a85bf46198",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/workbench/ci_watch.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE17a230831ae-8e4451215f",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/workbench/ci_watch_tests.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--CLONE67fa1e1e90b-f3d23d6f67",
+      "gap_type": "duplicate_code",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/tool_config.rs",
+      "message": "Duplicated symbol body detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATCYCLEsrctau-c2a5436cdc",
+      "gap_type": "structural_bloat",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/tool_config.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATCYCLEsrctau-aac2e6606c",
+      "gap_type": "structural_bloat",
+      "severity": "medium",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/workbench/ci_watch.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "GAP--BLOATHOTSPOTsrct-c29bca93be",
+      "gap_type": "structural_bloat",
+      "severity": "low",
+      "blocking": false,
+      "hard_safety": false,
+      "path": "src-tauri/src/tool_config.rs",
+      "message": "Structural complexity, hotspot, or import cycle detected in changed files."
+    },
+    {
+      "id": "breaking_symbol_removed_1",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src-tauri/src/tool_config.rs",
+      "message": "Removed symbol still has un-updated callers in the repository."
+    },
+    {
+      "id": "breaking_symbol_removed_2",
+      "gap_type": "breaking_symbol_removed",
+      "severity": "high",
+      "blocking": true,
+      "hard_safety": false,
+      "path": "src-tauri/src/tool_config.rs",
+      "message": "Removed symbol still has un-updated callers in the repository."
+    }
+  ],
+  "stub_allowed": [],
+  "degraded": [
+    {
+      "code": "blast_affected_tests_incomplete",
+      "message": "Affected-test walk stopped at limit; full-suite verification is required."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "specs/005-feature-enablement-and-mods/data-model.md",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "src/lib/features/featureParity.test.ts",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_file_not_indexed",
+      "path": "src/lib/features/featureParity.test.ts",
+      "message": "Changed file is not indexed by DevMap."
+    },
+    {
+      "code": "blast_impact_incomplete",
+      "message": "Impact walk stopped at depth 3 (51 symbols reached); full-suite verification is required."
+    },
+    {
+      "code": "diagnostics_clones_incomplete",
+      "message": "DevMap duplicate-code analysis was incomplete or truncated."
+    },
+    {
+      "code": "diagnostics_dead_incomplete",
+      "message": "DevMap dead-symbol analysis was incomplete."
+    },
+    {
+      "code": "diagnostics_graph_intel_incomplete",
+      "message": "DevMap graph intelligence analysis was incomplete or truncated."
+    },
+    {
+      "code": "diff_check_route_scan_incomplete",
+      "message": "API route shape scan did not complete; route contract analysis is incomplete."
+    },
+    {
+      "code": "shape_check_incomplete",
+      "message": "DevMap API shape-check scan did not complete."
+    }
+  ],
+  "notices": [
+    {
+      "code": "access_readonly_seeds",
+      "message": "Advisory access provenance: 4 changed symbol seed(s) had only read-only recorded accesses."
+    },
+    {
+      "code": "access_unrecorded_sites",
+      "message": "Advisory access provenance: 10 unrecorded access site(s) detected; treat unrecorded sites as unverified."
+    },
+    {
+      "code": "access_walk_truncated",
+      "message": "Advisory access provenance: 7 access walk(s) were truncated or bounded; mutation counts are a lower bound."
+    },
+    {
+      "code": "structural_diagnostics_degraded",
+      "message": "DevMap structural diagnostics degraded or incomplete."
+    }
+  ],
+  "sensitive_paths": [],
+  "dependency_paths": []
+}
