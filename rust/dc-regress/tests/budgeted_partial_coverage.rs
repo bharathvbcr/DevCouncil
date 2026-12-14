@@ -8,9 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use dc_regress::blast::{blast_commit_with_options, AffectedTestFile};
 use dc_regress::change::{changes_between, changes_for_commit, ChangeRefusal, MergeMode};
-use dc_regress::{
-    blast, BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable,
-};
+use dc_regress::{blast, BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable};
 
 struct TempDir(PathBuf);
 
@@ -69,7 +67,11 @@ impl CodeGraph for SimpleGraph {
             .unwrap_or_else(|| (Vec::new(), BlobIdentity::Unknown))
     }
 
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
+    fn cone(
+        &self,
+        _symbol: &str,
+        _depth: u32,
+    ) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
         (Vec::new(), dc_regress::CompletenessEnvelope::clean())
     }
 
@@ -81,7 +83,10 @@ impl CodeGraph for SimpleGraph {
         if seeds.is_empty() {
             (Vec::new(), dc_regress::CompletenessEnvelope::clean())
         } else {
-            (self.impacted.clone(), dc_regress::CompletenessEnvelope::clean())
+            (
+                self.impacted.clone(),
+                dc_regress::CompletenessEnvelope::clean(),
+            )
         }
     }
 
@@ -93,7 +98,10 @@ impl CodeGraph for SimpleGraph {
         if seeds.is_empty() {
             (Vec::new(), dc_regress::CompletenessEnvelope::clean())
         } else {
-            (self.tests.clone(), dc_regress::CompletenessEnvelope::clean())
+            (
+                self.tests.clone(),
+                dc_regress::CompletenessEnvelope::clean(),
+            )
         }
     }
 

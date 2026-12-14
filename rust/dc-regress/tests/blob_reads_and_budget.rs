@@ -250,7 +250,11 @@ impl CodeGraph for SharedGraph {
             basis,
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
+    fn cone(
+        &self,
+        _symbol: &str,
+        _depth: u32,
+    ) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
         (Vec::new(), dc_regress::CompletenessEnvelope::clean())
     }
     fn impacted(
@@ -408,7 +412,11 @@ impl CodeGraph for EmptyGraph {
     fn symbols_in(&self, _file: &str) -> (Vec<GraphSymbol>, BlobIdentity) {
         (Vec::new(), BlobIdentity::Unknown)
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
+    fn cone(
+        &self,
+        _symbol: &str,
+        _depth: u32,
+    ) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
         (Vec::new(), dc_regress::CompletenessEnvelope::clean())
     }
     fn impacted(

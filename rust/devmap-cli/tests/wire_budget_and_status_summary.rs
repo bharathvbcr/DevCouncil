@@ -260,14 +260,16 @@ fn max_json_bytes_trims_status_routes_and_blast_with_retry_guidance() {
         "expected routes retry_guidance to mention --filter: {routes_val}"
     );
 
-    // 3. `impact` trimmed under `--max-json-bytes 2000`
+    // 3. `impact` trimmed under `--max-json-bytes 3000` (full output is ~23 KiB;
+    //    the fixed envelope including `completeness`, `honesty`, `walk_incomplete`,
+    //    and `result_truncation` requires >2000 bytes).
     let (impact_raw, impact_val) = run_json(
         &dir,
         &db,
-        &["--max-json-bytes", "2000", "impact", "core_target"],
+        &["--max-json-bytes", "3000", "impact", "core_target"],
     );
     assert!(
-        impact_raw.trim().len() <= 2000,
+        impact_raw.trim().len() <= 3000,
         "impact JSON exceeded cap: {} bytes",
         impact_raw.trim().len()
     );

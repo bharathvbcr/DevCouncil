@@ -446,7 +446,9 @@ func openGate(root string) (*gate.Gate, error) {
 	// instead of recording that it has none.
 	var subsystems policy.SubsystemMap
 	if m != nil {
-		subsystems = m
+		if areas := m.Areas(); len(areas) > 0 {
+			subsystems = m
+		}
 	}
 	// The gate's Matcher stays nil: fnmatch decides every pattern question
 	// (docs/gusset-candidates.md).
@@ -474,6 +476,11 @@ func openAnnouncedGate(root string, w io.Writer, who string) (*gate.Gate, error)
 	if err != nil {
 		_, _ = fmt.Fprintf(w, "%s: write gate unavailable: %v\n", who, err)
 		return nil, err
+	}
+	if m, ok := g.Subsystems.(*repomap.Map); ok && m != nil {
+		if areas := m.Areas(); len(areas) > 0 {
+			_, _ = fmt.Fprintf(w, "%s: loaded DevMap subsystem map (%d area(s))\n", who, len(areas))
+		}
 	}
 	if weak := g.Report().WeakenedFlags; len(weak) > 0 {
 		_, _ = fmt.Fprintf(w, "%s: write gate running with weakened safety flags: %s\n", who, strings.Join(weak, "; "))

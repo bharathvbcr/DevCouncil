@@ -28,6 +28,7 @@ fn test_g8_parametric_depth_limits_traversal() {
                 resolution: None,
                 details: None,
                 evidence: None,
+                access_mode: None,
             })
             .collect(),
         receiver_types: BTreeMap::new(),
@@ -125,7 +126,12 @@ fn test_v12_dead_honest_counts() {
         .into_iter()
         .filter(|d| !d.is_exempt)
         .collect();
-    let payload = budget_take(dead, 50, |_| 20, devmap_query::CompletenessEnvelope::clean());
+    let payload = budget_take(
+        dead,
+        50,
+        |_| 20,
+        devmap_query::CompletenessEnvelope::clean(),
+    );
     assert_eq!(payload.shown + payload.hidden, payload.total);
     assert_eq!(payload.hidden, payload.total - payload.shown);
     if payload.truncated {
@@ -316,6 +322,7 @@ fn b3_measure_one_file_edit(n: usize) -> B3WriteSet {
                     repo_root: None,
                     discovery_refusals: None,
                     over_limit: None,
+                    package_manifests: None,
                     verify_every_row: false,
                 },
             )

@@ -533,13 +533,29 @@ fn run_hook_inner(
                 .first()
                 .filter(|_| !shell_post)
                 .and_then(|root| compose_write_blast(root, &payload, leftover));
+            // Passive structural diagnostics from the same on-disk generation,
+            // strictly bounded by whatever remains of POST_TOOL_BLAST_BUDGET.
+            // Never waits for the detached rebuild and skips cleanly when the
+            // remaining budget is zero.
+            let diag_leftover = POST_TOOL_BLAST_BUDGET.saturating_sub(started.elapsed());
+            let diagnostics = selection
+                .roots
+                .first()
+                .filter(|_| !shell_post && !diag_leftover.is_zero())
+                .and_then(|root| compose_write_diagnostics(root, &payload, diag_leftover));
+            let combined_context = match (blast, diagnostics) {
+                (Some(b), Some(d)) => Some(format!("{b}\n\n{d}")),
+                (Some(b), None) => Some(b),
+                (None, Some(d)) => Some(d),
+                (None, None) => None,
+            };
             // The exit code stays what a refused detach always gave: 1.
             let exit_code = if detach_error.is_some() { 1 } else { 0 };
             let detach_note =
                 detach_error.map(|error| format!("devmap hook post-tool-use: {error}"));
             Ok(HookOutcome {
                 exit_code,
-                stdout: blast.map(|context| {
+                stdout: combined_context.map(|context| {
                     json!({
                         "hookSpecificOutput": {
                             "hookEventName": "PostToolUse",
@@ -922,7 +938,8 @@ fn unindexed_worktree_notice_with_status(
     })
 }
 
-#[cfg(test)]
+// Every caller is a unix-only test.
+#[cfg(all(test, unix))]
 fn unindexed_worktree_notice(payload: &Value, executable: &Path) -> Option<Value> {
     unindexed_worktree_notice_with_status(payload, executable).map(|notice| notice.stdout)
 }
@@ -1297,6 +1314,25 @@ fn summarize_status(raw: &str) -> String {
             clause.push_str(&format!("; {quarantined} quarantined"));
         }
         _ => {}
+    }
+    if let Some(artifacts) = status.get("artifacts").and_then(Value::as_object) {
+        if artifacts.get("current").and_then(Value::as_bool) == Some(false) {
+            let lag = artifacts.get("lag_generations").and_then(Value::as_u64);
+            let written = artifacts
+                .get("written_from_generation")
+                .and_then(Value::as_u64);
+            match (lag, written) {
+                (Some(n), _) if n > 0 => {
+                    clause.push_str(&format!("; artifacts {n} gen behind"));
+                }
+                (_, None) => {
+                    clause.push_str("; artifacts not written");
+                }
+                _ => {
+                    clause.push_str("; artifacts stale");
+                }
+            }
+        }
     }
     clause
 }
@@ -1922,7 +1958,10 @@ fn compose_write_blast(root: &Path, payload: &Value, budget: Duration) -> Option
     if started.elapsed() >= budget {
         return Some("DevMap blast skipped: opening the store spent the leftover budget.".into());
     }
-    let graph = match dc_regress_store::StoreGraph::new(store, root) {
+    let graph = match match &hook_store {
+        HookStore::Plain(store) => dc_regress_store::StoreGraph::new(store, root),
+        HookStore::Stacked(stacked) => dc_regress_store::StoreGraph::from_stacked(stacked),
+    } {
         Ok(graph) => graph,
         Err(err) => {
             return Some(format!(
@@ -1930,6 +1969,7 @@ fn compose_write_blast(root: &Path, payload: &Value, budget: Duration) -> Option
             ));
         }
     };
+    let graph_root = graph.indexed_repo().to_path_buf();
     let until = match graph.indexed_head() {
         Some(head) => head.to_string(),
         None => {
@@ -1976,7 +2016,7 @@ fn compose_write_blast(root: &Path, payload: &Value, budget: Duration) -> Option
         };
         let report = dc_regress::blast::blast_change_bounded(
             std::ffi::OsStr::new("git"),
-            root,
+            &graph_root,
             &graph,
             &dc_regress::ChangeSet::at(path, *start, *end),
             &label_at,
@@ -1988,11 +2028,317 @@ fn compose_write_blast(root: &Path, payload: &Value, budget: Duration) -> Option
     }
     if locations.len() > MAX_LOCATIONS {
         parts.push(format!(
-            "list short: walked {MAX_LOCATIONS} of {} edited location(s); the rest were capped for context."
-            , locations.len()
+            "list short: walked {MAX_LOCATIONS} of {} edited location(s); the rest were capped for context.",
+            locations.len()
         ));
     }
-    Some(truncate(&parts.join("\n"), POST_TOOL_BLAST_CONTEXT_CAP))
+    let structural =
+        compose_local_structural_warnings(store, &locations, started, budget, MAX_LOCATIONS);
+    let blast_text = parts.join("\n");
+    if let Some(warnings) = structural {
+        // Reserve room for the bounded local structural warnings so a verbose
+        // blast block does not silently clip them out of additionalContext.
+        const STRUCTURAL_CAP: usize = 320;
+        let bounded_warnings = truncate(&warnings, STRUCTURAL_CAP);
+        let blast_cap = POST_TOOL_BLAST_CONTEXT_CAP
+            .saturating_sub(bounded_warnings.len())
+            .saturating_sub(1);
+        let combined = format!("{}\n{}", truncate(&blast_text, blast_cap), bounded_warnings);
+        return Some(truncate(&combined, POST_TOOL_BLAST_CONTEXT_CAP));
+    }
+    Some(truncate(&blast_text, POST_TOOL_BLAST_CONTEXT_CAP))
+}
+
+/// Lightweight, read-only local structural warnings for edited paths using the
+/// already-open on-disk `Store`. Checks ONLY local dead-symbol entries and
+/// whether the file has any local inbound importer — skipping expensive clone
+/// and full-graph `graph_intel` scans to stay within `POST_TOOL_BLAST_BUDGET`.
+fn compose_local_structural_warnings(
+    store: &devmap_store::Store,
+    locations: &[(String, u32, u32)],
+    started: Instant,
+    budget: Duration,
+    max_files: usize,
+) -> Option<String> {
+    const MAX_DEAD_PER_FILE: usize = 5;
+    const LOCAL_IMPORTER_MIN_CONFIDENCE: f32 = 0.4;
+
+    if started.elapsed() >= budget {
+        return None;
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for (path, _, _) in locations {
+        if !seen.contains(&path.as_str()) {
+            seen.push(path.as_str());
+            if seen.len() >= max_files {
+                break;
+            }
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    for path in seen {
+        if started.elapsed() >= budget {
+            break;
+        }
+        if let Ok(dead) = store.dead_symbols_for_file(path, MAX_DEAD_PER_FILE + 1) {
+            if !dead.is_empty() {
+                let names: Vec<&str> = dead
+                    .iter()
+                    .take(MAX_DEAD_PER_FILE)
+                    .map(|d| d.symbol_name.as_str())
+                    .collect();
+                let suffix = if dead.len() > MAX_DEAD_PER_FILE {
+                    " (+more)"
+                } else {
+                    ""
+                };
+                lines.push(format!(
+                    "  {path}: uncalled symbol(s): {}{suffix}",
+                    names.join(", ")
+                ));
+            }
+        }
+        if started.elapsed() >= budget {
+            break;
+        }
+        if !is_likely_hook_unwired_exempt(path) {
+            if let Ok(Some(false)) =
+                store.file_has_local_importer(path, LOCAL_IMPORTER_MIN_CONFIDENCE)
+            {
+                lines.push(format!(
+                    "  {path}: no inbound production importers in index (potentially unwired)"
+                ));
+            }
+        }
+    }
+
+    if lines.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(lines.len() + 1);
+    out.push("DevMap local structural warnings (pre-edit index):".to_string());
+    out.extend(lines);
+    Some(out.join("\n"))
+}
+
+/// Fast path-only filter for test files, entry points, and non-code files so
+/// passive PostToolUse unwired warnings avoid noisy false positives without
+/// needing a full-graph extraction scan.
+fn is_likely_hook_unwired_exempt(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    if lower.contains("/tests/")
+        || lower.starts_with("tests/")
+        || lower.contains("/__tests__/")
+        || lower.contains("/testdata/")
+        || lower.starts_with("testdata/")
+        || lower.contains("/fixtures/")
+        || lower.contains("/vendor/")
+        || lower.starts_with("vendor/")
+        || file_name.starts_with("test_")
+        || file_name.ends_with("_test.go")
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_test.py")
+        || file_name.contains(".test.")
+        || file_name.contains(".spec.")
+    {
+        return true;
+    }
+    matches!(
+        file_name,
+        "main.go"
+            | "main.rs"
+            | "lib.rs"
+            | "mod.rs"
+            | "main.py"
+            | "__init__.py"
+            | "__main__.py"
+            | "index.ts"
+            | "index.tsx"
+            | "index.js"
+            | "index.jsx"
+            | "main.ts"
+            | "main.js"
+            | "app.tsx"
+            | "app.ts"
+    )
+}
+
+/// Passive structural diagnostics for edited files, bounded by whatever
+/// remains of `POST_TOOL_BLAST_BUDGET` after `compose_write_blast`.
+///
+/// Read-only and advisory: never modifies files, never waits for the detached
+/// rebuild, skips cleanly when `budget` is zero or expires, and caps output
+/// size so agent context is never flooded.
+fn compose_write_diagnostics(root: &Path, payload: &Value, budget: Duration) -> Option<String> {
+    const POST_TOOL_DIAGNOSTICS_TOKEN_BUDGET: u32 = 1000;
+    const POST_TOOL_DIAGNOSTICS_CONTEXT_CAP: usize = 1200;
+    const MAX_DIAG_PATHS: usize = 4;
+    const MAX_DIAG_ITEMS: usize = 6;
+
+    let started = Instant::now();
+    if budget.is_zero() {
+        return None;
+    }
+    let locations = edited_locations(root, payload);
+    let mut paths: Vec<String> = Vec::new();
+    for (path, _, _) in locations.into_iter().take(MAX_DIAG_PATHS) {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    if paths.is_empty() {
+        return None;
+    }
+    let has_store = [
+        root.join(".devcouncil/codeintel/devmap.sqlite"),
+        root.join(".devmap/codeintel/devmap.sqlite"),
+        root.join(".devcouncil/codeintel/stack_lease.json"),
+        root.join(".devmap/codeintel/stack_lease.json"),
+    ]
+    .iter()
+    .any(|path| path.is_file());
+    if !has_store {
+        return None;
+    }
+    let remaining = budget.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return None;
+    }
+    let hook_store = match HookStore::open(root, remaining) {
+        Ok(Some(hook_store)) => hook_store,
+        _ => return None,
+    };
+    if started.elapsed() >= budget {
+        return None;
+    }
+
+    let engine = match &hook_store {
+        HookStore::Plain(store) => devmap_query::StoreQueryEngine::new(store.as_ref()),
+        HookStore::Stacked(stacked) => devmap_query::StoreQueryEngine::new(stacked.base_store())
+            .with_stacked(Some(stacked.as_ref())),
+    };
+    // Skip git-log churn inside PostToolUse so the in-process query stays well
+    // within POST_TOOL_BLAST_BUDGET.
+    let report = engine
+        .diagnostics(POST_TOOL_DIAGNOSTICS_TOKEN_BUDGET, &paths, false)
+        .ok()?;
+    if matches!(
+        report.resolution,
+        devmap_query::ResolutionAvailability::Unavailable { .. }
+    ) {
+        return None;
+    }
+
+    let freshness = hook_store.store().query_source_freshness();
+    let label = match freshness.fresh {
+        Some(false) => "pre-edit / stale index (rebuild detached)",
+        _ => "pre-edit index (rebuild detached)",
+    };
+
+    let mut warnings: Vec<String> = Vec::new();
+    for path in &report.unwired.paths {
+        if warnings.len() >= MAX_DIAG_ITEMS {
+            break;
+        }
+        warnings.push(format!(
+            "  unwired file: {path} (no production imports; wire or verify entry point)"
+        ));
+    }
+    for sym in report.dead.items.iter().filter(|s| !s.is_exempt) {
+        if warnings.len() >= MAX_DIAG_ITEMS {
+            break;
+        }
+        warnings.push(format!(
+            "  dead symbol: {}::{} (confidence {:.2}; call/register or review)",
+            sym.file_path, sym.symbol_name, sym.confidence
+        ));
+    }
+    if let Some(clusters) = &report.dead.dead_clusters {
+        for cluster in clusters {
+            if warnings.len() >= MAX_DIAG_ITEMS {
+                break;
+            }
+            let sample: Vec<&str> = cluster.members.iter().take(2).map(String::as_str).collect();
+            warnings.push(format!(
+                "  stranded cycle: {} symbol(s) [{}]",
+                cluster.size,
+                sample.join(", ")
+            ));
+        }
+    }
+    for group in &report.clones.groups.items {
+        if warnings.len() >= MAX_DIAG_ITEMS {
+            break;
+        }
+        let sample: Vec<String> = group
+            .members
+            .iter()
+            .take(2)
+            .map(|m| format!("{}::{}", m.file_path, m.symbol_name))
+            .collect();
+        warnings.push(format!(
+            "  duplicate body ({} members, {} nodes): {}",
+            group.members.len(),
+            group.min_nodes,
+            sample.join(" == ")
+        ));
+    }
+    for cycle in &report.graph_intel.circular_imports {
+        if warnings.len() >= MAX_DIAG_ITEMS {
+            break;
+        }
+        warnings.push(format!(
+            "  circular import ({} files): {}",
+            cycle.length,
+            cycle.nodes.join(" -> ")
+        ));
+    }
+    for node in &report.graph_intel.god_nodes {
+        if warnings.len() >= MAX_DIAG_ITEMS {
+            break;
+        }
+        warnings.push(format!(
+            "  god node: {}::{} (degree {}, fan-in {}, fan-out {})",
+            node.path, node.name, node.degree, node.fan_in, node.fan_out
+        ));
+    }
+
+    let mut incomplete_notes: Vec<&str> = Vec::new();
+    if report.dead.walk_incomplete.is_some() {
+        incomplete_notes.push("dead-walk partial");
+    }
+    if report.dead.dead_clusters_incomplete.is_some() {
+        incomplete_notes.push("clusters incomplete");
+    }
+    if report.unwired.incomplete_reason.is_some() {
+        incomplete_notes.push("unwired incomplete");
+    }
+    if report.graph_intel.incomplete_reason.is_some() {
+        incomplete_notes.push("graph-intel incomplete");
+    }
+
+    if warnings.is_empty() && incomplete_notes.is_empty() {
+        return None;
+    }
+
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "DevMap passive structural diagnostics from {label} (read-only warnings):"
+    ));
+    lines.extend(warnings);
+    if !incomplete_notes.is_empty() {
+        lines.push(format!(
+            "  note: diagnostic pass incomplete ({})",
+            incomplete_notes.join(", ")
+        ));
+    }
+    Some(truncate(
+        &lines.join("\n"),
+        POST_TOOL_DIAGNOSTICS_CONTEXT_CAP,
+    ))
 }
 
 /// The stacked-lane line of a hook blast report. It reads only what is already
@@ -2011,9 +2357,9 @@ fn stacked_blast_note(stacked: &devmap_query::StackedStore) -> String {
     };
     match in_delta {
         Some(delta) => format!(
-            "stacked lane: {delta} file(s) are dirty or deleted in the delta{missing}; unsynced count not computed within the hook budget; the walk reads the immutable base, so this list is a lower bound."
+            "stacked lane: {delta} file(s) are dirty or deleted in the delta{missing}; unsynced count not computed within the hook budget; the walk reads the stacked base+delta graph, so unsynced edits are not included and this list is a lower bound."
         ),
-        None => "stacked lane: the delta counts could not be read and the unsynced count was not computed within the hook budget; the walk reads the immutable base, so this list is a lower bound.".into(),
+        None => "stacked lane: the delta counts could not be read and the unsynced count was not computed within the hook budget; the walk reads the stacked base+delta graph, so unsynced edits are not included and this list is a lower bound.".into(),
     }
 }
 
@@ -3303,10 +3649,16 @@ fn acquire_or_mark_dirty(root: &Path, lock_dir: &Path) -> anyhow::Result<bool> {
     try_acquire_lock_dir(lock_dir)
 }
 
-/// `build`'s argument vector; `--seed-from` is present exactly when a main
-/// checkout was named.
+/// `build`'s argument vector; `--repo-map` keeps `repo_map.json` and
+/// `<db>.artifacts.json` current on detached hook builds, and `--seed-from`
+/// is present exactly when a main checkout was named.
 fn build_args(root: &Path, seed_from: Option<&Path>) -> Vec<std::ffi::OsString> {
-    let mut args = vec!["--root".into(), root.as_os_str().to_owned(), "build".into()];
+    let mut args = vec![
+        "--root".into(),
+        root.as_os_str().to_owned(),
+        "build".into(),
+        "--repo-map".into(),
+    ];
     if let Some(main) = seed_from {
         args.push("--seed-from".into());
         args.push(main.as_os_str().to_owned());
@@ -5355,7 +5707,7 @@ mod tests {
             outcome.stderr_line
         );
         let expected = format!(
-            "--root\n{}\nbuild\n--seed-from\n{}\n",
+            "--root\n{}\nbuild\n--repo-map\n--seed-from\n{}\n",
             lane.lane.display(),
             lane.main.display()
         );
@@ -5567,7 +5919,7 @@ mod tests {
                 lane.main_lock().is_dir(),
                 "{case}: no rebuild was started: {text:?}"
             );
-            let expected = format!("--root\n{}\nbuild\n", lane.main.display());
+            let expected = format!("--root\n{}\nbuild\n--repo-map\n", lane.main.display());
             assert!(
                 eventually(|| fs::read_to_string(&lane.args).is_ok_and(|got| got == expected)),
                 "{case}: the rebuild was not an incremental build of the root: {:?}",
@@ -5703,7 +6055,7 @@ mod tests {
     #[cfg(unix)]
     fn expected_seed_args(root: &Path, main: &Path) -> String {
         format!(
-            "--root\n{}\nbuild\n--seed-from\n{}\n",
+            "--root\n{}\nbuild\n--repo-map\n--seed-from\n{}\n",
             root.display(),
             main.display()
         )
@@ -5969,7 +6321,7 @@ mod tests {
         assert_eq!(outcome.exit_code, 0, "{:?}", outcome.stderr_line);
         assert!(lane.main_lock().is_dir(), "main was not rebuilt");
         assert!(!lane.lock().exists(), "the cwd worktree was seeded");
-        let expected = format!("--root\n{}\nbuild\n", lane.main.display());
+        let expected = format!("--root\n{}\nbuild\n--repo-map\n", lane.main.display());
         assert!(
             eventually(|| fs::read_to_string(&lane.args).is_ok_and(|got| got == expected)),
             "{:?}",
@@ -6200,7 +6552,7 @@ mod tests {
                 lane.main_lock().is_dir(),
                 "{command}: no build was scheduled"
             );
-            let expected = format!("--root\n{}\nbuild\n", lane.main.display());
+            let expected = format!("--root\n{}\nbuild\n--repo-map\n", lane.main.display());
             assert!(
                 eventually(|| fs::read_to_string(&lane.args).is_ok_and(|got| got == expected)),
                 "{command}: wrong build: {:?}",
@@ -7693,6 +8045,72 @@ mod tests {
         assert!(summary.starts_with("ready"), "{summary}");
         assert!(summary.contains("10824 symbols/35518 edges"), "{summary}");
         assert!(summary.contains("gen 2248"), "{summary}");
+    }
+
+    #[test]
+    fn status_summary_surfaces_artifact_lag_when_artifacts_are_not_current() {
+        let lagging = serde_json::json!({
+            "query_ready": true,
+            "is_fresh": true,
+            "rebuild_required": false,
+            "node_count": 42,
+            "edge_count": 84,
+            "generation_id": 7,
+            "artifacts": {
+                "current": false,
+                "written_from_generation": 4,
+                "store_generation": 7,
+                "lag_generations": 3,
+                "reason": "artifacts lag behind store",
+                "outputs": {"repo_map": true},
+                "output_generations": {"repo_map": 4}
+            }
+        })
+        .to_string();
+        let summary = summarize_status(&lagging);
+        assert!(summary.contains("artifacts 3 gen behind"), "{summary}");
+
+        let missing = serde_json::json!({
+            "query_ready": true,
+            "is_fresh": true,
+            "rebuild_required": false,
+            "node_count": 42,
+            "edge_count": 84,
+            "generation_id": 7,
+            "artifacts": {
+                "current": false,
+                "written_from_generation": null,
+                "store_generation": 7,
+                "lag_generations": null,
+                "reason": "no artifact stamp",
+                "outputs": {},
+                "output_generations": {}
+            }
+        })
+        .to_string();
+        let summary = summarize_status(&missing);
+        assert!(summary.contains("artifacts not written"), "{summary}");
+
+        let current = serde_json::json!({
+            "query_ready": true,
+            "is_fresh": true,
+            "rebuild_required": false,
+            "node_count": 42,
+            "edge_count": 84,
+            "generation_id": 7,
+            "artifacts": {
+                "current": true,
+                "written_from_generation": 7,
+                "store_generation": 7,
+                "lag_generations": 0,
+                "reason": null,
+                "outputs": {"repo_map": true},
+                "output_generations": {"repo_map": 7}
+            }
+        })
+        .to_string();
+        let summary = summarize_status(&current);
+        assert!(!summary.contains("artifacts"), "{summary}");
     }
 
     #[test]
@@ -9788,7 +10206,7 @@ mod tests {
             "the linked worktree's earlier window should still be open"
         );
         let expected = format!(
-            "--root\n{}\nbuild\n--seed-from\n{}\n",
+            "--root\n{}\nbuild\n--repo-map\n--seed-from\n{}\n",
             lane.lane.display(),
             lane.main.display()
         );
@@ -9855,6 +10273,7 @@ mod tests {
             presence: devmap_query::SkeletonPresence::Indexed,
             items: (0..80)
                 .map(|i| devmap_query::SkeletonSymbol {
+                    file_path: "pkg/mod.py".into(),
                     qualified_name: format!("pkg/mod.py::f{i}"),
                     kind: "Function".into(),
                     start_line: i + 1,
@@ -9900,6 +10319,7 @@ mod tests {
             presence: devmap_query::SkeletonPresence::Indexed,
             items: vec![
                 devmap_query::SkeletonSymbol {
+                    file_path: "a.py".into(),
                     qualified_name: "a.py::weird".into(),
                     kind: "Function".into(),
                     start_line: 1,
@@ -9912,6 +10332,7 @@ mod tests {
                     withheld: None,
                 },
                 devmap_query::SkeletonSymbol {
+                    file_path: "a.py".into(),
                     qualified_name: "a.py::bare".into(),
                     kind: "Function".into(),
                     start_line: 5,
@@ -10157,6 +10578,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// PostToolUse blast on a stacked lane constructs `StoreGraph::from_stacked`
+    /// so callers added in `delta.sqlite` appear in the blast output rather than
+    /// being dropped by unwrapping `base_store()`.
+    #[test]
+    fn stacked_hook_blast_sees_synced_delta_callers() {
+        let (base, _main, lane) = stacked_lane_fixture("stacked-blast-delta-caller");
+        std::fs::write(
+            lane.join("caller.rs"),
+            "use crate::lib::base_only;\npub fn lane_delta_caller() -> i32 { base_only() }\n",
+        )
+        .unwrap();
+        {
+            let mut stacked = devmap_query::StackedStore::open(&lane).expect("open lane");
+            stacked.sync_worktree().expect("sync delta");
+        }
+        let payload = json!({
+            "file_path": lane.join("lib.rs").to_str().unwrap(),
+            "old_string": "pub fn base_only() -> i32 { 1 }",
+            "new_string": "pub fn base_only() -> i32 { 2 }"
+        });
+        let note = compose_write_blast(&lane, &payload, Duration::from_secs(10))
+            .expect("stacked hook blast must produce output");
+        assert!(
+            note.contains("lane_delta_caller"),
+            "hook blast on stacked lane must include synced delta caller: {note}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// The hook surfaces why a stacked lane cannot be read, with the recovery
     /// command, instead of the bare "could not be opened": here a lease left by
     /// an earlier format (v1).
@@ -10178,6 +10628,33 @@ mod tests {
         assert!(
             !note.contains("could not be opened; list is empty"),
             "{note}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn post_tool_use_blast_on_stacked_lane_includes_delta_callers() {
+        let (base, _main, lane) = stacked_lane_fixture("stacked-blast-delta");
+        // Add a new caller in the stacked worktree and sync delta.sqlite.
+        std::fs::write(
+            lane.join("delta_caller.rs"),
+            "use crate::lib::base_only;\npub fn stacked_hook_caller() {\n    base_only();\n}\n",
+        )
+        .unwrap();
+        {
+            let mut stacked = devmap_query::StackedStore::open(&lane).expect("open lane");
+            stacked.sync_worktree().expect("sync delta");
+        }
+        let payload = json!({
+            "file_path": lane.join("lib.rs").to_str().unwrap(),
+            "old_string": "pub fn base_only()",
+            "new_string": "pub fn base_only() /* edited */"
+        });
+        let note = compose_write_blast(&lane, &payload, Duration::from_secs(10))
+            .expect("stacked lane blast must produce a note");
+        assert!(
+            note.contains("stacked_hook_caller"),
+            "PostToolUse blast hook must use StoreGraph::from_stacked and include delta callers: {note}"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -11894,6 +12371,7 @@ mod lock_tests {
                 "--root".to_string(),
                 fx.lane.display().to_string(),
                 "build".to_string(),
+                "--repo-map".to_string(),
                 "--seed-from".to_string(),
                 fx.main.display().to_string(),
             ]
@@ -11912,10 +12390,11 @@ mod lock_tests {
             vec![
                 "--root".to_string(),
                 fx.lane.display().to_string(),
-                "build".to_string()
+                "build".to_string(),
+                "--repo-map".to_string(),
             ]
         );
-        assert_eq!(build_args(&fx.lane, None).len(), 3);
+        assert_eq!(build_args(&fx.lane, None).len(), 4);
     }
 
     /// Not opted in (the main checkout has no store): nothing is started.
@@ -12722,6 +13201,137 @@ mod attack_hook_trust {
             "workspace_roots auto-seed must report seeded build in stdout: {:?}",
             outcome_ws.stdout
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn post_tool_diagnostics_skips_when_budget_is_zero() {
+        let base = scratch("diag-zero");
+        let file = base.join("orphan.py");
+        fs::write(&file, "def never_called():\n    return 1\n").unwrap();
+        let payload = json!({"file_path": file.to_str().unwrap()});
+        let out = compose_write_diagnostics(&base, &payload, Duration::ZERO);
+        let _ = fs::remove_dir_all(&base);
+        assert!(out.is_none(), "zero budget must skip diagnostics cleanly");
+    }
+
+    #[test]
+    fn post_tool_diagnostics_emits_bounded_passive_warning_for_indexed_repo() {
+        let base = scratch("diag-passive");
+        let file = base.join("orphan.py");
+        let original = "def never_called_helper():\n    return 42\n";
+        fs::write(&file, original).unwrap();
+
+        let db = devmap_extract::paths::store_path(&base);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = devmap_store::Store::open(&db).unwrap();
+        store.bind_repo_root(&base.canonicalize().unwrap()).unwrap();
+        let exts = vec![devmap_extract::extract_file("orphan.py", original)];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                "1111111111111111111111111111111111111111",
+            )
+            .unwrap();
+        drop(store);
+
+        let payload = json!({"file_path": file.to_str().unwrap()});
+        let out = compose_write_diagnostics(&base, &payload, Duration::from_secs(2));
+        // File must never be modified or deleted by passive diagnostics.
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        let _ = fs::remove_dir_all(&base);
+
+        let text = out.expect("expected passive diagnostics warning for unwired/dead orphan.py");
+        assert!(
+            text.len() <= 1232,
+            "diagnostics note exceeded cap: {} bytes",
+            text.len()
+        );
+        assert!(
+            text.contains("DevMap passive structural diagnostics"),
+            "expected diagnostics label in {text:?}"
+        );
+        assert!(
+            text.contains("unwired file: orphan.py")
+                && text.contains("dead symbol: orphan.py::never_called_helper"),
+            "expected unwired file and dead symbol warnings in {text:?}"
+        );
+    }
+
+    #[test]
+    fn post_tool_use_local_structural_warnings_report_dead_and_unwired_within_budget() {
+        let base = scratch("local-structural");
+        let db_path = base.join("devmap.sqlite");
+        let store = devmap_store::Store::open(&db_path).expect("open store");
+
+        let exts = vec![devmap_extract::extract_file(
+            "pkg/orphan.py",
+            "def _unused_helper():\n    return 1\n",
+        )];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).expect("resolve");
+        let mut analysis = devmap_analyze::analyze(&exts, &res);
+        if !analysis
+            .dead_symbols
+            .iter()
+            .any(|d| d.symbol_name == "_unused_helper" && !d.is_exempt)
+        {
+            analysis
+                .dead_symbols
+                .push(devmap_analyze::DeadSymbolReport {
+                    symbol_name: "_unused_helper".into(),
+                    file_path: "pkg/orphan.py".into(),
+                    confidence: 0.9,
+                    is_exempt: false,
+                    exemption_reason: None,
+                    evidence: None,
+                });
+        }
+        store
+            .save_generation(&exts, &res, &analysis)
+            .expect("save generation");
+
+        let locations = vec![("pkg/orphan.py".to_string(), 1, 3)];
+        let note = compose_local_structural_warnings(
+            &store,
+            &locations,
+            Instant::now(),
+            POST_TOOL_BLAST_BUDGET,
+            4,
+        )
+        .expect("expected local structural warning");
+        assert!(
+            note.contains("_unused_helper"),
+            "missing dead symbol warning: {note}"
+        );
+        assert!(
+            note.contains("potentially unwired"),
+            "missing unwired file warning: {note}"
+        );
+
+        // Expired budget must return None immediately without blocking.
+        let expired = compose_local_structural_warnings(
+            &store,
+            &locations,
+            Instant::now(),
+            Duration::ZERO,
+            4,
+        );
+        assert!(expired.is_none(), "zero budget must skip local warnings");
+
+        // Test files and entry points are not flagged as unwired.
+        assert!(is_likely_hook_unwired_exempt("pkg/foo_test.go"));
+        assert!(is_likely_hook_unwired_exempt("src/main.rs"));
+        assert!(!is_likely_hook_unwired_exempt("pkg/orphan.py"));
 
         let _ = fs::remove_dir_all(&base);
     }

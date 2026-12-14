@@ -88,7 +88,11 @@ impl CodeGraph for FakeGraph {
             self.basis.clone(),
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
+    fn cone(
+        &self,
+        _symbol: &str,
+        _depth: u32,
+    ) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
         (self.cone.clone(), dc_regress::CompletenessEnvelope::clean())
     }
     /// The inbound direction, which these tests do not exercise: they are
@@ -107,7 +111,10 @@ impl CodeGraph for FakeGraph {
         &self,
         _seeds: &[String],
         _depth: u32,
-    ) -> (Vec<dc_regress::AffectedTestFile>, dc_regress::CompletenessEnvelope) {
+    ) -> (
+        Vec<dc_regress::AffectedTestFile>,
+        dc_regress::CompletenessEnvelope,
+    ) {
         (Vec::new(), dc_regress::CompletenessEnvelope::clean())
     }
     fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {

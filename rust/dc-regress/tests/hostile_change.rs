@@ -12,9 +12,7 @@
 
 use dc_regress::blast::{blast_change_with_program, UnattributedReason, MAX_SEED_SYMBOLS};
 use dc_regress::change::{parse_diff, ChangeRefusal, ChangeStatus, ChangedRange, FileChange};
-use dc_regress::{
-    AffectedTestFile, BlobIdentity, ChangeSet, CodeGraph, ConeEntry, GraphSymbol,
-};
+use dc_regress::{AffectedTestFile, BlobIdentity, ChangeSet, CodeGraph, ConeEntry, GraphSymbol};
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -88,7 +86,11 @@ impl CodeGraph for Graph {
             self.basis.clone(),
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
+    fn cone(
+        &self,
+        _symbol: &str,
+        _depth: u32,
+    ) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
         (Vec::new(), dc_regress::CompletenessEnvelope::clean())
     }
     fn impacted(

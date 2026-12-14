@@ -246,10 +246,10 @@ impl CompletenessEnvelope {
         if self.staleness.generation_id.is_none() {
             self.staleness.generation_id = other.staleness.generation_id;
         }
-        if self.staleness.reason.is_none() || other.staleness.fresh == Some(false) {
-            if other.staleness.reason.is_some() {
-                self.staleness.reason = other.staleness.reason.clone();
-            }
+        if (self.staleness.reason.is_none() || other.staleness.fresh == Some(false))
+            && other.staleness.reason.is_some()
+        {
+            self.staleness.reason = other.staleness.reason.clone();
         }
         if let Some(age) = other.staleness.verified_age_ms {
             self.staleness.verified_age_ms = Some(
@@ -259,18 +259,12 @@ impl CompletenessEnvelope {
             );
         }
         if let Some(p) = other.staleness.pending_count {
-            self.staleness.pending_count = Some(
-                self.staleness
-                    .pending_count
-                    .map_or(p, |cur| cur.max(p)),
-            );
+            self.staleness.pending_count =
+                Some(self.staleness.pending_count.map_or(p, |cur| cur.max(p)));
         }
         if let Some(q) = other.staleness.quarantined_count {
-            self.staleness.quarantined_count = Some(
-                self.staleness
-                    .quarantined_count
-                    .map_or(q, |cur| cur.max(q)),
-            );
+            self.staleness.quarantined_count =
+                Some(self.staleness.quarantined_count.map_or(q, |cur| cur.max(q)));
         }
 
         // Cap truncation
@@ -402,15 +396,13 @@ mod tests {
 
         let env = CompletenessEnvelope::clean();
         let val = serde_json::to_value(&env).expect("serialize");
-        let keys: BTreeSet<String> = val
-            .as_object()
-            .expect("object")
-            .keys()
-            .cloned()
-            .collect();
+        let keys: BTreeSet<String> = val.as_object().expect("object").keys().cloned().collect();
 
         assert_eq!(keys, required, "serialized keys must match schema required");
-        assert_eq!(keys, properties, "serialized keys must match schema properties");
+        assert_eq!(
+            keys, properties,
+            "serialized keys must match schema properties"
+        );
     }
 
     #[test]

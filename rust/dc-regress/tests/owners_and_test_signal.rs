@@ -8,14 +8,13 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+#[cfg(unix)]
+use dc_regress::blast::OWNER_PATH_CHUNK_SIZE;
 use dc_regress::blast::{
     blast_change_with_program, owners_for_paths_with_program, TestSignal, OWNER_COMMIT_CAP,
-    OWNER_PATH_CHUNK_SIZE,
 };
 use dc_regress::change::{ChangeSet, ChangeStatus, ChangedRange, FileChange};
-use dc_regress::{
-    AffectedTestFile, BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable,
-};
+use dc_regress::{AffectedTestFile, BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable};
 
 static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
@@ -70,7 +69,11 @@ impl CodeGraph for FakeGraph {
             self.basis.clone().unwrap_or(BlobIdentity::Unknown),
         )
     }
-    fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
+    fn cone(
+        &self,
+        _symbol: &str,
+        _depth: u32,
+    ) -> (Vec<ConeEntry>, dc_regress::CompletenessEnvelope) {
         (Vec::new(), dc_regress::CompletenessEnvelope::clean())
     }
     fn impacted(
