@@ -2542,12 +2542,14 @@ fn plugin_health(home: &Path) -> PluginHealth {
                  the installed version is unchecked"
             ));
         }
-        if let Some(error) = &install.load_error {
-            issues.push(format!(
-                "{prefix}cannot tell whether Claude Code loads the Dev Map plugin in place from \
-                 its marketplace ({error}); only the install record's copy is checked, and it \
-                 may not be the one sessions load"
-            ));
+        if install.enabled != Some(false) {
+            if let Some(error) = &install.load_error {
+                issues.push(format!(
+                    "{prefix}cannot tell whether Claude Code loads the Dev Map plugin in place from \
+                     its marketplace ({error}); only the install record's copy is checked, and it \
+                     may not be the one sessions load"
+                ));
+            }
         }
         if !install.leftovers.is_empty() {
             let names = install
