@@ -78,6 +78,196 @@ export interface CodeGraphGlobeFrame {
 export const GLOBE_LABEL_MIN_DEPTH = 0.3;
 const GLOBE_BACK_ALPHA = 0.18;
 
+/** Content-space cell size (px) for the uniform spatial hit-test grid. */
+const GRID_CELL_SIZE = 24;
+/** Numeric key packing bias for (cx, cy) cell coordinates without string allocations. */
+const CELL_KEY_BIAS = 1 << 20;
+const CELL_KEY_STRIDE = CELL_KEY_BIAS * 2;
+/** Cap per-link cell insertions; longer links fall back to `largeLinks`. */
+const MAX_LINK_CELLS = 512;
+/** Fall back to linear scan when tiny zoom scales expand the query across too many cells. */
+const MAX_QUERY_CELLS = 256;
+/** Holten (2006) hierarchical edge bundling strength for passive cross-community overview links. */
+const BUNDLE_BETA = 0.75;
+
+interface SpatialHitIndex {
+  nodeCells: Map<number, number[]>;
+  linkCells: Map<number, number[]>;
+  largeLinks: number[];
+  maxNodeRadius: number;
+  minCellX: number;
+  maxCellX: number;
+  minCellY: number;
+  maxCellY: number;
+  hasIndexedCells: boolean;
+  useLinearFallback: boolean;
+  linkStamps: Uint32Array;
+  stamp: number;
+}
+
+const spatialIndexCache = new WeakMap<CodeGraphModel, SpatialHitIndex>();
+
+function cellCoord(value: number): number {
+  return Math.floor(value / GRID_CELL_SIZE);
+}
+
+function cellInRange(c: number): boolean {
+  return c >= -CELL_KEY_BIAS && c < CELL_KEY_BIAS;
+}
+
+function cellKey(cx: number, cy: number): number {
+  return (cx + CELL_KEY_BIAS) * CELL_KEY_STRIDE + (cy + CELL_KEY_BIAS);
+}
+
+function pushCell(map: Map<number, number[]>, cx: number, cy: number, value: number): void {
+  const key = cellKey(cx, cy);
+  const bucket = map.get(key);
+  if (bucket) bucket.push(value);
+  else map.set(key, [value]);
+}
+
+function indexLinkSegment(
+  linkCells: Map<number, number[]>,
+  largeLinks: number[],
+  linkIndex: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): void {
+  const x0 = cellCoord(ax);
+  const y0 = cellCoord(ay);
+  const x1 = cellCoord(bx);
+  const y1 = cellCoord(by);
+  if (!cellInRange(x0) || !cellInRange(y0) || !cellInRange(x1) || !cellInRange(y1)) {
+    largeLinks.push(linkIndex);
+    return;
+  }
+  const minX = Math.min(x0, x1);
+  const maxX = Math.max(x0, x1);
+  const minY = Math.min(y0, y1);
+  const maxY = Math.max(y0, y1);
+  // Short links (<= 3x3 cells): insert directly into their bounding box cells.
+  if (maxX - minX <= 2 && maxY - minY <= 2) {
+    for (let cx = minX; cx <= maxX; cx++) {
+      for (let cy = minY; cy <= maxY; cy++) {
+        pushCell(linkCells, cx, cy, linkIndex);
+      }
+    }
+    return;
+  }
+  // Longer links: traverse only the grid cells the segment actually crosses (2D DDA).
+  const manhattan = Math.abs(x1 - x0) + Math.abs(y1 - y0);
+  if (manhattan > MAX_LINK_CELLS) {
+    largeLinks.push(linkIndex);
+    return;
+  }
+  const dx = bx - ax;
+  const dy = by - ay;
+  const stepX = dx > 0 ? 1 : dx < 0 ? -1 : 0;
+  const stepY = dy > 0 ? 1 : dy < 0 ? -1 : 0;
+  const tDeltaX = stepX !== 0 ? Math.abs(GRID_CELL_SIZE / dx) : Infinity;
+  const tDeltaY = stepY !== 0 ? Math.abs(GRID_CELL_SIZE / dy) : Infinity;
+  const nextBoundaryX = stepX > 0 ? (x0 + 1) * GRID_CELL_SIZE : x0 * GRID_CELL_SIZE;
+  const nextBoundaryY = stepY > 0 ? (y0 + 1) * GRID_CELL_SIZE : y0 * GRID_CELL_SIZE;
+  let tMaxX = stepX !== 0 ? (nextBoundaryX - ax) / dx : Infinity;
+  let tMaxY = stepY !== 0 ? (nextBoundaryY - ay) / dy : Infinity;
+  let cx = x0;
+  let cy = y0;
+  let steps = 0;
+  const maxSteps = manhattan + 2;
+  while ((cx !== x1 || cy !== y1) && steps <= maxSteps) {
+    pushCell(linkCells, cx, cy, linkIndex);
+    if (tMaxX < tMaxY) {
+      cx += stepX;
+      tMaxX += tDeltaX;
+    } else if (tMaxY < tMaxX) {
+      cy += stepY;
+      tMaxY += tDeltaY;
+    } else {
+      // Exact grid corner crossing: include both orthogonal neighbors so boundary queries never miss.
+      if (cellInRange(cx + stepX)) pushCell(linkCells, cx + stepX, cy, linkIndex);
+      if (cellInRange(cy + stepY)) pushCell(linkCells, cx, cy + stepY, linkIndex);
+      cx += stepX;
+      cy += stepY;
+      tMaxX += tDeltaX;
+      tMaxY += tDeltaY;
+    }
+    if ((stepX > 0 && cx > x1) || (stepX < 0 && cx < x1)) cx = x1;
+    if ((stepY > 0 && cy > y1) || (stepY < 0 && cy < y1)) cy = y1;
+    steps += 1;
+  }
+  pushCell(linkCells, x1, y1, linkIndex);
+}
+
+function buildSpatialHitIndex(model: CodeGraphModel): SpatialHitIndex {
+  const nodeCells = new Map<number, number[]>();
+  const linkCells = new Map<number, number[]>();
+  const largeLinks: number[] = [];
+  let maxNodeRadius = 0;
+  let minCellX = Infinity;
+  let maxCellX = -Infinity;
+  let minCellY = Infinity;
+  let maxCellY = -Infinity;
+  let hasIndexedCells = false;
+  let useLinearFallback = false;
+
+  for (let i = 0; i < model.nodes.length; i++) {
+    const node = model.nodes[i];
+    if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) continue;
+    if (Number.isFinite(node.radius) && node.radius > maxNodeRadius) {
+      maxNodeRadius = node.radius;
+    }
+    const cx = cellCoord(node.x);
+    const cy = cellCoord(node.y);
+    if (!cellInRange(cx) || !cellInRange(cy)) {
+      useLinearFallback = true;
+      break;
+    }
+    pushCell(nodeCells, cx, cy, i);
+    if (cx < minCellX) minCellX = cx;
+    if (cx > maxCellX) maxCellX = cx;
+    if (cy < minCellY) minCellY = cy;
+    if (cy > maxCellY) maxCellY = cy;
+    hasIndexedCells = true;
+  }
+
+  if (!useLinearFallback) {
+    for (let i = 0; i < model.links.length; i++) {
+      const link = model.links[i];
+      const a = model.nodes[link.sourceIndex];
+      const b = model.nodes[link.targetIndex];
+      if (!a || !b) continue;
+      if (!Number.isFinite(a.x) || !Number.isFinite(a.y) || !Number.isFinite(b.x) || !Number.isFinite(b.y)) continue;
+      indexLinkSegment(linkCells, largeLinks, i, a.x, a.y, b.x, b.y);
+    }
+  }
+
+  return {
+    nodeCells,
+    linkCells,
+    largeLinks,
+    maxNodeRadius,
+    minCellX,
+    maxCellX,
+    minCellY,
+    maxCellY,
+    hasIndexedCells,
+    useLinearFallback,
+    linkStamps: new Uint32Array(model.links.length),
+    stamp: 0,
+  };
+}
+
+function getSpatialHitIndex(model: CodeGraphModel): SpatialHitIndex {
+  let index = spatialIndexCache.get(model);
+  if (!index) {
+    index = buildSpatialHitIndex(model);
+    spatialIndexCache.set(model, index);
+  }
+  return index;
+}
+
 export interface CodeGraphPaintRequest {
   model: CodeGraphModel;
   widthCss: number;
@@ -276,25 +466,78 @@ export function paintCodeGraph(
 
   const paintLinks = () => {
     const overviewAlpha = Math.min(0.35, Math.max(0.018, 0.7 / (1 + model.links.length / Math.max(1, model.nodes.length))));
+    // Community centroids for Holten (2006) hierarchical edge bundling of passive cross-community links.
+    const communityCentroids = new Map<string, { x: number; y: number }>();
+    if (globe && proj) {
+      const capSums = new Map<string, { count: number; x: number; y: number }>();
+      for (let i = 0; i < model.nodes.length; i++) {
+        const node = model.nodes[i];
+        if (req.visibleIds && !req.visibleIds.has(node.id)) continue;
+        if (!proj[i].front) continue;
+        const key = nodeCommunity(node);
+        const acc = capSums.get(key);
+        if (acc) {
+          acc.count += 1;
+          acc.x += proj[i].x;
+          acc.y += proj[i].y;
+        } else {
+          capSums.set(key, { count: 1, x: proj[i].x, y: proj[i].y });
+        }
+      }
+      for (const [key, acc] of capSums) {
+        communityCentroids.set(key, { x: acc.x / acc.count, y: acc.y / acc.count });
+      }
+    } else {
+      for (const group of model.communities) {
+        if (group.bounds && Number.isFinite(group.bounds.x) && Number.isFinite(group.bounds.y)) {
+          communityCentroids.set(group.name, { x: group.bounds.x, y: group.bounds.y });
+        }
+      }
+    }
+
     for (const [linkIndex, link] of model.links.entries()) {
       const a = model.nodes[link.sourceIndex], b = model.nodes[link.targetIndex];
       if (!a || !b) continue;
       if (req.visibleIds && (!req.visibleIds.has(a.id) || !req.visibleIds.has(b.id))) continue;
       const ax = nx(link.sourceIndex), ay = ny(link.sourceIndex), bx = nx(link.targetIndex), by = ny(link.targetIndex);
       const pad = 8 / scale;
-      if (outside(Math.min(ax,bx)-pad, Math.min(ay,by)-pad, Math.max(ax,bx)+pad, Math.max(ay,by)+pad)) continue;
       const active = req.traceEdges ? req.traceEdges.has(linkIndex) : focus === a.id || focus === b.id;
       const bothFront = isFront(link.sourceIndex) && isFront(link.targetIndex);
       // Quiet overview edges only exist on the visible hemisphere; a traced or
       // selected edge that wraps round the back stays, faintly.
       if (globe && !bothFront && !active) continue;
+      const srcCommunity = nodeCommunity(a);
+      const dstCommunity = nodeCommunity(b);
+      const srcCentroid = !active && srcCommunity !== dstCommunity ? communityCentroids.get(srcCommunity) : undefined;
+      const dstCentroid = srcCentroid ? communityCentroids.get(dstCommunity) : undefined;
+      let cp1x = 0, cp1y = 0, cp2x = 0, cp2y = 0;
+      const bundled = Boolean(srcCentroid && dstCentroid);
+      if (bundled && srcCentroid && dstCentroid) {
+        const invBeta = 1 - BUNDLE_BETA;
+        cp1x = BUNDLE_BETA * srcCentroid.x + invBeta * ((2 * ax + bx) / 3);
+        cp1y = BUNDLE_BETA * srcCentroid.y + invBeta * ((2 * ay + by) / 3);
+        cp2x = BUNDLE_BETA * dstCentroid.x + invBeta * ((ax + 2 * bx) / 3);
+        cp2y = BUNDLE_BETA * dstCentroid.y + invBeta * ((ay + 2 * by) / 3);
+        if (outside(
+          Math.min(ax, bx, cp1x, cp2x) - pad,
+          Math.min(ay, by, cp1y, cp2y) - pad,
+          Math.max(ax, bx, cp1x, cp2x) + pad,
+          Math.max(ay, by, cp1y, cp2y) + pad,
+        )) continue;
+      } else if (outside(Math.min(ax, bx) - pad, Math.min(ay, by) - pad, Math.max(ax, bx) + pad, Math.max(ay, by) + pad)) {
+        continue;
+      }
       const visible = emphasized(a) && emphasized(b);
       // Dense overviews need quiet edges; selecting a node reveals its full
       // neighborhood. All relationships remain available for inspection.
       ctx.globalAlpha = (active ? 0.9 : (visible ? overviewAlpha : 0.025)) * (bothFront ? 1 : 0.3);
       ctx.beginPath();
       ctx.moveTo(ax, ay);
-      ctx.lineTo(bx, by);
+      if (bundled) {
+        ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, bx, by);
+      } else {
+        ctx.lineTo(bx, by);
+      }
       ctx.strokeStyle = active ? getCodeGraphColor(a, req.light, req.colorFor) : theme.linkMuted;
       ctx.lineWidth = (active ? 1.7 : 0.7) / scale;
       ctx.stroke();
@@ -370,6 +613,63 @@ export function paintCodeGraph(
   ctx.restore();
 }
 
+function hitTestNodesLinear(
+  model: CodeGraphModel,
+  x: number,
+  y: number,
+  scale: number,
+  visibleIds: ReadonlySet<string> | null | undefined,
+  proj: readonly ProjectedPoint[] | null,
+): CodeGraphHit | null {
+  let nearest: LaidOutNode | null = null;
+  let nearestDistance = Infinity;
+  for (let i = model.nodes.length - 1; i >= 0; i--) {
+    const node = model.nodes[i];
+    if (visibleIds && !visibleIds.has(node.id)) continue;
+    if (proj && !proj[i].front) continue;
+    const px = proj ? proj[i].x : node.x;
+    const py = proj ? proj[i].y : node.y;
+    const radius = proj ? globeRadius(node, proj[i]) : node.radius;
+    const r = Math.max(radius, 5 / scale) + 2 / scale;
+    const distance = dist2(x, y, px, py);
+    if (distance <= r * r && distance < nearestDistance) {
+      nearest = node;
+      nearestDistance = distance;
+    }
+  }
+  return nearest ? { kind: "node", id: nearest.id, node: nearest } : null;
+}
+
+function hitTestLinksLinear(
+  model: CodeGraphModel,
+  x: number,
+  y: number,
+  linkTol: number,
+  visibleIds: ReadonlySet<string> | null | undefined,
+  proj: readonly ProjectedPoint[] | null,
+): CodeGraphHit | null {
+  for (let i = 0; i < model.links.length; i++) {
+    const link = model.links[i];
+    const a = model.nodes[link.sourceIndex];
+    const b = model.nodes[link.targetIndex];
+    if (!a || !b) continue;
+    if (visibleIds && (!visibleIds.has(a.id) || !visibleIds.has(b.id))) continue;
+    if (proj && !(proj[link.sourceIndex].front && proj[link.targetIndex].front)) continue;
+    const ax = proj ? proj[link.sourceIndex].x : a.x;
+    const ay = proj ? proj[link.sourceIndex].y : a.y;
+    const bx = proj ? proj[link.targetIndex].x : b.x;
+    const by = proj ? proj[link.targetIndex].y : b.y;
+    if (distToSegment(x, y, ax, ay, bx, by) <= linkTol) {
+      return {
+        kind: "link",
+        id: `${link.source}→${link.target}`,
+        linkIndex: i,
+      };
+    }
+  }
+  return null;
+}
+
 /**
  * Hit-test in CSS pixel space (same as the canvas element's client coords
  * relative to its top-left). Converts through pan/scale into content space.
@@ -390,46 +690,133 @@ export function hitTestCodeGraph(
   // Globe positions are screen pixels already: pan and scale do not apply.
   if (globe) { panX = 0; panY = 0; scale = 1; }
   if (!Number.isFinite(scale) || scale <= 0) return null;
+  if (model.nodes.length === 0) return null;
   const x = (cssX - panX) / scale;
   const y = (cssY - panY) / scale;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
 
-  // Pick the nearest center within a usable CSS-pixel target. Reverse draw
+  const linkTol = 4 / scale;
+
+  // Globe mode: projected coordinates rotate on every drag frame, so filter
+  // front-hemisphere nodes and links linearly without caching screen positions.
+  if (proj) {
+    return hitTestNodesLinear(model, x, y, scale, visibleIds, proj)
+      ?? hitTestLinksLinear(model, x, y, linkTol, visibleIds, proj);
+  }
+
+  const index = getSpatialHitIndex(model);
+  if (index.useLinearFallback) {
+    return hitTestNodesLinear(model, x, y, scale, visibleIds, null)
+      ?? hitTestLinksLinear(model, x, y, linkTol, visibleIds, null);
+  }
+  if (!index.hasIndexedCells) return null;
+
+  // Pick the nearest node center within a usable CSS-pixel target. Reverse draw
   // order breaks ties, but a neighbor's padding cannot steal a direct hit.
-  let nearest: LaidOutNode | null = null;
-  let nearestDistance = Infinity;
-  for (let i = model.nodes.length - 1; i >= 0; i--) {
-    const node = model.nodes[i];
-    if (visibleIds && !visibleIds.has(node.id)) continue;
-    if (proj && !proj[i].front) continue;
-    const px = proj ? proj[i].x : node.x, py = proj ? proj[i].y : node.y;
-    const radius = proj ? globeRadius(node, proj[i]) : node.radius;
-    const r = Math.max(radius, 5 / scale) + 2 / scale;
-    const distance = dist2(x, y, px, py);
-    if (distance <= r * r && distance < nearestDistance) {
-      nearest = node;
-      nearestDistance = distance;
+  const minHitR = 5 / scale;
+  const padR = 2 / scale;
+  const maxNodeHitR = Math.max(index.maxNodeRadius, minHitR) + padR;
+  const nMinCx = Math.max(index.minCellX, cellCoord(x - maxNodeHitR));
+  const nMaxCx = Math.min(index.maxCellX, cellCoord(x + maxNodeHitR));
+  const nMinCy = Math.max(index.minCellY, cellCoord(y - maxNodeHitR));
+  const nMaxCy = Math.min(index.maxCellY, cellCoord(y + maxNodeHitR));
+
+  if (nMinCx <= nMaxCx && nMinCy <= nMaxCy) {
+    const nodeCellCount = (nMaxCx - nMinCx + 1) * (nMaxCy - nMinCy + 1);
+    if (nodeCellCount > MAX_QUERY_CELLS) {
+      const linearNodeHit = hitTestNodesLinear(model, x, y, scale, visibleIds, null);
+      if (linearNodeHit) return linearNodeHit;
+    } else {
+      let nearestIndex = -1;
+      let nearestDistance = Infinity;
+      for (let cx = nMinCx; cx <= nMaxCx; cx++) {
+        for (let cy = nMinCy; cy <= nMaxCy; cy++) {
+          const bucket = index.nodeCells.get(cellKey(cx, cy));
+          if (!bucket) continue;
+          for (let k = 0; k < bucket.length; k++) {
+            const i = bucket[k];
+            const node = model.nodes[i];
+            if (visibleIds && !visibleIds.has(node.id)) continue;
+            const r = Math.max(node.radius, minHitR) + padR;
+            const distance = dist2(x, y, node.x, node.y);
+            if (distance <= r * r && (distance < nearestDistance || (distance === nearestDistance && i > nearestIndex))) {
+              nearestIndex = i;
+              nearestDistance = distance;
+            }
+          }
+        }
+      }
+      if (nearestIndex >= 0) {
+        const nearest = model.nodes[nearestIndex];
+        return { kind: "node", id: nearest.id, node: nearest };
+      }
     }
   }
-  if (nearest) return { kind: "node", id: nearest.id, node: nearest };
 
   // Links — thicker pick tolerance in content space.
-  const linkTol = 4 / scale;
-  for (let i = 0; i < model.links.length; i++) {
-    const link = model.links[i];
+  if (model.links.length === 0) return null;
+  const lMinCx = Math.max(index.minCellX, cellCoord(x - linkTol));
+  const lMaxCx = Math.min(index.maxCellX, cellCoord(x + linkTol));
+  const lMinCy = Math.max(index.minCellY, cellCoord(y - linkTol));
+  const lMaxCy = Math.min(index.maxCellY, cellCoord(y + linkTol));
+
+  const overlapsLinkGrid = lMinCx <= lMaxCx && lMinCy <= lMaxCy;
+  if (overlapsLinkGrid && (lMaxCx - lMinCx + 1) * (lMaxCy - lMinCy + 1) > MAX_QUERY_CELLS) {
+    return hitTestLinksLinear(model, x, y, linkTol, visibleIds, null);
+  }
+  if (!overlapsLinkGrid && index.largeLinks.length === 0) return null;
+
+  index.stamp += 1;
+  if (index.stamp === 0xffffffff) {
+    index.linkStamps.fill(0);
+    index.stamp = 1;
+  }
+  const stamp = index.stamp;
+  const linkStamps = index.linkStamps;
+  let bestLinkIndex = Infinity;
+
+  if (overlapsLinkGrid) {
+    for (let cx = lMinCx; cx <= lMaxCx; cx++) {
+      for (let cy = lMinCy; cy <= lMaxCy; cy++) {
+        const bucket = index.linkCells.get(cellKey(cx, cy));
+        if (!bucket) continue;
+        for (let k = 0; k < bucket.length; k++) {
+          const linkIndex = bucket[k];
+          if (linkIndex >= bestLinkIndex || linkStamps[linkIndex] === stamp) continue;
+          linkStamps[linkIndex] = stamp;
+          const link = model.links[linkIndex];
+          const a = model.nodes[link.sourceIndex];
+          const b = model.nodes[link.targetIndex];
+          if (!a || !b) continue;
+          if (visibleIds && (!visibleIds.has(a.id) || !visibleIds.has(b.id))) continue;
+          if (distToSegment(x, y, a.x, a.y, b.x, b.y) <= linkTol) {
+            bestLinkIndex = linkIndex;
+          }
+        }
+      }
+    }
+  }
+  for (let k = 0; k < index.largeLinks.length; k++) {
+    const linkIndex = index.largeLinks[k];
+    if (linkIndex >= bestLinkIndex || linkStamps[linkIndex] === stamp) continue;
+    linkStamps[linkIndex] = stamp;
+    const link = model.links[linkIndex];
     const a = model.nodes[link.sourceIndex];
     const b = model.nodes[link.targetIndex];
     if (!a || !b) continue;
     if (visibleIds && (!visibleIds.has(a.id) || !visibleIds.has(b.id))) continue;
-    if (proj && !(proj[link.sourceIndex].front && proj[link.targetIndex].front)) continue;
-    const ax = proj ? proj[link.sourceIndex].x : a.x, ay = proj ? proj[link.sourceIndex].y : a.y;
-    const bx = proj ? proj[link.targetIndex].x : b.x, by = proj ? proj[link.targetIndex].y : b.y;
-    if (distToSegment(x, y, ax, ay, bx, by) <= linkTol) {
-      return {
-        kind: "link",
-        id: `${link.source}→${link.target}`,
-        linkIndex: i,
-      };
+    if (distToSegment(x, y, a.x, a.y, b.x, b.y) <= linkTol) {
+      bestLinkIndex = linkIndex;
     }
+  }
+
+  if (bestLinkIndex < Infinity) {
+    const link = model.links[bestLinkIndex];
+    return {
+      kind: "link",
+      id: `${link.source}→${link.target}`,
+      linkIndex: bestLinkIndex,
+    };
   }
 
   return null;
