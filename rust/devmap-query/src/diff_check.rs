@@ -13,12 +13,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::Command;
+use std::time::Duration;
 
 use anyhow::Result;
 use devmap_extract::languages::{liveness_unit_for_language, LivenessUnit};
 #[cfg(feature = "parse")]
 use devmap_extract::model::{ExtractedSymbol, ParseOutcome};
+use devmap_extract::subprocess::{git, run_bounded, Bounds, Captured};
 use devmap_store::Store;
 use serde::{Deserialize, Serialize};
 
@@ -167,18 +168,41 @@ fn validate_rev(rev: &str, label: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// Bounds for the git calls a range check makes. A rev-parse or a name-status
+/// listing that does not answer in this time, or answers with more than this
+/// many bytes, is an error rather than a partial change set.
+const GIT_BOUNDS: Bounds = Bounds {
+    deadline: Duration::from_secs(60),
+    stdout_cap: 32 * 1024 * 1024,
+    stderr_cap: 64 * 1024,
+};
+
+/// Run git in `root` through the kernel's bounded runner. A spawn failure, a
+/// missed deadline or a capped stdout is an `Err`; a non-zero exit is returned
+/// for the caller to judge, as `run_bounded` does.
+fn run_git(root: &Path, args: &[&str], bounds: Bounds) -> Result<Captured> {
+    let mut command = git(root, args.iter().copied())
+        .map_err(|e| anyhow::anyhow!("git {args:?} in {}: {e}", root.display()))?;
+    let out = run_bounded(&mut command, bounds)
+        .map_err(|e| anyhow::anyhow!("git {args:?} in {}: {e}", root.display()))?;
+    if out.stdout_truncated {
+        anyhow::bail!(
+            "git {args:?} in {} produced more than {} bytes; the answer would be incomplete",
+            root.display(),
+            bounds.stdout_cap
+        );
+    }
+    Ok(out)
+}
+
 fn git_rev_parse(root: &Path, rev: &str) -> Result<String> {
     let rev = validate_rev(rev, "git")?;
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{rev}^{{commit}}"),
-        ])
-        .output()?;
+    let spec = format!("{rev}^{{commit}}");
+    let out = run_git(
+        root,
+        &["rev-parse", "--verify", "--quiet", &spec],
+        GIT_BOUNDS,
+    )?;
     if !out.status.success() {
         anyhow::bail!(
             "git rev-parse {rev} failed: {}",
@@ -190,18 +214,18 @@ fn git_rev_parse(root: &Path, rev: &str) -> Result<String> {
 
 fn git_changed_files(root: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<ChangedEntry>> {
     let range = format!("{base_sha}..{head_sha}");
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
+    let out = run_git(
+        root,
+        &[
             "diff",
             "--name-status",
             "--find-renames",
             "-z",
             &range,
             "--",
-        ])
-        .output()?;
+        ],
+        GIT_BOUNDS,
+    )?;
     if !out.status.success() {
         anyhow::bail!(
             "git diff {range} failed: {}",
@@ -283,11 +307,7 @@ enum BlobRead {
 
 fn git_read_blob(root: &Path, rev: &str, rel_path: &str) -> BlobRead {
     let spec = format!("{rev}:{rel_path}");
-    let size_out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["cat-file", "-s", &spec])
-        .output();
+    let size_out = run_git(root, &["cat-file", "-s", &spec], GIT_BOUNDS);
     match size_out {
         Ok(out) if out.status.success() => {
             if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
@@ -302,14 +322,23 @@ fn git_read_blob(root: &Path, rev: &str, rel_path: &str) -> BlobRead {
         Err(err) => return BlobRead::Unreadable(err.to_string()),
     }
 
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["cat-file", "-p", &spec])
-        .output();
+    // One byte past the source ceiling is enough to know the blob is too
+    // large; a cut there sets `stdout_truncated`, which is read as too large,
+    // never as content.
+    let blob_bounds = Bounds {
+        stdout_cap: usize::try_from(devmap_extract::MAX_SOURCE_BYTES)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1),
+        ..GIT_BOUNDS
+    };
+    let mut command = match git(root, ["cat-file", "-p", spec.as_str()]) {
+        Ok(command) => command,
+        Err(err) => return BlobRead::Unreadable(err.to_string()),
+    };
+    let out = run_bounded(&mut command, blob_bounds);
     match out {
         Ok(out) if out.status.success() => {
-            if out.stdout.len() as u64 > devmap_extract::MAX_SOURCE_BYTES {
+            if out.stdout_truncated || out.stdout.len() as u64 > devmap_extract::MAX_SOURCE_BYTES {
                 return BlobRead::TooLarge {
                     bytes: out.stdout.len() as u64,
                 };
@@ -893,7 +922,8 @@ fn run_route_shape_checks(
     Ok(())
 }
 
-#[cfg(all(test, feature = "parse"))]
+#[cfg(test)]
+#[cfg(feature = "parse")]
 mod tests {
     use super::*;
     use std::fs;
