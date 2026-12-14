@@ -548,16 +548,16 @@ fn a_binary_file_contributes_no_seeds_and_says_why() {
     assert_eq!(status, "binary");
 }
 
-/// A mode change, or a rename with no edits. Nothing inside the content
-/// changed, so there is nothing to place and — crucially — nothing missing.
-/// The report stays complete.
+/// A mode-only change with no rename. Nothing inside the content changed, so
+/// there is nothing to place and — crucially — nothing missing. The report
+/// stays complete.
 #[test]
 fn a_file_changed_without_any_lines_leaves_the_report_complete() {
     let (repo, head, graph) = fixture("mode-only");
     let change = ChangeSet {
         files: vec![FileChange {
             path: "src/lib.rs".into(),
-            renamed_from: Some("src/old.rs".into()),
+            renamed_from: None,
             status: ChangeStatus::Modified,
             ranges: Vec::new(),
         }],
@@ -572,8 +572,149 @@ fn a_file_changed_without_any_lines_leaves_the_report_complete() {
     );
     assert!(
         report.complete,
-        "a rename with no edits is a complete answer, not a degraded one"
+        "a mode-only change with no edits is a complete answer, not a degraded one"
     );
+}
+
+/// A pure rename with no content edits must still seed indexed symbols from
+/// both the new and previous paths and record `FileRenamed` so the report is
+/// not falsely marked complete.
+#[test]
+fn a_pure_rename_seeds_indexed_symbols_and_marks_report_incomplete() {
+    let (repo, head, _) = fixture("pure-rename-indexed");
+    let mut symbols = spans_for(SOURCE);
+    symbols.push(GraphSymbol {
+        qualified_name: "src/old.rs::legacy".into(),
+        file_path: "src/old.rs".into(),
+        span_start: 0,
+        span_end: 20,
+        body_exact: None,
+    });
+    let graph = FakeGraph {
+        symbols,
+        basis: Some(blob_of(&repo, &head, "src/lib.rs")),
+        inbound: vec![ConeEntry {
+            qualified_name: "src/caller.rs::uses_old".into(),
+            file_path: "src/caller.rs".into(),
+            distance: 1,
+        }],
+        tests: vec![AffectedTestFile {
+            path: "tests/rename_it.rs".into(),
+            distance: 1,
+        }],
+        ..Default::default()
+    };
+    let change = ChangeSet {
+        files: vec![FileChange {
+            path: "src/lib.rs".into(),
+            renamed_from: Some("src/old.rs".into()),
+            status: ChangeStatus::Modified,
+            ranges: Vec::new(),
+        }],
+        capped: false,
+    };
+    let report = run(&repo, &graph, &change, &head);
+    let seed_names: Vec<&str> = report
+        .seeds
+        .iter()
+        .map(|s| s.qualified_name.as_str())
+        .collect();
+    assert!(
+        seed_names.contains(&"src/lib.rs::helper")
+            && seed_names.contains(&"src/lib.rs::other")
+            && seed_names.contains(&"src/old.rs::legacy"),
+        "expected seeds from both new and old paths, got: {seed_names:?}"
+    );
+    assert!(
+        report.seeds.iter().all(|s| !s.deletion_only),
+        "pure rename seeds must not be marked deletion_only: {:#?}",
+        report.seeds
+    );
+    assert_eq!(report.impacted.len(), 1);
+    assert_eq!(report.tests.len(), 1);
+    assert_eq!(report.unattributed.len(), 1);
+    assert_eq!(
+        report.unattributed[0].reason,
+        UnattributedReason::FileRenamed {
+            from: "src/old.rs".into(),
+        }
+    );
+    assert!(!report.complete, "pure rename must not be marked complete");
+}
+
+/// Pure renames of unindexed files (such as docs or config) must still record
+/// `FileRenamed` and mark the report incomplete without failing blob reads.
+#[test]
+fn a_pure_rename_of_an_unindexed_file_records_file_renamed_and_is_incomplete() {
+    let (repo, head, graph) = fixture("pure-rename-unindexed");
+    let change = ChangeSet {
+        files: vec![FileChange {
+            path: "docs/new-guide.md".into(),
+            renamed_from: Some("docs/old-guide.md".into()),
+            status: ChangeStatus::Modified,
+            ranges: Vec::new(),
+        }],
+        capped: false,
+    };
+    let report = run(&repo, &graph, &change, &head);
+    assert!(report.seeds.is_empty());
+    assert_eq!(report.unattributed.len(), 1);
+    assert_eq!(
+        report.unattributed[0].reason,
+        UnattributedReason::FileRenamed {
+            from: "docs/old-guide.md".into(),
+        }
+    );
+    assert!(!report.complete);
+}
+
+/// When the graph still holds symbols for a deleted file, those symbols are
+/// seeded with `deletion_only: true` so callers and tests are surfaced while
+/// the file is still recorded as `NoPostImageLines { status: "deleted" }`.
+#[test]
+fn a_deleted_file_seeds_indexed_symbols_with_deletion_only() {
+    let (repo, head, _) = fixture("deleted-indexed");
+    let graph = FakeGraph {
+        symbols: vec![GraphSymbol {
+            qualified_name: "src/gone.rs::removed_fn".into(),
+            file_path: "src/gone.rs".into(),
+            span_start: 0,
+            span_end: 25,
+            body_exact: None,
+        }],
+        inbound: vec![ConeEntry {
+            qualified_name: "src/caller.rs::calls_removed".into(),
+            file_path: "src/caller.rs".into(),
+            distance: 1,
+        }],
+        tests: vec![AffectedTestFile {
+            path: "tests/deleted_it.rs".into(),
+            distance: 1,
+        }],
+        ..Default::default()
+    };
+    let change = ChangeSet {
+        files: vec![FileChange {
+            path: "src/gone.rs".into(),
+            renamed_from: None,
+            status: ChangeStatus::Deleted,
+            ranges: Vec::new(),
+        }],
+        capped: false,
+    };
+    let report = run(&repo, &graph, &change, &head);
+    assert_eq!(report.seeds.len(), 1, "{report:#?}");
+    assert_eq!(report.seeds[0].qualified_name, "src/gone.rs::removed_fn");
+    assert!(report.seeds[0].deletion_only);
+    assert_eq!(report.impacted.len(), 1);
+    assert_eq!(report.tests.len(), 1);
+    assert_eq!(
+        report.unattributed[0].reason,
+        UnattributedReason::NoPostImageLines {
+            status: "deleted".into(),
+        }
+    );
+    assert!(!report.complete);
 }
 
 /// The diff and the blob disagreeing means one of them is not describing the
