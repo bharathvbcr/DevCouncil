@@ -249,6 +249,225 @@ func TestInspectTestRunnerOutcomeBlocksSilentExitZeroAndZeroTestRuns(t *testing.
 	}
 }
 
+func TestInspectTestRunnerOutcomeRejectsMixedPassAndFailMarkers(t *testing.T) {
+	mixedCases := []struct {
+		name string
+		cmd  string
+		out  verify.CommandOutcome
+	}{
+		{
+			name: "go test plain ok package plus FAIL package",
+			cmd:  "go test ./... | tee test.log",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "ok  \texample.com/a\t0.010s\nFAIL\texample.com/b\t0.012s\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "go test plain ok package plus --- FAIL line",
+			cmd:  "go test ./...",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "--- FAIL: TestBroken (0.00s)\nok  \texample.com/a\t0.010s\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "go test -v mixed PASS and FAIL",
+			cmd:  "go test -v ./...",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "=== RUN   TestGood\n--- PASS: TestGood (0.00s)\n=== RUN   TestBad\n--- FAIL: TestBad (0.00s)\nFAIL\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "go test -json mixed pass and fail events",
+			cmd:  "go test -json ./...",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "{\"Action\":\"pass\",\"Package\":\"p\",\"Test\":\"TestGood\"}\n{\"Action\":\"fail\",\"Package\":\"p\",\"Test\":\"TestBad\"}\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "pytest mixed failed and passed summary",
+			cmd:  "pytest tests/",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "=== 1 failed, 1 passed in 0.05s ===\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "pytest mixed error and passed summary",
+			cmd:  "python3 -m pytest tests/",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "=== 1 error, 2 passed in 0.05s ===\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "pytest multi-run first fails second passes",
+			cmd:  "pytest tests/a.py; pytest tests/b.py",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "=== 1 failed in 0.02s ===\n=== 2 passed in 0.03s ===\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "unittest OK plus FAILED footer",
+			cmd:  "python3 -m unittest discover",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "Ran 2 tests in 0.001s\n\nOK\nFAILED (failures=1)\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "cargo test mixed ok and FAILED binaries",
+			cmd:  "cargo test --workspace",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "Running unittests src/lib.rs\ntest a ... ok\ntest result: ok. 1 passed; 0 failed;\nRunning tests/it.rs\ntest b ... FAILED\ntest result: FAILED. 1 passed; 1 failed;\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "cargo test ok line with non-zero failed count",
+			cmd:  "cargo test",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "Running unittests src/lib.rs\ntest result: ok. 1 passed; 1 failed;\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "vitest mixed failed and passed tests",
+			cmd:  "npx vitest run",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         " Test Files  1 failed | 1 passed (2)\n      Tests  1 failed | 1 passed (2)\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "vitest failed test file with passing tests",
+			cmd:  "vitest run",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         " Test Files  1 failed | 1 passed (2)\n      Tests  2 passed (2)\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "jest mixed failed and passed tests",
+			cmd:  "npx jest",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "Test Suites: 1 failed, 1 passed, 2 total\nTests:       1 failed, 1 passed, 2 total\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "bun test mixed pass and fail counts",
+			cmd:  "bun test",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         " 1 pass\n 1 fail\nRan 2 tests across 1 file. [5.00ms]\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "npm test mixed jest summary",
+			cmd:  "npm test",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "Tests: 1 failed, 1 passed, 2 total\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "npm test mixed mocha summary",
+			cmd:  "npm test",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "  2 passing (12ms)\n  1 failing\n",
+				OutputCaptured: true,
+			},
+		},
+		{
+			name: "npm test mixed node test runner summary",
+			cmd:  "npm test",
+			out: verify.CommandOutcome{
+				ExitCode:       0,
+				Stdout:         "ℹ tests 2\nℹ pass 1\nℹ fail 1\n",
+				OutputCaptured: true,
+			},
+		},
+	}
+
+	for _, tc := range mixedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, unattested := verify.InspectTestRunnerOutcome(tc.cmd, tc.out); !unattested {
+				t.Fatalf("InspectTestRunnerOutcome(%q) returned unattested=false for mixed pass/fail output", tc.cmd)
+			}
+			gaps := verify.RunVerificationCommands("TASK-MIXED", []string{tc.cmd}, func(string) verify.CommandOutcome {
+				return tc.out
+			})
+			if len(gaps) != 1 || gaps[0].GapType != "unattested_test_run" || !gaps[0].Blocking {
+				t.Fatalf("expected blocking unattested_test_run gap, got %+v", gaps)
+			}
+			if gating.MayDemote(gaps[0].GapType, gaps[0].Blocking) {
+				t.Fatalf("unattested_test_run must never be demotable")
+			}
+		})
+	}
+
+	cleanCases := []struct {
+		name string
+		cmd  string
+		out  verify.CommandOutcome
+	}{
+		{
+			name: "vitest zero failed",
+			cmd:  "npx vitest run",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: " Test Files  1 passed (1)\n      Tests  3 passed (3)\n", OutputCaptured: true},
+		},
+		{
+			name: "jest zero failed",
+			cmd:  "npx jest",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "Test Suites: 1 passed, 1 total\nTests:       0 failed, 3 passed, 3 total\n", OutputCaptured: true},
+		},
+		{
+			name: "bun zero fail",
+			cmd:  "bun test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: " 3 pass\n 0 fail\nRan 3 tests across 1 file. [4.00ms]\n", OutputCaptured: true},
+		},
+		{
+			name: "npm node test runner zero fail",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "ℹ tests 3\nℹ pass 3\nℹ fail 0\n", OutputCaptured: true},
+		},
+		{
+			name: "unittest clean OK",
+			cmd:  "python3 -m unittest discover",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "Ran 3 tests in 0.001s\n\nOK\n", OutputCaptured: true},
+		},
+	}
+
+	for _, tc := range cleanCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if reason, unattested := verify.InspectTestRunnerOutcome(tc.cmd, tc.out); unattested {
+				t.Fatalf("clean case %q unexpectedly flagged as unattested: %s", tc.name, reason)
+			}
+		})
+	}
+}
+
 func TestOracleSnapshotTestClosureAndDarwinReadOnlySandbox(t *testing.T) {
 	root := t.TempDir()
 	mustWrite := func(rel, content string) {
