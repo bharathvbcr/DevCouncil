@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/artifacts"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/artifacts"
 )
 
 func parsed(t *testing.T) Result {

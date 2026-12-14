@@ -7,8 +7,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/adaptertest"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/adaptertest"
 )
 
 // Probe 3: cross-wire table. Stop semantics: end, tool, limit, filter, none

@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/internal/hostprobe"
+	"github.com/bharathvbcr/DevCouncil/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/hostprobe"
 )
 
 // mustReturnWithin fails the test if fn has not returned by d.

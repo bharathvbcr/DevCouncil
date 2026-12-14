@@ -21,9 +21,9 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/bedrock"
 )
 
 // encodeConverseFrame encodes one AWS EventStream message carrying a

@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
-	"github.com/bharathvbcr/Manvi/manvi/session"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/session"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 func registerBatchable(t *testing.T, h *harness, name string, handler tools.Handler) {

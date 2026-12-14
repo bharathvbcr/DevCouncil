@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gussetfn"
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 func selfTest(ctx context.Context) error {

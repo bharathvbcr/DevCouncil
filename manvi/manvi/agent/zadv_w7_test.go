@@ -4,10 +4,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/adaptertest"
-	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/adaptertest"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 const geminiWholePlusCutBody = `event: step.delta

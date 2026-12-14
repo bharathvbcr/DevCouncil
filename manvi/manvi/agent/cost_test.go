@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
-	"github.com/bharathvbcr/Manvi/manvi/session"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/session"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 // costTurns is a two-step turn whose steps straddle a pricing threshold: each

@@ -11,7 +11,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 )
 
 // recordingApprover answers with a fixed decision and records what it was

@@ -4,7 +4,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // BenchmarkBufferAllocParallel allocates and frees a small Rust-owned buffer from

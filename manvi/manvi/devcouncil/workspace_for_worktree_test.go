@@ -7,8 +7,8 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
-	"github.com/bharathvbcr/Manvi/manvi/artifacts"
-	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/artifacts"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/mcp"
 )
 
 func TestForWorktreeRequiresExplicitNonSharedArtifactsAndMCP(t *testing.T) {

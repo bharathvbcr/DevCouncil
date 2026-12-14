@@ -11,10 +11,10 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/agents"
-	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
-	"github.com/bharathvbcr/Manvi/manvi/prompt"
-	"github.com/bharathvbcr/Manvi/manvi/serve"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agents"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/prompt"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/serve"
 )
 
 // criticBuildTimeout bounds resolving the provider and model for the critic.

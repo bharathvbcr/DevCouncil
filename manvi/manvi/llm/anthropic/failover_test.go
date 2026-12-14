@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm/adaptertest"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/adaptertest"
 )
 
 const (

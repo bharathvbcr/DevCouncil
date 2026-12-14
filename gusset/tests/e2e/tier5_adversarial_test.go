@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/tests/internal/livebytes"
+	"github.com/bharathvbcr/DevCouncil/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset/tests/internal/livebytes"
 )
 
 // TestTier5_Adversarial_AsyncCancellation_RingSaturationStorm stresses the interop boundary

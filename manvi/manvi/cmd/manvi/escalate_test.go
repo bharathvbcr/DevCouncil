@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/agents"
-	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agents"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 // modelProvider answers each request from a function of the model it was sent

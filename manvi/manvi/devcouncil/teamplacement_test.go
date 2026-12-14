@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agents"
 )
 
 // teamRunner is a recordingRunner that knows the operator's team, as the

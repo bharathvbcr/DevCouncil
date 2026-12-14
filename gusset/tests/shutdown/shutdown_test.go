@@ -23,7 +23,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // alreadyShutDown reports whether this process has already latched.

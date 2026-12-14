@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 // benchHistory appends n user/assistant exchanges, each with a tool call and

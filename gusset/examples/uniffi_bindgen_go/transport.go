@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 var (

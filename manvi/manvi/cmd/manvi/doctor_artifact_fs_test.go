@@ -11,8 +11,8 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/artifacts"
-	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/artifacts"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/treefile"
 )
 
 // stubArtifactProbe makes doctor's probe answer probe and err.

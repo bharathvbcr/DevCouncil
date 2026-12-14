@@ -1,8 +1,8 @@
 package main
 
 import (
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
-	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/session"
 )
 
 // newSessionLog builds a session log with the credential backstop already

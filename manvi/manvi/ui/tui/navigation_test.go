@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui"
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 )
 
 // text adds a transcript entry so the scrollback has something to navigate.

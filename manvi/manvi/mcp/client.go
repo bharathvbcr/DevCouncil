@@ -20,8 +20,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
-	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/hygiene"
 )
 
 // serverError is a JSON-RPC error a server answered a call with. It unwraps to

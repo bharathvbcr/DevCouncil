@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/codingagent"
 )
 
 // Activate reads the saved run and writes the running receipt: two round trips

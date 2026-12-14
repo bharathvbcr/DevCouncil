@@ -5,8 +5,8 @@ import (
 	"math"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/replay"
 )
 
 // nonFiniteProvider wraps the replay provider and, as an adapter that derives

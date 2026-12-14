@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 // Rates are one price tier, in nano-USD per token. $1 per million tokens is

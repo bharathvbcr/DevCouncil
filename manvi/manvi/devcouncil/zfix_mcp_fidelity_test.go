@@ -12,8 +12,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/mcp"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/mcp"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 const mcpFidelityStubSource = `package main

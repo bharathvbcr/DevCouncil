@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/prompt"
-	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/prompt"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/session"
 )
 
 func grayPNG(t *testing.T, w, h int) []byte {

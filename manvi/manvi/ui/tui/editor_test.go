@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui"
-	"github.com/bharathvbcr/Manvi/manvi/ui/term"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/term"
 )
 
 func drainRunnerActions(ctx context.Context, r *Runner) {

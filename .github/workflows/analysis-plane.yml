@@ -30,7 +30,6 @@ on:
       - "protocols/schema-versions/**"
       - "scripts/gen-dcverify-wire.mjs"
       - ".github/workflows/analysis-plane.yml"
-      - ".github/actions/setup-gusset/**"
       - ".github/actions/setup-rust/**"
       - "rust-toolchain.toml"
   pull_request:
@@ -44,7 +43,6 @@ on:
       - "protocols/schema-versions/**"
       - "scripts/gen-dcverify-wire.mjs"
       - ".github/workflows/analysis-plane.yml"
-      - ".github/actions/setup-gusset/**"
       - ".github/actions/setup-rust/**"
       - "rust-toolchain.toml"
   workflow_dispatch:
@@ -133,10 +131,15 @@ jobs:
       # those does not compile a tree-sitter grammar.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: backend/go_orchestrator/go.mod
-          cache-dependency-path: backend/go_orchestrator/go.mod
-      - name: Set up Gusset
-        uses: ./.github/actions/setup-gusset
+          go-version-file: go.mod
+          cache-dependency-path: go.mod
+      - name: Set up Rust for Gusset engine
+        if: ${{ runner.os != 'Windows' }}
+        uses: ./.github/actions/setup-rust
+      - name: Build Gusset engine archive
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: ./rust/gusset-engine/cgo-env.sh >> "$GITHUB_ENV"
       - name: Build the DevCouncil host
         working-directory: backend/go_orchestrator
         run: go build -o bin/ ./cmd/devcouncil
@@ -169,8 +172,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: backend/go_orchestrator/go.mod
-          cache-dependency-path: backend/go_orchestrator/go.mod
+          go-version-file: go.mod
+          cache-dependency-path: go.mod
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -241,8 +244,13 @@ jobs:
         working-directory: backend/go_orchestrator
         run: go run ./dc/dcgrep/gen --check
 
-      - name: Set up Gusset
-        uses: ./.github/actions/setup-gusset
+      - name: Set up Rust for Gusset engine
+        if: ${{ runner.os != 'Windows' }}
+        uses: ./.github/actions/setup-rust
+      - name: Build Gusset engine archive
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: ./rust/gusset-engine/cgo-env.sh >> "$GITHUB_ENV"
 
       - name: Vet
         working-directory: backend/go_orchestrator
@@ -365,7 +373,7 @@ jobs:
           echo "$out"
           grep -Eq '"verification_tier":[[:space:]]*"kernel_and_lean4checker"' <<<"$out"
           grep -Eq '"sound":[[:space:]]*true' <<<"$out"
-          DC_VERIFY_LEAN_KERNEL=require cargo test --locked --manifest-path rust/Cargo.toml -p dc-verify --test lean_tcb
+          DC_VERIFY_LEAN_KERNEL=require cargo test --locked --manifest-path Cargo.toml -p dc-verify --test lean_tcb
 
   # The Go host on Windows. Windows-only paths (quoted path handling in hook
   # cleanup, integrate writes, separators in reported paths) never ran in CI:
@@ -383,8 +391,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: backend/go_orchestrator/go.mod
-          cache-dependency-path: backend/go_orchestrator/go.mod
+          go-version-file: go.mod
+          cache-dependency-path: go.mod
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -409,8 +417,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/devmap-bin"
           cp rust/target/debug/devmap.exe "$RUNNER_TEMP/devmap-bin/devmap.exe"
           echo "$RUNNER_TEMP/devmap-bin" >> "$GITHUB_PATH"
-      - name: Set up Gusset
-        uses: ./.github/actions/setup-gusset
+      - name: Set up Rust for Gusset engine
+        if: ${{ runner.os != 'Windows' }}
+        uses: ./.github/actions/setup-rust
+      - name: Build Gusset engine archive
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: ./rust/gusset-engine/cgo-env.sh >> "$GITHUB_ENV"
       - name: Vet
         working-directory: backend/go_orchestrator
         run: go vet ./...
@@ -427,5 +440,5 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
-          manifest-path: rust/Cargo.toml
+          manifest-path: Cargo.toml
           command: check advisories

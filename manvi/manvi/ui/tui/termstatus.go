@@ -3,8 +3,8 @@ package tui
 import (
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
-	"github.com/bharathvbcr/Manvi/manvi/ui/term"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/logo"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/term"
 )
 
 // TermStatus is what the terminal's own chrome should say about this run: the

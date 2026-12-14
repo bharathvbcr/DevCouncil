@@ -7,8 +7,8 @@ import (
 	"os"
 	"strconv"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/logo"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 )
 
 // showLogo prints the mark, or emits it as SVG.

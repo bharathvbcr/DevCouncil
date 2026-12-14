@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/anthropicaccount"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/anthropicaccount"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
 )
 
 // Account selection and the Keychain read live in package anthropicaccount,

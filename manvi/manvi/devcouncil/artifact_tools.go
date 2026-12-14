@@ -10,8 +10,8 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
-	"github.com/bharathvbcr/Manvi/manvi/artifacts"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/artifacts"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 func (r *Registry) artifactTools() []tools.Tool {

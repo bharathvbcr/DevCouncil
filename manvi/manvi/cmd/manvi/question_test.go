@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/tools"
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 )
 
 // answeringApprover records what it was asked and answers with a fixed choice.

@@ -1,7 +1,7 @@
 package computer
 
 import (
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/workflow"
 )
 
 // Stuck reason codes emitted with InterventionRequest.

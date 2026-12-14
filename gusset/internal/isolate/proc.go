@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // closeBudget matches the in-process Close join budget (DECISIONS

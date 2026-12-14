@@ -82,7 +82,7 @@ jobs:
       - name: Set up Go (from trusted default branch; no cache save in workflow_run)
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: backend/go_orchestrator/go.mod
+          go-version-file: go.mod
           cache: false
 
       - name: Set up Rust (from trusted default branch)
@@ -95,8 +95,13 @@ jobs:
           workspaces: rust
           save-if: false
 
-      - name: Set up Gusset (from trusted default branch)
-        uses: ./.github/actions/setup-gusset
+      - name: Set up Rust for Gusset engine
+        if: ${{ runner.os != 'Windows' }}
+        uses: ./.github/actions/setup-rust
+      - name: Build Gusset engine archive
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: ./rust/gusset-engine/cgo-env.sh >> "$GITHUB_ENV"
 
       - name: Build devmap, dcverify, and dcredact (from trusted default branch)
         working-directory: rust

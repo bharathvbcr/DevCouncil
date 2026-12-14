@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	llmbedrock "github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
-	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	llmbedrock "github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/bedrock"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/budget"
 )
 
 // Config configures a durable Bedrock Batch Worker.

@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/artifacts"
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/artifacts"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/session"
 )
 
 // Adversarial review of dh-5-reflect. Tests named TestAdv...Broken fail against

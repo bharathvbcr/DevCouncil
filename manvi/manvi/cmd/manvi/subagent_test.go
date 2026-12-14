@@ -4,18 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/bharathvbcr/Manvi/manvi/core/bus"
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
-	"github.com/bharathvbcr/Manvi/manvi/session"
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/core/bus"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/session"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 // An unattached runner refuses. It must never invent a result.

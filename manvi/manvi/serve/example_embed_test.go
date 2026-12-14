@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/serve"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/serve"
 )
 
 // [embed-snippet:start]

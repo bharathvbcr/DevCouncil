@@ -7,8 +7,8 @@ name: fuzzing (cargo-fuzz + ASan)
 #   - stateful_incremental_store: incremental Store + ResolveReuse + prune vs cold oracle
 #   - stateful_stacked_store:     StackedStore / DeltaStore vs cold flat oracle
 #
-# rust/fuzz is a standalone workspace excluded from rust/Cargo.toml so
-# rust/Cargo.lock and `--workspace --locked` CI jobs stay untouched.
+# rust/fuzz is a standalone workspace excluded from Cargo.toml so
+# Cargo.lock and `--workspace --locked` CI jobs stay untouched.
 
 on:
   schedule:

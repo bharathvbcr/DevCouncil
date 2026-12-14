@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui/brand"
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/brand"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 )
 
 var (

@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/sandbox"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/sandbox"
 )
 
 // These tests drive the lease-free check against a real repository, because the

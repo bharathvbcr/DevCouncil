@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/artifacts"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/artifacts"
 )
 
 // A lesson saved with its directory sync unconfirmed is reported as stored,

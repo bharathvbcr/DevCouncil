@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/session"
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/session"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 )
 
 func appendUserText(t *testing.T, log *session.Log, text string) {

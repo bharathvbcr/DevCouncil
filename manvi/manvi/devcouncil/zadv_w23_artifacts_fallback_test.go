@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/artifacts"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/artifacts"
 )
 
 // cmd/manvi hands the registry core.artifacts, which is nil when

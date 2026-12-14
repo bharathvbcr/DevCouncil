@@ -10,8 +10,8 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
 )
 
 const fdSecret = "sk-ant-fd-secret-0123456789" //nolint:gosec // G101: a fake key the tests deliver and check for leaks

@@ -6,7 +6,7 @@ import (
 	"errors"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/codingagent"
 )
 
 // WorkbenchModule exposes profile data to the local owning host. It is enabled

@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/treefile"
 )
 
 // Create publishes by link and then removes its stage, so for a moment the new

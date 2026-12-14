@@ -16,13 +16,13 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/storeguard"
 )
 
 func goodStatus() *mapclient.Status {
 	return &mapclient.Status{
 		DBPath: "db", GenerationID: 7, NodeCount: 100, EdgeCount: 200, IsFresh: true,
-		HostContractVersion: 1, SchemaRelation: "current", ReaderReady: true, QueryReady: true,
+		HostContractVersion: 2, SchemaRelation: "current", ReaderReady: true, QueryReady: true,
 		Capabilities: map[string]any{"affected": true},
 	}
 }
@@ -39,17 +39,17 @@ type scanFakeDevmap struct {
 
 func (f *scanFakeDevmap) Status(context.Context) (*mapclient.Status, error) { return f.status, nil }
 
-func (f *scanFakeDevmap) Dead(ctx context.Context) (mapclient.Result[mapclient.DeadSymbol], error) {
+func (f *scanFakeDevmap) Dead(ctx context.Context) (mapclient.DeadResult, error) {
 	f.mu.Lock()
 	f.deadRuns++
 	wait := f.deadWait
 	f.mu.Unlock()
 	if wait != nil {
 		if err := wait(ctx); err != nil {
-			return mapclient.Result[mapclient.DeadSymbol]{}, err
+			return mapclient.DeadResult{}, err
 		}
 	}
-	return f.dead, nil
+	return mapclient.DeadResult{Result: f.dead}, nil
 }
 
 func (f *scanFakeDevmap) Advanced(_ context.Context, q mapclient.AdvancedQuery) (mapclient.AdvancedResult, error) {
@@ -428,7 +428,7 @@ func TestScanRefusesAnIndexItCannotTrustAndNamesDevmapStatus(t *testing.T) {
 	root := scanRepo(t, map[string]string{"a.go": "package a\n"})
 	reason := "source tree differs from the indexed generation"
 	cases := map[string]*mapclient.Status{
-		"empty store":     {HostContractVersion: 1, ReaderReady: true, QueryReady: true, IsFresh: true},
+		"empty store":     {HostContractVersion: 2, ReaderReady: true, QueryReady: true, IsFresh: true},
 		"not query ready": func() *mapclient.Status { s := goodStatus(); s.QueryReady = false; return s }(),
 		"degraded":        func() *mapclient.Status { s := goodStatus(); s.DegradedReason = &reason; return s }(),
 		"stale":           func() *mapclient.Status { s := goodStatus(); s.IsFresh = false; return s }(),

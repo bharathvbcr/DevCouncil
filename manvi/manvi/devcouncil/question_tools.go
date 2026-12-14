@@ -7,8 +7,8 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 )
 
 // Question represents a structured multiple-choice or write-in prompt.

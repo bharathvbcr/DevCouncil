@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 // typicalTurn is a prompt, `steps` tool-using steps and a final answer, with

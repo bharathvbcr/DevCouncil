@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/agent"
-	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/devcouncil"
 )
 
 // A turn that edits one file natively and changes another through the shell is

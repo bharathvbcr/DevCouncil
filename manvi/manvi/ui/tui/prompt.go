@@ -7,7 +7,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 )
 
 // maxPasteBytes bounds any single pasted payload so unbounded clipboard contents

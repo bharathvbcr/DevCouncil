@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // supHarness starts workers from this test binary. modeOf is called with the

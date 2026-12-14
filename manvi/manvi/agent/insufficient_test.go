@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 // A history that exceeds the threshold with nothing eligible to shorten must

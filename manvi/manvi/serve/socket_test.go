@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/codingagent"
 )
 
 // Serve tests do not use t.Parallel, so a test may set these package knobs for

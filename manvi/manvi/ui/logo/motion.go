@@ -1,6 +1,6 @@
 package logo
 
-import "github.com/bharathvbcr/Manvi/manvi/ui/render"
+import "github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 
 // Motion is where the mark is in its animation.
 //

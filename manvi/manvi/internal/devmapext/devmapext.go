@@ -21,7 +21,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv"
 )
 
 // Extended DevMap query kinds passed through alongside the 5 kinds in

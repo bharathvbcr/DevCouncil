@@ -5,7 +5,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 )
 
 // SubjectLabelWidth is the column the subject's label occupies, so the rows of

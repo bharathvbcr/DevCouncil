@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/gemini"
 )
 
 // TestTheEffortCeilingIsCheckedAtAttach covers the other half of the reasoning

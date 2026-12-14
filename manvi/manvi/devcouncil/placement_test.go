@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agents"
 )
 
 // fixtureWithRoles builds the tool surface with a role catalogue attached, so

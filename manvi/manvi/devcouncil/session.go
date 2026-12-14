@@ -6,7 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agents"
 )
 
 // defaultIdentity is the grantor identity of a session nothing has named.

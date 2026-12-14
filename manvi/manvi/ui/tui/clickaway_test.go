@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 )
 
 // twoSessions builds an app with S1 and S2, S1 showing, a fake clock on it, and

@@ -11,11 +11,11 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
-	"github.com/bharathvbcr/Manvi/manvi/prompt"
-	"github.com/bharathvbcr/Manvi/manvi/session"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/transport"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/prompt"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/session"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 // Compaction shortens tool results to keep a turn inside the model's context

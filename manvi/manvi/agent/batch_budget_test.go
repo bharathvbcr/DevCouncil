@@ -7,8 +7,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 // A handler is told, in its View, the most of its answer a batch can show.

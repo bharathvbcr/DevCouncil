@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/transport"
 )
 
 // Clock is the stall watchdog's clock, driven by the test rather than by

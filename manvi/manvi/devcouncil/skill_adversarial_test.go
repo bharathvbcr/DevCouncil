@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/harness"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/harness"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 // Adversarial tests for devcouncil_load_skill (dh-2). Each one states the

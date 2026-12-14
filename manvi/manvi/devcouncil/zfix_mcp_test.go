@@ -13,7 +13,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
-	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/mcp"
 )
 
 // A stub MCP server that records the fact it was started and then answers

@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/codingagent"
 )
 
 // work.runs.managed.continue: another turn for a managed run.

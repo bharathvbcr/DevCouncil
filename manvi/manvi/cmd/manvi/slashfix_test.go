@@ -11,8 +11,8 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 )
 
 // slashHost is a host whose registry is built as main builds it (user config

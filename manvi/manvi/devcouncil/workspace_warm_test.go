@@ -15,7 +15,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
-	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agents"
 )
 
 func TestWorkspaceWarmMCPHelperProcess(t *testing.T) {

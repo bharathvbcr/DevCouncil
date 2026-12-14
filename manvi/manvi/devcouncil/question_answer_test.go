@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 )
 
 // decodeResult unmarshals a tool result's JSON payload, failing the test if it

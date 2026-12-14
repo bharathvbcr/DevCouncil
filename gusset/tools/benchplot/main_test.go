@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
+	"github.com/bharathvbcr/DevCouncil/gusset/tools/internal/benchfile"
 )
 
 // The structural checks moved to tools/internal/benchfile, which is where both

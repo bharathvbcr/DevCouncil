@@ -16,9 +16,9 @@ import (
 
 	dc "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
-	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
-	"github.com/bharathvbcr/Manvi/manvi/harness"
-	"github.com/bharathvbcr/Manvi/manvi/internal/rootedpath"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/harness"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/rootedpath"
 )
 
 // Materialising a harness into a managed checkout.

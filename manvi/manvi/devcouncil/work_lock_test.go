@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 // parkedBoard answers every liveness check and parks every Workbench call

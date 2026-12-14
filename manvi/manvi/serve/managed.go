@@ -18,9 +18,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
-	"github.com/bharathvbcr/Manvi/manvi/harness"
-	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/codingagent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/harness"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/mcp"
 )
 
 // ManagedSession is one provider connection, never an external terminal.

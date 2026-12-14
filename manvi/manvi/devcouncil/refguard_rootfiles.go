@@ -13,7 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/treefile"
 )
 
 // Ref sources that are plain files in a git directory.

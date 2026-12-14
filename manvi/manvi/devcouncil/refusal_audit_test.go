@@ -8,14 +8,14 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/agent"
-	"github.com/bharathvbcr/Manvi/manvi/core/bus"
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
-	"github.com/bharathvbcr/Manvi/manvi/mcp"
-	"github.com/bharathvbcr/Manvi/manvi/session"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/core/bus"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/mcp"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/session"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 )
 
 // runResultThroughLoop executes a single tool call returning res through a real

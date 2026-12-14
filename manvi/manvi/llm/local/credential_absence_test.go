@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
 )
 
 // TestCredentialSpellsAbsenceOnceAndKeepsErrorsForFailures: a nil resolver, an

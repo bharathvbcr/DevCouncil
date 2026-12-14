@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv"
 )
 
 // childrenReapBound is how long ending the process's leftover children may

@@ -11,8 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/agents"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agents"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 var errCapRefused = errors.New("budget exhausted")

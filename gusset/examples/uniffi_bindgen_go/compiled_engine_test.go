@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
-	uniffi "github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go"
+	"github.com/bharathvbcr/DevCouncil/gusset"
+	uniffi "github.com/bharathvbcr/DevCouncil/gusset/examples/uniffi_bindgen_go"
 )
 
 // compiledEngineOpcode is the opcode the test registers the compiled engine

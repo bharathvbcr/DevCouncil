@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/tests/internal/livebytes"
+	"github.com/bharathvbcr/DevCouncil/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset/tests/internal/livebytes"
 )
 
 // TestTier4_MultiWorker_ETLPipeline simulates an end-to-end data ingestion and batch transformation pipeline

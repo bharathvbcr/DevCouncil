@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv"
 )
 
 // writeScript puts an executable shell script at dir/name.

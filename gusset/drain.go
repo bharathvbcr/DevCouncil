@@ -6,7 +6,7 @@ import (
 	"runtime"
 	"time"
 
-	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ffi"
 )
 
 // drainPipe reads completion records from the pipe and routes each result.

@@ -7,9 +7,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/bharathvbcr/Manvi/manvi/agent"
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/codingagent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 var (

@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/tests/internal/livebytes"
+	"github.com/bharathvbcr/DevCouncil/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset/tests/internal/livebytes"
 )
 
 // TestPrecisionZeroLeak_ProlongedSingleHandleSoak drives 50,000 operations (or 5,000

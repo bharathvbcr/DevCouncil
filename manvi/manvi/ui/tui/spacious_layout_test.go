@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui"
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 )
 
 // The session view uses the terminal's whole width. With the Inspector closed

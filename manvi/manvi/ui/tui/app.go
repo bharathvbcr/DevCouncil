@@ -4,10 +4,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui"
-	"github.com/bharathvbcr/Manvi/manvi/ui/fx"
-	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/fx"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/logo"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 )
 
 // Mode is which top-level surface is showing.

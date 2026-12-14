@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/openaicompat"
 )
 
 // newTestRegistry builds a harness registry at its shipped defaults.

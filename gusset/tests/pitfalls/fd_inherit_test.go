@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // Close must not depend on the lifetime of a child process.

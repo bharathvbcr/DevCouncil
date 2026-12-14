@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/ptytest"
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
-	"github.com/bharathvbcr/Manvi/manvi/ui/term"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/ptytest"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/term"
 )
 
 // readPTY collects what the runner writes to the terminal side of a pty.

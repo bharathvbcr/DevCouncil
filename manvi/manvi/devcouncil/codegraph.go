@@ -16,9 +16,9 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
-	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/devmapext"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 // devcouncil_code is the one graph tool every session with a code map holds.

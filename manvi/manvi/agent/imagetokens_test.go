@@ -6,7 +6,7 @@ import (
 	"image/png"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 func pngOf(t *testing.T, w, h int) []byte {

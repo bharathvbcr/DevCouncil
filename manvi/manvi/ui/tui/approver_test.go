@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 )
 
 // These are the approval-seam guarantees the line-mode Prompter used to carry,

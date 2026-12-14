@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/adaptertest"
-	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
-	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/adaptertest"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/budget"
 )
 
 // advWrap lets a test replace what the metered provider's inner Stream returns

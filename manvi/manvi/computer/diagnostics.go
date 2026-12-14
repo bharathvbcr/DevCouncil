@@ -4,7 +4,7 @@ import (
 	"errors"
 	"sort"
 
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/workflow"
 )
 
 // MatchDiagnostics explains selector evidence. Score is the fraction of

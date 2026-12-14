@@ -10,14 +10,14 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/adaptertest"
-	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
-	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
-	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
-	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
-	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
-	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/adaptertest"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/openaicompat"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/transport"
 )
 
 const model = "claude-opus-5-5"

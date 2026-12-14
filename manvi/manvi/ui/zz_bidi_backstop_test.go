@@ -5,7 +5,7 @@ import (
 	"testing"
 	"unicode"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 )
 
 // bufferHolds reports whether the render buffer stores r anywhere in a line

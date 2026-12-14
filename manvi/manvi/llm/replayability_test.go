@@ -4,11 +4,11 @@ import (
 	"context"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/adaptertest"
-	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
-	"github.com/bharathvbcr/Manvi/manvi/llm/local"
-	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/adaptertest"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/local"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/xai"
 )
 
 type silentTestProvider struct{ name string }

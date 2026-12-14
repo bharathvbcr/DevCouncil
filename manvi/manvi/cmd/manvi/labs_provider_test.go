@@ -10,13 +10,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
-	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
-	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
-	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
-	"github.com/bharathvbcr/Manvi/manvi/llm/labs"
-	"github.com/bharathvbcr/Manvi/manvi/llm/local"
-	"github.com/bharathvbcr/Manvi/manvi/llm/xai"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/labs"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/local"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/xai"
 )
 
 func TestLabsVMProviderRegisteredAndBuilt(t *testing.T) {

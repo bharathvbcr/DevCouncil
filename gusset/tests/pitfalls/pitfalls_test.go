@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/internal/ffi"
-	"github.com/bharathvbcr/gusset/tests/internal/livebytes"
+	"github.com/bharathvbcr/DevCouncil/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ffi"
+	"github.com/bharathvbcr/DevCouncil/gusset/tests/internal/livebytes"
 )
 
 // Pitfall 1: ABI Drift Check (Invariant I6, R12)

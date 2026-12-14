@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
 )
 
 const (

@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset/internal/hostprobe"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/hostprobe"
 )
 
 // A Call makes one allocation, the result slice it returns. The result

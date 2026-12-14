@@ -1,9 +1,9 @@
 package tui
 
 import (
-	"github.com/bharathvbcr/Manvi/manvi/ui/fx"
-	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/fx"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/logo"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 )
 
 // Draw paints the whole frame and returns the caret position.

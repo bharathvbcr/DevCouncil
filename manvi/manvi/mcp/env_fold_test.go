@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv"
 )
 
 // On Windows a declared `Path` and an inherited `PATH` are one variable; exec's

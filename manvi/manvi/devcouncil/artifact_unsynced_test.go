@@ -9,8 +9,8 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
-	"github.com/bharathvbcr/Manvi/manvi/artifacts"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/artifacts"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 // An artifact written with its directory sync unconfirmed is saved, not failed:

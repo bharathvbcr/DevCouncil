@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
 )
 
 // render.go states that every path writing content goes through `safe`, which

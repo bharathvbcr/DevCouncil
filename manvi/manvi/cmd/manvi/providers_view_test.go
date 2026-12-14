@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
-	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/tui"
 )
 
 // providersEnv sets anthropic's key and leaves every other provider without

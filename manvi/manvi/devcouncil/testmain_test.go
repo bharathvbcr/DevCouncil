@@ -4,7 +4,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/storeguard"
 )
 
 // TestMain fails the package when a test leaves a dcstore child process behind.

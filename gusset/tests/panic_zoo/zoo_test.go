@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // Panic zoo cases (AGENTS.md "Panic zoo cases"):

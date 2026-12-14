@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
-	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/transport"
 )
 
 var assistConfig = EnhancementConfiguration{OK: true, Provider: "anthropic", Model: "claude-test", ModelSource: "settings", Providers: []string{"anthropic"}}

@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 // This file is the provider-hosted web search tool: the request side, the

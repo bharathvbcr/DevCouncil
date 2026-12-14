@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/core/bus"
-	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/core/bus"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/replay"
 )
 
 // TurnEnded closes the scope TurnStarting opens, on every way out of Run.

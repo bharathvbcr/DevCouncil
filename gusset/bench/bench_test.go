@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 func BenchmarkGussetCallNoop(b *testing.B) {

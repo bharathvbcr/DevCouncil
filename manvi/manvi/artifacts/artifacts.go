@@ -19,9 +19,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/filelock"
-	"github.com/bharathvbcr/Manvi/manvi/internal/syncdir"
-	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/filelock"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/syncdir"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/treefile"
 )
 
 // Metadata defines structured artifact properties.

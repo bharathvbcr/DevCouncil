@@ -9,7 +9,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv"
 )
 
 // runGit runs git in dir and reads at most limit bytes of stdout. The read

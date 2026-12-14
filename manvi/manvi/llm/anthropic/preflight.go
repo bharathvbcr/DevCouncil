@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/transport"
 )
 
 // preflightStream is transport.PreflightStream. It is a variable only so a test

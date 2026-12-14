@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv"
 )
 
 // psTimeout bounds one process listing.

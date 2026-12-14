@@ -18,8 +18,8 @@ import (
 	"runtime/debug"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
 )
 
 // stampedVersion is the release stamp, and is set at link time:

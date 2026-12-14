@@ -7,7 +7,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/codingagent"
 )
 
 // Adversary tests for ft-bf52b840 (wave 18, lane N), serve side. A test named

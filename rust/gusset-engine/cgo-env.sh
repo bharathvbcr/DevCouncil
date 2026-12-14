@@ -56,8 +56,8 @@ for arg in "$@"; do
   esac
 done
 
-if [[ ! -f "$here/../../../gusset/crates/gusset/Cargo.toml" ]]; then
-  echo "cgo-env.sh: gusset is not checked out next to DevCouncil ($here/../../../gusset)" >&2
+if [[ ! -f "$here/../../gusset/crates/gusset/Cargo.toml" ]]; then
+  echo "cgo-env.sh: gusset crate is missing at $here/../../gusset/crates/gusset/Cargo.toml" >&2
   exit 1
 fi
 # Go splits CGO_LDFLAGS on spaces and gussetfn's #cgo -L uses ${SRCDIR}, which
@@ -67,7 +67,7 @@ if [[ "$here" == *" "* ]]; then
   exit 1
 fi
 stamp_js="$here/../../scripts/gusset-engine-stamp.mjs"
-gusset_dir="$here/../../../gusset"
+gusset_dir="$here/../../gusset"
 # With --target cargo writes under target/<triple>/release, and the host
 # archive in target/release is for a different machine: link only the one
 # built for this target.
@@ -83,7 +83,7 @@ if [[ "$build" -eq 1 ]]; then
   # look. Without it an inherited CARGO_TARGET_DIR (two lanes on one
   # checkout) sent the fresh archive elsewhere and this script keyed Go on
   # the stale one it then linked.
-  cargo build --release --locked --manifest-path "$here/Cargo.toml" --target-dir "$here/target" \
+  cargo build --release --locked --manifest-path "$here/../../Cargo.toml" -p devcouncil-gusset-engine --target-dir "$here/target" \
     ${target:+--target "$target"} >&2
 fi
 if [[ ! -f "$archive" ]]; then

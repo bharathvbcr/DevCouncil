@@ -8,9 +8,9 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/harness"
-	"github.com/bharathvbcr/Manvi/manvi/llm/local"
-	"github.com/bharathvbcr/Manvi/manvi/prompt"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/harness"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/local"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/prompt"
 )
 
 type fakeSkills struct {

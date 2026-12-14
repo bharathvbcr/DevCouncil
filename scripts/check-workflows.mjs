@@ -167,7 +167,7 @@ export function membersOutOfScope(members, workflows) {
   const names = members.map((m) => m.name);
   const bad = [];
   for (const m of members) {
-    const probe = `rust/${m.dir}/src/lib.rs`;
+    const probe = m.dir.startsWith("rust/") || m.dir.startsWith("gusset/") ? `${m.dir}/src/lib.rs` : `rust/${m.dir}/src/lib.rs`;
     let triggered = false;
     let tested = false;
     for (const yaml of Object.values(workflows)) {
@@ -1245,7 +1245,7 @@ export function structuralFailures(repoRoot) {
   }
   // Every workflow but release.yml and npm-publish.yml is Rust CI; the scope
   // check reads all of them, because any workflow may be the one that tests a crate.
-  const out = membersOutOfScope(workspaceMembers(path.join(repoRoot, "rust")), workflows);
+  const out = membersOutOfScope(workspaceMembers(repoRoot), workflows);
   for (const m of out) {
     failures.push(
       `workspace member ${m.name} is not both triggered and tested by any workflow ` +

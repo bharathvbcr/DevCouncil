@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/sandbox"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/sandbox"
 )
 
 // TestDoctorSplitsRepoAndUserConfig verifies that user-config keys

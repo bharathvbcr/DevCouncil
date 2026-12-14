@@ -10,8 +10,8 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
-	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/local"
 )
 
 // Every test here pins llm.local.base_url through the config layer, which makes

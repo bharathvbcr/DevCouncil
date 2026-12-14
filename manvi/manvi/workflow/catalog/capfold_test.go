@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/workflow"
 )
 
 // matchesOwned must agree with what encoding/json does: a key is "owned" exactly

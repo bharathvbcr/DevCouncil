@@ -10,8 +10,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
-	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/codingagent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/mcp"
 )
 
 // toolExecutable names the running binary. It is a variable so a test can stand

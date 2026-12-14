@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/sandbox"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/sandbox"
 )
 
 // The build the fixture claims to be. The adapter reads this from the

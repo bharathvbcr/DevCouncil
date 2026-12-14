@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/harness"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/harness"
 )
 
 // Attack 6: a repository spec reaches every later turn's system prompt, so the

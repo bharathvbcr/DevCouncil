@@ -37,9 +37,9 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/bharathvbcr/Manvi/manvi/core/bus"
-	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/core/bus"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/hygiene"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 // Group constants for logical categorization of tools.

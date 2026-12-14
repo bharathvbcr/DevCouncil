@@ -14,8 +14,8 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
-	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/storeguard"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 func automaticFixture(t *testing.T) *store.Client {

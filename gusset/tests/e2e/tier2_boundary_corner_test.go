@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // TestTier2_BufferAllocation_Limits validates enforcement of buffer length boundaries and copy limits.

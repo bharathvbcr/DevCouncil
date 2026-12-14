@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/workflow"
 )
 
 func (r *workResult) capture(raw Observation, privacy PrivacyPolicy) error {

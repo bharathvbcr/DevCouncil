@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui/brand"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/brand"
 )
 
 // The published mark: one ribbon folded four times into an M, on a dark plate.

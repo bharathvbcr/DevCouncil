@@ -8,8 +8,8 @@ import (
 	"sort"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/agent"
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 // sensorConstants reads every SensorVerdict constant out of the agent package's

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/prompt"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/prompt"
 )
 
 func manySkills(n int) []Skill {

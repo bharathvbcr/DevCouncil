@@ -12,8 +12,8 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/tests/internal/livebytes"
+	"github.com/bharathvbcr/DevCouncil/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset/tests/internal/livebytes"
 )
 
 // isAligned64 tests whether the underlying backing array of a slice is 64-byte aligned.

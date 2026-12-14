@@ -37,7 +37,7 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
 )
 
 // Withheld names the variables no child of this process receives; names compare

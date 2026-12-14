@@ -25,10 +25,10 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/ui/brand"
-	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
-	"github.com/bharathvbcr/Manvi/manvi/ui/term"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/brand"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/logo"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/term"
 )
 
 // Theme is the semantic palette. Views name roles, never colours, so a

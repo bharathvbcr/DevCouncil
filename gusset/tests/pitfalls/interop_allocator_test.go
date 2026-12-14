@@ -13,9 +13,9 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/internal/hostprobe"
-	"github.com/bharathvbcr/gusset/tests/internal/livebytes"
+	"github.com/bharathvbcr/DevCouncil/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/hostprobe"
+	"github.com/bharathvbcr/DevCouncil/gusset/tests/internal/livebytes"
 )
 
 // modeAllocated is diagnostic mode 16: a generated output built through

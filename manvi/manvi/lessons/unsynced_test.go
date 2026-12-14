@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/artifacts"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/artifacts"
 )
 
 // unsyncedStore publishes every write and answers with the artifact beside

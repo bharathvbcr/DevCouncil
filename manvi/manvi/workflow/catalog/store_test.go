@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/workflow"
 )
 
 func catalogFixture(t *testing.T, revision string) *workflow.Program {

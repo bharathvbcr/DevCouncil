@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/core/bus"
 )
 
 func w23Registry(t *testing.T, name string, thirdParty bool, text string) *Registry {

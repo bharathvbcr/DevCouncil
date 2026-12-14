@@ -22,10 +22,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/internal/ffi"
-	"github.com/bharathvbcr/gusset/tests/cgoprobe"
-	"github.com/bharathvbcr/gusset/tests/internal/livebytes"
+	"github.com/bharathvbcr/DevCouncil/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ffi"
+	"github.com/bharathvbcr/DevCouncil/gusset/tests/cgoprobe"
+	"github.com/bharathvbcr/DevCouncil/gusset/tests/internal/livebytes"
 )
 
 // cgocheckViolationEnv makes the test binary re-enter itself as the violating

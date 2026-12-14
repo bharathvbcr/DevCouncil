@@ -5,7 +5,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv"
 )
 
 // A host that put a credential in this process's environment can confirm from

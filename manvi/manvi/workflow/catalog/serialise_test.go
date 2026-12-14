@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/filelock"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/filelock"
 )
 
 // SetStability and setStatus each read current.json, change it and write it

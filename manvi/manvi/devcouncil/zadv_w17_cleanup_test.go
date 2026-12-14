@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/fetch"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/fetch"
 )
 
 // withNonces replaces the frame's nonce source for one test and restores it.

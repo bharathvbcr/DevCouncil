@@ -23,7 +23,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/bharathvbcr/Manvi/manvi/prompt"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/prompt"
 )
 
 const (

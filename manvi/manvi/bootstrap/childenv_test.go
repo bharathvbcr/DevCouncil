@@ -4,7 +4,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv/childenvtest"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv/childenvtest"
 )
 
 // A repository's alias, hook or filter runs with the git child's environment.

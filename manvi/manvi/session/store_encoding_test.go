@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 // Save reuses the per-event encodings it measured with. That is only sound if

@@ -18,8 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/internal/hostprobe"
+	"github.com/bharathvbcr/DevCouncil/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/hostprobe"
 )
 
 // workerEnv makes the test binary the worker: TestMain runs Serve on its own

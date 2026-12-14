@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/hygiene"
 )
 
 // mcp_list_tools answers a JSON document. A soft hyphen or a bidi override in a

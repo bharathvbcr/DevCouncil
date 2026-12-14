@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/serve"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/serve"
 )
 
 // The server is meant to outlive the program that started it. The two things

@@ -15,8 +15,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 // The batch: several independent lookups in one step.

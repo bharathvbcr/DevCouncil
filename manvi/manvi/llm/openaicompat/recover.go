@@ -3,7 +3,7 @@ package openaicompat
 import (
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 // The stream path owns tool-call recovery and reasoning separation, and both

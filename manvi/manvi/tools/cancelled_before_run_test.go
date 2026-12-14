@@ -5,7 +5,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/core/bus"
 )
 
 // CancelledBeforeRun claims the handler was never invoked. A listener that

@@ -20,7 +20,7 @@
 package logo
 
 import (
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 )
 
 // Name is the wordmark, set in the terminal's own font.

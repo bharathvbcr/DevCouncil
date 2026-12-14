@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/harness"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/harness"
 )
 
 // The listing judges its first read with the full read gate and the rest by

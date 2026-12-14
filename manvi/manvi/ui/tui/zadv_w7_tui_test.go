@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 )
 
 // Adversarial tests for the approval card's input gate (ft-c86ae00210e7a8b0d6e35a3b457f208f,

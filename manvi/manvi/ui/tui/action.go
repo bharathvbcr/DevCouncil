@@ -3,7 +3,7 @@ package tui
 import (
 	"context"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 )
 
 // Action is something that has happened and that the dispatcher must fold into

@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
-	uniffi "github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go"
+	"github.com/bharathvbcr/DevCouncil/gusset"
+	uniffi "github.com/bharathvbcr/DevCouncil/gusset/examples/uniffi_bindgen_go"
 )
 
 // In-memory reference dispatcher executing the exact logic of the Rust engine.

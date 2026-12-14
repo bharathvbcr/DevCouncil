@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/workflow"
 )
 
 // Adversarial pass on b31-computer: node-identity masking, 16-bit parity and

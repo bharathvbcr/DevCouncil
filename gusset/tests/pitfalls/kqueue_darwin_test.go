@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // TestDarwin_CompletionReaderParksInKqueueUnderRawConnRead asserts that on macOS (darwin),

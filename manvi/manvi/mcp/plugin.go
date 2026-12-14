@@ -10,8 +10,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
-	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/hygiene"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/treefile"
 )
 
 // PluginRuntime specifies how an Open Plugin 1.0 is executed.

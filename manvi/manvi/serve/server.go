@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv"
 )
 
 // maxLineBytes bounds one request line.

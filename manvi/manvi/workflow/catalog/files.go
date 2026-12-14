@@ -17,10 +17,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/filelock"
-	"github.com/bharathvbcr/Manvi/manvi/internal/syncdir"
-	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/filelock"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/syncdir"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/workflow"
 )
 
 // open opens the catalog root. The root is a path the caller names, so it is

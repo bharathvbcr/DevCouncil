@@ -5,13 +5,13 @@ import (
 	"os"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/artifacts"
-	"github.com/bharathvbcr/Manvi/manvi/core/bus"
-	"github.com/bharathvbcr/Manvi/manvi/core/plugin"
-	"github.com/bharathvbcr/Manvi/manvi/fetch"
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/mcp"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/artifacts"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/core/bus"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/core/plugin"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/fetch"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/mcp"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 // Service keys the composition root Provides. They are the names plugin.go

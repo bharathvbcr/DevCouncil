@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
+	"github.com/bharathvbcr/DevCouncil/gusset/tools/internal/benchfile"
 )
 
 // The crossover summary in docs/choosing.md's generated block.

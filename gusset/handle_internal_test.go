@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset/internal/ffi"
-	"github.com/bharathvbcr/gusset/internal/hostprobe"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ffi"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/hostprobe"
 )
 
 func inlineRecord(ticket uint64, data []byte) []byte {

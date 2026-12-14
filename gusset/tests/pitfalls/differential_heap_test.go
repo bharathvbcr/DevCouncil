@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/tests/internal/livebytes"
+	"github.com/bharathvbcr/DevCouncil/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset/tests/internal/livebytes"
 )
 
 type discardHandler struct{}
@@ -468,8 +468,8 @@ func TestDifferentialHeap_PprofZeroObjectAccumulation(t *testing.T) {
 	checkRecord := func() {
 		if currentInuseObjects > 0 {
 			for _, frame := range currentFrames {
-				if strings.Contains(frame, "github.com/bharathvbcr/gusset") &&
-					!strings.Contains(frame, "github.com/bharathvbcr/gusset/tests") &&
+				if strings.Contains(frame, "github.com/bharathvbcr/DevCouncil/gusset") &&
+					!strings.Contains(frame, "github.com/bharathvbcr/DevCouncil/gusset/tests") &&
 					!strings.Contains(frame, "pitfalls_test") {
 					for _, ctor := range gussetConstructors {
 						if strings.Contains(frame, ctor) {

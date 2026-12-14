@@ -83,11 +83,13 @@ jobs:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-    - name: Set up Gusset
-      if: matrix.language == 'go' || matrix.language == 'rust'
-      uses: ./.github/actions/setup-gusset
-      with:
-        build-engine: ${{ matrix.language == 'go' && 'true' || 'false' }}
+    - name: Set up Rust for Gusset engine
+      if: matrix.language == 'go' && runner.os != 'Windows'
+      uses: ./.github/actions/setup-rust
+    - name: Build Gusset engine archive
+      if: matrix.language == 'go' && runner.os != 'Windows'
+      shell: bash
+      run: ./rust/gusset-engine/cgo-env.sh >> "$GITHUB_ENV"
 
     - name: Set up Rust
       if: matrix.language == 'rust'
@@ -97,8 +99,8 @@ jobs:
       if: matrix.language == 'go'
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version-file: backend/go_orchestrator/go.mod
-        cache-dependency-path: backend/go_orchestrator/go.mod
+        go-version-file: go.mod
+        cache-dependency-path: go.mod
 
     # Add any setup steps before running the `github/codeql-action/init` action.
     # This includes steps like installing compilers or runtimes (`actions/setup-node`
@@ -112,9 +114,7 @@ jobs:
       with:
         languages: ${{ matrix.language }}
         build-mode: ${{ matrix.build-mode }}
-        # setup-gusset checks the Gusset sibling out under third_party/, so a
-        # build-mode none scan would report Gusset's findings as DevCouncil's.
-        # Gusset's findings belong to that repository. paths-ignore has no effect
+        # Gusset lives in-repo under gusset/; paths-ignore has no effect
         # on the manual Go build, which only extracts what it compiles.
         config: |
           paths-ignore:

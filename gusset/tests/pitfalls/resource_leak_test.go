@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/tests/internal/livebytes"
+	"github.com/bharathvbcr/DevCouncil/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset/tests/internal/livebytes"
 )
 
 // countDir counts entries in a directory, or returns -1 on error.
@@ -357,7 +357,7 @@ func TestResourceLeak_GoroutinesAndPipesZeroLeakUnderSoak(t *testing.T) {
 		buf := make([]byte, 64*1024)
 		n := runtime.Stack(buf, true)
 		stackStr := string(buf[:n])
-		if strings.Contains(stackStr, "github.com/bharathvbcr/gusset") {
+		if strings.Contains(stackStr, "github.com/bharathvbcr/DevCouncil/gusset") {
 			t.Errorf("Gusset goroutine leak detected: delta=%d", goroutineDelta)
 			dumpGoroutineStacks(t)
 			failed = true
@@ -524,7 +524,7 @@ func TestResourceLeak_MultiHandleChurnAndTeardownZeroLeak(t *testing.T) {
 		buf := make([]byte, 64*1024)
 		n := runtime.Stack(buf, true)
 		stackStr := string(buf[:n])
-		if strings.Contains(stackStr, "github.com/bharathvbcr/gusset") {
+		if strings.Contains(stackStr, "github.com/bharathvbcr/DevCouncil/gusset") {
 			t.Errorf("Gusset goroutine leak after %d handle cycles: delta=%d", totalHandles, goroutineDelta)
 			dumpGoroutineStacks(t)
 			failed = true
@@ -814,7 +814,7 @@ func TestResourceLeak_ViolentCloseRace_CancellationAndFDZeroLeak(t *testing.T) {
 	if final.goroutines-base.goroutines != 0 {
 		buf := make([]byte, 64*1024)
 		n := runtime.Stack(buf, true)
-		if strings.Contains(string(buf[:n]), "github.com/bharathvbcr/gusset") {
+		if strings.Contains(string(buf[:n]), "github.com/bharathvbcr/DevCouncil/gusset") {
 			t.Errorf("Gusset goroutine leak after violent close races: delta=%d", final.goroutines-base.goroutines)
 			dumpGoroutineStacks(t)
 		}
@@ -876,7 +876,7 @@ func TestResourceLeak_KqueueNetpollerRapidChurnStress(t *testing.T) {
 	if final.goroutines-base.goroutines != 0 {
 		buf := make([]byte, 64*1024)
 		n := runtime.Stack(buf, true)
-		if strings.Contains(string(buf[:n]), "github.com/bharathvbcr/gusset") {
+		if strings.Contains(string(buf[:n]), "github.com/bharathvbcr/DevCouncil/gusset") {
 			t.Errorf("Goroutine leak after %d kqueue churn cycles: delta=%d",
 				churnCycles, final.goroutines-base.goroutines)
 			dumpGoroutineStacks(t)
@@ -1020,7 +1020,7 @@ func TestResourceLeak_ProlongedSoakWithGoroutineLeakProfileAudit(t *testing.T) {
 	if final.goroutines-base.goroutines != 0 {
 		buf := make([]byte, 64*1024)
 		n := runtime.Stack(buf, true)
-		if strings.Contains(string(buf[:n]), "github.com/bharathvbcr/gusset") {
+		if strings.Contains(string(buf[:n]), "github.com/bharathvbcr/DevCouncil/gusset") {
 			t.Errorf("Gusset goroutine leak after 100k soak: delta=%d", final.goroutines-base.goroutines)
 			dumpGoroutineStacks(t)
 		}

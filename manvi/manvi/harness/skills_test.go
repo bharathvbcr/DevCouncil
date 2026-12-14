@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/prompt"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/prompt"
 )
 
 // rootRead is a stand-in for the repository's contained reader: it reads under

@@ -17,7 +17,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/gusset/internal/ltostrip"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ltostrip"
 )
 
 // generatedHash is the file gen.go writes. It is per machine and gitignored;

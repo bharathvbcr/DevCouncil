@@ -14,7 +14,7 @@ import (
 	"image/png"
 	"math"
 
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/workflow"
 )
 
 type PixelRect = workflow.PixelRect

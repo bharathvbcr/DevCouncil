@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/mcp"
 )
 
 // Doctor on a state directory that is a link must not create, write or open a

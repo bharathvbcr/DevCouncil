@@ -44,7 +44,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ffi"
 )
 
 // fuzzRecord is one completion as the reader should report it.

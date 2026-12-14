@@ -6,8 +6,8 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
-	"github.com/bharathvbcr/Manvi/manvi/llm/local"
-	"github.com/bharathvbcr/Manvi/manvi/prompt"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/local"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/prompt"
 )
 
 // promptText is the text the live assembly path produces, for tests that assert

@@ -33,7 +33,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/filelock"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/filelock"
 )
 
 var (

@@ -8,7 +8,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/codingagent"
 )
 
 // What a managed run leaves in a checkout it could not give back, and how the

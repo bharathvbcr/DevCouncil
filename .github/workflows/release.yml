@@ -73,7 +73,7 @@ jobs:
       # but not the Gusset checkout the host binary links.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: backend/go_orchestrator/go.mod
+          go-version-file: go.mod
           cache: false
       - name: Script tests
         run: |
@@ -538,10 +538,13 @@ jobs:
           submodules: recursive
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: backend/go_orchestrator/go.mod
+          go-version-file: go.mod
           cache: false
       - uses: ./.github/actions/setup-rust
-      - uses: ./.github/actions/setup-gusset
+      - name: Build Gusset engine archive
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: ./rust/gusset-engine/cgo-env.sh >> "$GITHUB_ENV"
       - name: Build release devmap, dcverify, and dcredact (schema 30)
         working-directory: rust
         run: cargo build --locked --release -p devmap-cli --bin devmap -p dc-verify --bin dcverify -p dc-redact-cli --bin dcredact
@@ -623,7 +626,7 @@ jobs:
           submodules: recursive
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: backend/go_orchestrator/go.mod
+          go-version-file: go.mod
           cache: false
       - name: Install cached dist
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8

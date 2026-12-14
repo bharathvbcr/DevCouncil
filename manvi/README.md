@@ -392,13 +392,13 @@ Append-only compaction means warm requests reuse the cached KV prefix — **1.5s
 ### 1. Install `manvi`
 
 ```bash
-# Option A: Install directly with Go (no clone required; needs Go matching manvi/go.mod)
-go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@latest
+# Option A: Install directly with Go (no clone required; needs Go matching root go.mod)
+go install github.com/bharathvbcr/DevCouncil/manvi/manvi/cmd/manvi@latest
 
-# Option B: Install from this checkout (checks Go, installs binary, verifies PATH)
-git clone https://github.com/bharathvbcr/Manvi.git
-cd Manvi
-bash scripts/install.sh                    # or: bash scripts/install.sh --prefix ~/.local
+# Option B: Install from a single checkout of the unified DevCouncil monorepo
+git clone https://github.com/bharathvbcr/DevCouncil.git
+cd DevCouncil
+bash manvi/scripts/install.sh                    # or: bash manvi/scripts/install.sh --prefix ~/.local
 ```
 
 Ensure Go's bin directory (`"$(go env GOPATH)/bin"`, or `~/.local/bin` if `--prefix ~/.local`) is on `PATH`, then confirm:
@@ -412,11 +412,11 @@ manvi --version
 MANVI works standalone, and degrades visibly when an external component is missing; installing the **Analysis suite** (`devmap`, `dcstore`, `dcverify`, `dcgrep`) enables code-graph navigation, crash-resilient task leases, diff rigor gates, and ignore-aware search:
 
 ```bash
-# If DevCouncil is cloned beside Manvi:
-bash scripts/install.sh --with-components
+# Install MANVI together with DevCouncil's analysis suite from the same checkout:
+bash manvi/scripts/install.sh --with-components
 
-# Or from DevCouncil directly:
-#   bash ../DevCouncil/scripts/install.sh analysis
+# Or install the analysis suite directly:
+#   bash scripts/install.sh analysis
 ```
 
 ### 3. Choose Local or Cloud models (`manvi use`)

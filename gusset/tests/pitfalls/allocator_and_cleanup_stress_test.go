@@ -13,8 +13,8 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/tests/internal/livebytes"
+	"github.com/bharathvbcr/DevCouncil/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset/tests/internal/livebytes"
 )
 
 func isBuffer64Aligned(b []byte) bool {

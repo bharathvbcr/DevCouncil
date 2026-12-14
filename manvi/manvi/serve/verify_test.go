@@ -17,9 +17,9 @@ import (
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
-	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
-	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/codingagent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/storeguard"
 )
 
 // These tests drive the verification op against a real git repository and the
@@ -86,7 +86,7 @@ type scriptedDevmap struct {
 const devmapOneTest = `{"items":[{"path":"pkg/a_test.go","depth":1}],"resolution":"Available","shown":1,"total":1,"hidden":0,"truncated":false,"tokens_used":3}`
 
 func freshDevmapStatus() *mapclient.Status {
-	return &mapclient.Status{DBPath: "db", HostContractVersion: 1, SchemaVersion: 26, ExpectedSchemaVersion: 26,
+	return &mapclient.Status{DBPath: "db", HostContractVersion: 2, SchemaVersion: 26, ExpectedSchemaVersion: 26,
 		SchemaRelation: "current", ReaderReady: true, QueryReady: true, GenerationID: 7, IsFresh: true,
 		Capabilities: map[string]any{"affected": true}}
 }

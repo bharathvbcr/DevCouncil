@@ -14,7 +14,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
-	"github.com/bharathvbcr/Manvi/manvi/fetch"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/fetch"
 )
 
 // Adversarial regression tests for card ft-6ff33aaf (lane w10-sidechan).

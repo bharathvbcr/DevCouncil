@@ -13,7 +13,7 @@ import (
 	"sync"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // Opcodes for prepared pattern lists (OPCODE_PREPARE and

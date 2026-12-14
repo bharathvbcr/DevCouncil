@@ -5,8 +5,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
-	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/mcp"
 )
 
 // This file is the one place a credential scrubber is armed.

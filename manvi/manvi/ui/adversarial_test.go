@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/session"
 )
 
 var allSessionTypes = []session.Type{

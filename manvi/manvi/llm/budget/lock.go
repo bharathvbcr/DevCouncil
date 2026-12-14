@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/filelock"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/filelock"
 )
 
 // lockFile takes the ledger's cross-process lock on path, waiting until ctx

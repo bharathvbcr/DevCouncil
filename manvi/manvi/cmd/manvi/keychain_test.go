@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/anthropicaccount"
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/anthropicaccount"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
 )
 
 // fakeItems is a Keychain of service to key. reads records every secret read

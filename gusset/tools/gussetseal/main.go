@@ -49,7 +49,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bharathvbcr/gusset/internal/ltostrip"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ltostrip"
 )
 
 // toolTimeout bounds each external tool. A fat-LTO archive partially links in a

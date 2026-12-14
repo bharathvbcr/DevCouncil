@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 const refineStoreAnswer = `{"acceptance_criteria":["E42 no longer fails EnhancementRunner"],

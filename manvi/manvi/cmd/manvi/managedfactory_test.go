@@ -6,7 +6,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/codingagent"
 )
 
 // The managed factory in serve.go routes a stored run's provider to the adapter

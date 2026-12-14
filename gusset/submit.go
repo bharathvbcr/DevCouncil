@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"runtime"
 
-	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ffi"
 )
 
 // Call executes a unit of work synchronously within the caller's context deadline.

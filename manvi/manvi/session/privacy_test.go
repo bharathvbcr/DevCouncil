@@ -3,8 +3,8 @@ package session
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 	"reflect"
 	"strings"
 	"testing"

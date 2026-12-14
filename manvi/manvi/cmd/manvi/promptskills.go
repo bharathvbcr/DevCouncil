@@ -7,8 +7,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/harness"
-	"github.com/bharathvbcr/Manvi/manvi/prompt"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/harness"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/prompt"
 )
 
 // skillsSectionOrder places the skills listing after every guidance section

@@ -73,14 +73,13 @@ describe("check:workflows", () => {
     assert.deepEqual(workflowsMissingPermissions(dir), []);
   });
 
-  it("builds the Go host only after the Gusset sibling and staticlib exist", () => {
+  it("builds the Go host only after the Gusset staticlib exists", () => {
     const root = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     const uses = (name) =>
       readFileSync(path.join(root, name), "utf8")
         .split("\n")
-        .filter((line) => line.includes("./.github/actions/setup-gusset")).length;
-    // One step per job that compiles the host. Dropping a call site puts
-    // `replacement directory ../../../gusset does not exist` back on the tag.
+        .filter((line) => line.includes("./rust/gusset-engine/cgo-env.sh")).length;
+    // One step per job that compiles the host.
     assert.equal(uses("ci.yml"), 2);
     assert.equal(uses("analysis-plane.yml"), 3);
     // verify.sh gates, embedder shape, and the static musl host.
@@ -211,10 +210,12 @@ jobs:
     });
 
     it("lists this repository's real members", () => {
-      const rustDir = fileURLToPath(new URL("../rust", import.meta.url));
-      const names = workspaceMembers(rustDir).map((m) => m.name);
+      const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+      const names = workspaceMembers(repoRoot).map((m) => m.name);
       assert.ok(names.includes("dc-regress"));
       assert.ok(names.includes("devmap-soak"));
+      assert.ok(names.includes("gusset"));
+      assert.ok(names.includes("devcouncil-gusset-engine"));
     });
   });
 
@@ -426,7 +427,7 @@ jobs:
     // binary to run"). devmap-soak's src/bin/diskwatch.rs did exactly that to
     // verify.sh's soak step. Every unpinned call must name a one-binary package.
     it("pins the binary on every cargo run whose package has more than one", () => {
-      const rustDir = path.join(root, "rust");
+      const rustDir = root;
       /** @param {string} dir @returns {string[]} */
       const binTargets = (dir) => {
         const pkgDir = path.join(rustDir, dir);
@@ -458,7 +459,7 @@ jobs:
       };
       const members = new Map(workspaceMembers(rustDir).map((m) => [m.name, m.dir]));
       const sources = [
-        ["rust/verify.sh", readFileSync(path.join(rustDir, "verify.sh"), "utf8")],
+        ["rust/verify.sh", readFileSync(path.join(root, "rust", "verify.sh"), "utf8")],
         ...workflowFiles(path.join(root, ".github", "workflows")).map((f) => [
           `.github/workflows/${f}`,
           readFileSync(path.join(root, ".github", "workflows", f), "utf8"),

@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/durablelog"
-	"github.com/bharathvbcr/Manvi/manvi/computer"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/computer"
 )
 
 // The durable log is for the one background mode only: `manvi serve`, a sidecar

@@ -8,8 +8,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/agents"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agents"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 // partialRunner is a child that changed files and then did not complete: the

@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/harness"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/harness"
 )
 
 // A skills directory too large to list is reported on the prompt-fault path, so

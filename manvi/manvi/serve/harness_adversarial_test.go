@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/harness"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/harness"
 )
 
 // Adversarial tests for dh-3 (store-free). Each one that is expected to fail

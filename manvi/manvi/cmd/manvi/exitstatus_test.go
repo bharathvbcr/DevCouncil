@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/agent"
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 // TestEveryDegradedOutcomeCarriesANonZeroStatus.

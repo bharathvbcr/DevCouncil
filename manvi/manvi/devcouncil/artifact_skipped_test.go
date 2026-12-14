@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/artifacts"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/artifacts"
 )
 
 // A partial listing is a qualified success that names what it left out; any

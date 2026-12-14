@@ -13,8 +13,8 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/workflow"
 )
 
 type Store struct{ Root string }

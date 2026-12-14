@@ -12,7 +12,7 @@ import (
 	"math"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/workflow"
 )
 
 // PrivacyPolicy is supplied by the host, never by model tool arguments.

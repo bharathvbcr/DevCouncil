@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/codingagent"
 )
 
 const (

@@ -111,7 +111,7 @@ func Unavailable(t testing.TB, format string, args ...any) {
 // the workspace lives restates the markers itself — one that iterates this
 // variable would follow a rename into agreeing with it, which is the same
 // tautology as reading `Hosts` back to assert something about `Hosts`.
-var workspaceDirs = []string{"rust", "crates"}
+var workspaceDirs = []string{".", "rust", "crates"}
 
 // findWorkspace walks up from the working directory to the repository root and
 // returns it together with the workspace directory inside it.

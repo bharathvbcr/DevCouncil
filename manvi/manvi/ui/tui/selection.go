@@ -3,7 +3,7 @@ package tui
 import (
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 )
 
 // TextSelection tracks a cell-level mouse drag selection inside a Scrollback

@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/ptytest"
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
-	"github.com/bharathvbcr/Manvi/manvi/ui/term"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/ptytest"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/term"
 )
 
 func TestRunnerSyncTermSizeOnResume(t *testing.T) {

@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/ptytest"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/ptytest"
 )
 
 // openPTY returns a connected master/slave pair.

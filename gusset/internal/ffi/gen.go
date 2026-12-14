@@ -35,7 +35,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/bharathvbcr/gusset/internal/ltostrip"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ltostrip"
 )
 
 const output = "zz_archive_hash.go"

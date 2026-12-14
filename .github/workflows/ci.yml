@@ -31,8 +31,8 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: backend/go_orchestrator/go.mod
-          cache-dependency-path: backend/go_orchestrator/go.mod
+          go-version-file: go.mod
+          cache-dependency-path: go.mod
 
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -85,8 +85,13 @@ jobs:
 
       # go.mod replaces Gusset with a sibling checkout, and the host links
       # rust/gusset-engine/target/release/libgusset.a. Neither is in this repo.
-      - name: Set up Gusset
-        uses: ./.github/actions/setup-gusset
+      - name: Set up Rust for Gusset engine
+        if: ${{ runner.os != 'Windows' }}
+        uses: ./.github/actions/setup-rust
+      - name: Build Gusset engine archive
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: ./rust/gusset-engine/cgo-env.sh >> "$GITHUB_ENV"
 
       - name: Go host binary
         working-directory: backend/go_orchestrator
@@ -129,11 +134,16 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: backend/go_orchestrator/go.mod
-          cache-dependency-path: backend/go_orchestrator/go.mod
+          go-version-file: go.mod
+          cache-dependency-path: go.mod
 
-      - name: Set up Gusset
-        uses: ./.github/actions/setup-gusset
+      - name: Set up Rust for Gusset engine
+        if: ${{ runner.os != 'Windows' }}
+        uses: ./.github/actions/setup-rust
+      - name: Build Gusset engine archive
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: ./rust/gusset-engine/cgo-env.sh >> "$GITHUB_ENV"
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:

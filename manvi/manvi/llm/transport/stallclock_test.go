@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
-	"github.com/bharathvbcr/Manvi/manvi/llm/transport/transporttest"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/transport"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/transport/transporttest"
 )
 
 // TestSlowButLiveStreamIsNotAbandoned. Bytes keep arriving, each gap under the

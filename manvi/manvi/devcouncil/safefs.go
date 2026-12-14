@@ -15,7 +15,7 @@ import (
 	"syscall"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
-	"github.com/bharathvbcr/Manvi/manvi/internal/syncdir"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/syncdir"
 )
 
 // This file closes the check-then-act gap between policy evaluation and

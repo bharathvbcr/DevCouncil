@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // scripted is a worker that reads real requests and answers them wrongly in

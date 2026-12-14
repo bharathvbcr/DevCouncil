@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/serve"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/serve"
 )
 
 func harnessResolveLine(t *testing.T, provider, spec string) serve.Response {

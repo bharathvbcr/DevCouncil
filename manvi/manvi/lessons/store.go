@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/artifacts"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/artifacts"
 )
 
 // Where lessons live: .devcouncil/artifacts/lessons/<library>/<slug>.md, in the

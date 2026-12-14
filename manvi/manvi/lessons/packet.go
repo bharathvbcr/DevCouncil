@@ -7,7 +7,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/session"
 )
 
 // MaxPacketBytes bounds the evidence handed to the reflector. The packet is

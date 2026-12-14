@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/fetch"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/fetch"
 )
 
 // withNonce fixes the per-call frame token for the duration of a test.

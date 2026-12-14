@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/workflow"
 )
 
 func TestLadderWalkRecordsStrategyIndex(t *testing.T) {

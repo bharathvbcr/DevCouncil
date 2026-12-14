@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv/childenvtest"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv/childenvtest"
 )
 
 // Quick actions run git pull, git push and gh in the operator's repository: a

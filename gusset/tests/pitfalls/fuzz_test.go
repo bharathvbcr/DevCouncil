@@ -31,7 +31,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // fuzzCallTimeout bounds every fuzz iteration.

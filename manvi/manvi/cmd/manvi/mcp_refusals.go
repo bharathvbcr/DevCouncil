@@ -6,8 +6,8 @@ import (
 	"sync"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
-	"github.com/bharathvbcr/Manvi/manvi/mcp"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/hygiene"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/mcp"
 )
 
 // Bounds on how many refusals each surface prints. A repository chooses how many

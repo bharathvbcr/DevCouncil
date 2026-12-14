@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ffi"
 )
 
 // MaxBufferBytes is the largest single Rust-owned buffer this process will

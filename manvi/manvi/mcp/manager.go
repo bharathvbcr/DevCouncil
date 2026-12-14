@@ -20,7 +20,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/treefile"
 )
 
 // ConfigFile represents the standard MCP multi-server configuration file.

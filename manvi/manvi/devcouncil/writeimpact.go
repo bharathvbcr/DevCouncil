@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
-	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/devmapext"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 // What the code index knows about this session's own edits.

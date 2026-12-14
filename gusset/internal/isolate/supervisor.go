@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // supervisorIDCeiling is the exclusive end reserve_id uses (1<<63). An id at

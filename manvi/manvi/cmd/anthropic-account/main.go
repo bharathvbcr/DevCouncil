@@ -38,7 +38,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv"
 )
 
 // deps is everything run touches outside its arguments, so a test can drive

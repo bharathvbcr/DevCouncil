@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	uniffi "github.com/bharathvbcr/gusset/examples/uniffi_bindgen_go"
+	uniffi "github.com/bharathvbcr/DevCouncil/gusset/examples/uniffi_bindgen_go"
 )
 
 // goldenVector is one line of testdata/golden.txt. The Rust engine's own tests

@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ffi"
 )
 
 // Wait waits for completion of an asynchronously submitted job ticket.

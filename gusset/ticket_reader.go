@@ -11,7 +11,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ffi"
 )
 
 // inlineHeaderBytes is the ticket word and the length word that precede an

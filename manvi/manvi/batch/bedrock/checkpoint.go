@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/syncdir"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/syncdir"
 )
 
 // AWS Bedrock ModelInvocationJobStatus values.

@@ -10,8 +10,8 @@
 package xai
 
 import (
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/budget"
 )
 
 // Name is the adapter's stable identifier, and therefore the provenance value

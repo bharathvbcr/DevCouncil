@@ -1,6 +1,6 @@
 package tui
 
-import "github.com/bharathvbcr/Manvi/manvi/ui"
+import "github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 
 // Cmd is a bound command: what a key means once focus and mode are known.
 type Cmd int

@@ -6,7 +6,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agents"
 )
 
 // Surface is what the session itself holds: the tools its registry offers and

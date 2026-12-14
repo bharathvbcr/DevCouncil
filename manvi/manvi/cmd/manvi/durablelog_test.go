@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/computer"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/computer"
 )
 
 // enableLog turns the durable log on in a directory this test owns. Both

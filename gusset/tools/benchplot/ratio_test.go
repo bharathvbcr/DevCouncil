@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
+	"github.com/bharathvbcr/DevCouncil/gusset/tools/internal/benchfile"
 )
 
 // The numbers the crossover table prints are compared against bars: Gusset is

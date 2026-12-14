@@ -22,7 +22,7 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // protocolVersion is checked in the worker's hello frame. A host and worker

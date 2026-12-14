@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/syncdir"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/syncdir"
 )
 
 // A session that only exists in memory is a session that can be driven exactly

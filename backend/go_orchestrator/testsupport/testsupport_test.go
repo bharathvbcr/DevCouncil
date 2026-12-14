@@ -311,12 +311,12 @@ func TestToolIsUnavailableWhenTheBinaryIsMissing(t *testing.T) {
 func TestRepoRootFindsTheRustWorkspace(t *testing.T) {
 	root := RepoRoot(t)
 
-	for _, dir := range []string{"rust", "crates"} {
+	for _, dir := range []string{".", "rust", "crates"} {
 		if _, err := os.Stat(filepath.Join(root, dir, "Cargo.toml")); err == nil {
 			return
 		}
 	}
-	t.Fatalf("RepoRoot = %s holds neither rust/Cargo.toml nor crates/Cargo.toml; "+
+	t.Fatalf("RepoRoot = %s holds neither Cargo.toml, rust/Cargo.toml, nor crates/Cargo.toml; "+
 		"cargoBin runs cargo from one of those and would build nothing", root)
 }
 

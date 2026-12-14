@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/credentials"
 )
 
 const credentialFDMainEnv = "MANVI_TEST_CREDENTIAL_FD_MAIN" //nolint:gosec // G101: the name of a test environment variable, not a credential

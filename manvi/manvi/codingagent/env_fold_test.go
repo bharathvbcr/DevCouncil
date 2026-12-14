@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv"
 )
 
 // On Windows `Git_Dir` is GIT_DIR: a routing override that differs only in case

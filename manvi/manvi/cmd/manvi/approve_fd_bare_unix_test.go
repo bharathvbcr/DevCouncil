@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 )
 
 const bareApproverEnv = "MANVI_BARE_APPROVER_HELPER"

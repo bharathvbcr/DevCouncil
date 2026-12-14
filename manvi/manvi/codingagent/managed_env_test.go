@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv/childenvtest"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv/childenvtest"
 )
 
 // envDumpVar names the file prefix a fixture child writes its environment to.

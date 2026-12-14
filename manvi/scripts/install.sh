@@ -2,11 +2,11 @@
 # User-friendly bootstrap installer for the MANVI CLI (`manvi`).
 #
 # Usage:
-#   bash scripts/install.sh                    # installs `manvi` into $(go env GOBIN) or ~/go/bin
-#   bash scripts/install.sh --prefix ~/.local  # installs `manvi` into ~/.local/bin
-#   bash scripts/install.sh --with-components  # also installs DevCouncil's analysis suite (if sibling checkout exists)
-#   bash scripts/install.sh --dry-run          # preview actions without changing anything
-#   bash scripts/install.sh --help             # show this help
+#   bash manvi/scripts/install.sh                    # installs `manvi` into $(go env GOBIN) or ~/go/bin
+#   bash manvi/scripts/install.sh --prefix ~/.local  # installs `manvi` into ~/.local/bin
+#   bash manvi/scripts/install.sh --with-components  # also installs DevCouncil's analysis suite
+#   bash manvi/scripts/install.sh --dry-run          # preview actions without changing anything
+#   bash manvi/scripts/install.sh --help             # show this help
 
 set -eu
 
@@ -15,7 +15,7 @@ usage() {
 manvi installer — build and install the MANVI CLI from this checkout
 
 Usage:
-  bash scripts/install.sh [options]
+  bash manvi/scripts/install.sh [options]
 
 Options:
   --prefix DIR         Install into DIR/bin instead of Go's default bin directory
@@ -24,8 +24,8 @@ Options:
   -h, --help           Show this help
 
 Prerequisites:
-  - Go toolchain matching manvi/go.mod (install via https://go.dev/dl/ or `brew install go`)
-  - Optional: DevCouncil checkout at ../DevCouncil (or Rust/Cargo) for dcstore/dcverify/dcgrep/devmap
+  - Go toolchain matching root go.mod (install via https://go.dev/dl/ or `brew install go`)
+  - Optional: Rust/Cargo for DevCouncil analysis components (dcstore/dcverify/dcgrep/devmap)
 
 Next after install:
   manvi doctor         Check configuration, store reachability, and component paths
@@ -81,13 +81,12 @@ case "${DRY_RUN:-}" in
   *) dry_run=1 ;;
 esac
 
-repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-manvi_mod="$repo_root/manvi"
+repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
 
 if ! command -v go >/dev/null 2>&1; then
   echo "install.sh: Go toolchain not found on PATH." >&2
-  echo "Install Go (matching manvi/go.mod) from https://go.dev/dl/ or 'brew install go', then re-run:" >&2
-  echo "  bash scripts/install.sh" >&2
+  echo "Install Go (matching root go.mod) from https://go.dev/dl/ or 'brew install go', then re-run:" >&2
+  echo "  bash manvi/scripts/install.sh" >&2
   exit 1
 fi
 
@@ -106,20 +105,16 @@ fi
 if [ "$dry_run" -eq 1 ]; then
   echo "[dry-run] install dir: $go_bin_dir"
   if [ -n "$prefix" ]; then
-    echo "[dry-run] GOBIN=\"$go_bin_dir\" go -C \"$manvi_mod\" install ./cmd/manvi"
+    echo "[dry-run] GOBIN=\"$go_bin_dir\" go -C \"$repo_root\" install ./manvi/manvi/cmd/manvi"
   else
-    echo "[dry-run] go -C \"$manvi_mod\" install ./cmd/manvi"
+    echo "[dry-run] go -C \"$repo_root\" install ./manvi/manvi/cmd/manvi"
   fi
   if [ "$with_components" -eq 1 ]; then
-    sibling_dc="$repo_root/../DevCouncil/scripts/install.sh"
-    if [ -f "$sibling_dc" ]; then
-      if [ -n "$prefix" ]; then
-        echo "[dry-run] bash \"$sibling_dc\" analysis --prefix \"$prefix\""
-      else
-        echo "[dry-run] bash \"$sibling_dc\" analysis"
-      fi
+    dc_installer="$repo_root/scripts/install.sh"
+    if [ -n "$prefix" ]; then
+      echo "[dry-run] bash \"$dc_installer\" analysis --prefix \"$prefix\""
     else
-      echo "[dry-run] sibling ../DevCouncil not found; would print cargo install commands for analysis suite"
+      echo "[dry-run] bash \"$dc_installer\" analysis"
     fi
   fi
   exit 0
@@ -128,10 +123,10 @@ fi
 if [ -n "$prefix" ]; then
   mkdir -p "$go_bin_dir"
   echo "Installing manvi into $go_bin_dir ..."
-  GOBIN="$go_bin_dir" go -C "$manvi_mod" install ./cmd/manvi
+  GOBIN="$go_bin_dir" go -C "$repo_root" install ./manvi/manvi/cmd/manvi
 else
   echo "Installing manvi into $go_bin_dir ..."
-  go -C "$manvi_mod" install ./cmd/manvi
+  go -C "$repo_root" install ./manvi/manvi/cmd/manvi
 fi
 
 installed_bin="$go_bin_dir/manvi"
@@ -140,21 +135,12 @@ if [ ! -x "$installed_bin" ] && [ -x "${installed_bin}.exe" ]; then
 fi
 
 if [ "$with_components" -eq 1 ]; then
-  sibling_dc="$repo_root/../DevCouncil/scripts/install.sh"
-  if [ -f "$sibling_dc" ]; then
-    echo "Installing DevCouncil analysis suite from $repo_root/../DevCouncil ..."
-    if [ -n "$prefix" ]; then
-      bash "$sibling_dc" analysis --prefix "$prefix"
-    else
-      bash "$sibling_dc" analysis
-    fi
+  dc_installer="$repo_root/scripts/install.sh"
+  echo "Installing DevCouncil analysis suite from $repo_root ..."
+  if [ -n "$prefix" ]; then
+    bash "$dc_installer" analysis --prefix "$prefix"
   else
-    echo "Note: sibling ../DevCouncil checkout not found." >&2
-    echo "Install DevCouncil analysis components with Cargo:" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force devmap-cli" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcstore dc-store" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcverify dc-verify" >&2
-    echo "  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcgrep dc-grep" >&2
+    bash "$dc_installer" analysis
   fi
 fi
 

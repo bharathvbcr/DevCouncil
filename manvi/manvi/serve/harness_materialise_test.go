@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	dc "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/Manvi/manvi/harness"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/harness"
 )
 
 func specWithSections(t *testing.T, sections ...harness.Section) harness.Spec {

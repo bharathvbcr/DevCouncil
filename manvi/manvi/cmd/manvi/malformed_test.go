@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/agent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agent"
 )
 
 func TestMalformedExhaustedCLIStatusNoticeAndEscalation(t *testing.T) {

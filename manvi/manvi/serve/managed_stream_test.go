@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/codingagent"
 )
 
 func TestManagedFollowCursorStreamingDeltasAndHierarchy(t *testing.T) {

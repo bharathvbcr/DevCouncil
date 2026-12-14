@@ -1,7 +1,7 @@
 package fx
 
 import (
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 )
 
 // Rain is the digital-rain backdrop for a screen with nothing on it yet.

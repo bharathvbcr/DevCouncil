@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/core/bus"
 )
 
 func TestCancellationBeforeAndAfterApprovalNeverDispatches(t *testing.T) {

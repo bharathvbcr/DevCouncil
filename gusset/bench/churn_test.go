@@ -3,7 +3,7 @@ package bench_test
 import (
 	"testing"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // BenchmarkHandleChurn is the cost of one Open followed by Close on a fresh

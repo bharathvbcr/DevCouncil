@@ -5,7 +5,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/artifacts"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/artifacts"
 )
 
 // The three stores that publish atomically (artifacts, the catalog, bootstrap)

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 )
 
 // Adversarial gate tests for mcp_list_tools. The fixture checks a task out, so

@@ -20,7 +20,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
-	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/tui"
 )
 
 // roundTrip drives the server over one in-memory stdio pair and returns the

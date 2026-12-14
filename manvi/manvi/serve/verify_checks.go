@@ -13,7 +13,7 @@ import (
 	"time"
 
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
-	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/devcouncil"
 )
 
 // verifyScope is what resolving a request against its worktree yields.

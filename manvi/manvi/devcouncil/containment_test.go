@@ -17,7 +17,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
-	"github.com/bharathvbcr/Manvi/manvi/sandbox"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/sandbox"
 )
 
 const fakeToken = "FAKE-SUPERSECRET-0000"

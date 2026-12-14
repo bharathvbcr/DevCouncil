@@ -17,7 +17,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ffi"
 )
 
 // rawRingHandle opens a one-worker handle with a completion ring, outside

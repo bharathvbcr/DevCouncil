@@ -30,7 +30,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // maxField matches MAX_FIELD in the umbrella: fnmatch's 16384-rune cap at

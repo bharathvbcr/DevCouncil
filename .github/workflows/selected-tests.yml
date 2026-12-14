@@ -106,8 +106,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: backend/go_orchestrator/go.mod
-          cache-dependency-path: backend/go_orchestrator/go.mod
+          go-version-file: go.mod
+          cache-dependency-path: go.mod
       - uses: ./.github/actions/setup-rust
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -123,8 +123,13 @@ jobs:
 
       # go.mod replaces Gusset with a sibling checkout the host links. The
       # selector does not import it; the full Go suite does.
-      - name: Set up Gusset
-        uses: ./.github/actions/setup-gusset
+      - name: Set up Rust for Gusset engine
+        if: ${{ runner.os != 'Windows' }}
+        uses: ./.github/actions/setup-rust
+      - name: Build Gusset engine archive
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: ./rust/gusset-engine/cgo-env.sh >> "$GITHUB_ENV"
 
       # devmap indexes this commit and answers the blast; the Go tests that
       # drive it (dc/devmap's live contract, the flag tables) run it from PATH.

@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/local"
 )
 
 // BenchmarkProbeRepeated is a host probing the same model on the path to every

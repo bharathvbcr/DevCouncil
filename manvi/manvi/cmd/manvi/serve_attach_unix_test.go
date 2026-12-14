@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/serve"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/serve"
 )
 
 func TestTakeSocketFlagsAttachValidation(t *testing.T) {

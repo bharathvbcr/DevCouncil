@@ -10,8 +10,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/bharathvbcr/Manvi/manvi/fetch"
-	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/fetch"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/tools"
 )
 
 // The documentation-lookup tool.

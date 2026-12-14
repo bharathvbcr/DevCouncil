@@ -20,7 +20,7 @@ func buildInfo(cgo string) *debug.BuildInfo {
 		Main:      debug.Module{Path: "example.com/manvi"},
 		Deps: []*debug.Module{
 			{Path: "github.com/a/b", Version: "v1.2.3", Sum: "h1:abc="},
-			{Path: "github.com/bharathvbcr/gusset", Version: "(devel)", Replace: &debug.Module{Path: "../../gusset"}},
+			{Path: "github.com/bharathvbcr/DevCouncil/gusset", Version: "(devel)", Replace: &debug.Module{Path: "../../gusset"}},
 		},
 		Settings: []debug.BuildSetting{
 			{Key: "CGO_ENABLED", Value: cgo},

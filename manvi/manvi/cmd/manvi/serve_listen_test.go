@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/serve"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/serve"
 )
 
 func TestServeRejectsAmbiguousListenFlagsBeforeStarting(t *testing.T) {

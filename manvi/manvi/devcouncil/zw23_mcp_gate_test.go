@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/fetch"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/fetch"
 )
 
 // mcp_list_tools records a gate decision before it starts a server.

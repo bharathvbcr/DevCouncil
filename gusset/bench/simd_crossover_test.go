@@ -25,7 +25,7 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 func sumSquaresScalar(in []byte) uint64 {

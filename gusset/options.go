@@ -3,7 +3,7 @@ package gusset
 import (
 	"fmt"
 
-	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ffi"
 )
 
 // Option configures Handle settings.

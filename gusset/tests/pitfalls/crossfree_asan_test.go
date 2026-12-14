@@ -25,8 +25,8 @@ import (
 	"testing"
 	"unsafe"
 
-	"github.com/bharathvbcr/gusset"
-	"github.com/bharathvbcr/gusset/tests/cgoprobe"
+	"github.com/bharathvbcr/DevCouncil/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset/tests/cgoprobe"
 )
 
 // crossFreeEnv re-enters the test binary as the violating child.

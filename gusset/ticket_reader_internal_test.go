@@ -5,7 +5,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ffi"
 )
 
 func pipeReaderWith(t *testing.T, stream []byte) *ticketReader {

@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 // scripted returns a gauge whose reads walk through readings (the last one

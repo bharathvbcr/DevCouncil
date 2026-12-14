@@ -3,7 +3,7 @@ package session
 import (
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 // HoldsResults says whether a message list carries the tool results of the log's

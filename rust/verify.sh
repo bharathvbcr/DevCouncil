@@ -239,20 +239,7 @@ step_host_fixture() {
     echo "Install Go, or point DEVCOUNCIL_BIN at a host built from this tree." >&2
     exit 1
   else
-    repo_root="$(cd .. && pwd)"
-    gusset_dir="$(dirname "$repo_root")/gusset"
     archive="gusset-engine/target/release/libgusset.a"
-    if [[ ! -f "$gusset_dir/go.mod" ]]; then
-      echo "GATE FAIL: the Go host replaces github.com/bharathvbcr/gusset with $gusset_dir, which is not a checkout." >&2
-      echo "Check out https://github.com/bharathvbcr/gusset there. CI does this in .github/actions/setup-gusset." >&2
-      exit 1
-    fi
-    # The sibling must be the revision CI builds; a drifted sibling is a failure,
-    # not a warning (see gusset-engine/check-pin.sh).
-    gusset-engine/check-pin.sh || {
-      echo "GATE FAIL: the Gusset sibling at $gusset_dir is not at the setup-gusset pin." >&2
-      exit 1
-    }
     # Always the incremental build, never "only when missing": that linked
     # whatever archive an older checkout left behind. cgo-env.sh also keys Go's
     # caches on the archive's hash, without which a rebuilt archive is not
@@ -265,8 +252,8 @@ step_host_fixture() {
       exit 1
     }
     eval "$engine_exports"
-    go -C ../backend/go_orchestrator build -o bin/ ./cmd/devcouncil
-    go -C ../backend/go_orchestrator test -count=1 ./gussetfn
+    go -C .. build -o backend/go_orchestrator/bin/ ./backend/go_orchestrator/cmd/devcouncil
+    go -C .. test -count=1 ./backend/go_orchestrator/gussetfn
     # The whole policy suite again with the engine as every gate's default
     # matcher, plus a decision-for-decision comparison against fnmatch.
     go -C ../backend/go_orchestrator test -count=1 -tags gussetengine ./policy

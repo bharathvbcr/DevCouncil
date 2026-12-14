@@ -21,8 +21,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/bharathvbcr/gusset/tools/internal/benchfile"
-	"github.com/bharathvbcr/gusset/tools/internal/docblock"
+	"github.com/bharathvbcr/DevCouncil/gusset/tools/internal/benchfile"
+	"github.com/bharathvbcr/DevCouncil/gusset/tools/internal/docblock"
 )
 
 const (

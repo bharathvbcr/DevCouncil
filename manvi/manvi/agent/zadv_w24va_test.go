@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
-	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/replay"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/session"
 )
 
 func zadvListen(t *testing.T, h *harness, fn func(context.Context, *TurnStopping) error) *int {

@@ -63,8 +63,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # dcinstall is `devcouncil install` without what the host links, so a first
-# install — devmap alone, above all — needs Go but not the Gusset checkout.
-go -C "$repo_root/backend/go_orchestrator" build -o "$tmp/dcinstall" ./cmd/dcinstall
+# install — devmap alone, above all — needs Go without building the Gusset archive.
+go -C "$repo_root" build -o "$tmp/dcinstall" ./backend/go_orchestrator/cmd/dcinstall
 
 status=0
 DEVCOUNCIL_ROOT="$repo_root" "$tmp/dcinstall" "$verb" "$@" || status=$?

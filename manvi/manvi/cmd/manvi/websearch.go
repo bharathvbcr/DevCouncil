@@ -4,7 +4,7 @@ import (
 	"fmt"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
-	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/anthropic"
 )
 
 // The hosted web search tool is the one place query text the model chose leaves

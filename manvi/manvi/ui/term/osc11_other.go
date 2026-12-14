@@ -6,7 +6,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 )
 
 // probeBackground is unavailable off unix: there is no poll(2) to bound the

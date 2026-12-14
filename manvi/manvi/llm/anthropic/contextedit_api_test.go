@@ -3,7 +3,7 @@ package anthropic
 import (
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 // The adapter and the loop must agree on where clearing starts, or the server

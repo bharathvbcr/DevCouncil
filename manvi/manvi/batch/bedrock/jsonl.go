@@ -18,8 +18,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/bharathvbcr/Manvi/manvi/llm"
-	llmbedrock "github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
+	llmbedrock "github.com/bharathvbcr/DevCouncil/manvi/manvi/llm/bedrock"
 )
 
 // BatchItem is one prompt request to include in a Bedrock Batch JSONL input file.

@@ -2,7 +2,7 @@ package computer
 
 import (
 	"context"
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/workflow"
 	"testing"
 	"time"
 )

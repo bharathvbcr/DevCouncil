@@ -3,7 +3,7 @@ package tui
 import (
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 )
 
 // AgentView.Apply folds Degraded, GrantID and Weakened into Status before and

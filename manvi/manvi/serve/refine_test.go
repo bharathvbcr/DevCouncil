@@ -14,7 +14,7 @@ import (
 
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/llm"
 )
 
 // refineDevmap answers refine's grounding queries from canned envelopes and
@@ -33,7 +33,7 @@ type refineDevmap struct {
 }
 
 func builtIndex() *mapclient.Status {
-	return &mapclient.Status{DBPath: "db", HostContractVersion: 1, SchemaVersion: 19, ExpectedSchemaVersion: 19, SchemaRelation: "current",
+	return &mapclient.Status{DBPath: "db", HostContractVersion: 2, SchemaVersion: 19, ExpectedSchemaVersion: 19, SchemaRelation: "current",
 		ReaderReady: true, QueryReady: true, GenerationID: 7, NodeCount: 100, EdgeCount: 400, IsFresh: true,
 		Capabilities: map[string]any{"explore": true, "impact": true}}
 }

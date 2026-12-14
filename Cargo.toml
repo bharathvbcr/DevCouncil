@@ -1,0 +1,143 @@
+[workspace]
+resolver = "3"
+exclude = [
+    "rust/fuzz",
+    "rust/dc-sparse-encode",
+    "rust/rank-eval",
+    "gusset/fuzz",
+    "gusset/bench/r14/engine_a",
+    "gusset/bench/r14/engine_b",
+    "gusset/bench/seed/rs",
+    "gusset/examples/uniffi_bindgen_go/rust",
+    "manvi/native",
+]
+members = [
+    "rust/dc-glob",
+    "rust/dc-proc",
+    "rust/dc-redact",
+    "rust/dc-redact-cli",
+    "rust/dc-grep",
+    "rust/dc-store",
+    "rust/dc-verify",
+    "rust/dc-evidence",
+    "rust/dc-parity",
+    "rust/dc-regress",
+    "rust/dc-regress-store",
+    "rust/mcp-negotiation",
+    "rust/dc-breaking-check",
+    "rust/devmap-extract",
+    "rust/devmap-resolve",
+    "rust/devmap-analyze",
+    "rust/devmap-store",
+    "rust/devmap-query",
+    "rust/devmap-wire-budget",
+    "rust/devmap-serve",
+    "rust/devmap-cli",
+    "rust/gusset-engine",
+    "rust/tools/soak",
+    "rust/tools/rustlabel",
+    "rust/tools/tslabel",
+    "gusset/crates/gusset",
+    "gusset/crates/gusset-example",
+]
+
+# The kernel is built rarely and run on every agent turn. Its hot loops —
+# tree-sitter walks in `devmap-extract`, the symbol-index lookups in
+# `devmap-resolve` — cross crate boundaries constantly, which is exactly what
+# a unified codegen unit and LTO can see through.
+#
+# `lto = "thin"` rather than `"fat"`: measured on this workspace, thin recovers
+# effectively all of fat's runtime win for a fraction of the link time.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# The daemon and MCP transports recover worker failures through Tokio's
+# JoinError. Aborting bypasses that recovery and every unwinding cleanup.
+# Tests force unwinding regardless of this setting; verify.sh therefore runs
+# worker_recovery_probe as an executable under the release profile.
+panic = "unwind"
+
+[profile.dev]
+debug = "line-tables-only"
+panic = "unwind"
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
+
+[workspace.package]
+version = "0.2.5"
+edition = "2021"
+# The pinned toolchain (rust-toolchain.toml) is the only version CI builds,
+# so it is the only one this workspace can claim to support.
+rust-version = "1.100"
+authors = ["DevCouncil Team"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/bharathvbcr/DevCouncil"
+
+# Kernel crates share grammar and runtime deps. Analysis-plane crates that
+# opt into `[lints] workspace = true` keep `unsafe_code = forbid`; the kernel
+# does not opt in, because tree-sitter bindings require unsafe.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = "warn"
+
+[workspace.dependencies]
+sha2 = "0.10.9"
+serde = { version = "1.0", features = ["derive", "rc"] }
+serde_json = "1.0"
+toml = { version = "1.1", default-features = false, features = ["parse", "preserve_order", "serde", "std"] }
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+libc = "0.2"
+rayon = "1.10"
+tokio = { version = "1.38", features = ["full"] }
+hyper = { version = "1.5", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server"] }
+http-body-util = "0.1"
+clap = { version = "4.5", features = ["derive", "env"] }
+regex = "1.10"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+notify = "6.1"
+ignore = "0.4"
+tree-sitter = "0.26"
+tree-sitter-language = "0.1"
+tree-sitter-python = "0.23"
+tree-sitter-javascript = "0.23"
+tree-sitter-typescript = "0.23"
+tree-sitter-rust = "0.24"
+tree-sitter-go = "0.23"
+tree-sitter-hcl = "1.1"
+tree-sitter-java = "0.23"
+tree-sitter-c-sharp = "0.23"
+tree-sitter-php = "0.24"
+tree-sitter-ruby = "0.23"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-objc = "3.0"
+tree-sitter-cuda = "0.21"
+tree-sitter-swift = "0.7"
+tree-sitter-scala = "0.26"
+tree-sitter-dart = "0.2"
+tree-sitter-pascal = "0.10"
+tree-sitter-lua = "0.5"
+tree-sitter-luau = "1.2"
+tree-sitter-r = "1.3"
+tree-sitter-cfml = "0.26"
+tree-sitter-erlang = "0.20"
+tree-sitter-solidity = "1.2"
+tree-sitter-bash = "0.25"
+tree-sitter-sequel = "0.3"
+tree-sitter-nix = "0.3"
+tree-sitter-kotlin-ng = "1.1"
+tree-sitter-svelte-ng = "1.0"
+tree-sitter-astro-next = "0.1"
+tree-sitter-proto = "0.6"
+tree-sitter-powershell = "0.26"

@@ -7,7 +7,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/codingagent"
 )
 
 // A running verification record names the process that claimed it. Only that

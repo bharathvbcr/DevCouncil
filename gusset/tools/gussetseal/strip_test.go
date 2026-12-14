@@ -6,7 +6,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/bharathvbcr/gusset/internal/ltostrip"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ltostrip"
 )
 
 // ltoSource is C that defines sym and carries the LTO section a Rust staticlib's

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/agent"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agent"
 )
 
 // The calibrator learns the ratio of what the server counted to what the

@@ -37,14 +37,14 @@ on:
       - "rust/testdata/**"
       - "rust/tools/**"
       - "rust/verify.sh"
-      - "rust/Cargo.toml"
-      - "rust/Cargo.lock"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "rust/.gitignore"
       - ".github/workflows/rust.yml"
-      - ".github/actions/setup-gusset/**"
       - ".github/actions/setup-rust/**"
       - "rust-toolchain.toml"
       - "rust/gusset-engine/**"
+      - "gusset/**"
       - "rust/dc-sparse-encode/**"
       # devmap-serve depends on it for MCP protocol version negotiation.
       - "rust/mcp-negotiation/**"
@@ -79,14 +79,14 @@ on:
       - "rust/testdata/**"
       - "rust/tools/**"
       - "rust/verify.sh"
-      - "rust/Cargo.toml"
-      - "rust/Cargo.lock"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "rust/.gitignore"
       - ".github/workflows/rust.yml"
-      - ".github/actions/setup-gusset/**"
       - ".github/actions/setup-rust/**"
       - "rust-toolchain.toml"
       - "rust/gusset-engine/**"
+      - "gusset/**"
       - "rust/dc-sparse-encode/**"
       # devmap-serve depends on it for MCP protocol version negotiation.
       - "rust/mcp-negotiation/**"
@@ -258,10 +258,15 @@ jobs:
       # staticlib have to exist before `go build`.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: backend/go_orchestrator/go.mod
-          cache-dependency-path: backend/go_orchestrator/go.mod
-      - name: Set up Gusset
-        uses: ./.github/actions/setup-gusset
+          go-version-file: go.mod
+          cache-dependency-path: go.mod
+      - name: Set up Rust for Gusset engine
+        if: ${{ runner.os != 'Windows' }}
+        uses: ./.github/actions/setup-rust
+      - name: Build Gusset engine archive
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: ./rust/gusset-engine/cgo-env.sh >> "$GITHUB_ENV"
       - name: Build the DevCouncil host
         working-directory: backend/go_orchestrator
         run: go build -o bin/ ./cmd/devcouncil
@@ -304,13 +309,18 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: backend/go_orchestrator/go.mod
-          cache-dependency-path: backend/go_orchestrator/go.mod
+          go-version-file: go.mod
+          cache-dependency-path: go.mod
       # verify.sh builds the host. That link needs the sibling checkout and
       # libgusset.a; the script builds the archive when the sibling is already
       # on disk, and fails when it is not.
-      - name: Set up Gusset
-        uses: ./.github/actions/setup-gusset
+      - name: Set up Rust for Gusset engine
+        if: ${{ runner.os != 'Windows' }}
+        uses: ./.github/actions/setup-rust
+      - name: Build Gusset engine archive
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: ./rust/gusset-engine/cgo-env.sh >> "$GITHUB_ENV"
 
       # Determinism, the measured memory ceiling, growth plateau, and the
       # incremental-vs-cold equivalence check that caught SC16.
@@ -348,12 +358,17 @@ jobs:
           workspaces: rust/gusset-engine
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: backend/go_orchestrator/go.mod
-          cache-dependency-path: backend/go_orchestrator/go.mod
-      - name: Set up Gusset
-        uses: ./.github/actions/setup-gusset
-      - name: Format the standalone gusset-engine workspace
-        run: cargo fmt --manifest-path rust/gusset-engine/Cargo.toml -- --check
+          go-version-file: go.mod
+          cache-dependency-path: go.mod
+      - name: Set up Rust for Gusset engine
+        if: ${{ runner.os != 'Windows' }}
+        uses: ./.github/actions/setup-rust
+      - name: Build Gusset engine archive
+        if: ${{ runner.os != 'Windows' }}
+        shell: bash
+        run: ./rust/gusset-engine/cgo-env.sh >> "$GITHUB_ENV"
+      - name: Test gusset and gusset-example crates
+        run: cargo test --locked -p gusset -p gusset-example
       - name: Install musl-gcc
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build, inspect and self-test the static host
@@ -362,9 +377,9 @@ jobs:
           exports="$(rust/gusset-engine/cgo-env.sh --export --target=x86_64-unknown-linux-musl)"
           eval "$exports"
           bin="$RUNNER_TEMP/devcouncil-static"
-          go -C backend/go_orchestrator build -trimpath -tags netgo,osusergo \
+          go build -trimpath -tags netgo,osusergo \
             -ldflags "-linkmode external -extldflags '$GUSSET_STATIC_EXTLDFLAGS'" \
-            -o "$bin" ./cmd/devcouncil
+            -o "$bin" ./backend/go_orchestrator/cmd/devcouncil
           file "$bin" | tee /dev/stderr | grep -q "statically linked"
           readelf -lW "$bin" | grep -q GNU_EH_FRAME
           "$bin" gusset-check

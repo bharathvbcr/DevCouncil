@@ -3,7 +3,7 @@ package tui
 import (
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 )
 
 func (a *App) scroll(t ActionScroll) []Effect {

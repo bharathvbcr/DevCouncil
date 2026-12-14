@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv/childenvtest"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/childenv/childenvtest"
 )
 
 // The desktop broker launches helpers of its own, which inherit what it was

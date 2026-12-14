@@ -7,7 +7,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/gussetcheck"
 )
 
 func gussetCheck(out io.Writer) error {

@@ -3,7 +3,7 @@ package tui
 import (
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
 )
 
 // TestANoticeCarryingAModelMovesTheStatusBar. A provider switched mid-session

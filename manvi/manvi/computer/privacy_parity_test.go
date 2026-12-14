@@ -15,7 +15,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/workflow"
 )
 
 // The functions below are the screenshot path exactly as it stood before each

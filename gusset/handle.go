@@ -13,7 +13,7 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/bharathvbcr/gusset/internal/ffi"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ffi"
 )
 
 // callResult is one completion moving from drainPipe to its waiter.

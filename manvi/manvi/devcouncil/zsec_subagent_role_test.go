@@ -3,7 +3,7 @@ package devcouncil
 import (
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/agents"
 )
 
 // spawn_subagents and invoke_subagent resolve a role name through one function.

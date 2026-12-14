@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bharathvbcr/gusset"
+	"github.com/bharathvbcr/DevCouncil/gusset"
 )
 
 var (

@@ -1,6 +1,6 @@
 package tui
 
-import "github.com/bharathvbcr/Manvi/manvi/ui/render"
+import "github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
 
 // viewport records a vertically scrollable surface's last-rendered geometry
 // and translates screen pointer coordinates back into absolute item or

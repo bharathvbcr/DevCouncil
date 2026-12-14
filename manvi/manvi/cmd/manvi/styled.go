@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/bharathvbcr/Manvi/manvi/ui"
-	"github.com/bharathvbcr/Manvi/manvi/ui/render"
-	"github.com/bharathvbcr/Manvi/manvi/ui/term"
-	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/render"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/term"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/ui/tui"
 )
 
 // outputProfile is the colour depth a command's answer may use.

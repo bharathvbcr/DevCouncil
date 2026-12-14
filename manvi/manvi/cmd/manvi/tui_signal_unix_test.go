@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/ptytest"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/ptytest"
 )
 
 const tuiHelperEnv = "MANVI_TUI_PTY_HELPER"

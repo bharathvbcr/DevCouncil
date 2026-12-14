@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/bharathvbcr/gusset/internal/ltostrip"
+	"github.com/bharathvbcr/DevCouncil/gusset/internal/ltostrip"
 )
 
 // stripLTOMain runs `gussetseal -strip-lto`: either -o OUT.a IN.a, or -tree DIR.

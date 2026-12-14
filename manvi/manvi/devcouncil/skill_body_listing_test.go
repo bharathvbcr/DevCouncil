@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/Manvi/manvi/harness"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/harness"
 )
 
 // AUDIT 2026-10-26 F2: a skill body with ESC, a bidi override and Unicode tag

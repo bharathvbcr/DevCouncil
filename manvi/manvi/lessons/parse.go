@@ -17,7 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/bharathvbcr/Manvi/manvi/internal/hygiene"
+	"github.com/bharathvbcr/DevCouncil/manvi/manvi/internal/hygiene"
 )
 
 // The reader below is the lesson-shaped twin of devcouncil.ParseVerdict, and it
