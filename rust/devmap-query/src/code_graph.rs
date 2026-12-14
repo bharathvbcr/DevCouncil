@@ -3085,8 +3085,11 @@ mod tests {
             .zip(second.chunks(4096))
             .filter(|(a, b)| a != b)
             .count();
+        // Match block_layout's bound for a single edited segment (or
+        // split/merge region when the edit flips a content-defined boundary),
+        // now that each node's extras also carry hierarchy and layer metadata.
         assert!(
-            differing <= 4,
+            differing <= 8,
             "one renamed node changed {differing} blocks"
         );
         let loaded = crate::host::read_code_graph(&path, crate::host::DEFAULT_ARTIFACT_BYTES)
