@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
 
@@ -776,5 +777,142 @@ func TestHTTPGitHubClientRS256JWTAndChecksAPI(t *testing.T) {
 	}
 	if created.ID != 55501 || updated.ID != 55501 || gotCreate.Status != "in_progress" || gotUpdate.Conclusion != "success" {
 		t.Fatalf("unexpected check run exchange: created=%+v updated=%+v create=%+v update=%+v", created, updated, gotCreate, gotUpdate)
+	}
+}
+
+func TestBuildReportCheckRunScrubsAnnotationsAndFiltersWithheldDegradedPaths(t *testing.T) {
+	ghpFinding := "ghp_" + strings.Repeat("A1b2C3d4", 4) + "abcd"
+	ghpDegraded := "ghp_" + strings.Repeat("E5f6G7h8", 4) + "efgh"
+
+	rep := prgate.Report{
+		Schema:  prgate.SchemaVersion,
+		Outcome: prgate.OutcomeFailure,
+		Mode:    "enforce",
+		BaseSHA: testBaseSHA,
+		HeadSHA: testHeadSHA,
+		Summary: prgate.SummaryCounts{
+			ChangedFiles:     3,
+			BlockingFindings: 1,
+			Degraded:         2,
+		},
+		Findings: []prgate.FindingItem{
+			{
+				ID:       "f-secret",
+				GapType:  "security_risk",
+				Severity: "critical",
+				Blocking: true,
+				Path:     "pkg/auth/token.go",
+				Line:     12,
+				Message:  "leaked token " + ghpFinding + " in finding",
+			},
+			{
+				ID:       "f-withheld",
+				GapType:  "security_risk",
+				Severity: "critical",
+				Blocking: true,
+				Path:     "[withheld-secret-path]",
+				Line:     5,
+				Message:  "secret in withheld file",
+			},
+		},
+		Degraded: []prgate.DegradedItem{
+			{
+				Code:    "scan_timeout",
+				Path:    "pkg/auth/degraded.go",
+				Message: "degraded check saw " + ghpDegraded,
+			},
+			{
+				Code:    "secret_file_degraded",
+				Path:    "[withheld-secret-path]",
+				Message: "degraded check on withheld path " + ghpDegraded,
+			},
+		},
+	}
+
+	srv := NewServer(ServerConfig{WebhookSecret: testSecret})
+	defer srv.Shutdown(context.Background())
+
+	req := srv.buildReportCheckRun(context.Background(), testHeadSHA, rep)
+	if req.Conclusion != "failure" {
+		t.Fatalf("expected conclusion failure, got %q", req.Conclusion)
+	}
+	for _, secret := range []string{ghpFinding, ghpDegraded} {
+		if strings.Contains(req.Output.Summary, secret) {
+			t.Errorf("Output.Summary leaked raw secret %q:\n%s", secret, req.Output.Summary)
+		}
+		for _, ann := range req.Output.Annotations {
+			if strings.Contains(ann.Message, secret) || strings.Contains(ann.Title, secret) || strings.Contains(ann.Path, secret) {
+				t.Errorf("Output.Annotations leaked raw secret %q in %+v", secret, ann)
+			}
+		}
+	}
+
+	// Only the two non-withheld annotations (one finding, one degraded) should be emitted.
+	if len(req.Output.Annotations) != 2 {
+		t.Fatalf("expected 2 annotations (skipping [withheld-secret-path] for findings and degraded), got %d: %+v",
+			len(req.Output.Annotations), req.Output.Annotations)
+	}
+	for _, ann := range req.Output.Annotations {
+		if ann.Path == "[withheld-secret-path]" {
+			t.Fatalf("annotation must not publish [withheld-secret-path]: %+v", ann)
+		}
+	}
+	if req.Output.Annotations[0].Path != "pkg/auth/token.go" || req.Output.Annotations[1].Path != "pkg/auth/degraded.go" {
+		t.Fatalf("unexpected annotation paths: %+v", req.Output.Annotations)
+	}
+}
+
+func TestBuildReportCheckRunFailsClosedWithZeroAnnotationsOnRequireBinaryError(t *testing.T) {
+	ghpFinding := "ghp_" + strings.Repeat("K1l2M3n4", 4) + "wxyz"
+	ghpDegraded := "ghp_" + strings.Repeat("P5q6R7s8", 4) + "uvwx"
+
+	rep := prgate.Report{
+		Schema:  prgate.SchemaVersion,
+		Outcome: prgate.OutcomeSuccess,
+		Mode:    "enforce",
+		BaseSHA: testBaseSHA,
+		HeadSHA: testHeadSHA,
+		Summary: prgate.SummaryCounts{
+			ChangedFiles: 1,
+		},
+		Findings: []prgate.FindingItem{
+			{
+				ID:       "f-1",
+				GapType:  "security_risk",
+				Severity: "high",
+				Blocking: false,
+				Path:     "pkg/secret.go",
+				Line:     8,
+				Message:  "raw " + ghpFinding,
+			},
+		},
+		Degraded: []prgate.DegradedItem{
+			{
+				Code:    "scan_degraded",
+				Path:    "pkg/other.go",
+				Message: "raw " + ghpDegraded,
+			},
+		},
+	}
+
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		Scrubber:      &redact.Scrubber{RequireBinary: true},
+	})
+	defer srv.Shutdown(context.Background())
+
+	req := srv.buildReportCheckRun(context.Background(), testHeadSHA, rep)
+	if req.Conclusion != "failure" {
+		t.Fatalf("expected conclusion failure on RequireBinary error, got %q", req.Conclusion)
+	}
+	if req.Output.Title != "DevCouncil PR Gate: egress scrubbing failed (failing closed)" {
+		t.Fatalf("unexpected fail-closed title: %q", req.Output.Title)
+	}
+	if req.Output.Summary != "Egress redaction failed while rendering the PR Gate summary; failing closed." {
+		t.Fatalf("unexpected fail-closed summary: %q", req.Output.Summary)
+	}
+	if len(req.Output.Annotations) != 0 {
+		t.Fatalf("expected zero annotations when RequireBinary fails closed, got %d: %+v",
+			len(req.Output.Annotations), req.Output.Annotations)
 	}
 }
