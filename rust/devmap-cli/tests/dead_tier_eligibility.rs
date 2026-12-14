@@ -25,7 +25,15 @@
 //!
 //! Beside the binding, the truth labels are asserted directly: `truly_dead`
 //! symbols are reported, `live` ones never above 0.4, `exempt` ones never
-//! reported, and `exported_unreferenced` ones at 0.4 with that token. And the
+//! reported, `exported_unreferenced` ones at 0.4 with that token, and
+//! `transitively_dead` ones reported but never in the confident branch.
+//!
+//! `transitively_dead` is the label for a symbol whose every caller is itself
+//! dead. Iterative dead peeling (#300) reports those, capped below the confident
+//! tier (`TRANSITIVE_DEAD_CONFIDENCE`, or lower when the language or a namesake
+//! caps it), so they can never be `truly_dead` markers, which a listed language
+//! must publish at 0.9; and they are not `live`, because nothing that runs
+//! reaches them. And the
 //! `excluded` disclosure is checked against the exempt rows the store holds.
 //!
 //! Every reported row must be labelled, so the unconfirmed tier is scored too:
@@ -61,6 +69,7 @@ enum Verdict {
     Live,
     ExportedUnreferenced,
     Exempt,
+    TransitivelyDead,
 }
 
 fn load_truth(fixture: &Path) -> BTreeMap<String, Verdict> {
@@ -77,6 +86,7 @@ fn load_truth(fixture: &Path) -> BTreeMap<String, Verdict> {
             Some("live") => Verdict::Live,
             Some("exported_unreferenced") => Verdict::ExportedUnreferenced,
             Some("exempt") => Verdict::Exempt,
+            Some("transitively_dead") => Verdict::TransitivelyDead,
             other => panic!(
                 "{}: unknown verdict {other:?} in {line:?}",
                 fixture.display()
@@ -502,6 +512,18 @@ fn the_confident_tier_is_listed_exactly_for_the_languages_their_fixtures_prove()
                     None => violations.push(format!(
                         "{name}: {id} must be listed as {EXPORTED_UNREFERENCED}"
                     )),
+                },
+                Verdict::TransitivelyDead => match row {
+                    None => violations.push(format!(
+                        "{name}: transitively dead {id} is not reported — every caller of it is dead"
+                    )),
+                    Some(row) if row_in_confident_branch(row) => violations.push(format!(
+                        "{name}: transitively dead {id} reached the confident branch ({:.2}, {}) — \
+                         a symbol dead only through its dead callers is capped below it",
+                        confidence(row),
+                        reason(row)
+                    )),
+                    Some(_) => {}
                 },
                 Verdict::Exempt => {
                     if let Some(row) = row {
