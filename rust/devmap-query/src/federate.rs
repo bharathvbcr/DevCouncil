@@ -266,11 +266,13 @@ pub enum FederatedDeadStatus {
     /// At least one direct cross-repo consumer was matched via `ImportProviders`.
     Consumed,
     /// Zero direct cross-repo consumers were found, but the walk was incomplete
-    /// (skipped re-exports, degraded/unexamined stores, or manifest gaps), so this
-    /// is an unverified candidate rather than confirmed dead code.
+    /// (skipped re-exports, skipped dynamic path-loaded imports,
+    /// degraded/unexamined stores, or manifest gaps), so this is an unverified
+    /// candidate rather than confirmed dead code.
     UnverifiedCandidate,
     /// Zero direct cross-repo consumers were found across all declared workspace
-    /// repositories with no skipped re-exports and no degraded stores. External
+    /// repositories with no skipped re-exports, no skipped dynamic path-loaded
+    /// imports and no degraded stores. External
     /// consumers outside the declared workspace are still not visible.
     NoWorkspaceConsumers,
 }
@@ -2851,6 +2853,7 @@ pub fn federate_dead_in(
     }
 
     let walk_cannot_confirm_dead = skipped_reexports > 0
+        || skipped_dynamic_imports > 0
         || !repos_degraded.is_empty()
         || !providers.gaps.is_empty()
         || repos_queried == 0;
@@ -2931,7 +2934,7 @@ pub fn federate_dead_in(
     }
     if skipped_dynamic_imports > 0 {
         walk_incomplete_reasons.push(format!(
-            "skipped {skipped_dynamic_imports} dynamic path-loaded import(s) that cannot be resolved statically across repositories"
+            "skipped {skipped_dynamic_imports} dynamic path-loaded import(s) that cannot be resolved statically across repositories (zero-consumer symbols are unverified candidates, not confirmed dead code)"
         ));
     }
     if skipped_reexports > 0 {
@@ -3730,6 +3733,55 @@ func IntraTwo(xs []int) int {
             .unwrap();
         assert_eq!(unverified.direct_consumer_count, 0);
         assert_eq!(unverified.status, FederatedDeadStatus::UnverifiedCandidate);
+
+        // A skipped path-loaded import may be the consumer the walk could not
+        // see, so a zero-consumer symbol is unverified, not confirmed unused.
+        let loader_repo = root.join("loader-py");
+        std::fs::create_dir_all(loader_repo.join("scripts")).unwrap();
+        std::fs::write(
+            loader_repo.join("run.py"),
+            "import importlib.util\n\
+             spec = importlib.util.spec_from_file_location(\"x\", \"scripts/x.py\")\n\
+             mod = importlib.util.module_from_spec(spec)\n",
+        )
+        .unwrap();
+        std::fs::write(loader_repo.join("scripts/x.py"), "def go():\n    pass\n").unwrap();
+        index_repo(&loader_repo);
+        let ws_path_load = root.join("workspace-path-load.json");
+        std::fs::write(
+            &ws_path_load,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "repos": [
+                    {"name": "billing-lib", "root": lib_repo},
+                    {"name": "checkout-svc", "root": svc_repo},
+                    {"name": "loader-py", "root": loader_repo}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let with_path_load = federate_dead(&ws_path_load, Some("billing-lib"), false, 100).unwrap();
+        assert_eq!(with_path_load.skipped_reexports, 0);
+        assert!(
+            with_path_load
+                .walk_incomplete_reasons
+                .iter()
+                .any(|r| r.contains("dynamic path-loaded")),
+            "{:?}",
+            with_path_load.walk_incomplete_reasons
+        );
+        let path_load_unverified = with_path_load
+            .symbols
+            .iter()
+            .find(|s| s.symbol_name.contains("UnusedExport"))
+            .unwrap();
+        assert_eq!(path_load_unverified.direct_consumer_count, 0);
+        assert_eq!(
+            path_load_unverified.status,
+            FederatedDeadStatus::UnverifiedCandidate,
+            "a skipped path-loaded import may be the unseen consumer"
+        );
 
         // Expired WorkspaceBound stops stores and reports them unexamined.
         let bounded_ws = OpenedWorkspace::from_manifest(
