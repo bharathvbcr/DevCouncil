@@ -705,7 +705,10 @@ pub fn detect_stubs_report(
     let mut unparsed = Vec::new();
     for file in files {
         let lang = stub_ast::Lang::for_path(&file.path);
-        if lang.is_none() && is_unknown_code_extension(&file.path) {
+        if lang.is_none()
+            && !file.added_lines.is_empty()
+            && (is_unknown_code_extension(&file.path) || is_code_source(&file.path))
+        {
             unparsed.push(UnparsedFile {
                 path: file.path.clone(),
                 reason: stub_ast::Unparsed::UnsupportedLanguage.as_str(),
@@ -1709,17 +1712,21 @@ pub fn intersect_coverage(files: &[FileDiff], coverage: &[FileCoverage]) -> Cove
 /// the same hole. Nothing here is measured by every ecosystem's tooling, and a
 /// file with no coverage data lands in `unmeasured`, which is the honest
 /// answer: it executed, and nobody showed evidence that it ran.
-fn is_executable_source(path: &str) -> bool {
+fn is_code_source(path: &str) -> bool {
     const EXECUTABLE: &[&str] = &[
-        ".go", ".rs", ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".java",
-        ".kt", ".kts", ".scala", ".swift", ".rb", ".php", ".cs", ".c", ".cc", ".cpp", ".h", ".hpp",
-        ".sh", ".bash", ".zsh", ".ps1", ".pl", ".lua",
+        ".go", ".rs", ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+        ".java", ".kt", ".kts", ".scala", ".swift", ".rb", ".php", ".cs", ".c", ".cc", ".cpp",
+        ".h", ".hpp", ".sh", ".bash", ".zsh", ".ps1", ".pl", ".lua",
     ];
+    EXECUTABLE.iter().any(|ext| path.ends_with(ext))
+}
+
+fn is_executable_source(path: &str) -> bool {
     // A test file's own lines are not the thing coverage is asking about.
     if dc_glob::is_test_path(path) {
         return false;
     }
-    EXECUTABLE.iter().any(|ext| path.ends_with(ext))
+    is_code_source(path)
 }
 
 fn truncate(text: &str, n: usize) -> String {

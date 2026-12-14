@@ -357,7 +357,16 @@ func DefaultRunCommand(ctx context.Context, root string) func(string) CommandOut
 // RunCommandWithEnv is DefaultRunCommand with the environment policy already
 // resolved, for a caller that also records the policy (VerifyTask does).
 func RunCommandWithEnv(ctx context.Context, root string, policy EnvPolicy) func(string) CommandOutcome {
-	return runCommandWithPolicy(ctx, root, CommandTimeout, commandOutputLimit, policy)
+	return RunCommandWithEnvAndTimeout(ctx, root, policy, CommandTimeout)
+}
+
+// RunCommandWithEnvAndTimeout is RunCommandWithEnv with an explicit per-command
+// timeout (e.g. from execution.command_timeout in .devcouncil/config.yaml).
+func RunCommandWithEnvAndTimeout(ctx context.Context, root string, policy EnvPolicy, timeout time.Duration) func(string) CommandOutcome {
+	if timeout <= 0 {
+		timeout = CommandTimeout
+	}
+	return runCommandWithPolicy(ctx, root, timeout, commandOutputLimit, policy)
 }
 
 // DefaultRunDescriptor executes a structured RunnerDescriptor directly via exec
@@ -623,23 +632,38 @@ func inspectDescriptorOutcome(desc dc.RunnerDescriptor, outcome CommandOutcome) 
 		return StructuredTestReport{}, false, "", false, false
 	}
 	trimmed := strings.TrimSpace(text)
+	cleanText := stripANSI(text)
 	switch kind {
 	case "unittest":
 		if trimmed == "" {
 			return StructuredTestReport{}, false, "unittest exited 0 with empty output", true, false
 		}
-		if countAfterPrefix(text, "Ran ") <= 0 {
+		if countAfterPrefix(cleanText, "Ran ") <= 0 {
 			return StructuredTestReport{}, false, "unittest exited 0 with 0 tests executed", true, false
 		}
-		if !hasUnittestOKFooter(text) {
+		if !hasUnittestOKFooter(cleanText) {
 			return StructuredTestReport{}, false, "unittest exited 0 without printing its `OK` completion footer", true, false
 		}
 	case "swift_test":
 		if trimmed == "" {
 			return StructuredTestReport{}, false, "swift test exited 0 with empty output", true, false
 		}
-		if countAfterPrefix(text, "Executed ") <= 0 && countAfterPrefix(text, "Test run with ") <= 0 {
+		if countAfterPrefix(cleanText, "Executed ") <= 0 && countAfterPrefix(cleanText, "Test run with ") <= 0 {
 			return StructuredTestReport{}, false, "swift test exited 0 without reporting any executed tests", true, false
+		}
+	case "bun_test":
+		if trimmed == "" {
+			return StructuredTestReport{}, false, "bun test exited 0 with empty output", true, false
+		}
+		if !hasBunTestPassSummary(cleanText) {
+			return StructuredTestReport{}, false, "bun test exited 0 without reporting any passed tests", true, false
+		}
+	case "npm_test":
+		if trimmed == "" {
+			return StructuredTestReport{}, false, "npm test exited 0 with empty output", true, false
+		}
+		if !hasGenericJSTestPassSummary(cleanText) {
+			return StructuredTestReport{}, false, "npm test exited 0 without reporting any passed tests", true, false
 		}
 	}
 	return StructuredTestReport{}, false, "", false, false
@@ -667,22 +691,77 @@ func InspectTestRunnerOutcome(command string, outcome CommandOutcome) (reason st
 var _ = filepath.Clean
 
 type runnerStage struct {
-	kind   string
-	tokens []string
+	kind             string
+	tokens           []string
+	stdoutRedirected bool
 }
 
 func classifyTestRunnerStages(command string) []runnerStage {
 	var out []runnerStage
 	for _, rawStage := range splitUnquotedShellStages(command) {
-		stage := trimOuterSubshellParens(rawStage)
-		if stage == "" || hasUnquotedRedirectOrPipe(stage) {
-			continue
-		}
-		if kind, tokens := classifySingleRunnerStage(stage); kind != "" {
-			out = append(out, runnerStage{kind: kind, tokens: tokens})
+		for _, rawPipe := range splitUnquotedPipeline(rawStage) {
+			stage := trimOuterSubshellParens(rawPipe)
+			if stage == "" {
+				continue
+			}
+			cleaned, stdoutRedirected := stripUnquotedRedirects(stage)
+			cleaned = strings.TrimSpace(cleaned)
+			if cleaned == "" {
+				continue
+			}
+			if kind, tokens := classifySingleRunnerStage(cleaned); kind != "" {
+				out = append(out, runnerStage{
+					kind:             kind,
+					tokens:           tokens,
+					stdoutRedirected: stdoutRedirected,
+				})
+			}
 		}
 	}
 	return out
+}
+
+func splitUnquotedPipeline(stage string) []string {
+	var parts []string
+	inSingle, inDouble, escaped := false, false, false
+	start := 0
+	for i := 0; i < len(stage); i++ {
+		c := stage[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if !inSingle && c == '\\' {
+			escaped = true
+			continue
+		}
+		if !inDouble && c == '\'' {
+			inSingle = !inSingle
+			continue
+		}
+		if !inSingle && c == '"' {
+			inDouble = !inDouble
+			continue
+		}
+		if inSingle || inDouble {
+			continue
+		}
+		if c == '|' {
+			// Skip `>|` noclobber redirect (not a pipeline).
+			if i > 0 && stage[i-1] == '>' {
+				continue
+			}
+			parts = append(parts, strings.TrimSpace(stage[start:i]))
+			if i+1 < len(stage) && stage[i+1] == '&' {
+				i++
+			}
+			start = i + 1
+		}
+	}
+	if start <= len(stage) {
+		parts = append(parts, strings.TrimSpace(stage[start:]))
+	}
+	return parts
 }
 
 func splitUnquotedShellStages(command string) []string {
@@ -738,31 +817,161 @@ func trimOuterSubshellParens(s string) string {
 	return s
 }
 
-func hasUnquotedRedirectOrPipe(stage string) bool {
+// stripUnquotedRedirects removes unquoted shell redirections from a single
+// pipeline segment and reports whether stdout (or both stdout+stderr) was
+// redirected to a file or device (such as `/dev/null`). Safe fd-to-fd stream
+// merges (`2>&1`, `1>&2`, `>&2`, `>&1`) are stripped without flagging stdout
+// redirection because runCommandWithPolicy captures stdout and stderr together.
+func stripUnquotedRedirects(stage string) (cleaned string, stdoutRedirected bool) {
+	var b strings.Builder
+	b.Grow(len(stage))
 	inSingle, inDouble, escaped := false, false, false
-	for i := 0; i < len(stage); i++ {
+	i := 0
+	for i < len(stage) {
 		c := stage[i]
 		if escaped {
+			b.WriteByte(c)
 			escaped = false
+			i++
 			continue
 		}
 		if !inSingle && c == '\\' {
+			b.WriteByte(c)
 			escaped = true
+			i++
 			continue
 		}
 		if !inDouble && c == '\'' {
 			inSingle = !inSingle
+			b.WriteByte(c)
+			i++
 			continue
 		}
 		if !inSingle && c == '"' {
 			inDouble = !inDouble
+			b.WriteByte(c)
+			i++
 			continue
 		}
-		if !inSingle && !inDouble && (c == '|' || c == '>' || c == '&') {
-			return true
+		if inSingle || inDouble {
+			b.WriteByte(c)
+			i++
+			continue
 		}
+		// Check for optional leading fd digit (`0`, `1`, `2`) immediately before
+		// `>` or `<`, at a token boundary.
+		fd := byte(0)
+		opIdx := i
+		if (c == '0' || c == '1' || c == '2') && i+1 < len(stage) && (stage[i+1] == '>' || stage[i+1] == '<') {
+			if i == 0 || stage[i-1] == ' ' || stage[i-1] == '\t' {
+				fd = c
+				opIdx = i + 1
+			}
+		}
+		// Combined stdout+stderr redirect: `&>` or `&>>`.
+		if c == '&' && i+1 < len(stage) && stage[i+1] == '>' {
+			j := i + 2
+			if j < len(stage) && stage[j] == '>' {
+				j++
+			}
+			j = consumeShellWord(stage, j)
+			stdoutRedirected = true
+			b.WriteByte(' ')
+			i = j
+			continue
+		}
+		if stage[opIdx] == '>' {
+			j := opIdx + 1
+			if j < len(stage) && stage[j] == '&' {
+				// fd duplication (`2>&1`, `1>&2`, `>&2`, `>&1`) or bash `>&file`.
+				k := j + 1
+				for k < len(stage) && (stage[k] == ' ' || stage[k] == '\t') {
+					k++
+				}
+				if k < len(stage) && (stage[k] == '1' || stage[k] == '2') &&
+					(k+1 == len(stage) || stage[k+1] == ' ' || stage[k+1] == '\t') {
+					// Safe stream merge into captured stdout/stderr.
+					b.WriteByte(' ')
+					i = k + 1
+					continue
+				}
+				// `>&file` or `>&-` redirects/closes stdout unless fd == '2'.
+				j = consumeShellWord(stage, j+1)
+				if fd != '2' {
+					stdoutRedirected = true
+				}
+				b.WriteByte(' ')
+				i = j
+				continue
+			}
+			if j < len(stage) && (stage[j] == '>' || stage[j] == '|') {
+				j++
+			}
+			j = consumeShellWord(stage, j)
+			if fd != '2' {
+				stdoutRedirected = true
+			}
+			b.WriteByte(' ')
+			i = j
+			continue
+		}
+		if stage[opIdx] == '<' {
+			j := opIdx + 1
+			if j < len(stage) && stage[j] == '<' {
+				j++
+				if j < len(stage) && stage[j] == '<' {
+					j++
+				}
+			}
+			j = consumeShellWord(stage, j)
+			b.WriteByte(' ')
+			i = j
+			continue
+		}
+		b.WriteByte(c)
+		i++
 	}
-	return false
+	return b.String(), stdoutRedirected
+}
+
+func consumeShellWord(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	inSingle, inDouble, escaped := false, false, false
+	for i < len(s) {
+		c := s[i]
+		if escaped {
+			escaped = false
+			i++
+			continue
+		}
+		if !inSingle && c == '\\' {
+			escaped = true
+			i++
+			continue
+		}
+		if !inDouble && c == '\'' {
+			inSingle = !inSingle
+			i++
+			continue
+		}
+		if !inSingle && c == '"' {
+			inDouble = !inDouble
+			i++
+			continue
+		}
+		if !inSingle && !inDouble && (c == ' ' || c == '\t' || c == '>' || c == '<') {
+			break
+		}
+		i++
+	}
+	return i
+}
+
+func hasUnquotedRedirectOrPipe(stage string) bool {
+	_, redirected := stripUnquotedRedirects(stage)
+	return redirected || len(splitUnquotedPipeline(stage)) > 1
 }
 
 func classifySingleRunnerStage(command string) (string, []string) {
@@ -779,12 +988,21 @@ func classifySingleRunnerStage(command string) (string, []string) {
 	if len(fields) >= 2 && (fields[0] == "uv" || fields[0] == "poetry") && fields[1] == "run" {
 		fields = fields[2:]
 	}
+	if len(fields) >= 2 && (fields[0] == "npx" || fields[0] == "pnpx" || fields[0] == "bunx") {
+		fields = fields[1:]
+		for len(fields) > 0 && strings.HasPrefix(fields[0], "-") {
+			fields = fields[1:]
+		}
+	}
+	if len(fields) >= 3 && fields[0] == "pnpm" && fields[1] == "exec" {
+		fields = fields[2:]
+	}
 	if len(fields) == 0 {
 		return "", nil
 	}
 	for _, tok := range fields {
 		switch tok {
-		case "--help", "-h", "--version", "-V", "--collect-only", "--no-run", "--list", "--list-tests":
+		case "--help", "-h", "--version", "-V", "--collect-only", "--no-run", "--list", "--list-tests", "--listTests", "--showConfig":
 			return "", nil
 		}
 	}
@@ -821,6 +1039,41 @@ func classifySingleRunnerStage(command string) (string, []string) {
 	case "swift":
 		if len(fields) >= 2 && fields[1] == "test" && (len(fields) < 3 || fields[2] != "list") {
 			return "swift_test", fields[2:]
+		}
+	case "vitest":
+		if len(fields) >= 2 && fields[1] == "list" {
+			return "", nil
+		}
+		return "vitest", fields[1:]
+	case "jest":
+		return "jest", fields[1:]
+	case "bun":
+		if len(fields) >= 2 && fields[1] == "test" {
+			return "bun_test", fields[2:]
+		}
+	case "npm":
+		if len(fields) >= 2 && (fields[1] == "test" || fields[1] == "t") {
+			return "npm_test", fields[2:]
+		}
+		if len(fields) >= 3 && fields[1] == "run" && fields[2] == "test" {
+			return "npm_test", fields[3:]
+		}
+	case "pnpm":
+		if len(fields) >= 2 && fields[1] == "test" {
+			return "pnpm_test", fields[2:]
+		}
+		if len(fields) >= 3 && fields[1] == "run" && fields[2] == "test" {
+			return "pnpm_test", fields[3:]
+		}
+	case "yarn":
+		if len(fields) >= 2 && fields[1] == "test" {
+			return "yarn_test", fields[2:]
+		}
+		if len(fields) >= 3 && fields[1] == "run" && fields[2] == "test" {
+			return "yarn_test", fields[3:]
+		}
+		if len(fields) >= 2 && (fields[1] == "vitest" || fields[1] == "jest") {
+			return fields[1], fields[2:]
 		}
 	}
 	return "", nil
@@ -1035,6 +1288,63 @@ func goTestPlainHasAttestedPackage(text string) bool {
 			if !strings.Contains(t, "[no tests to run]") {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func stripANSI(s string) string {
+	if !strings.ContainsRune(s, '\x1b') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			i += 2
+			for i < len(s) && !((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z')) {
+				i++
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func hasVitestOrJestPassSummary(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "Tests:") || strings.HasPrefix(t, "Tests ") || strings.HasPrefix(t, "Tests\t") {
+			if positiveCountBeforeWord(t, "passed") > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasBunTestPassSummary(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if positiveCountBeforeWord(t, "pass") > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasGenericJSTestPassSummary(text string) bool {
+	if hasVitestOrJestPassSummary(text) || hasBunTestPassSummary(text) {
+		return true
+	}
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if positiveCountBeforeWord(t, "passed") > 0 || positiveCountBeforeWord(t, "passing") > 0 {
+			return true
+		}
+		if countAfterPrefix(t, "pass ") > 0 {
+			return true
 		}
 	}
 	return false

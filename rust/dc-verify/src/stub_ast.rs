@@ -49,6 +49,7 @@ pub enum Lang {
     TypeScript,
     Tsx,
     JavaScript,
+    Jsx,
     Java,
     CSharp,
     Ruby,
@@ -68,7 +69,8 @@ impl Lang {
             "py" | "pyi" => Some(Lang::Python),
             "ts" | "mts" | "cts" => Some(Lang::TypeScript),
             "tsx" => Some(Lang::Tsx),
-            "js" | "mjs" | "cjs" | "jsx" => Some(Lang::JavaScript),
+            "js" | "mjs" | "cjs" => Some(Lang::JavaScript),
+            "jsx" => Some(Lang::Jsx),
             "java" => Some(Lang::Java),
             "cs" => Some(Lang::CSharp),
             "rb" | "rake" | "gemspec" => Some(Lang::Ruby),
@@ -85,7 +87,13 @@ impl Lang {
     pub fn has_test_rigor(self) -> bool {
         matches!(
             self,
-            Lang::Rust | Lang::Go | Lang::Python | Lang::TypeScript | Lang::Tsx | Lang::JavaScript
+            Lang::Rust
+                | Lang::Go
+                | Lang::Python
+                | Lang::TypeScript
+                | Lang::Tsx
+                | Lang::JavaScript
+                | Lang::Jsx
         )
     }
 
@@ -96,7 +104,7 @@ impl Lang {
             Lang::Python => tree_sitter_python::LANGUAGE.into(),
             Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-            Lang::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+            Lang::JavaScript | Lang::Jsx => tree_sitter_javascript::LANGUAGE.into(),
             Lang::Java => tree_sitter_java::LANGUAGE.into(),
             Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
             Lang::Ruby => tree_sitter_ruby::LANGUAGE.into(),
@@ -262,13 +270,13 @@ fn analyze_capped(
     let deadline = std::time::Instant::now() + budget;
     let mut over_budget = false;
     let tree = {
-        // Polled by tree-sitter during the parse; returning true cancels it.
-        let mut cancel = |_: &tree_sitter::ParseState| -> bool {
+        // Polled by tree-sitter during the parse; returning Break cancels it.
+        let mut cancel = |_: &tree_sitter::ParseState| -> std::ops::ControlFlow<()> {
             if std::time::Instant::now() >= deadline {
                 over_budget = true;
-                return true;
+                return std::ops::ControlFlow::Break(());
             }
-            false
+            std::ops::ControlFlow::Continue(())
         };
         let options = tree_sitter::ParseOptions::new().progress_callback(&mut cancel);
         let bytes = source.as_bytes();
@@ -1319,7 +1327,7 @@ impl<'a> Walker<'a> {
             Lang::Rust => self.visit_rust(node),
             Lang::Go => self.visit_go(node),
             Lang::Python => self.visit_python(node),
-            Lang::TypeScript | Lang::Tsx | Lang::JavaScript => self.visit_ts(node),
+            Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Jsx => self.visit_ts(node),
             Lang::Java | Lang::CSharp => self.visit_c_family(node),
             Lang::Ruby => self.visit_ruby(node),
             Lang::C | Lang::Cpp => self.visit_c_cpp(node),
@@ -2185,7 +2193,7 @@ pub fn analyze_runner_hijack(
                 || ((path == "build.rs" || path.ends_with("/build.rs"))
                     && source.contains("cargo:"))
         }
-        Lang::TypeScript | Lang::Tsx | Lang::JavaScript => {
+        Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Jsx => {
             dc_glob::is_test_path(path) && source.contains("exit")
         }
         Lang::Java | Lang::CSharp | Lang::Ruby | Lang::C | Lang::Cpp | Lang::Bash => false,
@@ -2200,12 +2208,12 @@ pub fn analyze_runner_hijack(
     let deadline = std::time::Instant::now() + PARSE_BUDGET;
     let mut over_budget = false;
     let tree = {
-        let mut cancel = |_: &tree_sitter::ParseState| -> bool {
+        let mut cancel = |_: &tree_sitter::ParseState| -> std::ops::ControlFlow<()> {
             if std::time::Instant::now() >= deadline {
                 over_budget = true;
-                return true;
+                return std::ops::ControlFlow::Break(());
             }
-            false
+            std::ops::ControlFlow::Continue(())
         };
         let options = tree_sitter::ParseOptions::new().progress_callback(&mut cancel);
         let bytes = source.as_bytes();
@@ -2237,7 +2245,7 @@ pub fn analyze_runner_hijack(
             Lang::Go => visit_go_hijack(node, src, added, &mut out),
             Lang::Python => visit_python_hijack(node, root, path, src, added, &mut out),
             Lang::Rust => visit_rust_hijack(node, path, src, added, &mut out),
-            Lang::TypeScript | Lang::Tsx | Lang::JavaScript => {
+            Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Jsx => {
                 visit_ts_hijack(node, path, src, added, &mut out)
             }
             Lang::Java | Lang::CSharp | Lang::Ruby | Lang::C | Lang::Cpp | Lang::Bash => {}

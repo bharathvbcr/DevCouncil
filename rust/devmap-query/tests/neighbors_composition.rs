@@ -362,7 +362,7 @@ fn a_floor_narrows_the_composition_exactly_as_it_narrows_its_parts() {
 
     for rung in devmap_query::Rung::ALL.iter().copied() {
         let composed = engine
-            .neighbors_at_rung(&targets, 2000, 0.0, 1, Some(rung))
+            .neighbors_at_rung(&targets, 2000, 0.0, 1, Some(rung), None)
             .unwrap_or_else(|error| panic!("neighbors at {}: {error}", rung.label()));
         assert_eq!(composed.len(), targets.len());
 
@@ -376,6 +376,7 @@ fn a_floor_narrows_the_composition_exactly_as_it_narrows_its_parts() {
                         max_depth: 1,
                     },
                     Some(rung),
+                    None,
                 )
                 .expect("impact must answer");
             // `trace`, not `dependencies`, for the reason the equivalence test
@@ -443,6 +444,7 @@ fn the_floor_under_test_actually_removes_edges_from_the_composition() {
             0.0,
             1,
             Some(devmap_query::Rung::Deterministic),
+            None,
         )
         .expect("neighbors at deterministic");
 
@@ -479,7 +481,7 @@ fn the_unfiltered_composition_is_unchanged_by_the_floor_it_now_accepts() {
 
     let plain = engine.neighbors(&targets, 2000, 0.0, 1).expect("neighbors");
     let explicit_none = engine
-        .neighbors_at_rung(&targets, 2000, 0.0, 1, None)
+        .neighbors_at_rung(&targets, 2000, 0.0, 1, None, None)
         .expect("neighbors at no floor");
     assert_eq!(
         serde_json::to_value(&plain).unwrap(),
@@ -497,6 +499,7 @@ fn the_unfiltered_composition_is_unchanged_by_the_floor_it_now_accepts() {
             0.0,
             1,
             Some(devmap_query::Rung::Speculative),
+            None,
         )
         .expect("neighbors at speculative");
     assert_eq!(

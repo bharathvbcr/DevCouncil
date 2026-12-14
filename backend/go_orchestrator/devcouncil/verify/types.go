@@ -10,6 +10,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -76,35 +77,37 @@ type MCPResult struct {
 	RigorSkippedReason    string   `json:"rigor_skipped_reason,omitempty"`
 	// DegradedReasons names the checks that could not run or failed without
 	// blocking when Status is "degraded". Degraded is never passed.
-	DegradedReasons  []string     `json:"degraded_reasons,omitempty"`
-	BlockingGaps     []Gap        `json:"blocking_gaps"`
-	NextActions      []NextAction `json:"next_actions"`
-	AdvisoryActions  []NextAction `json:"advisory_actions"`
-	AllowedNextTools []string     `json:"allowed_next_tools"`
+	DegradedReasons  []string          `json:"degraded_reasons,omitempty"`
+	Structural       *StructuralReport `json:"structural,omitempty"`
+	BlockingGaps     []Gap             `json:"blocking_gaps"`
+	NextActions      []NextAction      `json:"next_actions"`
+	AdvisoryActions  []NextAction      `json:"advisory_actions"`
+	AllowedNextTools []string          `json:"allowed_next_tools"`
 }
 
 // TaskCLIResult is one task entry inside the CLI verify --json envelope.
 type TaskCLIResult struct {
-	TaskID                string       `json:"task_id"`
-	Status                string       `json:"status"`
-	GateMode              string       `json:"gate_mode"`
-	GateModeOrigin        string       `json:"gate_mode_origin,omitempty"`
-	GateModeError         string       `json:"gate_mode_error,omitempty"`
-	Difficulty            string       `json:"difficulty"`
-	DiffEmpty             bool         `json:"diff_empty"`
-	CoverageMeasured      bool         `json:"coverage_measured"`
-	CoverageSkippedReason string       `json:"coverage_skipped_reason,omitempty"`
-	CompilerActive        bool         `json:"compiler_active"`
-	VerificationMode      string       `json:"verification_mode"`
-	VerificationSkipped   bool         `json:"verification_skipped"`
-	RigorApplied          []string     `json:"rigor_applied"`
-	RigorSkippedReason    string       `json:"rigor_skipped_reason,omitempty"`
-	DegradedReasons       []string     `json:"degraded_reasons,omitempty"`
-	GapCount              int          `json:"gap_count"`
-	BlockingGapCount      int          `json:"blocking_gap_count"`
-	Gaps                  []Gap        `json:"gaps"`
-	NextActions           []NextAction `json:"next_actions"`
-	AdvisoryActions       []NextAction `json:"advisory_actions"`
+	TaskID                string            `json:"task_id"`
+	Status                string            `json:"status"`
+	GateMode              string            `json:"gate_mode"`
+	GateModeOrigin        string            `json:"gate_mode_origin,omitempty"`
+	GateModeError         string            `json:"gate_mode_error,omitempty"`
+	Difficulty            string            `json:"difficulty"`
+	DiffEmpty             bool              `json:"diff_empty"`
+	CoverageMeasured      bool              `json:"coverage_measured"`
+	CoverageSkippedReason string            `json:"coverage_skipped_reason,omitempty"`
+	CompilerActive        bool              `json:"compiler_active"`
+	VerificationMode      string            `json:"verification_mode"`
+	VerificationSkipped   bool              `json:"verification_skipped"`
+	RigorApplied          []string          `json:"rigor_applied"`
+	RigorSkippedReason    string            `json:"rigor_skipped_reason,omitempty"`
+	DegradedReasons       []string          `json:"degraded_reasons,omitempty"`
+	Structural            *StructuralReport `json:"structural,omitempty"`
+	GapCount              int               `json:"gap_count"`
+	BlockingGapCount      int               `json:"blocking_gap_count"`
+	Gaps                  []Gap             `json:"gaps"`
+	NextActions           []NextAction      `json:"next_actions"`
+	AdvisoryActions       []NextAction      `json:"advisory_actions"`
 	// NotRun is set only on an entry with status "not_run": a task a
 	// multi-task run reached after judging others, which it could not judge.
 	NotRun *NotRun `json:"not_run,omitempty"`
@@ -203,6 +206,10 @@ const GateConfigInvalid = dc.GateConfigInvalid
 // VerifyEnvConfigInvalid is the gap type for an unreadable verify.env_allow.
 const VerifyEnvConfigInvalid = dc.VerifyEnvConfigInvalid
 
+// VerificationConfigInvalid is the gap type for an invalid verification.* or
+// execution.* setting in .devcouncil/config.yaml.
+const VerificationConfigInvalid = dc.VerificationConfigInvalid
+
 // Input is everything orchestration needs from the outside world.
 type Input struct {
 	Root       string
@@ -221,6 +228,11 @@ type Input struct {
 	// EnvPolicy is the environment the verification commands ran with; Run
 	// records it in the evidence and reports an unreadable allowlist as a gap.
 	EnvPolicy EnvPolicy
+
+	// VerificationConfig holds the typed verification.* and execution.* policy
+	// loaded from .devcouncil/config.yaml. When Err is non-empty, Run emits a
+	// blocking hard-safety VerificationConfigInvalid gap.
+	VerificationConfig VerificationConfig
 
 	// ChangedFiles and DiffContent come from git (or a test double).
 	// AddedFiles records newly added/untracked paths so DetectOrphanDiffGaps
@@ -263,6 +275,15 @@ type Input struct {
 	// store and the repository's trusted ReviewSigners.
 	StubWaivers StubWaiverEvidence
 
+	// StubWaiverSet and StubSigners authorize inline `allow-stub` findings in
+	// enforce mode via out-of-band signed waivers (`.devcouncil/stub_waivers.json`
+	// signed by a key in `.devcouncil/review_signers.json`). When left zero and
+	// Root is set, Run loads them from Root.
+	StubWaiverSet  dc.StubWaiverSet
+	StubWaiversErr error
+	StubSigners    dc.ReviewSigners
+	StubSignersErr error
+
 	// Rigor runs the stub, secret and diff∩coverage gates by spawning
 	// dcverify. Nil means they do not run, which is reported as
 	// RigorSkippedReason and never as a clean rigor pass.
@@ -301,6 +322,20 @@ type Input struct {
 	// DevMapCone carries optional symbol-impact cone evidence evaluated at
 	// StrengthDerived (failing closed into DegradedReasons on incomplete walks).
 	DevMapCone *DevMapConeEvidence
+
+	// DevMapDiagnostics carries a pre-fetched diagnostics envelope (or test
+	// fixture) evaluated by EvaluateStructuralDiagnostics.
+	DevMapDiagnostics *devmap.Diagnostics
+	// DevMapDiagnosticsErr records an error fetching DevMapDiagnostics so Run
+	// fails closed into DegradedReasons instead of treating absence as clean.
+	DevMapDiagnosticsErr error
+	// DevMap is an optional DevMap client used to run multi-query structural
+	// diagnostics (dead symbols, clusters, unwired files, clones, graph_intel)
+	// scoped to changed or planned files. Nil skips the structural pass.
+	DevMap StructuralClient
+	// StructuralAdvisory forces structural diagnostic gaps to non-blocking
+	// advisory findings even under enforce mode.
+	StructuralAdvisory bool
 
 	// RunCommand executes one legacy verification command string. Nil means
 	// commands are skipped with reason "command runner unavailable" unless

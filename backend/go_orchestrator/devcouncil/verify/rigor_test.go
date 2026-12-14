@@ -244,13 +244,18 @@ new file mode 100644
 		!strings.Contains(strings.Join(declared[0].Evidence, " "), "the parser lands in the next task") {
 		t.Errorf("stub_declared = %+v, want one non-blocking gap carrying the signed waiver reason", declared)
 	}
+	for _, g := range byType["stub_detected"] {
+		if g.Blocking {
+			t.Errorf("a signed stub waiver still produced a blocking stub_detected gap: %+v", g)
+		}
+	}
 	result := verify.ToMCP("TASK-AST", gaps, meta)
 	routed := map[string]string{}
-	for _, a := range result.AdvisoryActions {
+	for _, a := range append(result.NextActions, result.AdvisoryActions...) {
 		routed[a.GapType] = a.Category
 	}
 	for gapType, category := range map[string]string{
-		"skipped_test": "add_test", "assert_free_test": "add_test", "stub_declared": "review",
+		"skipped_test": "add_test", "assert_free_test": "add_test",
 	} {
 		if len(byType[gapType]) != 1 || byType[gapType][0].Blocking {
 			t.Errorf("%s gaps = %+v, want exactly one non-blocking", gapType, byType[gapType])
@@ -258,6 +263,9 @@ new file mode 100644
 		if routed[gapType] != category {
 			t.Errorf("%s routed to %q, want %q", gapType, routed[gapType], category)
 		}
+	}
+	if routed["stub_declared"] != "review" {
+		t.Errorf("stub_declared routed to %q, want %q", routed["stub_declared"], "review")
 	}
 }
 

@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 const maxGitMetadataBytes = 4096
@@ -46,7 +48,7 @@ func SameRegisteredWorktree(baseRoot, candidate string) (string, bool) {
 }
 
 func resolveWorktreeIdentity(dir string) (gitWorktreeIdentity, bool) {
-	checkout, err := filepath.EvalSymlinks(dir)
+	checkout, err := safefile.ResolvePath(dir)
 	if err != nil {
 		return gitWorktreeIdentity{}, false
 	}
@@ -63,8 +65,10 @@ func resolveWorktreeIdentity(dir string) (gitWorktreeIdentity, bool) {
 
 	var gitDir string
 	switch {
+	case safefile.IsReparsePoint(dotInfo):
+		return gitWorktreeIdentity{}, false
 	case dotInfo.IsDir():
-		resolved, err := filepath.EvalSymlinks(dotgit)
+		resolved, err := safefile.ResolvePath(dotgit)
 		if err != nil {
 			return gitWorktreeIdentity{}, false
 		}
@@ -82,7 +86,7 @@ func resolveWorktreeIdentity(dir string) (gitWorktreeIdentity, bool) {
 		if !ok {
 			return gitWorktreeIdentity{}, false
 		}
-		resolved, err := filepath.EvalSymlinks(targetPath)
+		resolved, err := safefile.ResolvePath(targetPath)
 		if err != nil {
 			return gitWorktreeIdentity{}, false
 		}
@@ -103,7 +107,7 @@ func resolveWorktreeIdentity(dir string) (gitWorktreeIdentity, bool) {
 		if !ok {
 			return gitWorktreeIdentity{}, false
 		}
-		resolved, err := filepath.EvalSymlinks(targetPath)
+		resolved, err := safefile.ResolvePath(targetPath)
 		if err != nil {
 			return gitWorktreeIdentity{}, false
 		}
@@ -139,7 +143,7 @@ func isRegisteredMember(id gitWorktreeIdentity, dotInfo os.FileInfo) bool {
 	if id.gitDir == id.commonDir {
 		return dotInfo.IsDir()
 	}
-	registry, err := filepath.EvalSymlinks(filepath.Join(id.commonDir, "worktrees"))
+	registry, err := safefile.ResolvePath(filepath.Join(id.commonDir, "worktrees"))
 	if err != nil {
 		return false
 	}
@@ -154,7 +158,7 @@ func isRegisteredMember(id gitWorktreeIdentity, dotInfo os.FileInfo) bool {
 	if !ok || filepath.Base(named) != ".git" {
 		return false
 	}
-	holder, err := filepath.EvalSymlinks(filepath.Dir(named))
+	holder, err := safefile.ResolvePath(filepath.Dir(named))
 	if err != nil {
 		return false
 	}
@@ -267,8 +271,8 @@ func sameWorktreePath(a, b string) bool {
 	if a == "" || b == "" {
 		return a == b
 	}
-	ra, errA := filepath.EvalSymlinks(a)
-	rb, errB := filepath.EvalSymlinks(b)
+	ra, errA := safefile.ResolvePath(a)
+	rb, errB := safefile.ResolvePath(b)
 	if errA == nil && errB == nil {
 		return ra == rb
 	}

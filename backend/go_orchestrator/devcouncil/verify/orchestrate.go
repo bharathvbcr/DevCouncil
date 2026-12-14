@@ -48,6 +48,7 @@ func AllowedNextToolsForVerify() []string {
 		"devcouncil_verify_task",
 		"devcouncil_get_gaps",
 		"devcouncil_policy_check_write",
+		"devcouncil_policy_check_command",
 	}
 }
 
@@ -148,19 +149,21 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	// ParseSandbox before calling Run.
 	meta.Sandbox = SandboxLocal
 	var sandboxInitErr error
-	if in.Sandbox == SandboxSeatbeltRO || in.Sandbox == SandboxBwrapRO || in.Sandbox == SandboxReadOnly {
+	if in.Sandbox != "" {
 		if resolved, err := ParseSandbox(in.Sandbox); err == nil {
 			meta.Sandbox = resolved
+			if (resolved == SandboxSeatbeltRO || resolved == SandboxBwrapRO) && in.RunCommand == nil && in.Root != "" {
+				in.RunCommand = RunSandboxedCommandWithEnv(ctx, in.Root, in.EnvPolicy)
+			}
 		} else {
 			meta.Sandbox = in.Sandbox
 			sandboxInitErr = err
 		}
-		if in.RunCommand == nil && in.Root != "" {
-			in.RunCommand = RunSandboxedCommandWithEnv(ctx, in.Root, in.EnvPolicy)
-		}
 	}
 	meta.GateMode = in.GateMode
-	if meta.GateMode == "" {
+	if in.GateOrigin == "invalid" {
+		meta.GateMode = "enforce"
+	} else if meta.GateMode == "" {
 		meta.GateMode = "off"
 	}
 	meta.Env = in.EnvPolicy
@@ -185,6 +188,9 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	}
 	if in.EnvPolicy.Err != "" {
 		gaps = append(gaps, envConfigGap(taskID, in.EnvPolicy.Err))
+	}
+	if in.VerificationConfig.Err != "" {
+		gaps = append(gaps, verificationConfigGap(taskID, in.VerificationConfig.ConfigPath, in.VerificationConfig.Err))
 	}
 
 	workPresent := in.WorkPresent || (!in.DiffEmpty && len(in.ChangedFiles) > 0)
@@ -233,8 +239,11 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 			commands = in.Task.AllowedCommands
 		}
 	}
-	commandGaps, commandRecords, testReports, passedChecks := runVerificationChecks(taskID, checks, commands, in.RunCommand, in.RunDescriptor)
-	if sandboxInitErr != nil && len(checks) == 0 && len(commands) == 0 {
+	var commandGaps []Gap
+	var commandRecords []CommandRecord
+	var testReports []StructuredTestReport
+	var passedChecks map[string]bool
+	if sandboxInitErr != nil {
 		commandGaps = append(commandGaps, Gap{
 			ID:             StableGapID(taskID, "ORACLE-SANDBOX-UNAVAILABLE"),
 			Severity:       "critical",
@@ -245,6 +254,8 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 			RecommendedFix: "Install and enable the OS read-only verification sandbox (`bwrap` with user/mount namespaces on Linux, or `/usr/bin/sandbox-exec` on macOS) before re-running verification.",
 			Blocking:       true,
 		})
+	} else {
+		commandGaps, commandRecords, testReports, passedChecks = runVerificationChecks(taskID, checks, commands, in.RunCommand, in.RunDescriptor)
 	}
 	if oracleSnap != nil {
 		if oracleGaps := VerifyOracleSnapshot(taskID, in.Root, *oracleSnap); len(oracleGaps) > 0 {
@@ -268,6 +279,39 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		cone := VerifyDevMapCone(taskID, *in.DevMapCone)
 		gaps = append(gaps, cone.Gaps...)
 		meta.DegradedReasons = append(meta.DegradedReasons, cone.DegradedReasons...)
+	}
+
+	// Unified, diff-scoped DevMap structural diagnostics: evaluates a
+	// pre-fetched `devmap diagnostics` envelope (dead symbols, abandoned
+	// clusters, unwired files, clones, graph_intel) over changed/planned files
+	// without ever deleting code. A live DevMap client is evaluated by the
+	// multi-query structural pass below instead, so one run never reports the
+	// same structural finding from both evaluators.
+	if in.DevMapDiagnostics != nil || in.DevMapDiagnosticsErr != nil {
+		scopePaths := in.ChangedFiles
+		if len(scopePaths) == 0 {
+			scopePaths = plannedExpectingChange(planned)
+		}
+		structEval := EvaluateStructuralDiagnostics(taskID, in.DevMapDiagnostics, in.DevMapDiagnosticsErr, scopePaths, meta.GateMode)
+		gaps = append(gaps, structEval.Gaps...)
+		meta.DegradedReasons = append(meta.DegradedReasons, structEval.DegradedReasons...)
+	}
+
+	if in.DevMap != nil {
+		scopedFiles := in.ChangedFiles
+		if len(scopedFiles) == 0 {
+			scopedFiles = plannedExpectingChange(planned)
+		}
+		if len(scopedFiles) > 0 {
+			structGaps, structReport := EvaluateStructural(ctx, in.DevMap, taskID, scopedFiles, StructuralOptions{
+				Advisory: in.StructuralAdvisory,
+			})
+			gaps = append(gaps, structGaps...)
+			meta.Structural = &structReport
+			if structReport.Degraded && len(structReport.DegradedReasons) > 0 {
+				meta.DegradedReasons = append(meta.DegradedReasons, structReport.DegradedReasons...)
+			}
+		}
 	}
 
 	// Each claimed acceptance criterion, dispatched on its verification method
@@ -298,8 +342,12 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	// coverage_measured=true for "could not measure", and never an empty
 	// RigorApplied that a reader could take for "no findings".
 	rigor := runRigorGates(ctx, in, taskID, plannedExpectingChange(planned))
-	rigor.gaps = applySignedStubWaivers(taskID, rigor.gaps, in.StubWaivers, time.Now().UTC())
+	rigor.gaps = applySignedStubWaivers(taskID, rigor.gaps, in, time.Now().UTC())
 	gaps = append(gaps, rigor.gaps...)
+	if len(rigor.orphans) > 0 {
+		gaps = append(gaps, DetectOrphanDiffGapsWith(judge, taskID, planned, rigor.orphans, in.AddedFiles)...)
+		gaps = append(gaps, DetectDependencyRiskGapsWith(judge, taskID, planned, rigor.orphans)...)
+	}
 	meta.RigorApplied = rigor.applied
 	meta.RigorSkippedReason = rigor.skippedReason
 	meta.CoverageMeasured = rigor.coverageMeasured
@@ -311,9 +359,10 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	// Tool state the secret gate could not read as text, named whether or not
 	// the gate ran on the rest of it.
 	meta.DegradedReasons = append(meta.DegradedReasons, in.ToolStateUnscanned...)
-	if rigor.unavailable && !in.AllowNoRigor && modeEnforces(in.GateMode) {
-		// The secret and stub scans never ran. In enforce that is not a pass;
-		// the operator opts out explicitly, or installs dcverify.
+	if rigor.unavailable && !in.AllowNoRigor && !verificationSkipped(in.GateMode) {
+		// The secret and stub scans never ran. In any active gate mode
+		// (enforce, advisory, warn) that is not a pass; the operator opts out
+		// explicitly via AllowNoRigor, or installs dcverify.
 		meta.DegradedReasons = append(meta.DegradedReasons, rigor.skippedReason)
 	}
 
@@ -383,6 +432,8 @@ type runMeta struct {
 	// DegradedReasons are checks that could not run and did not become a
 	// blocking gap. A run with any is "degraded": never passed.
 	DegradedReasons []string
+	// Structural holds optional DevMap structural diagnostics summary metadata.
+	Structural *StructuralReport
 	// Commands is what each verification command did, for the stored run.
 	Commands   []CommandRecord
 	StartedAt  time.Time
@@ -466,8 +517,8 @@ func Verdict(gaps []Gap, meta runMeta) (status string, passed bool, reasons []st
 // StatusFromGaps maps gaps to blocked/verified under gate_mode.
 //
 // off skips quality verification. advisory still blocks hard-safety gaps.
-// enforce blocks every gap marked Blocking. Unknown spellings cannot
-// silently enforce — they skip, matching gatescfg.Normalize.
+// enforce blocks every gap marked Blocking. Unknown spellings fail closed
+// rather than skipping, matching gatescfg.Normalize.
 func StatusFromGaps(gaps []Gap, gateMode string) (status string, passed bool) {
 	if verificationSkipped(gateMode) {
 		return "skipped", false
@@ -498,19 +549,25 @@ func verdictReasons(gaps []Gap, meta runMeta) []string {
 }
 
 func verificationSkipped(gateMode string) bool {
+	return verificationSkippedWithOrigin(gateMode, "default")
+}
+
+func verificationSkippedWithOrigin(gateMode, origin string) bool {
 	mode := strings.TrimSpace(strings.ToLower(gateMode))
 	switch mode {
-	case "advisory", "warn", "enforce", "true", "1", "yes":
-		return false
+	case "off", "false", "0", "no", "none":
+		return origin != "invalid"
+	case "":
+		return origin == "" || origin == "default"
 	default:
-		return true
+		return false
 	}
 }
 
 // ToMCP builds the leased verify_task payload.
 func ToMCP(taskID string, gaps []Gap, meta runMeta) MCPResult {
 	status, passed, reasons := Verdict(gaps, meta)
-	skipped := verificationSkipped(meta.GateMode)
+	skipped := verificationSkippedWithOrigin(meta.GateMode, meta.GateOrigin)
 	gaps = DemoteForMode(gaps, meta.GateMode)
 	blocking, advisory := SplitNextActions(gaps)
 	blockingGaps := make([]Gap, 0)
@@ -545,6 +602,7 @@ func ToMCP(taskID string, gaps []Gap, meta runMeta) MCPResult {
 		RigorApplied:          rigor,
 		RigorSkippedReason:    meta.RigorSkippedReason,
 		DegradedReasons:       reasons,
+		Structural:            meta.Structural,
 		BlockingGaps:          blockingGaps,
 		NextActions:           blocking,
 		AdvisoryActions:       advisory,
@@ -555,7 +613,7 @@ func ToMCP(taskID string, gaps []Gap, meta runMeta) MCPResult {
 // ToCLITask builds one CLI task entry.
 func ToCLITask(taskID string, gaps []Gap, meta runMeta) TaskCLIResult {
 	status, _, reasons := Verdict(gaps, meta)
-	skipped := verificationSkipped(meta.GateMode)
+	skipped := verificationSkippedWithOrigin(meta.GateMode, meta.GateOrigin)
 	gaps = DemoteForMode(gaps, meta.GateMode)
 	blocking, advisory := SplitNextActions(gaps)
 	blockingCount := 0
@@ -587,6 +645,7 @@ func ToCLITask(taskID string, gaps []Gap, meta runMeta) TaskCLIResult {
 		RigorApplied:          rigor,
 		RigorSkippedReason:    meta.RigorSkippedReason,
 		DegradedReasons:       reasons,
+		Structural:            meta.Structural,
 		GapCount:              len(gaps),
 		BlockingGapCount:      blockingCount,
 		Gaps:                  gaps,
@@ -664,7 +723,7 @@ func CollectGitStateReport(ctx context.Context, root string) (state GitState, er
 	// no commits yet the empty tree, so what is staged or modified there is
 	// listed and read like any other change instead of being dropped.
 	base := "HEAD"
-	nameOut, err := runGit(ctx, git, gitListingLimit, append([]string{"diff", base, "--name-status", "-z"}, toolStateExcludes()...)...)
+	nameOut, err := runGit(ctx, git, gitListingLimit, append([]string{"diff", base, "--name-status", "-z", "--no-renames"}, toolStateExcludes()...)...)
 	headless := false
 	if err != nil {
 		noHead, headErr := hasNoHead(ctx, git)
@@ -678,7 +737,7 @@ func CollectGitStateReport(ctx context.Context, root string) (state GitState, er
 		if base, err = emptyTreeOID(ctx, git); err != nil {
 			return GitState{}, err
 		}
-		nameOut, err = runGit(ctx, git, gitListingLimit, append([]string{"diff", base, "--name-status", "-z"}, toolStateExcludes()...)...)
+		nameOut, err = runGit(ctx, git, gitListingLimit, append([]string{"diff", base, "--name-status", "-z", "--no-renames"}, toolStateExcludes()...)...)
 		if err != nil {
 			return GitState{}, err
 		}
@@ -694,7 +753,7 @@ func CollectGitStateReport(ctx context.Context, root string) (state GitState, er
 	// Unmerged paths are left out of the index view (--diff-filter=u): git prints
 	// a conflicted path as a `* Unmerged path` stub, which is no diff to parse,
 	// and the worktree view already carries it.
-	stagedOut, err := runGit(ctx, git, gitListingLimit, append([]string{"diff", "--cached", "--diff-filter=u", base, "--name-status", "-z"}, toolStateExcludes()...)...)
+	stagedOut, err := runGit(ctx, git, gitListingLimit, append([]string{"diff", "--cached", "--diff-filter=u", base, "--name-status", "-z", "--no-renames"}, toolStateExcludes()...)...)
 	if err != nil {
 		return GitState{}, err
 	}
@@ -830,9 +889,12 @@ type nameStatus struct {
 }
 
 // parseNameStatus reads `git diff --name-status -z`: a status word, then one
-// path (two for a rename or copy, whose destination is the path that changed),
-// each NUL-terminated. A record that stops short is an error, never a shorter
-// list.
+// path (two for a rename or copy), each NUL-terminated. For a rename (`R*`),
+// both the removed source path (`deleted: true`) and the destination path are
+// emitted so scope and dependency checks see both ends of the move; for a copy
+// (`C*`), only the newly created destination path (`added: true`) is emitted
+// because the source file is untouched. A record that stops short or names an
+// empty path is an error, never a shorter list.
 func parseNameStatus(listing []byte) ([]nameStatus, error) {
 	fields := strings.Split(string(listing), "\x00")
 	if n := len(fields); n > 0 && fields[n-1] == "" {
@@ -845,19 +907,41 @@ func parseNameStatus(listing []byte) ([]nameStatus, error) {
 		if status == "" {
 			return nil, errors.New("git diff --name-status named a change with no status")
 		}
-		paths := 1
-		if status[0] == 'R' || status[0] == 'C' {
-			paths = 2
+		switch status[0] {
+		case 'R':
+			if i+2 > len(fields) {
+				return nil, fmt.Errorf("git diff --name-status ended inside a %q record", status)
+			}
+			src, dst := fields[i], fields[i+1]
+			i += 2
+			if src == "" || dst == "" {
+				return nil, fmt.Errorf("git diff --name-status named a %q change with no path", status)
+			}
+			out = append(out,
+				nameStatus{path: src, deleted: true},
+				nameStatus{path: dst},
+			)
+		case 'C':
+			if i+2 > len(fields) {
+				return nil, fmt.Errorf("git diff --name-status ended inside a %q record", status)
+			}
+			src, dst := fields[i], fields[i+1]
+			i += 2
+			if src == "" || dst == "" {
+				return nil, fmt.Errorf("git diff --name-status named a %q change with no path", status)
+			}
+			out = append(out, nameStatus{path: dst, added: true})
+		default:
+			if i+1 > len(fields) {
+				return nil, fmt.Errorf("git diff --name-status ended inside a %q record", status)
+			}
+			path := fields[i]
+			i++
+			if path == "" {
+				return nil, fmt.Errorf("git diff --name-status named a %q change with no path", status)
+			}
+			out = append(out, nameStatus{path: path, added: status[0] == 'A', deleted: status[0] == 'D'})
 		}
-		if i+paths > len(fields) {
-			return nil, fmt.Errorf("git diff --name-status ended inside a %q record", status)
-		}
-		path := fields[i+paths-1]
-		i += paths
-		if path == "" {
-			return nil, fmt.Errorf("git diff --name-status named a %q change with no path", status)
-		}
-		out = append(out, nameStatus{path: path, added: status[0] == 'A', deleted: status[0] == 'D'})
 	}
 	return out, nil
 }
@@ -1085,6 +1169,7 @@ func Persist(ctx context.Context, client *store.Client, taskID string, gaps []Ga
 		// what ToMCP reports. Storing only meta.DegradedReasons left the
 		// record without the reason the caller was shown.
 		"degraded_reasons":   verdictReasons(gaps, meta),
+		"structural":         meta.Structural,
 		"gap_count":          len(stored),
 		"blocking_gap_count": blocking,
 	})
@@ -1213,7 +1298,8 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		}
 	}
 	envPolicy := LoadEnvPolicy(root)
-	runCmd := RunCommandWithEnv(ctx, root, envPolicy)
+	verifyCfg := LoadVerificationConfig(root)
+	runCmd := RunCommandWithEnvAndTimeout(ctx, root, envPolicy, verifyCfg.Execution.CommandTimeoutDuration())
 	var runDesc func(dc.RunnerDescriptor) CommandOutcome
 	if resolvedSandbox == SandboxSeatbeltRO || resolvedSandbox == SandboxBwrapRO {
 		runCmd = RunSandboxedCommandWithEnv(ctx, root, envPolicy)
@@ -1232,6 +1318,14 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 			readOnlyOracles = append(readOnlyOracles, pf.Path)
 		}
 	}
+	var devMapCone *DevMapConeEvidence
+	if HasDevMapIndex(root) || devMapEnvOverride().Path != "" {
+		dm := DevMapClient(root)
+		if dm != nil {
+			defer dm.Close()
+		}
+		devMapCone = CollectDevMapCone(ctx, dm, root, state.Changed, task.PlannedFiles, "")
+	}
 	in := Input{
 		Requirements:       linked,
 		RequirementsErr:    linkedErr,
@@ -1242,11 +1336,13 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		VerificationChecks: task.VerificationChecks,
 		Sandbox:            resolvedSandbox,
 		OraclePaths:        readOnlyOracles,
+		DevMapCone:         devMapCone,
 		GateMode:           gate.Mode,
 		GateOrigin:         gate.Origin,
 		GateConfigPath:     gate.ConfigPath,
 		GateConfigError:    gate.Error,
 		EnvPolicy:          envPolicy,
+		VerificationConfig: verifyCfg,
 		Difficulty:         task.Difficulty,
 		GitErr:             gitErr,
 		AllowNoRigor:       allowNoRigor(),
@@ -1292,6 +1388,26 @@ func allowNoRigor() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(AllowNoRigorEnv))) {
 	case "1", "true", "yes":
 		return true
+	}
+	return false
+}
+
+// hasCodeChanges reports whether changedFiles contains at least one executable
+// or source code file (excluding documentation and data files like .md, .txt,
+// .json, .yaml, .toml).
+func hasCodeChanges(changedFiles []string) bool {
+	codeExts := []string{
+		".go", ".rs", ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+		".java", ".kt", ".kts", ".scala", ".swift", ".rb", ".php", ".cs", ".c", ".cc", ".cpp",
+		".h", ".hpp", ".sh", ".bash", ".zsh", ".ps1", ".pl", ".lua",
+	}
+	for _, f := range changedFiles {
+		lower := strings.ToLower(f)
+		for _, ext := range codeExts {
+			if strings.HasSuffix(lower, ext) {
+				return true
+			}
+		}
 	}
 	return false
 }
