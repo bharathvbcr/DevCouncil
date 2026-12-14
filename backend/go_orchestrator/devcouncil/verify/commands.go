@@ -762,28 +762,7 @@ func hasUnquotedRedirectOrPipe(stage string) bool {
 }
 
 func classifySingleRunnerStage(command string) (string, []string) {
-	fields := strings.Fields(command)
-	for len(fields) > 0 && isEnvAssignment(fields[0]) {
-		fields = fields[1:]
-	}
-	if len(fields) > 0 && (fields[0] == "env" || fields[0] == "time") {
-		fields = fields[1:]
-		for len(fields) > 0 && (isEnvAssignment(fields[0]) || strings.HasPrefix(fields[0], "-")) {
-			fields = fields[1:]
-		}
-	}
-	if len(fields) >= 2 && (fields[0] == "uv" || fields[0] == "poetry") && fields[1] == "run" {
-		fields = fields[2:]
-	}
-	if len(fields) >= 2 && (fields[0] == "npx" || fields[0] == "pnpx" || fields[0] == "bunx") {
-		fields = fields[1:]
-		for len(fields) > 0 && strings.HasPrefix(fields[0], "-") {
-			fields = fields[1:]
-		}
-	}
-	if len(fields) >= 3 && fields[0] == "pnpm" && fields[1] == "exec" {
-		fields = fields[2:]
-	}
+	fields := runnerStageFields(command)
 	if len(fields) == 0 {
 		return "", nil
 	}
@@ -817,9 +796,12 @@ func classifySingleRunnerStage(command string) (string, []string) {
 		rest := skipGoGlobalFlags(fields[1:])
 		if len(rest) > 0 && rest[0] == "test" {
 			for _, f := range rest[1:] {
-				if f == "-c" || f == "-i" || strings.HasPrefix(f, "-list") {
+				if f == "-c" || f == "-i" {
 					return "", nil
 				}
+			}
+			if goTestArgsList(rest[1:]) {
+				return "", nil
 			}
 			return "go_test", rest[1:]
 		}
@@ -864,6 +846,36 @@ func classifySingleRunnerStage(command string) (string, []string) {
 		}
 	}
 	return "", nil
+}
+
+// runnerStageFields splits one shell stage into words with the wrappers a
+// test runner is commonly launched through (VAR=value, env, time, uv run,
+// poetry run, npx, pnpx, bunx, pnpm exec) stepped over, so the first word is
+// the program that runs.
+func runnerStageFields(command string) []string {
+	fields := strings.Fields(command)
+	for len(fields) > 0 && isEnvAssignment(fields[0]) {
+		fields = fields[1:]
+	}
+	if len(fields) > 0 && (fields[0] == "env" || fields[0] == "time") {
+		fields = fields[1:]
+		for len(fields) > 0 && (isEnvAssignment(fields[0]) || strings.HasPrefix(fields[0], "-")) {
+			fields = fields[1:]
+		}
+	}
+	if len(fields) >= 2 && (fields[0] == "uv" || fields[0] == "poetry") && fields[1] == "run" {
+		fields = fields[2:]
+	}
+	if len(fields) >= 2 && (fields[0] == "npx" || fields[0] == "pnpx" || fields[0] == "bunx") {
+		fields = fields[1:]
+		for len(fields) > 0 && strings.HasPrefix(fields[0], "-") {
+			fields = fields[1:]
+		}
+	}
+	if len(fields) >= 3 && fields[0] == "pnpm" && fields[1] == "exec" {
+		fields = fields[2:]
+	}
+	return fields
 }
 
 func isEnvAssignment(tok string) bool {

@@ -259,8 +259,10 @@ func captureCommandAttestation(headSHA, subjectHash string, runs []commandExecut
 
 		// A run that selected a subset of tests (a filter flag, a node id on
 		// the command line, or tests the runner reports as deselected) proves
-		// only the tests it ran, never a whole file or package.
-		flagFiltered := commandFiltersTests(trimmedCmd) || outputReportsDeselected(r.Outcome.Stdout)
+		// only the tests it ran, never a whole file or package. A go test
+		// -list run ran no test at all and proves nothing about its packages.
+		flagFiltered := commandFiltersTests(trimmedCmd) || commandListsGoTests(trimmedCmd) ||
+			outputReportsDeselected(r.Outcome.Stdout)
 		nodeSelected := false
 		cmdTargets := extractCommandPathTargets(trimmedCmd)
 		for _, tok := range cmdTargets {
@@ -441,6 +443,43 @@ func commandFiltersTests(cmd string) bool {
 			if st.kind == "pytest" && len(tok) > 2 && tok[1] != '-' && (tok[1] == 'k' || tok[1] == 'm') {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// commandListsGoTests reports whether a stage of cmd is a go test run carrying
+// -list (see goTestArgsList). Such a stage is not a test-runner stage at all
+// (classifySingleRunnerStage), so it is found here from the stage's own words.
+func commandListsGoTests(cmd string) bool {
+	for _, rawStage := range splitUnquotedShellStages(cmd) {
+		for _, rawPipe := range splitUnquotedPipeline(rawStage) {
+			cleaned, _ := stripUnquotedRedirects(trimOuterSubshellParens(rawPipe))
+			fields := runnerStageFields(strings.TrimSpace(cleaned))
+			if len(fields) == 0 || baseProg(fields[0]) != "go" {
+				continue
+			}
+			rest := skipGoGlobalFlags(fields[1:])
+			if len(rest) > 0 && rest[0] == "test" && goTestArgsList(rest[1:]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// goTestArgsList reports whether go test arguments carry -list, in any of the
+// spellings go test accepts: -list or --list, with the test. prefix or
+// without, and with its pattern after '=' or as the next word. go test -list
+// prints the matching test names and runs none of them, yet exits 0.
+func goTestArgsList(args []string) bool {
+	for _, raw := range args {
+		tok := goTestFlagShortForm(strings.Trim(raw, `"'`))
+		if i := strings.IndexByte(tok, '='); i > 0 {
+			tok = tok[:i]
+		}
+		if tok == "-list" || tok == "--list" {
+			return true
 		}
 	}
 	return false

@@ -37,3 +37,56 @@ func TestCaptureCommandAttestationTreatsTestPrefixedGoFiltersAsFilters(t *testin
 		t.Fatalf("unfiltered pkg/a = %+v (ok=%v), want passed", got, ok)
 	}
 }
+
+// go test -list prints the names of the tests matching its pattern and runs
+// none of them, yet exits 0. Such a run, in any spelling, proves nothing about
+// the packages it names and must not attest them.
+func TestCaptureCommandAttestationGoTestListAttestsNoPackage(t *testing.T) {
+	const out = "TestSmoke\nTestSlow\nok  \texample.com/pkg/a\t0.002s\n"
+	for _, cmd := range []string{
+		"go test -list . ./pkg/a",
+		"go test -list=. ./pkg/a",
+		"go test --list . ./pkg/a",
+		"go test --list=. ./pkg/a",
+		"go test -test.list . ./pkg/a",
+		"go test -test.list=. ./pkg/a",
+		"go test --test.list=. ./pkg/a",
+		"go test -v -list 'Test.*' ./pkg/a ./pkg/b",
+	} {
+		t.Run(cmd, func(t *testing.T) {
+			att := captureCommandAttestation("", "", []commandExecution{{
+				Command: cmd,
+				Outcome: CommandOutcome{ExitCode: 0, Stdout: out},
+			}})
+			for _, pkg := range []string{"pkg/a", "pkg/b", "."} {
+				if got, ok := att.TargetStatus(pkg); ok && got.Status == TestTargetPassed {
+					t.Fatalf("%q ran no test but recorded %s as passed: %+v", cmd, pkg, got)
+				}
+			}
+		})
+	}
+}
+
+// The separate value of -skip is a test name pattern, not a path target. -skip
+// already marks the run as filtered, so a value shaped like a path is never
+// attested and the package named after it is not attested whole.
+func TestCaptureCommandAttestationGoTestSkipValueIsNotATarget(t *testing.T) {
+	const out = "--- PASS: TestSmoke (0.00s)\nPASS\n"
+	for _, cmd := range []string{
+		"go test -v -skip TestSlow/sub ./pkg/a",
+		"go test -v -test.skip pkg/b ./pkg/a",
+	} {
+		att := captureCommandAttestation("", "", []commandExecution{{
+			Command: cmd,
+			Outcome: CommandOutcome{ExitCode: 0, Stdout: out},
+		}})
+		for _, target := range []string{"pkg/a", "pkg/b", "TestSlow/sub"} {
+			if got, ok := att.TargetStatus(target); ok && got.Status == TestTargetPassed {
+				t.Fatalf("%q recorded %s as passed: %+v", cmd, target, got)
+			}
+		}
+		if got, ok := att.TargetStatus("TestSmoke"); !ok || got.Status != TestTargetPassed {
+			t.Fatalf("%q node TestSmoke = %+v (ok=%v), want passed", cmd, got, ok)
+		}
+	}
+}
