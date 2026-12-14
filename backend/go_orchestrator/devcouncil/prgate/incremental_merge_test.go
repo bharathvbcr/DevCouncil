@@ -47,7 +47,7 @@ func TestResolveDiffScopeRangeDiffWithMergeFallsBackToMergeBase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewGitSession: %v", err)
 	}
-	scope, err := ResolveDiffScope(context.Background(), sess, baseSHA, mergeSHA, oldReviewedSHA)
+	scope, err := ResolveDiffScope(context.Background(), sess, baseSHA, mergeSHA, oldReviewedSHA, baseSHA)
 	if err != nil {
 		t.Fatalf("ResolveDiffScope: %v", err)
 	}

@@ -44,9 +44,12 @@ type RunRequest struct {
 	BaseSHA         string
 	HeadSHA         string
 	LastReviewedSHA string
-	BeforeSHA       string
-	PullNumber      int
-	Private         bool
+	// LastMergeBaseSHA is the merge base recorded with the accepted review of
+	// LastReviewedSHA (empty when unknown).
+	LastMergeBaseSHA string
+	BeforeSHA        string
+	PullNumber       int
+	Private          bool
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
@@ -81,6 +84,9 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	}
 	if req.LastReviewedSHA != "" && !gitrev.IsSHA40(req.LastReviewedSHA) {
 		return prgate.Report{}, errors.New("invalid last reviewed commit SHA")
+	}
+	if req.LastMergeBaseSHA != "" && !gitrev.IsSHA40(req.LastMergeBaseSHA) {
+		return prgate.Report{}, errors.New("invalid last merge base commit SHA")
 	}
 	if req.BeforeSHA != "" && !gitrev.IsSHA40(req.BeforeSHA) {
 		return prgate.Report{}, errors.New("invalid before commit SHA")
@@ -304,6 +310,9 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	}
 	if req.LastReviewedSHA != "" {
 		args = append(args, "--last-reviewed-sha", req.LastReviewedSHA)
+		if req.LastMergeBaseSHA != "" {
+			args = append(args, "--last-merge-base-sha", req.LastMergeBaseSHA)
+		}
 	}
 	if r.DevMapBin != "" {
 		args = append(args, "--devmap", r.DevMapBin)

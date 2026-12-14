@@ -69,7 +69,7 @@ func TestResolveDiffScopeFastForwardIncremental(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewGitSession: %v", err)
 	}
-	scope, err := ResolveDiffScope(context.Background(), sess, baseSHA, headSHA, reviewedSHA)
+	scope, err := ResolveDiffScope(context.Background(), sess, baseSHA, headSHA, reviewedSHA, baseSHA)
 	if err != nil {
 		t.Fatalf("ResolveDiffScope: %v", err)
 	}
@@ -130,7 +130,7 @@ func TestResolveDiffScopeForcePushRangeDiff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewGitSession: %v", err)
 	}
-	scope, err := ResolveDiffScope(context.Background(), sess, baseSHA, newHeadSHA, oldReviewedSHA)
+	scope, err := ResolveDiffScope(context.Background(), sess, baseSHA, newHeadSHA, oldReviewedSHA, baseSHA)
 	if err != nil {
 		t.Fatalf("ResolveDiffScope force-push: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestResolveDiffScopeForcePushRangeDiff(t *testing.T) {
 	git("commit", "-m", "commit 2: update b.go")
 	allRewrittenHead := git("rev-parse", "HEAD")
 
-	scopeAll, err := ResolveDiffScope(context.Background(), sess, baseSHA, allRewrittenHead, oldReviewedSHA)
+	scopeAll, err := ResolveDiffScope(context.Background(), sess, baseSHA, allRewrittenHead, oldReviewedSHA, baseSHA)
 	if err != nil {
 		t.Fatalf("ResolveDiffScope all-rewritten: %v", err)
 	}
@@ -197,7 +197,7 @@ func TestResolveDiffScopeFallbackWhenMissingOrUnreachable(t *testing.T) {
 	}
 
 	// Case 1: empty lastReviewedSHA -> full mode
-	scopeEmpty, err := ResolveDiffScope(context.Background(), sess, baseSHA, headSHA, "")
+	scopeEmpty, err := ResolveDiffScope(context.Background(), sess, baseSHA, headSHA, "", "")
 	if err != nil {
 		t.Fatalf("ResolveDiffScope empty: %v", err)
 	}
@@ -207,7 +207,7 @@ func TestResolveDiffScopeFallbackWhenMissingOrUnreachable(t *testing.T) {
 
 	// Case 2: unreachable lastReviewedSHA -> safe full fallback
 	missingSHA := strings.Repeat("a", 40)
-	scopeMissing, err := ResolveDiffScope(context.Background(), sess, baseSHA, headSHA, missingSHA)
+	scopeMissing, err := ResolveDiffScope(context.Background(), sess, baseSHA, headSHA, missingSHA, baseSHA)
 	if err != nil {
 		t.Fatalf("ResolveDiffScope missing: %v", err)
 	}

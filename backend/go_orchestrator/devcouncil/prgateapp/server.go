@@ -567,14 +567,17 @@ func (s *Server) processJob(job prGateJob) {
 		return
 	}
 
-	var lastReviewedSHA string
+	var lastReviewedSHA, lastMergeBaseSHA string
 	if s.stateStore != nil && job.prKey.valid() {
 		if st, ok, stateErr := s.stateStore.Get(ctx, job.prKey); stateErr == nil && ok && gitrev.IsSHA40(st.LastReviewedSHA) {
 			lastReviewedSHA = st.LastReviewedSHA
+			if gitrev.IsSHA40(st.LastMergeBaseSHA) {
+				lastMergeBaseSHA = st.LastMergeBaseSHA
+			}
 		}
 	}
 
-	report, checkReq, ok, nonDegraded := s.runStage1StaticChecks(ctx, installToken, job, lastReviewedSHA)
+	report, checkReq, ok, nonDegraded := s.runStage1StaticChecks(ctx, installToken, job, lastReviewedSHA, lastMergeBaseSHA)
 	if job.isSuperseded() {
 		// Superseded commit: exit cleanly without publishing a degraded
 		// failure Check Run or advancing PRStateStore.
@@ -662,7 +665,7 @@ func (s *Server) cancelSupersededCheckRun(installToken string, job prGateJob, ch
 // runStage1StaticChecks runs the deterministic PR Gate. ok reports that the
 // runner produced a report; nonDegraded reports that the resulting Check Run is
 // a real verdict, which is the condition for advancing PRStateStore.
-func (s *Server) runStage1StaticChecks(ctx context.Context, installToken string, job prGateJob, lastReviewedSHA string) (report prgate.Report, checkReq CheckRunRequest, ok bool, nonDegraded bool) {
+func (s *Server) runStage1StaticChecks(ctx context.Context, installToken string, job prGateJob, lastReviewedSHA, lastMergeBaseSHA string) (report prgate.Report, checkReq CheckRunRequest, ok bool, nonDegraded bool) {
 	ev := job.event
 	if s.cfg.Runner == nil {
 		return prgate.Report{}, buildDegradedCheckRun(ev.PullRequest.Head.SHA, "DevCouncil PR Gate runner is not configured"), false, false
@@ -673,16 +676,17 @@ func (s *Server) runStage1StaticChecks(ctx context.Context, installToken string,
 		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
 	}
 	report, runErr := s.cfg.Runner.Run(ctx, RunRequest{
-		Owner:           job.owner,
-		Repo:            job.repoName,
-		CloneURL:        cloneURL,
-		InstallToken:    installToken,
-		BaseSHA:         ev.PullRequest.Base.SHA,
-		HeadSHA:         ev.PullRequest.Head.SHA,
-		LastReviewedSHA: lastReviewedSHA,
-		BeforeSHA:       ev.Before,
-		PullNumber:      prNum,
-		Private:         !ev.Repository.IsPublic(),
+		Owner:            job.owner,
+		Repo:             job.repoName,
+		CloneURL:         cloneURL,
+		InstallToken:     installToken,
+		BaseSHA:          ev.PullRequest.Base.SHA,
+		HeadSHA:          ev.PullRequest.Head.SHA,
+		LastReviewedSHA:  lastReviewedSHA,
+		LastMergeBaseSHA: lastMergeBaseSHA,
+		BeforeSHA:        ev.Before,
+		PullNumber:       prNum,
+		Private:          !ev.Repository.IsPublic(),
 	})
 	if runErr != nil {
 		return prgate.Report{}, buildDegradedCheckRun(ev.PullRequest.Head.SHA, "PR Gate evaluation failed to complete cleanly; failing closed"), false, false

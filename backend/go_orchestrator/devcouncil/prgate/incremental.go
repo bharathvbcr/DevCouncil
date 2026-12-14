@@ -29,6 +29,13 @@ const (
 	// FallbackRangeDiffMerges: either rewritten range contains a merge
 	// commit, which `git range-diff` does not compare.
 	FallbackRangeDiffMerges = "range_diff_merges"
+	// FallbackMergeBaseMoved: the merge base differs from the one recorded
+	// with the review of the last reviewed head, so commits between the two
+	// may be part of the PR without being inside lastReviewed..head.
+	FallbackMergeBaseMoved = "merge_base_moved"
+	// FallbackLastMergeBaseUnknown: no merge base was recorded with the
+	// review, so reusing the last reviewed head cannot be shown to be safe.
+	FallbackLastMergeBaseUnknown = "last_merge_base_unknown"
 )
 
 // DiffScope captures the resolved commit range and incremental metadata for a
@@ -57,11 +64,15 @@ var rangeDiffHeaderRe = regexp.MustCompile(`^\s*(?:\d+|-):\s+[0-9a-f-]+\s+([=!<>
 var rangeDiffEntryStartRe = regexp.MustCompile(`^\s*(?:\d+|-):\s`)
 
 // ResolveDiffScope determines the commit range to verify for baseSHA..headSHA,
-// taking an optional lastReviewedSHA into account:
+// taking an optional lastReviewedSHA, and lastMergeBaseSHA (the merge base
+// recorded with the review of lastReviewedSHA), into account:
 //
 //   - When lastReviewedSHA is empty, uses full merge_base..headSHA.
-//   - When lastReviewedSHA is reachable and is an ancestor of headSHA
-//     (fast-forward push), scopes to lastReviewedSHA..headSHA.
+//   - When lastReviewedSHA equals headSHA or is a reachable ancestor of it
+//     (fast-forward push), scopes to lastReviewedSHA..headSHA, but only when
+//     lastMergeBaseSHA is the current merge base. A missing or different
+//     recorded merge base (for example after a retarget to an older branch)
+//     falls back to merge_base..headSHA.
 //   - When lastReviewedSHA is reachable but NOT an ancestor of headSHA
 //     (rebase / force-push), runs guarded `git range-diff` between
 //     old_merge_base..lastReviewedSHA and merge_base..headSHA. If a leading
@@ -74,7 +85,7 @@ var rangeDiffEntryStartRe = regexp.MustCompile(`^\s*(?:\d+|-):\s`)
 //     back safely to full merge_base..headSHA.
 //   - Fails closed (returns an error) if merge-base(baseSHA, headSHA) itself
 //     cannot be computed.
-func ResolveDiffScope(ctx context.Context, git *proc.GitSession, baseSHA, headSHA, lastReviewedSHA string) (DiffScope, error) {
+func ResolveDiffScope(ctx context.Context, git *proc.GitSession, baseSHA, headSHA, lastReviewedSHA, lastMergeBaseSHA string) (DiffScope, error) {
 	mergeBaseSHA, err := gitrev.MergeBaseSession(ctx, git, baseSHA, headSHA)
 	if err != nil {
 		return DiffScope{}, fmt.Errorf("merge-base(%s, %s): %w", baseSHA, headSHA, err)
@@ -88,7 +99,26 @@ func ResolveDiffScope(ctx context.Context, git *proc.GitSession, baseSHA, headSH
 		}, nil
 	}
 
+	// Reusing the approved head as the diff base is safe only while the merge
+	// base recorded with that review is still the merge base.
+	mergeBaseFallback := ""
+	switch {
+	case lastMergeBaseSHA == "":
+		mergeBaseFallback = FallbackLastMergeBaseUnknown
+	case lastMergeBaseSHA != mergeBaseSHA:
+		mergeBaseFallback = FallbackMergeBaseMoved
+	}
+
 	if lastReviewedSHA == headSHA {
+		if mergeBaseFallback != "" {
+			return DiffScope{
+				MergeBaseSHA:    mergeBaseSHA,
+				DiffBaseSHA:     mergeBaseSHA,
+				LastReviewedSHA: lastReviewedSHA,
+				AnalysisMode:    AnalysisModeFullFallback,
+				FallbackReason:  mergeBaseFallback,
+			}, nil
+		}
 		return DiffScope{
 			MergeBaseSHA:    mergeBaseSHA,
 			DiffBaseSHA:     lastReviewedSHA,
@@ -119,6 +149,15 @@ func ResolveDiffScope(ctx context.Context, git *proc.GitSession, baseSHA, headSH
 		}, nil
 	}
 	if isAnc {
+		if mergeBaseFallback != "" {
+			return DiffScope{
+				MergeBaseSHA:    mergeBaseSHA,
+				DiffBaseSHA:     mergeBaseSHA,
+				LastReviewedSHA: lastReviewedSHA,
+				AnalysisMode:    AnalysisModeFullFallback,
+				FallbackReason:  mergeBaseFallback,
+			}, nil
+		}
 		return DiffScope{
 			MergeBaseSHA:    mergeBaseSHA,
 			DiffBaseSHA:     lastReviewedSHA,

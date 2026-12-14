@@ -29,17 +29,20 @@ type prGateEvalOptions struct {
 	// LastReviewedSHA, when set, narrows analysis to LastReviewedSHA..HeadSHA
 	// (prgate.ResolveDiffScope falls back to the merge base when unusable).
 	LastReviewedSHA string
-	Mode            string
-	DevmapFlag      string
-	DCVerifyFlag    string
-	DCRedactFlag    string
-	Format          string
-	JSONOut         string
-	MarkdownOut     string
-	SARIFOut        string
-	EmitAnnotations bool
-	BuildIndex      bool
-	CoveragePath    string
+	// LastMergeBaseSHA is the merge base recorded with the review of
+	// LastReviewedSHA; the approved head is reused only while it is unchanged.
+	LastMergeBaseSHA string
+	Mode             string
+	DevmapFlag       string
+	DCVerifyFlag     string
+	DCRedactFlag     string
+	Format           string
+	JSONOut          string
+	MarkdownOut      string
+	SARIFOut         string
+	EmitAnnotations  bool
+	BuildIndex       bool
+	CoveragePath     string
 	// TestAttestationPath is an optional Go test attestation bound to HeadSHA.
 	TestAttestationPath string
 	Timeout             time.Duration
@@ -151,7 +154,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 
 	// The diff base is the merge base, or the last cleanly reviewed commit when
 	// incremental analysis is requested and usable.
-	scope, scopeErr := prgate.ResolveDiffScope(ctx, git, opts.BaseSHA, headSHA, opts.LastReviewedSHA)
+	scope, scopeErr := prgate.ResolveDiffScope(ctx, git, opts.BaseSHA, headSHA, opts.LastReviewedSHA, opts.LastMergeBaseSHA)
 	mergeBaseSHA := scope.MergeBaseSHA
 	diffBaseSHA := scope.DiffBaseSHA
 

@@ -49,7 +49,7 @@ func TestResolveDiffScopeResetToParentScansFullRange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewGitSession: %v", err)
 	}
-	scope, err := ResolveDiffScope(context.Background(), sess, baseSHA, commitA, reviewedB)
+	scope, err := ResolveDiffScope(context.Background(), sess, baseSHA, commitA, reviewedB, baseSHA)
 	if err != nil {
 		t.Fatalf("ResolveDiffScope: %v", err)
 	}

@@ -55,7 +55,7 @@ func TestResolveDiffScopeMixedSeriesWithBaseDriftScansFromMergeBase(t *testing.T
 	if err != nil {
 		t.Fatalf("NewGitSession: %v", err)
 	}
-	scope, err := ResolveDiffScope(context.Background(), sess, newBase, head, reviewed)
+	scope, err := ResolveDiffScope(context.Background(), sess, newBase, head, reviewed, oldBase)
 	if err != nil {
 		t.Fatalf("ResolveDiffScope: %v", err)
 	}

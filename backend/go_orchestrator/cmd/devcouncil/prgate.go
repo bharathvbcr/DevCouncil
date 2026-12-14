@@ -46,6 +46,7 @@ func runPRGate(args []string) int {
 	fs.Usage = func() {
 		console.Errorf(`Usage:
   devcouncil pr-gate --base SHA [--head SHA] [--last-reviewed-sha SHA]
+                     [--last-merge-base-sha SHA]
                      [--repo DIR | --project-root DIR]
                      [--mode enforce|advisory|off]
                      [--blast-detail paths|symbols]
@@ -77,6 +78,7 @@ Exit codes:
 		baseFlag             string
 		headFlag             string
 		lastReviewedFlag     string
+		lastMergeBaseFlag    string
 		repoFlag             string
 		projectRootFlag      string
 		modeFlag             string
@@ -109,6 +111,7 @@ Exit codes:
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "head commit SHA (40-hex; defaults to checked-out HEAD)")
 	fs.StringVar(&lastReviewedFlag, "last-reviewed-sha", "", "optional last cleanly reviewed commit SHA (40-hex) for incremental analysis")
+	fs.StringVar(&lastMergeBaseFlag, "last-merge-base-sha", "", "merge base SHA (40-hex) recorded with the review of --last-reviewed-sha; without it the last reviewed head is not reused as the diff base")
 	fs.StringVar(&repoFlag, "repo", "", "repository root directory")
 	fs.StringVar(&projectRootFlag, "project-root", "", "alias for --repo")
 	fs.StringVar(&modeFlag, "mode", "enforce", "gate mode: enforce, advisory, or off (never read from PR tree)")
@@ -233,6 +236,10 @@ Exit codes:
 			console.Errorf("pr-gate: --last-reviewed-sha must be a 40-character lowercase hex commit SHA (got %q)\n", lastReviewedFlag)
 			return prgate.ExitUsage
 		}
+		if lastMergeBaseFlag != "" && !gitrev.IsSHA40(lastMergeBaseFlag) {
+			console.Errorf("pr-gate: --last-merge-base-sha must be a 40-character lowercase hex commit SHA (got %q)\n", lastMergeBaseFlag)
+			return prgate.ExitUsage
+		}
 	}
 
 	_, exitCode := evaluateAndEmitPRGate(ctx, prGateEvalOptions{
@@ -240,6 +247,7 @@ Exit codes:
 		BaseSHA:              baseFlag,
 		HeadSHA:              headFlag,
 		LastReviewedSHA:      lastReviewedFlag,
+		LastMergeBaseSHA:     lastMergeBaseFlag,
 		Mode:                 mode,
 		DevmapFlag:           devmapFlag,
 		DCVerifyFlag:         dcverifyFlag,

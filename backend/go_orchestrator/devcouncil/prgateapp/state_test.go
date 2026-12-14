@@ -446,15 +446,16 @@ printf '{"schema":"devcouncil.pr_gate/v1","outcome":"success","exit_code":0,"mod
 		Timeout:       30 * time.Second,
 	}
 	rep, err := runner.Run(context.Background(), RunRequest{
-		Owner:           "acme",
-		Repo:            "widget",
-		CloneURL:        fx.cloneURL,
-		InstallToken:    "ghs_ephemeral_secret_token",
-		BaseSHA:         baseSHA,
-		HeadSHA:         headSHA,
-		LastReviewedSHA: reviewedSHA,
-		BeforeSHA:       reviewedSHA,
-		PullNumber:      42,
+		Owner:            "acme",
+		Repo:             "widget",
+		CloneURL:         fx.cloneURL,
+		InstallToken:     "ghs_ephemeral_secret_token",
+		BaseSHA:          baseSHA,
+		HeadSHA:          headSHA,
+		LastReviewedSHA:  reviewedSHA,
+		LastMergeBaseSHA: baseSHA,
+		BeforeSHA:        reviewedSHA,
+		PullNumber:       42,
 	})
 	if err != nil {
 		t.Fatalf("CLIRunner.Run failed: %v", err)
@@ -470,5 +471,8 @@ printf '{"schema":"devcouncil.pr_gate/v1","outcome":"success","exit_code":0,"mod
 	gotArgs := string(gotArgsBytes)
 	if !strings.Contains(gotArgs, "--last-reviewed-sha\n"+reviewedSHA+"\n") {
 		t.Fatalf("expected --last-reviewed-sha %s in CLI args, got:\n%s", reviewedSHA, gotArgs)
+	}
+	if !strings.Contains(gotArgs, "--last-merge-base-sha\n"+baseSHA+"\n") {
+		t.Fatalf("expected --last-merge-base-sha %s in CLI args, got:\n%s", baseSHA, gotArgs)
 	}
 }
