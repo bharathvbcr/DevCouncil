@@ -84,6 +84,9 @@ pub struct AstNode {
     pub next_sibling: u32,
     pub kind_id: u16,
     pub field_id: u16,
+    /// Optional outer hidden-rule field ID shadowed by an inner `cursor.field_id()`
+    /// (e.g. Swift `function_declaration`'s `return_type` shadowed by inner `name`).
+    pub extra_field_id: u16,
     pub flags: u8,
 }
 
@@ -201,6 +204,10 @@ pub struct LangTable {
     /// `namespace_alias_definition` (C++ / CUDA). Gates the C++ ancestor climb
     /// in `is_defining_name` so other languages never climb to the root.
     pub has_cpp_using_nodes: bool,
+    /// Non-zero node kind IDs (Swift `function_declaration` and
+    /// `protocol_function_declaration`) whose hidden-rule `return_type` field
+    /// is shadowed by an inner `name` field on `TreeCursor::field_id()`.
+    shadowed_return_type_kinds: [u16; 2],
 }
 
 impl LangTable {
@@ -289,6 +296,24 @@ impl LangTable {
             value_type: fid("value_type"),
         };
 
+        let shadowed_return_type_kinds = if fields.return_type != 0
+            && named_kind_id_by_name.contains_key("opaque_type")
+            && named_kind_id_by_name.contains_key("protocol_function_declaration")
+        {
+            [
+                named_kind_id_by_name
+                    .get("function_declaration")
+                    .copied()
+                    .unwrap_or(0),
+                named_kind_id_by_name
+                    .get("protocol_function_declaration")
+                    .copied()
+                    .unwrap_or(0),
+            ]
+        } else {
+            [0, 0]
+        };
+
         Self {
             kind_names: kind_names.into_boxed_slice(),
             named_kind_id_by_name,
@@ -296,6 +321,7 @@ impl LangTable {
             field_id_by_name,
             fields,
             has_cpp_using_nodes,
+            shadowed_return_type_kinds,
         }
     }
 
@@ -484,6 +510,12 @@ impl AstArena {
         let mut since_check: u32 = 0;
         let mut prev_start_byte: u32 = 0;
         let mut start_bytes_sorted = true;
+        let shadowed_ret_kinds = lang_table.shadowed_return_type_kinds;
+        let check_shadowed_ret = shadowed_ret_kinds[0] != 0 || shadowed_ret_kinds[1] != 0;
+        let return_type_fid = lang_table.fields.return_type;
+        // Stack of (parent_id, start_byte, end_byte, kind_id) for active parents
+        // whose `return_type` field is shadowed on `TreeCursor::field_id()`.
+        let mut shadowed_returns: Vec<(u32, u32, u32, u16)> = Vec::new();
 
         'walk: loop {
             if nodes.len() >= MAX_WALK_NODES {
@@ -502,6 +534,9 @@ impl AstArena {
             let ts_node = cursor.node();
             let id = nodes.len() as u32;
             let field_id = cursor.field_id().map_or(0, NonZeroU16::get);
+            let kind_id = ts_node.kind_id();
+            let start_byte = ts_node.start_byte() as u32;
+            let end_byte = ts_node.end_byte() as u32;
             let mut flags = 0u8;
             if ts_node.is_named() {
                 flags |= FLAG_IS_NAMED;
@@ -516,15 +551,24 @@ impl AstArena {
                 flags |= FLAG_HAS_ERROR;
             }
 
+            let mut extra_field_id = 0u16;
             let (parent, prev_sibling) = match stack.last_mut() {
                 Some((parent_id, last_child_id)) => {
+                    if let Some(&(p, s, e, k)) = shadowed_returns.last() {
+                        if p == *parent_id && s == start_byte && e == end_byte && k == kind_id {
+                            if field_id != return_type_fid {
+                                extra_field_id = return_type_fid;
+                            }
+                            shadowed_returns.pop();
+                        }
+                    }
                     let prev = *last_child_id;
                     if prev == NONE_NODE {
                         nodes[*parent_id as usize].first_child = id;
                     } else {
                         nodes[prev as usize].next_sibling = id;
                     }
-                    if field_id != 0 {
+                    if field_id != 0 || extra_field_id != 0 {
                         nodes[*parent_id as usize].flags |= FLAG_HAS_FIELD_CHILDREN;
                     }
                     *last_child_id = id;
@@ -533,26 +577,42 @@ impl AstArena {
                 None => (NONE_NODE, NONE_NODE),
             };
 
-            let start_byte = ts_node.start_byte() as u32;
             if start_byte < prev_start_byte {
                 start_bytes_sorted = false;
             }
             prev_start_byte = start_byte;
             nodes.push(AstNode {
                 start_byte,
-                end_byte: ts_node.end_byte() as u32,
+                end_byte,
                 parent,
                 prev_sibling,
                 first_child: NONE_NODE,
                 next_sibling: NONE_NODE,
-                kind_id: ts_node.kind_id(),
+                kind_id,
                 field_id,
+                extra_field_id,
                 flags,
             });
+
+            if check_shadowed_ret
+                && (kind_id == shadowed_ret_kinds[0] || kind_id == shadowed_ret_kinds[1])
+            {
+                if let Some(ret) = ts_node.child_by_field_id(return_type_fid) {
+                    shadowed_returns.push((
+                        id,
+                        ret.start_byte() as u32,
+                        ret.end_byte() as u32,
+                        ret.kind_id(),
+                    ));
+                }
+            }
 
             if cursor.goto_first_child() {
                 stack.push((id, NONE_NODE));
                 continue;
+            }
+            if shadowed_returns.last().is_some_and(|&(p, ..)| p == id) {
+                shadowed_returns.pop();
             }
             loop {
                 if cursor.goto_next_sibling() {
@@ -561,7 +621,14 @@ impl AstArena {
                 if !cursor.goto_parent() {
                     break 'walk;
                 }
-                stack.pop();
+                if let Some((popped_parent, _)) = stack.pop() {
+                    if shadowed_returns
+                        .last()
+                        .is_some_and(|&(p, ..)| p == popped_parent)
+                    {
+                        shadowed_returns.pop();
+                    }
+                }
             }
         }
 
@@ -895,7 +962,7 @@ impl<'a> AstNodeRef<'a> {
         let mut cur = raw.first_child;
         while cur != NONE_NODE {
             let node = &self.arena.nodes[cur as usize];
-            if node.field_id == field_id {
+            if node.field_id == field_id || node.extra_field_id == field_id {
                 return Some(self.arena.node(NodeId(cur)));
             }
             cur = node.next_sibling;
@@ -1142,7 +1209,7 @@ impl<'a> Iterator for FieldChildIter<'a> {
             let id = self.next;
             let node = &self.arena.nodes[id as usize];
             self.next = node.next_sibling;
-            if node.field_id == self.field_id {
+            if node.field_id == self.field_id || node.extra_field_id == self.field_id {
                 return Some(self.arena.node(NodeId(id)));
             }
         }
@@ -1333,5 +1400,64 @@ mod tests {
         assert!(!lang_table_for("typescript", &ts_lang).has_cpp_using_nodes);
         assert!(!lang_table_for("python", &py_lang).has_cpp_using_nodes);
         assert!(lang_table_for("cpp", &cpp_lang).has_cpp_using_nodes);
+    }
+
+    #[test]
+    fn swift_shadowed_return_type_field_matches_tree_sitter() {
+        let source = concat!(
+            "protocol View {\n",
+            "    func make() -> some View\n",
+            "}\n",
+            "extension View {\n",
+            "    func padding() -> some View {\n",
+            "        func inner() -> any View { self }\n",
+            "        return self\n",
+            "    }\n",
+            "}\n",
+        );
+        let lang: tree_sitter::Language = tree_sitter_swift::LANGUAGE.into();
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&lang).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let arena = AstArena::lower_unbounded(&tree, "swift", &lang);
+
+        let mut ts_stack = vec![tree.root_node()];
+        let mut idx = 0usize;
+        let mut checked_returns = 0usize;
+        while let Some(ts_node) = ts_stack.pop() {
+            let an = arena.node(NodeId(idx as u32));
+            idx += 1;
+
+            let ts_ret = ts_node
+                .child_by_field_name("return_type")
+                .map(|n| (n.kind(), n.byte_range()));
+            let an_ret = an
+                .child_by_field_name("return_type")
+                .map(|n| (n.kind(), n.byte_range()));
+            assert_eq!(an_ret, ts_ret, "return_type mismatch on {:?}", an.kind());
+            if ts_ret.is_some() {
+                checked_returns += 1;
+            }
+
+            let an_rets: Vec<_> = an
+                .children_by_field_name("return_type")
+                .map(|n| (n.kind(), n.byte_range()))
+                .collect();
+            assert_eq!(an_rets.first().cloned(), an_ret);
+
+            for i in 0..ts_node.child_count() {
+                assert_eq!(
+                    an.field_name_for_child(i as u32),
+                    ts_node.field_name_for_child(i as u32)
+                );
+            }
+
+            let mut cursor = ts_node.walk();
+            let children: Vec<_> = ts_node.children(&mut cursor).collect();
+            for c in children.into_iter().rev() {
+                ts_stack.push(c);
+            }
+        }
+        assert_eq!(checked_returns, 3);
     }
 }
