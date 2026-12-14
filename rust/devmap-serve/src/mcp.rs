@@ -2587,7 +2587,7 @@ exists and nothing was checked.",
             "Subsystem-level cycle detection, declarative layer boundary enforcement, and \
 generation-over-generation structural diffs. Groups production files into subsystems (automatically \
 from crates, Go packages, JS/TS packages, or parent directories, or from .devcouncil/boundaries.toml), \
-excludes test paths and module barrel roots (__init__.py, lib.rs, mod.rs, index.ts), resolves Go \
+excludes test paths and module barrel roots (__init__.py, lib.rs, mod.rs, JS/TS index.*), resolves Go \
 package:* import targets, and checks high-confidence Imports, Calls, Implements, and Extends edges.",
             json!({
                 "type": "object",
@@ -7697,7 +7697,7 @@ mod cache_open_stat_and_poison_tests {
             .copied()
             .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
             .collect();
-        assert_eq!(non_core.len(), 18, "expected 18 non-core tools");
+        assert_eq!(non_core.len(), 19, "expected 19 non-core tools");
 
         for tool_name in non_core {
             let expected_cli = super::cli_command_for_tool(tool_name)
