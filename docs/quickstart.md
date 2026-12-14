@@ -97,7 +97,7 @@ and runs `devcouncil install` with the same arguments, so
 `bash scripts/install.sh --help` prints that command's presets, prefix
 selection and `--dry-run`. Once the host is on PATH, run `devcouncil install`
 directly. Without Go, install DevMap alone with
-`cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked devmap-cli`.
+`cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag vX.Y.Z --locked --root ~/.local devmap-cli` (replacing `vX.Y.Z` with the release tag).
 The host installs only from a checkout. Outside one, `devcouncil install` (the
 default preset includes the host) exits 2 and names
 `git clone https://github.com/bharathvbcr/DevCouncil.git` and

@@ -39,8 +39,11 @@ func TestScheduler_FIFOOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if t2.PositionInQueue != 2 {
-		t.Fatalf("expected position 2, got %d", t2.PositionInQueue)
+	// The position counts jobs still waiting. The worker may already have
+	// taken job-1 off the queue by now, which leaves job-2 first in line, so
+	// both answers are correct; the ordering itself is asserted below.
+	if t2.PositionInQueue != 1 && t2.PositionInQueue != 2 {
+		t.Fatalf("expected position 1 or 2, got %d", t2.PositionInQueue)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

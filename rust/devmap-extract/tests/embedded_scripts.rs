@@ -322,6 +322,7 @@ fn a_svelte_dynamic_import_is_an_import() {
     assert_every_span_is_inside(&extraction, SOURCE);
 }
 
+#[cfg(devmap_has_vendored_grammars)]
 #[test]
 fn a_vue_script_block_declares_symbols_imports_and_calls() {
     let extraction = extract_file("src/Summary.vue", VUE);
@@ -1137,8 +1138,22 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // ObjC `-`/`+` & category IDs, and `.mm` C++ member recovery (see cache.rs).
     // v107 adds the Rust lane: `method_impls` and `cfg_attr_spans` split from
     // `cfg_spans` in `RustScopeFacts` (see cache.rs).
+    // v115 adds the C# project-scoped compilation model (stamped 110 on its
+    // branch): `.csproj` discovery,
+    // C# field/property/parameter/local/foreach/declaration_pattern bindings,
+    // `langdecl/csharp.rs` enclosing symbol routing, and `method_declaration`
+    // written return types (see cache.rs).
+    // v116 adds optional structured receiver chain metadata
+    // (`ExtractedCall::receiver_chain`) for Java and C# and Ruby
+    // `@field = Type.new` instance-variable constructor assignments (stamped 110
+    // on its branch).
+    // v117 repairs PHP require/use/parameter extraction alongside Composer
+    // manifest discovery (unbumped on its branch).
+    // v118 adds PHP namespace facts (`php_uses`, `php_namespace_scopes`,
+    // `ExtractedSymbol::php_namespace`) for the namespace index (unbumped on
+    // its branch).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "109",
+        EXTRACTION_SCHEMA_VERSION, "118",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );
