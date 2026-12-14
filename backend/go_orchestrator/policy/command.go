@@ -1118,8 +1118,15 @@ func everyGitPushIsDryRun(text string) bool {
 	if !ok {
 		return false
 	}
+	// sh and bash split `cmd &>f arg` differently, so the line is a dry run
+	// only when it is one as either shell reads it.
+	return everyGitPushInSegmentsIsDryRun(commandSegments(text)) &&
+		everyGitPushInSegmentsIsDryRun(bashCommandSegments(text))
+}
+
+func everyGitPushInSegmentsIsDryRun(segments []string) bool {
 	found := false
-	for _, segment := range commandSegments(text) {
+	for _, segment := range segments {
 		words := shellWords(segment)
 		for i, w := range words {
 			if !w.quotedHead && strings.HasPrefix(w.text, "#") {
@@ -1167,6 +1174,18 @@ func pushArgsWithoutRedirects(words []shellWord) ([]shellWord, bool) {
 		}
 		if w.anyQuoted {
 			return nil, false
+		}
+		if strings.HasPrefix(w.text, "&>") {
+			// bash's `&>f` / `&>>f`; sh never hands this word to the push,
+			// it splits the line at the `&`.
+			target := strings.TrimPrefix(strings.TrimPrefix(w.text, "&>"), ">")
+			if strings.ContainsAny(target, "<>&|") {
+				return nil, false
+			}
+			if target == "" {
+				i++
+			}
+			continue
 		}
 		targetIsNextWord, isRedirect := redirectionPrefix(w.text)
 		if !isRedirect {

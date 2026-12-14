@@ -435,26 +435,67 @@ var shellGrammar = map[string]bool{
 
 // commandSegments splits a command line at the operators that separate
 // commands — `;`, `&`, `|` and newlines — outside quotes.
+//
+// The `&` of a descriptor redirection (`2>&1`, `>&2`, `<&3`, `>&-`) and the
+// `|` of `>|` belong to a redirection operator, not to a separator: sh and
+// bash both read `cmd 2>&1 arg` as one command whose arguments include arg.
+// `&>` is not merged here, because sh reads `cmd &>f` as `cmd &` followed by
+// `>f`; bashCommandSegments gives bash's reading.
 func commandSegments(text string) []string {
+	return splitCommandSegments(text, false)
+}
+
+// bashCommandSegments is commandSegments as bash reads the line: `&>f` and
+// `&>>f` are also redirections of the command they follow.
+func bashCommandSegments(text string) []string {
+	return splitCommandSegments(text, true)
+}
+
+func splitCommandSegments(text string, bashAmpRedirect bool) []string {
 	var out []string
 	var cur strings.Builder
 	quote := rune(0)
+	// prev is the previous rune when it was read unquoted and unescaped, so
+	// only a live `>` or `<` makes the `&` or `|` after it a redirection.
+	prev := rune(0)
 	runes := []rune(text)
 	for i := 0; i < len(runes); {
 		if next, nq, handled := shellQuoteStep(runes, i, quote); handled {
 			cur.WriteString(string(runes[i:next]))
 			quote = nq
+			prev = 0
 			i = next
 			continue
 		}
 		r := runes[i]
-		if quote == 0 && (r == ';' || r == '&' || r == '|' || r == '\n') {
+		if quote != 0 {
+			cur.WriteRune(r)
+			prev = 0
+			i++
+			continue
+		}
+		redirect := (r == '&' && (prev == '>' || prev == '<')) ||
+			(r == '|' && prev == '>') ||
+			(bashAmpRedirect && r == '&' && i+1 < len(runes) && runes[i+1] == '>')
+		if !redirect && (r == ';' || r == '&' || r == '|' || r == '\n') {
 			out = append(out, cur.String())
 			cur.Reset()
+			prev = 0
+			if bashAmpRedirect && r == '&' && i+1 < len(runes) && runes[i+1] == '&' {
+				// `&&` is one operator: its second `&` must not be read as
+				// the start of `&>`.
+				i++
+			}
 			i++
 			continue
 		}
 		cur.WriteRune(r)
+		prev = r
+		if redirect {
+			// `>&` is complete; a `>` or `<` right after it starts no
+			// further operator with the next `&`.
+			prev = 0
+		}
 		i++
 	}
 	return append(out, cur.String())

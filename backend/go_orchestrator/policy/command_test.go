@@ -2,6 +2,7 @@ package policy
 
 import (
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -369,6 +370,100 @@ func TestRemotePushDryRunIsNotReadFromASubstitution(t *testing.T) {
 	} {
 		if d := gate.EvaluateCommand(pushCmd, permissive); d.Blocked() {
 			t.Errorf("%q is a dry run and must not be denied, got %s (%s)", pushCmd, d.Action, d.Rule)
+		}
+	}
+}
+
+// TestRemotePushDryRunReadsPastADescriptorRedirection pins that the `&` of a
+// descriptor redirection (`2>&1`, `>&2`, `<&3`, `>&-`) and of bash's `&>f`
+// does not end the push command: the words after it are still git push
+// arguments, so a --no-dry-run there cancels the dry run. `&&`, `|&` and a
+// background `&` still end it.
+func TestRemotePushDryRunReadsPastADescriptorRedirection(t *testing.T) {
+	permissive := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"git *", "echo *"}}
+	gate := CommandGate{HardRules: true}
+
+	for _, pushCmd := range []string{
+		"git push -n origin feat 2>&1 --no-dry-run",
+		"git push -n origin feat >&2 --no-dry-run",
+		"git push -n origin feat &>/dev/null --no-dry-run",
+		"git push -n origin feat &>>log --no-dry-run",
+		"git push -n origin feat &> /dev/null --no-dry-run",
+		"git push -n origin feat 2>&- --no-dry-run",
+		"git push -n origin feat 1>&2 2>&1 --no-dry-run",
+		"git push -n origin feat >&2 --no-dry",
+		"git push -n origin feat & git push origin feat",
+		"git push -n origin feat 2>&1 & git push origin feat",
+		"git push -n origin feat 2>&1 && git push origin feat",
+		"git push -n origin feat |& git push origin feat",
+		"git push -n origin feat &>/dev/null & git push origin feat",
+		"git push origin feat &>/dev/null -n",
+	} {
+		d := gate.EvaluateCommand(pushCmd, permissive)
+		if !d.Blocked() || d.Rule != RuleCommandRemotePush || d.Severity != Soft {
+			t.Errorf("%q pushes for real and must be soft-denied under %s, got %s (%s/%s)", pushCmd, RuleCommandRemotePush, d.Action, d.Rule, d.Severity)
+		}
+	}
+
+	// Refused by another rung before the push rule; pinned so it stays refused.
+	if d := gate.EvaluateCommand("git push -n origin feat <&3 --no-dry-run", permissive); !d.Blocked() {
+		t.Errorf("a push past <&3 must stay denied, got %s (%s)", d.Action, d.Rule)
+	}
+
+	for _, pushCmd := range []string{
+		"git push -n origin feat 2>&1",
+		"git push -n origin feat >&2",
+		"git push -n origin feat 2>&1 -v",
+		"git push -n origin feat 1>&2 2>&1",
+		"git push -n origin feat &>/dev/null",
+		"git push -n origin feat 2>&1 && git push --dry-run origin other",
+	} {
+		if d := gate.EvaluateCommand(pushCmd, permissive); d.Blocked() {
+			t.Errorf("%q is a dry run and must not be denied, got %s (%s)", pushCmd, d.Action, d.Rule)
+		}
+	}
+}
+
+// TestCommandSegmentsKeepADescriptorRedirectionInItsCommand pins the
+// segmentation itself: a redirection operator that holds `&` or `|` stays
+// in its command, while `;`, `&&`, `||`, `|`, `|&` and a background `&`
+// separate commands. `&>` separates in sh's reading and not in bash's.
+func TestCommandSegmentsKeepADescriptorRedirectionInItsCommand(t *testing.T) {
+	nonEmpty := func(segs []string) []string {
+		var out []string
+		for _, s := range segs {
+			if strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		in       string
+		sh, bash []string
+	}{
+		{"a 2>&1 b", []string{"a 2>&1 b"}, []string{"a 2>&1 b"}},
+		{"a >&2 b", []string{"a >&2 b"}, []string{"a >&2 b"}},
+		{"a <&3 b", []string{"a <&3 b"}, []string{"a <&3 b"}},
+		{"a 2>&- b", []string{"a 2>&- b"}, []string{"a 2>&- b"}},
+		{"a >| f b", []string{"a >| f b"}, []string{"a >| f b"}},
+		{"a &>f b", []string{"a", ">f b"}, []string{"a &>f b"}},
+		{"a &>>f b", []string{"a", ">>f b"}, []string{"a &>>f b"}},
+		{"a &&>f b", []string{"a", ">f b"}, []string{"a", ">f b"}},
+		{"a 2>&1 && b", []string{"a 2>&1", "b"}, []string{"a 2>&1", "b"}},
+		{"a 2>&1 & b", []string{"a 2>&1", "b"}, []string{"a 2>&1", "b"}},
+		{"a 2>&1&b", []string{"a 2>&1", "b"}, []string{"a 2>&1", "b"}},
+		{"a |& b", []string{"a", "b"}, []string{"a", "b"}},
+		{"a | b; c", []string{"a", "b", "c"}, []string{"a", "b", "c"}},
+		{`a \>& b`, []string{`a \>`, "b"}, []string{`a \>`, "b"}},
+		{`a ">"& b`, []string{`a ">"`, "b"}, []string{`a ">"`, "b"}},
+		{`a '2>&1' b`, []string{`a '2>&1' b`}, []string{`a '2>&1' b`}},
+	} {
+		if got := nonEmpty(commandSegments(tc.in)); !reflect.DeepEqual(got, tc.sh) {
+			t.Errorf("commandSegments(%q) = %q, want %q", tc.in, got, tc.sh)
+		}
+		if got := nonEmpty(bashCommandSegments(tc.in)); !reflect.DeepEqual(got, tc.bash) {
+			t.Errorf("bashCommandSegments(%q) = %q, want %q", tc.in, got, tc.bash)
 		}
 	}
 }
