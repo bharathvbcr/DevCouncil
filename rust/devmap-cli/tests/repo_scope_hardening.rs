@@ -1403,3 +1403,255 @@ fn embedded_waylode_beside_standalone_devmap_is_detected_and_no_devmap_env_clear
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&cwd);
 }
+
+fn integrate_claude_raw(home: &Path, project: &Path, extra: &[&str]) -> (bool, Value) {
+    let project_arg = project.display().to_string();
+    let mut args = vec![
+        "--json",
+        "integrate",
+        "claude",
+        "--project-root",
+        &project_arg,
+    ];
+    args.extend_from_slice(extra);
+    let out = run_in(project, &args, Some(home));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // Under failing `--check`, CLI prints the report JSON first and the error
+    // envelope second; decode the first JSON object.
+    let mut stream = serde_json::Deserializer::from_str(&stdout).into_iter::<Value>();
+    let first = stream
+        .next()
+        .unwrap_or_else(|| {
+            panic!(
+                "no JSON in stdout={stdout:?} stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
+        .unwrap_or_else(|err| panic!("bad JSON ({err}) in stdout={stdout:?}"));
+    (out.status.success(), first)
+}
+
+#[test]
+fn integrate_claude_strict_drift_and_retire_duplicates_end_to_end() {
+    let home = scratch("retire-e2e-home");
+    let project = scratch("retire-e2e-project");
+
+    // 1. Pre-plugin install: writes `--root <project>` into `.mcp.json` and 5 skills into `.claude/skills/`.
+    let pre = integrate_claude(&home, &project, &[]);
+    assert!(devmap_entry(&project.join(".mcp.json")).is_some(), "{pre}");
+    assert!(project.join(".claude/skills/devmap/SKILL.md").is_file());
+    assert!(project.join(".devcouncil-skills.json").is_file());
+
+    // 2. Enable the DevMap Claude plugin with its 5 skills.
+    let plugin = install_plugin(&home, env!("CARGO_PKG_VERSION"), true);
+    let skill_names = ship_plugin_skills(&plugin);
+
+    // 3. `--check` fails non-zero and marks `.mcp.json` and `.claude/skills/` as needing attention.
+    let (ok, checked) = integrate_claude_raw(&home, &project, &["--check"]);
+    assert!(
+        !ok,
+        "integrate --check must fail on stranded duplicates: {checked}"
+    );
+    assert_eq!(checked["check_ok"], false, "{checked}");
+    let mcp_outcome = project_mcp_outcome(&checked, &project.join(".mcp.json"));
+    assert_eq!(mcp_outcome["needs_attention"], true, "{checked}");
+    assert_eq!(mcp_outcome["changed"], false, "{checked}");
+    assert!(
+        mcp_outcome["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("--retire-duplicates"),
+        "{checked}"
+    );
+    assert_eq!(
+        checked["skills_duplicate"].as_array().map(Vec::len),
+        Some(skill_names.len()),
+        "{checked}"
+    );
+
+    // 4. Default `devmap integrate claude` (no `--retire-duplicates`) is non-destructive
+    //    but still reports needs_attention / check_ok: false.
+    let before_mcp = std::fs::read_to_string(project.join(".mcp.json")).unwrap();
+    let default_run = integrate_claude(&home, &project, &[]);
+    assert_eq!(
+        std::fs::read_to_string(project.join(".mcp.json")).unwrap(),
+        before_mcp
+    );
+    for name in &skill_names {
+        assert!(project
+            .join(".claude/skills")
+            .join(name)
+            .join("SKILL.md")
+            .is_file());
+    }
+    assert_eq!(default_run["check_ok"], false, "{default_run}");
+    assert_eq!(
+        project_mcp_outcome(&default_run, &project.join(".mcp.json"))["needs_attention"],
+        true,
+        "{default_run}"
+    );
+
+    // 5. `devmap doctor` reports both duplicate MCP and duplicate skills warnings (read-only).
+    let doc_before = doctor_payload(&home, &project);
+    let mcp_warn = doc_before["duplicate_mcp_registration_warning"]
+        .as_str()
+        .unwrap_or("");
+    let skills_warn = doc_before["duplicate_skills_warning"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        mcp_warn.contains("--retire-duplicates"),
+        "doctor duplicate_mcp_registration_warning must suggest --retire-duplicates: {doc_before}"
+    );
+    assert!(
+        skills_warn.contains("--retire-duplicates") && skills_warn.contains(".claude"),
+        "doctor duplicate_skills_warning must name paths and --retire-duplicates: {doc_before}"
+    );
+
+    // 6. Opt-in `--retire-duplicates` removes self-owned `--root` and receipt-verified skills.
+    let retired = integrate_claude(&home, &project, &["--retire-duplicates"]);
+    assert!(
+        devmap_entry(&project.join(".mcp.json")).is_none(),
+        "self-owned --root entry must be removed: {retired}"
+    );
+    for name in &skill_names {
+        assert!(
+            !project
+                .join(".claude/skills")
+                .join(name)
+                .join("SKILL.md")
+                .exists(),
+            "{name} must be retired: {retired}"
+        );
+    }
+    assert_eq!(
+        retired["skills_retired"].as_array().map(Vec::len),
+        Some(skill_names.len()),
+        "{retired}"
+    );
+    assert_eq!(
+        retired["skills_duplicate"],
+        serde_json::json!([]),
+        "{retired}"
+    );
+
+    // 7. After retirement, `--check` exits 0 and `doctor` reports clean on both warnings.
+    let (ok_after, checked_after) = integrate_claude_raw(&home, &project, &["--check"]);
+    assert!(
+        ok_after,
+        "integrate --check must exit 0 after retirement: {checked_after}"
+    );
+    assert_eq!(checked_after["check_ok"], true, "{checked_after}");
+    let doc_after = doctor_payload(&home, &project);
+    assert!(
+        doc_after["duplicate_mcp_registration_warning"].is_null(),
+        "doctor MCP warning must be null after retirement: {doc_after}"
+    );
+    assert!(
+        doc_after["duplicate_skills_warning"].is_null(),
+        "doctor skills warning must be null after retirement: {doc_after}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn integrate_claude_retire_duplicates_preserves_custom_pins_and_modified_skills() {
+    let home = scratch("retire-keep-home");
+    let project = scratch("retire-keep-project");
+    let plugin = install_plugin(&home, env!("CARGO_PKG_VERSION"), true);
+    let skill_names = ship_plugin_skills(&plugin);
+
+    // Custom `--db` pin in `.mcp.json` and a locally modified skill in `.claude/skills/`.
+    let mcp = project.join(".mcp.json");
+    let custom_db = serde_json::json!({"mcpServers": {"devmap": {
+        "type": "stdio", "command": "/opt/bin/devmap", "args": ["--db", "/custom/store.sqlite", "mcp"]
+    }}})
+    .to_string();
+    std::fs::write(&mcp, &custom_db).unwrap();
+    let modified_skill = project
+        .join(".claude/skills")
+        .join(&skill_names[0])
+        .join("SKILL.md");
+    std::fs::create_dir_all(modified_skill.parent().unwrap()).unwrap();
+    std::fs::write(&modified_skill, "user customized skill\n").unwrap();
+
+    let retired = integrate_claude(&home, &project, &["--retire-duplicates"]);
+    assert_eq!(std::fs::read_to_string(&mcp).unwrap(), custom_db);
+    assert_eq!(
+        std::fs::read_to_string(&modified_skill).unwrap(),
+        "user customized skill\n"
+    );
+    assert_eq!(
+        project_mcp_outcome(&retired, &mcp)["needs_attention"],
+        true,
+        "{retired}"
+    );
+    assert_eq!(
+        retired["skills_duplicate"].as_array().map(Vec::len),
+        Some(1),
+        "{retired}"
+    );
+    let (ok, checked) = integrate_claude_raw(&home, &project, &["--check"]);
+    assert!(
+        !ok,
+        "--check must still fail on custom --db pin and modified skill: {checked}"
+    );
+
+    // Foreign `--root` pin must also be preserved.
+    let foreign_root = serde_json::json!({"mcpServers": {"devmap": {
+        "type": "stdio", "command": "/opt/bin/devmap", "args": ["--root", "/other/repo", "mcp"]
+    }}})
+    .to_string();
+    std::fs::write(&mcp, &foreign_root).unwrap();
+    let retired_foreign = integrate_claude(&home, &project, &["--retire-duplicates"]);
+    assert_eq!(std::fs::read_to_string(&mcp).unwrap(), foreign_root);
+    assert_eq!(
+        project_mcp_outcome(&retired_foreign, &mcp)["needs_attention"],
+        true,
+        "{retired_foreign}"
+    );
+
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[cfg(unix)]
+#[test]
+fn integrate_claude_rejects_symlink_mcp_json_beside_plugin() {
+    use std::os::unix::fs::symlink;
+    let home = scratch("retire-sym-home");
+    let project = scratch("retire-sym-project");
+    let outside = scratch("retire-sym-outside");
+    let plugin = install_plugin(&home, env!("CARGO_PKG_VERSION"), true);
+    let _ = ship_plugin_skills(&plugin);
+
+    let target = outside.join("real.mcp.json");
+    let content = serde_json::json!({"mcpServers": {"devmap": {
+        "type": "stdio", "command": "/opt/bin/devmap", "args": ["--root", &project, "mcp"]
+    }}})
+    .to_string();
+    std::fs::write(&target, &content).unwrap();
+    symlink(&target, project.join(".mcp.json")).unwrap();
+
+    let project_arg = project.display().to_string();
+    let out = run_in(
+        &project,
+        &[
+            "--json",
+            "integrate",
+            "claude",
+            "--project-root",
+            &project_arg,
+            "--retire-duplicates",
+        ],
+        Some(&home),
+    );
+    assert!(!out.status.success(), "symlink .mcp.json must be refused");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), content);
+
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&project);
+    let _ = std::fs::remove_dir_all(&outside);
+}

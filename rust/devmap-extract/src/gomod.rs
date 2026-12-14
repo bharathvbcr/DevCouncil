@@ -194,6 +194,12 @@ pub struct ProjectManifests {
     /// `.proto`, OpenAPI, and JSON Schema files) that act as structural
     /// cross-language boundary nodes in `devmap-resolve`.
     pub contracts: Vec<crate::contracts::ContractArtifact>,
+    /// Every C# `.csproj` project manifest this pass read, with its `<Using>`
+    /// items, `<ImplicitUsings>` setting, and any fail-closed MSBuild diagnostics.
+    pub csharp_projects: Vec<crate::csproj::CSharpProjectManifest>,
+    /// Every Composer manifest (`composer.json`) this pass read, with its
+    /// PSR-4 and PSR-0 namespace-prefix-to-directory mappings.
+    pub composer_manifests: Vec<crate::composer::ComposerManifest>,
 }
 
 /// One `settings.gradle(.kts)`: the directory it sits in and the module
@@ -607,6 +613,8 @@ struct Found {
     swift_targets: Vec<crate::swifttargets::SwiftTarget>,
     gradle_modules: Vec<GradleSettings>,
     contracts: Vec<crate::contracts::ContractArtifact>,
+    csharp_projects: Vec<crate::csproj::CSharpProjectManifest>,
+    composer_manifests: Vec<crate::composer::ComposerManifest>,
     ts_configs: Vec<String>,
     package_manifests: Vec<(String, crate::workspaces::PackageManifest)>,
     examined: BTreeSet<String>,
@@ -624,11 +632,13 @@ struct Found {
 pub fn is_resolution_input_name(file_name: &str) -> bool {
     file_name == "go.mod"
         || file_name == "Cargo.toml"
+        || file_name == "composer.json"
         || file_name == "package.json"
         || file_name == "pyproject.toml"
         || file_name == "setup.cfg"
         || crate::swifttargets::is_swift_manifest_name(file_name)
         || crate::gradle::is_gradle_settings(file_name)
+        || crate::csproj::is_csproj_name(file_name)
         || crate::tsconfig::is_ts_config_name(file_name)
 }
 
@@ -650,10 +660,12 @@ fn visit_manifest_entry(root: &Path, entry: &ignore::DirEntry, found: &std::sync
     }
     let is_go_mod = file_name == "go.mod";
     let is_cargo_toml = file_name == "Cargo.toml";
+    let is_composer_json = file_name == "composer.json";
     let is_package_json = file_name == "package.json";
     let is_python_manifest = file_name == "pyproject.toml" || file_name == "setup.cfg";
     let is_swift_manifest = crate::swifttargets::is_swift_manifest_name(file_name);
     let is_gradle_settings = crate::gradle::is_gradle_settings(file_name);
+    let is_csproj = crate::csproj::is_csproj_name(file_name);
     // A link is a candidate whatever it points at. `is_file()` follows it and
     // answered `false` for a dangling one, so a `go.mod` naming nothing was
     // passed over like a directory; `read_manifest` decides what any link is
@@ -693,6 +705,39 @@ fn visit_manifest_entry(root: &Path, entry: &ignore::DirEntry, found: &std::sync
     }
     if is_python_manifest {
         visit_python_manifest(root, &rel_str, found);
+        return;
+    }
+    if is_csproj {
+        let read = read_manifest(root, &rel_str, crate::MAX_SOURCE_BYTES);
+        let mut found = crate::recover_lock(found);
+        found.examined.insert(rel_str.clone());
+        match read {
+            ManifestRead::Read(source) => {
+                found
+                    .csharp_projects
+                    .push(crate::csproj::parse_csproj(&rel_str, &source));
+            }
+            ManifestRead::Absent | ManifestRead::Skipped => {}
+            ManifestRead::Refused(reason) => {
+                let dir = rel_str
+                    .rsplit_once('/')
+                    .map(|(d, _)| d.to_string())
+                    .unwrap_or_default();
+                found
+                    .csharp_projects
+                    .push(crate::csproj::CSharpProjectManifest {
+                        dir,
+                        path: rel_str.clone(),
+                        unmodelled_diagnostics: vec![format!(
+                            "unreadable .csproj `{rel_str}`: {reason}"
+                        )],
+                        ..Default::default()
+                    });
+                found
+                    .refusals
+                    .push((rel_str, DiscoverySkipReason::Unreadable { reason }));
+            }
+        }
         return;
     }
     if is_swift_manifest {
@@ -761,6 +806,37 @@ fn visit_manifest_entry(root: &Path, entry: &ignore::DirEntry, found: &std::sync
                         rel_str,
                         DiscoverySkipReason::Unreadable {
                             reason: format!("could not be read as a Cargo manifest: {reason}"),
+                        },
+                    )),
+                }
+            }
+            ManifestRead::Absent | ManifestRead::Skipped => {}
+            ManifestRead::Refused(reason) => found
+                .refusals
+                .push((rel_str, DiscoverySkipReason::Unreadable { reason })),
+        }
+        return;
+    }
+    if is_composer_json {
+        let read = read_manifest(root, &rel_str, crate::tsconfig::MAX_CONFIG_BYTES);
+        let mut found = crate::recover_lock(found);
+        found.examined.insert(rel_str.clone());
+        match read {
+            ManifestRead::Read(source) => {
+                let dir = rel_str
+                    .rsplit_once('/')
+                    .map(|(dir, _)| dir.to_string())
+                    .unwrap_or_default();
+                match crate::composer::parse_composer_json(&dir, &source) {
+                    Ok(manifest) => {
+                        if !manifest.entries.is_empty() {
+                            found.composer_manifests.push(manifest);
+                        }
+                    }
+                    Err(reason) => found.refusals.push((
+                        rel_str,
+                        DiscoverySkipReason::Unreadable {
+                            reason: format!("could not be read as a Composer manifest: {reason}"),
                         },
                     )),
                 }
@@ -1034,6 +1110,8 @@ fn collect_project_manifests_with(
         mut swift_targets,
         mut gradle_modules,
         mut contracts,
+        mut csharp_projects,
+        mut composer_manifests,
         mut ts_configs,
         mut package_manifests,
         mut examined,
@@ -1080,6 +1158,12 @@ fn collect_project_manifests_with(
     gradle_modules.sort_by(|left, right| left.dir.cmp(&right.dir));
     contracts.sort();
     contracts.dedup();
+    csharp_projects.sort_by(|left, right| {
+        left.dir
+            .cmp(&right.dir)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    composer_manifests.sort_by(|left, right| left.dir.cmp(&right.dir));
     let ts = crate::tsconfig::build_ts_projects(root, &ts_configs);
     examined.extend(ts.examined);
     refusals.extend(
@@ -1099,6 +1183,8 @@ fn collect_project_manifests_with(
         swift_targets,
         gradle_modules,
         contracts,
+        csharp_projects,
+        composer_manifests,
     })
 }
 
@@ -1180,6 +1266,7 @@ mod tests {
         for name in [
             "go.mod",
             "Cargo.toml",
+            "composer.json",
             "package.json",
             "pyproject.toml",
             "setup.cfg",
