@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 
 use devmap_query::freshness::InventoryLimits;
 use devmap_query::{
-    freshness, generate_manifest_with_edges, resolve_manifest_output, resolved_edge_from_stored,
-    write_code_graph_atomically, write_manifest_atomically, write_verbose_code_graph_atomically,
-    ArtifactStamp, FreshnessInfo, StampedFreshness, CODE_GRAPH_SCHEMA_VERSION,
+    compute_store_file_summary, freshness, resolve_manifest_output,
+    write_code_graph_from_store_with_inventory_cap, write_manifest_atomically, ArtifactStamp,
+    FreshnessInfo, StampedFreshness, StoreFileSummary, StoreManifestSummary,
+    CODE_GRAPH_SCHEMA_VERSION,
 };
 use devmap_store::Store;
 
@@ -190,36 +191,50 @@ pub(crate) fn artifact_stamp_path(db: &std::path::Path) -> std::path::PathBuf {
 /// agent at the map; a run that silently failed to refresh it leaves the tree
 /// with a guide describing a generation that no longer exists, and nothing said
 /// so.
-fn write_guides_if_requested(
+struct LoadedManifestContext {
+    analysis: devmap_query::devmap_analyze::AnalysisSummary,
+    edge_index: Option<std::sync::Arc<devmap_store::GenerationEdges>>,
+    file_summary: StoreFileSummary,
+    manifest_summary: StoreManifestSummary,
+}
+
+fn load_manifest_context(
     store: &Store,
+    tree: &Path,
+    unavailable_label: &str,
+) -> anyhow::Result<LoadedManifestContext> {
+    let analysis = store.latest_analysis()?.ok_or_else(|| {
+        anyhow::anyhow!("{unavailable_label} unavailable: build a persisted generation first")
+    })?;
+    let edge_index = store.generation_edges()?;
+    let file_summary = compute_store_file_summary(store, edge_index.as_deref())?;
+    let frameworks = store.latest_route_frameworks()?;
+    let manifest_summary = StoreManifestSummary::build(
+        &file_summary,
+        &analysis,
+        edge_index.as_deref(),
+        &frameworks,
+        Some(tree),
+    );
+    Ok(LoadedManifestContext {
+        analysis,
+        edge_index,
+        file_summary,
+        manifest_summary,
+    })
+}
+
+fn write_guides_from_summary(
+    manifest_summary: &StoreManifestSummary,
+    hand_written: devmap_query::guides::HandWrittenGuides,
     request: &ManifestRequest<'_>,
     tree: &std::path::Path,
 ) -> anyhow::Result<Vec<devmap_query::guides::GuideOutcome>> {
-    let Some(hand_written) = request.guides else {
-        return Ok(Vec::new());
-    };
-    let extractions = store.latest_extractions()?;
-    let analysis = store
-        .latest_analysis()?
-        .ok_or_else(|| anyhow::anyhow!("guides unavailable: build a persisted generation first"))?;
-    let edges = store
-        .latest_edges(0.0)?
-        .into_iter()
-        .map(resolved_edge_from_stored)
-        .collect::<anyhow::Result<Vec<_>>>()?;
     // Stamps the guide never reads. Passing the real ones would mean computing
     // the digests first, which is the ordering this whole function exists to
     // avoid; passing placeholders is safe precisely because `guides.rs` reads
     // `subsystems`, `important_files` and `meta.devmap_rust` and nothing else.
-    let placeholder = FreshnessInfo {
-        head_sha: String::new(),
-        generation_id: 0,
-        pending_count: 0,
-        stamped: StampedFreshness::default(),
-    };
-    let (_manifest, json_str) =
-        generate_manifest_with_edges(&extractions, &analysis, placeholder, &edges, Some(tree));
-    let map: serde_json::Value = serde_json::from_str(&json_str)?;
+    let map = manifest_summary.render_for_guides();
 
     let relative = |absolute: &std::path::Path| -> String {
         let text = absolute
@@ -298,7 +313,16 @@ pub(crate) fn write_consumer_artifacts(
     // to feed the guide and again afterwards with real stamps is well-founded:
     // the second generation cannot change what the first one said here. The
     // early generation is skipped entirely unless guides were asked for.
-    let guides = write_guides_if_requested(store, &request, &tree)?;
+    let mut loaded_ctx = None;
+    let guides = if let Some(hand_written) = request.guides {
+        let ctx = load_manifest_context(store, &tree, "guides")?;
+        let outcomes =
+            write_guides_from_summary(&ctx.manifest_summary, hand_written, &request, &tree)?;
+        loaded_ctx = Some(ctx);
+        outcomes
+    } else {
+        Vec::new()
+    };
 
     let (stamped, freshness_source, freshness_unavailable_reason, inventory_capped_from) =
         match request.stamps.supplied() {
@@ -421,18 +445,17 @@ pub(crate) fn write_consumer_artifacts(
         });
     }
 
-    let (extractions, analysis, edges) = phase(request.progress, "artifacts:load", || {
-        let extractions = store.latest_extractions()?;
-        let analysis = store.latest_analysis()?.ok_or_else(|| {
-            anyhow::anyhow!("manifest unavailable: build a persisted generation first")
-        })?;
-        let edges = store
-            .latest_edges(0.0)?
-            .into_iter()
-            .map(resolved_edge_from_stored)
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        Ok((extractions, analysis, edges))
-    })?;
+    let LoadedManifestContext {
+        analysis,
+        edge_index,
+        file_summary,
+        manifest_summary,
+    } = match loaded_ctx {
+        Some(ctx) => ctx,
+        None => phase(request.progress, "artifacts:load", || {
+            load_manifest_context(store, &tree, "manifest")
+        })?,
+    };
     // One freshness identity for both artifacts: a map and a graph stamped from
     // different generations is the drift the single command exists to prevent.
     let freshness = FreshnessInfo {
@@ -441,49 +464,34 @@ pub(crate) fn write_consumer_artifacts(
         pending_count: status.pending_count,
         stamped,
     };
-    let (json_str, graph_json, compact_graph_json) =
-        phase(request.progress, "artifacts:render", || {
-            let (_manifest, json_str) =
-                devmap_query::manifest::generate_manifest_with_edges_and_inventory_cap(
-                    &extractions,
-                    &analysis,
-                    freshness.clone(),
-                    &edges,
-                    Some(tree.as_path()),
-                    inventory_capped_from,
-                );
-            let (graph_json, compact_graph_json) = if request.include_code_graph {
-                let (graph, compact) =
-                    devmap_query::code_graph::generate_code_graph_encodings_with_inventory_cap(
-                        &extractions,
-                        &analysis,
-                        &edges,
-                        &freshness,
-                        repo_root.as_deref(),
-                        compact_dest.is_some(),
-                        inventory_capped_from,
-                    )?;
-                (Some(graph), compact)
-            } else {
-                (None, None)
-            };
-            Ok((json_str, graph_json, compact_graph_json))
-        })?;
+    let json_str = phase(request.progress, "artifacts:render", || {
+        let (_manifest, json_str) =
+            manifest_summary.render(freshness.clone(), inventory_capped_from);
+        Ok(json_str)
+    })?;
+    drop(manifest_summary);
 
     phase(request.progress, "artifacts:write", || {
         ensure_parent(&dest)?;
         write_manifest_atomically(&dest, &json_str, request.force)?;
-        if let Some(graph_json) = &graph_json {
+        drop(json_str);
+        if request.include_code_graph {
             ensure_parent(&graph_dest)?;
-            write_verbose_code_graph_atomically(&graph_dest, graph_json, request.force)?;
-        }
-        // Written through the same clobber guard as the verbose artifact. A
-        // foreign file at this path is refused for the same reason: the guard's
-        // question is "did this kernel write what is already here", and the
-        // answer does not depend on the encoding.
-        if let (Some(destination), Some(json)) = (&compact_dest, &compact_graph_json) {
-            ensure_parent(destination)?;
-            write_code_graph_atomically(destination, json, request.force)?;
+            if let Some(destination) = &compact_dest {
+                ensure_parent(destination)?;
+            }
+            write_code_graph_from_store_with_inventory_cap(
+                store,
+                &analysis,
+                edge_index.as_deref(),
+                &file_summary,
+                &freshness,
+                repo_root.as_deref(),
+                &graph_dest,
+                compact_dest.as_deref(),
+                request.force,
+                inventory_capped_from,
+            )?;
         }
         Ok(())
     })?;

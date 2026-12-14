@@ -2997,6 +2997,16 @@ pub struct StoredGraphRoute {
     pub middleware_json: Option<String>,
 }
 
+/// Compact symbol row read directly from `payload_nodes` for semantic snapshots
+/// without decompressing `file_payloads.extraction_json`.
+#[derive(Debug, Clone)]
+pub struct StoredSnapshotSymbol {
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub is_exported: bool,
+}
+
 const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     ("paths", &["id", "path"]),
     (

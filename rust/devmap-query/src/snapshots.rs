@@ -47,22 +47,33 @@ fn snapshot_tokens(snapshot: &SemanticSnapshot) -> u32 {
     SNAPSHOT_HEADER_TOKENS.saturating_add(rows.saturating_mul(SNAPSHOT_SYMBOL_TOKENS))
 }
 
-fn reported_language(ext: &Extraction) -> &str {
-    if ext.language == "c" {
-        devmap_extract::model::code_language_of(&ext.language, &ext.engine)
+fn reported_language_of<'a>(
+    language: &'a str,
+    engine: &'a devmap_extract::model::ExtractionEngine,
+) -> &'a str {
+    if language == "c" {
+        devmap_extract::model::code_language_of(language, engine)
     } else {
-        ext.language.as_str()
+        language
+    }
+}
+
+fn reported_language(ext: &Extraction) -> &str {
+    reported_language_of(&ext.language, &ext.engine)
+}
+
+fn is_public_symbol_fields(name: &str, is_exported: bool, reported_lang: &str) -> bool {
+    match reported_lang {
+        "python" => !name.starts_with('_'),
+        "rust" => is_exported,
+        "go" => is_exported,
+        "typescript" | "javascript" | "tsx" => is_exported,
+        _ => is_exported || !name.starts_with('_'),
     }
 }
 
 fn is_public_symbol(sym: &ExtractedSymbol, ext: &Extraction) -> bool {
-    match reported_language(ext) {
-        "python" => !sym.name.starts_with('_'),
-        "rust" => sym.is_exported,
-        "go" => sym.is_exported,
-        "typescript" | "javascript" | "tsx" => sym.is_exported,
-        _ => sym.is_exported || !sym.name.starts_with('_'),
-    }
+    is_public_symbol_fields(&sym.name, sym.is_exported, reported_language(ext))
 }
 
 /// Build a budgeted semantic snapshot for one file (X16, X18 per-language public rules).
@@ -100,6 +111,140 @@ pub fn semantic_snapshot_for_file(
         total: resp.total,
         truncated: resp.truncated,
     }
+}
+
+fn semantic_snapshot_from_stored_file(
+    file_path: &str,
+    language: &str,
+    engine_json: &str,
+    stored_symbols: Vec<devmap_store::StoredSnapshotSymbol>,
+    token_budget: u32,
+    public_only: bool,
+) -> anyhow::Result<SemanticSnapshot> {
+    let reported_lang: String = if language == "c" {
+        let engine: devmap_extract::model::ExtractionEngine = serde_json::from_str(engine_json)
+            .map_err(|error| {
+                anyhow::anyhow!("stored engine_json for {file_path} is invalid JSON: {error}")
+            })?;
+        reported_language_of(language, &engine).to_string()
+    } else {
+        language.to_string()
+    };
+    let mut symbols: Vec<SemanticSnapshotSymbol> = Vec::new();
+    for sym in stored_symbols {
+        if sym.kind == "File" {
+            continue;
+        }
+        let public = is_public_symbol_fields(&sym.name, sym.is_exported, &reported_lang);
+        if public_only && !public {
+            continue;
+        }
+        symbols.push(SemanticSnapshotSymbol {
+            name: sym.name,
+            qualified_name: sym.qualified_name,
+            file_path: file_path.to_string(),
+            kind: sym.kind,
+            is_exported: sym.is_exported,
+            is_public: public,
+        });
+    }
+    symbols.sort_by(|a, b| a.name.cmp(&b.name));
+    let resp: Response<SemanticSnapshotSymbol> =
+        budget_take(symbols, token_budget, |_| SNAPSHOT_SYMBOL_TOKENS);
+    Ok(SemanticSnapshot {
+        file_path: file_path.to_string(),
+        language: reported_lang,
+        symbols: resp.items,
+        shown: resp.shown,
+        total: resp.total,
+        truncated: resp.truncated,
+    })
+}
+
+/// Stream budgeted semantic snapshots directly from indexed store tables
+/// (`payload_nodes`, `file_payloads`, `file_rows`, `paths`) without
+/// decompressing `file_payloads.extraction_json`.
+///
+/// - When `req.query` is non-empty, filters `paths.path = ?2` inside SQLite so
+///   only matching rows are read.
+/// - When `req.query` is empty, streams files ordered by `paths.path ASC`,
+///   stops immediately once `req.token_budget` is exhausted, and computes
+///   `total` from an indexed `file_rows` count query.
+pub fn semantic_snapshots_from_store(
+    store: &devmap_store::Store,
+    req: Request<String>,
+) -> anyhow::Result<Response<SemanticSnapshot>> {
+    let path = req.query.trim();
+    let path_filter = (!path.is_empty()).then_some(path);
+    let mut items: Vec<SemanticSnapshot> = Vec::new();
+    let mut tokens_used = 0u32;
+    let mut matched_files = 0u32;
+    let mut build_error: Option<anyhow::Error> = None;
+
+    store.for_each_latest_snapshot_file(
+        path_filter,
+        |file_path, language, engine_json, symbols| {
+            matched_files = matched_files.saturating_add(1);
+            match semantic_snapshot_from_stored_file(
+                file_path,
+                language,
+                engine_json,
+                symbols,
+                req.token_budget,
+                true,
+            ) {
+                Ok(snapshot) => {
+                    let cost = snapshot_tokens(&snapshot);
+                    if cost > req.token_budget.saturating_sub(tokens_used) {
+                        return false;
+                    }
+                    tokens_used += cost;
+                    items.push(snapshot);
+                    true
+                }
+                Err(err) => {
+                    build_error = Some(err);
+                    false
+                }
+            }
+        },
+    )?;
+    if let Some(err) = build_error {
+        return Err(err);
+    }
+
+    let total = if path_filter.is_some() {
+        matched_files
+    } else {
+        store.latest_file_count()?
+    };
+    let shown = items.len() as u32;
+    let hidden = total.saturating_sub(shown);
+    Ok(Response {
+        index_state: crate::model::IndexState::Ready,
+        recovery_action: None,
+        source_freshness: crate::model::SourceFreshness::unverified(
+            "whole-tree source freshness was not checked for this answer",
+        ),
+        total,
+        shown,
+        hidden,
+        truncated: hidden > 0,
+        tokens_used,
+        items,
+        resolution: crate::model::ResolutionAvailability::Available,
+        walk_incomplete: None,
+        honesty: crate::honesty::HonestySummary::default(),
+        rungs: None,
+        dead_clusters: None,
+        dead_clusters_truncated: 0,
+        dead_clusters_incomplete: None,
+        excluded: None,
+        unresolved_namesakes: None,
+        note: None,
+        scope: None,
+        recovery: None,
+    })
 }
 
 pub fn semantic_snapshots(
@@ -336,5 +481,78 @@ mod tests {
         let snap = semantic_snapshot_for_file(&ext, 2000, true);
         assert!(snap.symbols.iter().any(|s| s.name == "public_fn"));
         assert!(!snap.symbols.iter().any(|s| s.name == "_private"));
+    }
+
+    #[test]
+    fn store_snapshots_match_extraction_snapshots_across_languages_and_budgets() {
+        let extractions = vec![
+            extract_file(
+                "src/app.py",
+                "def run():\n    return _helper()\n\ndef _helper():\n    return 1\n",
+            ),
+            extract_file(
+                "src/lib.rs",
+                "pub fn serve() -> u32 { helper() }\nfn helper() -> u32 { 42 }\n",
+            ),
+            extract_file(
+                "web/index.ts",
+                "export function mount(): void { init(); }\nfunction init(): void {}\n",
+            ),
+            extract_file(
+                "pkg/server.go",
+                "package pkg\nfunc Start() {}\nfunc internal() {}\n",
+            ),
+        ];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        let store = devmap_store::Store::open_in_memory().unwrap();
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .unwrap();
+
+        let requests = [
+            // All files, generous budget
+            Request {
+                query: String::new(),
+                token_budget: 20_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+            // All files, tight budget (triggers early-stop + truncation accounting)
+            Request {
+                query: String::new(),
+                token_budget: 20,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+            // Single existing file
+            Request {
+                query: "src/lib.rs".to_string(),
+                token_budget: 10_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+            // Missing file
+            Request {
+                query: "does/not/exist.py".to_string(),
+                token_budget: 10_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+        ];
+
+        for req in requests {
+            let expected = semantic_snapshots(&extractions, req.clone());
+            let actual = semantic_snapshots_from_store(&store, req.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&actual).unwrap(),
+                serde_json::to_value(&expected).unwrap(),
+                "store snapshots diverged for query={:?}, budget={}",
+                req.query,
+                req.token_budget
+            );
+        }
     }
 }

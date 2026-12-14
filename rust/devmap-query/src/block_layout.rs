@@ -47,7 +47,7 @@ const MIN_GUTTER_PERMILLE: usize = 15;
 const MAX_GUTTER_PERMILLE: usize = 250;
 
 #[derive(Debug, Clone, Copy)]
-struct Segment {
+pub(crate) struct Segment {
     /// First byte of the segment.
     start: usize,
     /// One past the last byte of its content (the comma that ends it).
@@ -290,6 +290,76 @@ fn relayout(bytes: &[u8], new: &[Segment], old: &[Segment]) -> Vec<u8> {
     out
 }
 
+/// Scan a previous file's bytes into reusable segments, returning `None` if
+/// the previous file is not a usable block-laid-out object. Callers can drop
+/// the previous file's bytes immediately after this returns.
+pub(crate) fn scan_previous(bytes: &[u8]) -> Option<Vec<Segment>> {
+    scan(bytes).filter(|old| is_usable(old))
+}
+
+/// Lay out `compact` bytes using pre-scanned previous segments (if any).
+pub(crate) fn lay_out_with_segments(
+    bytes: &[u8],
+    old: Option<&[Segment]>,
+    max_bytes: u64,
+) -> Vec<u8> {
+    if bytes.len() < MIN_LAID_OUT_BYTES {
+        return bytes.to_vec();
+    }
+    let Some(new) = scan(bytes) else {
+        return bytes.to_vec();
+    };
+    let out = match old {
+        Some(old) => relayout(bytes, &new, old),
+        None => fresh(bytes, &new),
+    };
+    if out.len() as u64 > max_bytes && bytes.len() as u64 <= max_bytes {
+        return bytes.to_vec();
+    }
+    out
+}
+
+/// Stream a fresh block layout of `bytes` directly to `writer` without
+/// allocating a second full-file `Vec<u8>`.
+///
+/// Falls back to writing `bytes` verbatim if `bytes` is below
+/// `MIN_LAID_OUT_BYTES`, cannot be scanned, or if padding would exceed
+/// `max_bytes`.
+pub(crate) fn lay_out_fresh_to_writer<W: std::io::Write + ?Sized>(
+    bytes: &[u8],
+    max_bytes: u64,
+    writer: &mut W,
+) -> std::io::Result<()> {
+    if bytes.len() < MIN_LAID_OUT_BYTES {
+        return writer.write_all(bytes);
+    }
+    let Some(new) = scan(bytes) else {
+        return writer.write_all(bytes);
+    };
+    let projected: usize = new
+        .iter()
+        .map(|seg| {
+            let len = seg.content_end - seg.start;
+            len + gutter_for(len)
+        })
+        .sum();
+    if projected as u64 > max_bytes && bytes.len() as u64 <= max_bytes {
+        return writer.write_all(bytes);
+    }
+    const SPACES: [u8; 4096] = [b' '; 4096];
+    for seg in &new {
+        let content = &bytes[seg.start..seg.content_end];
+        writer.write_all(content)?;
+        let mut remaining = gutter_for(content.len());
+        while remaining > 0 {
+            let chunk = remaining.min(SPACES.len());
+            writer.write_all(&SPACES[..chunk])?;
+            remaining -= chunk;
+        }
+    }
+    Ok(())
+}
+
 /// `compact` (one JSON object, compact) laid out so that segments the previous
 /// file already held keep their offsets. The result parses to the same value
 /// as `compact`.
@@ -299,21 +369,8 @@ fn relayout(bytes: &[u8], new: &[Segment], old: &[Segment]) -> Vec<u8> {
 /// fits, `compact` is returned as it is. A document too small to be worth
 /// padding, or one this scanner cannot cut, is also returned as it is.
 pub fn lay_out(compact: &str, previous: Option<&[u8]>, max_bytes: u64) -> Vec<u8> {
-    let bytes = compact.as_bytes();
-    if bytes.len() < MIN_LAID_OUT_BYTES {
-        return bytes.to_vec();
-    }
-    let Some(new) = scan(bytes) else {
-        return bytes.to_vec();
-    };
-    let out = match previous.and_then(scan).filter(|old| is_usable(old)) {
-        Some(old) => relayout(bytes, &new, &old),
-        None => fresh(bytes, &new),
-    };
-    if out.len() as u64 > max_bytes && bytes.len() as u64 <= max_bytes {
-        return bytes.to_vec();
-    }
-    out
+    let old = previous.and_then(scan_previous);
+    lay_out_with_segments(compact.as_bytes(), old.as_deref(), max_bytes)
 }
 
 #[cfg(test)]

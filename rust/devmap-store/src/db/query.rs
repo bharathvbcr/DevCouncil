@@ -3266,6 +3266,111 @@ impl Store {
         }
         Ok(true)
     }
+
+    /// Count of indexed files in the latest generation from `file_rows`,
+    /// without reading `file_payloads`.
+    pub fn latest_file_count(&self) -> Result<u32> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(0);
+        };
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*)
+               FROM file_rows r
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)",
+            params![gen_id],
+            |row| row.get(0),
+        )?;
+        Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
+    }
+
+    /// Stream snapshot files (`path`, `language`, `engine_json`, non-`File`
+    /// symbols from `payload_nodes`) ordered by `paths.path ASC` without
+    /// decompressing `file_payloads.extraction_json`.
+    ///
+    /// When `path_filter` is `Some(path)`, filters `paths.path = ?2` inside
+    /// SQLite so only matching rows are read. The callback returns `true` to
+    /// continue streaming or `false` to stop early (e.g. once a token budget
+    /// is exhausted).
+    pub fn for_each_latest_snapshot_file<F>(
+        &self,
+        path_filter: Option<&str>,
+        mut cb: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str, &str, &str, Vec<super::StoredSnapshotSymbol>) -> bool,
+    {
+        let conn = lock_conn(&self.conn)?;
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(());
+        };
+        let mut sym_stmt = conn.prepare(
+            "SELECT n.name, n.qualified_name, n.kind, n.is_exported
+               FROM payload_nodes n
+              WHERE n.payload_id = ?1 AND n.kind != 'File'
+              ORDER BY n.ord_in_file ASC",
+        )?;
+        let sql = if path_filter.is_some() {
+            "SELECT p.path, fp.language, fp.engine_json, r.payload_id
+               FROM file_rows r
+               JOIN paths p ON p.id = r.file_id
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                AND p.path = ?2
+              ORDER BY p.path ASC"
+        } else {
+            "SELECT p.path, fp.language, fp.engine_json, r.payload_id
+               FROM file_rows r
+               JOIN paths p ON p.id = r.file_id
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+              ORDER BY p.path ASC"
+        };
+        let mut file_stmt = conn.prepare(sql)?;
+        let mut file_rows = match path_filter {
+            Some(path) => file_stmt.query(params![gen_id, path])?,
+            None => file_stmt.query(params![gen_id])?,
+        };
+        while let Some(row) = file_rows.next()? {
+            let path: String = row.get(0)?;
+            let language: String = row.get(1)?;
+            let engine_json: String = row.get(2)?;
+            let payload_id: i64 = row.get(3)?;
+            let mut symbols = Vec::new();
+            let mut sym_rows = sym_stmt.query(params![payload_id])?;
+            while let Some(sym_row) = sym_rows.next()? {
+                symbols.push(super::StoredSnapshotSymbol {
+                    name: sym_row.get(0)?,
+                    qualified_name: sym_row.get(1)?,
+                    kind: sym_row.get(2)?,
+                    is_exported: sym_row.get::<_, i64>(3)? != 0,
+                });
+            }
+            if !cb(&path, &language, &engine_json, symbols) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sorted distinct non-empty route framework names in the latest
+    /// generation from `payload_routes`, without decoding `extraction_json`.
+    pub fn latest_route_frameworks(&self) -> Result<Vec<String>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT pr.framework
+               FROM file_rows r
+               JOIN payload_routes pr ON pr.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                AND pr.framework != ''
+              ORDER BY pr.framework ASC",
+        )?;
+        let rows = stmt.query_map(params![gen_id], |row| row.get::<_, String>(0))?;
+        rows.collect()
+    }
 }
 
 /// The evidence columns of one dead row, starting at `first` (sites, path, byte).

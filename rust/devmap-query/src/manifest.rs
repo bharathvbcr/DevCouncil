@@ -119,6 +119,498 @@ pub fn generate_manifest_with_edges_and_inventory_cap(
     (lean, json)
 }
 
+/// Precomputed, freshness-independent consumer manifest data built directly
+/// from [`crate::code_graph::StoreFileSummary`], `AnalysisSummary`,
+/// `Option<&GenerationEdges>`, route frameworks, and `RepoInventory` — with
+/// zero `Store::latest_extractions` or `Vec<ResolvedEdge>` allocations.
+///
+/// Built once per `write_consumer_artifacts` run and shared between
+/// `write_guides_if_requested` (before freshness digests) and the final
+/// `repo_map.json` render (after freshness digests).
+pub struct StoreManifestSummary {
+    base_payload: Value,
+    entry_roots_uncapped: Vec<String>,
+    important_files_uncapped: Vec<String>,
+    lean_subsystems: Vec<SubsystemEntry>,
+}
+
+impl StoreManifestSummary {
+    /// Build the freshness-independent manifest summary directly from store
+    /// primitives.
+    pub fn build(
+        file_summary: &crate::code_graph::StoreFileSummary,
+        analysis: &AnalysisSummary,
+        edge_index: Option<&devmap_store::GenerationEdges>,
+        frameworks: &[String],
+        repo_root: Option<&Path>,
+    ) -> Self {
+        let inventory = match repo_root {
+            Some(root) => crate::inventory::scan(root),
+            None => crate::inventory::RepoInventory::unavailable(
+                "no repository root was recorded for this generation, so the \
+                 manifests and lock files that name a package manager or a test \
+                 command were never read",
+            ),
+        };
+
+        let mut languages: BTreeSet<&str> = BTreeSet::new();
+        let mut files: Vec<Value> = Vec::with_capacity(file_summary.files.len());
+        let mut file_langs: BTreeMap<&str, &str> = BTreeMap::new();
+        for entry in &file_summary.files {
+            let lang = entry.reported_language.as_str();
+            if !lang.is_empty() && lang != "unknown" {
+                languages.insert(lang);
+            }
+            file_langs.insert(entry.path.as_str(), lang);
+            files.push(json!({
+                "path": entry.path,
+                "area": file_area(&entry.path),
+                "kind": file_kind(&entry.path, lang),
+                "language": lang,
+            }));
+        }
+        files.sort_by(|left, right| {
+            left["path"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(right["path"].as_str().unwrap_or(""))
+        });
+
+        let (dependents, dependents_total) = build_dependents_from_edges(edge_index);
+
+        let mut ranked: Vec<&_> = analysis
+            .dead_symbols
+            .iter()
+            .filter(|report| !report.is_exempt)
+            .collect();
+        ranked.sort_by(|left, right| {
+            confidence_millis(right.confidence)
+                .cmp(&confidence_millis(left.confidence))
+                .then_with(|| left.file_path.cmp(&right.file_path))
+                .then_with(|| left.symbol_name.cmp(&right.symbol_name))
+        });
+        let dead_symbol_total = ranked.len();
+        let dead_by_confidence_total = confidence_histogram(ranked.iter().copied());
+        let dead_symbol_candidates: Vec<String> = ranked
+            .iter()
+            .take(DEAD_CANDIDATE_CAP)
+            .map(|report| format!("{}::{}", report.file_path, report.symbol_name))
+            .collect();
+        let dead_by_confidence_shown =
+            confidence_histogram(ranked.iter().copied().take(DEAD_CANDIDATE_CAP));
+
+        let file_paths: BTreeSet<&str> = file_summary
+            .files
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        let mut seen_areas: BTreeSet<String> = BTreeSet::new();
+        let mut kept: Vec<CommunitySelection<'_>> = Vec::new();
+        let mut subsystems_dropped_no_area = 0usize;
+        for selection in ranked_communities(&analysis.communities) {
+            if kept.len() >= CONSUMER_SUBSYSTEM_CAP {
+                break;
+            }
+            if selection.area == "." {
+                subsystems_dropped_no_area += 1;
+                continue;
+            }
+            let prefix = format!("{}/", selection.area);
+            let has_indexed_files = file_paths
+                .range(prefix.as_str()..)
+                .next()
+                .is_some_and(|path| path.starts_with(&prefix));
+            if !has_indexed_files {
+                subsystems_dropped_no_area += 1;
+                continue;
+            }
+            if !seen_areas.insert(selection.area.clone()) {
+                continue;
+            }
+            kept.push(selection);
+        }
+
+        let mut lookup_areas: Vec<String> = kept
+            .iter()
+            .map(|selection| selection.area.clone())
+            .collect();
+        lookup_areas
+            .sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+        let AreaCoupling {
+            adjacency,
+            handoffs,
+            unresolved_endpoints,
+        } = area_adjacency_from_edges(&lookup_areas, &file_paths, edge_index);
+
+        let mut neighbors_shown = 0usize;
+        let mut neighbors_total = 0usize;
+        let mut handoff_paths_shown = 0usize;
+        let mut handoff_paths_total = 0usize;
+        let mut role_files_shown = 0usize;
+        let mut role_files_total = 0usize;
+        let lowered_paths: BTreeMap<&str, String> = file_paths
+            .iter()
+            .map(|path| {
+                (
+                    *path,
+                    format!("/{}", path.replace('\\', "/").trim_start_matches('/'))
+                        .to_ascii_lowercase(),
+                )
+            })
+            .collect();
+
+        let subsystems: Vec<Value> = kept
+            .iter()
+            .map(|selection| {
+                let area = &selection.area;
+                let coupled = adjacency.get(area);
+                let total = coupled.map_or(0, BTreeMap::len);
+                let mut ranked_neighbors: Vec<(&String, &usize)> =
+                    coupled.map(|map| map.iter().collect()).unwrap_or_default();
+                ranked_neighbors
+                    .sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
+                let names: Vec<&str> = ranked_neighbors
+                    .iter()
+                    .take(SUBSYSTEM_NEIGHBOR_CAP)
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                neighbors_shown += names.len();
+                neighbors_total += total;
+
+                let crossings = handoffs.get(area);
+                let handoff_total = crossings.map_or(0, BTreeMap::len);
+                let mut ranked_handoffs: Vec<(&(&str, &str), &usize)> = crossings
+                    .map(|map| map.iter().collect())
+                    .unwrap_or_default();
+                ranked_handoffs
+                    .sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
+                let handoff_paths: Vec<String> = ranked_handoffs
+                    .iter()
+                    .take(SUBSYSTEM_HANDOFF_CAP)
+                    .map(|((source, target), _)| format!("{source} -> {target}"))
+                    .collect();
+                handoff_paths_shown += handoff_paths.len();
+                handoff_paths_total += handoff_total;
+
+                let prefix = format!("{area}/");
+                let area_files: Vec<&str> = file_paths
+                    .iter()
+                    .copied()
+                    .filter(|path| path.starts_with(&prefix))
+                    .collect();
+                let (buckets, bucket_counts) = role_buckets(&area_files, &lowered_paths);
+                role_files_shown += buckets.values().map(Vec::len).sum::<usize>();
+                role_files_total += bucket_counts.values().sum::<usize>();
+                json!({
+                    "area": area,
+                    "summary": subsystem_summary_from_langs(area, &area_files, &bucket_counts, &file_langs),
+                    "entry_points": selection.entry_points,
+                    "critical_files": [selection.representative_path],
+                    "neighbors": names,
+                    "handoff_paths": handoff_paths,
+                    "role_files": buckets,
+                    "role_file_counts": bucket_counts,
+                })
+            })
+            .collect();
+
+        let subsystems_total = analysis.communities.len();
+        let important_files_total = file_summary.important_files.len();
+        let entry_root_total = file_summary.entry_roots.len();
+
+        let (graph_degraded, graph_degraded_reason) = match &analysis.status {
+            AnalysisStatus::Ok => (false, String::new()),
+            AnalysisStatus::Partial { reason } => (true, format!("partial: {reason}")),
+            AnalysisStatus::Timeout { reason } => (true, format!("timeout: {reason}")),
+        };
+        let unreachable_unreliable = analysis.dead_clusters.refused_oversized_graph
+            || !matches!(analysis.status, AnalysisStatus::Ok);
+        let unreachable_unavailable = if unreachable_unreliable {
+            serde_json::json!({
+                "unreachable_files": "the component pass could not answer \
+                     reachability for this generation: it refused an oversized \
+                     graph, or call coverage had a hole and one missing edge into \
+                     a component invalidates the whole finding",
+            })
+        } else {
+            serde_json::json!({})
+        };
+
+        let all_unwired = &file_summary.unwired;
+        let unwired_excluded = all_unwired.excluded_coverage_loss;
+        let unwired_excluded_import_blind = all_unwired.excluded_import_blind;
+        let unwired_excluded_not_code = all_unwired.excluded_not_code;
+        let unwired_excluded_not_code_reasons: serde_json::Map<String, Value> = all_unwired
+            .excluded_not_code_reasons
+            .iter()
+            .map(|(reason, count)| (reason.to_string(), json!(count)))
+            .collect();
+        let unwired_excluded_exempt = all_unwired.excluded_exempt;
+        let unwired_excluded_directory_unit = all_unwired.excluded_directory_unit;
+        let unwired_excluded_import_blind_files: Vec<String> = all_unwired
+            .excluded_import_blind_paths
+            .iter()
+            .take(UNWIRED_CANDIDATE_CAP)
+            .cloned()
+            .collect();
+        let unwired_total = all_unwired.paths.len();
+        let unwired_shown: Vec<String> = all_unwired
+            .paths
+            .iter()
+            .take(UNWIRED_CANDIDATE_CAP)
+            .cloned()
+            .collect();
+
+        let import_blind_total = file_summary.import_blind_files.len();
+        let import_blind_files: Vec<String> = file_summary
+            .import_blind_files
+            .iter()
+            .take(UNWIRED_CANDIDATE_CAP)
+            .cloned()
+            .collect();
+        let import_blind_shown = import_blind_files.len();
+        let import_blind_truncated = import_blind_total > import_blind_shown;
+
+        let lean_subsystems: Vec<SubsystemEntry> = ranked_communities(&analysis.communities)
+            .into_iter()
+            .take(SUBSYSTEM_CAP)
+            .map(|selection| SubsystemEntry {
+                name: selection.community.name.clone(),
+                path: selection.representative_path,
+                entry_points: selection.entry_points,
+            })
+            .collect();
+
+        let base_payload = json!({
+            "languages": languages.into_iter().collect::<Vec<_>>(),
+            "frameworks": frameworks,
+            "package_managers": inventory.package_managers,
+            "test_commands": inventory.test_commands,
+            "important_files": [],
+            "files": files,
+            "subsystems": subsystems,
+            "dependents": dependents,
+            "dependents_total": dependents_total,
+            "generated_head": "",
+            "indexed_hash": "",
+            "content_fingerprint": "",
+            "graph_degraded": graph_degraded,
+            "graph_degraded_reason": graph_degraded_reason,
+            "entry_roots": [],
+            "unwired_candidates": unwired_shown,
+            "import_blind_files": import_blind_files,
+            "over_limit_files": analysis.over_limit_files.as_ref().map(|files| json!({
+                "count": files.len(),
+                "files": files,
+            })),
+            "unreachable_files": analysis.dead_clusters.unreachable_files,
+            "dead_symbol_candidates": dead_symbol_candidates,
+            "resolution_rate": analysis.resolution_rate,
+            "liveness_unreachable_unreliable": unreachable_unreliable,
+            "dead_clusters": analysis.dead_clusters.reported_clusters(),
+            "dead_clusters_truncated": analysis.dead_clusters.truncated_clusters,
+            "dead_clusters_incomplete": analysis.dead_clusters.incomplete_reason(),
+            "liveness_meta": {
+                "engine": CONSUMER_MAP_ENGINE,
+                "dead_symbol": {
+                    "shown": dead_symbol_candidates.len(),
+                    "total": dead_symbol_total,
+                    "truncated": dead_symbol_total > dead_symbol_candidates.len(),
+                    "count": dead_symbol_total,
+                    "by_confidence": {
+                        "shown": dead_by_confidence_shown,
+                        "total": dead_by_confidence_total,
+                    },
+                },
+                "entry_roots": {
+                    "shown": 0,
+                    "total": entry_root_total,
+                    "truncated": false,
+                },
+                "subsystems": {
+                    "shown": subsystems.len(),
+                    "total": subsystems_total,
+                    "truncated": subsystems_total > subsystems.len(),
+                    "dropped_no_area": subsystems_dropped_no_area,
+                    "neighbors_shown": neighbors_shown,
+                    "neighbors_total": neighbors_total,
+                    "neighbors_truncated": neighbors_total > neighbors_shown,
+                    "handoff_paths_shown": handoff_paths_shown,
+                    "handoff_paths_total": handoff_paths_total,
+                    "handoff_paths_truncated": handoff_paths_total > handoff_paths_shown,
+                    "role_files_shown": role_files_shown,
+                    "role_files_total": role_files_total,
+                    "role_files_truncated": role_files_total > role_files_shown,
+                    "neighbors_endpoints_unresolved": unresolved_endpoints,
+                },
+                "important_files": {
+                    "shown": 0,
+                    "total": important_files_total,
+                    "truncated": false,
+                },
+                "unwired": {
+                    "shown": unwired_shown.len(),
+                    "total": unwired_total,
+                    "truncated": unwired_total > unwired_shown.len(),
+                    "excluded_coverage_loss": unwired_excluded,
+                    "excluded_import_blind": unwired_excluded_import_blind,
+                    "excluded_import_blind_files": unwired_excluded_import_blind_files,
+                    "excluded_not_code": unwired_excluded_not_code,
+                    "excluded_not_code_reasons": unwired_excluded_not_code_reasons,
+                    "excluded_exempt": unwired_excluded_exempt,
+                    "excluded_directory_unit": unwired_excluded_directory_unit,
+                },
+                "import_blind": {
+                    "shown": import_blind_shown,
+                    "total": import_blind_total,
+                    "truncated": import_blind_truncated,
+                },
+                "unavailable": unreachable_unavailable,
+            },
+            "map_engine": CONSUMER_MAP_ENGINE,
+            "freshness": Value::Null,
+            "meta": {
+                "devmap_rust": {
+                    "neighbors_computed": true,
+                    "handoff_paths_computed": true,
+                    "role_files_computed": true,
+                    "file_kinds_computed": true,
+                    "frameworks_computed": true,
+                    "subsystem_summaries_computed": true,
+                    "package_managers_computed": inventory.computed,
+                    "test_commands_computed": inventory.computed,
+                    "inventory_refused_oversize": inventory.refused_oversize,
+                    "inventory_unreadable": inventory.unreadable,
+                    "inventory_walk_truncated": inventory.walk_truncated,
+                    "inventory_complete": inventory.is_complete(),
+                    "inventory_source": inventory.source,
+                    "inventory_entries_examined": inventory.entries_examined,
+                    "inventory_files_total": inventory.files_total,
+                    "inventory_unreadable_count": inventory.unreadable_count,
+                    "inventory_directories_visited": inventory.directories_visited,
+                    "inventory_unavailable_reason": inventory.unavailable_reason,
+                    "import_blind_files_computed": true,
+                },
+            },
+        });
+
+        Self {
+            base_payload,
+            entry_roots_uncapped: file_summary.entry_roots.clone(),
+            important_files_uncapped: file_summary.important_files.clone(),
+            lean_subsystems,
+        }
+    }
+
+    /// Render the guide-ready manifest JSON value using placeholder freshness
+    /// (zero extra store reads).
+    pub fn render_for_guides(&self) -> Value {
+        let placeholder = FreshnessInfo {
+            head_sha: String::new(),
+            generation_id: 0,
+            pending_count: 0,
+            stamped: StampedFreshness::default(),
+        };
+        let (_lean, payload) = self.build_payload(placeholder, None);
+        payload
+    }
+
+    /// Stamp freshness and optional `inventory_capped_from` onto the
+    /// precomputed manifest and serialize to compact JSON.
+    pub fn render(
+        &self,
+        freshness: FreshnessInfo,
+        inventory_capped_from: Option<usize>,
+    ) -> (Manifest, String) {
+        let (lean, payload) = self.build_payload(freshness, inventory_capped_from);
+        let json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+        (lean, json)
+    }
+
+    fn build_payload(
+        &self,
+        freshness: FreshnessInfo,
+        inventory_capped_from: Option<usize>,
+    ) -> (Manifest, Value) {
+        let mut entry_roots = self.entry_roots_uncapped.clone();
+        entry_roots.truncate(ENTRY_ROOT_CAP);
+        let mut important_files = self.important_files_uncapped.clone();
+        important_files.truncate(IMPORTANT_FILE_CAP);
+        let mut lean = Manifest {
+            subsystems: self.lean_subsystems.clone(),
+            entry_roots,
+            important_files,
+            freshness: freshness.clone(),
+        };
+        let max_json_bytes = Budget::MANIFEST as usize * 4;
+        let mut lean_json = serde_json::to_string_pretty(&lean).unwrap_or_default();
+        while lean_json.len() > max_json_bytes {
+            if lean.subsystems.pop().is_none()
+                && lean.entry_roots.pop().is_none()
+                && lean.important_files.pop().is_none()
+            {
+                break;
+            }
+            lean_json = serde_json::to_string_pretty(&lean).unwrap_or_default();
+        }
+
+        let entry_root_total = self.entry_roots_uncapped.len();
+        let important_files_total = self.important_files_uncapped.len();
+
+        let mut payload = self.base_payload.clone();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("important_files".to_string(), json!(lean.important_files));
+            obj.insert("entry_roots".to_string(), json!(lean.entry_roots));
+            obj.insert(
+                "generated_head".to_string(),
+                json!(freshness.generated_head()),
+            );
+            obj.insert(
+                "indexed_hash".to_string(),
+                json!(freshness.stamped.indexed_hash.clone().unwrap_or_default()),
+            );
+            obj.insert(
+                "content_fingerprint".to_string(),
+                json!(freshness
+                    .stamped
+                    .content_fingerprint
+                    .clone()
+                    .unwrap_or_default()),
+            );
+            obj.insert("freshness".to_string(), json!(freshness));
+        }
+        if let Some(er_meta) = payload
+            .pointer_mut("/liveness_meta/entry_roots")
+            .and_then(Value::as_object_mut)
+        {
+            er_meta.insert("shown".to_string(), json!(lean.entry_roots.len()));
+            er_meta.insert(
+                "truncated".to_string(),
+                json!(entry_root_total > lean.entry_roots.len()),
+            );
+        }
+        if let Some(if_meta) = payload
+            .pointer_mut("/liveness_meta/important_files")
+            .and_then(Value::as_object_mut)
+        {
+            if_meta.insert("shown".to_string(), json!(lean.important_files.len()));
+            if_meta.insert(
+                "truncated".to_string(),
+                json!(important_files_total > lean.important_files.len()),
+            );
+        }
+        if let Some(capped_from) = inventory_capped_from {
+            if let Some(rust_meta) = payload
+                .pointer_mut("/meta/devmap_rust")
+                .and_then(Value::as_object_mut)
+            {
+                rust_meta.insert("inventory_capped_from".to_string(), json!(capped_from));
+            }
+        }
+        (lean, payload)
+    }
+}
+
 /// Whether wiring evidence marks this file as an entry point.
 ///
 /// One owner for the rule. `lean_manifest` truncates its answer to fit a token
@@ -175,7 +667,7 @@ pub(crate) fn entry_root_paths(extractions: &[Extraction]) -> Vec<String> {
 /// repository *is*. The four named manifests answer "what is this project and
 /// how is it built"; the plan glob is unbounded and answers something narrower,
 /// so the named ones rank first and the glob fills what is left.
-fn important_file_rank(path: &str) -> Option<u8> {
+pub(crate) fn important_file_rank(path: &str) -> Option<u8> {
     match path {
         "README.md" | "Cargo.toml" | "package.json" | "pyproject.toml" => Some(0),
         _ if path.ends_with("PLAN.md") => Some(1),
@@ -1248,6 +1740,47 @@ fn file_kind(path: &str, language: &str) -> &'static str {
 /// Deterministic by construction (R4): the inputs are sorted maps and a slice
 /// in the map's own file order, and the language tally is resolved by count
 /// then by name so a tie cannot be broken by hash order.
+fn subsystem_summary_from_langs(
+    area: &str,
+    area_files: &[&str],
+    role_counts: &BTreeMap<&'static str, usize>,
+    file_langs: &BTreeMap<&str, &str>,
+) -> String {
+    let file_count = area_files.len();
+    let mut by_language: BTreeMap<&str, usize> = BTreeMap::new();
+    for path in area_files {
+        if let Some(&lang) = file_langs.get(path) {
+            if !lang.is_empty() && lang != "unknown" {
+                *by_language.entry(lang).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut ranked: Vec<(&&str, &usize)> = by_language.iter().collect();
+    ranked.sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
+
+    let mut summary = format!(
+        "{area}: {file_count} file{}",
+        if file_count == 1 { "" } else { "s" }
+    );
+    match ranked.len() {
+        0 => {}
+        1 => summary.push_str(&format!(", {}", ranked[0].0)),
+        _ => {
+            let named: Vec<&str> = ranked.iter().take(3).map(|(name, _)| **name).collect();
+            summary.push_str(&format!(", mostly {}", named.join(", ")));
+        }
+    }
+    let roles: Vec<String> = role_counts
+        .iter()
+        .filter(|(role, count)| **role != "other" && **count > 0)
+        .map(|(role, count)| format!("{count} {role}"))
+        .collect();
+    if !roles.is_empty() {
+        summary.push_str(&format!(" ({})", roles.join(", ")));
+    }
+    summary
+}
+
 fn subsystem_summary(
     area: &str,
     area_files: &[&str],
@@ -1478,6 +2011,79 @@ pub(crate) fn is_area_coupling(kind: EdgeKind) -> bool {
 /// before it was a literal.
 /// Returns the adjacency, the directed file-pair handoffs, and the number of
 /// coupling edges whose endpoint could not be placed in any area.
+fn area_adjacency_from_edges<'edges>(
+    lookup_areas: &[String],
+    file_paths: &BTreeSet<&str>,
+    edge_index: Option<&'edges devmap_store::GenerationEdges>,
+) -> AreaCoupling<'edges> {
+    let Some(edge_index) = edge_index else {
+        return AreaCoupling {
+            adjacency: BTreeMap::new(),
+            handoffs: BTreeMap::new(),
+            unresolved_endpoints: 0,
+        };
+    };
+    let mut member_file: BTreeMap<&'edges str, &'edges str> = BTreeMap::new();
+    for eid in 0..edge_index.len() as u32 {
+        if edge_index.kind(eid) == EdgeKind::MemberOf {
+            let src = edge_index.source_file(eid);
+            let dst = edge_index.target_file(eid);
+            if !file_paths.contains(dst) && file_paths.contains(src) {
+                member_file.entry(dst).or_insert(src);
+            }
+        }
+    }
+    let mut area_of: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut adjacency: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let mut handoffs: BTreeMap<String, BTreeMap<(&'edges str, &'edges str), usize>> =
+        BTreeMap::new();
+    let mut unresolved = 0usize;
+    for eid in 0..edge_index.len() as u32 {
+        if !is_area_coupling(edge_index.kind(eid)) {
+            continue;
+        }
+        if crate::code_graph::confidence_label(edge_index.confidence(eid)) != "extracted" {
+            continue;
+        }
+        let src = edge_index.source_file(eid);
+        let dst = edge_index.target_file(eid);
+        if src == dst {
+            continue;
+        }
+        let (Some(from), Some(to)) = (
+            endpoint_area(src, lookup_areas, file_paths, &member_file, &mut area_of),
+            endpoint_area(dst, lookup_areas, file_paths, &member_file, &mut area_of),
+        ) else {
+            unresolved += 1;
+            continue;
+        };
+        if from == to {
+            continue;
+        }
+        if let (Some(source), Some(target)) = (
+            endpoint_file(src, file_paths, &member_file),
+            endpoint_file(dst, file_paths, &member_file),
+        ) {
+            *handoffs
+                .entry(from.clone())
+                .or_default()
+                .entry((source, target))
+                .or_default() += 1;
+        }
+        *adjacency
+            .entry(from.clone())
+            .or_default()
+            .entry(to.clone())
+            .or_default() += 1;
+        *adjacency.entry(to).or_default().entry(from).or_default() += 1;
+    }
+    AreaCoupling {
+        adjacency,
+        handoffs,
+        unresolved_endpoints: unresolved,
+    }
+}
+
 fn area_adjacency<'edges>(
     lookup_areas: &[String],
     file_paths: &BTreeSet<&str>,
@@ -1636,6 +2242,40 @@ fn resolved_area(path: &str, lookup_areas: &[String]) -> String {
         }
     }
     file_area(path)
+}
+
+fn build_dependents_from_edges(
+    edge_index: Option<&devmap_store::GenerationEdges>,
+) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, usize>) {
+    let mut importers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    if let Some(edge_index) = edge_index {
+        for eid in 0..edge_index.len() as u32 {
+            if edge_index.kind(eid) != EdgeKind::Imports {
+                continue;
+            }
+            let src = edge_index.source_file(eid);
+            let dst = edge_index.target_file(eid);
+            if src == dst {
+                continue;
+            }
+            importers.entry(dst).or_default().insert(src);
+        }
+    }
+    let mut dependents = BTreeMap::new();
+    let mut totals = BTreeMap::new();
+    for (target, sources) in importers {
+        let total = sources.len();
+        let listed: Vec<String> = sources
+            .into_iter()
+            .take(DEPENDENTS_CAP)
+            .map(str::to_string)
+            .collect();
+        if total > listed.len() {
+            totals.insert(target.to_string(), total);
+        }
+        dependents.insert(target.to_string(), listed);
+    }
+    (dependents, totals)
 }
 
 fn build_dependents(
@@ -2352,6 +2992,76 @@ mod tests {
         assert_eq!(
             json_a, json_b,
             "consumer manifest must be byte-identical regardless of community input order"
+        );
+    }
+
+    #[test]
+    fn store_manifest_matches_extraction_manifest_across_languages() {
+        let extractions = vec![
+            extract_file(
+                "api/routes.py",
+                "from core.service import handle\n\n@app.get(\"/items\")\ndef list_items():\n    return handle()\n",
+            ),
+            extract_file(
+                "core/service.py",
+                "def handle():\n    return 1\n\ndef unused_helper():\n    return 2\n",
+            ),
+            extract_file(
+                "src/main.rs",
+                "fn main() { run(); }\nfn run() {}\n",
+            ),
+            extract_file(
+                "web/app.ts",
+                "import { helper } from './util';\nexport function start() { return helper(); }\n",
+            ),
+            extract_file(
+                "web/util.ts",
+                "export function helper() { return 1; }\n",
+            ),
+            extract_file(
+                "tests/test_service.py",
+                "from core.service import handle\ndef test_handle():\n    assert handle() == 1\n",
+            ),
+        ];
+
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+
+        let store = devmap_store::Store::open_in_memory().unwrap();
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .unwrap();
+
+        let fresh = freshness();
+        let (_, legacy_json) = generate_manifest_with_edges_and_inventory_cap(
+            &extractions,
+            &analysis,
+            fresh.clone(),
+            &resolution.edges,
+            None,
+            Some(500),
+        );
+
+        let edge_index = store.generation_edges().unwrap();
+        let file_summary =
+            crate::code_graph::compute_store_file_summary(&store, edge_index.as_deref()).unwrap();
+        let frameworks = store.latest_route_frameworks().unwrap();
+        let summary = StoreManifestSummary::build(
+            &file_summary,
+            &analysis,
+            edge_index.as_deref(),
+            &frameworks,
+            None,
+        );
+        let (_, store_json) = summary.render(fresh, Some(500));
+
+        let legacy_val: Value = serde_json::from_str(&legacy_json).unwrap();
+        let store_val: Value = serde_json::from_str(&store_json).unwrap();
+        assert_eq!(
+            store_val, legacy_val,
+            "StoreManifestSummary output must match legacy Extraction-based manifest"
         );
     }
 }
