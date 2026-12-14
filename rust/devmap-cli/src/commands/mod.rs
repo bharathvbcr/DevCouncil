@@ -4,9 +4,11 @@
 use crate::cli::{Cli, Commands};
 use crate::reporter::ProgressReporter;
 
+pub(crate) mod access;
 pub(crate) mod affected;
 pub(crate) mod agents;
 pub(crate) mod api_impact;
+pub(crate) mod arch_check;
 pub(crate) mod architecture;
 pub(crate) mod ask;
 pub(crate) mod ast;
@@ -55,12 +57,14 @@ pub(crate) mod session_report;
 pub(crate) mod shape_check;
 pub(crate) mod skeleton;
 pub(crate) mod skills;
+pub(crate) mod slice_pr;
 pub(crate) mod snapshots;
 pub(crate) mod status;
 pub(crate) mod suspects;
 pub(crate) mod trace;
 pub(crate) mod version;
 pub(crate) mod workspace;
+pub(crate) mod writers;
 
 /// Resolve the MCP tool name for a CLI query tag, falling back to `devmap_<tag>`
 /// for CLI-only query commands that have no MCP twin.
@@ -118,11 +122,15 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Suspects(args) => suspects::run(cli, args),
         Commands::Blast(args) => blast::run(cli, args),
         Commands::DiffCheck(args) => diff_check::run(cli, args),
+        Commands::SlicePr(args) => slice_pr::run(cli, args),
         Commands::Explore(args) => explore::run(cli, args),
         Commands::Literals(args) => literals::run(cli, args),
         Commands::DocDrift(args) => doc_drift::run(cli, args),
+        Commands::ArchCheck(args) => arch_check::run(cli, args),
         Commands::Affected(args) => affected::run(cli, args),
         Commands::Preview(args) => preview::run(cli, args),
+        Commands::Access(args) => access::run(cli, args),
+        Commands::Writers(args) => writers::run(cli, args),
         Commands::Workspace(args) => workspace::run(cli, args),
         Commands::Federate(args) => federate::run(cli, args),
         Commands::Savings(args) => savings::run(cli, args),

@@ -18,9 +18,6 @@ import (
 )
 
 const (
-	// AutoFixIntentSchema is the canonical wire schema shared with Waylode Labs
-	// and the unified Go relay queue.
-	AutoFixIntentSchema = "devcouncil.pr_gate.autofix_intent/v1"
 	// DefaultAutoFixIntentsPath is the HMAC-authenticated relay endpoint that
 	// accepts signed PR Gate auto-fix intents.
 	DefaultAutoFixIntentsPath = "/v1/autofix/intents"
@@ -28,36 +25,9 @@ const (
 	MaxAutoFixIntentFindings = 50
 )
 
-// AutoFixFinding is a bounded, scrubbed finding carried inside an AutoFixIntent.
-type AutoFixFinding struct {
-	Path       string `json:"path"`
-	Line       int    `json:"line"`
-	GapType    string `json:"gap_type"`
-	Severity   string `json:"severity"`
-	Blocking   bool   `json:"blocking"`
-	HardSafety bool   `json:"hard_safety"`
-	Message    string `json:"message"`
-}
-
-// AutoFixIntent is the structured payload pushed to the unified relay queue on
-// failing, non-degraded PR Gate runs. It matches Waylode Labs'
-// `PrGateAutoFixIntent` wire contract field-for-field.
-type AutoFixIntent struct {
-	Schema            string           `json:"schema"`
-	Owner             string           `json:"owner"`
-	Repo              string           `json:"repo"`
-	PullNumber        int              `json:"pull_number"`
-	BaseSHA           string           `json:"base_sha"`
-	HeadSHA           string           `json:"head_sha"`
-	HeadRef           string           `json:"head_ref"`
-	IsCrossRepository bool             `json:"is_cross_repository"`
-	CheckRunName      string           `json:"check_run_name"`
-	Conclusion        string           `json:"conclusion"`
-	BlockingFindings  int              `json:"blocking_findings"`
-	DegradedCount     int              `json:"degraded_count"`
-	Findings          []AutoFixFinding `json:"findings"`
-	GeneratedAt       string           `json:"generated_at"`
-}
+// AutoFixFinding aliases AutoFixFindingSummary for callers referencing the
+// unified relay queue finding schema.
+type AutoFixFinding = AutoFixFindingSummary
 
 // IntentPublisher publishes scrubbed PR Gate auto-fix intents to the unified
 // relay queue. Failures are non-fatal so GitHub Check Runs always complete.
@@ -132,7 +102,12 @@ func (p *RelayIntentPublisher) PublishIntent(ctx context.Context, intent AutoFix
 
 	client := p.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+		client = &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
@@ -147,36 +122,17 @@ func (p *RelayIntentPublisher) PublishIntent(ctx context.Context, intent AutoFix
 	return nil
 }
 
-// isCrossRepositoryPR reports whether the pull request head comes from a fork.
-func isCrossRepositoryPR(ev PullRequestEvent) bool {
-	headRepo := ev.PullRequest.Head.Repo
-	if headRepo == nil {
-		return false
-	}
-	if headRepo.ID != 0 && ev.Repository.ID != 0 {
-		return headRepo.ID != ev.Repository.ID
-	}
-	headFull := strings.TrimSpace(headRepo.FullName)
-	baseFull := strings.TrimSpace(ev.Repository.FullName)
-	if headFull != "" && baseFull != "" {
-		return !strings.EqualFold(headFull, baseFull)
-	}
-	return false
-}
-
 // BuildScrubbedAutoFixIntent constructs an AutoFixIntent from a failing,
 // non-degraded PR Gate report and scrubs all finding messages fail-closed
 // through scrubber (or the pure-Go fallback scrubber when scrubber is nil).
 func BuildScrubbedAutoFixIntent(
 	ctx context.Context,
-	ev PullRequestEvent,
-	owner, repoName string,
-	prNum int,
+	job prGateJob,
 	report prgate.Report,
 	scrubber *redact.Scrubber,
 	now time.Time,
 ) (AutoFixIntent, error) {
-	findings := make([]AutoFixFinding, 0, min(len(report.Findings), MaxAutoFixIntentFindings))
+	findings := make([]AutoFixFindingSummary, 0, min(len(report.Findings), MaxAutoFixIntentFindings))
 	for _, f := range report.Findings {
 		if len(findings) >= MaxAutoFixIntentFindings {
 			break
@@ -199,7 +155,7 @@ func BuildScrubbedAutoFixIntent(
 		if line < 0 {
 			line = 0
 		}
-		findings = append(findings, AutoFixFinding{
+		findings = append(findings, AutoFixFindingSummary{
 			Path:       path,
 			Line:       line,
 			GapType:    sanitizeCode(f.GapType),
@@ -212,13 +168,13 @@ func BuildScrubbedAutoFixIntent(
 
 	intent := AutoFixIntent{
 		Schema:            AutoFixIntentSchema,
-		Owner:             owner,
-		Repo:              repoName,
-		PullNumber:        prNum,
-		BaseSHA:           ev.PullRequest.Base.SHA,
-		HeadSHA:           ev.PullRequest.Head.SHA,
-		HeadRef:           strings.TrimSpace(ev.PullRequest.Head.Ref),
-		IsCrossRepository: isCrossRepositoryPR(ev),
+		Owner:             job.owner,
+		Repo:              job.repoName,
+		PullNumber:        job.pullNumber,
+		BaseSHA:           job.baseSHA,
+		HeadSHA:           job.headSHA,
+		HeadRef:           strings.TrimSpace(job.headRef),
+		IsCrossRepository: job.crossRepository,
 		CheckRunName:      CheckRunName,
 		Conclusion:        "failure",
 		BlockingFindings:  report.Summary.BlockingFindings,
