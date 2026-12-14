@@ -20,13 +20,14 @@ pub use args::{
 pub use schemas::{
     budget_prop, confidence_prop, confidence_prop_defaulting, depth_prop, fan_out_budget_prop,
     rung_prop, scope_kinds_prop, scope_languages_prop, scope_paths_prop,
-    shared_tool_description_and_schema, singular_filter_prop, tool_description, tool_input_schema,
+    shared_tool_description_and_schema, singular_filter_prop, singular_kind_prop, tool_description,
+    tool_input_schema,
 };
 pub use status::{
     analysis_degraded_clause, budget_degraded_clause, build_status_payload, coverage_gaps_json,
-    empty_coverage_gaps_json, freshness_degraded_reason, head_degraded_clause, index_is_fresh,
-    source_delta_json, status_output_schema, store_degraded_reason, unavailable_status_payload,
-    STATUS_KEYS,
+    coverage_gaps_json_with_summary, empty_coverage_gaps_json, freshness_degraded_reason,
+    head_degraded_clause, index_is_fresh, source_delta_json, status_output_schema,
+    store_degraded_reason, unavailable_status_payload, STATUS_KEYS,
 };
 
 /// The 12 `devmap_*` tools shared between `devmap-serve` and Waylode, paired
@@ -58,19 +59,19 @@ pub const SHARED_TOOL_NAMES: &[&str] = &{
 };
 
 /// Default token budget for single-budget tools.
-pub const DEFAULT_BUDGET: u32 = 2_000;
+pub const DEFAULT_BUDGET: u32 = devmap_query::params::DEFAULT_TOKEN_BUDGET;
 /// Default token budget for `devmap_explore`.
 pub const EXPLORE_DEFAULT_BUDGET: u32 = devmap_query::Budget::EXPLORE;
 /// Maximum token budget accepted across all `devmap_*` tools.
-pub const MAX_TOKEN_BUDGET: u32 = devmap_query::MAX_TOKEN_BUDGET;
+pub const MAX_TOKEN_BUDGET: u32 = devmap_query::params::MAX_TOKEN_BUDGET;
 /// Default traversal depth for graph walks.
-pub const DEFAULT_DEPTH: usize = 3;
+pub const DEFAULT_DEPTH: usize = devmap_query::params::DEFAULT_WALK_DEPTH;
 /// Maximum traversal depth accepted across graph walks.
-pub const MAX_TRAVERSAL_DEPTH: usize = devmap_query::MAX_TRAVERSAL_DEPTH;
+pub const MAX_TRAVERSAL_DEPTH: usize = devmap_query::params::MAX_TRAVERSAL_DEPTH;
 /// Default definition limit for `devmap_explore`.
-pub const DEFAULT_EXPLORE_LIMIT: usize = 20;
+pub const DEFAULT_EXPLORE_LIMIT: usize = devmap_query::params::DEFAULT_EXPLORE_LIMIT as usize;
 /// Maximum definition limit accepted by `devmap_explore`.
-pub const MAX_EXPLORE_LIMIT: usize = 100;
+pub const MAX_EXPLORE_LIMIT: usize = devmap_query::params::MAX_EXPLORE_LIMIT as usize;
 /// Maximum length (in characters) of general path/symbol/query arguments.
 pub const MAX_ARG_CHARS: usize = 4_096;
 /// Maximum length (in characters) of language/kind filter arguments.
@@ -90,7 +91,7 @@ pub const MAX_SCOPE_LANGUAGES: usize = devmap_query::MAX_SCOPE_LANGUAGES;
 /// Maximum number of symbol kinds accepted by name queries.
 pub const MAX_SCOPE_KINDS: usize = devmap_query::MAX_SCOPE_KINDS;
 /// Default `min_confidence` for `devmap_ask` and `devmap_ask_evidence`.
-pub const ASK_DEFAULT_MIN_CONFIDENCE: f32 = devmap_query::ASK_DEFAULT_MIN_CONFIDENCE;
+pub const ASK_DEFAULT_MIN_CONFIDENCE: f32 = devmap_query::params::ASK_DEFAULT_MIN_CONFIDENCE;
 /// Default `min_confidence` for `devmap_preview`.
 pub const PREVIEW_CALLER_MIN_CONFIDENCE: f32 = devmap_query::PREVIEW_CALLER_MIN_CONFIDENCE;
 /// Allowed clone kinds for `devmap_clones.kind`.
@@ -131,20 +132,27 @@ mod tests {
 
     #[test]
     fn shared_tool_defaults_and_special_fields_match_contract() {
+        let status = tool_input_schema("devmap_status").unwrap();
+        assert_eq!(status["properties"]["summary"]["default"], json!(false));
+
         let trace = tool_input_schema("devmap_trace").unwrap();
         assert_eq!(trace["required"], json!(["from"]));
         assert!(trace["properties"]["to"].is_object());
         assert!(trace["properties"]["min_rung"].is_object());
-        assert!(trace["properties"].get("min_confidence").is_none());
+        assert!(trace["properties"]["min_confidence"].is_object());
 
         let impact = tool_input_schema("devmap_impact").unwrap();
         assert_eq!(impact["required"], json!(["target"]));
         assert_eq!(impact["properties"]["layers"]["default"], json!(false));
         assert!(impact["properties"]["min_rung"].is_object());
-        assert!(impact["properties"].get("min_confidence").is_none());
+        assert!(impact["properties"]["min_confidence"].is_object());
 
         let search = tool_input_schema("devmap_search").unwrap();
         assert_eq!(search["properties"]["semantic"]["default"], json!(false));
+        assert_eq!(
+            search["properties"]["kind"]["enum"],
+            json!(devmap_query::params::SYMBOL_KIND_LABELS)
+        );
 
         let clones = tool_input_schema("devmap_clones").unwrap();
         assert_eq!(
@@ -168,6 +176,15 @@ mod tests {
             ask_evidence["properties"]["min_confidence"]["default"],
             json!(ASK_DEFAULT_MIN_CONFIDENCE)
         );
+        assert!(ask_evidence["properties"]["min_rung"].is_object());
+        assert!(ask_evidence["properties"]["path"].is_object());
+        assert!(ask_evidence["properties"]["language"].is_object());
+
+        let explore = tool_input_schema("devmap_explore").unwrap();
+        assert!(explore["properties"]["min_rung"].is_object());
+
+        let affected = tool_input_schema("devmap_affected_tests").unwrap();
+        assert!(affected["properties"]["min_rung"].is_object());
     }
 
     #[test]
@@ -179,15 +196,15 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_status_payload_contains_all_15_upstream_keys() {
+    fn unavailable_status_payload_contains_all_canonical_keys() {
         let payload = unavailable_status_payload("no index");
         let obj = payload.as_object().expect("status object");
         assert_eq!(obj.len(), STATUS_KEYS.len());
-        assert_eq!(STATUS_KEYS.len(), 15);
         for key in STATUS_KEYS {
             assert!(obj.contains_key(*key), "missing key {key}");
         }
         assert_eq!(payload["is_fresh"], false);
+        assert_eq!(payload["query_ready"], false);
         assert_eq!(payload["degraded_reason"], "no index");
     }
 }

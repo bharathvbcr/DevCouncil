@@ -231,16 +231,73 @@ establish — run `devmap build`, or restart the daemon once the store accepts w
     }
 }
 
+/// Static identity of a running daemon, reported in [`IpcCommand::Handshake`]
+/// so CLI clients can verify binary, schema, and store ownership before routing
+/// queries over the socket.
+#[derive(Debug, Default, Clone)]
+pub struct ServeIdentity {
+    pub build_id: Option<String>,
+    pub store_path: Option<std::path::PathBuf>,
+    pub(crate) started_executable: crate::binary_identity::ExecutableIdentity,
+}
+
 /// The daemon-side state an IPC handler has to see.
 ///
 /// One object rather than a parameter per fact. Both members answer questions
 /// the store cannot: how long since a consumer asked for anything, and what this
 /// daemon knows it failed to write down. A handler given only the store answers
 /// both wrongly — the second one silently.
-#[derive(Default)]
 pub struct ServeState {
     pub activity: Activity,
     pub unapplied: UnappliedEdits,
+    pub identity: ServeIdentity,
+    /// Canonical repository root owned by a running `devmap serve` daemon.
+    /// When present, `IpcCommand::FederateImpact` is answered from this root's
+    /// workspace registry over the local Unix socket.
+    pub owner_root: Option<std::path::PathBuf>,
+    /// In-memory background cache sync coordinator state and ephemeral credentials.
+    pub cache_sync: Arc<crate::cache_sync::CacheSyncState>,
+    retire_requested: std::sync::atomic::AtomicBool,
+    retire_notify: Arc<tokio::sync::Notify>,
+}
+
+impl Default for ServeState {
+    fn default() -> Self {
+        Self {
+            activity: Activity::default(),
+            unapplied: UnappliedEdits::default(),
+            identity: ServeIdentity::default(),
+            owner_root: None,
+            cache_sync: Arc::new(crate::cache_sync::CacheSyncState::default()),
+            retire_requested: std::sync::atomic::AtomicBool::new(false),
+            retire_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+impl ServeState {
+    pub fn with_identity(identity: ServeIdentity, retire_notify: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            activity: Activity::default(),
+            unapplied: UnappliedEdits::default(),
+            identity,
+            owner_root: None,
+            cache_sync: Arc::new(crate::cache_sync::CacheSyncState::default()),
+            retire_requested: std::sync::atomic::AtomicBool::new(false),
+            retire_notify,
+        }
+    }
+
+    pub fn request_retire(&self) {
+        self.retire_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.retire_notify.notify_one();
+    }
+
+    pub fn is_retire_requested(&self) -> bool {
+        self.retire_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 fn default_true() -> bool {
@@ -252,11 +309,11 @@ fn default_workspace_rows() -> u32 {
 }
 
 fn default_budget() -> u32 {
-    2_000
+    devmap_query::params::DEFAULT_TOKEN_BUDGET
 }
 
 fn default_depth() -> usize {
-    3
+    devmap_query::params::DEFAULT_WALK_DEPTH
 }
 
 /// Walk depth for the two git-joined directions.
@@ -393,16 +450,106 @@ fn indexed_head_of(graph: &dc_regress_store::StoreGraph<'_>) -> anyhow::Result<S
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(try_from = "StrictRequestMap")]
 pub struct IpcRequest {
     pub version: u32,
-    #[serde(flatten)]
     pub command: IpcCommand,
+}
+
+/// The wire shape `IpcRequest` is read through once `cmd` has been checked.
+#[derive(Deserialize)]
+struct WireRequest {
+    version: u32,
+    #[serde(flatten)]
+    command: IpcCommand,
+}
+
+/// The request's top-level object, read with duplicate keys refused.
+///
+/// A plain `Map` keeps the last of two equal keys, which would let
+/// `"budget":10,"budget":999999` pass validation on one value and dispatch on
+/// another; the derived struct visitor refused that as a duplicate field, and
+/// this keeps the refusal. Every command field is a scalar or a list of
+/// strings, so the top level is the only place a key can repeat.
+pub struct StrictRequestMap(serde_json::Map<String, Value>);
+
+impl<'de> Deserialize<'de> for StrictRequestMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StrictRequestMap;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a request object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut map = serde_json::Map::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if map.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format_args!(
+                            "duplicate field `{key}`"
+                        )));
+                    }
+                    let value: Value = access.next_value()?;
+                    map.insert(key, value);
+                }
+                Ok(StrictRequestMap(map))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+/// A command is named, never numbered. serde's tag matcher also accepts a
+/// variant *index*, so `{"cmd":1}` would silently select whichever variant is
+/// declared second (today `status`) — a guess, and one that moves whenever a
+/// variant is inserted above it. Anything but a string tag is refused here,
+/// before the derived matcher can read it as an index.
+impl TryFrom<StrictRequestMap> for IpcRequest {
+    type Error = String;
+
+    fn try_from(StrictRequestMap(map): StrictRequestMap) -> Result<Self, Self::Error> {
+        match map.get("cmd") {
+            None | Some(Value::String(_)) => {}
+            Some(other) => {
+                return Err(format!(
+                    "`cmd` must be a command name (a string), got {other}"
+                ))
+            }
+        }
+        let wire: WireRequest =
+            serde_json::from_value(Value::Object(map)).map_err(|error| error.to_string())?;
+        Ok(Self {
+            version: wire.version,
+            command: wire.command,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
-    Status,
+    /// Fast liveness and binary/schema/store identity check for CLI socket
+    /// routing. Answered directly without touching SQLite; triggers immediate
+    /// graceful daemon retirement when a binary or build mismatch is detected.
+    Handshake {
+        #[serde(default)]
+        client_build_id: Option<String>,
+        #[serde(default)]
+        client_binary_version: Option<String>,
+        #[serde(default)]
+        client_schema_version: Option<i32>,
+    },
+    Status {
+        /// Omit per-bucket `paths` arrays in `coverage_gaps`, keeping only
+        /// counts (`total`, `shown: 0`, `truncated`).
+        #[serde(default)]
+        summary: bool,
+    },
     Search {
         query: String,
         #[serde(default = "default_budget")]
@@ -432,9 +579,14 @@ pub enum IpcCommand {
         query: String,
         #[serde(default = "default_budget")]
         budget: u32,
-        /// Minimum call-edge confidence. Defaults to the deterministic rung.
-        #[serde(default = "default_ask_confidence")]
-        min_confidence: f32,
+        /// Minimum call-edge confidence. Defaults to the deterministic rung
+        /// (`ASK_DEFAULT_MIN_CONFIDENCE`) when neither `min_confidence` nor
+        /// `min_rung` is given.
+        #[serde(default)]
+        min_confidence: Option<f32>,
+        /// Optional named rung floor on the resolution ladder.
+        #[serde(default)]
+        min_rung: Option<String>,
         /// Path prefixes to rank within; see `scope_of`.
         #[serde(default)]
         paths: Vec<String>,
@@ -449,8 +601,10 @@ pub enum IpcCommand {
         query: String,
         #[serde(default = "default_budget")]
         budget: u32,
-        #[serde(default = "default_ask_confidence")]
-        min_confidence: f32,
+        #[serde(default)]
+        min_confidence: Option<f32>,
+        #[serde(default)]
+        min_rung: Option<String>,
         #[serde(default)]
         paths: Vec<String>,
         #[serde(default)]
@@ -479,6 +633,8 @@ pub enum IpcCommand {
         budget: u32,
         #[serde(default = "default_depth")]
         depth: usize,
+        #[serde(default)]
+        min_confidence: f32,
         /// See `Deps::min_rung`. `impact` and `trace` took no threshold at all
         /// before this, so the two queries a refactor actually runs were the
         /// two that could not be narrowed.
@@ -501,6 +657,8 @@ pub enum IpcCommand {
         budget: u32,
         #[serde(default = "default_depth")]
         depth: usize,
+        #[serde(default)]
+        min_confidence: f32,
         /// See `Deps::min_rung`.
         #[serde(default)]
         min_rung: Option<String>,
@@ -553,6 +711,8 @@ pub enum IpcCommand {
         depth: usize,
         #[serde(default)]
         min_confidence: f32,
+        #[serde(default)]
+        min_rung: Option<String>,
         /// Path prefixes, applied to the definition search before it is cut.
         #[serde(default)]
         paths: Vec<String>,
@@ -602,6 +762,8 @@ pub enum IpcCommand {
         depth: usize,
         #[serde(default)]
         min_confidence: f32,
+        #[serde(default)]
+        min_rung: Option<String>,
     },
     /// Which commits since `since` could have caused a symptom.
     ///
@@ -706,6 +868,21 @@ pub enum IpcCommand {
         /// symbol from it. Absent for every group.
         #[serde(default)]
         path: Option<String>,
+    },
+    /// Ephemeral credential handoff from Waylode's AccountService over the
+    /// local domain socket. Secrets are held strictly in memory inside
+    /// `RedactedSecret` wrappers and never touch disk, logs, or argv.
+    CacheSyncConfig {
+        relay_url: String,
+        relay_token: crate::cache_sync::RedactedSecret,
+        encryption_key: crate::cache_sync::RedactedSecret,
+        scope: String,
+        #[serde(default)]
+        space_id: Option<String>,
+        #[serde(default)]
+        crypto_preview: bool,
+        #[serde(default)]
+        pull_on_attach: bool,
     },
 }
 
@@ -817,10 +994,14 @@ fn parsed_min_rung(min_rung: &Option<String>) -> Option<devmap_query::Rung> {
 /// parameter and forgets the validation is one edit, not two.
 fn request_min_rung(command: &IpcCommand) -> Option<&str> {
     match command {
-        IpcCommand::Deps { min_rung, .. }
+        IpcCommand::Ask { min_rung, .. }
+        | IpcCommand::AskEvidence { min_rung, .. }
+        | IpcCommand::Deps { min_rung, .. }
         | IpcCommand::Impact { min_rung, .. }
         | IpcCommand::Trace { min_rung, .. }
-        | IpcCommand::Neighbors { min_rung, .. } => min_rung.as_deref(),
+        | IpcCommand::Neighbors { min_rung, .. }
+        | IpcCommand::Explore { min_rung, .. }
+        | IpcCommand::Affected { min_rung, .. } => min_rung.as_deref(),
         _ => None,
     }
 }
@@ -922,7 +1103,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
     }
 
     let (text, budget, depth, min_confidence) = match &request.command {
-        IpcCommand::Status => return Ok(()),
+        IpcCommand::Handshake { .. } | IpcCommand::Status { .. } => return Ok(()),
         // The two git-joined directions take a revision or a location rather
         // than a graph query, and carry no token budget or confidence floor.
         // They are checked here and returned, rather than being given a
@@ -1000,6 +1181,25 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             check_workspace_rows(*limit)?;
             return Ok(());
         }
+        IpcCommand::CacheSyncConfig {
+            relay_url,
+            relay_token,
+            encryption_key,
+            scope,
+            space_id,
+            crypto_preview,
+            ..
+        } => {
+            crate::cache_sync::CacheSyncCredentials::validated(
+                relay_url,
+                relay_token.as_str(),
+                encryption_key.as_str(),
+                scope,
+                space_id.as_deref(),
+                *crypto_preview,
+            )?;
+            return Ok(());
+        }
         IpcCommand::Cypher { query, limit } => {
             if query.len() > MAX_QUERY_BYTES {
                 return Err(format!("cypher query exceeds {MAX_QUERY_BYTES} bytes"));
@@ -1027,7 +1227,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             budget,
             min_confidence,
             ..
-        } => (query.as_str(), *budget, 1, Some(*min_confidence)),
+        } => (query.as_str(), *budget, 1, *min_confidence),
         IpcCommand::Deps {
             target,
             budget,
@@ -1038,13 +1238,15 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             target,
             budget,
             depth,
+            min_confidence,
             ..
-        } => (target.as_str(), *budget, *depth, None),
+        } => (target.as_str(), *budget, *depth, Some(*min_confidence)),
         IpcCommand::Trace {
             from,
             to,
             budget,
             depth,
+            min_confidence,
             ..
         } => {
             if to
@@ -1053,7 +1255,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             {
                 return Err(format!("trace destination exceeds {MAX_QUERY_BYTES} bytes"));
             }
-            (from.as_str(), *budget, *depth, None)
+            (from.as_str(), *budget, *depth, Some(*min_confidence))
         }
         IpcCommand::Neighbors {
             targets,
@@ -1139,6 +1341,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             budget,
             depth,
             min_confidence,
+            ..
         } => {
             if targets.len() > devmap_query::MAX_NEIGHBOR_TARGETS {
                 return Err(format!(
@@ -1237,8 +1440,8 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
 /// One owner keeps CLI and daemon status on the same contract.
 pub use devmap_mcp_contract::{
     analysis_degraded_clause, budget_degraded_clause, coverage_gaps_json,
-    freshness_degraded_reason, head_degraded_clause, index_is_fresh, source_delta_json,
-    store_degraded_reason,
+    coverage_gaps_json_with_summary, freshness_degraded_reason, head_degraded_clause,
+    index_is_fresh, source_delta_json, store_degraded_reason,
 };
 
 /// The head a build or drain stamps when `git rev-parse HEAD` cannot be read.
@@ -1343,16 +1546,32 @@ pub(crate) fn dispatch_with_stacked(
         .with_stacked(stacked)
         .with_cancel(cancel.clone());
     match request.command {
-        IpcCommand::Status => {
+        IpcCommand::Handshake { .. } => Ok(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "binary_version": env!("CARGO_PKG_VERSION"),
+            "schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+            "retiring": false,
+        })),
+        IpcCommand::Status { summary } => {
             let status = store.status("daemon")?;
+            let budget_refused = store.latest_budget_refusals()?;
             let is_fresh = daemon_index_is_fresh(&status, unapplied);
-            let degraded_reason = daemon_status_reason(store, &status, unapplied)?;
+            let degraded_reason = with_unapplied(
+                store_degraded_reason(store, &status, budget_refused.as_ref())?,
+                unapplied,
+            );
+            let schema_outdated = false;
+            let rebuild_reason =
+                crate::rebuild_required_reason(degraded_reason.as_deref(), schema_outdated);
             devmap_mcp_contract::build_status_payload(
                 store,
                 &status,
                 is_fresh,
-                status.source_freshness,
                 degraded_reason,
+                summary,
+                budget_refused.as_ref(),
+                schema_outdated,
+                rebuild_reason,
             )
         }
         IpcCommand::Search {
@@ -1393,14 +1612,21 @@ pub(crate) fn dispatch_with_stacked(
             query,
             budget,
             min_confidence,
+            min_rung,
             paths,
             languages,
         } => {
             let scope = scope_from(&paths, &languages, true).map_err(anyhow::Error::msg)?;
+            let effective_confidence = match (min_confidence, parsed_min_rung(&min_rung)) {
+                (Some(conf), Some(_)) => conf.max(rung_floor(&min_rung)),
+                (Some(conf), None) => conf,
+                (None, Some(_)) => rung_floor(&min_rung),
+                (None, None) => default_ask_confidence(),
+            };
             Ok(serde_json::to_value(engine.ask_scoped(
                 &query,
                 budget,
-                min_confidence,
+                effective_confidence,
                 scope.as_ref(),
             )?)?)
         }
@@ -1408,14 +1634,21 @@ pub(crate) fn dispatch_with_stacked(
             query,
             budget,
             min_confidence,
+            min_rung,
             paths,
             languages,
         } => {
             let scope = scope_from(&paths, &languages, true).map_err(anyhow::Error::msg)?;
+            let effective_confidence = match (min_confidence, parsed_min_rung(&min_rung)) {
+                (Some(conf), Some(_)) => conf.max(rung_floor(&min_rung)),
+                (Some(conf), None) => conf,
+                (None, Some(_)) => rung_floor(&min_rung),
+                (None, None) => default_ask_confidence(),
+            };
             Ok(serde_json::to_value(engine.ask_evidence_scoped(
                 &query,
                 budget,
-                min_confidence,
+                effective_confidence,
                 scope.as_ref(),
             )?)?)
         }
@@ -1444,6 +1677,7 @@ pub(crate) fn dispatch_with_stacked(
             target,
             budget,
             depth,
+            min_confidence,
             min_rung,
             layers: true,
         } => {
@@ -1453,7 +1687,7 @@ pub(crate) fn dispatch_with_stacked(
             Ok(serde_json::to_value(engine.impact_layered(Request {
                 query: target,
                 token_budget: budget,
-                min_confidence: 0.0,
+                min_confidence,
                 max_depth: depth,
             })?)?)
         }
@@ -1461,13 +1695,14 @@ pub(crate) fn dispatch_with_stacked(
             target,
             budget,
             depth,
+            min_confidence,
             min_rung,
             layers: false,
         } => Ok(serde_json::to_value(engine.impact_at_rung(
             Request {
                 query: target,
                 token_budget: budget,
-                min_confidence: 0.0,
+                min_confidence,
                 max_depth: depth,
             },
             parsed_min_rung(&min_rung),
@@ -1477,6 +1712,7 @@ pub(crate) fn dispatch_with_stacked(
             to,
             budget,
             depth,
+            min_confidence,
             min_rung,
         } => {
             let response = if let Some(destination) = to {
@@ -1488,7 +1724,7 @@ pub(crate) fn dispatch_with_stacked(
                 engine.trace_between(Request {
                     query: (from, destination),
                     token_budget: budget,
-                    min_confidence: rung_floor(&min_rung),
+                    min_confidence: min_confidence.max(rung_floor(&min_rung)),
                     max_depth: depth,
                 })?
             } else {
@@ -1496,7 +1732,7 @@ pub(crate) fn dispatch_with_stacked(
                     Request {
                         query: from,
                         token_budget: budget,
-                        min_confidence: 0.0,
+                        min_confidence,
                         max_depth: depth,
                     },
                     parsed_min_rung(&min_rung),
@@ -1529,17 +1765,19 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             depth,
             min_confidence,
+            min_rung,
             paths,
             languages,
             kinds,
         } => {
             let filter = devmap_query::NameQueryFilter::new(&paths, &languages, &kinds)
                 .map_err(anyhow::Error::msg)?;
+            let effective_confidence = min_confidence.max(rung_floor(&min_rung));
             Ok(serde_json::to_value(engine.explore_filtered(
                 &query,
                 limit,
                 budget,
-                min_confidence,
+                effective_confidence,
                 depth,
                 filter.as_ref(),
             )?)?)
@@ -1567,10 +1805,11 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             depth,
             min_confidence,
+            min_rung,
         } => Ok(serde_json::to_value(engine.affected_tests(
             &targets,
             budget,
-            min_confidence,
+            min_confidence.max(rung_floor(&min_rung)),
             depth,
         )?)?),
         IpcCommand::Suspects {
@@ -1634,30 +1873,29 @@ pub(crate) fn dispatch_with_stacked(
         }
         IpcCommand::Routes { filter, budget } => {
             let root = route_scan_root(store)?;
-            let graph = devmap_query::graph_core_for_store_cancellable(store, cancel)?;
-            let mut mapped =
-                devmap_query::api_routes::route_map(&root, &graph, &route_scan_budget(cancel));
+            let mut mapped = devmap_query::api_routes::route_map_from_store(
+                &root,
+                store,
+                &route_scan_budget(cancel),
+                filter.as_deref(),
+            )?;
             // A scan the caller abandoned says so in `scan.cancelled`, but the
             // dispatcher's contract is the engine arms': a cancelled request
             // answers with `QueryCancelled`, never a value that could be read
             // as a finished route map. A cancel that arrives after a complete
             // scan returns `QueryCancelled` too, on purpose: the caller is gone.
             cancel.check()?;
-            if let Some(filter) = filter.as_deref() {
-                devmap_query::api_routes::retain_matching_routes(&mut mapped, filter);
-            }
             devmap_query::api_routes::budget_routes(&mut mapped, budget);
             Ok(mapped)
         }
         IpcCommand::ApiImpact { route } => {
             let root = route_scan_root(store)?;
-            let graph = devmap_query::graph_core_for_store_cancellable(store, cancel)?;
-            let impact = devmap_query::api_routes::api_impact(
+            let impact = devmap_query::api_routes::api_impact_from_store(
                 &root,
-                &graph,
+                store,
                 &route_scan_budget(cancel),
                 &route,
-            );
+            )?;
             cancel.check()?;
             Ok(impact)
         }
@@ -1676,10 +1914,7 @@ pub(crate) fn dispatch_with_stacked(
             )
         }
         IpcCommand::Cypher { query, limit } => {
-            let graph = devmap_query::graph_core_for_store_cancellable(store, cancel)?;
-            let result = devmap_query::cypher::run(&graph, &query, limit);
-            // `cypher::run` does not observe cancel, so this check changes what
-            // is returned, not the work done; the row ceiling bounds that work.
+            let result = devmap_query::cypher::run_from_store(store, &query, limit, cancel)?;
             cancel.check()?;
             // A refusal is an error, exactly as the CLI exits non-zero on one:
             // "your query was not run" must not arrive looking like "your query
@@ -1718,6 +1953,11 @@ pub(crate) fn dispatch_with_stacked(
                 min_nodes,
                 path.as_deref(),
             )?)?)
+        }
+        IpcCommand::CacheSyncConfig { .. } => {
+            anyhow::bail!(
+                "cache_sync_config is handled by the daemon transport, not store dispatch"
+            )
         }
     }
 }
@@ -1872,9 +2112,283 @@ fn frame_read_refusal(error: &FrameReadError) -> Option<Envelope> {
     }
 }
 
+/// Default maximum number of pooled read-only `Store` handles used by the
+/// daemon's IPC transport.
+pub const DAEMON_READER_POOL_CAP: usize = crate::repo_scope::STORE_POOL_CAP;
+
+struct ReaderPoolState {
+    idle: Vec<Arc<Store>>,
+    checked_out: usize,
+    cap: usize,
+}
+
+/// Bounded pool of read-only `Store` handles for daemon IPC read dispatch.
+///
+/// The daemon keeps its dedicated read-write `primary` `Arc<Store>` for the
+/// file watcher (`enqueue_pending_paths_under_root`), `WatcherLive`, and
+/// background `drain_pending_batch`. Concurrent IPC queries check out separate
+/// read-only WAL handles from this pool (sharing `primary`'s in-memory
+/// source-freshness verdict cache and live-watcher flag via
+/// [`Store::share_freshness_state_from`]) so reads never stall behind
+/// `Store::save_generation_tuned` or behind each other.
+///
+/// For in-memory stores (`store_path == None`), or if opening a read-only
+/// handle fails (e.g. file unlinked during shutdown), checkouts fall back
+/// cleanly to sharing `primary`.
+pub struct DaemonReaderPool {
+    primary: Arc<Store>,
+    store_path: Option<std::path::PathBuf>,
+    state: Arc<std::sync::Mutex<ReaderPoolState>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl DaemonReaderPool {
+    pub fn new(primary: Arc<Store>, store_path: Option<std::path::PathBuf>) -> Self {
+        Self::with_cap(primary, store_path, DAEMON_READER_POOL_CAP)
+    }
+
+    pub fn with_cap(
+        primary: Arc<Store>,
+        store_path: Option<std::path::PathBuf>,
+        cap: usize,
+    ) -> Self {
+        Self {
+            primary,
+            store_path,
+            state: Arc::new(std::sync::Mutex::new(ReaderPoolState {
+                idle: Vec::new(),
+                checked_out: 0,
+                cap: cap.max(1),
+            })),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// Construct a pool backed by `primary`'s on-disk path when it has one,
+    /// falling back to single-handle sharing for in-memory stores.
+    pub fn from_store(primary: Arc<Store>) -> Self {
+        let store_path = primary.db_path().map(std::path::Path::to_path_buf);
+        Self::new(primary, store_path)
+    }
+
+    /// Single-handle fallback pool that always serves `primary` directly.
+    pub fn single(primary: Arc<Store>) -> Self {
+        Self::new(primary, None)
+    }
+
+    fn try_checkout(&self) -> Option<DaemonStoreLease> {
+        let Some(ref path) = self.store_path else {
+            return Some(DaemonStoreLease::shared(Arc::clone(&self.primary)));
+        };
+
+        enum Action {
+            Hit(Arc<Store>),
+            NeedOpen,
+            Full,
+        }
+
+        let (action, dropped) = {
+            let mut state = crate::lock_recover(&self.state);
+            let mut dropped = Vec::new();
+            let mut hit = None;
+            while let Some(store) = state.idle.pop() {
+                if store.is_poisoned() {
+                    dropped.push(store);
+                    continue;
+                }
+                state.checked_out += 1;
+                hit = Some(store);
+                break;
+            }
+            let action = if let Some(store) = hit {
+                Action::Hit(store)
+            } else if state.checked_out < state.cap {
+                state.checked_out += 1;
+                Action::NeedOpen
+            } else {
+                Action::Full
+            };
+            (action, dropped)
+        };
+        drop(dropped);
+
+        match action {
+            Action::Hit(store) => Some(DaemonStoreLease::pooled(
+                store,
+                Arc::downgrade(&self.state),
+                Arc::clone(&self.notify),
+            )),
+            Action::NeedOpen => {
+                let reservation = DaemonOpenReservation {
+                    state: Arc::downgrade(&self.state),
+                    notify: Arc::clone(&self.notify),
+                    active: true,
+                };
+                match Store::open_read_only_with(path, crate::repo_scope::POOLED_READER_MEMORY) {
+                    Ok(mut reader) => {
+                        reader.share_freshness_state_from(&self.primary);
+                        Some(reservation.into_lease(Arc::new(reader)))
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            "daemon reader pool could not open {path:?} read-only, falling back to primary store: {error}"
+                        );
+                        drop(reservation);
+                        Some(DaemonStoreLease::shared(Arc::clone(&self.primary)))
+                    }
+                }
+            }
+            Action::Full => None,
+        }
+    }
+
+    pub async fn checkout(
+        &self,
+        limit: Duration,
+        cancel: &devmap_query::Cancel,
+    ) -> Result<DaemonStoreLease, String> {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(lease) = self.try_checkout() {
+                return Ok(lease);
+            }
+            if cancel.is_cancelled() {
+                return Err("query cancelled while waiting for a reader handle".to_string());
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "query exceeded {limit:?} waiting for a reader handle"
+                ));
+            }
+            let wait = remaining.min(Duration::from_millis(50));
+            let _ = tokio::time::timeout(wait, notified).await;
+        }
+    }
+}
+
+struct DaemonLeaseReturn {
+    state: std::sync::Weak<std::sync::Mutex<ReaderPoolState>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+/// RAII lease for a [`Store`] checked out from [`DaemonReaderPool`].
+///
+/// Dropping the lease (including during a `spawn_blocking` worker panic)
+/// returns a healthy handle to the pool or drops a poisoned handle outside the
+/// pool lock and wakes a waiting task.
+pub struct DaemonStoreLease {
+    store: Option<Arc<Store>>,
+    return_target: Option<DaemonLeaseReturn>,
+}
+
+impl DaemonStoreLease {
+    fn pooled(
+        store: Arc<Store>,
+        state: std::sync::Weak<std::sync::Mutex<ReaderPoolState>>,
+        notify: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            store: Some(store),
+            return_target: Some(DaemonLeaseReturn { state, notify }),
+        }
+    }
+
+    fn shared(store: Arc<Store>) -> Self {
+        Self {
+            store: Some(store),
+            return_target: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        self.store
+            .as_ref()
+            .expect("DaemonStoreLease always holds a Store until Drop")
+    }
+}
+
+impl std::ops::Deref for DaemonStoreLease {
+    type Target = Store;
+
+    fn deref(&self) -> &Self::Target {
+        self.store
+            .as_ref()
+            .expect("DaemonStoreLease always holds a Store until Drop")
+    }
+}
+
+impl Drop for DaemonStoreLease {
+    fn drop(&mut self) {
+        let Some(store) = self.store.take() else {
+            return;
+        };
+        let Some(target) = self.return_target.take() else {
+            drop(store);
+            return;
+        };
+        let to_drop = if let Some(state) = target.state.upgrade() {
+            let mut guard = crate::lock_recover(&state);
+            guard.checked_out = guard.checked_out.saturating_sub(1);
+            if !store.is_poisoned() && guard.idle.len() + guard.checked_out < guard.cap {
+                guard.idle.push(store);
+                None
+            } else {
+                Some(store)
+            }
+        } else {
+            Some(store)
+        };
+        target.notify.notify_one();
+        drop(to_drop);
+    }
+}
+
+struct DaemonOpenReservation {
+    state: std::sync::Weak<std::sync::Mutex<ReaderPoolState>>,
+    notify: Arc<tokio::sync::Notify>,
+    active: bool,
+}
+
+impl DaemonOpenReservation {
+    fn into_lease(mut self, store: Arc<Store>) -> DaemonStoreLease {
+        self.active = false;
+        DaemonStoreLease::pooled(store, self.state.clone(), Arc::clone(&self.notify))
+    }
+}
+
+impl Drop for DaemonOpenReservation {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(state) = self.state.upgrade() {
+            let mut guard = crate::lock_recover(&state);
+            guard.checked_out = guard.checked_out.saturating_sub(1);
+        }
+        self.notify.notify_one();
+    }
+}
+
 pub async fn handle_stream_with_state<S>(
-    mut stream: S,
+    stream: S,
     store: Arc<Store>,
+    state: &ServeState,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_stream_with_pool(stream, Arc::new(DaemonReaderPool::single(store)), state).await
+}
+
+pub async fn handle_stream_with_pool<S>(
+    mut stream: S,
+    pool: Arc<DaemonReaderPool>,
     state: &ServeState,
 ) -> anyhow::Result<()>
 where
@@ -1904,15 +2418,136 @@ where
         Ok(request) => match validate_request(&request) {
             Err(error) => failure("invalid_parameters", error),
             Ok(()) => {
-                state.activity.touch();
-                dispatch_with_timeout(
-                    Arc::clone(&store),
-                    request,
-                    QUERY_TIMEOUT,
-                    devmap_query::Cancel::new(),
-                    &state.unapplied,
-                )
-                .await
+                if let IpcCommand::Handshake {
+                    client_build_id,
+                    client_binary_version,
+                    client_schema_version,
+                } = &request.command
+                {
+                    if request.version != PROTOCOL_VERSION {
+                        failure(
+                            "request_failed",
+                            format!(
+                                "unsupported protocol version {}; server requires {}",
+                                request.version, PROTOCOL_VERSION
+                            ),
+                        )
+                    } else {
+                        let binary_replaced = crate::binary_identity::should_retire_for_new_binary(
+                            &state.identity.started_executable,
+                            &crate::binary_identity::executable_identity(),
+                        );
+                        let build_mismatch = match (
+                            client_build_id.as_deref(),
+                            state.identity.build_id.as_deref(),
+                        ) {
+                            (Some(client), Some(server)) => client != server,
+                            _ => false,
+                        };
+                        let version_mismatch = client_binary_version
+                            .as_deref()
+                            .is_some_and(|v| v != env!("CARGO_PKG_VERSION"));
+                        let schema_mismatch = client_schema_version
+                            .is_some_and(|s| s != devmap_store::CURRENT_SCHEMA_VERSION);
+                        let retiring = state.is_retire_requested()
+                            || binary_replaced
+                            || build_mismatch
+                            || version_mismatch
+                            || schema_mismatch;
+                        if retiring {
+                            state.request_retire();
+                        }
+                        success(json!({
+                            "protocol_version": PROTOCOL_VERSION,
+                            "binary_version": env!("CARGO_PKG_VERSION"),
+                            "build_id": state.identity.build_id,
+                            "schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+                            "store_path": state
+                                .identity
+                                .store_path
+                                .as_ref()
+                                .map(|p| p.display().to_string()),
+                            "retiring": retiring,
+                        }))
+                    }
+                } else {
+                    state.activity.touch();
+                    match request.command {
+                        IpcCommand::CacheSyncConfig {
+                            relay_url,
+                            relay_token,
+                            encryption_key,
+                            scope,
+                            space_id,
+                            crypto_preview,
+                            pull_on_attach,
+                        } => match crate::cache_sync::CacheSyncCredentials::validated(
+                            &relay_url,
+                            relay_token.as_str(),
+                            encryption_key.as_str(),
+                            &scope,
+                            space_id.as_deref(),
+                            crypto_preview,
+                        ) {
+                            Ok(creds) => {
+                                let pull_queued = state.cache_sync.configure(creds, pull_on_attach);
+                                success(json!({
+                                    "configured": true,
+                                    "pull_queued": pull_queued,
+                                }))
+                            }
+                            Err(err) => failure("invalid_parameters", err),
+                        },
+                        IpcCommand::FederateImpact { .. } if state.owner_root.is_some() => {
+                            let owner = state.owner_root.clone().unwrap();
+                            let cancel = devmap_query::Cancel::new();
+                            let worker_cancel = cancel.clone();
+                            let cmd = request.command;
+                            let dispatched = tokio::time::timeout(
+                                QUERY_TIMEOUT,
+                                tokio::task::spawn_blocking(move || {
+                                    crate::workspace_tools::answer(&owner, &cmd, &worker_cancel)
+                                }),
+                            )
+                            .await;
+                            match dispatched {
+                                Err(_) => {
+                                    cancel.cancel();
+                                    failure(
+                                        "query_timeout",
+                                        format!("query exceeded {QUERY_TIMEOUT:?}"),
+                                    )
+                                }
+                                Ok(Err(error)) => {
+                                    failure("internal_error", format!("query task failed: {error}"))
+                                }
+                                Ok(Ok(Ok(result))) => success(result),
+                                Ok(Ok(Err(error))) => failure("request_failed", error.to_string()),
+                            }
+                        }
+                        _ => {
+                            let is_status = matches!(request.command, IpcCommand::Status { .. });
+                            let mut env = dispatch_with_pool_timeout(
+                                pool,
+                                request,
+                                QUERY_TIMEOUT,
+                                devmap_query::Cancel::new(),
+                                &state.unapplied,
+                            )
+                            .await;
+                            if is_status && state.owner_root.is_some() {
+                                if let Some(Value::Object(ref mut map)) = env.result {
+                                    if let Ok(sync_val) =
+                                        serde_json::to_value(state.cache_sync.snapshot())
+                                    {
+                                        map.insert("cache_sync".into(), sync_val);
+                                    }
+                                }
+                            }
+                            env
+                        }
+                    }
+                }
             }
         },
         Err(error) => failure("invalid_request", error.to_string()),
@@ -1933,6 +2568,7 @@ where
 ///
 /// `cancel` is a parameter rather than a local so a test can hold the same
 /// handle the abandoned task was given and assert it was actually tripped.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn dispatch_with_timeout(
     store: Arc<Store>,
     request: IpcRequest,
@@ -1940,14 +2576,43 @@ async fn dispatch_with_timeout(
     cancel: devmap_query::Cancel,
     unapplied: &UnappliedEdits,
 ) -> Envelope {
+    dispatch_with_pool_timeout(
+        Arc::new(DaemonReaderPool::single(store)),
+        request,
+        limit,
+        cancel,
+        unapplied,
+    )
+    .await
+}
+
+async fn dispatch_with_pool_timeout(
+    pool: Arc<DaemonReaderPool>,
+    request: IpcRequest,
+    limit: Duration,
+    cancel: devmap_query::Cancel,
+    unapplied: &UnappliedEdits,
+) -> Envelope {
+    let started = std::time::Instant::now();
+    let lease = match pool.checkout(limit, &cancel).await {
+        Ok(lease) => lease,
+        Err(message) => {
+            cancel.cancel();
+            return failure("query_timeout", message);
+        }
+    };
+    let remaining = limit.saturating_sub(started.elapsed());
     let worker_cancel = cancel.clone();
     // Read out of the shared record before the work moves to the blocking pool:
     // `status` needs the daemon's view of what it failed to write down, and the
     // closure cannot borrow it across the spawn.
     let dropped = unapplied.snapshot();
     let dispatched = tokio::time::timeout(
-        limit,
-        tokio::task::spawn_blocking(move || dispatch(&store, request, &worker_cancel, &dropped)),
+        remaining,
+        tokio::task::spawn_blocking(move || {
+            let lease = lease;
+            dispatch(&lease, request, &worker_cancel, &dropped)
+        }),
     )
     .await;
     match dispatched {
@@ -2157,6 +2822,15 @@ impl UnixIpcServer {
     }
 
     pub async fn run(self, store: Arc<Store>, state: Arc<ServeState>) -> anyhow::Result<()> {
+        self.run_with_pool(Arc::new(DaemonReaderPool::from_store(store)), state)
+            .await
+    }
+
+    pub async fn run_with_pool(
+        self,
+        pool: Arc<DaemonReaderPool>,
+        state: Arc<ServeState>,
+    ) -> anyhow::Result<()> {
         let admission = crate::admission::Admission::new(MAX_CONCURRENT_CONNECTIONS);
         let mut consecutive_accept_errors: u32 = 0;
         loop {
@@ -2173,11 +2847,11 @@ impl UnixIpcServer {
                         .admit()
                         .await
                         .ok_or_else(|| anyhow::anyhow!("connection semaphore closed"))?;
-                    let store = Arc::clone(&store);
+                    let pool = Arc::clone(&pool);
                     let state = Arc::clone(&state);
                     tokio::spawn(async move {
                         let _permit = permit;
-                        if let Err(error) = handle_stream_with_state(stream, store, &state).await {
+                        if let Err(error) = handle_stream_with_pool(stream, pool, &state).await {
                             tracing::warn!("IPC connection failed: {error}");
                         }
                     });
@@ -2244,6 +2918,22 @@ pub async fn run_named_pipe(
     state: Arc<ServeState>,
     on_listening: impl FnOnce(),
 ) -> anyhow::Result<()> {
+    run_named_pipe_with_pool(
+        Arc::new(DaemonReaderPool::from_store(store)),
+        name,
+        state,
+        on_listening,
+    )
+    .await
+}
+
+#[cfg(windows)]
+pub async fn run_named_pipe_with_pool(
+    pool: Arc<DaemonReaderPool>,
+    name: &str,
+    state: Arc<ServeState>,
+    on_listening: impl FnOnce(),
+) -> anyhow::Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     // A Unix-shaped `--socket C:\..\x.sock` reaches here as-is. Windows would
@@ -2290,11 +2980,11 @@ pub async fn run_named_pipe(
             .ok_or_else(|| anyhow::anyhow!("connection semaphore closed"))?;
         let connected = server;
         server = ServerOptions::new().create(name)?;
-        let store = Arc::clone(&store);
+        let pool = Arc::clone(&pool);
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = handle_stream_with_state(connected, store, &state).await {
+            if let Err(error) = handle_stream_with_pool(connected, pool, &state).await {
                 tracing::warn!("named-pipe IPC connection failed: {error}");
             }
         });
@@ -2597,6 +3287,7 @@ mod tests {
                 budget: 8_000,
                 depth: 2,
                 min_confidence: 0.0,
+                min_rung: None,
                 paths: Vec::new(),
                 languages: Vec::new(),
                 kinds: Vec::new(),
@@ -2704,7 +3395,8 @@ mod tests {
             command: IpcCommand::Ask {
                 query: "widget".to_string(),
                 budget: 2_000,
-                min_confidence: devmap_query::ASK_DEFAULT_MIN_CONFIDENCE,
+                min_confidence: Some(devmap_query::ASK_DEFAULT_MIN_CONFIDENCE),
+                min_rung: None,
                 paths: vec!["frontend".to_string()],
                 languages: Vec::new(),
             },
@@ -2826,6 +3518,7 @@ mod tests {
                 budget: 2_000,
                 depth: 2,
                 min_confidence: 0.0,
+                min_rung: None,
             },
         };
         let value = dispatch(
@@ -2866,6 +3559,7 @@ mod tests {
                 budget: 2_000,
                 depth: 1,
                 min_confidence: 0.0,
+                min_rung: None,
                 paths: Vec::new(),
                 languages: Vec::new(),
                 kinds: Vec::new(),
@@ -2881,6 +3575,7 @@ mod tests {
                 budget: 2_000,
                 depth: 1,
                 min_confidence: 0.0,
+                min_rung: None,
             },
         };
         assert!(validate_request(&affected(devmap_query::MAX_NEIGHBOR_TARGETS)).is_ok());
@@ -2895,6 +3590,7 @@ mod tests {
                 budget: 2_000,
                 depth: 1,
                 min_confidence: 0.0,
+                min_rung: None,
             },
         };
         assert!(validate_request(&oversized).is_err());
@@ -3142,6 +3838,7 @@ mod tests {
                 target: "a.go::T.m".to_string(),
                 budget: 10,
                 depth,
+                min_confidence: 0.0,
                 min_rung: None,
                 layers: false,
             },
@@ -3157,6 +3854,7 @@ mod tests {
                 to: Some(to),
                 budget: 10,
                 depth: 1,
+                min_confidence: 0.0,
                 min_rung: None,
             },
         };
@@ -3183,6 +3881,7 @@ mod tests {
                 target: "a.py::f".to_string(),
                 budget: 10,
                 depth: 2,
+                min_confidence: 0.0,
                 min_rung: min_rung.map(str::to_string),
                 layers,
             },
@@ -3367,7 +4066,7 @@ mod tests {
         let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
         let request = IpcRequest {
             version: PROTOCOL_VERSION,
-            command: IpcCommand::Status,
+            command: IpcCommand::Status { summary: false },
         };
         let cancel = devmap_query::Cancel::new();
 
@@ -3799,6 +4498,7 @@ mod tests {
                 to: Some(destination),
                 budget: 2_000,
                 depth: 3,
+                min_confidence: 0.0,
                 min_rung: None,
             },
         };
@@ -3866,7 +4566,7 @@ mod tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -3947,7 +4647,7 @@ mod tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -3981,7 +4681,7 @@ mod tests {
                 store,
                 IpcRequest {
                     version: PROTOCOL_VERSION,
-                    command: IpcCommand::Status,
+                    command: IpcCommand::Status { summary: false },
                 },
                 &devmap_query::Cancel::new(),
                 &UnappliedEdits::default(),
@@ -4723,7 +5423,7 @@ mod hardening_limit_tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -4798,7 +5498,7 @@ mod hardening_limit_tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -4814,6 +5514,328 @@ mod hardening_limit_tests {
             "by_language must be on the status payload: {ipc}"
         );
         drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ipc_handshake_accepts_matching_identity_and_retires_on_build_mismatch() {
+        let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let state = ServeState::with_identity(
+            ServeIdentity {
+                build_id: Some("build-aaa".to_owned()),
+                store_path: Some(std::path::PathBuf::from("/tmp/example/devmap.sqlite")),
+                started_executable: crate::binary_identity::executable_identity(),
+            },
+            Arc::clone(&notify),
+        );
+
+        async fn send_handshake(
+            req: serde_json::Value,
+            state: &ServeState,
+            store: Arc<Store>,
+        ) -> serde_json::Value {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let mut line = serde_json::to_vec(&req).unwrap();
+            line.push(b'\n');
+            client.write_all(&line).await.unwrap();
+            client.shutdown().await.unwrap();
+            handle_stream_with_state(server, store, state)
+                .await
+                .expect("handshake stream must succeed");
+            let mut resp = String::new();
+            tokio::io::AsyncReadExt::read_to_string(&mut client, &mut resp)
+                .await
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(resp.trim()).unwrap()
+        }
+
+        // Matching handshake: ok, retiring=false, state not retired.
+        let matched = send_handshake(
+            json!({
+                "version": PROTOCOL_VERSION,
+                "cmd": "handshake",
+                "client_build_id": "build-aaa",
+                "client_binary_version": env!("CARGO_PKG_VERSION"),
+                "client_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+            }),
+            &state,
+            Arc::clone(&store),
+        )
+        .await;
+        assert_eq!(matched["ok"], true, "matched handshake: {matched}");
+        assert_eq!(matched["result"]["build_id"], "build-aaa");
+        assert_eq!(
+            matched["result"]["schema_version"],
+            devmap_store::CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(matched["result"]["retiring"], false);
+        assert!(
+            !state.is_retire_requested(),
+            "matching handshake must not trigger retirement"
+        );
+
+        // Mismatched build_id: retiring=true and daemon retirement flag set.
+        let mismatched = send_handshake(
+            json!({
+                "version": PROTOCOL_VERSION,
+                "cmd": "handshake",
+                "client_build_id": "build-bbb",
+                "client_binary_version": env!("CARGO_PKG_VERSION"),
+                "client_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+            }),
+            &state,
+            Arc::clone(&store),
+        )
+        .await;
+        assert_eq!(mismatched["ok"], true, "mismatched handshake: {mismatched}");
+        assert_eq!(mismatched["result"]["retiring"], true);
+        assert!(
+            state.is_retire_requested(),
+            "build_id mismatch must request daemon retirement"
+        );
+    }
+
+    #[test]
+    fn ipc_status_includes_cli_parity_fields() {
+        let store = Store::open_in_memory().expect("in-memory store");
+        let ipc = dispatch(
+            &store,
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::Status { summary: false },
+            },
+            &devmap_query::Cancel::new(),
+            &UnappliedEdits::default(),
+        )
+        .unwrap();
+        for key in [
+            "search_index_damaged",
+            "quarantined_paths",
+            "policy_rule_set",
+            "policy_stamp_current",
+            "budget_refused",
+        ] {
+            assert!(
+                ipc.get(key).is_some(),
+                "IPC Status must include CLI parity field `{key}`: {ipc}"
+            );
+        }
+        assert_eq!(ipc["search_index_damaged"], false);
+        assert!(ipc["quarantined_paths"].is_array());
+        assert!(ipc["budget_refused"].is_null());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn daemon_reader_pool_serves_reads_without_waiting_for_writer_and_shares_freshness() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-daemon-pool-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("lib.py"), "def helper():\n    return 42\n").unwrap();
+        let extraction = devmap_extract::extract_file(
+            "lib.py",
+            &std::fs::read_to_string(root.join("lib.py")).unwrap(),
+        );
+        let extractions = vec![extraction];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+
+        let db = root.join("index.sqlite");
+        let primary = Arc::new(Store::open(&db).unwrap());
+        primary
+            .save_generation_with_opts(
+                &extractions,
+                &resolution,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(root.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Mark WatcherLive on primary and populate freshness verdict.
+        primary.set_watcher_live(true);
+        let _ = primary.status("daemon").unwrap();
+
+        let pool = Arc::new(DaemonReaderPool::new(
+            Arc::clone(&primary),
+            Some(db.clone()),
+        ));
+        let cancel = devmap_query::Cancel::new();
+
+        // Checked-out pooled handle is distinct from primary, uses
+        // POOLED_READER_MEMORY, and shares WatcherLive + freshness state.
+        let lease = pool
+            .checkout(Duration::from_secs(5), &cancel)
+            .await
+            .expect("checkout pooled daemon reader");
+        assert!(!Arc::ptr_eq(lease.store(), &primary));
+        assert_eq!(
+            lease.memory_settings().unwrap(),
+            crate::repo_scope::POOLED_READER_MEMORY
+        );
+        assert!(
+            lease.watcher_live(),
+            "pooled reader must observe WatcherLive"
+        );
+        assert_eq!(
+            lease.query_source_freshness().fresh,
+            Some(true),
+            "pooled reader must observe primary's freshness verdict"
+        );
+        primary.set_watcher_live(false);
+        assert!(
+            !lease.watcher_live(),
+            "clearing WatcherLive on primary must propagate to pooled reader"
+        );
+        primary.set_watcher_live(true);
+        drop(lease);
+
+        // Dispatch concurrent IPC search + status through the reader pool while
+        // primary runs a generation write in parallel on a blocking thread.
+        let writer_primary = Arc::clone(&primary);
+        let writer_root = root.clone();
+        let writer_extractions = extractions.clone();
+        let writer_resolution = resolution;
+        let writer_analysis = analysis;
+        let writer = tokio::task::spawn_blocking(move || {
+            for _ in 0..3 {
+                writer_primary
+                    .save_generation_with_opts(
+                        &writer_extractions,
+                        &writer_resolution,
+                        &writer_analysis,
+                        devmap_store::GenerationWriteOpts {
+                            repo_root: Some(writer_root.to_string_lossy().into_owned()),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
+        });
+
+        let mut read_tasks = Vec::new();
+        for _ in 0..4 {
+            let pool = Arc::clone(&pool);
+            read_tasks.push(tokio::spawn(async move {
+                let unapplied = UnappliedEdits::default();
+                let search = dispatch_with_pool_timeout(
+                    Arc::clone(&pool),
+                    IpcRequest {
+                        version: PROTOCOL_VERSION,
+                        command: IpcCommand::Search {
+                            query: "helper".to_string(),
+                            budget: 4000,
+                            semantic: false,
+                            paths: Vec::new(),
+                            languages: Vec::new(),
+                            kinds: Vec::new(),
+                        },
+                    },
+                    Duration::from_secs(5),
+                    devmap_query::Cancel::new(),
+                    &unapplied,
+                )
+                .await;
+                assert!(search.ok, "pooled search must succeed: {search:?}");
+                let status = dispatch_with_pool_timeout(
+                    pool,
+                    IpcRequest {
+                        version: PROTOCOL_VERSION,
+                        command: IpcCommand::Status { summary: false },
+                    },
+                    Duration::from_secs(5),
+                    devmap_query::Cancel::new(),
+                    &unapplied,
+                )
+                .await;
+                assert!(status.ok, "pooled status must succeed: {status:?}");
+            }));
+        }
+
+        writer.await.expect("writer finished");
+        for task in read_tasks {
+            task.await.expect("reader finished");
+        }
+
+        drop(pool);
+        drop(primary);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn panic_inside_spawn_blocking_ipc_worker_releases_daemon_pool_permit() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-daemon-panic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("index.sqlite");
+        let primary = Arc::new(Store::open(&db).unwrap());
+        let pool = Arc::new(DaemonReaderPool::with_cap(
+            Arc::clone(&primary),
+            Some(db.clone()),
+            2,
+        ));
+        let cancel = devmap_query::Cancel::new();
+
+        // Trigger 4 panics (> cap=2) while holding DaemonStoreLeases inside
+        // spawn_blocking. Every unwind must return its slot cleanly.
+        for _ in 0..4 {
+            let lease = pool
+                .checkout(Duration::from_secs(5), &cancel)
+                .await
+                .expect("checkout before panic");
+            let joined = tokio::task::spawn_blocking(move || {
+                let _held = lease;
+                panic!("simulated IPC worker panic while holding DaemonStoreLease");
+            })
+            .await;
+            assert!(joined.unwrap_err().is_panic());
+        }
+
+        // Pool must still allow 2 concurrent checkouts and serve requests.
+        let l1 = pool
+            .checkout(Duration::from_secs(5), &cancel)
+            .await
+            .expect("first checkout after panics");
+        let l2 = pool
+            .checkout(Duration::from_secs(5), &cancel)
+            .await
+            .expect("second checkout after panics");
+        assert!(!Arc::ptr_eq(l1.store(), l2.store()));
+        drop((l1, l2));
+
+        let env = dispatch_with_pool_timeout(
+            Arc::clone(&pool),
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::Status { summary: false },
+            },
+            Duration::from_secs(5),
+            devmap_query::Cancel::new(),
+            &UnappliedEdits::default(),
+        )
+        .await;
+        assert!(env.ok, "status must succeed after worker panics: {env:?}");
+
+        drop(pool);
+        drop(primary);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

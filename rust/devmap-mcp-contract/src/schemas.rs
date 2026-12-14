@@ -6,9 +6,8 @@ use serde_json::{json, Value};
 
 use crate::{
     shared_command_for_tool, ASK_DEFAULT_MIN_CONFIDENCE, CLONE_KINDS, DEFAULT_BUDGET,
-    DEFAULT_DEPTH, DEFAULT_EXPLORE_LIMIT, ENUM_MAX_LEN, EXPLORE_DEFAULT_BUDGET, MAX_ARG_CHARS,
-    MAX_CLONE_MIN_NODES, MAX_EXPLORE_LIMIT, MAX_FILTER_CHARS, MAX_NEIGHBOR_TARGETS,
-    MAX_PREVIEW_CONTENT_CHARS, MAX_SCOPE_KINDS, MAX_SCOPE_LANGUAGES, MAX_SCOPE_PATHS,
+    DEFAULT_DEPTH, DEFAULT_EXPLORE_LIMIT, EXPLORE_DEFAULT_BUDGET, MAX_ARG_CHARS, MAX_EXPLORE_LIMIT,
+    MAX_FILTER_CHARS, MAX_NEIGHBOR_TARGETS, MAX_SCOPE_KINDS, MAX_SCOPE_LANGUAGES, MAX_SCOPE_PATHS,
     MAX_TOKEN_BUDGET, MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
 };
 
@@ -28,7 +27,7 @@ pub fn budget_prop(default: u32) -> Value {
 /// Token-budget property for `devmap_neighbors`, which spends its budget once
 /// per target and once per direction.
 pub fn fan_out_budget_prop(default: u32) -> Value {
-    let fan_out = MAX_NEIGHBOR_TARGETS * 2;
+    let fan_out = devmap_query::params::NEIGHBOR_FAN_OUT_MULTIPLIER;
     json!({
         "type": "integer",
         "minimum": 1,
@@ -59,9 +58,9 @@ pub fn depth_prop(default: u32) -> Value {
     })
 }
 
-/// Edge-confidence floor property defaulting to `0.0`.
+/// Edge-confidence floor property defaulting to `devmap_query::params::DEFAULT_MIN_CONFIDENCE`.
 pub fn confidence_prop() -> Value {
-    confidence_prop_defaulting(0.0)
+    confidence_prop_defaulting(devmap_query::params::DEFAULT_MIN_CONFIDENCE)
 }
 
 /// Edge-confidence floor property with an explicit default.
@@ -78,14 +77,9 @@ pub fn confidence_prop_defaulting(default: f32) -> Value {
 
 /// Resolution-ladder rung floor property (`min_rung`).
 pub fn rung_prop() -> Value {
-    let names: Vec<&str> = devmap_query::Rung::ALL
-        .iter()
-        .map(|rung| rung.label())
-        .collect();
     json!({
         "type": "string",
-        "enum": names,
-        "maxLength": ENUM_MAX_LEN,
+        "enum": devmap_query::params::RUNG_LABELS,
         "description": "Admit only edges at or above this rung of the resolution ladder: \
     `deterministic` (one answer the evidence admits — same file, import binding, typed receiver), \
     `high` (adds a unique global match), `speculative` (everything, including `AmbiguousGlobal` \
@@ -132,7 +126,12 @@ pub fn scope_languages_prop(ranking: &str) -> Value {
 pub fn scope_kinds_prop() -> Value {
     json!({
         "type": "array",
-        "items": {"type": "string", "minLength": 1, "maxLength": MAX_FILTER_CHARS},
+        "items": {
+            "type": "string",
+            "enum": devmap_query::params::SYMBOL_KIND_LABELS,
+            "minLength": 1,
+            "maxLength": MAX_FILTER_CHARS
+        },
         "minItems": 1,
         "maxItems": MAX_SCOPE_KINDS,
         "description": "Restrict the name query to these symbol kinds (`function`, `struct`, \
@@ -142,7 +141,18 @@ pub fn scope_kinds_prop() -> Value {
     })
 }
 
-/// Singular alias filter property (`path`, `language`, `kind`).
+/// Singular `kind` filter property publishing canonical lowercase symbol kinds.
+pub fn singular_kind_prop(description: &str) -> Value {
+    json!({
+        "type": "string",
+        "enum": devmap_query::params::SYMBOL_KIND_LABELS,
+        "minLength": 1,
+        "maxLength": MAX_FILTER_CHARS,
+        "description": description
+    })
+}
+
+/// Singular alias filter property (`path`, `language`).
 pub fn singular_filter_prop(description: &str) -> Value {
     json!({
         "type": "string",
@@ -162,7 +172,17 @@ many files are pending, any degraded reason, and the build-time resolution_rate 
 attribution coverage). Call this first when another tool returns an empty or surprising answer — \
 a zero node_count means the index is not built, which is a different fact from 'the symbol does \
 not exist'. When resolution_rate is null the rate was not recorded; that is not a rate of zero.",
-            json!({"type": "object", "properties": {}, "additionalProperties": false}),
+            json!({
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Omit per-file path lists inside coverage_gaps, returning only counts (total, shown: 0, truncated)."
+                    }
+                },
+                "additionalProperties": false
+            }),
         ),
         "search" => (
             "Find symbols by name. This does not find string literals; use devmap_literals \
@@ -183,7 +203,7 @@ scope echoes the filters that were applied, and total counts only matches that p
                     "language": singular_filter_prop(
                         "One language, as the index labels it. Same as a single entry of languages."),
                     "languages": scope_languages_prop("the name query"),
-                    "kind": singular_filter_prop(
+                    "kind": singular_kind_prop(
                         "One symbol kind, ignoring case (function, struct). Same as a single entry of kinds."),
                     "kinds": scope_kinds_prop()
                 },
@@ -203,7 +223,7 @@ units are. Each file lists its `units` in line order: \
 the hit with its verbatim source, `qualified_name`, `calls` / `called_by` naming other hits joined \
 by admitted call edges at the same `min_confidence`, and `contained_in` when its lines are already \
 shown by an enclosing hit. Use it for a behaviour question in unfamiliar code; use `devmap_search` \
-for a known name. Pass `paths` / `languages` to rank within one subtree or language; \
+for a known name. Pass `path`/`paths` or `language`/`languages` to rank within one subtree or language; \
 `related_tests` is then restricted to it too, and `scope.related_tests_outside_scope` counts what that left out.",
             json!({
                 "type": "object",
@@ -212,7 +232,12 @@ for a known name. Pass `paths` / `languages` to rank within one subtree or langu
                         "description": "A plain-language question or description of behaviour."},
                     "budget": budget_prop(DEFAULT_BUDGET),
                     "min_confidence": confidence_prop_defaulting(ASK_DEFAULT_MIN_CONFIDENCE),
+                    "min_rung": rung_prop(),
+                    "path": singular_filter_prop(
+                        "One repository-relative path prefix. Same as a single entry of paths."),
                     "paths": scope_paths_prop("the question"),
+                    "language": singular_filter_prop(
+                        "One language, as the index labels it. Same as a single entry of languages."),
                     "languages": scope_languages_prop("the question")
                 },
                 "required": ["query"],
@@ -226,7 +251,7 @@ symbol name. An empty list is complete: read `note` for the inbound edges it lef
                 "type": "object",
                 "properties": {
                     "target": {"type": "string", "maxLength": MAX_ARG_CHARS,
-                        "description": "File path or symbol name."},
+                        "description": "File path, symbol name, or `file::symbol` to disambiguate a common name."},
                     "budget": budget_prop(DEFAULT_BUDGET),
                     "min_confidence": confidence_prop(),
                     "min_rung": rung_prop()
@@ -248,9 +273,10 @@ describe different graphs.",
                 "type": "object",
                 "properties": {
                     "target": {"type": "string", "maxLength": MAX_ARG_CHARS,
-                        "description": "File path or symbol name."},
+                        "description": "File path, symbol name, or `file::symbol` to disambiguate a common name."},
                     "budget": budget_prop(DEFAULT_BUDGET),
                     "depth": depth_prop(DEFAULT_DEPTH as u32),
+                    "min_confidence": confidence_prop(),
                     "min_rung": rung_prop(),
                     "layers": {"type": "boolean", "default": false,
                         "description": "Also band the reached symbols by hop distance \
@@ -267,11 +293,12 @@ is supplied.",
                 "type": "object",
                 "properties": {
                     "from": {"type": "string", "maxLength": MAX_ARG_CHARS,
-                        "description": "Origin symbol or file."},
+                        "description": "Origin symbol, file path, or `file::symbol` to disambiguate a common name."},
                     "to": {"type": "string", "maxLength": MAX_ARG_CHARS,
-                        "description": "Optional destination; when set, returns paths between the two."},
+                        "description": "Optional destination symbol, file path, or `file::symbol`; when set, returns paths between the two."},
                     "budget": budget_prop(DEFAULT_BUDGET),
                     "depth": depth_prop(DEFAULT_DEPTH as u32),
+                    "min_confidence": confidence_prop(),
                     "min_rung": rung_prop()
                 },
                 "required": ["from"],
@@ -290,7 +317,7 @@ underneath the answer.",
                         "items": {"type": "string", "maxLength": MAX_ARG_CHARS},
                         "minItems": 1,
                         "maxItems": MAX_NEIGHBOR_TARGETS,
-                        "description": "Symbols or file paths. More than the maximum is refused, never silently trimmed."
+                        "description": "Symbols, file paths, or `file::symbol` IDs to disambiguate common names. More than the maximum is refused, never silently trimmed."
                     },
                     "budget": fan_out_budget_prop(DEFAULT_BUDGET),
                     "depth": depth_prop(DEFAULT_DEPTH as u32),
@@ -333,9 +360,9 @@ measured, and `dead_clusters_incomplete` says why when the pass refused. \
                 "type": "object",
                 "properties": {
                     "budget": budget_prop(DEFAULT_BUDGET),
-                    "kind": {"type": "string", "enum": CLONE_KINDS, "maxLength": ENUM_MAX_LEN,
+                    "kind": {"type": "string", "enum": CLONE_KINDS,
                         "description": "Restrict to one clone kind. Omit for both."},
-                    "min_nodes": {"type": "integer", "minimum": 1, "maximum": MAX_CLONE_MIN_NODES,
+                    "min_nodes": {"type": "integer", "minimum": 1,
                         "description": "Ignore groups whose members are smaller than this AST node count."},
                     "path": {"type": "string", "minLength": 1, "maxLength": MAX_ARG_CHARS,
                         "description": "Repository-relative file or directory (an absolute path under the \
@@ -356,7 +383,7 @@ writes nothing.",
                 "properties": {
                     "file": {"type": "string", "maxLength": MAX_ARG_CHARS,
                         "description": "Repository-relative path of the file being edited."},
-                    "content": {"type": "string", "maxLength": MAX_PREVIEW_CONTENT_CHARS,
+                    "content": {"type": "string",
                         "description": "Proposed full replacement content for that file."},
                     "budget": budget_prop(DEFAULT_BUDGET),
                     "min_confidence": confidence_prop_defaulting(PREVIEW_CALLER_MIN_CONFIDENCE)
@@ -378,7 +405,7 @@ writes nothing.",
                     "language": singular_filter_prop(
                         "One language, as the index labels it. Same as a single entry of languages."),
                     "languages": scope_languages_prop("the name query"),
-                    "kind": singular_filter_prop(
+                    "kind": singular_kind_prop(
                         "One symbol kind, ignoring case. Same as a single entry of kinds."),
                     "kinds": scope_kinds_prop(),
                     "limit": {"type": "integer", "minimum": 1,
@@ -393,7 +420,8 @@ writes nothing.",
             the response's `budget`."
                     },
                     "depth": depth_prop(DEFAULT_DEPTH as u32),
-                    "min_confidence": confidence_prop()
+                    "min_confidence": confidence_prop(),
+                    "min_rung": rung_prop()
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -409,12 +437,13 @@ writes nothing.",
                         "items": {"type": "string", "maxLength": MAX_ARG_CHARS},
                         "minItems": 1,
                         "maxItems": MAX_NEIGHBOR_TARGETS,
-                        "description": "Symbols or file paths the change touches. More than the \
+                        "description": "Symbols, file paths, or `file::symbol` IDs the change touches. More than the \
             maximum is refused, never silently trimmed."
                     },
                     "budget": budget_prop(DEFAULT_BUDGET),
                     "depth": depth_prop(DEFAULT_DEPTH as u32),
-                    "min_confidence": confidence_prop()
+                    "min_confidence": confidence_prop(),
+                    "min_rung": rung_prop()
                 },
                 "required": ["targets"],
                 "additionalProperties": false

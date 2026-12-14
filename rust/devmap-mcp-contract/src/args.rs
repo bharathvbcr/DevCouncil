@@ -38,7 +38,10 @@ fn default_preview_min_confidence() -> f32 {
 
 /// Canonical arguments for `devmap_status`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct StatusArgs {}
+pub struct StatusArgs {
+    #[serde(default)]
+    pub summary: bool,
+}
 
 /// Canonical arguments for `devmap_search`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,6 +86,8 @@ pub struct ImpactArgs {
     #[serde(default = "default_depth")]
     pub depth: usize,
     #[serde(default)]
+    pub min_confidence: f32,
+    #[serde(default)]
     pub min_rung: Option<String>,
     #[serde(default)]
     pub layers: bool,
@@ -98,6 +103,8 @@ pub struct TraceArgs {
     pub budget: u32,
     #[serde(default = "default_depth")]
     pub depth: usize,
+    #[serde(default)]
+    pub min_confidence: f32,
     #[serde(default)]
     pub min_rung: Option<String>,
 }
@@ -171,6 +178,8 @@ pub struct ExploreArgs {
     pub depth: usize,
     #[serde(default)]
     pub min_confidence: f32,
+    #[serde(default)]
+    pub min_rung: Option<String>,
 }
 
 /// Canonical arguments for `devmap_affected_tests`.
@@ -183,6 +192,8 @@ pub struct AffectedTestsArgs {
     pub depth: usize,
     #[serde(default)]
     pub min_confidence: f32,
+    #[serde(default)]
+    pub min_rung: Option<String>,
 }
 
 /// Canonical arguments for `devmap_ask_evidence`.
@@ -194,7 +205,13 @@ pub struct AskEvidenceArgs {
     #[serde(default = "default_ask_min_confidence")]
     pub min_confidence: f32,
     #[serde(default)]
+    pub min_rung: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
     pub paths: Vec<String>,
+    #[serde(default)]
+    pub language: Option<String>,
     #[serde(default)]
     pub languages: Vec<String>,
 }

@@ -38,3 +38,23 @@ func envConfigGap(taskID, reason string) Gap {
 		Blocking:       true,
 	}
 }
+
+// verificationConfigGap is the blocking hard-safety gap for an invalid
+// verification.* or execution.* setting in .devcouncil/config.yaml.
+func verificationConfigGap(taskID, path, reason string) Gap {
+	if path == "" {
+		path = ".devcouncil/config.yaml"
+	}
+	return Gap{
+		ID:       StableGapID(taskID, "VERIFICATION-CONFIG-INVALID"),
+		Severity: "high",
+		GapType:  VerificationConfigInvalid,
+		TaskID:   taskID,
+		Description: "The verification config " + path + " contains invalid or unknown verification.*/execution.* settings: " +
+			reason,
+		Evidence:       []string{path, reason},
+		RecommendedFix: "Fix the verification.* and execution.* settings in " + path + ", then re-verify.",
+		Blocking:       true,
+		File:           filePtr(path),
+	}
+}
