@@ -84,7 +84,7 @@ fn doctor_report(
     let mcp_registrations = mcp_registration_inventory(&abs_root);
     let duplicate_mcp = duplicate_registration_message(&mcp_registrations);
     let store_probe = probe_doctor_store(db, schema_version);
-    let mismatches = doctor_edge_confidence_mismatches(db, &store_probe);
+    let mismatches = probe_edge_confidence_mismatches(&store_probe);
     let (search_index_damaged, search_index_warning) = doctor_search_index_health(&store_probe);
     let (missing_indexes, store_index_warning) = doctor_store_index_health(&store_probe);
     let mut report = serde_json::json!({
@@ -363,9 +363,21 @@ enum DoctorStoreProbe {
     },
 }
 
-/// Only when the stored schema is the one this binary speaks — `Store::open`
-/// migrates, and a probe must not rewrite a store it was only asked to judge.
+/// Probe the local store read-only, falling back to a stacked worktree's
+/// `stack_lease.json` base snapshot when no local store exists.
+///
+/// Only opens when the stored schema is the one this binary speaks —
+/// `Store::open` migrates, and a probe must not rewrite a store it was only
+/// asked to judge.
 fn probe_doctor_store(db: &std::path::Path, schema_version: Option<i32>) -> DoctorStoreProbe {
+    match probe_doctor_store_at(db, schema_version) {
+        DoctorStoreProbe::Missing => probe_stacked_lease_store(db),
+        other => other,
+    }
+}
+
+/// Probe a single store path read-only without consulting `stack_lease.json`.
+fn probe_doctor_store_at(db: &std::path::Path, schema_version: Option<i32>) -> DoctorStoreProbe {
     match schema_version {
         None => DoctorStoreProbe::Missing,
         Some(version) if version != devmap_store::CURRENT_SCHEMA_VERSION => {
@@ -386,6 +398,49 @@ fn probe_doctor_store(db: &std::path::Path, schema_version: Option<i32>) -> Doct
                 }
             }
         },
+    }
+}
+
+/// Resolve a stacked worktree's `stack_lease.json` next to `db` and probe its
+/// leased `base.sqlite` snapshot read-only.
+fn probe_stacked_lease_store(db: &std::path::Path) -> DoctorStoreProbe {
+    let lease_path = db.parent().map(|dir| dir.join("stack_lease.json"));
+    match lease_path {
+        Some(path) if path.is_file() => {
+            let lease = match devmap_query::stacked::StackLease::read_from(&path) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    return DoctorStoreProbe::Unreadable {
+                        reason: format!("stacked worktree lease is corrupt or unreadable: {error}"),
+                        missing_indexes: None,
+                        store_index_warning: None,
+                    };
+                }
+            };
+            let base_sqlite = lease.base_sqlite_path();
+            if !base_sqlite.is_file() {
+                return DoctorStoreProbe::Unreadable {
+                    reason: format!(
+                        "stacked worktree lease points to missing base snapshot {}",
+                        base_sqlite.display()
+                    ),
+                    missing_indexes: None,
+                    store_index_warning: None,
+                };
+            }
+            let base_schema = match Store::stored_schema_version(&base_sqlite) {
+                Ok(schema) => schema,
+                Err(error) => {
+                    return DoctorStoreProbe::Unreadable {
+                        reason: format!("stacked base store unreadable: {error}"),
+                        missing_indexes: None,
+                        store_index_warning: None,
+                    };
+                }
+            };
+            probe_doctor_store_at(&base_sqlite, base_schema)
+        }
+        _ => DoctorStoreProbe::Missing,
     }
 }
 
@@ -412,47 +467,11 @@ fn doctor_store_index_health(probe: &DoctorStoreProbe) -> (Option<Vec<String>>, 
 /// not mask edge confidence health, and only when the stored schema is the one
 /// this binary speaks — `Store::open` migrates, and a probe must not rewrite a
 /// store it was only asked to judge. A stacked worktree with no store of its
-/// own is judged through its lease's base snapshot. `Err` carries why edge
-/// confidence was not measured — no store, a schema this binary does not read,
-/// no generation, or a read that failed — so the report can say so instead of
-/// failing the whole diagnosis over one check.
-fn doctor_edge_confidence_mismatches(
-    db: &std::path::Path,
-    probe: &DoctorStoreProbe,
-) -> Result<usize, String> {
-    match probe {
-        DoctorStoreProbe::Missing => {
-            let lease_path = db.parent().map(|dir| dir.join("stack_lease.json"));
-            match lease_path {
-                Some(path) if path.is_file() => {
-                    let lease =
-                        devmap_query::stacked::StackLease::read_from(&path).map_err(|error| {
-                            format!("stacked worktree lease is corrupt or unreadable: {error}")
-                        })?;
-                    let base_sqlite = lease.base_sqlite_path();
-                    if !base_sqlite.is_file() {
-                        return Err(format!(
-                            "stacked worktree lease points to missing base snapshot {}",
-                            base_sqlite.display()
-                        ));
-                    }
-                    let base_schema = Store::stored_schema_version(&base_sqlite)
-                        .map_err(|error| format!("stacked base store unreadable: {error}"))?;
-                    match probe_doctor_store(&base_sqlite, base_schema) {
-                        DoctorStoreProbe::Missing => {
-                            Err("no devmap store at this path".to_string())
-                        }
-                        base_probe => probe_edge_confidence_mismatches(&base_probe),
-                    }
-                }
-                _ => Err("no devmap store at this path".to_string()),
-            }
-        }
-        other => probe_edge_confidence_mismatches(other),
-    }
-}
-
-/// Edge-confidence mismatches read from an already-probed store.
+/// own is judged through its lease's base snapshot (resolved once during
+/// [`probe_doctor_store`]). `Err` carries why edge confidence was not measured
+/// — no store, a schema this binary does not read, no generation, or a read
+/// that failed — so the report can say so instead of failing the whole
+/// diagnosis over one check.
 fn probe_edge_confidence_mismatches(probe: &DoctorStoreProbe) -> Result<usize, String> {
     match probe {
         DoctorStoreProbe::Missing => Err("no devmap store at this path".to_string()),
