@@ -17,7 +17,7 @@ exported_unreferenced	spm/Sources/DemoMain/DemoApp.swift::Theme.accent	nothing i
 exported_unreferenced	spm/Sources/DemoMain/Dial.swift::Dial	nothing constructs it
 exported_unreferenced	spm/Sources/DemoMain/Dial.swift::Dial.updateDrag	nothing calls it
 exported_unreferenced	spm/Sources/DemoMain/Dial.swift::DemoStyle	nothing applies it
-live	spm/Sources/DemoMain/Dial.swift::Dial.forwardSpan	P5: updateDrag calls it with implicit self (Dial.swift:7)
+transitively_dead	spm/Sources/DemoMain/Dial.swift::Dial.forwardSpan	only caller Dial.updateDrag (Dial.swift:7), which nothing calls; was live: P5: updateDrag calls it with implicit self (Dial.swift:7)
 exempt	spm/Sources/DemoMain/Dial.swift::DemoStyle.body	P6: ViewModifier requirement, called by SwiftUI
 # Third pass (2026-10-10): P7 `@objc` / `#selector` members of an executable target are never candidates.
 exported_unreferenced	spm/Sources/DemoMain/Tapper.swift::Tapper	nothing in DemoMain constructs it
