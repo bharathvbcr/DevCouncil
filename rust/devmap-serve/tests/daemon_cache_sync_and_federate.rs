@@ -179,7 +179,15 @@ mod unix_tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         std::fs::write(dir.join("lib.rs"), "pub fn initial() {}\n").expect("write src");
 
-        let db = dir.join("devmap.sqlite");
+        // The store lives where the daemon puts it, under the state directory
+        // the source walk never indexes. Since #345 a settled drain refreshes
+        // `<db>.artifacts.json` beside the store, and that stamp relies on this
+        // placement to stay out of the inventory (see `artifact_stamp_path`).
+        // A store at the source root got its own stamp indexed as a JSON
+        // source, so every refresh made the tree stale again, freshness never
+        // settled and the push this test waits for never armed.
+        let db = devmap_extract::paths::store_path(&dir);
+        std::fs::create_dir_all(db.parent().expect("store parent")).expect("mkdir state dir");
         let sock = dir.join("ipc.sock");
         let store = Store::open(&db).expect("open store");
         let runner = Arc::new(RecordingRunner::new());
