@@ -147,3 +147,46 @@ func TestApprovalTicketVerifyConsumeReplayAndTamper(t *testing.T) {
 		t.Fatalf("expected plan_digest mismatch on tampered item, got: %v", err)
 	}
 }
+
+func TestCommandGateDeniesUninspectableGraphQLPayloadHard(t *testing.T) {
+	gate := CommandGate{
+		HardRules:             true,
+		GlobalAllowedCommands: []string{"gh *", "cat *"},
+	}
+	task := &dc.Task{ID: "T-1", AllowedCommands: []string{"gh *", "cat *"}}
+
+	blocked := []string{
+		"gh api graphql --input m.json",
+		"gh api graphql --input=m.json",
+		"gh api --input m.json graphql",
+		"cat m.json | gh api graphql --input -",
+		"cat m.json | gh api graphql --input=-",
+		"gh api graphql -F query=@m.graphql",
+		"gh api graphql -F query=@-",
+		"gh api graphql -Fquery=@m.graphql",
+		"gh api graphql --field query=@m.graphql",
+		"gh api graphql --field=query=@m.graphql",
+		"gh api graphql -f query=@m.graphql",
+		"gh api graphql --raw-field=query=@-",
+		`gh api graphql -f query="$Q"`,
+		"gh api graphql -f query=`cat m.graphql`",
+	}
+	for _, cmd := range blocked {
+		d := gate.EvaluateCommand(cmd, task)
+		if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandRemotePrMutation {
+			t.Errorf("EvaluateCommand(%q) = %s/%s/%s, want deny/hard/%s",
+				cmd, d.Action, d.Severity, d.Rule, RuleCommandRemotePrMutation)
+		}
+	}
+
+	allowed := []string{
+		`gh api graphql -f query='query { viewer { login } }'`,
+		`gh api graphql -F owner=acme -f query='query($owner: String!) { repository(owner: $owner, name: "app") { id } }'`,
+	}
+	for _, cmd := range allowed {
+		d := gate.EvaluateCommand(cmd, task)
+		if d.Action == Deny && d.Rule == RuleCommandRemotePrMutation {
+			t.Errorf("EvaluateCommand(%q) unexpectedly fired %s: %s", cmd, d.Rule, d.Reason)
+		}
+	}
+}

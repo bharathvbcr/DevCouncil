@@ -235,6 +235,11 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 	var endpoint string
 	var headOID string
 	var prMutationGraphQL bool
+	// bodyOpaque records a request body the gate cannot read from the
+	// command line: --input (a file or stdin), a field whose value gh may
+	// read from a file (`key=@path`, `key=@-`), or a field computed by a
+	// shell expansion.
+	bodyOpaque := false
 
 	for i := 0; i < len(args); i++ {
 		tok := args[i].text
@@ -256,8 +261,14 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 			method = strings.ToUpper(strings.TrimSpace(tok[2:]))
 		case tok == "-f" || tok == "-F" || tok == "--field" || tok == "--raw-field" || tok == "--input":
 			hasBodyField = true
+			if tok == "--input" {
+				bodyOpaque = true
+			}
 			if i+1 < len(args) {
 				val := args[i+1].text
+				if tok != "--input" && apiFieldOpaque(args[i+1], val) {
+					bodyOpaque = true
+				}
 				if oid := extractShaField(val); oid != "" {
 					headOID = oid
 				}
@@ -269,6 +280,9 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 		case strings.HasPrefix(tok, "--field=") || strings.HasPrefix(tok, "--raw-field=") ||
 			strings.HasPrefix(tok, "--input=") || strings.HasPrefix(tok, "-f") || strings.HasPrefix(tok, "-F"):
 			hasBodyField = true
+			if strings.HasPrefix(tok, "--input=") || apiFieldOpaque(args[i], apiInlineFieldText(tok)) {
+				bodyOpaque = true
+			}
 			if oid := extractShaField(tok); oid != "" {
 				headOID = oid
 			}
@@ -289,6 +303,12 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 		}
 	}
 
+	if isGraphQL && bodyOpaque {
+		return RemotePrMutation{
+			Action: "api_mutation",
+			Reason: "GraphQL call (`gh api graphql`) whose request body cannot be inspected from the command line (--input, an @file field, or a shell expansion) may mutate a pull request and requires a valid, single-use signed approval ticket.",
+		}, true
+	}
 	if isGraphQL && prMutationGraphQL {
 		return RemotePrMutation{
 			Action:  "api_mutation",
@@ -328,6 +348,29 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 		HeadOID: headOID,
 		Reason:  "Mutating GitHub pull-request API call (`gh api " + endpoint + "`) requires a valid, single-use signed approval ticket.",
 	}, true
+}
+
+// apiInlineFieldText returns the key=value text of a gh api field flag that
+// carries its value in the same word (`--field=k=v`, `--raw-field=k=v`,
+// `-fk=v`, `-Fk=v`).
+func apiInlineFieldText(tok string) string {
+	for _, prefix := range []string{"--field=", "--raw-field=", "-f", "-F"} {
+		if strings.HasPrefix(tok, prefix) {
+			return strings.TrimPrefix(tok, prefix)
+		}
+	}
+	return tok
+}
+
+// apiFieldOpaque reports whether a gh api field's value is not an inline
+// literal: gh reads `@path` and `@-` from a file or stdin, and a shell
+// expansion is computed at run time.
+func apiFieldOpaque(word shellWord, field string) bool {
+	if word.expands || word.ansiC {
+		return true
+	}
+	_, value, _ := strings.Cut(field, "=")
+	return strings.HasPrefix(value, "@")
 }
 
 func parseApiPrEndpoint(endpoint string) (uint64, bool) {
