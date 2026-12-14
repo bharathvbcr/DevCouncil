@@ -308,7 +308,7 @@ func attachInstallDiagnostics(report *doctorReport, root, prefix, pathEnv string
 	case "corrupt":
 		report.Warnings = append(report.Warnings, "domain skills receipt corrupt: "+domainSkills.Error)
 	case "drift":
-		report.Warnings = append(report.Warnings, fmt.Sprintf("domain skills drift: %d missing, %d modified (run `devcouncil skills install`)",
+		report.Warnings = append(report.Warnings, fmt.Sprintf("domain skills drift: %d missing, %d modified (run `devcouncil skills scaffold`)",
 			len(domainSkills.Missing), len(domainSkills.Drifted)))
 	}
 
@@ -318,7 +318,7 @@ func attachInstallDiagnostics(report *doctorReport, root, prefix, pathEnv string
 	case "corrupt":
 		report.Warnings = append(report.Warnings, "agents receipt corrupt: "+agentDrift.Error)
 	case "drift":
-		report.Warnings = append(report.Warnings, fmt.Sprintf("agents drift: %d missing, %d modified (run `devcouncil integrate antigravity`)",
+		report.Warnings = append(report.Warnings, fmt.Sprintf("agents drift: %d missing, %d modified (run `devcouncil integrate antigravity --apply`)",
 			len(agentDrift.Missing), len(agentDrift.Drifted)))
 	}
 }
@@ -507,19 +507,7 @@ func inspectDomainSkillsDrift(root string) *assetDriftReport {
 	if !ok {
 		return out
 	}
-	destSet := map[string]bool{}
-	for rel := range files {
-		parts := strings.Split(filepath.ToSlash(rel), "/")
-		if len(parts) >= 3 && parts[len(parts)-1] == "SKILL.md" {
-			destSet[strings.Join(parts[:len(parts)-2], "/")] = true
-		}
-	}
-	dests := make([]string, 0, len(destSet))
-	for d := range destSet {
-		dests = append(dests, d)
-	}
-	slices.Sort(dests)
-	if len(dests) == 0 {
+	if len(files) == 0 {
 		out.Status = "ok"
 		return out
 	}
@@ -529,22 +517,42 @@ func inspectDomainSkillsDrift(root string) *assetDriftReport {
 		out.Error = err.Error()
 		return out
 	}
-	for _, dest := range dests {
-		for _, sk := range embedded {
-			rel := filepath.ToSlash(filepath.Join(dest, sk.Name, "SKILL.md"))
-			full := filepath.Join(root, filepath.FromSlash(rel))
-			onDisk, err := os.ReadFile(full)
-			if err != nil {
-				if os.IsNotExist(err) {
-					out.Missing = append(out.Missing, rel)
-				} else {
-					out.Drifted = append(out.Drifted, rel)
-				}
-				continue
+	byName := make(map[string][]byte, len(embedded))
+	for _, sk := range embedded {
+		byName[sk.Name] = sk.Content
+	}
+	rels := make([]string, 0, len(files))
+	for rel := range files {
+		rels = append(rels, rel)
+	}
+	slices.Sort(rels)
+	for _, rel := range rels {
+		slashRel := filepath.ToSlash(rel)
+		parts := strings.Split(slashRel, "/")
+		if len(parts) < 2 || parts[len(parts)-1] != "SKILL.md" {
+			continue
+		}
+		skillName := parts[len(parts)-2]
+		want, ok := byName[skillName]
+		if !ok {
+			continue
+		}
+		full, safe := receiptPathWithinRoot(root, rel)
+		if !safe {
+			out.Drifted = append(out.Drifted, slashRel)
+			continue
+		}
+		onDisk, err := os.ReadFile(full)
+		if err != nil {
+			if os.IsNotExist(err) {
+				out.Missing = append(out.Missing, slashRel)
+			} else {
+				out.Drifted = append(out.Drifted, slashRel)
 			}
-			if !bytes.Equal(onDisk, sk.Content) {
-				out.Drifted = append(out.Drifted, rel)
-			}
+			continue
+		}
+		if !bytes.Equal(onDisk, want) {
+			out.Drifted = append(out.Drifted, slashRel)
 		}
 	}
 	if len(out.Missing) > 0 || len(out.Drifted) > 0 {
@@ -553,6 +561,28 @@ func inspectDomainSkillsDrift(root string) *assetDriftReport {
 		out.Status = "ok"
 	}
 	return out
+}
+
+func receiptPathWithinRoot(root, rel string) (string, bool) {
+	if rel == "" || filepath.IsAbs(rel) || filepath.VolumeName(rel) != "" {
+		return "", false
+	}
+	normalized := strings.ReplaceAll(rel, "\\", "/")
+	if strings.HasPrefix(normalized, "/") {
+		return "", false
+	}
+	for _, seg := range strings.Split(normalized, "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	cleanRoot := filepath.Clean(root)
+	full := filepath.Join(cleanRoot, filepath.FromSlash(normalized))
+	relCheck, err := filepath.Rel(cleanRoot, full)
+	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
+		return "", false
+	}
+	return full, true
 }
 
 func inspectAgentsDrift(root string) *assetDriftReport {
