@@ -312,13 +312,18 @@ enum BlobRead {
     Unreadable(String),
 }
 
-fn git_read_blob(root: &Path, rev: &str, rel_path: &str) -> BlobRead {
+/// Read the blob at `rev:rel_path`, reading no more than `limit` bytes of its
+/// content (plus one, to tell a blob over the limit from one at it). A blob
+/// whose size git reports as over `limit` is `TooLarge` with that size and
+/// its content is not read; when the size cannot be parsed, the content read
+/// is capped and an over-limit blob is `TooLarge` with the bytes read.
+fn git_read_blob(root: &Path, rev: &str, rel_path: &str, limit: u64) -> BlobRead {
     let spec = format!("{rev}:{rel_path}");
     let size_out = run_git(root, &["cat-file", "-s", &spec], GIT_BOUNDS.stdout_cap);
     match size_out {
         Ok(out) if out.status.success() => {
             if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
-                if bytes > devmap_extract::MAX_SOURCE_BYTES {
+                if bytes > limit {
                     return BlobRead::TooLarge { bytes };
                 }
             }
@@ -329,14 +334,14 @@ fn git_read_blob(root: &Path, rev: &str, rel_path: &str) -> BlobRead {
         Err(err) => return BlobRead::Unreadable(err.to_string()),
     }
 
-    // One byte past the source ceiling is enough to know the blob is over it.
-    let blob_cap = usize::try_from(devmap_extract::MAX_SOURCE_BYTES)
+    // One byte past the limit is enough to know the blob is over it.
+    let blob_cap = usize::try_from(limit)
         .unwrap_or(usize::MAX)
         .saturating_add(1);
     let out = run_git(root, &["cat-file", "-p", &spec], blob_cap);
     match out {
         Ok(out) if out.status.success() => {
-            if out.stdout_truncated || out.stdout.len() as u64 > devmap_extract::MAX_SOURCE_BYTES {
+            if out.stdout_truncated || out.stdout.len() as u64 > limit {
                 return BlobRead::TooLarge {
                     bytes: out.stdout.len() as u64,
                 };
@@ -481,7 +486,7 @@ pub fn diff_check_store(
         // Read base source (empty for Added).
         let base_source = match &entry.kind {
             FileChangeKind::Added => String::new(),
-            _ => match git_read_blob(root, &base_sha, old_path) {
+            _ => match git_read_blob(root, &base_sha, old_path, devmap_extract::MAX_SOURCE_BYTES) {
                 BlobRead::Content(src) => src,
                 BlobRead::TooLarge { bytes } => {
                     degraded.push(DiffCheckDegraded {
@@ -508,7 +513,12 @@ pub fn diff_check_store(
         // Read head source (empty for Deleted).
         let head_source = match &entry.kind {
             FileChangeKind::Deleted => String::new(),
-            _ => match git_read_blob(root, &head_sha, &entry.path) {
+            _ => match git_read_blob(
+                root,
+                &head_sha,
+                &entry.path,
+                devmap_extract::MAX_SOURCE_BYTES,
+            ) {
                 BlobRead::Content(src) => src,
                 BlobRead::TooLarge { bytes } => {
                     degraded.push(DiffCheckDegraded {
@@ -862,7 +872,9 @@ fn route_index_unbound_reason(indexed_head: Option<&str>, head_sha: &str) -> Opt
 ///
 /// Each such file costs a head-blob read (each at most
 /// `MAX_SOURCE_BYTES`). At most `max_head_reads` are made, reading at most
-/// `max_head_bytes` in all, and `cancel` is checked before each; a check
+/// `max_head_bytes` in all (a blob over what is left is refused on the size
+/// git reports, before its content is read), and `cancel` is checked before
+/// each; a check
 /// stopped early has not verified the binding and says so, rather than
 /// reporting the checkout as bound.
 #[allow(clippy::too_many_arguments)]
@@ -946,16 +958,21 @@ fn route_checkout_unbound_reason(
             }
             head_reads += 1;
             let left = max_head_bytes - head_bytes;
-            let head_consumer = match git_read_blob(root, head_sha, &candidate) {
-                BlobRead::Content(text) if text.len() as u64 > left => {
-                    return Some(format!(
-                        "`{candidate}` at {head_sha} is larger than the {left} bytes the route \
-                         scan left; the route inputs' binding is unverified"
-                    ));
-                }
+            // Read no more than the budget has left, nor more than one source
+            // file may hold: a blob over either is refused before its content
+            // is read.
+            let limit = left.min(devmap_extract::MAX_SOURCE_BYTES);
+            let head_consumer = match git_read_blob(root, head_sha, &candidate, limit) {
                 BlobRead::Content(text) => {
                     head_bytes += text.len() as u64;
                     text_may_consume_mapped_route(&text, mapped)
+                }
+                // Within the per-file cap, so over only what the budget left.
+                BlobRead::TooLarge { bytes } if bytes <= devmap_extract::MAX_SOURCE_BYTES => {
+                    return Some(format!(
+                        "`{candidate}` at {head_sha} is {bytes} bytes, larger than the {left} \
+                         bytes the route scan left; the route inputs' binding is unverified"
+                    ));
                 }
                 // Unread at the head, it may have been a consumer there.
                 BlobRead::TooLarge { .. } | BlobRead::Unreadable(_) => true,
@@ -1613,6 +1630,85 @@ mod tests {
             let reason = check(&Cancel::new(), 10, bytes)
                 .expect("a check out of bytes is not a bound checkout");
             assert!(reason.contains("unverified"), "{bytes} bytes: {reason}");
+        }
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// `git_read_blob` refuses a blob over its limit on the size git reports,
+    /// without reading the content: the refusal carries the blob's full size,
+    /// where a content read capped at the limit could report at most limit + 1.
+    #[test]
+    fn git_read_blob_refuses_a_blob_over_its_limit_before_reading_it() {
+        let (repo, _) = init_repo();
+        let big = "x".repeat(10_000);
+        let head_sha = write_and_commit(
+            &repo,
+            &[("big.txt", &big), ("one.txt", "y"), ("empty.txt", "")],
+            "head",
+        );
+        let read = |path: &str, limit: u64| git_read_blob(&repo, &head_sha, path, limit);
+
+        for limit in [0, 1, 100, 9_999] {
+            match read("big.txt", limit) {
+                BlobRead::TooLarge { bytes } => assert_eq!(bytes, 10_000, "limit {limit}"),
+                _ => panic!("limit {limit}: a 10000-byte blob is over it"),
+            }
+        }
+        for limit in [10_000, devmap_extract::MAX_SOURCE_BYTES, u64::MAX] {
+            match read("big.txt", limit) {
+                BlobRead::Content(text) => assert_eq!(text, big, "limit {limit}"),
+                _ => panic!("limit {limit}: a 10000-byte blob fits"),
+            }
+        }
+        // A limit of 0 still reads an empty blob and refuses a one-byte one.
+        assert!(matches!(read("empty.txt", 0), BlobRead::Content(text) if text.is_empty()));
+        assert!(matches!(
+            read("one.txt", 0),
+            BlobRead::TooLarge { bytes: 1 }
+        ));
+        assert!(matches!(read("one.txt", 1), BlobRead::Content(text) if text == "y"));
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// A head blob over the bytes the checkout check has left is refused on
+    /// the size git reports, before its content is read. The reason names
+    /// the blob's full size, which only the size query knows: a content read
+    /// capped at the remaining budget could report at most one byte past it.
+    #[test]
+    fn a_head_blob_over_the_remaining_bytes_is_refused_before_it_is_read() {
+        let (repo, _) = init_repo();
+        let big = format!("export const big = \"{}\";\n", "x".repeat(10_000));
+        let big_len = big.len() as u64;
+        let head_sha = write_and_commit(&repo, &[("big.ts", &big)], "head");
+        fs::write(repo.join("big.ts"), "export const big = 1;\n").unwrap();
+        let route_paths = BTreeSet::new();
+        let graph_paths: BTreeSet<&str> = ["big.ts"].into_iter().collect();
+        let mapped = serde_json::json!({"routes": [{"path": "/api/me", "verb": "GET"}]});
+        let check = |max_head_bytes: u64| {
+            route_checkout_unbound_reason(
+                &repo,
+                &head_sha,
+                &route_paths,
+                &graph_paths,
+                &mapped,
+                &Cancel::new(),
+                10,
+                max_head_bytes,
+            )
+        };
+
+        // Room for the whole blob: read, no route consumer, bound.
+        assert_eq!(check(big_len), None);
+
+        for budget in [1, 100, big_len - 1] {
+            let reason = check(budget).expect("a blob over the budget is not a bound checkout");
+            assert!(reason.contains("unverified"), "{budget} bytes: {reason}");
+            assert!(
+                reason.contains(&format!("is {big_len} bytes")),
+                "{budget} bytes: the refusal must come from the size query: {reason}"
+            );
         }
 
         let _ = fs::remove_dir_all(&repo);
