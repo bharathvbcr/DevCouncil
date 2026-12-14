@@ -48,6 +48,7 @@ on:
       - "backend/go_orchestrator/gussetfn/**"
       - "backend/go_orchestrator/policy/**"
       - "backend/go_orchestrator/fnmatch/**"
+      - "tests/synthetic_benchmarks/**"
   pull_request:
     paths:
       - "rust/devmap-*/**"
@@ -87,6 +88,7 @@ on:
       - "backend/go_orchestrator/gussetfn/**"
       - "backend/go_orchestrator/policy/**"
       - "backend/go_orchestrator/fnmatch/**"
+      - "tests/synthetic_benchmarks/**"
   workflow_dispatch:
   # The macOS and Windows legs are off pull requests; this keeps them checked
   # even on a day nothing lands.
@@ -400,3 +402,46 @@ jobs:
           workspaces: rust/dc-sparse-encode
       - name: Test
         run: bash dc-sparse-encode/ci-test.sh
+
+  synthetic-benchmarks:
+    name: synthetic benchmarks (real devmap CLI)
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+          workspaces: rust
+      - name: Install pytest
+        run: sudo apt-get update && sudo apt-get install -y python3-pytest
+      - name: Build devmap binary
+        working-directory: rust
+        run: cargo build --locked -p devmap-cli --bin devmap
+      - name: Run synthetic benchmarks against real devmap CLI
+        run: |
+          set -euo pipefail
+          DEVMAP_BIN="$PWD/rust/target/debug/devmap" pytest -v tests/synthetic_benchmarks/
+      - name: Negative control — broken or missing devmap fails the suite
+        run: |
+          set -euo pipefail
+          stub="$RUNNER_TEMP/broken-devmap-stub"
+          cat <<'EOF' > "$stub"
+          #!/usr/bin/env bash
+          echo '{}'
+          EOF
+          chmod +x "$stub"
+          if DEVMAP_BIN="$stub" pytest tests/synthetic_benchmarks/; then
+            echo "::error::Synthetic benchmarks passed against a broken devmap stub"
+            exit 1
+          fi
+          if DEVMAP_BIN="$RUNNER_TEMP/missing-devmap-bin" pytest tests/synthetic_benchmarks/; then
+            echo "::error::Synthetic benchmarks passed with a missing DEVMAP_BIN"
+            exit 1
+          fi
+
