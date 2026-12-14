@@ -78,7 +78,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		})
 		if err := emitPRGateOutputs(ctx, rep, nil, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
 			console.Errorf("pr-gate: %v\n", err)
-			return rep, prgate.ExitError
+			return prGateEmitFailed(rep)
 		}
 		return rep, rep.ExitCode
 	}
@@ -105,7 +105,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		})
 		if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
 			console.Errorf("pr-gate: %v\n", err)
-			return rep, prgate.ExitError
+			return prGateEmitFailed(rep)
 		}
 		return rep, rep.ExitCode
 	}
@@ -126,7 +126,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		})
 		if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
 			console.Errorf("pr-gate: %v\n", err)
-			return rep, prgate.ExitError
+			return prGateEmitFailed(rep)
 		}
 		return rep, rep.ExitCode
 	}
@@ -144,7 +144,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		})
 		if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
 			console.Errorf("pr-gate: %v\n", err)
-			return rep, prgate.ExitError
+			return prGateEmitFailed(rep)
 		}
 		return rep, rep.ExitCode
 	}
@@ -311,7 +311,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
 		console.Errorf("pr-gate: %v\n", err)
-		return rep, prgate.ExitError
+		return prGateEmitFailed(rep)
 	}
 
 	// Opt-in Stage 2 multi-persona Bedrock review: NEVER runs unless --llm-review
@@ -319,10 +319,36 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	if lr := opts.LLMReview; lr.Enabled && rangeGitErr == nil {
 		if err := runOptInPRReview(ctx, git, opts.Root, mergeBaseSHA, headSHA, blast, scrubber, lr.BedrockRegion, lr.BedrockModel, lr.BedrockTier, lr.BudgetCapUSD, lr.BudgetLedger, lr.ReviewRecordOut, lr.SigningKeyID); err != nil {
 			console.Errorf("pr-gate: llm-review: %v\n", err)
-			return rep, prgate.ExitError
+			return prGateAsError(rep, prGateLLMReviewFailedCode, "devcouncil pr-gate: opt-in LLM review failed")
 		}
 	}
 	return rep, rep.ExitCode
+}
+
+const (
+	// prGateEmitFailedCode marks a report whose output files or stdout could
+	// not be written; any markdown left on disk may describe the evaluated
+	// outcome rather than this error.
+	prGateEmitFailedCode      = "report_emit_failed"
+	prGateLLMReviewFailedCode = "llm_review_failed"
+)
+
+// prGateEmitFailed rewrites rep after a failed emission so no caller can
+// publish the evaluated (possibly successful) state for a run that exits with
+// an error.
+func prGateEmitFailed(rep prgate.Report) (prgate.Report, int) {
+	return prGateAsError(rep, prGateEmitFailedCode, "devcouncil pr-gate: report emission failed")
+}
+
+// prGateAsError keeps rep's identity and ShouldPost but replaces its outcome,
+// exit code and commit-status fields with an error.
+func prGateAsError(rep prgate.Report, code, desc string) (prgate.Report, int) {
+	rep.Outcome = prgate.OutcomeError
+	rep.ExitCode = prgate.ExitError
+	rep.StatusState = "error"
+	rep.ErrorCode = code
+	rep.StatusDescription = desc
+	return rep, prgate.ExitError
 }
 
 func runPRGateAction(args []string) int {
@@ -613,8 +639,10 @@ func runPRGateAction(args []string) int {
 	}
 
 	// 4. Write GitHub Job Summary for all PRs (including forks) unless skipped.
+	// After a failed emission the markdown on disk (if any) still describes
+	// the evaluated outcome, so it is neither summarized nor posted.
 	var mdText string
-	if mdBytes, err := os.ReadFile(mdOut); err == nil {
+	if mdBytes, err := os.ReadFile(mdOut); err == nil && rep.ErrorCode != prGateEmitFailedCode {
 		mdText = string(mdBytes)
 		if outcome != prgate.OutcomeSkipped {
 			if err := appendGitHubSummary(os.Getenv("GITHUB_STEP_SUMMARY"), mdBytes); err != nil {
