@@ -111,6 +111,13 @@ func TestPRGateE2EActionEmitFailureNeverPostsSuccess(t *testing.T) {
 			t.Fatalf("GITHUB_OUTPUT missing %q:\n%s", want, outText)
 		}
 	}
+	// The report files on disk were written before the failure and still
+	// describe the evaluated success, so no report path may be exported.
+	for _, want := range []string{"has_sarif=false\n", "report_json=\n", "report_markdown=\n", "report_sarif=\n"} {
+		if !strings.Contains(outText, want) {
+			t.Fatalf("GITHUB_OUTPUT missing %q after an emission failure:\n%s", want, outText)
+		}
+	}
 	if strings.Contains(outText, "success") {
 		t.Fatalf("GITHUB_OUTPUT must not carry a success state:\n%s", outText)
 	}

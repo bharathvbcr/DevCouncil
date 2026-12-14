@@ -652,16 +652,22 @@ func runPRGateAction(args []string) int {
 		}
 	}
 
-	// 5. Write GITHUB_OUTPUT.
+	// 5. Write GITHUB_OUTPUT. After a failed emission the report files on
+	// disk still describe the evaluated outcome, so no report is exported.
+	reportJSON, reportMD, reportSARIF := jsonOut, mdOut, sarifOut
+	if rep.ErrorCode == prGateEmitFailedCode {
+		reportJSON, reportMD, reportSARIF = "", "", ""
+		hasSARIF = false
+	}
 	if err := writeGitHubOutput(os.Getenv("GITHUB_OUTPUT"), [][2]string{
 		{"outcome", outcome},
 		{"exit_code", strconv.Itoa(exitCode)},
 		{"should_post", strconv.FormatBool(rep.ShouldPost)},
 		{"status_state", rep.StatusState},
 		{"has_sarif", strconv.FormatBool(hasSARIF)},
-		{"report_json", jsonOut},
-		{"report_markdown", mdOut},
-		{"report_sarif", sarifOut},
+		{"report_json", reportJSON},
+		{"report_markdown", reportMD},
+		{"report_sarif", reportSARIF},
 	}); err != nil {
 		emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: write GITHUB_OUTPUT: %v", err))
 		return prgate.ExitError
