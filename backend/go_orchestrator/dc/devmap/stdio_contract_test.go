@@ -402,9 +402,21 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	refusal := devmapStdout(t, bin, home, nil, "--json", "integrate", "cursor", "--project-root", root, "--check")
 	check("error_envelope", refusal)
 
-	// Guard against unexercised contract documents.
-	for name := range contract {
-		if !replayed[name] {
+	// Optional additive access-provenance queries: replay whenever the live binary supports them.
+	probeClient := New(bin, root)
+	t.Cleanup(func() { _ = probeClient.Close() })
+	if supported, err := probeClient.ProbeAccessProvenance(t.Context()); err != nil {
+		t.Errorf("ProbeAccessProvenance failed: %v", err)
+	} else if supported {
+		check("access_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "access", "--", "Alpha"))
+		check("writers_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "writers", "--", "Alpha"))
+	}
+
+	// Guard against unexercised required contract documents. Optional additive
+	// documents (such as access_result/writers_result on older binaries) are
+	// replayed above whenever the live binary advertises support.
+	for name, doc := range contract {
+		if !replayed[name] && !doc.Optional {
 			t.Errorf("protocols/devmap/stdio.v1.json defines %q, but TestTheLiveStdioContractReplay did not replay it", name)
 		}
 	}
