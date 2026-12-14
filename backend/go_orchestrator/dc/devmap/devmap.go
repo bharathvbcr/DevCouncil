@@ -348,8 +348,6 @@ type Status struct {
 	ContentBearingKeys    []string       `json:"content_bearing_keys,omitempty"`
 	PathKeys              []string       `json:"path_keys,omitempty"`
 	CoverageGaps          map[string]any `json:"coverage_gaps,omitempty"`
-	ContentBearingKeys    []string       `json:"content_bearing_keys,omitempty"`
-	PathKeys              []string       `json:"path_keys,omitempty"`
 }
 
 // Symbol is one search hit.
