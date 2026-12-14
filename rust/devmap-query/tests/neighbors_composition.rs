@@ -517,3 +517,72 @@ fn the_unfiltered_composition_is_unchanged_by_the_floor_it_now_accepts() {
         "the bottom rung excludes nothing"
     );
 }
+
+/// Missing targets in `neighbors` share recovery suggestions across `callers`
+/// and `callees` and stay identical to standalone `impact` and `trace`.
+#[test]
+fn missing_targets_share_identical_recovery_across_callers_and_callees() {
+    let store = fixture();
+    let engine = StoreQueryEngine::new(&store);
+    let missing = vec!["helpr".to_string(), "cor.py::helper".to_string()];
+
+    let composed = engine
+        .neighbors(&missing, 2000, 0.0, 2)
+        .expect("missing targets must still answer");
+    assert_eq!(composed.len(), missing.len());
+
+    for (entry, target) in composed.iter().zip(missing.iter()) {
+        assert_eq!(entry.callers.resolution, entry.callees.resolution);
+        let callers_rec = entry
+            .callers
+            .recovery
+            .as_ref()
+            .expect("callers recovery hint");
+        let callees_rec = entry
+            .callees
+            .recovery
+            .as_ref()
+            .expect("callees recovery hint");
+        assert_eq!(callers_rec.suggestions, callees_rec.suggestions);
+        assert!(
+            !callers_rec.suggestions.is_empty() && callers_rec.suggestions.len() <= 5,
+            "{target}: expected 1..=5 suggestions, got {:?}",
+            callers_rec.suggestions
+        );
+        assert!(
+            callers_rec
+                .suggestions
+                .iter()
+                .any(|s| s == "core.py::helper"),
+            "{target}: expected core.py::helper in {:?}",
+            callers_rec.suggestions
+        );
+
+        let separate_impact = engine
+            .impact(Request {
+                query: target.clone(),
+                token_budget: 2000,
+                min_confidence: 0.0,
+                max_depth: 2,
+            })
+            .unwrap();
+        let separate_trace = engine
+            .trace(Request {
+                query: target.clone(),
+                token_budget: 2000,
+                min_confidence: 0.0,
+                max_depth: 2,
+            })
+            .unwrap();
+        assert_eq!(entry.callers.resolution, separate_impact.resolution);
+        assert_eq!(entry.callees.resolution, separate_trace.resolution);
+        assert_eq!(
+            callers_rec.suggestions,
+            separate_impact.recovery.unwrap().suggestions
+        );
+        assert_eq!(
+            callees_rec.suggestions,
+            separate_trace.recovery.unwrap().suggestions
+        );
+    }
+}

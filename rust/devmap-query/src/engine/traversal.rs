@@ -558,50 +558,7 @@ fn top_scored_candidates(scores: std::collections::BTreeMap<String, u32>) -> Vec
         .collect()
 }
 
-/// Up to three close `file::symbol` names from the in-memory edge index,
-/// bounded to distinct symbols already in memory and checking cancellation.
-pub(super) fn near_indexed_symbol_candidates(
-    index: &GenerationEdges,
-    target: &str,
-    cancel: &Cancel,
-) -> anyhow::Result<Vec<String>> {
-    let (file_hint, sym_needle) = split_candidate_needle(target);
-    if sym_needle.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut scores: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
-    let mut checked = 0usize;
-    for reverse in [false, true] {
-        for (symbol, group) in index.symbols(reverse) {
-            cancel.check_every(checked)?;
-            checked += 1;
-            let base = score_symbol_name(symbol, &sym_needle);
-            if base == 0 {
-                continue;
-            }
-            let mut seen_files: BTreeSet<&str> = BTreeSet::new();
-            for &id in group {
-                let file = if reverse {
-                    index.target_file(id)
-                } else {
-                    index.source_file(id)
-                };
-                if seen_files.insert(file) {
-                    let score = base + file_hint_bonus(file, file_hint.as_deref());
-                    let node_id = node_id_of(file, symbol);
-                    scores
-                        .entry(node_id)
-                        .and_modify(|s| *s = (*s).max(score))
-                        .or_insert(score);
-                }
-            }
-        }
-    }
-    Ok(top_scored_candidates(scores))
-}
-
-/// Up to three close `file::symbol` names from an in-memory edge slice,
-/// matching [`near_indexed_symbol_candidates`] for store/in-memory parity.
+/// Up to three close `file::symbol` names from an in-memory edge slice.
 pub(super) fn near_edge_symbol_candidates(edges: &[ResolvedEdge], target: &str) -> Vec<String> {
     let (file_hint, sym_needle) = split_candidate_needle(target);
     if sym_needle.is_empty() {
