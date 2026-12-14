@@ -67,11 +67,10 @@ pub use architecture::{
     ArchitectureQuery, ArchitectureReport, ArchitectureSubsystem, DEFAULT_ARCHITECTURE_BUDGET,
 };
 pub use artifacts::{
-    should_regenerate, write_atomic, write_atomic_streaming, writer_identity, ArtifactCurrency,
-    ArtifactFingerprint, ArtifactRecord, ArtifactStamp,
-    artifact_stamp_path, write_consumer_artifacts,
-    write_consumer_artifacts_default, ArtifactHooks, ArtifactWriteCancelled, ConsumerArtifactOutcome,
-    ConsumerArtifactRequest, GuideRefreshMode, NoopArtifactHooks,
+    artifact_stamp_path, should_regenerate, write_atomic, write_atomic_streaming,
+    write_consumer_artifacts, write_consumer_artifacts_default, writer_identity, ArtifactCurrency,
+    ArtifactFingerprint, ArtifactHooks, ArtifactRecord, ArtifactStamp, ArtifactWriteCancelled,
+    ConsumerArtifactOutcome, ConsumerArtifactRequest, GuideRefreshMode, NoopArtifactHooks,
 };
 pub use ask::*;
 pub use bounded::{

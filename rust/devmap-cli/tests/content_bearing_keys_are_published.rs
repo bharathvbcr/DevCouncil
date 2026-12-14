@@ -154,8 +154,6 @@ fn json_with_stdin(root: &Path, args: &[&str], stdin_text: &str) -> Value {
         .unwrap_or_else(|error| panic!("devmap {full:?} is not one JSON value: {error}"))
 }
 
-const PATH_KEYS: &[&str] = &["file_path", "path", "source_file", "file"];
-
 fn object_path(map: &serde_json::Map<String, Value>) -> Option<&str> {
     PATH_KEYS.iter().find_map(|key| {
         map.get(*key)

@@ -8722,7 +8722,7 @@ mod tests {
             None,
             crate::protocol::IpcRequest {
                 version: crate::protocol::PROTOCOL_VERSION,
-                command: crate::protocol::IpcCommand::Status,
+                command: crate::protocol::IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &crate::protocol::UnappliedEdits::default(),

@@ -59,10 +59,8 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             payload.insert(
                 "artifacts".into(),
                 serde_json::to_value(devmap_query::ArtifactCurrency::of(
-                    devmap_query::ArtifactStamp::read(
-                        &crate::commands::manifest::artifact_stamp_path(&db),
-                    )
-                    .as_ref(),
+                    devmap_query::ArtifactStamp::read(&devmap_query::artifact_stamp_path(&db))
+                        .as_ref(),
                     generation_u32,
                 ))?,
             );
