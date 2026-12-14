@@ -12,6 +12,16 @@ import type { CodeGraphModel, LaidOutNode } from "./graphPayload";
 import type { ProjectedPoint } from "./globeLayout";
 import type { GraphVizNode } from "./types";
 import { defaultLanguageColor, type LanguageColorFor } from "./languages";
+import {
+  DEFAULT_FOCUSED_LABEL_BUDGET,
+  DEFAULT_OVERVIEW_LABEL_BUDGET,
+  LABEL_GRID_CELL_PX,
+  SpatialHashGrid,
+  measureLabelBoxSize,
+  placeRadialLabel,
+  truncateLabel,
+  type LabelBox,
+} from "./labelPlacer";
 
 export type CodeGraphHitKind = "node" | "link";
 
@@ -102,6 +112,8 @@ export interface CodeGraphPaintRequest {
   colorFor?: LanguageColorFor;
   /** Globe mode: positions come from the projection and pan/scale are ignored. */
   globe?: CodeGraphGlobeFrame | null;
+  /** Optional cap on non-priority label candidates (default 160 focused, 80 overview). */
+  maxLabelCandidates?: number;
 }
 
 /** On-screen radius of a node: depth shrinks it toward the limb. */
@@ -186,20 +198,29 @@ export function paintCodeGraph(
   const emphasized = (node: LaidOutNode) => req.traceIds ? req.traceIds.has(node.id) : focus ? neighbors.has(node.id) :
     (!req.activeCommunity || nodeCommunity(node) === req.activeCommunity) &&
     (!req.matchingIds || req.matchingIds.has(node.id));
-  const occupied: Array<{ x: number; y: number; w: number; h: number }> = [];
-  const label = (text: string, x: number, y: number, priority = false) => {
-    const short = text.length > 32 ? text.slice(0, 29) + "…" : text;
-    const w = short.length * 6.7 / scale + 10 / scale, h = 18 / scale;
-    const box = { x: x - w / 2, y, w, h };
-    if (!priority && occupied.some(b => box.x < b.x + b.w && box.x + w > b.x && y < b.y + b.h && y + h > b.y)) return;
-    occupied.push(box);
+  const labelGrid = new SpatialHashGrid(LABEL_GRID_CELL_PX);
+  const drawLabelBox = (short: string, box: LabelBox, priority: boolean) => {
+    const cx = (box.x - panX) / scale;
+    const cy = (box.y - panY) / scale;
+    const cw = box.w / scale;
+    const ch = box.h / scale;
     ctx.fillStyle = theme.background || theme.plate;
-    ctx.fillRect(box.x, y, w, h);
+    ctx.fillRect(cx, cy, cw, ch);
     ctx.fillStyle = theme.label;
     ctx.font = `${priority ? "600 " : ""}${11 / scale}px ui-monospace, monospace`;
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
-    ctx.fillText(short, x, y + 3 / scale);
+    ctx.fillText(short, cx + cw / 2, cy + 3 / scale);
+  };
+  const placeFixedLabel = (text: string, x: number, y: number) => {
+    const short = truncateLabel(text);
+    const { w: sw, h: sh } = measureLabelBoxSize(short);
+    const sx = x * scale + panX;
+    const sy = y * scale + panY;
+    const box: LabelBox = { x: sx - sw / 2, y: sy, w: sw, h: sh };
+    if (labelGrid.overlaps(box)) return;
+    labelGrid.insert(box);
+    drawLabelBox(short, box, false);
   };
 
   const visibleCommunities = new Map<string, number>();
@@ -240,7 +261,7 @@ export function paintCodeGraph(
       ctx.lineWidth = 1 / scale;
       ctx.stroke();
       ctx.globalAlpha = 1;
-      if (radius * scale > 28 && occupied.length < 40 && y - radius >= top && y - radius <= bottom) label(`${group.label} · ${visibleCount}`, x, y - radius - 26 / scale);
+      if (radius * scale > 28 && labelGrid.size < 40 && y - radius >= top && y - radius <= bottom) placeFixedLabel(`${group.label} · ${visibleCount}`, x, y - radius - 26 / scale);
     }
   }
   ctx.globalAlpha = 1;
@@ -341,31 +362,97 @@ export function paintCodeGraph(
       const cap = caps.get(group.name);
       if (!cap || cap.front === 0 || cap.front * 2 < cap.n) continue;
       if (req.activeCommunity && req.activeCommunity !== group.name) continue;
-      label(`${group.label} · ${cap.n}`, cap.x / cap.front, cap.y / cap.front - 9);
+      placeFixedLabel(`${group.label} · ${cap.n}`, cap.x / cap.front, cap.y / cap.front - 9);
     }
   }
 
   // Selected/hovered labels survive density suppression; ordinary labels are
-  // collision-checked and bounded so zooming into a large repo stays readable.
-  // Back-face and limb-hugging nodes are never labelled.
-  const candidates: LaidOutNode[] = [];
-  const index = new Map<string, number>();
+  // collision-checked across 8 radial anchor slots in a 64 px spatial hash grid
+  // using 4 explicit priority tiers. Back-face and limb-hugging nodes are never labelled.
+  const compareId = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const degreeOf = (n: LaidOutNode) => n.degree ?? n.val ?? 0;
+  const isFocusedMode = Boolean(focus || (req.traceIds && req.traceIds.size > 0));
+  const candidateBudget = Math.max(
+    0,
+    Math.floor(
+      req.maxLabelCandidates ??
+        (isFocusedMode ? DEFAULT_FOCUSED_LABEL_BUDGET : DEFAULT_OVERVIEW_LABEL_BUDGET),
+    ),
+  );
+
+  interface LabelCandidate {
+    node: LaidOutNode;
+    sx: number;
+    sy: number;
+    sr: number;
+  }
+
+  const tier0: LabelCandidate[] = [];
+  const tier1: LabelCandidate[] = [];
+  const tier2: LabelCandidate[] = [];
+  const tier3: LabelCandidate[] = [];
+
   for (let i = 0; i < model.nodes.length; i++) {
     const n = model.nodes[i];
     if (req.visibleIds && !req.visibleIds.has(n.id)) continue;
     if (proj && proj[i].depth <= GLOBE_LABEL_MIN_DEPTH) continue;
-    const x = nx(i) * scale + panX, y = ny(i) * scale + panY;
-    if (x >= 0 && x <= widthCss && y >= 0 && y <= heightCss &&
-      (n.id === focus || n.id === req.hoveredId ||
-      (req.showLabels !== false && emphasized(n) && (Boolean(focus) || model.nodes.length <= 40 || scale >= 1.8 || n.radius >= 6)))) {
-      candidates.push(n);
-      index.set(n.id, i);
+    const sx = nx(i) * scale + panX;
+    const sy = ny(i) * scale + panY;
+    if (sx < 0 || sx > widthCss || sy < 0 || sy > heightCss) continue;
+    const sr = nr(i) * scale;
+
+    if (n.id === req.selectedId || n.id === req.hoveredId) {
+      tier0.push({ node: n, sx, sy, sr });
+      continue;
+    }
+    if (req.showLabels === false) continue;
+
+    const isTier1 = req.traceIds ? req.traceIds.has(n.id) : Boolean(focus) && neighbors.has(n.id);
+    if (isTier1) {
+      tier1.push({ node: n, sx, sy, sr });
+      continue;
+    }
+
+    const isTier2 =
+      Boolean(req.matchingIds && req.matchingIds.has(n.id)) ||
+      Boolean(req.activeCommunity && nodeCommunity(n) === req.activeCommunity);
+    if (isTier2) {
+      tier2.push({ node: n, sx, sy, sr });
+      continue;
+    }
+
+    if ((isFocusedMode || emphasized(n)) && (model.nodes.length <= 40 || scale >= 1.8 || n.radius >= 6)) {
+      tier3.push({ node: n, sx, sy, sr });
     }
   }
-  candidates.sort((a, b) => Number(b.id === focus) - Number(a.id === focus) || b.radius - a.radius);
-  for (const node of candidates.slice(0, 80)) {
-    const i = index.get(node.id) ?? 0;
-    label(node.label || node.name || node.id, nx(i), ny(i) + nr(i) + 5 / scale, node.id === focus || node.id === req.selectedId);
+
+  tier0.sort(
+    (a, b) =>
+      Number(b.node.id === req.selectedId) - Number(a.node.id === req.selectedId) ||
+      compareId(a.node.id, b.node.id),
+  );
+  tier1.sort((a, b) => degreeOf(b.node) - degreeOf(a.node) || compareId(a.node.id, b.node.id));
+  tier2.sort((a, b) => b.node.radius - a.node.radius || compareId(a.node.id, b.node.id));
+  tier3.sort((a, b) => b.node.radius - a.node.radius || compareId(a.node.id, b.node.id));
+
+  const placeCandidate = (entry: LabelCandidate, priority: boolean) => {
+    const short = truncateLabel(entry.node.label || entry.node.name || entry.node.id);
+    const { w: sw, h: sh } = measureLabelBoxSize(short);
+    const placed = placeRadialLabel(labelGrid, entry.sx, entry.sy, entry.sr, sw, sh, widthCss, heightCss, priority);
+    if (placed) drawLabelBox(short, placed.box, priority);
+  };
+
+  for (let i = 0; i < tier0.length; i++) {
+    placeCandidate(tier0[i], true);
+  }
+
+  let remaining = candidateBudget;
+  for (const tier of [tier1, tier2, tier3]) {
+    for (let i = 0; i < tier.length && remaining > 0; i++) {
+      placeCandidate(tier[i], false);
+      remaining--;
+    }
+    if (remaining <= 0) break;
   }
   ctx.restore();
 }
