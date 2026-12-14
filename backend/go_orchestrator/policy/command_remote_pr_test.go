@@ -489,6 +489,8 @@ gh pr close 42`,
 		"gh pr close {42,43}",
 		"gh pr close 42 <(true)",
 		"gh pr close $'42'",
+		`'' gh pr close 42`,
+		`"" gh pr close 42`,
 	}
 	for _, cmd := range rejected {
 		ticket, verifier := newTestTicketVerifier(t, "acme/waylode", items)

@@ -491,7 +491,7 @@ func requireSimpleGhInvocation(command string) error {
 		i++
 	}
 	words := shellWords(segments[0])
-	if len(words) == 0 || strings.ContainsAny(words[0].text[:1], "({") || !isGhBinary(words[0].text) {
+	if len(words) == 0 || words[0].text == "" || strings.ContainsAny(words[0].text[:1], "({") || !isGhBinary(words[0].text) {
 		return errors.New("remote PR mutation command must start with gh itself, with no environment assignment, wrapper or directory change before it")
 	}
 	for _, w := range words {
