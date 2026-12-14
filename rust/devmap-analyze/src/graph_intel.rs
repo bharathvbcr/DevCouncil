@@ -23,11 +23,11 @@
 //! `hotspots` from a repository with no history is never the same answer as an
 //! empty one from a repository whose files nothing has touched.
 
-use crate::bloat::SymbolSizeRecord;
 use crate::arch::{
     analyze_architecture, is_excluded_cycle_path, SubsystemCycle, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE,
     SUBSYSTEM_CYCLE_CAP,
 };
+use crate::bloat::SymbolSizeRecord;
 use crate::dead_clusters::strongly_connected_components;
 use std::collections::{BTreeMap, BTreeSet};
 

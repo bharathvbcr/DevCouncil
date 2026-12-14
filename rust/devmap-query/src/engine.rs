@@ -2027,15 +2027,8 @@ impl<'a> StoreQueryEngine<'a> {
         min_rung: Option<crate::rung::Rung>,
         access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<(Response<ResolvedEdge>, Option<DeferredAttributionGap>)> {
-        let (response, _, deferred) = self.traverse_walked_inner(
-            index,
-            direction,
-            req,
-            min_rung,
-            access_modes,
-            None,
-            true,
-        )?;
+        let (response, _, deferred) =
+            self.traverse_walked_inner(index, direction, req, min_rung, access_modes, None, true)?;
         Ok((response, deferred))
     }
 
