@@ -335,11 +335,13 @@ fn a_hoisted_void_zero_then_a_real_assignment_is_withheld() {
             calls(&result, "v/main.js::go")
         );
         assert!(
-            result.unresolved.iter().any(|row| matches!(
-                &row.resolution,
-                devmap_resolve::model::Resolution::Unresolved { reason }
-                    if reason.starts_with("commonjs export withheld")
-            )),
+            result
+                .unresolved
+                .iter()
+                .any(|row| matches!(row.resolution.as_ref(),
+                    devmap_resolve::model::Resolution::Unresolved { reason }
+                        if reason.starts_with("commonjs export withheld")
+                )),
             "{util}\n{:?}",
             result.unresolved
         );
@@ -361,11 +363,13 @@ fn two_module_exports_assignments_withhold_the_default() {
     ]);
     assert!(calls(&result, "m/main.js::go").is_empty());
     assert!(
-        result.unresolved.iter().any(|row| matches!(
-            &row.resolution,
-            devmap_resolve::model::Resolution::Unresolved { reason }
-                if reason.starts_with("commonjs export withheld")
-        )),
+        result
+            .unresolved
+            .iter()
+            .any(|row| matches!(row.resolution.as_ref(),
+                devmap_resolve::model::Resolution::Unresolved { reason }
+                    if reason.starts_with("commonjs export withheld")
+            )),
         "{:?}",
         result.unresolved
     );
