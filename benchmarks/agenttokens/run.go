@@ -66,29 +66,48 @@ func freeGB(dir string) (float64, error) {
 // treatment than the snapshots were sealed with.
 var errPin = errors.New("devmap binary is not the pinned build")
 
-// checkPin hashes the arm's devmap binary and refuses anything but its
-// pinned build. V installs no devmap and has nothing to check.
+// checkPin hashes the arm's devmap binary (and dcgrep binary for ArmR when
+// pinned) and refuses anything but its pinned build. V installs no devmap and
+// has nothing to check.
 func (c *config) checkPin(arm string) (string, error) {
 	if !treated(arm) {
 		return "", nil
 	}
-	f, err := os.Open(c.binFor(arm))
+	hashFile := func(path string) (string, error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return "", fmt.Errorf("%w: %v", errPin, err)
+		}
+		defer f.Close()
+		h := sha256.New()
+		if _, err := io.Copy(h, f); err != nil {
+			return "", fmt.Errorf("%w: %v", errPin, err)
+		}
+		return hex.EncodeToString(h.Sum(nil)), nil
+	}
+	got, err := hashFile(c.binFor(arm))
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", errPin, err)
+		return "", err
 	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", fmt.Errorf("%w: %v", errPin, err)
-	}
-	got := hex.EncodeToString(h.Sum(nil))
 	if got != c.shaFor(arm) {
 		return got, fmt.Errorf("%w: %s has sha256 %s, want %s", errPin, c.binFor(arm), got, c.shaFor(arm))
+	}
+	if retrievalArm(arm) && c.dcgrepSHA != "" {
+		dgGot, err := hashFile(c.dcgrepBin)
+		if err != nil {
+			return got, err
+		}
+		if dgGot != c.dcgrepSHA {
+			return got, fmt.Errorf("%w: %s has sha256 %s, want %s", errPin, c.dcgrepBin, dgGot, c.dcgrepSHA)
+		}
 	}
 	return got, nil
 }
 
 func loadAvg() string {
+	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
+		return strings.TrimSpace(string(b))
+	}
 	s, _ := output("", nil, "sysctl", "-n", "vm.loadavg")
 	return strings.TrimSpace(s)
 }
@@ -183,7 +202,7 @@ func (c *config) restore(t Task, arm string) (root string, err error) {
 	}
 	snap := c.snap(t.ID, arm)
 	root = c.work(t.ID, arm)
-	if err := os.RemoveAll(root); err != nil {
+	if err := removeTree(root); err != nil {
 		return "", err
 	}
 	return root, cloneTree(snap, root)
@@ -194,6 +213,10 @@ func (c *config) runOne(t Task, rep int, arm, order string) Row {
 	row.Claude, row.Devmap = c.versions(arm)
 	row.LoadAvg = loadAvg()
 	row.PromptSuffix = c.promptSuffix
+	if retrievalArm(arm) && c.promptSuffix != "" {
+		row.Halt = "preregistered discovery arm R refuses -prompt-suffix hacks"
+		return row
+	}
 	sha, err := c.checkPin(arm)
 	row.DevmapSHA = sha
 	if err != nil {
@@ -369,6 +392,9 @@ func (c *config) testCmd(t Task, root string) (bool, string) {
 		cmd.Path = p
 	}
 	cmd.Dir = filepath.Join(root, t.Repo, t.TestDir)
+	for k, v := range t.TestEnv {
+		env = append(env, k+"="+v)
+	}
 	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }

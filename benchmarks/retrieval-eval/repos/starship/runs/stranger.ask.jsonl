@@ -1,0 +1,15 @@
+{"id":"st01","ranked":["src/formatter/string_formatter.rs","src/config.rs","src/formatter/model.rs","src/modules/package.rs"]}
+{"id":"st02","ranked":["src/init/starship.zsh","src/utils/escape.rs","src/configs/shell.rs","src/modules/nix_shell.rs","src/context/mod.rs","src/modules/shell.rs","src/modules/custom.rs"]}
+{"id":"st03","ranked":["src/modules/kubernetes.rs","src/configure.rs"]}
+{"id":"st04","ranked":["src/context/mod.rs","src/configs/git_state.rs","src/modules/git_state.rs","src/modules/hg_branch.rs","src/configs/git_branch.rs","src/modules/git_branch.rs"]}
+{"id":"st05","ranked":["src/configs/starship_root.rs","src/print.rs","src/logger.rs"]}
+{"id":"st06","ranked":["src/utils/escape.rs","src/painted.rs","src/segment.rs","src/init/starship.zsh","src/config.rs"]}
+{"id":"st07","ranked":["src/modules/utils/truncate.rs","src/modules/utils/directory.rs","src/configure.rs","src/utils/which.rs","src/utils/escape.rs","src/print.rs"]}
+{"id":"st08","ranked":["src/modules/custom.rs","src/modules/nix_shell.rs","src/utils/mod.rs","src/config.rs","src/painted.rs","src/modules/fossil_branch.rs","src/modules/hg_branch.rs","src/modules/hg_state.rs","src/modules/pijul_channel.rs","src/configure.rs"]}
+{"id":"st09","ranked":["src/utils/escape.rs","src/main.rs","src/modules/kubernetes.rs","src/modules/custom.rs"]}
+{"id":"st10","ranked":["src/modules/hg_state.rs","src/utils/escape.rs","src/print.rs","src/modules/battery.rs",".github/workflows/spell-check.yml",".github/workflows/workflow.yml","src/modules/rlang.rs"]}
+{"id":"st11","ranked":[".github/ISSUE_TEMPLATE/Bug_report.md","src/bug_report.rs","src/context/git_repo.rs"]}
+{"id":"st12","ranked":["src/modules/git_metrics.rs","src/utils/path.rs","src/init/mod.rs","src/modules/directory.rs","src/utils/which.rs","src/context/mod.rs"]}
+{"id":"st13","ranked":["src/modules/dotnet.rs","src/utils/mod.rs","src/utils/escape.rs","src/print.rs"]}
+{"id":"st14","ranked":["src/utils/escape.rs","src/context/mod.rs","src/utils/statusline.rs","src/context/jj_repo.rs","src/modules/package.rs","src/formatter/version.rs","src/modules/dotnet.rs","src/modules/gcloud.rs","src/modules/pulumi.rs","src/utils/which.rs"]}
+{"id":"st15","ranked":["src/painted.rs","src/utils/mod.rs",".github/PULL_REQUEST_TEMPLATE.md","src/lib.rs","src/modules/package.rs","src/formatter/version.rs","src/modules/memory_usage.rs","src/configs/battery.rs","src/configs/claude_context.rs","src/config.rs",".github/ISSUE_TEMPLATE/config.yml",".github/ISSUE_TEMPLATE/Bug_report.md",".github/ISSUE_TEMPLATE/Feature_request.md"]}

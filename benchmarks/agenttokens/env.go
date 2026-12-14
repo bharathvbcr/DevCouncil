@@ -87,8 +87,13 @@ func (c *config) buildBin(arm string) (string, error) {
 			}
 		}
 	}
-	if treated(arm) {
+	if treated(arm) && c.binFor(arm) != "" {
 		if err := link("devmap", c.binFor(arm)); err != nil {
+			return "", err
+		}
+	}
+	if retrievalArm(arm) && c.dcgrepBin != "" {
+		if err := link("dcgrep", c.dcgrepBin); err != nil {
 			return "", err
 		}
 	}
@@ -105,6 +110,16 @@ func (c *config) armEnv(arm, home, tmp string) ([]string, error) {
 		return nil, err
 	}
 	real, _ := os.UserHomeDir()
+	envOr := func(key, fallback string) string {
+		if v := os.Getenv(key); v != "" {
+			return v
+		}
+		return fallback
+	}
+	gopath := envOr("GOPATH", filepath.Join(real, "go"))
+	gomodcache := envOr("GOMODCACHE", filepath.Join(gopath, "pkg", "mod"))
+	cargoHome := envOr("CARGO_HOME", filepath.Join(real, ".cargo"))
+	rustupHome := envOr("RUSTUP_HOME", filepath.Join(real, ".rustup"))
 	gocache := filepath.Join(c.bench, "cache", "go-build")
 	env := []string{
 		"HOME=" + home,
@@ -123,17 +138,18 @@ func (c *config) armEnv(arm, home, tmp string) ([]string, error) {
 		"CLAUDE_CONFIG_DIR=" + filepath.Join(home, ".claude"),
 		"DISABLE_AUTOUPDATER=1",
 		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
-		"GOPATH=" + filepath.Join(real, "go"),
-		"GOMODCACHE=" + filepath.Join(real, "go", "pkg", "mod"),
+		"GOPATH=" + gopath,
+		"GOMODCACHE=" + gomodcache,
 		"GOCACHE=" + gocache,
 		"GOFLAGS=-p=2",
 		"GOMAXPROCS=4",
 		"GOTOOLCHAIN=local",
+		"GOTELEMETRY=off",
 		// The repositories' own wrappers build with cgo off (Jarvis's dev
 		// tool sets it on every step; Manvi's study binaries are CGO_ENABLED=0).
 		"CGO_ENABLED=0",
-		"CARGO_HOME=" + filepath.Join(real, ".cargo"),
-		"RUSTUP_HOME=" + filepath.Join(real, ".rustup"),
+		"CARGO_HOME=" + cargoHome,
+		"RUSTUP_HOME=" + rustupHome,
 		"CARGO_BUILD_JOBS=2",
 		"RUST_TEST_THREADS=2",
 	}

@@ -513,3 +513,98 @@ func TestThirdPartySubsetManifestIsValidAndCoversFourLanguages(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscoveryStratumWallTimeAndThirdPartyLeaveOneRepoOut(t *testing.T) {
+	mkRow := func(task, arm string, rep int, pass bool, tokens int64, cost, wall float64) Row {
+		ex := "exercised"
+		if arm == ArmV {
+			ex = ""
+		}
+		return Row{
+			Task: task, Stratum: "discovery", Arm: arm, Rep: rep, Valid: true,
+			Exercise: ex, WallS: wall, Grade: Grade{Pass: pass},
+			Metrics: RunMetrics{TotalTokens: tokens, CostUSD: cost},
+		}
+	}
+	var rows []Row
+	repoOf := map[string]string{
+		"dc-own":   "DevCouncil", // author-owned: must be excluded from third-party headline
+		"gr-tuned": "goreleaser", // tuned: must be excluded from held-out third-party headline
+		"gr-held":  "goreleaser",
+		"hn-held":  "hono",
+		"pd-held":  "pdm",
+	}
+	tuned := map[string]bool{"gr-tuned": true}
+	for id := range repoOf {
+		for rep := 0; rep < 3; rep++ {
+			rows = append(rows,
+				mkRow(id, ArmV, rep, true, 1000, 0.50, 40.0),
+				mkRow(id, ArmR, rep, true, 800, 0.40, 30.0),
+			)
+		}
+	}
+	s := summarizeTuned("discovery-test", rows, tuned)
+	s.LeaveOneRepoOut = leaveOneRepoOut(s.Tasks, repoOf)
+	s.ThirdPartyLeaveOneRepoOut = thirdPartyLeaveOneRepoOut(s.Tasks, repoOf, tuned)
+
+	if e := s.Estimates["discovery R/V wall both-pass"]; e.Tasks != 5 || math.Abs(e.Ratio-0.75) > 1e-6 {
+		t.Fatalf("wall both-pass ratio: %+v", e)
+	}
+	if _, ok := s.Verdicts["discovery R/V"]; !ok {
+		t.Fatalf("missing discovery R/V verdict: %v", s.Verdicts)
+	}
+	if _, ok := s.Verdicts["held-out R/V"]; !ok {
+		t.Fatalf("missing held-out R/V verdict: %v", s.Verdicts)
+	}
+	// ThirdPartyLeaveOneRepoOut must only include goreleaser, hono, pdm (3 repos)
+	// and never DevCouncil or gr-tuned, so leaving one repo out leaves 2 held-out tasks.
+	if len(s.ThirdPartyLeaveOneRepoOut) != 3 {
+		t.Fatalf("want 3 third-party leave-one-repo-out entries, got %d: %v", len(s.ThirdPartyLeaveOneRepoOut), sortedKeys(s.ThirdPartyLeaveOneRepoOut))
+	}
+	for k, e := range s.ThirdPartyLeaveOneRepoOut {
+		if strings.Contains(k, "DevCouncil") {
+			t.Fatalf("author-owned repo leaked into third-party leave-one-repo-out: %s", k)
+		}
+		if e.Tasks != 2 {
+			t.Fatalf("%s: want 2 remaining held-out third-party tasks, got %d", k, e.Tasks)
+		}
+	}
+	md := report(s)
+	if !strings.Contains(md, "Third-party held-out leave one repository out") || !strings.Contains(md, "wall s") {
+		t.Fatalf("report missing third-party LORO or wall time column")
+	}
+}
+
+func TestArmRRefusesPromptSuffixHacks(t *testing.T) {
+	c := &config{promptSuffix: "Use devmap ask first."}
+	r := c.runOne(Task{ID: "t1", Stratum: "discovery"}, 0, ArmR, "VR")
+	if !strings.Contains(r.Halt, "prompt-suffix") {
+		t.Fatalf("expected ArmR to halt on prompt-suffix hack, got halt=%q", r.Halt)
+	}
+}
+
+func TestIsTestPathCoversMultiLanguageConventions(t *testing.T) {
+	for _, p := range []string{
+		"internal/pipe/mcp/mcp_test.go",
+		"src/middleware/etag/index.test.ts",
+		"src/middleware/etag/index.spec.ts",
+		"tests/models/test_marker.py",
+		"pkg/test_foo.py",
+		"pkg/foo_test.py",
+		"src/foo_test.rs",
+	} {
+		if !isTestPath(p) {
+			t.Errorf("expected %q to be recognized as a test path", p)
+		}
+	}
+	for _, p := range []string{
+		"internal/pipe/mcp/mcp.go",
+		"src/middleware/etag/index.ts",
+		"src/pdm/models/markers.py",
+		"src/formatter/parser.rs",
+	} {
+		if isTestPath(p) {
+			t.Errorf("expected %q NOT to be recognized as a test path", p)
+		}
+	}
+}

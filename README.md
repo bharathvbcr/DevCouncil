@@ -93,6 +93,18 @@ Every answer says what it left out. `truncated`, `walk_incomplete` and
 per-row `confidence` separate "nothing calls this" from "the index could not
 tell". Treat dead-code rows as candidates to check, not a delete list.
 
+> **Discovery benchmark status:** In offline multi-repo retrieval evaluation
+> across DevCouncil and four pinned third-party repositories (Go, Rust,
+> TypeScript, Python), standalone `devmap ask --evidence` trails `dcgrep rank`
+> (BM25) on DevCouncil stranger queries and on most third-party slices, while
+> reciprocal-rank fusion (`dcgrep rank` + `devmap ask --evidence`) improves
+> over BM25 on DevCouncil, GoReleaser, and PDM commit-subject queries. See
+> [retrieval evaluation](docs/devmap/design/retrieval-eval.md) for all raw
+> results and reproduction commands, and
+> [PREREG-DISCOVERY.md](benchmarks/agenttokens/PREREG-DISCOVERY.md) /
+> [DISCOVERY_REPORT.md](benchmarks/agenttokens/DISCOVERY_REPORT.md) for the
+> preregistered third-party agent A/B study (`ArmV` vs. `ArmR`).
+
 ## Why DevMap
 
 - **It answers before the edit.** `preview` diffs an unsaved buffer against the

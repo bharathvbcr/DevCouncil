@@ -1,0 +1,148 @@
+{"id":"c0001","query":"select only stable Node.js releases (#7403)","relevant":["scripts/gen-node-releases.sh"],"source":"commit:6c40150d9d0b"}
+{"id":"c0002","query":"work without a token (#7393)","relevant":["internal/client/github.go"],"source":"commit:295b06c20727"}
+{"id":"c0003","query":"retry transient proxy errors in go get loop (#7395)","relevant":["internal/pipe/gomod/gomod_proxy.go"],"source":"commit:63d446ebd68f"}
+{"id":"c0004","query":"avoid double template rendering of description (#7390)","relevant":["internal/pipe/aur/tmpl.go","internal/pipe/aursources/tmpl.go"],"source":"commit:928d14bce2e0"}
+{"id":"c0005","query":"guard missing official metadata on publish (#7389)","relevant":["internal/pipe/mcp/mcp.go"],"source":"commit:8aa47687b4bf"}
+{"id":"c0006","query":"don't fail when the repository has no remotes (#7344)","relevant":["internal/pipe/git/git.go"],"source":"commit:7c6f42a370c3"}
+{"id":"c0007","query":"do not skip arm64, 386 and ppc64le with multiple variants (#7356)","relevant":["internal/pipe/snapcraft/snapcraft.go"],"source":"commit:9d42cc4446ae"}
+{"id":"c0008","query":"expose the Go os and arch in the .Os and .Arch template fields (#7355)","relevant":["internal/builders/node/targets.go"],"source":"commit:3e2617b608f5"}
+{"id":"c0009","query":"use the first character of non-ASCII package identifiers in the default path (#7360)","relevant":["internal/pipe/winget/winget.go"],"source":"commit:c7b238fc71f7"}
+{"id":"c0010","query":"allow .Env in the env templates (#7357)","relevant":["internal/pipe/sign/sign.go"],"source":"commit:65198cc5e2c8"}
+{"id":"c0011","query":"keep the first listed file when destinations collide (#7362)","relevant":["internal/archivefiles/archivefiles.go"],"source":"commit:116ba5f55631"}
+{"id":"c0012","query":"expose the Go arch in the .Arch template field (#7347)","relevant":["internal/builders/bun/targets.go"],"source":"commit:d8339b1939f6"}
+{"id":"c0013","query":"let the project env override the inherited environment (#7339)","relevant":["internal/pipe/makeself/makeself.go"],"source":"commit:72df2a650bc5"}
+{"id":"c0014","query":"reject archive entries escaping the archive root (#7333)","relevant":["internal/archivefiles/archivefiles.go","internal/pipe/archive/archive.go"],"source":"commit:e2f100ce8e13"}
+{"id":"c0015","query":"error on multiple archives for the same windows architecture (#7340)","relevant":["internal/pipe/scoop/scoop.go"],"source":"commit:3e306182012e"}
+{"id":"c0016","query":"duplicate warning for binary archives (#7349)","relevant":["internal/artifact/artifact.go"],"source":"commit:3136668e2650"}
+{"id":"c0017","query":"retry pushes that fail with unknown blob (#7343)","relevant":["internal/pipe/docker/docker.go","internal/pipe/docker/v2/docker.go"],"source":"commit:34151eadc54e"}
+{"id":"c0018","query":"copy images to secondary repositories with a single pusher (#7324)","relevant":["internal/pipe/ko/ko.go"],"source":"commit:a6edafaafe0f"}
+{"id":"c0019","query":"add arm archives without goarm to the url and sha maps (#7323)","relevant":["internal/pipe/nix/nix.go"],"source":"commit:57bef7b78baa"}
+{"id":"c0020","query":"do not duplicate release assets on reruns (#7329)","relevant":["internal/client/gitea.go"],"source":"commit:7b3d46c747bf"}
+{"id":"c0021","query":"expose Go arch in the .Arch template field (#7322)","relevant":["internal/builders/deno/targets.go"],"source":"commit:adce72b330bf"}
+{"id":"c0022","query":"only emit license in PKGBUILD when set (#7328)","relevant":["internal/pipe/aur/tmpl.go","internal/pipe/aursources/tmpl.go"],"source":"commit:e60500110e1d"}
+{"id":"c0023","query":"install a binary built in a subdirectory into /usr/bin (#7315)","relevant":["internal/pipe/aur/aur.go"],"source":"commit:2cc6ec6c65db"}
+{"id":"c0024","query":"use the base name of the binary in formats: [binary] (#7320)","relevant":["internal/pipe/archive/archive.go"],"source":"commit:b2f1f2a3e93c"}
+{"id":"c0025","query":"do not fail split checksums without artifacts (#7306)","relevant":["internal/pipe/checksums/checksums.go"],"source":"commit:b6d7c4e4cb09"}
+{"id":"c0026","query":"use an HTML-escaped default message with parse_mode HTML (#7285)","relevant":["internal/pipe/telegram/telegram.go"],"source":"commit:89fdc4036bb6"}
+{"id":"c0027","query":"avoid empty writes for buffered secret prefixes (#7301)","relevant":["internal/redact/redact.go"],"source":"commit:2a662ce09e73"}
+{"id":"c0028","query":"simplify template handling (#7277)","relevant":["internal/pipe/ko/ko.go"],"source":"commit:119f88f695dc"}
+{"id":"c0029","query":"prefer remote base images and don't cache failed lookups (#7275)","relevant":["internal/pipe/ko/ko.go"],"source":"commit:a8f1c1ec8f39"}
+{"id":"c0030","query":"install every binary of the archive in the default package (#7284)","relevant":["internal/pipe/aur/aur.go"],"source":"commit:0946e5ed0111"}
+{"id":"c0031","query":"retry publish when package version is not yet visible (#7283)","relevant":["internal/pipe/mcp/mcp.go"],"source":"commit:3432e8d530ce"}
+{"id":"c0032","query":"defer SSH private-key expansion until publishing (#7273)","relevant":["internal/client/config.go","pkg/config/marshaler.go"],"source":"commit:79c8d685b968"}
+{"id":"c0033","query":"accept '..' as main path (#7279)","relevant":["internal/pipe/ko/ko.go"],"source":"commit:5f422b18d524"}
+{"id":"c0034","query":"allow templates in platforms (#7233)","relevant":["internal/pipe/ko/ko.go"],"source":"commit:b8f79e0399c4"}
+{"id":"c0035","query":"move marshaljson methods to right place","relevant":["pkg/config/config.go","pkg/config/marshaler.go"],"source":"commit:e39e2fe8b3b5"}
+{"id":"c0036","query":"do not add a link facet when there is no release URL (#7262)","relevant":["internal/pipe/bluesky/bluesky.go"],"source":"commit:24ec0fd47887"}
+{"id":"c0037","query":"allow skipping the changelog with --skip=changelog (#7234)","relevant":["internal/pipe/changelog/changelog.go","internal/skips/skips.go"],"source":"commit:4a1a1aecad78"}
+{"id":"c0038","query":"escape backslashes in mdv2escape (#7261)","relevant":["internal/tmpl/tmpl.go"],"source":"commit:3d5c3a2efe15"}
+{"id":"c0039","query":"handle prerelease versions in generation (#7263)","relevant":["scripts/gen-node-releases.sh"],"source":"commit:bfa11d921eab"}
+{"id":"c0040","query":"render `zap :not_required` when no zap directives are set (#7253)","relevant":["internal/pipe/cask/template.go"],"source":"commit:e1176e6189dd"}
+{"id":"c0041","query":"add asset type selection (#7255)","relevant":["internal/client/gitlab.go"],"source":"commit:afd8f84e21e5"}
+{"id":"c0042","query":"update manifest schema to latest (1.28.0) (#7242)","relevant":["internal/pipe/winget/template.go"],"source":"commit:2e260e4af35c"}
+{"id":"c0043","query":"support linux_capabilities (#7225)","relevant":["internal/pipe/ko/ko.go","pkg/config/config.go"],"source":"commit:f1e16bfd55e6"}
+{"id":"c0044","query":"use actual ko version in SPDX SBOM creator (#7226)","relevant":["internal/pipe/ko/ko.go"],"source":"commit:2d708ed145dd"}
+{"id":"c0045","query":"select baseline CPU variants for Docker v2 platforms (#7189)","relevant":["internal/artifact/artifact.go","internal/pipe/docker/v2/docker.go","internal/pipe/nfpm/nfpm.go"],"source":"commit:713c236b9d44"}
+{"id":"c0046","query":"expand global ARG references when resolving the base image (#7203)","relevant":["internal/pipe/docker/v2/baseimage.go"],"source":"commit:26ffabaa31f9"}
+{"id":"c0047","query":"share HTTP client per upload config (#6919) (#7212)","relevant":["internal/http/http.go"],"source":"commit:2279d657beaf"}
+{"id":"c0048","query":"emit brew-valid casks when builds.ignore drops os/arch combos (#7218)","relevant":["internal/pipe/cask/cask.go","internal/pipe/cask/template.go"],"source":"commit:68e5e341ab92"}
+{"id":"c0049","query":"propagate tar read errors in Copy (#7194)","relevant":["pkg/archive/tar/tar.go"],"source":"commit:09301eaea96e"}
+{"id":"c0050","query":"redact credentials from http remote URLs too (#7191)","relevant":["internal/pipe/git/git.go"],"source":"commit:1b7b6a4e9996"}
+{"id":"c0051","query":"drop the nix-hash dependency (#6824)","relevant":["internal/pipe/nix/nix.go","pkg/healthcheck/healthcheck.go"],"source":"commit:9926ceffa94b"}
+{"id":"c0052","query":"add hooks install_steps, deprecate raw Ruby hooks (#6873)","relevant":["internal/pipe/cask/cask.go","internal/pipe/cask/template.go","pkg/config/config.go"],"source":"commit:4ebadf5aaeb6"}
+{"id":"c0053","query":"preserve buildx metadata key in lint checks (#7187)","relevant":["internal/pipe/docker/v2/docker.go"],"source":"commit:1942d4435549"}
+{"id":"c0054","query":"sort dependencies case-insensitively (#7186)","relevant":["internal/pipe/brew/brew.go","internal/pipe/cask/cask.go","internal/pipe/cask/template.go"],"source":"commit:d396fcae9c27"}
+{"id":"c0055","query":"explain upload redirects caused by a moved repository (#7179)","relevant":["internal/client/github.go"],"source":"commit:ede672181149"}
+{"id":"c0056","query":"dockers_v2 reports the image config digest (#7181)","relevant":["internal/pipe/docker/v2/docker.go"],"source":"commit:3205096e4485"}
+{"id":"c0057","query":"reject duplicate package names (#7171)","relevant":["internal/pipe/aur/aur.go","internal/pipe/aursources/aursources.go"],"source":"commit:16edc75f09e7"}
+{"id":"c0058","query":"let webhook headers override the default headers (#7174)","relevant":["internal/pipe/webhook/webhook.go"],"source":"commit:6f22aeff4314"}
+{"id":"c0059","query":"handle remote URLs with a trailing slash (#7170)","relevant":["internal/git/config.go"],"source":"commit:01e1d6ff51df"}
+{"id":"c0060","query":"restore linux build (#7175)","relevant":["internal/pipe/ko/ko.go"],"source":"commit:b09154309dc8"}
+{"id":"c0061","query":"do not allow multiple wingets with the same name (#7147)","relevant":["internal/pipe/winget/template.go","internal/pipe/winget/winget.go"],"source":"commit:e99a55782b85"}
+{"id":"c0062","query":"template the description only once (#7146)","relevant":["internal/pipe/nix/nix.go"],"source":"commit:05ee35f07052"}
+{"id":"c0063","query":"keep arm64 minor variants above the v8 baseline (#7149)","relevant":["internal/pipe/docker/v2/docker.go"],"source":"commit:000ae78f0c9d"}
+{"id":"c0064","query":"a bare platform means the baseline CPU variant (#7148)","relevant":["internal/pipe/docker/v2/docker.go"],"source":"commit:4f4febfadaa9"}
+{"id":"c0065","query":"tell users how to fix a duplicate architecture (#7141)","relevant":["internal/pipe/aur/aur.go"],"source":"commit:b428c4cb95f6"}
+{"id":"c0066","query":"stream unencrypted uploads instead of buffering files (#7134)","relevant":["internal/pipe/blob/upload.go"],"source":"commit:7ba40dc5df23"}
+{"id":"c0067","query":"force column.ui=never so tag output is not columnized (#7127)","relevant":["internal/git/git.go"],"source":"commit:a95c9a0d5319"}
+{"id":"c0068","query":"tag not in the local repository is not an error (#7124)","relevant":["internal/pipe/git/git.go"],"source":"commit:2d7ecb255efe"}
+{"id":"c0069","query":"give a single ellipsis main an exact output path (#7114)","relevant":["internal/builders/golang/build.go"],"source":"commit:d22c274b184d"}
+{"id":"c0070","query":"register the generated C header after compiling (#7113)","relevant":["internal/builders/golang/build.go"],"source":"commit:4a635abc19be"}
+{"id":"c0071","query":"keep override env entries in a stable order (#7112)","relevant":["internal/builders/golang/build.go"],"source":"commit:be63647e5a27"}
+{"id":"c0072","query":"evaluate name candidates lazily (#7111)","relevant":["internal/pipe/project/project.go"],"source":"commit:a3a89033cc7f"}
+{"id":"c0073","query":"honor short Retry-After delays (#7110)","relevant":["internal/client/github.go"],"source":"commit:0087e682cea2"}
+{"id":"c0074","query":"support package transport URLs (#7090)","relevant":["internal/pipe/mcp/mcp.go","pkg/config/config.go"],"source":"commit:6ceb354cd7e2"}
+{"id":"c0075","query":"panic on dependency commands that are only shell syntax (#7106)","relevant":["cmd/healthcheck.go"],"source":"commit:edd3fd0cfd16"}
+{"id":"c0076","query":"formula escaping, token matching and binary stanzas (#7086)","relevant":["internal/pipe/brew/brew.go","internal/pipe/cask/cask.go","internal/pipe/cask/template.go"],"source":"commit:924f5eb065ab"}
+{"id":"c0077","query":"universal binary signing, per-variant names and duplicate slices (#7091)","relevant":["internal/pipe/sbom/sbom.go","internal/pipe/sign/sign_binary.go","internal/pipe/universalbinary/universalbinary.go"],"source":"commit:e0418e8d5fc7"}
+{"id":"c0078","query":"auto-snapshot ordering, schema error reporting and --output selection (#7103)","relevant":["cmd/build.go","cmd/release.go","cmd/root.go"],"source":"commit:e1d9f7f06172"}
+{"id":"c0079","query":"quote install paths and respect project environment (#7085)","relevant":["internal/pipe/docker/api.go","internal/pipe/docker/v2/docker.go","internal/pipe/flatpak/flatpak.go"],"source":"commit:eba5886d2ccb"}
+{"id":"c0080","query":"match built artifact filenames (#7084)","relevant":["internal/pyproject/pyproject.go"],"source":"commit:566bc69cddb5"}
+{"id":"c0081","query":"manifest validation and executable paths (#7087)","relevant":["internal/pipe/krew/krew.go","internal/pipe/winget/template.go","internal/pipe/winget/winget.go"],"source":"commit:52e4c58d0348"}
+{"id":"c0082","query":"handle blank and space-containing signer commands (#7076)","relevant":["cmd/healthcheck.go"],"source":"commit:cf292efd0f21"}
+{"id":"c0083","query":"resolve dependent hook environment entries and hook dir templates (#7078)","relevant":["internal/pipe/build/build.go"],"source":"commit:7c77e11f1fb0"}
+{"id":"c0084","query":"toolchain context and wrapped binary copying (#7080)","relevant":["internal/builders/rust/build.go","internal/builders/zig/build.go"],"source":"commit:c87158e86743"}
+{"id":"c0085","query":"metadata quoting, dirty detection, key cleanup and mailmap (#7102)","relevant":["internal/client/git.go","internal/pipe/changelog/changelog.go","internal/pipe/git/git.go"],"source":"commit:aebed26f3f57"}
+{"id":"c0086","query":"deduplicate aggregate errors and stop mutating input (#7075)","relevant":["internal/tmpl/tmpl.go"],"source":"commit:cb8a445982af"}
+{"id":"c0087","query":"cancellation, message escaping and block round-trips (#7092)","relevant":["internal/pipe/slack/slack.go","internal/pipe/smtp/smtp.go","pkg/config/marshaler.go"],"source":"commit:06bf1501f752"}
+{"id":"c0088","query":"v2 build context, annotations and ARM64 handling (#7095)","relevant":["internal/pipe/docker/v2/baseimage.go","internal/pipe/docker/v2/docker.go"],"source":"commit:ea7bc7a98535"}
+{"id":"c0089","query":"pagination, subpath URLs, default branch, links and cancellation (#7097)","relevant":["internal/client/gitea.go","internal/client/gitlab.go"],"source":"commit:dce409c023a9"}
+{"id":"c0090","query":"KMS encryption limits and bucket lifetime on error (#7101)","relevant":["internal/pipe/blob/upload.go"],"source":"commit:2e991d20c006"}
+{"id":"c0091","query":"UTF-8 safe truncation, draft reuse, asset replacement and token override (#7094)","relevant":["internal/client/client.go","internal/client/github.go","internal/pipe/release/scm.go"],"source":"commit:0348bfbcbf6c"}
+{"id":"c0092","query":"per-format Lintian overrides and colliding filenames (#7099)","relevant":["internal/pipe/nfpm/nfpm.go"],"source":"commit:acbfcf59ad35"}
+{"id":"c0093","query":"scope proxying to Go builds and validate the right module (#7096)","relevant":["internal/pipe/gomod/gomod_proxy.go"],"source":"commit:f45f6298fc0c"}
+{"id":"c0094","query":"formatter output, string escaping and post_install (#7082)","relevant":["internal/pipe/nix/nix.go"],"source":"commit:752bacae419b"}
+{"id":"c0095","query":"correct check counting and init gitignore and failure handling (#7081)","relevant":["cmd/check.go","cmd/init.go"],"source":"commit:591a0b8a68bf"}
+{"id":"c0096","query":"repository image names, digest ordering and signing references (#7079)","relevant":["internal/pipe/ko/ko.go","internal/pipe/publish/publish.go"],"source":"commit:43c0c9420b7b"}
+{"id":"c0097","query":"v1 wheel build IDs, push flags and empty manifests (#7077)","relevant":["internal/pipe/docker/api_docker.go","internal/pipe/docker/docker.go","internal/pipe/docker/manifest.go"],"source":"commit:f2b3611691b2"}
+{"id":"c0098","query":"quote entrypoint paths and forward arguments verbatim (#7073)","relevant":["scripts/entrypoint.sh"],"source":"commit:d2f775e6fbd1"}
+{"id":"c0099","query":"correct pre-commit hook exit status, quoting and restaging (#7074)","relevant":["scripts/pre-commit.sh"],"source":"commit:c62e59f22fea"}
+{"id":"c0100","query":"deprecate url.verified (#6871)","relevant":["internal/pipe/cask/cask.go","internal/pipe/cask/template.go","pkg/config/config.go"],"source":"commit:b7f12392a12d"}
+{"id":"c0101","query":"report repository detection errors (#6869)","relevant":["internal/git/git.go"],"source":"commit:0a6f83e9a575"}
+{"id":"c0102","query":"only use wheels of the configured ids (#6860)","relevant":["internal/pipe/docker/docker.go","internal/pipe/docker/v2/docker.go"],"source":"commit:d9510181e0e9"}
+{"id":"c0103","query":"don't read the module path from stderr (#6864)","relevant":["internal/pipe/gomod/gomod.go","internal/pipe/project/project.go"],"source":"commit:f5edd7395693"}
+{"id":"c0104","query":"map every 32-bit ARM variant to Termux's \"arm\" (#6857)","relevant":["internal/pipe/nfpm/nfpm.go"],"source":"commit:e1a1e9c12120"}
+{"id":"c0105","query":"ask git once (#6850)","relevant":["internal/git/config.go","internal/pipe/git/git.go"],"source":"commit:4181c4f2bab6"}
+{"id":"c0106","query":"apply the commit config per command (#6852)","relevant":["internal/client/git.go"],"source":"commit:33cc3630f87f"}
+{"id":"c0107","query":"a skipped chocolatey entry stops the ones after it (#6853)","relevant":["internal/pipe/chocolatey/chocolatey.go"],"source":"commit:2c613deb92c0"}
+{"id":"c0108","query":"report stripped binary paths (#6820)","relevant":["internal/pipe/archive/archive.go"],"source":"commit:e38e2fdbaccd"}
+{"id":"c0109","query":"faster dist extraction, and stop leaking it into TMPDIR (#6844)","relevant":["internal/builders/node/build.go","internal/builders/node/download.go","internal/nodedist/download.go"],"source":"commit:dcbe1176a0be"}
+{"id":"c0110","query":"warn when the signer writes no file, fail in v3 (#6842)","relevant":["internal/pipe/sign/sign.go"],"source":"commit:35051e4a552b"}
+{"id":"c0111","query":"own the retries, and honor replace_existing_artifacts (#6843)","relevant":["internal/client/gitlab.go"],"source":"commit:edcfdec37786"}
+{"id":"c0112","query":"skip needless docker probes; make the ko registry test hermetic (#6827)","relevant":["internal/pipe/docker/v2/docker.go"],"source":"commit:36e43dd08f72"}
+{"id":"c0113","query":"clarify error and document source.enabled requirement (#6816)","relevant":["internal/pipe/aursources/aursources.go"],"source":"commit:315a4fdf8356"}
+{"id":"c0114","query":"annotation scopes (#6800)","relevant":["internal/pipe/docker/v2/docker.go"],"source":"commit:5282589091a7"}
+{"id":"c0115","query":"type retry durations as strings in schema (#6801)","relevant":["pkg/config/config.go"],"source":"commit:1a246da4164a"}
+{"id":"c0116","query":"a skipped winget entry stops the ones after it (#6797)","relevant":["internal/pipe/winget/winget.go"],"source":"commit:67e4c45090e8"}
+{"id":"c0117","query":"mcp.disable is documented but never read (#6795)","relevant":["internal/pipe/mcp/mcp.go"],"source":"commit:97002309efe9"}
+{"id":"c0118","query":"register upx and makeself dependency checkers (#6793)","relevant":["internal/pipe/makeself/makeself.go","pkg/healthcheck/healthcheck.go"],"source":"commit:1bc6ec7dfe77"}
+{"id":"c0119","query":"honor s3_force_path_style without a custom endpoint (#6789)","relevant":["internal/pipe/blob/upload.go"],"source":"commit:a27402dd9f2c"}
+{"id":"c0120","query":"error on multiple archives for the same platform (#6792)","relevant":["internal/pipe/chocolatey/chocolatey.go"],"source":"commit:c4cc86f7b843"}
+{"id":"c0121","query":"surface archive Close errors when writing release archives (#6690)","relevant":["internal/pipe/archive/archive.go"],"source":"commit:b9900831dd40"}
+{"id":"c0122","query":"a skipped nix entry stops the ones after it (#6788)","relevant":["internal/pipe/nix/nix.go"],"source":"commit:ad028a32aa82"}
+{"id":"c0123","query":"artifacts: none masks real signing failures (#6790)","relevant":["internal/pipe/sign/sign.go","internal/pipe/sign/sign_binary.go","internal/pipe/sign/sign_docker.go"],"source":"commit:81a55090039d"}
+{"id":"c0124","query":"a cask without a repository stops the ones after it (#6785)","relevant":["internal/pipe/cask/cask.go"],"source":"commit:951fc5710161"}
+{"id":"c0125","query":"a formula without a repository stops the ones after it (#6783)","relevant":["internal/pipe/brew/brew.go"],"source":"commit:db65b99a4378"}
+{"id":"c0126","query":"a misconfigured upload stops the others (#6786)","relevant":["internal/http/http.go","internal/pipe/artifactory/artifactory.go","internal/pipe/upload/upload.go"],"source":"commit:6f88b00188cb"}
+{"id":"c0127","query":"a manifest without a name stops the ones after it (#6787)","relevant":["internal/pipe/krew/krew.go"],"source":"commit:9d7d49ff1754"}
+{"id":"c0128","query":"a disabled snap stops the ones after it (#6784)","relevant":["internal/pipe/snapcraft/snapcraft.go"],"source":"commit:4eb603712f44"}
+{"id":"c0129","query":"overrides ignore package_name, epoch, release and prerelease (#6782)","relevant":["internal/pipe/nfpm/nfpm.go"],"source":"commit:912704c71ce0"}
+{"id":"c0130","query":"a disabled flatpak stops the ones after it (#6781)","relevant":["internal/pipe/flatpak/flatpak.go"],"source":"commit:5560bb9acf60"}
+{"id":"c0131","query":"a milestone with close disabled stops the ones after it (#6778)","relevant":["internal/pipe/milestone/milestone.go"],"source":"commit:1d79a09e56ea"}
+{"id":"c0132","query":"tag templates strip apostrophes from the message (#6779)","relevant":["internal/pipe/git/git.go"],"source":"commit:b68113a4a78e"}
+{"id":"c0133","query":"assumes, hooks and plugs are dropped when apps is omitted (#6780)","relevant":["internal/pipe/snapcraft/snapcraft.go"],"source":"commit:d93d0f196d4a"}
+{"id":"c0134","query":"apply the documented goarm default (#6775)","relevant":["internal/pipe/krew/krew.go"],"source":"commit:4276c5174e80"}
+{"id":"c0135","query":"record the conventional extension, not the format name (#6776)","relevant":["internal/pipe/nfpm/nfpm.go"],"source":"commit:3cf25c0db61e"}
+{"id":"c0136","query":"node windows targets get no .exe extension (#6777)","relevant":["internal/pipe/build/build.go"],"source":"commit:2b5fb317cb77"}
+{"id":"c0137","query":"count arm64 in the duplicate-archive check (#6774)","relevant":["internal/pipe/winget/winget.go"],"source":"commit:92453c1dbdf5"}
+{"id":"c0138","query":"a commit matching two include filters is listed twice (#6773)","relevant":["internal/pipe/changelog/changelog.go"],"source":"commit:2d6b235930f3"}
+{"id":"c0139","query":"register the documented join template function (#6772)","relevant":["internal/tmpl/tmpl.go"],"source":"commit:7304fdbd72f4"}
+{"id":"c0140","query":"fall back to the default description in additional locales (#6771)","relevant":["internal/pipe/winget/winget.go"],"source":"commit:9a43dd006d7c"}
+{"id":"c0141","query":"don't set deb arch variant for goamd64 v1 (#6765)","relevant":["internal/pipe/nfpm/nfpm.go"],"source":"commit:2a0393dc9514"}
+{"id":"c0142","query":"cap macOS notarization timeout at 20m (#6758)","relevant":["internal/pipe/notary/macos.go"],"source":"commit:b787cd207c28"}
+{"id":"c0143","query":"make documented rpm fields actually configurable (#6762)","relevant":["pkg/config/config.go"],"source":"commit:b3bbd53334b2"}
+{"id":"c0144","query":"support templating for local_domain, base_image, and repositories (#6741)","relevant":["internal/pipe/ko/ko.go"],"source":"commit:601cd877957f"}
+{"id":"c0145","query":"emit Casks that pass brew style (#6752)","relevant":["internal/pipe/cask/cask.go"],"source":"commit:54a6c8e941da"}
+{"id":"c0146","query":"do not panic decoding a commit whose message contains a log marker (#6738)","relevant":["internal/pipe/changelog/changelog.go"],"source":"commit:6127e0feff9c"}
+{"id":"c0147","query":"anchor goarm64 validation regex to reject invalid values (#6727)","relevant":["internal/builders/golang/targets.go"],"source":"commit:1ebf881316f6"}
+{"id":"c0148","query":"poll notarization status every 10s, not 10ns (#6726)","relevant":["internal/pipe/notary/macos.go"],"source":"commit:9dbb2668c0e9"}
