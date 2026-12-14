@@ -581,3 +581,36 @@ fn status_publishes_content_bearing_keys_and_path_keys() {
     assert_eq!(published_paths, PATH_KEYS);
     assert!(published_paths.contains(&"file_path"));
 }
+
+#[test]
+fn status_publishes_content_bearing_and_path_keys_for_indexed_and_unindexed_repos() {
+    let indexed = fixture();
+    let unindexed =
+        std::env::temp_dir().join(format!("devmap-status-unindexed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&unindexed);
+    std::fs::create_dir_all(&unindexed).unwrap();
+
+    for (label, root) in [("indexed", &indexed), ("unindexed", &unindexed)] {
+        let status = json(root, &["status"]);
+        let got_content: Vec<&str> = status["content_bearing_keys"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{label} status missing content_bearing_keys: {status}"))
+            .iter()
+            .map(|v| v.as_str().expect("string content_bearing_keys entry"))
+            .collect();
+        let got_paths: Vec<&str> = status["path_keys"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{label} status missing path_keys: {status}"))
+            .iter()
+            .map(|v| v.as_str().expect("string path_keys entry"))
+            .collect();
+        assert_eq!(
+            got_content, CONTENT_BEARING_KEYS,
+            "{label} status content_bearing_keys drifted"
+        );
+        assert_eq!(got_paths, PATH_KEYS, "{label} status path_keys drifted");
+    }
+
+    let _ = std::fs::remove_dir_all(&indexed);
+    let _ = std::fs::remove_dir_all(&unindexed);
+}

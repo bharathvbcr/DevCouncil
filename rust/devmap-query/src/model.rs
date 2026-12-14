@@ -595,6 +595,7 @@ pub enum PreviewChange {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewSymbol {
+    #[serde(default)]
     pub file_path: String,
     pub symbol_name: String,
     pub qualified_name: String,
@@ -1172,6 +1173,7 @@ pub enum SkeletonPresence {
 /// One definition as a signature and a span — never the body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkeletonSymbol {
+    #[serde(default)]
     pub file_path: String,
     pub qualified_name: String,
     pub kind: String,

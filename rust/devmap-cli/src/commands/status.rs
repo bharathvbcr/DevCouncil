@@ -873,7 +873,7 @@ fn run_auto_rebuild(cli: &Cli) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::kernel_capabilities;
+    use super::{host_contract_fields, kernel_capabilities};
 
     /// Every query kind a host asks through `devmap.Client.Advanced` has a
     /// capability of the same name, read from this binary's own parser. The
@@ -896,6 +896,38 @@ mod tests {
                 serde_json::Value::Bool(true),
                 "{kind} is not advertised: {caps}"
             );
+        }
+    }
+
+    #[test]
+    fn host_contract_publishes_content_bearing_and_path_keys() {
+        for fields in [
+            host_contract_fields(None, None, false, false),
+            host_contract_fields(
+                Some(devmap_store::CURRENT_SCHEMA_VERSION),
+                Some(1),
+                false,
+                false,
+            ),
+        ] {
+            let content_keys = fields["content_bearing_keys"]
+                .as_array()
+                .expect("content_bearing_keys array");
+            let path_keys = fields["path_keys"].as_array().expect("path_keys array");
+            assert!(
+                !content_keys.is_empty(),
+                "content_bearing_keys must be non-empty"
+            );
+            assert!(
+                content_keys.iter().any(|v| v.as_str() == Some("was")),
+                "content_bearing_keys missing 'was': {content_keys:?}"
+            );
+            for expected in ["file_path", "path", "source_file", "file"] {
+                assert!(
+                    path_keys.iter().any(|v| v.as_str() == Some(expected)),
+                    "path_keys missing {expected:?}: {path_keys:?}"
+                );
+            }
         }
     }
 }

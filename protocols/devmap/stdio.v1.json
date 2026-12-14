@@ -53,7 +53,7 @@
     },
     "status_result": {
       "command": "devmap --root ROOT --json status",
-      "required": {"host_contract_version": "number", "schema_version": "number", "expected_schema_version": "number", "schema_relation": "string", "reader_ready": "boolean", "query_ready": "boolean", "generation_id": "number", "node_count": "number", "edge_count": "number", "is_fresh": "boolean", "rebuild_required": "boolean"},
+      "required": {"host_contract_version": "number", "schema_version": "number", "expected_schema_version": "number", "schema_relation": "string", "reader_ready": "boolean", "query_ready": "boolean", "generation_id": "number", "node_count": "number", "edge_count": "number", "is_fresh": "boolean", "rebuild_required": "boolean", "content_bearing_keys": "array", "path_keys": "array"},
       "exit": "0 on status report"
     },
     "paths_result": {
