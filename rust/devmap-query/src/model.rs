@@ -463,6 +463,14 @@ pub const CONTENT_BEARING_KEYS: &[&str] = &[
     "was",
 ];
 
+/// JSON keys under which a `--json` answer or MCP envelope object names its
+/// repository file path, ordered by precedence.
+///
+/// Hosts that gate reads (such as Manvi) read these keys alongside
+/// [`CONTENT_BEARING_KEYS`] from `devmap --json status` so per-item and
+/// enclosing-report file attribution tracks the producer's schema.
+pub const PATH_KEYS: &[&str] = &["file_path", "path", "source_file", "file"];
+
 /// Whether the string at JSON path `path` (dot-joined keys, array indices
 /// elided, e.g. `$.definitions.items.callers.items.evidence.source`) is file
 /// text under [`CONTENT_BEARING_KEYS`].
@@ -562,6 +570,8 @@ pub enum PreviewChange {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewSymbol {
+    #[serde(default)]
+    pub file_path: String,
     pub symbol_name: String,
     pub qualified_name: String,
     pub kind: String,
@@ -1044,6 +1054,8 @@ pub enum SkeletonPresence {
 /// One definition as a signature and a span — never the body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkeletonSymbol {
+    #[serde(default)]
+    pub file_path: String,
     pub qualified_name: String,
     pub kind: String,
     /// One-based inclusive lines in the on-disk file when it could be read;

@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use devmap_query::model::{is_content_bearing_path, CONTENT_BEARING_KEYS};
+use devmap_query::model::{is_content_bearing_path, CONTENT_BEARING_KEYS, PATH_KEYS};
 use serde_json::Value;
 
 /// Text that exists only inside a file's bytes: in a body, a literal, a
@@ -153,8 +153,6 @@ fn json_with_stdin(root: &Path, args: &[&str], stdin_text: &str) -> Value {
     serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("devmap {full:?} is not one JSON value: {error}"))
 }
-
-const PATH_KEYS: &[&str] = &["file_path", "path", "source_file", "file"];
 
 fn object_path(map: &serde_json::Map<String, Value>) -> Option<&str> {
     PATH_KEYS.iter().find_map(|key| {
@@ -508,4 +506,37 @@ fn the_host_integration_doc_lists_every_content_bearing_key() {
         CONTENT_BEARING_KEYS.len(),
         "doc rows and constant differ"
     );
+}
+
+#[test]
+fn status_publishes_content_bearing_and_path_keys_for_indexed_and_unindexed_repos() {
+    let indexed = fixture();
+    let unindexed =
+        std::env::temp_dir().join(format!("devmap-status-unindexed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&unindexed);
+    std::fs::create_dir_all(&unindexed).unwrap();
+
+    for (label, root) in [("indexed", &indexed), ("unindexed", &unindexed)] {
+        let status = json(root, &["status"]);
+        let got_content: Vec<&str> = status["content_bearing_keys"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{label} status missing content_bearing_keys: {status}"))
+            .iter()
+            .map(|v| v.as_str().expect("string content_bearing_keys entry"))
+            .collect();
+        let got_paths: Vec<&str> = status["path_keys"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{label} status missing path_keys: {status}"))
+            .iter()
+            .map(|v| v.as_str().expect("string path_keys entry"))
+            .collect();
+        assert_eq!(
+            got_content, CONTENT_BEARING_KEYS,
+            "{label} status content_bearing_keys drifted"
+        );
+        assert_eq!(got_paths, PATH_KEYS, "{label} status path_keys drifted");
+    }
+
+    let _ = std::fs::remove_dir_all(&indexed);
+    let _ = std::fs::remove_dir_all(&unindexed);
 }

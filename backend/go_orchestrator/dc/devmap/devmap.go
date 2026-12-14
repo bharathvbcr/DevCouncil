@@ -339,6 +339,8 @@ type Status struct {
 	SchemaRelation        string         `json:"schema_relation"`
 	ReaderReady           bool           `json:"reader_ready"`
 	QueryReady            bool           `json:"query_ready"`
+	ContentBearingKeys    []string       `json:"content_bearing_keys,omitempty"`
+	PathKeys              []string       `json:"path_keys,omitempty"`
 	CoverageGaps          map[string]any `json:"coverage_gaps,omitempty"`
 }
 

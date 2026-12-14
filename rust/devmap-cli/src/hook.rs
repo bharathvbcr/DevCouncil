@@ -9855,6 +9855,7 @@ mod tests {
             presence: devmap_query::SkeletonPresence::Indexed,
             items: (0..80)
                 .map(|i| devmap_query::SkeletonSymbol {
+                    file_path: "pkg/mod.py".into(),
                     qualified_name: format!("pkg/mod.py::f{i}"),
                     kind: "Function".into(),
                     start_line: i + 1,
@@ -9899,6 +9900,7 @@ mod tests {
             presence: devmap_query::SkeletonPresence::Indexed,
             items: vec![
                 devmap_query::SkeletonSymbol {
+                    file_path: "a.py".into(),
                     qualified_name: "a.py::weird".into(),
                     kind: "Function".into(),
                     start_line: 1,
@@ -9911,6 +9913,7 @@ mod tests {
                     withheld: None,
                 },
                 devmap_query::SkeletonSymbol {
+                    file_path: "a.py".into(),
                     qualified_name: "a.py::bare".into(),
                     kind: "Function".into(),
                     start_line: 5,
