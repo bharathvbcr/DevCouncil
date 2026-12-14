@@ -79,7 +79,7 @@ fn every_declared_tool_maps_to_a_command() {
     let specs = tool_specs();
     assert_eq!(
         specs.len(),
-        29,
+        30,
         "the tool surface changed; update this count"
     );
     for spec in &specs {
@@ -105,6 +105,7 @@ fn every_declared_tool_maps_to_a_command() {
             "devmap_explore" => json!({"query": "helper"}),
             "devmap_literals" => json!({"query": "session."}),
             "devmap_doc_drift" => json!({}),
+            "devmap_arch_check" => json!({}),
             "devmap_affected_tests" => json!({"targets": ["helper"]}),
             "devmap_suspects" => json!({"symptom": "helper", "since": "HEAD~1"}),
             // `since` rather than no arguments: this test proves a declared

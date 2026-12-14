@@ -2440,6 +2440,9 @@ pub struct BuildHistoryRow {
     pub languages_covered: u64,
     pub build_ms: Option<u64>,
     pub db_bytes: u64,
+    pub subsystem_cycles: Option<u64>,
+    pub boundary_violations: Option<u64>,
+    pub cross_subsystem_edges: Option<u64>,
 }
 
 /// What [`Store::vacuum_if_needed`] did, and what it saw when it decided.
@@ -3421,6 +3424,9 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "languages_covered",
             "build_ms",
             "db_bytes",
+            "subsystem_cycles",
+            "boundary_violations",
+            "cross_subsystem_edges",
         ],
     ),
 ];

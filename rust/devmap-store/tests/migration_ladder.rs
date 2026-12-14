@@ -189,6 +189,12 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V37_TO_V38: `build_history` structural summary columns.
+        38 => {
+            "ALTER TABLE build_history DROP COLUMN subsystem_cycles;
+             ALTER TABLE build_history DROP COLUMN boundary_violations;
+             ALTER TABLE build_history DROP COLUMN cross_subsystem_edges;"
+        }
         // MIGRATION_V36_TO_V37: `payload_clone_blocks` and `payload_nodes.body_sketch`.
         37 => {
             "DROP TABLE payload_clone_blocks;

@@ -7,6 +7,7 @@
 
 pub mod access;
 pub mod api_routes;
+pub mod arch_check;
 pub mod architecture;
 pub mod artifacts;
 pub mod ast;
@@ -63,6 +64,10 @@ pub use devmap_analyze;
 pub use devmap_extract::paths;
 pub use devmap_store;
 
+pub use arch_check::{
+    arch_check_report, ArchCheckOptions, ArchCheckReport, ArchDiffReport,
+    DEFAULT_BOUNDARIES_CONFIG, DEFAULT_DIFF_EDGE_CAP,
+};
 pub use architecture::{
     build_architecture_report, merge_architecture_with_delta, ArchitectureEdge, ArchitectureLayer,
     ArchitectureQuery, ArchitectureReport, ArchitectureSubsystem, DEFAULT_ARCHITECTURE_BUDGET,

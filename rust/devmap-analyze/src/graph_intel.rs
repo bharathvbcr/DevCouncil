@@ -24,6 +24,10 @@
 //! empty one from a repository whose files nothing has touched.
 
 use crate::bloat::SymbolSizeRecord;
+use crate::arch::{
+    analyze_architecture, is_excluded_cycle_path, SubsystemCycle, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE,
+    SUBSYSTEM_CYCLE_CAP,
+};
 use crate::dead_clusters::strongly_connected_components;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -152,6 +156,8 @@ pub struct GraphIntel {
     pub god_nodes_total: usize,
     pub circular_imports: Vec<ImportCycle>,
     pub circular_imports_total: usize,
+    pub subsystem_cycles: Vec<SubsystemCycle>,
+    pub subsystem_cycles_total: usize,
     pub hotspots: Vec<Hotspot>,
     /// Scored candidates before the cap.
     pub hotspots_total: usize,
@@ -171,6 +177,10 @@ impl GraphIntel {
 
     pub fn circular_imports_truncated(&self) -> bool {
         self.circular_imports_total > self.circular_imports.len()
+    }
+
+    pub fn subsystem_cycles_truncated(&self) -> bool {
+        self.subsystem_cycles_total > self.subsystem_cycles.len()
     }
 
     pub fn hotspots_truncated(&self) -> bool {
@@ -219,29 +229,11 @@ fn name_of(node_id: &str) -> &str {
     }
 }
 
-/// Package barrel / module-root files across Python, Rust, and JS/TS.
-///
-/// `__init__.py`, `mod.rs`, and JS/TS `index.*` files re-export their siblings
-/// and are imported by them, so nearly every package forms a cycle through one
-/// — true, and not actionable.
+/// Module barrel roots (`__init__.py`, `lib.rs`, `mod.rs`, `index.ts`).
+/// Re-exported here for unit tests; delegates to [`crate::arch::is_module_barrel`].
+#[cfg(test)]
 fn is_package_init(path: &str) -> bool {
-    let normalized = path.replace('\\', "/");
-    matches!(
-        normalized.rsplit('/').next(),
-        Some(
-            "__init__.py"
-                | "mod.rs"
-                | "index.js"
-                | "index.jsx"
-                | "index.mjs"
-                | "index.cjs"
-                | "index.ts"
-                | "index.tsx"
-                | "index.mts"
-                | "index.cts"
-                | "index.d.ts"
-        )
-    )
+    crate::arch::is_module_barrel(path)
 }
 
 /// Rank the graph's hubs, find its import cycles, and score its hotspots.
@@ -288,6 +280,7 @@ pub fn graph_intel_with_options(
     GraphIntel::default()
         .with_god_nodes(edges, symbol_sizes, caps.god_nodes)
         .with_import_cycles(edges, caps.circular_imports)
+        .with_subsystem_cycles(edges)
         .with_hotspots(edges, churn, known_files, symbol_sizes, caps.hotspots)
 }
 
@@ -398,7 +391,8 @@ impl GraphIntel {
                 continue;
             }
             let (source, target) = (edge.source_file.as_str(), edge.target_file.as_str());
-            if source == target || is_package_init(source) || is_package_init(target) {
+            if source == target || is_excluded_cycle_path(source) || is_excluded_cycle_path(target)
+            {
                 continue;
             }
             let source_index = match index_of.get(source) {
@@ -454,6 +448,21 @@ impl GraphIntel {
                 nodes,
             })
             .collect();
+        self
+    }
+
+    /// Detect strongly connected components at the subsystem level across
+    /// high-confidence production `Imports`, `Calls`, `Implements`, and
+    /// `Extends` edges.
+    fn with_subsystem_cycles(mut self, edges: &[ResolvedEdge]) -> Self {
+        let analysis = analyze_architecture(
+            edges,
+            None,
+            DEFAULT_SUBSYSTEM_MIN_CONFIDENCE,
+            SUBSYSTEM_CYCLE_CAP,
+        );
+        self.subsystem_cycles = analysis.subsystem_cycles;
+        self.subsystem_cycles_total = analysis.subsystem_cycles_total;
         self
     }
 
@@ -886,5 +895,33 @@ mod tests {
         assert_eq!(intel.hotspots[1].fan_in, 0);
         assert_eq!(intel.hotspots[1].call_fan_in, 0);
         assert!(intel.hotspots[0].score > intel.hotspots[1].score);
+    }
+
+    #[test]
+    fn import_cycles_exclude_test_paths_and_module_barrels() {
+        let edges = vec![
+            // Noise: test file cycle
+            import_edge("tests/a_test.rs", "src/a.rs"),
+            import_edge("src/a.rs", "tests/a_test.rs"),
+            // Noise: Rust lib.rs / mod.rs barrel cycle
+            import_edge("rust/foo/src/lib.rs", "rust/foo/src/bar.rs"),
+            import_edge("rust/foo/src/bar.rs", "rust/foo/src/lib.rs"),
+            import_edge("rust/foo/src/sub/mod.rs", "rust/foo/src/sub/item.rs"),
+            import_edge("rust/foo/src/sub/item.rs", "rust/foo/src/sub/mod.rs"),
+            // Noise: TypeScript index.ts barrel cycle
+            import_edge("web/src/index.ts", "web/src/app.ts"),
+            import_edge("web/src/app.ts", "web/src/index.ts"),
+            // Real cycle between production files
+            import_edge("pkg/a/one.py", "pkg/b/two.py"),
+            import_edge("pkg/b/two.py", "pkg/a/one.py"),
+        ];
+        let intel = graph_intel(&edges, &FileChurn::default(), &BTreeSet::new());
+        assert_eq!(intel.circular_imports_total, 1);
+        assert_eq!(
+            intel.circular_imports[0].nodes,
+            vec!["pkg/a/one.py", "pkg/b/two.py"]
+        );
+        assert_eq!(intel.subsystem_cycles_total, 1);
+        assert_eq!(intel.subsystem_cycles[0].subsystems, vec!["pkg/a", "pkg/b"]);
     }
 }

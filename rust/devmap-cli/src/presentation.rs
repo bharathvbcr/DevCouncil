@@ -126,6 +126,10 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::Export(_) => ("Graph export", "Packing the graph"),
         Commands::Routes(_) => ("Routes", "Following the routes"),
         Commands::ShapeCheck(_) => ("Shape check", "Checking the fit"),
+        Commands::ArchCheck(_) => (
+            "Architecture check",
+            "Checking subsystem cycles and boundaries",
+        ),
         Commands::LeanTcb(_) => ("Lean TCB audit", "Auditing proof boundaries"),
         Commands::ApiImpact(_) => ("API impact", "Tracing the API ripples"),
         Commands::BreakingCheck(_) => ("Breaking check", "Checking symbol and route contracts"),

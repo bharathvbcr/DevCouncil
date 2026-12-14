@@ -1542,6 +1542,7 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_explore", "explore"),
     ("devmap_literals", "literals"),
     ("devmap_doc_drift", "doc_drift"),
+    ("devmap_arch_check", "arch_check"),
     ("devmap_affected_tests", "affected"),
     ("devmap_suspects", "suspects"),
     ("devmap_blast", "blast"),
@@ -2582,6 +2583,36 @@ exists and nothing was checked.",
                 "additionalProperties": false
             }),
         ),
+        "arch_check" => (
+            "Subsystem-level cycle detection, declarative layer boundary enforcement, and \
+generation-over-generation structural diffs. Groups production files into subsystems (automatically \
+from crates, Go packages, JS/TS packages, or parent directories, or from .devcouncil/boundaries.toml), \
+excludes test paths and module barrel roots (__init__.py, lib.rs, mod.rs, index.ts), resolves Go \
+package:* import targets, and checks high-confidence Imports, Calls, Implements, and Extends edges.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "config": {
+                        "type": "string",
+                        "maxLength": 4096,
+                        "description": "Optional path to a boundaries TOML config file (defaults to .devcouncil/boundaries.toml if present)."
+                    },
+                    "min_confidence": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "default": 0.9,
+                        "description": "Minimum edge confidence to include in subsystem cycle and boundary checks."
+                    },
+                    "since": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional baseline generation ID to diff against using edge_rows validity ranges."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        ),
         other => unreachable!("command tag {other} has no schema"),
     };
     (description, with_repo_scope_args(schema))
@@ -3371,6 +3402,37 @@ Candidate list to verify, not a delete list.",
             },
             "required": ["available", "docs_scanned", "docs_total", "references", "checked",
                 "skipped", "findings", "shown", "hidden", "total", "truncated", "tokens_used"],
+            "additionalProperties": true
+        }),
+        "arch_check" => json!({
+            "type": "object",
+            "properties": {
+                "available": {"type": "boolean",
+                    "description": "False when no generation is persisted: nothing was checked."},
+                "generation_id": {"type": "integer"},
+                "min_confidence": {"type": "number"},
+                "config_path": {"type": "string"},
+                "subsystems_analyzed": {"type": "integer"},
+                "cross_subsystem_edges_total": {"type": "integer"},
+                "cross_subsystem_pairs": {"type": "integer"},
+                "subsystem_cycles": {"type": "array",
+                    "description": "Deterministic strongly connected components of two or more subsystems with offending cross-subsystem edges."},
+                "subsystem_cycles_total": {"type": "integer"},
+                "boundary_violations": {"type": "array",
+                    "description": "High-confidence cross-subsystem edges violating allow/deny rules in the boundary config."},
+                "boundary_violations_total": {"type": "integer"},
+                "max_cycles": {"type": "integer"},
+                "budget_exceeded": {"type": "boolean"},
+                "passed": {"type": "boolean"},
+                "diff": {"type": "object",
+                    "description": "Present when `since` was passed: new/resolved cycles, violations, and added/removed cross-subsystem edges."},
+                "note": {"type": "string"}
+            },
+            "required": ["available", "min_confidence", "subsystems_analyzed",
+                "cross_subsystem_edges_total", "cross_subsystem_pairs",
+                "subsystem_cycles", "subsystem_cycles_total",
+                "boundary_violations", "boundary_violations_total",
+                "budget_exceeded", "passed"],
             "additionalProperties": true
         }),
         other => unreachable!("command tag {other} has no output schema"),

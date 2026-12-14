@@ -784,6 +784,16 @@ pub enum IpcCommand {
         #[serde(default = "default_true")]
         default_excludes: bool,
     },
+    /// Subsystem cycle detection, boundary rule enforcement, and generation
+    /// structural diffs (`devmap_query::arch_check`).
+    ArchCheck {
+        #[serde(default)]
+        config: Option<String>,
+        #[serde(default)]
+        min_confidence: Option<f32>,
+        #[serde(default)]
+        since: Option<u32>,
+    },
     /// Test files reachable through the inbound blast radius of some targets.
     Affected {
         targets: Vec<String>,
@@ -1492,6 +1502,28 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 }
             }
             ("", *budget, 1, None)
+        }
+        IpcCommand::ArchCheck {
+            config,
+            min_confidence,
+            ..
+        } => {
+            if let Some(path) = config {
+                if path.len() > MAX_QUERY_BYTES {
+                    return Err(format!(
+                        "arch_check config path exceeds {MAX_QUERY_BYTES} bytes: {} bytes",
+                        path.len()
+                    ));
+                }
+            }
+            if let Some(conf) = min_confidence {
+                if !conf.is_finite() || !(0.0..=1.0).contains(conf) {
+                    return Err(format!(
+                        "arch_check min_confidence must be in 0.0..=1.0, got {conf}"
+                    ));
+                }
+            }
+            ("", 1, 1, None)
         }
         IpcCommand::Affected {
             targets,
@@ -2492,6 +2524,17 @@ pub(crate) fn dispatch_with_stacked(
             &exclude,
             budget,
             default_excludes,
+        )?)?),
+        IpcCommand::ArchCheck {
+            config,
+            min_confidence,
+            since,
+        } => Ok(serde_json::to_value(engine.arch_check(
+            &devmap_query::ArchCheckOptions {
+                config_path: config,
+                min_confidence,
+                since_generation: since,
+            },
         )?)?),
         IpcCommand::Affected {
             targets,

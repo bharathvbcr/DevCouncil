@@ -4463,6 +4463,15 @@ impl<'a> StoreQueryEngine<'a> {
         )
     }
 
+    /// Subsystem-level cycle detection, declarative boundary rule checking, and
+    /// optional generation-over-generation structural diffing.
+    pub fn arch_check(
+        &self,
+        opts: &crate::arch_check::ArchCheckOptions,
+    ) -> anyhow::Result<crate::arch_check::ArchCheckReport> {
+        crate::arch_check::arch_check_report(self.store, opts)
+    }
+
     /// The symbol rows a ranking runs over: the whole latest generation, or
     /// the part of it `scope` admits, with the scope checked against the files
     /// that same generation indexed.
