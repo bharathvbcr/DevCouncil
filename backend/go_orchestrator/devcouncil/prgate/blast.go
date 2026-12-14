@@ -408,7 +408,9 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 		}
 	}
 
+	completenessGap := false
 	addCompletenessGap := func(code, path, msg string) {
+		completenessGap = true
 		if opts.AllowIncompleteBlast {
 			q.Notices = append(q.Notices, NoticeItem{
 				Code:    code,
@@ -514,6 +516,15 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 				Message: "Changed range has an unrecognized DevMap unattributed reason.",
 			})
 		}
+	}
+
+	// The producer marks the blast incomplete for causes this qualifier treats
+	// as notice-only (owners_unavailable, binary no_post_image_lines). When
+	// every stated cause is notice-only, the blast is complete for the gate.
+	// Unexplained incompleteness (no stated cause), any completeness gap
+	// (waived or not) and any degraded item keep it incomplete.
+	if !q.Complete && len(blast.Unavailable) > 0 && !completenessGap && len(q.Degraded) == 0 {
+		q.Complete = true
 	}
 
 	q.Degraded = sortDegradedItems(q.Degraded)
