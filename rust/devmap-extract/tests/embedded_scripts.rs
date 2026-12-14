@@ -1156,8 +1156,13 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // PowerShell (stamped 110 on its branch).
     // v120 adds structure-preserving clone hashing, shingle sketches and
     // sub-function `clone_blocks` (stamped 110 on its branch).
+    // v121 adds Rust/Go/TS/Python `Field` symbols and private module-level
+    // `Variable` bindings (stamped 110 on its branch).
+    // v122 adds durable cross-language seam facts (`process_invocations`,
+    // `go_binary_hints`, `embedded_assets`, `http_client_calls`; stamped 119
+    // on its branch).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "121",
+        EXTRACTION_SCHEMA_VERSION, "122",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

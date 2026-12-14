@@ -1031,6 +1031,12 @@ pub struct Resolver {
     bucket_fingerprints: deps::BucketMap,
     /// Whether `bucket_fingerprints` has been built for the current snapshot.
     fingerprints_built: bool,
+    /// Workspace executable binaries collected from `Cargo.toml` and Go `cmd/`
+    /// entry packages, used by the post-resolution seam pass (`seams.rs`).
+    workspace_binaries: Vec<devmap_extract::WorkspaceBinary>,
+    /// Deterministic asset-bundle output -> source-entry mappings collected
+    /// from workspace build manifests, used by the post-resolution seam pass.
+    asset_bundles: Vec<devmap_extract::AssetBundleMapping>,
 }
 
 impl Default for Resolver {
@@ -1264,6 +1270,8 @@ impl Resolver {
             php_index: php_namespace::PhpNamespaceIndex::default(),
             bucket_fingerprints: deps::BucketMap::default(),
             fingerprints_built: false,
+            workspace_binaries: Vec::new(),
+            asset_bundles: Vec::new(),
         }
     }
 
@@ -1589,6 +1597,8 @@ mod go_variants;
 mod imports;
 
 mod references;
+
+mod seams;
 
 mod import_path;
 

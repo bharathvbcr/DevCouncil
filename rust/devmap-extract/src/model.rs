@@ -2651,6 +2651,83 @@ pub struct Extraction {
     /// `Method` bodies for sub-function clone detection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clone_blocks: Vec<ExtractedCloneBlock>,
+    /// Static process-invocation sites (`exec.CommandContext`, `Command::new`,
+    /// `execFileSync`, `subprocess.run`) extracted for deterministic
+    /// cross-language seam resolution. Sorted and deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_invocations: Vec<ProcessInvocationSite>,
+    /// Package-level Go binary identity constants and resolver literals
+    /// (`const identity = "dc-verify"`, `ResolveComponent("devmap", ...)`) used
+    /// to resolve indirect `exec.CommandContext(ctx, c.Binary, ...)` sites when
+    /// unique within a Go package. Sorted and deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub go_binary_hints: Vec<GoBinaryHint>,
+    /// Compile-time embedded asset directives (`include_str!`, `include_bytes!`,
+    /// Go `//go:embed`) extracted for deterministic cross-language seam
+    /// resolution. Sorted and deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub embedded_assets: Vec<EmbeddedAssetSite>,
+    /// Static HTTP client call sites (`fetch`, `axios`, `requests`, `httpx`,
+    /// HTTP client wrappers, Go `http.Get`/`NewRequest`) extracted for
+    /// deterministic client-to-route seam resolution. Sorted and deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub http_client_calls: Vec<HttpClientCallSite>,
+}
+
+/// One static process-invocation call site extracted from source code.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProcessInvocationSite {
+    /// Static binary name literal when written directly at the call site
+    /// (`exec.Command("devmap", ...)`). `None` when the command argument is an
+    /// expression such as `c.Binary`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_literal: Option<String>,
+    /// Non-literal command expression (e.g. `"c.Binary"` or `"binary"`), kept
+    /// only so the resolver can tell an indirect configured binary apart from a
+    /// direct literal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_expr: Option<String>,
+    /// Enclosing callable's qualified name, if inside a function or method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_symbol: Option<String>,
+    /// 1-based line number of the invocation.
+    pub line: usize,
+}
+
+/// One package-level binary identity hint extracted from a Go file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct GoBinaryHint {
+    /// The literal binary name (e.g. `"dc-verify"`, `"devmap"`).
+    pub value: String,
+    /// Where the hint came from (`"const"` or `"resolver_call"`).
+    pub source_kind: String,
+}
+
+/// One compile-time embedded asset directive (`include_str!`, `include_bytes!`,
+/// or Go `//go:embed`) with a static relative path.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EmbeddedAssetSite {
+    /// Path written in the directive (relative to the embedding file's dir).
+    pub asset_path: String,
+    /// Enclosing callable's qualified name, if inside a function or method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_symbol: Option<String>,
+    /// 1-based line number of the directive.
+    pub line: usize,
+}
+
+/// One static HTTP client call site extracted for build-time route matching.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct HttpClientCallSite {
+    /// Static URL or path pattern as written (e.g. `"/api/users/${id}"`).
+    pub url: String,
+    /// Uppercase HTTP verb (`"GET"`, `"POST"`, ..., or `"ANY"`).
+    pub verb: String,
+    /// Enclosing callable's qualified name, if inside a function or method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_symbol: Option<String>,
+    /// 1-based line number of the call site.
+    pub line: usize,
 }
 
 /// Cap on each side-table vector in [`JavaFacts`], matching the per-file

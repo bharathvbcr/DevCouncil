@@ -1562,6 +1562,10 @@ pub(super) fn extract_treesitter_before_deadline(
                     php_uses: php_using_extraction.usings,
                     php_namespace_scopes: php_using_extraction.namespace_scopes,
                     clone_blocks,
+                    process_invocations: Vec::new(),
+                    go_binary_hints: Vec::new(),
+                    embedded_assets: Vec::new(),
+                    http_client_calls: Vec::new(),
                 };
                 if !php_using_extraction.diagnostics.is_empty() {
                     extraction
@@ -1707,6 +1711,12 @@ pub(super) fn extract_treesitter_before_deadline(
                 // replacing the list would drop them again.
                 extraction.literals.extend(literals);
                 crate::literals::dedup_sort(&mut extraction.literals);
+                let seams =
+                    crate::seams::extract_seams(root, source, effective_lang, &extraction.symbols);
+                extraction.process_invocations = seams.process_invocations;
+                extraction.go_binary_hints = seams.go_binary_hints;
+                extraction.embedded_assets = seams.embedded_assets;
+                extraction.http_client_calls = seams.http_client_calls;
                 extraction.diagnostics.append(&mut notes);
                 extraction.diagnostics.extend(take_nesting_cap_notes());
                 extraction
