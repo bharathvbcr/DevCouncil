@@ -249,6 +249,11 @@ impl Resolver {
                 continue;
             }
             for site in &ext.http_client_calls {
+                // A secret file's URL is withheld; the marker is not a path,
+                // and normalizing it would yield a wildcard segment.
+                if site.url == devmap_extract::secret::WITHHELD_LITERAL_VALUE {
+                    continue;
+                }
                 let mut matched: BTreeSet<(&str, &str)> = BTreeSet::new();
                 for (route_file, route_node_id, route_verb, route_path) in &routes {
                     if devmap_extract::seams::paths_match(route_path, &site.url)

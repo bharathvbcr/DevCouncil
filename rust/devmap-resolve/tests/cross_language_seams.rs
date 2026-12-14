@@ -319,3 +319,36 @@ def get_user_v2(id: int):
         "ambiguous HTTP route match must abstain: {ambig_edges:?}"
     );
 }
+
+#[test]
+fn a_secret_files_withheld_http_call_never_wires_to_a_route() {
+    let server = extract_file(
+        "backend/routes.py",
+        r#"from fastapi import FastAPI
+app = FastAPI()
+
+@app.get("/health")
+def health():
+    return {}
+"#,
+    );
+    let client = extract_file(
+        "secrets/client.ts",
+        r#"export function ping() {
+    return fetch('/x');
+}
+"#,
+    );
+    assert!(
+        !client.http_client_calls.is_empty(),
+        "fixture must carry a (withheld) client call: {:?}",
+        client.http_client_calls
+    );
+    let edges = resolve_with_manifests(&[server, client], &ProjectManifests::default());
+    assert!(
+        !edges
+            .iter()
+            .any(|e| e.edge_kind == EdgeKind::WiredTo && e.source_file == "secrets/client.ts"),
+        "a withheld client URL must not match any route: {edges:?}"
+    );
+}
