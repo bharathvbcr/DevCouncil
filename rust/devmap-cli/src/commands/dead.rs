@@ -380,6 +380,7 @@ mod tests {
                 walk_incomplete: None,
                 honesty: devmap_query::HonestySummary::default(),
                 rungs: None,
+                access_accounting: None,
                 dead_clusters: clusters,
                 dead_clusters_truncated: 0,
                 dead_clusters_incomplete: incomplete.map(str::to_string),

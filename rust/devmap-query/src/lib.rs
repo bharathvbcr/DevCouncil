@@ -5,6 +5,7 @@
 // across several builders.
 #![recursion_limit = "512"]
 
+pub mod access;
 pub mod api_routes;
 pub mod architecture;
 pub mod artifacts;
@@ -138,6 +139,10 @@ pub use workspace_index::{
     WORKSPACE_INDEX_SCHEMA_VERSION,
 };
 
+pub use access::{
+    classify_edge as classify_edge_access_mode, narrow as narrow_by_access_modes,
+    parse_access_modes, unrecorded_reason as access_unrecorded_reason, AccessAccounting,
+};
 pub use cas::{blake3_hash, CasAstStore, CAS_TOMBSTONE};
 pub use overlay::{
     compare_dirty_bitmaps_with_csr, parse_old_side_ranges, resolve_hunk_touched_symbols,
@@ -150,6 +155,7 @@ pub use params::{
     MAX_EXPLORE_LIMIT, MAX_LISTED_ALTERNATIVES, NEIGHBOR_FAN_OUT_MULTIPLIER, RUNG_LABELS,
     SYMBOL_KIND_LABELS,
 };
+pub use devmap_resolve::model::AccessMode;
 pub use rung::{
     filter_by_rung, histogram as rung_histogram, LadderHistogram, ResolutionLadderTier, Rung,
     RungHistogram,

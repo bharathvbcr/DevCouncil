@@ -379,6 +379,12 @@ pub struct Response<T> {
     /// queries. Absent when not applicable so existing consumers are unaffected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryHint>,
+    /// Pre-filter symbol access-mode counts (`read`, `write`, `read_write`,
+    /// `unrecorded`) and truncation indicator. Present when an `access_modes`
+    /// filter was applied; omitted when `None` so existing callers receive
+    /// byte-compatible responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_accounting: Option<crate::access::AccessAccounting>,
 }
 
 impl<T> Response<T> {
