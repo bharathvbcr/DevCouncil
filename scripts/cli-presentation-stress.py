@@ -220,7 +220,7 @@ def main():
         # alone. Written before the build so the index is not stale against it.
         federate_manifest = root / "federate.json"
         federate_manifest.write_text('{"version": 1, "repos": [{"name": "fixture", "root": "."}]}\n')
-        # `suspects` and `blast` read git history, so the fixture is a repository.
+        # `suspects`, `blast`, and `slice-pr` read git history, so the fixture is a repository.
         for git_args in (["init", "-q"], ["add", "example.py"],
                          ["-c", "user.name=stress", "-c", "user.email=stress@example.invalid",
                           "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture"]):
@@ -244,6 +244,7 @@ def main():
             ["ask-evidence", "where is needle defined"],
             ["suspects", "needle", "--since", "HEAD"], ["blast", "--since", "HEAD"],
             ["diagnostics"],
+            ["slice-pr", "--since", "HEAD"],
             ["literals", "needle"], ["doc-drift"], ["arch-check"], ["version"], ["logs"],
             # Offline forms only: `cache push`/`pull` need a relay and a token.
             ["cache", "status"],
