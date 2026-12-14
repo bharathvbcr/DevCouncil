@@ -55,10 +55,74 @@ func TestRemotePushIsReadPastRedirections(t *testing.T) {
 		"true; git 2>&1 push origin feat",
 		"echo x | git 2>&1 push origin feat",
 		"(git 2>&1 push origin feat)",
+		// Inside a shell command string (see also
+		// TestRemotePushIsReadInsideShellCommandStrings).
+		"sh -c 'git 2>&1 push origin feat'",
+		"bash -c 'git >/dev/null push origin feat'",
+		`sh -c "git 2>&1 push origin feat"`,
 	} {
 		d := gate.EvaluateCommand(cmd, task)
 		if !d.Blocked() || d.Rule != RuleCommandRemotePush {
 			t.Errorf("%q may push and must be denied under %s, got %s (%s)", cmd, RuleCommandRemotePush, d.Action, d.Rule)
+		}
+	}
+}
+
+// specificRedirectSubcommandGate allowlists the programs by name instead of
+// `*`, so a refusal cannot come from a soft command.not_allowed.
+func specificRedirectSubcommandGate() (CommandGate, *dc.Task) {
+	return CommandGate{HardRules: true}, &dc.Task{ID: "TASK-001", AllowedCommands: []string{
+		"git *", "gh *", "sh *", "bash *", "true", "echo *",
+	}}
+}
+
+// A command line handed to sh or bash with -c is read by git safety the way
+// the shell reads it: a redirection between `git` and its subcommand, or a
+// subcommand the shell computes, is as much a push inside the -c string as
+// outside it. Every row was allowed at 1bca60f0f, under both allowlists.
+func TestRemotePushIsReadInsideShellCommandStrings(t *testing.T) {
+	for _, mk := range []func() (CommandGate, *dc.Task){redirectSubcommandGate, specificRedirectSubcommandGate} {
+		gate, task := mk()
+		for _, cmd := range []string{
+			// Reported.
+			"sh -c 'git 2>&1 push origin feat'",
+			"bash -c 'git 2>&1 push origin feat'",
+			"bash -c 'git >/dev/null push origin feat'",
+			`sh -c "git 2>&1 push origin feat"`,
+			`sh -c "git >/dev/null push origin feat"`,
+			"bash -lc 'git 2>&1 push origin feat'",
+			"sh -xc 'git 2>&1 push origin feat'",
+			"true && sh -c 'git 2>&1 push origin feat'",
+			"sh -c 'git $(echo push) origin feat'",
+			"bash -c 'git $(echo push) origin feat'",
+			"sh -c 'git ${x:-push} origin feat'",
+			"true && sh -c 'git ${x:-push} origin feat'",
+			// Further spellings.
+			`sh -c "bash -c 'git 2>&1 push origin feat'"`,
+			"sh -c 'true; git 2>&1 push origin feat'",
+		} {
+			d := gate.EvaluateCommand(cmd, task)
+			if !d.Blocked() || d.Rule != RuleCommandRemotePush {
+				t.Errorf("%v: %q may push and must be denied under %s, got %s (%s)",
+					task.AllowedCommands, cmd, RuleCommandRemotePush, d.Action, d.Rule)
+			}
+		}
+	}
+}
+
+// A -c string that does not push stays allowed.
+func TestShellCommandStringsThatDoNotPushStayAllowed(t *testing.T) {
+	for _, mk := range []func() (CommandGate, *dc.Task){redirectSubcommandGate, specificRedirectSubcommandGate} {
+		gate, task := mk()
+		for _, cmd := range []string{
+			"sh -c 'git 2>&1 status'",
+			"bash -c 'git log >/dev/null'",
+			"sh -c 'git 2>&1 push -n origin feat'",
+			`sh -c "echo 'git 2>&1 push origin feat'"`,
+		} {
+			if d := gate.EvaluateCommand(cmd, task); d.Blocked() {
+				t.Errorf("%v: %q must stay allowed, got %s (%s): %s", task.AllowedCommands, cmd, d.Action, d.Rule, d.Reason)
+			}
 		}
 	}
 }
@@ -182,6 +246,9 @@ func TestComputedSubcommandIsReadAsTheGuardedAction(t *testing.T) {
 		{"git 2>&1 $(echo push) origin feat", RuleCommandRemotePush},
 		{">/dev/null git $(echo push) origin feat", RuleCommandRemotePush},
 		{"git -c x=$(echo y) push origin feat", RuleCommandRemotePush},
+		// Inside a shell command string; allowed at 4f49d739c.
+		{"sh -c 'git $(echo push) origin feat'", RuleCommandRemotePush},
+		{"bash -c 'git ${x:-push} origin feat'", RuleCommandRemotePush},
 		{"gh $(echo pr) merge 5", RuleCommandRemotePrMutation},
 		{"gh `echo pr` merge 5", RuleCommandRemotePrMutation},
 		{"gh p$(echo)r merge 5", RuleCommandRemotePrMutation},

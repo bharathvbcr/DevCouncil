@@ -960,6 +960,74 @@ func GitSafety(command string) Decision {
 // false positive on a command that merely prints forbidden text, which is the
 // safe direction for this rung.
 func gitSafety(normalized, taskID string) (Decision, bool) {
+	return gitSafetyAt(normalized, taskID, 0)
+}
+
+// gitSafetyAt is gitSafety for a line nested depth command strings deep. A
+// line handed to a shell as a command string (`sh -c '…'`, `bash -lc "…"`) is
+// also judged on its own, as that shell reads it (shellCommandStrings): the
+// redirection and computed-subcommand readings below find `git` by its
+// position in a command, and inside the quotes of the outer line it is not in
+// one, so `sh -c 'git 2>&1 push'` and `sh -c 'git $(echo push)'` were read as
+// an `sh` command with one quoted argument.
+func gitSafetyAt(normalized, taskID string, depth int) (Decision, bool) {
+	if d, fired := gitSafetyLine(normalized, taskID); fired {
+		return d, true
+	}
+	for _, body := range shellCommandStrings(normalized) {
+		if depth >= maxHarnessDepth {
+			if strings.Contains(strings.ToLower(body), "git") {
+				return deny(RuleCommandRemotePush,
+					"A git command nested more than four command strings deep cannot be read to the end, so the gate "+
+						"cannot tell it is not a push; remote git pushes require explicit authorization.", normalized, taskID), true
+			}
+			continue
+		}
+		if d, fired := gitSafetyAt(collapseSpaces(body), taskID, depth+1); fired {
+			return d, true
+		}
+	}
+	return Decision{}, false
+}
+
+// shellCommandStrings returns the arguments of a line that a program in it
+// hands to a shell as a command line, as the shell receives them (quotes
+// removed): the same arguments the harness-only and remote pull-request rules
+// recurse into — a word with whitespace or an operator after a command runner
+// (`sh`, `bash`, `sudo`, `env`, …), after a code flag (`-c`, `-lc`, `-xc`), or
+// after an expanded command word.
+func shellCommandStrings(text string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, segment := range commandSegmentReadings(text) {
+		words := shellWords(segment)
+		runner := false
+		for i, word := range words {
+			if i > 0 && (words[0].expands || codeFlag(words[i-1].text)) {
+				runner = true
+			}
+			if runner && strings.ContainsAny(word.text, " \t\n;&|") {
+				line := word.text
+				if strings.HasPrefix(line, "-") {
+					if _, value, ok := strings.Cut(line, "="); ok {
+						line = value
+					}
+				}
+				if !seen[line] {
+					seen[line] = true
+					out = append(out, line)
+				}
+			}
+			base := strings.ToLower(path.Base(strings.ReplaceAll(strings.TrimLeft(word.text, "({"), `\`, "/")))
+			if commandRunners[strings.TrimSuffix(base, ".exe")] {
+				runner = true
+			}
+		}
+	}
+	return out
+}
+
+func gitSafetyLine(normalized, taskID string) (Decision, bool) {
 	variants := []string{normalized}
 	add := func(v string) {
 		for _, have := range variants {
