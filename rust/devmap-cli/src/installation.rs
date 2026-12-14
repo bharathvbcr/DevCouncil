@@ -2211,20 +2211,23 @@ pub(crate) fn codex_trust_warning() -> Option<String> {
     (!issues.is_empty()).then(|| issues.join("; "))
 }
 
-/// The active Claude Code profile registers the Dev Map MCP server but loads
-/// no SessionEnd hook.
+/// The active Claude Code profile registers the Dev Map MCP server (via
+/// `~/.claude.json`, an active `<cwd>/.mcp.json`, or an enabled Dev Map
+/// plugin's `.mcp.json`) but is missing required Dev Map lifecycle hooks.
 ///
 /// A seat profile pinned with `CLAUDE_CONFIG_DIR` has its own `.claude.json`
 /// and `settings.json`; the MCP queries still land in the store, but no
-/// SessionStart/SessionEnd/PreToolUse hook runs, so sessions never end with a
-/// report. The hook counts when the profile's `settings.json` or the project's
-/// `.claude/settings*.json` names `devmap` under `SessionEnd`, or when the
-/// enabled Dev Map plugin's `hooks/hooks.json` has a `SessionEnd` entry. A document that exists but cannot be read is
-/// reported as unchecked, never as clean.
+/// SessionStart/UserPromptSubmit/SessionEnd hook runs, so sessions never get
+/// context injection, nudges, or end with a report. Each hook counts when the
+/// profile's `settings.json` or the project's `.claude/settings*.json` names
+/// `devmap` under that event, or when the enabled Dev Map plugin's
+/// `hooks/hooks.json` has an entry for it. A document that exists but cannot
+/// be read is reported as unchecked, never as clean.
 pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
     let home = user_home_dir()?;
     let config_dir = claude::claude_config_dir(&home);
     let global = claude::claude_global_config(&home);
+    let install = claude::claude_plugin_install(&home);
     let read_json = |path: &Path| -> Result<Option<serde_json::Value>, String> {
         match integrate::read_host_config(path) {
             Ok(text) => serde_json::from_str(&text)
@@ -2234,28 +2237,60 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
             Err(error) => Err(format!("{}: {error}", path.display())),
         }
     };
-    let registers = |config: &serde_json::Value| {
-        let has = |servers: Option<&serde_json::Value>| {
-            servers
-                .and_then(|servers| servers.get(claude::MCP_SERVER_NAME))
-                .is_some()
-        };
-        has(config.get("mcpServers"))
+    let has_devmap = |servers: Option<&serde_json::Value>| {
+        servers
+            .and_then(|servers| servers.get(claude::MCP_SERVER_NAME))
+            .is_some()
+    };
+    let registers_global = |config: &serde_json::Value| {
+        has_devmap(config.get("mcpServers"))
             || config
                 .get("projects")
                 .and_then(|projects| projects.get(cwd.to_str()?))
-                .is_some_and(|project| has(project.get("mcpServers")))
+                .is_some_and(|project| has_devmap(project.get("mcpServers")))
     };
-    match read_json(&global) {
-        Ok(Some(config)) if registers(&config) => {}
-        Ok(_) => return None,
-        Err(error) => {
-            return Some(format!(
-                "cannot tell whether this Claude Code profile registers the Dev Map MCP server \
-                 ({error}); its hooks are unchecked"
-            ))
+    let unchecked_registration = |error: String| {
+        format!(
+            "cannot tell whether this Claude Code profile registers the Dev Map MCP server \
+             ({error}); its hooks are unchecked"
+        )
+    };
+    let mut registration_path = match read_json(&global) {
+        Ok(Some(config)) if registers_global(&config) => Some(global),
+        Ok(_) => None,
+        Err(error) => return Some(unchecked_registration(error)),
+    };
+    if registration_path.is_none() {
+        let project_mcp = cwd.join(".mcp.json");
+        match read_json(&project_mcp) {
+            Ok(Some(config))
+                if has_devmap(config.get("mcpServers"))
+                    && !claude::claude_project_server_rejected(
+                        Some(&home),
+                        cwd,
+                        claude::MCP_SERVER_NAME,
+                    ) =>
+            {
+                registration_path = Some(project_mcp);
+            }
+            Ok(_) => {}
+            Err(error) => return Some(unchecked_registration(error)),
         }
     }
+    if registration_path.is_none() && install.enabled == Some(true) {
+        for plugin in &install.loaded {
+            let plugin_mcp = plugin.dir.join(".mcp.json");
+            match read_json(&plugin_mcp) {
+                Ok(Some(config)) if has_devmap(config.get("mcpServers")) => {
+                    registration_path = Some(plugin_mcp);
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => return Some(unchecked_registration(error)),
+            }
+        }
+    }
+    let registration_path = registration_path?;
     // Check all three lifecycle hooks that drive DevMap adoption and telemetry:
     // SessionStart (context injection), UserPromptSubmit (no-query nudge), and
     // SessionEnd (session report generation). Hooks may be split across profile
@@ -2295,7 +2330,6 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
     if found.iter().all(|&ok| ok) {
         return None;
     }
-    let install = claude::claude_plugin_install(&home);
     if install.enabled == Some(true) {
         for plugin in &install.loaded {
             let hooks_path = plugin.dir.join("hooks").join("hooks.json");
@@ -2335,7 +2369,7 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
          hooks.json. Enable the Dev Map plugin in this profile, or add the `devmap hook <event>` \
          entries to its settings.json",
         config_dir.display(),
-        global.display()
+        registration_path.display()
     ))
 }
 
