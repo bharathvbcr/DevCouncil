@@ -1075,6 +1075,11 @@ const CONTEXT_PATTERNS: &[ContextPattern] = &[
         spans: auth_scheme_spans,
     },
     ContextPattern {
+        name: "http auth header",
+        keep: 0,
+        spans: auth_header_spans,
+    },
+    ContextPattern {
         name: "password in a url",
         keep: 0,
         spans: url_password_spans,
@@ -2058,7 +2063,61 @@ fn auth_scheme_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::
     spans
 }
 
-/// Standard base64, padded or not; `None` for anything that is not.
+/// Explicit HTTP authentication headers whose value is a credential even when
+/// it carries no vendor prefix or `Bearer`/`Basic` scheme (e.g. GitLab's
+/// `PRIVATE-TOKEN: <token>`, `X-API-Key: <token>`, `X-Auth-Token: <token>`,
+/// `X-Access-Token: <token>`).
+fn auth_header_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::ops::Range<usize>> {
+    const HEADERS: &[&str] = &[
+        "private-token",
+        "x-api-key",
+        "x-auth-token",
+        "x-access-token",
+    ];
+    let lowered = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    for header in HEADERS {
+        for (at, word) in lowered.match_indices(header) {
+            if !starts_a_token(line, at)
+                || at.checked_sub(1).is_some_and(|prev| bytes[prev] == b'-')
+            {
+                continue;
+            }
+            let mut pos = at + word.len();
+            while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+                pos += 1;
+            }
+            if !matches!(bytes.get(pos), Some(b':' | b'=')) {
+                continue;
+            }
+            pos += 1;
+            while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+                pos += 1;
+            }
+            let quote = matches!(bytes.get(pos), Some(b'"' | b'\'')).then(|| {
+                let q = bytes[pos];
+                pos += 1;
+                q
+            });
+            let start = pos;
+            let len = line[start..]
+                .find(|c: char| {
+                    if let Some(q) = quote {
+                        c as u32 == u32::from(q)
+                    } else {
+                        c.is_whitespace() || ",;\"'`)]".contains(c)
+                    }
+                })
+                .unwrap_or(line.len() - start);
+            let value = &line[start..start + len];
+            if value.len() >= 4 && !is_placeholder(value) {
+                spans.push(start..start + len);
+            }
+        }
+    }
+    spans
+}
 fn decode_base64(text: &str) -> Option<Vec<u8>> {
     let body = text.trim_end_matches('=');
     if body.len() < 4 || text.len() - body.len() > 2 {
@@ -2122,11 +2181,13 @@ fn decode_base64url(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `scheme://user:password@host`: the password, when it is a literal.
+/// `scheme://user:password@host` or single-token `scheme://<token>@host`:
+/// the credential in URL userinfo, when it is a literal.
 fn url_password_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
 ) -> Vec<std::ops::Range<usize>> {
+    const GENERIC: &[&str] = &["pass", "password", "passwd", "pwd", "secret", "test"];
     line.match_indices("://")
         .filter_map(|(at, sep)| {
             let authority_start = at + sep.len();
@@ -2135,17 +2196,28 @@ fn url_password_spans(
                 .find(|c: char| c.is_whitespace() || "/?#\"'`".contains(c))
                 .unwrap_or(rest.len())];
             let userinfo = &authority[..authority.rfind('@')?];
-            let colon = userinfo.find(':')?;
-            let (user, password) = (&userinfo[..colon], &userinfo[colon + 1..]);
-            let start = authority_start + colon + 1;
-            // No length floor: in a URL's userinfo the context says what the
-            // value is, and a short password on a real host is still one. What
-            // is excused is a generic word and a password that repeats the
-            // user name — a documented default like RabbitMQ's `guest:guest`.
-            const GENERIC: &[&str] = &["pass", "password", "passwd", "pwd", "secret", "test"];
-            let generic = GENERIC.contains(&password.to_ascii_lowercase().as_str());
-            (!password.is_empty() && !generic && password != user && !is_placeholder(password))
-                .then(|| start..start + password.len())
+            if let Some(colon) = userinfo.find(':') {
+                let (user, password) = (&userinfo[..colon], &userinfo[colon + 1..]);
+                let start = authority_start + colon + 1;
+                // No length floor: in a URL's userinfo the context says what the
+                // value is, and a short password on a real host is still one. What
+                // is excused is a generic word and a password that repeats the
+                // user name — a documented default like RabbitMQ's `guest:guest`.
+                let generic = GENERIC.contains(&password.to_ascii_lowercase().as_str());
+                (!password.is_empty() && !generic && password != user && !is_placeholder(password))
+                    .then(|| start..start + password.len())
+            } else {
+                // Single-token URL userinfo (`https://<token>@host/repo.git`):
+                // require token-like shape (length + mixed letter/digit) so plain
+                // usernames like `ssh://git@github.com` or `https://alice@host`
+                // are never false positives.
+                let generic = GENERIC.contains(&userinfo.to_ascii_lowercase().as_str());
+                let token_shaped = userinfo.len() >= 12
+                    && userinfo.bytes().any(|b| b.is_ascii_digit())
+                    && userinfo.bytes().any(|b| b.is_ascii_alphabetic());
+                (token_shaped && !generic && !is_placeholder(userinfo))
+                    .then(|| authority_start..authority_start + userinfo.len())
+            }
         })
         .collect()
 }
@@ -5068,6 +5140,65 @@ mod redaction_tests {
             fixture("Authorization: Bear¦erAb12Cd34Ef56Gh78Ij90"),
             fixture("Authorization: Bear¦er\tshort1"),
             fixture("Authorization: Bas¦ic\tnot_base64"),
+        ] {
+            assert!(!contains_secret(line), "flagged: {line}");
+        }
+    }
+
+    #[test]
+    fn http_auth_headers_including_private_token_are_redacted() {
+        for (line, secret) in [
+            (
+                fixture("PRIVATE-TOKE¦N: gl_secret_token_987654"),
+                "gl_secret_token_987654",
+            ),
+            (
+                fixture("private-toke¦n=abc123xyz789secret"),
+                "abc123xyz789secret",
+            ),
+            (
+                fixture("ERROR auth header x-api-ke¦y: secret_api_header_val_999 failed"),
+                "secret_api_header_val_999",
+            ),
+            (fixture("X-Auth-Toke¦n: tok_9988776655"), "tok_9988776655"),
+            (fixture("X-Access-Toke¦n: acc_1122334455"), "acc_1122334455"),
+        ] {
+            assert!(contains_secret(line), "missed: {line}");
+            let out = redact_secrets(line);
+            assert!(!out.contains(secret), "{line} -> {out}");
+        }
+        for line in [
+            "PRIVATE-TOKEN: <your-token>",
+            "PRIVATE-TOKEN: ${GITLAB_TOKEN}",
+            "X-API-Key: REDACTED",
+            "X-API-Key: {token}",
+        ] {
+            assert!(!contains_secret(line), "flagged: {line}");
+        }
+    }
+
+    #[test]
+    fn single_token_url_userinfo_is_redacted_without_flagging_plain_usernames() {
+        for (line, secret) in [
+            (
+                fixture("https:¦//tok_single_987654321@gitlab.com/org/repo.git"),
+                "tok_single_987654321",
+            ),
+            (
+                fixture("https:¦//0123456789abcdef0123456789abcdef@github.com/org/repo.git"),
+                "0123456789abcdef0123456789abcdef",
+            ),
+        ] {
+            assert!(contains_secret(line), "missed: {line}");
+            let out = redact_secrets(line);
+            assert!(!out.contains(secret), "{line} -> {out}");
+            assert!(out.contains('@'), "{line} -> {out}");
+        }
+        for line in [
+            "ssh://git@github.com/org/repo.git",
+            "https://alice@example.com/org/repo.git",
+            "https://${TOKEN}@github.com/org/repo.git",
+            "postgres://postgres@localhost:5432/app",
         ] {
             assert!(!contains_secret(line), "flagged: {line}");
         }
