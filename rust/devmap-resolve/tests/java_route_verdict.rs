@@ -1118,3 +1118,213 @@ fn corpus_a_local_class_used_as_a_qualifier_binds() {
         edges(&r)
     );
 }
+
+// ------------------------------------------------ Java super & method references
+
+/// Multi-package `super.run()` and `super::run` resolve through package-aware
+/// `jvm_heritage` even when another package declares a base class with the same
+/// simple name (`com.foo.BaseService` vs `com.bar.BaseService`).
+#[test]
+fn java_super_dispatches_via_package_aware_jvm_heritage_with_duplicate_base_names() {
+    let foo_base = "package com.foo;\npublic class BaseService {\n  public void run() { }\n  public void step() { }\n}\n";
+    let bar_base = "package com.bar;\npublic class BaseService {\n  public void run() { }\n  public void step() { }\n}\n";
+    let child = "package com.foo;\npublic class ChildService extends BaseService {\n  @Override\n  public void run() {\n    super.run();\n    Runnable r = super::step;\n  }\n}\n";
+    let r = resolve(&[
+        ("com/foo/BaseService.java", foo_base),
+        ("com/bar/BaseService.java", bar_base),
+        ("com/foo/ChildService.java", child),
+    ]);
+    let mut calls: Vec<_> = r
+        .edges
+        .iter()
+        .filter(|e| {
+            e.edge_kind == EdgeKind::Calls
+                && e.source_symbol == "com/foo/ChildService.java::ChildService.run"
+        })
+        .map(|e| e.target_symbol.clone())
+        .collect();
+    calls.sort();
+    assert_eq!(
+        calls,
+        vec![
+            "com/foo/BaseService.java::BaseService.run".to_string(),
+            "com/foo/BaseService.java::BaseService.step".to_string(),
+        ],
+        "both super.run() and super::step must bind to com.foo.BaseService: {:#?}",
+        edges(&r)
+    );
+    assert!(
+        !reaches(&r, "com/foo/ChildService.java", "com/bar/BaseService.java"),
+        "must never bind to com.bar.BaseService: {:#?}",
+        edges(&r)
+    );
+}
+
+/// `super` dispatch skips `private` methods on the superclass and abstains with
+/// zero self-edges.
+#[test]
+fn java_super_skips_private_base_methods_with_zero_self_edges() {
+    let base = "package com.foo;\npublic class Base {\n  private void secret() { }\n}\n";
+    let child = "package com.foo;\npublic class Child extends Base {\n  public void secret() {\n    super.secret();\n  }\n}\n";
+    let r = resolve(&[("com/foo/Base.java", base), ("com/foo/Child.java", child)]);
+    assert!(
+        !r.edges.iter().any(|e| {
+            e.edge_kind == EdgeKind::Calls && e.source_symbol == "com/foo/Child.java::Child.secret"
+        }),
+        "super.secret() must not bind to private base method or self: {:#?}",
+        edges(&r)
+    );
+    assert!(
+        r.unresolved.iter().any(|u| {
+            matches!(
+                u.resolution.as_ref(),
+                Resolution::Unresolved { reason }
+                    if reason.contains("superclass dispatch requires a proven base declaration")
+            )
+        }),
+        "must abstain via super guard: {:?}",
+        r.unresolved
+    );
+}
+
+/// Qualified `Interface.super.m()` binds to an implemented interface default
+/// method (even with duplicate interface names across packages) and skips
+/// `interface static` methods.
+#[test]
+fn java_qualified_interface_super_binds_default_and_skips_interface_static() {
+    let iface_a = "package com.a;\npublic interface Auditable {\n  default void log() { }\n  static void staticOnly() { }\n}\n";
+    let iface_b = "package com.b;\npublic interface Auditable {\n  default void log() { }\n}\n";
+    let service = "package com.c;\nimport com.a.Auditable;\npublic class Service implements Auditable {\n  public void log() {\n    Auditable.super.log();\n    Auditable.super.staticOnly();\n  }\n}\n";
+    let r = resolve(&[
+        ("com/a/Auditable.java", iface_a),
+        ("com/b/Auditable.java", iface_b),
+        ("com/c/Service.java", service),
+    ]);
+    assert!(
+        has(
+            &r,
+            EdgeKind::Calls,
+            "com/c/Service.java::Service.log",
+            "com/a/Auditable.java::Auditable.log"
+        ),
+        "Auditable.super.log() must bind to com.a.Auditable.log: {:#?}",
+        edges(&r)
+    );
+    assert!(
+        !reaches(&r, "com/c/Service.java", "com/b/Auditable.java"),
+        "must not bind to com.b.Auditable: {:#?}",
+        edges(&r)
+    );
+    assert!(
+        !has(
+            &r,
+            EdgeKind::Calls,
+            "com/c/Service.java::Service.log",
+            "com/a/Auditable.java::Auditable.staticOnly"
+        ),
+        "interface static method must never be selected as a super target: {:#?}",
+        edges(&r)
+    );
+    assert!(
+        !has(
+            &r,
+            EdgeKind::Calls,
+            "com/c/Service.java::Service.log",
+            "com/c/Service.java::Service.log"
+        ),
+        "zero self-edges: {:#?}",
+        edges(&r)
+    );
+}
+
+/// When an enclosing class extends an unindexed/external base class, `super.m()`
+/// fails closed with zero self-edges.
+#[test]
+fn java_super_abstains_on_external_base_class_with_zero_self_edges() {
+    let child = "package com.foo;\npublic class Child extends ExternalBase {\n  public void run() {\n    super.run();\n  }\n}\n";
+    let r = resolve(&[("com/foo/Child.java", child)]);
+    assert!(
+        !r.edges.iter().any(|e| {
+            e.edge_kind == EdgeKind::Calls && e.source_symbol == "com/foo/Child.java::Child.run"
+        }),
+        "must abstain on external base with zero self-edges: {:#?}",
+        edges(&r)
+    );
+}
+
+/// Pre-`JavaFacts` cached payloads lacking `jvm_heritage` rows fall back cleanly
+/// to abstention with zero self-edges.
+#[test]
+fn java_super_abstains_cleanly_on_pre_java_facts_payload_without_heritage() {
+    let base = "package com.foo;\npublic class Base {\n  public void run() { }\n}\n";
+    let child = "package com.foo;\npublic class Child extends Base {\n  public void run() {\n    super.run();\n  }\n}\n";
+    let mut base_ext = extract_file("com/foo/Base.java", base);
+    let mut child_ext = extract_file("com/foo/Child.java", child);
+    base_ext.java_facts = None;
+    child_ext.java_facts = None;
+    child_ext.references.retain(|reference| {
+        !matches!(
+            reference.kind,
+            devmap_extract::model::ReferenceKind::Heritage
+                | devmap_extract::model::ReferenceKind::HeritageInterface
+        )
+    });
+    let r = resolve_extractions(&[base_ext, child_ext]);
+    assert!(
+        !r.edges.iter().any(|e| {
+            e.edge_kind == EdgeKind::Calls && e.source_symbol == "com/foo/Child.java::Child.run"
+        }),
+        "missing jvm_heritage rows must abstain with zero self-edges: {:#?}",
+        edges(&r)
+    );
+}
+
+/// Cross-file static method reference (`MathUtil::add`) resolves both the call
+/// edge and the type reference edge via `static_receiver_sites`, and non-array
+/// constructor reference (`Box::new`) resolves while array `Box[]::new` does not.
+#[test]
+fn java_cross_file_method_and_constructor_references_resolve() {
+    let util = "package com.fx.util;\npublic class MathUtil {\n  public static int add(int a, int b) { return a + b; }\n}\n";
+    let box_cls = "package com.fx.util;\npublic class Box {\n  public Box() { }\n}\n";
+    let caller = "package com.fx.app;\nimport com.fx.util.MathUtil;\nimport com.fx.util.Box;\nimport java.util.function.IntBinaryOperator;\nimport java.util.function.IntFunction;\nimport java.util.function.Supplier;\npublic class App {\n  void run() {\n    IntBinaryOperator op = MathUtil::add;\n    Supplier<Box> ctor = Box::new;\n    IntFunction<Box[]> arr = Box[]::new;\n  }\n}\n";
+    let r = resolve(&[
+        ("com/fx/util/MathUtil.java", util),
+        ("com/fx/util/Box.java", box_cls),
+        ("com/fx/app/App.java", caller),
+    ]);
+    assert!(
+        has(
+            &r,
+            EdgeKind::Calls,
+            "com/fx/app/App.java::App.run",
+            "com/fx/util/MathUtil.java::MathUtil.add"
+        ),
+        "MathUtil::add must emit Calls edge: {:#?}",
+        edges(&r)
+    );
+    assert!(
+        has(
+            &r,
+            EdgeKind::References,
+            "com/fx/app/App.java::App.run",
+            "com/fx/util/MathUtil.java::MathUtil"
+        ),
+        "MathUtil::add must resolve MathUtil via static_receiver_sites: {:#?}",
+        edges(&r)
+    );
+    let box_calls = r
+        .edges
+        .iter()
+        .filter(|e| {
+            e.edge_kind == EdgeKind::Calls
+                && e.source_symbol == "com/fx/app/App.java::App.run"
+                && e.target_symbol == "com/fx/util/Box.java::Box"
+        })
+        .count();
+    assert_eq!(
+        box_calls,
+        1,
+        "Box::new must emit exactly one constructor edge and Box[]::new zero: {:#?}",
+        edges(&r)
+    );
+}

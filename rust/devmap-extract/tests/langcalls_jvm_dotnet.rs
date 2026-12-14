@@ -311,13 +311,17 @@ fn java_refuses_the_shapes_that_would_manufacture_a_phantom_or_a_self_edge() {
         "{found:?}"
     );
 
-    // `super.toString()` names the *superclass's* method, which the call site
-    // never identifies. Recording callee `toString` would let same-file
-    // resolution bind it to an override in this very class at DETERMINISTIC
-    // confidence — a wrong self-edge that also makes every override look called.
+    // `super.toString()` is preserved with explicit `super` receiver metadata so
+    // the resolver can dispatch via package-aware `jvm_heritage` without ever
+    // manufacturing a bare-name self-edge.
+    let pairs = targets(&extraction);
     assert!(
-        !found.contains(&"toString"),
-        "`super.` must not become a call to this class's own method: {found:?}"
+        pairs.contains(&("toString", Some("super"))),
+        "`super.toString()` must carry receiver `Some(\"super\")`: {pairs:?}"
+    );
+    assert!(
+        !pairs.contains(&("toString", None)),
+        "`super.` must never become a bare call to this class's own method: {pairs:?}"
     );
     // `new int[3]` allocates; it invokes no constructor.
     assert!(
@@ -329,6 +333,123 @@ fn java_refuses_the_shapes_that_would_manufacture_a_phantom_or_a_self_edge() {
     assert!(
         !found.contains(&"super") && !found.contains(&"this"),
         "no callee is a keyword: {found:?}"
+    );
+}
+
+#[test]
+fn java_extracts_method_references_and_qualified_super_calls() {
+    let source = r#"
+package com.example;
+
+import java.util.function.Supplier;
+import java.util.function.IntFunction;
+
+class Child extends Base implements Greeter {
+    int helper(int a) { return a; }
+    static int stat() { return 1; }
+
+    void run(Child other) {
+        Runnable r1 = Child::stat;
+        Runnable r2 = com.example.Child::stat;
+        java.util.function.IntUnaryOperator r3 = other::helper;
+        java.util.function.IntUnaryOperator r4 = this::helper;
+        Runnable r5 = super::baseOp;
+        Supplier<java.util.List<String>> r6 = java.util.Collections::<String>emptyList;
+        Supplier<Child> r7 = Child::new;
+        IntFunction<int[]> arr1 = int[]::new;
+        IntFunction<Child[]> arr2 = Child[]::new;
+        Greeter.super.greet();
+        com.example.Greeter.super.greet();
+    }
+}
+"#;
+    let extraction = extract_file("Child.java", source);
+    let pairs = targets(&extraction);
+
+    assert!(
+        pairs.contains(&("stat", Some("Child"))),
+        "Type::m: {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("helper", Some("other"))),
+        "obj::m: {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("helper", Some("this"))),
+        "this::m: {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("baseOp", Some("super"))),
+        "super::m: {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("emptyList", Some("Collections"))),
+        "pkg.Type::<T>m: {pairs:?}"
+    );
+    assert!(
+        pairs.contains(&("Child", None)),
+        "Type::new constructor ref: {pairs:?}"
+    );
+    assert!(
+        !pairs.iter().any(|(callee, _)| *callee == "int"),
+        "int[]::new must not emit a constructor call: {pairs:?}"
+    );
+    // Exactly one constructor call (`Child::new`), none from `Child[]::new`.
+    let child_ctor_calls = extraction
+        .calls
+        .iter()
+        .filter(|c| c.callee_name == "Child")
+        .count();
+    assert_eq!(
+        child_ctor_calls, 1,
+        "Child[]::new must not emit a constructor call: {pairs:?}"
+    );
+
+    // `com.example.Child::stat` carries a `TypeQualifier` receiver chain.
+    let qualified_ref = extraction.calls.iter().find(|c| {
+        c.callee_name == "stat"
+            && c.receiver_chain.as_ref().is_some_and(|chain| {
+                chain.kind == devmap_extract::model::ReceiverChainKind::TypeQualifier
+                    && chain.segments == ["com", "example", "Child"]
+            })
+    });
+    assert!(
+        qualified_ref.is_some(),
+        "pkg.Type::m should emit TypeQualifier chain: {:?}",
+        extraction.calls
+    );
+
+    // Qualified `Greeter.super.greet()` and `com.example.Greeter.super.greet()`
+    // both carry `receiver_expr == Some("super")` and `TypeQualifier` chains.
+    let super_greets: Vec<_> = extraction
+        .calls
+        .iter()
+        .filter(|c| c.callee_name == "greet")
+        .collect();
+    assert_eq!(super_greets.len(), 2, "{super_greets:?}");
+    assert!(super_greets
+        .iter()
+        .all(|c| c.receiver_expr.as_deref() == Some("super")));
+    assert!(super_greets.iter().any(|c| {
+        c.receiver_chain.as_ref().is_some_and(|chain| {
+            chain.kind == devmap_extract::model::ReceiverChainKind::TypeQualifier
+                && chain.segments == ["Greeter"]
+        })
+    }));
+    assert!(super_greets.iter().any(|c| {
+        c.receiver_chain.as_ref().is_some_and(|chain| {
+            chain.kind == devmap_extract::model::ReceiverChainKind::TypeQualifier
+                && chain.segments == ["com", "example", "Greeter"]
+        })
+    }));
+
+    // `JavaFacts::static_receiver_sites` records the `Child` target of `Child::stat`.
+    let facts = extraction.java_facts.as_ref().expect("JavaFacts present");
+    let stat_ref_offset = source.find("Child::stat").expect("Child::stat offset");
+    assert!(
+        facts.static_receiver_sites.contains(&stat_ref_offset),
+        "static_receiver_sites should include Child::stat target offset {stat_ref_offset}: {:?}",
+        facts.static_receiver_sites
     );
 }
 

@@ -1257,8 +1257,9 @@ impl Resolver {
 
                     // 1c. `super.m()` names the nearest supertype that declares
                     // `m` — static dispatch, so an override in a subtype is not a
-                    // candidate. Kotlin records the receiver as `super`; every
-                    // other family keeps the refusal below.
+                    // candidate. Kotlin uses `super_method_target`; Java uses its
+                    // package-aware `jvm_heritage` route (`java_super_call_resolution`),
+                    // leaving abstentions to the fail-closed super guard below.
                     if resolution.is_none()
                         && family == LangFamily::Kotlin
                         && call.receiver_expr.as_deref() == Some("super")
@@ -1273,6 +1274,14 @@ impl Resolver {
                                     receiver_type,
                                 }));
                             }
+                        }
+                    }
+                    if resolution.is_none()
+                        && ext.language == "java"
+                        && call.receiver_expr.as_deref() == Some("super")
+                    {
+                        if let Some(found) = self.java_super_call_resolution(ext, call) {
+                            resolution = Some(Arc::new(found));
                         }
                     }
 
@@ -1358,7 +1367,10 @@ impl Resolver {
                     // Java. The two languages sit in different families, so the
                     // typed-receiver map cannot join them; the package headers
                     // and the member's own declaration can.
-                    if resolution.is_none() && (family == LangFamily::Kotlin || ext.language == "java") {
+                    if resolution.is_none()
+                        && (family == LangFamily::Kotlin || ext.language == "java")
+                        && call.receiver_expr.as_deref() != Some("super")
+                    {
                         let qualified_recv = call
                             .receiver_chain
                             .as_ref()
