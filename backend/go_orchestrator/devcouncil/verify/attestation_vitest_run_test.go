@@ -20,4 +20,13 @@ func TestCaptureCommandAttestationVitestRunOnceIsNotAFilter(t *testing.T) {
 	if got, ok := att.TargetStatus("pkg/a"); ok && got.Status == TestTargetPassed {
 		t.Fatalf("go test --run recorded pkg/a as passed: %+v", got)
 	}
+	// A single-dash -run behind a package-script wrapper (the script may be
+	// go test) still filters, so the package is not proven.
+	att = captureCommandAttestation("", "", []commandExecution{{
+		Command: "npm test -- -run TestOne ./pkg/a",
+		Outcome: CommandOutcome{ExitCode: 0},
+	}})
+	if got, ok := att.TargetStatus("pkg/a"); ok && got.Status == TestTargetPassed {
+		t.Fatalf("npm test -- -run recorded pkg/a as passed: %+v", got)
+	}
 }

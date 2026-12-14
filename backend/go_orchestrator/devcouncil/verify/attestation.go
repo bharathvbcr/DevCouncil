@@ -414,9 +414,10 @@ func commandFiltersTests(cmd string) bool {
 			if i := strings.IndexByte(tok, '='); i > 0 {
 				name = tok[:i]
 			}
-			// go test's -run selects tests; vitest's --run only disables
-			// watch mode, so it filters nothing there.
-			if (name == "-run" || name == "--run") && st.kind == "go_test" {
+			// go test's -run selects tests, including behind a package-script
+			// wrapper; vitest's --run only disables watch mode, so the
+			// double-dash form filters only in a go test stage.
+			if name == "-run" || (name == "--run" && st.kind == "go_test") {
 				return true
 			}
 			switch name {
