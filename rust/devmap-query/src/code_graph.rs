@@ -263,6 +263,21 @@ pub(crate) fn confidence_label(value: f32) -> &'static str {
     }
 }
 
+fn contract_language(rel_path: &str) -> &'static str {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".json") {
+        "json"
+    } else if lower.ends_with(".md") {
+        "markdown"
+    } else if lower.ends_with(".proto") {
+        "proto"
+    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+        "yaml"
+    } else {
+        "contract"
+    }
+}
+
 /// Bucket label for a file, shared with `repo_map.json`'s `files[].area`.
 /// A symbol's identity relative to its own file: `MyClass.execute`.
 ///
@@ -530,7 +545,11 @@ pub fn compute_store_file_summary(
                     imported_go_packages.insert(directory.to_string());
                     continue;
                 }
-                if dst_file.starts_with("module:") {
+                // A synthetic `contract:<path>` boundary node is not a file a
+                // production importer depends on; its member files carry the wiring.
+                if dst_file.starts_with("module:")
+                    || dst_file.starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+                {
                     continue;
                 }
                 depended_on_by_production.insert(dst_file.to_string());
@@ -656,6 +675,10 @@ struct GraphProvenance {
     /// cannot find them by kind, because a symbol of kind Route or Endpoint is
     /// labelled `route` too.
     route_nodes: usize,
+    /// Synthetic contract boundary nodes (`contract:<repo-relative-path>`)
+    /// written from resolved contract edges. Like `route_nodes`, they are not
+    /// symbols in the index.
+    contract_nodes: usize,
     /// The part of `duplicate_node_ids_dropped` that was route ids, for the same
     /// comparison: only a dropped symbol is a symbol the index holds and the
     /// artifact does not.
@@ -999,6 +1022,66 @@ fn graph_core(
                 "extras": Value::Object(extras),
             }));
         }
+    }
+
+    // Synthetic structural contract boundary nodes (`contract:<repo-relative-path>`).
+    let mut contract_ids: BTreeSet<&str> = BTreeSet::new();
+    for edge in edges {
+        if edge
+            .source_file
+            .starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+        {
+            contract_ids.insert(edge.source_file.as_str());
+        }
+        if edge
+            .target_file
+            .starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+        {
+            contract_ids.insert(edge.target_file.as_str());
+        }
+    }
+    if !contract_ids.is_empty() {
+        for contract_id in contract_ids {
+            if node_index.contains_key(contract_id) {
+                continue;
+            }
+            let rel_path = contract_id
+                .strip_prefix(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+                .unwrap_or(contract_id);
+            let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+            let area = file_area(rel_path);
+            let community = communities.get(contract_id).copied().unwrap_or_default();
+            let language = contract_language(rel_path);
+            let kind = node_kind_label(SymbolKind::Interface);
+            let mut extras = Map::new();
+            extras.insert("contract".to_string(), Value::Bool(true));
+            extras.insert("synthetic".to_string(), Value::Bool(true));
+            extras.insert(
+                "contract_path".to_string(),
+                Value::String(rel_path.to_string()),
+            );
+            node_index.insert(contract_id.to_string(), (0, kind));
+            provenance.contract_nodes += 1;
+            nodes.push(json!({
+                "id": contract_id,
+                "kind": kind,
+                "path": rel_path,
+                "name": name,
+                "line": 0,
+                "end_line": 0,
+                "area": area,
+                "language": language,
+                "exported": true,
+                "community": community,
+                "extras": Value::Object(extras),
+            }));
+        }
+        // Keep `nodes` in sorted `id` order (pinned by artifact ordering tests).
+        nodes.sort_by(|left, right| {
+            let l = left.get("id").and_then(Value::as_str).unwrap_or("");
+            let r = right.get("id").and_then(Value::as_str).unwrap_or("");
+            l.cmp(r)
+        });
     }
 
     // (source, target, kind, confidence, resolution, resolution_source) —
@@ -1349,6 +1432,7 @@ pub fn build_code_graph_value(
             // `hotspots_computed: false` below says the same in the artifact.
             "god_nodes": intel.god_nodes,
             "circular_imports": intel.circular_imports,
+            "subsystem_cycles": intel.subsystem_cycles,
             // The third panel. `viz.py:521` has read this key since before the
             // cutover and found it absent on every graph the Rust kernel has
             // written, so the Hotspots tab said "(no churn data)" on a
@@ -1367,6 +1451,7 @@ pub fn build_code_graph_value(
                 // that this artifact and the index describe the same tree
                 // (repomap.DisagreementsWith) compares symbols with symbols.
                 "route_nodes": provenance.route_nodes,
+                "contract_nodes": provenance.contract_nodes,
                 "duplicate_route_ids_dropped": provenance.duplicate_route_ids_dropped,
                 "duplicate_edges_dropped": provenance.duplicate_edges_dropped,
                 "edge_endpoints_without_node": provenance.edge_endpoints_without_node,
@@ -1421,6 +1506,10 @@ pub fn build_code_graph_value(
                 "circular_imports_shown": intel.circular_imports.len(),
                 "circular_imports_total": intel.circular_imports_total,
                 "circular_imports_truncated": intel.circular_imports_truncated(),
+                "subsystem_cycles_computed": true,
+                "subsystem_cycles_shown": intel.subsystem_cycles.len(),
+                "subsystem_cycles_total": intel.subsystem_cycles_total,
+                "subsystem_cycles_truncated": intel.subsystem_cycles_truncated(),
                 // Churn is repository history, read by one bounded `git log`
                 // in `inventory::churn`. `false` here means that read did not
                 // happen — no repository root, no git, no commits in the
@@ -2101,11 +2190,19 @@ fn write_code_graph_from_store_with_limit(
     }
 
     #[derive(serde::Serialize)]
+    struct ContractNodeExtras<'a> {
+        contract: bool,
+        contract_path: &'a str,
+        synthetic: bool,
+    }
+
+    #[derive(serde::Serialize)]
     #[serde(untagged)]
     enum StreamNodeExtras<'a> {
         File(FileNodeExtras<'a>),
         Symbol(SymbolNodeExtras<'a>),
         Route(RouteNodeExtras<'a>),
+        Contract(ContractNodeExtras<'a>),
     }
 
     /// Fields ordered alphabetically to match `serde_json::Map` key order.
@@ -2153,8 +2250,15 @@ fn write_code_graph_from_store_with_limit(
     const LINE_UNAVAILABLE_REASON: &str =
         "unavailable: source file could not be read from the indexed repository root";
 
+    #[derive(Clone, Copy)]
+    enum KeptNodeKind {
+        Symbol,
+        Route,
+        Contract,
+    }
+
     struct KeptNode {
-        is_route: bool,
+        kind: KeptNodeKind,
         raw_idx: u32,
         line: u32,
         end_line: u32,
@@ -2298,7 +2402,7 @@ fn write_code_graph_from_store_with_limit(
                 let kind = node_kind_label_from_str(&n.kind);
                 node_index.insert(n.id.as_str(), (line, kind));
                 kept_nodes.push(KeptNode {
-                    is_route: false,
+                    kind: KeptNodeKind::Symbol,
                     raw_idx,
                     line,
                     end_line,
@@ -2332,12 +2436,56 @@ fn write_code_graph_from_store_with_limit(
                 node_index.insert(r.node_id.as_str(), (line, kind));
                 provenance.route_nodes += 1;
                 kept_nodes.push(KeptNode {
-                    is_route: true,
+                    kind: KeptNodeKind::Route,
                     raw_idx,
                     line,
                     end_line,
                     line_unavailable,
                 });
+            }
+        }
+
+        // Synthetic structural contract boundary nodes (`contract:<repo-relative-path>`).
+        let mut contract_nodes: Vec<&str> = Vec::new();
+        if let Some(ei) = edge_index {
+            let mut contract_ids: BTreeSet<&str> = BTreeSet::new();
+            for eid in 0..ei.len() as u32 {
+                let src = ei.source_file(eid);
+                if src.starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX) {
+                    contract_ids.insert(src);
+                }
+                let dst = ei.target_file(eid);
+                if dst.starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX) {
+                    contract_ids.insert(dst);
+                }
+            }
+            for contract_id in contract_ids {
+                if node_index.contains_key(contract_id) {
+                    continue;
+                }
+                let raw_idx = contract_nodes.len() as u32;
+                contract_nodes.push(contract_id);
+                let kind = node_kind_label(SymbolKind::Interface);
+                node_index.insert(contract_id, (0, kind));
+                provenance.contract_nodes += 1;
+                kept_nodes.push(KeptNode {
+                    kind: KeptNodeKind::Contract,
+                    raw_idx,
+                    line: 0,
+                    end_line: 0,
+                    line_unavailable: false,
+                });
+            }
+            if !contract_nodes.is_empty() {
+                // Keep `nodes` in sorted `id` order (pinned by artifact ordering tests).
+                let node_id_of = |kn: &KeptNode| -> &str {
+                    match kn.kind {
+                        KeptNodeKind::Symbol => raw_nodes[kn.raw_idx as usize].id.as_str(),
+                        KeptNodeKind::Route => raw_routes[kn.raw_idx as usize].node_id.as_str(),
+                        KeptNodeKind::Contract => contract_nodes[kn.raw_idx as usize],
+                    }
+                };
+                kept_nodes.sort_by(|left, right| node_id_of(left).cmp(node_id_of(right)));
             }
         }
 
@@ -2563,6 +2711,7 @@ fn write_code_graph_from_store_with_limit(
             "dead_code_duplicates_dropped": provenance.dead_code_duplicates_dropped,
             "duplicate_node_ids_dropped": provenance.duplicate_node_ids_dropped,
             "route_nodes": provenance.route_nodes,
+            "contract_nodes": provenance.contract_nodes,
             "duplicate_route_ids_dropped": provenance.duplicate_route_ids_dropped,
             "duplicate_edges_dropped": provenance.duplicate_edges_dropped,
             "edge_endpoints_without_node": provenance.edge_endpoints_without_node,
@@ -2594,6 +2743,10 @@ fn write_code_graph_from_store_with_limit(
             "circular_imports_shown": intel.circular_imports.len(),
             "circular_imports_total": intel.circular_imports_total,
             "circular_imports_truncated": intel.circular_imports_truncated(),
+            "subsystem_cycles_computed": true,
+            "subsystem_cycles_shown": intel.subsystem_cycles.len(),
+            "subsystem_cycles_total": intel.subsystem_cycles_total,
+            "subsystem_cycles_truncated": intel.subsystem_cycles_truncated(),
             "hotspots_computed": intel.hotspots_computed,
             "hotspots_unavailable_reason": intel.hotspots_unavailable_reason,
             "hotspots_shown": intel.hotspots.len(),
@@ -2613,6 +2766,7 @@ fn write_code_graph_from_store_with_limit(
             "legacy_dead_symbol_candidates": legacy_dead,
             "god_nodes": intel.god_nodes,
             "circular_imports": intel.circular_imports,
+            "subsystem_cycles": intel.subsystem_cycles,
             "hotspots": intel.hotspots,
             "devmap_rust": rust_meta,
         });
@@ -2626,39 +2780,53 @@ fn write_code_graph_from_store_with_limit(
         let generated_head = freshness.generated_head();
 
         let make_extras = |kn: &KeptNode| -> StreamNodeExtras<'_> {
-            if kn.is_route {
-                let r = &raw_routes[kn.raw_idx as usize];
-                let middleware = r
-                    .middleware_json
-                    .as_deref()
-                    .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok());
-                StreamNodeExtras::Route(RouteNodeExtras {
-                    framework: r.framework.as_str(),
-                    line_resolution: kn.line_unavailable.then_some(LINE_UNAVAILABLE_REASON),
-                    middleware,
-                    route: r.path_pattern.as_str(),
-                    verb: r.http_method.as_str(),
-                })
-            } else {
-                let n = &raw_nodes[kn.raw_idx as usize];
-                if n.kind == "File" {
-                    let (liveness_label, liveness_reason) = file_summary
-                        .file_liveness
-                        .get(n.path.as_str())
-                        .map(|(l, r)| (*l, r.as_deref()))
-                        .unwrap_or(("candidate", None));
-                    StreamNodeExtras::File(FileNodeExtras {
-                        liveness: liveness_label,
-                        liveness_reason,
-                    })
-                } else {
-                    let qualname =
-                        n.id.strip_prefix(n.path.as_str())
-                            .and_then(|rest| rest.strip_prefix("::"))
-                            .unwrap_or(n.name.as_str());
-                    StreamNodeExtras::Symbol(SymbolNodeExtras {
+            match kn.kind {
+                KeptNodeKind::Route => {
+                    let r = &raw_routes[kn.raw_idx as usize];
+                    let middleware = r
+                        .middleware_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok());
+                    StreamNodeExtras::Route(RouteNodeExtras {
+                        framework: r.framework.as_str(),
                         line_resolution: kn.line_unavailable.then_some(LINE_UNAVAILABLE_REASON),
-                        qualname,
+                        middleware,
+                        route: r.path_pattern.as_str(),
+                        verb: r.http_method.as_str(),
+                    })
+                }
+                KeptNodeKind::Symbol => {
+                    let n = &raw_nodes[kn.raw_idx as usize];
+                    if n.kind == "File" {
+                        let (liveness_label, liveness_reason) = file_summary
+                            .file_liveness
+                            .get(n.path.as_str())
+                            .map(|(l, r)| (*l, r.as_deref()))
+                            .unwrap_or(("candidate", None));
+                        StreamNodeExtras::File(FileNodeExtras {
+                            liveness: liveness_label,
+                            liveness_reason,
+                        })
+                    } else {
+                        let qualname =
+                            n.id.strip_prefix(n.path.as_str())
+                                .and_then(|rest| rest.strip_prefix("::"))
+                                .unwrap_or(n.name.as_str());
+                        StreamNodeExtras::Symbol(SymbolNodeExtras {
+                            line_resolution: kn.line_unavailable.then_some(LINE_UNAVAILABLE_REASON),
+                            qualname,
+                        })
+                    }
+                }
+                KeptNodeKind::Contract => {
+                    let contract_id = contract_nodes[kn.raw_idx as usize];
+                    let rel_path = contract_id
+                        .strip_prefix(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+                        .unwrap_or(contract_id);
+                    StreamNodeExtras::Contract(ContractNodeExtras {
+                        contract: true,
+                        contract_path: rel_path,
+                        synthetic: true,
                     })
                 }
             }
@@ -2732,53 +2900,82 @@ fn write_code_graph_from_store_with_limit(
                 w.write_all(b",")?;
             }
             let extras = make_extras(kn);
-            if kn.is_route {
-                let r = &raw_routes[kn.raw_idx as usize];
-                let area = file_area(&r.path);
-                let community = communities
-                    .get(r.path.as_str())
-                    .copied()
-                    .unwrap_or_default();
-                let name = format!("{} {}", r.http_method, r.path_pattern);
-                serde_json::to_writer(
-                    &mut w,
-                    &StreamNodeRecord {
-                        area: &area,
-                        community,
-                        end_line: kn.end_line,
-                        exported: true,
-                        extras,
-                        id: &r.node_id,
-                        kind: node_kind_label(SymbolKind::Route),
-                        language: &r.language,
-                        line: kn.line,
-                        name: &name,
-                        path: &r.path,
-                    },
-                )?;
-            } else {
-                let n = &raw_nodes[kn.raw_idx as usize];
-                let area = file_area(&n.path);
-                let community = communities
-                    .get(n.path.as_str())
-                    .copied()
-                    .unwrap_or_default();
-                serde_json::to_writer(
-                    &mut w,
-                    &StreamNodeRecord {
-                        area: &area,
-                        community,
-                        end_line: kn.end_line,
-                        exported: n.is_exported,
-                        extras,
-                        id: &n.id,
-                        kind: node_kind_label_from_str(&n.kind),
-                        language: &n.language,
-                        line: kn.line,
-                        name: &n.name,
-                        path: &n.path,
-                    },
-                )?;
+            match kn.kind {
+                KeptNodeKind::Route => {
+                    let r = &raw_routes[kn.raw_idx as usize];
+                    let area = file_area(&r.path);
+                    let community = communities
+                        .get(r.path.as_str())
+                        .copied()
+                        .unwrap_or_default();
+                    let name = format!("{} {}", r.http_method, r.path_pattern);
+                    serde_json::to_writer(
+                        &mut w,
+                        &StreamNodeRecord {
+                            area: &area,
+                            community,
+                            end_line: kn.end_line,
+                            exported: true,
+                            extras,
+                            id: &r.node_id,
+                            kind: node_kind_label(SymbolKind::Route),
+                            language: &r.language,
+                            line: kn.line,
+                            name: &name,
+                            path: &r.path,
+                        },
+                    )?;
+                }
+                KeptNodeKind::Symbol => {
+                    let n = &raw_nodes[kn.raw_idx as usize];
+                    let area = file_area(&n.path);
+                    let community = communities
+                        .get(n.path.as_str())
+                        .copied()
+                        .unwrap_or_default();
+                    serde_json::to_writer(
+                        &mut w,
+                        &StreamNodeRecord {
+                            area: &area,
+                            community,
+                            end_line: kn.end_line,
+                            exported: n.is_exported,
+                            extras,
+                            id: &n.id,
+                            kind: node_kind_label_from_str(&n.kind),
+                            language: &n.language,
+                            line: kn.line,
+                            name: &n.name,
+                            path: &n.path,
+                        },
+                    )?;
+                }
+                KeptNodeKind::Contract => {
+                    let contract_id = contract_nodes[kn.raw_idx as usize];
+                    let rel_path = contract_id
+                        .strip_prefix(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+                        .unwrap_or(contract_id);
+                    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+                    let area = file_area(rel_path);
+                    let community = communities.get(contract_id).copied().unwrap_or_default();
+                    let language = contract_language(rel_path);
+                    serde_json::to_writer(
+                        &mut w,
+                        &StreamNodeRecord {
+                            area: &area,
+                            community,
+                            end_line: 0,
+                            exported: true,
+                            extras,
+                            id: contract_id,
+                            kind: node_kind_label(SymbolKind::Interface),
+                            language,
+                            line: 0,
+                            name,
+                            path: rel_path,
+                        },
+                    )?;
+                }
             }
         }
         w.write_all(b"],\"schema_version\":")?;
@@ -2803,37 +3000,56 @@ fn write_code_graph_from_store_with_limit(
                 let mut pool: BTreeSet<Cow<'_, str>> = BTreeSet::new();
                 if intern_nodes {
                     for kn in &kept_nodes {
-                        if kn.is_route {
-                            let r = &raw_routes[kn.raw_idx as usize];
-                            pool.insert(Cow::Owned(file_area(&r.path)));
-                            pool.insert(Cow::Borrowed(
-                                communities
-                                    .get(r.path.as_str())
-                                    .copied()
-                                    .unwrap_or_default(),
-                            ));
-                            pool.insert(Cow::Borrowed(r.node_id.as_str()));
-                            pool.insert(Cow::Borrowed(node_kind_label(SymbolKind::Route)));
-                            pool.insert(Cow::Borrowed(r.language.as_str()));
-                            pool.insert(Cow::Owned(format!(
-                                "{} {}",
-                                r.http_method, r.path_pattern
-                            )));
-                            pool.insert(Cow::Borrowed(r.path.as_str()));
-                        } else {
-                            let n = &raw_nodes[kn.raw_idx as usize];
-                            pool.insert(Cow::Owned(file_area(&n.path)));
-                            pool.insert(Cow::Borrowed(
-                                communities
-                                    .get(n.path.as_str())
-                                    .copied()
-                                    .unwrap_or_default(),
-                            ));
-                            pool.insert(Cow::Borrowed(n.id.as_str()));
-                            pool.insert(Cow::Borrowed(node_kind_label_from_str(&n.kind)));
-                            pool.insert(Cow::Borrowed(n.language.as_str()));
-                            pool.insert(Cow::Borrowed(n.name.as_str()));
-                            pool.insert(Cow::Borrowed(n.path.as_str()));
+                        match kn.kind {
+                            KeptNodeKind::Route => {
+                                let r = &raw_routes[kn.raw_idx as usize];
+                                pool.insert(Cow::Owned(file_area(&r.path)));
+                                pool.insert(Cow::Borrowed(
+                                    communities
+                                        .get(r.path.as_str())
+                                        .copied()
+                                        .unwrap_or_default(),
+                                ));
+                                pool.insert(Cow::Borrowed(r.node_id.as_str()));
+                                pool.insert(Cow::Borrowed(node_kind_label(SymbolKind::Route)));
+                                pool.insert(Cow::Borrowed(r.language.as_str()));
+                                pool.insert(Cow::Owned(format!(
+                                    "{} {}",
+                                    r.http_method, r.path_pattern
+                                )));
+                                pool.insert(Cow::Borrowed(r.path.as_str()));
+                            }
+                            KeptNodeKind::Symbol => {
+                                let n = &raw_nodes[kn.raw_idx as usize];
+                                pool.insert(Cow::Owned(file_area(&n.path)));
+                                pool.insert(Cow::Borrowed(
+                                    communities
+                                        .get(n.path.as_str())
+                                        .copied()
+                                        .unwrap_or_default(),
+                                ));
+                                pool.insert(Cow::Borrowed(n.id.as_str()));
+                                pool.insert(Cow::Borrowed(node_kind_label_from_str(&n.kind)));
+                                pool.insert(Cow::Borrowed(n.language.as_str()));
+                                pool.insert(Cow::Borrowed(n.name.as_str()));
+                                pool.insert(Cow::Borrowed(n.path.as_str()));
+                            }
+                            KeptNodeKind::Contract => {
+                                let contract_id = contract_nodes[kn.raw_idx as usize];
+                                let rel_path = contract_id
+                                    .strip_prefix(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+                                    .unwrap_or(contract_id);
+                                let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+                                pool.insert(Cow::Owned(file_area(rel_path)));
+                                pool.insert(Cow::Borrowed(
+                                    communities.get(contract_id).copied().unwrap_or_default(),
+                                ));
+                                pool.insert(Cow::Borrowed(contract_id));
+                                pool.insert(Cow::Borrowed(node_kind_label(SymbolKind::Interface)));
+                                pool.insert(Cow::Borrowed(contract_language(rel_path)));
+                                pool.insert(Cow::Borrowed(name));
+                                pool.insert(Cow::Borrowed(rel_path));
+                            }
                         }
                     }
                 }
@@ -2948,36 +3164,64 @@ fn write_code_graph_from_store_with_limit(
                             }
                             let extras = make_extras(kn);
                             let (area_s, comm_s, id_s, kind_s, lang_s, name_s, path_s, exported) =
-                                if kn.is_route {
-                                    let r = &raw_routes[kn.raw_idx as usize];
-                                    (
-                                        file_area(&r.path),
-                                        communities
-                                            .get(r.path.as_str())
-                                            .copied()
-                                            .unwrap_or_default(),
-                                        r.node_id.as_str(),
-                                        node_kind_label(SymbolKind::Route),
-                                        r.language.as_str(),
-                                        Cow::Owned(format!("{} {}", r.http_method, r.path_pattern)),
-                                        r.path.as_str(),
-                                        true,
-                                    )
-                                } else {
-                                    let n = &raw_nodes[kn.raw_idx as usize];
-                                    (
-                                        file_area(&n.path),
-                                        communities
-                                            .get(n.path.as_str())
-                                            .copied()
-                                            .unwrap_or_default(),
-                                        n.id.as_str(),
-                                        node_kind_label_from_str(&n.kind),
-                                        n.language.as_str(),
-                                        Cow::Borrowed(n.name.as_str()),
-                                        n.path.as_str(),
-                                        n.is_exported,
-                                    )
+                                match kn.kind {
+                                    KeptNodeKind::Route => {
+                                        let r = &raw_routes[kn.raw_idx as usize];
+                                        (
+                                            file_area(&r.path),
+                                            communities
+                                                .get(r.path.as_str())
+                                                .copied()
+                                                .unwrap_or_default(),
+                                            r.node_id.as_str(),
+                                            node_kind_label(SymbolKind::Route),
+                                            r.language.as_str(),
+                                            Cow::Owned(format!(
+                                                "{} {}",
+                                                r.http_method, r.path_pattern
+                                            )),
+                                            r.path.as_str(),
+                                            true,
+                                        )
+                                    }
+                                    KeptNodeKind::Symbol => {
+                                        let n = &raw_nodes[kn.raw_idx as usize];
+                                        (
+                                            file_area(&n.path),
+                                            communities
+                                                .get(n.path.as_str())
+                                                .copied()
+                                                .unwrap_or_default(),
+                                            n.id.as_str(),
+                                            node_kind_label_from_str(&n.kind),
+                                            n.language.as_str(),
+                                            Cow::Borrowed(n.name.as_str()),
+                                            n.path.as_str(),
+                                            n.is_exported,
+                                        )
+                                    }
+                                    KeptNodeKind::Contract => {
+                                        let contract_id = contract_nodes[kn.raw_idx as usize];
+                                        let rel_path = contract_id
+                                            .strip_prefix(
+                                                devmap_resolve::resolver::CONTRACT_NODE_PREFIX,
+                                            )
+                                            .unwrap_or(contract_id);
+                                        let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+                                        (
+                                            file_area(rel_path),
+                                            communities
+                                                .get(contract_id)
+                                                .copied()
+                                                .unwrap_or_default(),
+                                            contract_id,
+                                            node_kind_label(SymbolKind::Interface),
+                                            contract_language(rel_path),
+                                            Cow::Borrowed(name),
+                                            rel_path,
+                                            true,
+                                        )
+                                    }
                                 };
                             let area_i = str_index[area_s.as_str()];
                             let comm_i = str_index[comm_s];
@@ -3090,6 +3334,7 @@ mod tests {
             resolution: None,
             details: None,
             evidence: None,
+            access_mode: None,
         }
     }
 
@@ -3460,6 +3705,7 @@ mod tests {
                 name: "beta".to_string(),
                 members: (0..20).map(|i| format!("mod{i:03}.py")).collect(),
                 cohesion_score: 0.5,
+                ..Default::default()
             },
             // Overlapping membership: the winner must be chosen by sorted name,
             // not by iteration order.
@@ -3468,6 +3714,7 @@ mod tests {
                 name: "alpha".to_string(),
                 members: (0..40).map(|i| format!("mod{i:03}.py")).collect(),
                 cohesion_score: 0.5,
+                ..Default::default()
             },
         ];
         let summary = analysis(Vec::new(), communities);

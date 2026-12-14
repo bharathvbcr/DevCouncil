@@ -379,6 +379,12 @@ pub struct Response<T> {
     /// queries. Absent when not applicable so existing consumers are unaffected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryHint>,
+    /// Pre-filter symbol access-mode counts (`read`, `write`, `read_write`,
+    /// `unrecorded`) and truncation indicator. Present when an `access_modes`
+    /// filter was applied; omitted when `None` so existing callers receive
+    /// byte-compatible responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_accounting: Option<crate::access::AccessAccounting>,
 }
 
 impl<T> Response<T> {
@@ -488,6 +494,14 @@ pub const CONTENT_BEARING_KEYS: &[&str] = &[
     "was",
 ];
 
+/// JSON keys under which a content-bearing object names its repository-relative
+/// file path.
+///
+/// Every object carrying a key from [`CONTENT_BEARING_KEYS`] carries one of
+/// these keys locally so a host read gate can attribute and judge the item
+/// without walking parent objects.
+pub const PATH_KEYS: &[&str] = &["file_path", "path", "source_file", "file"];
+
 /// Whether the string at JSON path `path` (dot-joined keys, array indices
 /// elided, e.g. `$.definitions.items.callers.items.evidence.source`) is file
 /// text under [`CONTENT_BEARING_KEYS`].
@@ -587,11 +601,13 @@ pub enum PreviewChange {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewSymbol {
+    #[serde(default)]
+    pub file_path: String,
     pub symbol_name: String,
     pub qualified_name: String,
     pub kind: String,
     pub change: PreviewChange,
-    /// The indexed declaration, when there was one.
+    /// The indexed declaration, when there was one (withheld on secret paths).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub was: Option<String>,
     /// The buffer's declaration, when there is one.
@@ -1069,6 +1085,8 @@ pub struct Manifest {
 pub struct SubsystemEntry {
     pub name: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
     pub entry_points: Vec<String>,
 }
 
@@ -1163,6 +1181,8 @@ pub enum SkeletonPresence {
 /// One definition as a signature and a span — never the body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkeletonSymbol {
+    #[serde(default)]
+    pub file_path: String,
     pub qualified_name: String,
     pub kind: String,
     /// One-based inclusive lines in the on-disk file when it could be read;

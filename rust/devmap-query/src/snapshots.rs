@@ -72,7 +72,7 @@ fn is_public_symbol_fields(name: &str, is_exported: bool, reported_lang: &str) -
     }
 }
 
-fn is_public_symbol(sym: &ExtractedSymbol, ext: &Extraction) -> bool {
+pub(crate) fn is_public_symbol(sym: &ExtractedSymbol, ext: &Extraction) -> bool {
     is_public_symbol_fields(&sym.name, sym.is_exported, reported_language(ext))
 }
 
@@ -243,6 +243,7 @@ pub fn semantic_snapshots_from_store(
         unwired_candidates: None,
         unwired_excluded: None,
         unwired_incomplete: None,
+        access_accounting: None,
         excluded: None,
         unresolved_namesakes: None,
         note: None,
@@ -305,6 +306,7 @@ pub fn semantic_snapshots(
         note: None,
         scope: None,
         recovery: None,
+        access_accounting: None,
     }
 }
 

@@ -2200,6 +2200,9 @@ pub struct GenerationWriteOpts {
     /// digests, and every row of the relation being replaced, there is nothing
     /// to scope by — so callers of that path need not also set it.
     pub verify_every_row: bool,
+    /// Normalized package boundaries, member prefixes, and declared inter-package
+    /// dependencies to persist for this generation.
+    pub package_manifests: Option<devmap_extract::PackageManifestSet>,
 }
 
 /// What one generation write spent, charged to the relation that spent it.
@@ -2440,6 +2443,9 @@ pub struct BuildHistoryRow {
     pub languages_covered: u64,
     pub build_ms: Option<u64>,
     pub db_bytes: u64,
+    pub subsystem_cycles: Option<u64>,
+    pub boundary_violations: Option<u64>,
+    pub cross_subsystem_edges: Option<u64>,
 }
 
 /// What [`Store::vacuum_if_needed`] did, and what it saw when it decided.
@@ -3043,6 +3049,8 @@ pub struct StoredFileRoleSignals {
     pub has_majority_types: bool,
     pub has_public_callable: bool,
     pub has_any_callable: bool,
+    /// Count of non-File public symbols according to per-language public rules.
+    pub public_symbol_count: usize,
     /// Top `(tier, name)` distinct exported symbol candidates, sorted by `(tier, name)`.
     pub key_exports_exported: Vec<(u8, String)>,
     /// Top `(tier, name)` distinct fallback symbol candidates, sorted by `(tier, name)`.
@@ -3302,6 +3310,32 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "sample_edges_json",
         ],
     ),
+    (
+        "generation_packages",
+        &[
+            "generation_id",
+            "package_id",
+            "name",
+            "ecosystem",
+            "root_dir",
+            "manifest_path",
+            "is_root",
+        ],
+    ),
+    (
+        "generation_package_members",
+        &["generation_id", "package_id", "member_prefix"],
+    ),
+    (
+        "generation_package_deps",
+        &[
+            "generation_id",
+            "package_id",
+            "target_name",
+            "target_package_id",
+            "dep_kind",
+        ],
+    ),
     // v28's base tables, listed for the reason `edge_rows` is: the views above
     // are checked through `PRAGMA table_info`, which says nothing about what
     // they are views over, and a store whose payload tables had lost a column
@@ -3449,6 +3483,9 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "languages_covered",
             "build_ms",
             "db_bytes",
+            "subsystem_cycles",
+            "boundary_violations",
+            "cross_subsystem_edges",
         ],
     ),
 ];

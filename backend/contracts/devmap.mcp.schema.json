@@ -9,6 +9,9 @@
           "null"
         ]
       },
+      "artifacts": {
+        "type": "object"
+      },
       "budget_refused": {
         "type": [
           "object",
@@ -155,7 +158,8 @@
       "budget_refused",
       "edge_resolution_source",
       "edge_confidence_mismatches",
-      "resolution_rate"
+      "resolution_rate",
+      "artifacts"
     ],
     "type": "object"
   },
@@ -481,6 +485,21 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "access_modes": {
+            "description": "Filter edges to matching symbol access modes (`read`, `write`, `read_write`, `unrecorded`). Omit for unfiltered edges. When set, the response attaches `access_accounting` with pre-filter counts and keeps `unrecorded` sites strictly distinct from `read` (propagating `walk_incomplete` when unrecorded sites or caps prevent complete coverage).",
+            "items": {
+              "enum": [
+                "read",
+                "write",
+                "read_write",
+                "unrecorded"
+              ],
+              "type": "string"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array"
+          },
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
@@ -528,6 +547,21 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "access_modes": {
+            "description": "Filter edges to matching symbol access modes (`read`, `write`, `read_write`, `unrecorded`). Omit for unfiltered edges. When set, the response attaches `access_accounting` with pre-filter counts and keeps `unrecorded` sites strictly distinct from `read` (propagating `walk_incomplete` when unrecorded sites or caps prevent complete coverage).",
+            "items": {
+              "enum": [
+                "read",
+                "write",
+                "read_write",
+                "unrecorded"
+              ],
+              "type": "string"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array"
+          },
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
@@ -646,6 +680,21 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "access_modes": {
+            "description": "Filter edges to matching symbol access modes (`read`, `write`, `read_write`, `unrecorded`). Omit for unfiltered edges. When set, the response attaches `access_accounting` with pre-filter counts and keeps `unrecorded` sites strictly distinct from `read` (propagating `walk_incomplete` when unrecorded sites or caps prevent complete coverage).",
+            "items": {
+              "enum": [
+                "read",
+                "write",
+                "read_write",
+                "unrecorded"
+              ],
+              "type": "string"
+            },
+            "maxItems": 4,
+            "minItems": 1,
+            "type": "array"
+          },
           "budget": {
             "default": 2000,
             "description": "Token budget **per target, per direction** — not for the answer as a whole. This tool walks callers and callees separately for each target, and spends this budget on each walk, so a call over the maximum 16 targets can return up to 32x the number given (32 x 2000 tokens at the default). Size it by what one target's callers are worth to you, then multiply by 2x the number of targets to predict the total. Every other tool here spends its budget once.",
@@ -1332,6 +1381,41 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "config": {
+            "description": "Optional path to a boundaries TOML config file (defaults to .devcouncil/boundaries.toml if present).",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "min_confidence": {
+            "default": 0.9,
+            "description": "Minimum edge confidence to include in subsystem cycle and boundary checks.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "since": {
+            "description": "Optional baseline generation ID to diff against using edge_rows validity ranges.",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_arch_check"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
@@ -1726,6 +1810,80 @@
         "type": "object"
       },
       "name": "devmap_semantic_conflicts"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cross_repo_only": {
+            "default": false,
+            "description": "When true, only return clone groups with members in two or more distinct repositories.",
+            "type": "boolean"
+          },
+          "kind": {
+            "description": "Filter by clone kind (`exact` or `structural`). Omit for both.",
+            "enum": [
+              "exact",
+              "structural"
+            ],
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "description": "Clone groups to return; `total` still counts all matching groups.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_nodes": {
+            "default": 0,
+            "description": "Minimum AST node count for reported clone groups.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_workspace_clones"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 100,
+            "description": "Exported symbols to return across `unused_exports` and `active_exports`; `total` still counts all examined exports.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "source_repo": {
+            "description": "Optional registered repository to restrict candidate exported symbols to; every declared repository is still scanned as a consumer.",
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_workspace_dead"
     }
   ]
 }

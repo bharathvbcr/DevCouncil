@@ -3807,16 +3807,32 @@ impl Store {
                 ))
             })?;
 
+            let reported_lang = if language == "c" {
+                devmap_extract::model::code_language_of(&language, &engine)
+            } else {
+                language.as_str()
+            };
             let mut has_api_symbol = false;
             let mut has_ui_symbol = false;
             let mut type_count = 0usize;
             let mut callable_count = 0usize;
             let mut has_public_callable = false;
             let mut has_any_callable = false;
+            let mut public_symbol_count = 0usize;
             let mut exported_set: BTreeSet<(u8, &str)> = BTreeSet::new();
             let mut fallback_set: BTreeSet<(u8, &str)> = BTreeSet::new();
 
             for sym in &summary.symbols {
+                if sym.kind != SymbolKind::File {
+                    let is_public = match reported_lang {
+                        "python" => !sym.name.starts_with('_'),
+                        "rust" | "go" | "typescript" | "javascript" | "tsx" => sym.is_exported,
+                        _ => sym.is_exported || !sym.name.starts_with('_'),
+                    };
+                    if is_public {
+                        public_symbol_count += 1;
+                    }
+                }
                 match sym.kind {
                     SymbolKind::Route | SymbolKind::Endpoint | SymbolKind::EventSubscriber => {
                         has_api_symbol = true;
@@ -3896,6 +3912,7 @@ impl Store {
                 has_majority_types: type_count > 0 && type_count * 2 > type_count + callable_count,
                 has_public_callable,
                 has_any_callable,
+                public_symbol_count,
                 key_exports_exported,
                 key_exports_fallback,
             };
