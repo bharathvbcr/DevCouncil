@@ -84,6 +84,7 @@ type ServerConfig struct {
 type activeJob struct {
 	seq        uint64
 	headSHA    string
+	beforeSHA  string
 	cancel     context.CancelFunc
 	superseded atomic.Bool
 }
@@ -391,18 +392,27 @@ func (s *Server) enqueue(job prGateJob) bool {
 	seq := s.nextSeq
 	jobCtx, jobCancel := context.WithCancel(s.baseCtx)
 	entry := &activeJob{
-		seq:     seq,
-		headSHA: job.event.PullRequest.Head.SHA,
-		cancel:  jobCancel,
+		seq:       seq,
+		headSHA:   job.event.PullRequest.Head.SHA,
+		beforeSHA: job.event.Before,
+		cancel:    jobCancel,
 	}
 	job.seq = seq
 	job.ctx = jobCtx
 	job.entry = entry
+	// A late synchronize delivery for a head an active job already replaced
+	// must not cancel the newer head's job; it is discarded instead.
+	stale := job.prKey.valid() && job.event.Action == "synchronize" && staleSynchronize(s.activeJobs[job.prKey], entry)
+	if stale {
+		entry.superseded.Store(true)
+	}
 
 	s.inFlight.Add(1)
 	select {
 	case s.jobs <- job:
-		if job.prKey.valid() {
+		// A stale job is dropped before it runs; it neither cancels nor
+		// joins the active jobs.
+		if job.prKey.valid() && !stale {
 			if job.event.Action == "synchronize" {
 				for _, prev := range s.activeJobs[job.prKey] {
 					prev.superseded.Store(true)
@@ -421,6 +431,24 @@ func (s *Server) enqueue(job prGateJob) bool {
 		jobCancel()
 		return false
 	}
+}
+
+// staleSynchronize reports whether next is a delayed synchronize delivery for
+// a head that an active job's push already replaced. A push whose before SHA
+// is an active job's head (including a reset back to an earlier head) is a
+// genuine successor and is never stale.
+func staleSynchronize(active []*activeJob, next *activeJob) bool {
+	for _, prev := range active {
+		if next.beforeSHA != "" && next.beforeSHA == prev.headSHA {
+			return false
+		}
+	}
+	for _, prev := range active {
+		if prev.beforeSHA != "" && prev.beforeSHA == next.headSHA {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) workerLoop() {
