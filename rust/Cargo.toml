@@ -14,6 +14,7 @@ members = [
     "dc-regress",
     "dc-regress-store",
     "mcp-negotiation",
+    "dc-breaking-check",
     "devmap-extract",
     "devmap-resolve",
     "devmap-analyze",
@@ -164,3 +165,5 @@ tree-sitter-nix = "0.3"
 tree-sitter-kotlin-ng = "1.1"
 tree-sitter-svelte-ng = "1.0"
 tree-sitter-astro-next = "0.1"
+tree-sitter-proto = "0.6"
+tree-sitter-powershell = "0.26"
