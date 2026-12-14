@@ -3,12 +3,15 @@ use std::time::Duration;
 
 use tracing::{debug, info, warn};
 
-use devmap_analyze::analyze_with_discovery;
 use devmap_extract::{
     collect_project_manifests, collect_sources_with_report, extract_file, source_identity,
     DiscoverySkipReason, PathPolicy, MAX_SOURCE_BYTES,
 };
 use devmap_resolve::{ResolutionLimits, Resolver, UnresolvedClass};
+use devmap_store::reuse_cache::{
+    changed_file_state, load_resolution_reuse, persist_resolution_reuse, reuse_must_fall_back,
+    unbind_reuse_cache, LoadedReuse,
+};
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
 use crate::binary_identity::{executable_identity, should_retire_for_new_binary};
@@ -290,6 +293,9 @@ pub struct Daemon {
     /// say — and the store half of [`Daemon::vanished_reason`] is then skipped
     /// rather than guessed at. A guess here retires a working daemon.
     store_path: Option<std::path::PathBuf>,
+    /// Build identifier of the binary hosting this daemon, reported in IPC
+    /// handshakes so upgraded CLI binaries can retire an older daemon cleanly.
+    build_id: Option<String>,
     /// Device and inode of `store_path` at [`Self::with_store_path`].
     ///
     /// `None` when that path was not a regular file then. There is nothing to
@@ -318,9 +324,22 @@ pub struct Daemon {
     walk_token: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
     /// Walks started: the cost the settle window exists to bound.
     freshness_walks: Arc<std::sync::atomic::AtomicUsize>,
+    /// Runner used by the background encrypted cache sync coordinator.
+    cache_sync_runner: Arc<dyn crate::cache_sync::CacheSyncRunner>,
+    /// Debounce window after a drain commits a new generation before pushing
+    /// an updated encrypted cache bundle to the relay.
+    cache_push_debounce: Duration,
+    /// The token of the background artifact refresh in flight, ordered against
+    /// [`Self::stop_walks`] so shutdown or a new drain cancels it promptly.
+    artifact_token: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+    /// Background artifact refreshes started after edit drains settled.
+    artifact_refreshes: Arc<std::sync::atomic::AtomicUsize>,
     /// Runs at the top of every walk, on the walk's thread.
     #[cfg(test)]
     freshness_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs at the top of every background artifact refresh, on its thread.
+    #[cfg(test)]
+    artifact_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     connect_time_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Stands in for the process's write counter, so a test can state what a
@@ -565,6 +584,7 @@ impl Daemon {
             // way.
             serving: Arc::new(tokio::sync::watch::channel(false).0),
             store_path: None,
+            build_id: None,
             #[cfg(unix)]
             opened_store: None,
             drain_write_budget: DEFAULT_DRAIN_WRITE_BUDGET,
@@ -573,8 +593,14 @@ impl Daemon {
             walk_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             walk_token: Arc::new(std::sync::Mutex::new(None)),
             freshness_walks: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            cache_sync_runner: crate::cache_sync::default_runner(),
+            cache_push_debounce: crate::cache_sync::DEFAULT_CACHE_PUSH_DEBOUNCE,
+            artifact_token: Arc::new(std::sync::Mutex::new(None)),
+            artifact_refreshes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             freshness_probe: None,
+            #[cfg(test)]
+            artifact_probe: None,
             #[cfg(test)]
             connect_time_probe: None,
             #[cfg(test)]
@@ -686,9 +712,32 @@ impl Daemon {
         self
     }
 
+    /// Override the debounce window before pushing a settled generation to the
+    /// remote encrypted DevMap cache.
+    pub fn with_cache_push_debounce(mut self, debounce: Duration) -> Self {
+        self.cache_push_debounce = debounce;
+        self
+    }
+
+    /// Substitute the cache sync runner (used by tests to verify attach-time
+    /// pulls and debounced pushes without hitting a live relay).
+    pub fn with_cache_sync_runner(
+        mut self,
+        runner: Arc<dyn crate::cache_sync::CacheSyncRunner>,
+    ) -> Self {
+        self.cache_sync_runner = runner;
+        self
+    }
+
     /// Whole-tree freshness walks this daemon has started.
     pub fn freshness_walks(&self) -> usize {
         self.freshness_walks
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Settled background artifact refreshes this daemon has started.
+    pub fn artifact_refreshes(&self) -> usize {
+        self.artifact_refreshes
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
@@ -712,6 +761,13 @@ impl Daemon {
             .preinstalled_signals
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(signals);
+        self
+    }
+
+    /// Record the build identifier of the binary hosting this daemon so IPC
+    /// handshakes can detect an upgraded CLI and retire the daemon cleanly.
+    pub fn with_build_id(mut self, build_id: impl Into<String>) -> Self {
+        self.build_id = Some(build_id.into());
         self
     }
 
@@ -752,13 +808,21 @@ impl Daemon {
         self.stop_walks();
     }
 
-    /// Trip the shutdown flag and the walk in flight. Shutdown is sticky: a
-    /// walk begun afterwards starts already cancelled.
+    /// Trip the shutdown flag, any walk in flight, and any artifact refresh in
+    /// flight. Shutdown is sticky: work begun afterwards starts already
+    /// cancelled.
     fn stop_walks(&self) {
         let token = self.walk_token.lock().unwrap_or_else(|e| e.into_inner());
+        let artifact = self
+            .artifact_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.walk_cancel
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(token) = token.as_ref() {
+            token.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some(token) = artifact.as_ref() {
             token.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -788,6 +852,33 @@ impl Daemon {
     /// is comparing. Leaves the shutdown flag alone.
     fn cancel_walk_for_drain(&self) {
         let current = self.walk_token.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(token) = current.as_ref() {
+            token.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A fresh cancel token for a background artifact refresh about to start,
+    /// pre-tripped when shutdown has already been requested.
+    fn begin_artifact_token(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        let mut current = self
+            .artifact_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(
+            self.walk_cancel.load(std::sync::atomic::Ordering::SeqCst)
+                || self.build_cancel.is_cancelled(),
+        ));
+        *current = Some(Arc::clone(&token));
+        token
+    }
+
+    /// Stop the background artifact refresh in flight because a drain is about
+    /// to commit a newer generation. Leaves the shutdown flag alone.
+    fn cancel_artifact_for_drain(&self) {
+        let current = self
+            .artifact_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(token) = current.as_ref() {
             token.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -1697,6 +1788,8 @@ impl Daemon {
             );
         }
         let manifests = collect_project_manifests(&self.root)?;
+        let package_manifests =
+            devmap_extract::PackageManifestSet::from_project_manifests(&manifests);
         let policy_stamp_matches = self
             .store
             .latest_policy_rule_set()?
@@ -1856,6 +1949,8 @@ impl Daemon {
                 if changed_paths.is_empty()
                     && deleted_existing.is_empty()
                     && inventory == state.inventory
+                    && self.store.latest_package_manifests()?.fingerprint
+                        == package_manifests.fingerprint
                     && self.store.latest_analysis_status()?.is_none_or(|status| {
                         !matches!(
                             status,
@@ -1918,48 +2013,57 @@ impl Daemon {
                         }
                     }
                 }
-                let outcome = state.resolver.resolve_all_with_limits_reusing(
-                    &extractions,
-                    limits,
-                    &reused,
-                )?;
-                let outcome = if crate::resident::reuse_must_fall_back(
-                    &reused,
+                let reused_any = !reused.is_empty();
+                let outcome =
+                    state
+                        .resolver
+                        .resolve_all_with_limits_reusing(&extractions, limits, reused)?;
+                let (resolution, produced, full_resolve, usage) = if reuse_must_fall_back(
+                    reused_any,
                     state.last_full_usage.as_ref(),
                     &outcome,
                     &limits,
                 ) {
-                    let empty = std::collections::BTreeMap::new();
                     let full = state.resolver.resolve_all_with_limits_reusing(
                         &extractions,
                         limits,
-                        &empty,
+                        std::collections::BTreeMap::new(),
                     )?;
                     state.last_full_usage = Some(full.budget);
-                    state.file_resolutions = full.produced;
+                    state.file_resolutions = full.produced.clone();
                     self.resident_stats.record_rebuild();
-                    full.result
+                    (full.result, full.produced, true, full.budget)
                 } else {
                     for path in &deleted_existing {
                         state.file_resolutions.remove(path);
                     }
-                    state.file_resolutions.extend(outcome.produced);
-                    if reused.is_empty() {
+                    state.file_resolutions.extend(outcome.produced.clone());
+                    if !reused_any {
                         state.last_full_usage = Some(outcome.budget);
                     }
                     self.resident_stats.record_hit();
-                    outcome.result
+                    (
+                        outcome.result,
+                        outcome.produced,
+                        !reused_any,
+                        outcome.budget,
+                    )
                 };
 
                 let discovery = inventory.coverage();
-                let mut analysis = analyze_with_discovery(&extractions, &outcome, discovery);
+                let mut analysis = devmap_analyze::analyze_with_packages(
+                    &extractions,
+                    &resolution,
+                    discovery,
+                    Some(&package_manifests),
+                );
                 if let Some(reason) = state.resolver.degraded_reason() {
                     analysis.qualify(&reason);
                 }
                 let head_sha = head.sha;
                 let (generation_id, _) = self.store.save_generation_timed_with_policy(
                     &fresh,
-                    &outcome,
+                    &resolution,
                     &analysis,
                     GenerationWriteOpts {
                         affected_paths: affected.into_iter().collect(),
@@ -1968,12 +2072,26 @@ impl Daemon {
                         build_started: Some(resync_started),
                         discovery_refusals: Some(inventory.refusals.clone()),
                         over_limit: Some(inventory.over_limit.clone()),
+                        package_manifests: Some(package_manifests),
                         verify_every_row: false,
                     },
                     &head_sha,
                     None,
                     Some(&policy_rule_set),
                 )?;
+                if let Err(error) = persist_resolution_reuse(
+                    &self.root,
+                    &self.store,
+                    generation_id,
+                    &extractions,
+                    &produced,
+                    full_resolve,
+                    &limits,
+                    usage,
+                ) {
+                    warn!("resolution reuse: generation {generation_id} committed but reuse cache update failed: {error}");
+                }
+                drop(produced);
                 self.store
                     .prune_generations_except_latest(GENERATION_RETENTION)?;
                 self.store.prune_extraction_cache()?;
@@ -2004,6 +2122,8 @@ impl Daemon {
                     && excluded == self.store.latest_excluded_by_policy()?
                     && self.store.latest_policy_rule_set()?.as_deref()
                         == Some(policy_rule_set.as_str())
+                    && self.store.latest_package_manifests()?.fingerprint
+                        == package_manifests.fingerprint
                 {
                     self.store.restamp_latest_head(&head.sha)?;
                     self.store.clear_claimed_pending_paths(&succeeded)?;
@@ -2079,47 +2199,57 @@ impl Daemon {
                             }
                         }
                     }
+                    let reused_any = !reused.is_empty();
                     let outcome = state.resolver.resolve_all_with_limits_reusing(
                         &extractions,
                         limits,
-                        &reused,
+                        reused,
                     )?;
-                    let outcome = if crate::resident::reuse_must_fall_back(
-                        &reused,
+                    let (resolution, produced, full_resolve, usage) = if reuse_must_fall_back(
+                        reused_any,
                         state.last_full_usage.as_ref(),
                         &outcome,
                         &limits,
                     ) {
-                        let empty = std::collections::BTreeMap::new();
                         let full = state.resolver.resolve_all_with_limits_reusing(
                             &extractions,
                             limits,
-                            &empty,
+                            std::collections::BTreeMap::new(),
                         )?;
                         state.last_full_usage = Some(full.budget);
-                        state.file_resolutions = full.produced;
+                        state.file_resolutions = full.produced.clone();
                         self.resident_stats.record_rebuild();
-                        full.result
+                        (full.result, full.produced, true, full.budget)
                     } else {
                         for path in &deleted_paths {
                             state.file_resolutions.remove(path);
                         }
-                        state.file_resolutions.extend(outcome.produced);
-                        if reused.is_empty() {
+                        state.file_resolutions.extend(outcome.produced.clone());
+                        if !reused_any {
                             state.last_full_usage = Some(outcome.budget);
                         }
                         self.resident_stats.record_hit();
-                        outcome.result
+                        (
+                            outcome.result,
+                            outcome.produced,
+                            !reused_any,
+                            outcome.budget,
+                        )
                     };
                     let discovery = new_inventory.coverage();
-                    let mut analysis = analyze_with_discovery(&extractions, &outcome, discovery);
+                    let mut analysis = devmap_analyze::analyze_with_packages(
+                        &extractions,
+                        &resolution,
+                        discovery,
+                        Some(&package_manifests),
+                    );
                     if let Some(reason) = state.resolver.degraded_reason() {
                         analysis.qualify(&reason);
                     }
                     let head_sha = head.sha;
                     let (generation_id, _) = self.store.save_generation_timed_with_policy(
                         &extractions,
-                        &outcome,
+                        &resolution,
                         &analysis,
                         GenerationWriteOpts {
                             affected_paths: changed_paths.into_iter().collect(),
@@ -2128,12 +2258,26 @@ impl Daemon {
                             build_started: Some(resync_started),
                             discovery_refusals: Some(new_inventory.refusals.clone()),
                             over_limit: Some(new_inventory.over_limit.clone()),
+                            package_manifests: Some(package_manifests),
                             verify_every_row: false,
                         },
                         &head_sha,
                         Some(excluded.as_slice()),
                         Some(&policy_rule_set),
                     )?;
+                    if let Err(error) = persist_resolution_reuse(
+                        &self.root,
+                        &self.store,
+                        generation_id,
+                        &extractions,
+                        &produced,
+                        full_resolve,
+                        &limits,
+                        usage,
+                    ) {
+                        warn!("resolution reuse: generation {generation_id} committed but reuse cache update failed: {error}");
+                    }
+                    drop(produced);
                     self.store
                         .prune_generations_except_latest(GENERATION_RETENTION)?;
                     self.store.prune_extraction_cache()?;
@@ -2158,7 +2302,6 @@ impl Daemon {
             }
             (None, _) => {}
         }
-
         // Cold / invalidated path: build a fresh Resolver and warm ResidentState.
         let (mut extractions, write_scope, inventory, excluded_by_policy) =
             if payload_is_current && !head_moved && policy_stamp_matches {
@@ -2211,6 +2354,8 @@ impl Daemon {
                             && excluded == self.store.latest_excluded_by_policy()?
                             && self.store.latest_policy_rule_set()?.as_deref()
                                 == Some(policy_rule_set.as_str())
+                            && self.store.latest_package_manifests()?.fingerprint
+                                == package_manifests.fingerprint
                         {
                             self.store.restamp_latest_head(&head.sha)?;
                             self.store.clear_claimed_pending_paths(&succeeded)?;
@@ -2268,6 +2413,8 @@ impl Daemon {
             if batch_hashes == stored_hashes
                 && inventory == self.store.latest_discovery_inventory()?
                 && excluded_matches
+                && self.store.latest_package_manifests()?.fingerprint
+                    == package_manifests.fingerprint
             {
                 self.store.restamp_latest_head(&head.sha)?;
                 self.store.clear_claimed_pending_paths(&succeeded)?;
@@ -2276,6 +2423,12 @@ impl Daemon {
         }
         let discovery = inventory.coverage();
         extractions.sort_by(|left, right| left.file_path.cmp(&right.file_path));
+        let full_resolve_scope = matches!(write_scope, DrainWriteScope::Full);
+        let reuse_change_state = if full_resolve_scope {
+            None
+        } else {
+            Some(changed_file_state(&self.store, &extractions)?)
+        };
         let mut resolver = Resolver::new();
         resolver.index_project_manifests(&manifests);
         resolver.index_extractions(&extractions);
@@ -2283,13 +2436,65 @@ impl Daemon {
             &self.root,
             extractions.iter().map(|ext| ext.file_path.as_str()),
         ));
-        let empty_reuse = std::collections::BTreeMap::new();
-        let outcome =
-            resolver.resolve_all_with_limits_reusing(&extractions, limits, &empty_reuse)?;
+        let resolver_degraded_reason = resolver.degraded_reason();
+        let disabled_rung = resolver_degraded_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+        let loaded = load_resolution_reuse(
+            &self.root,
+            &self.store,
+            &resolver,
+            &extractions,
+            reuse_change_state.as_ref(),
+            full_resolve_scope,
+            false,
+            disabled_rung,
+            &limits,
+        )?;
+        let LoadedReuse {
+            files: reused_files,
+            usage: saved_usage,
+            diagnostics: reuse_diagnostics,
+        } = loaded;
+        for line in &reuse_diagnostics {
+            debug!("{line}");
+        }
+        drop(reuse_diagnostics);
+        let mut resident_file_resolutions =
+            if resolver_degraded_reason.is_none() && !reused_files.is_empty() {
+                reused_files.clone()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+        let mut reused_any = !reused_files.is_empty();
+        let mut outcome =
+            resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
+        if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
+            debug!("resolution reuse: daemon drain falling back to full resolve");
+            drop(outcome);
+            reused_any = false;
+            resident_file_resolutions.clear();
+            outcome = resolver.resolve_all_with_limits_reusing(
+                &extractions,
+                limits,
+                std::collections::BTreeMap::new(),
+            )?;
+        }
+        let produced = outcome.produced;
+        let full_resolve = !reused_any;
+        let usage = outcome.budget;
         let resolution = outcome.result;
-        let mut analysis = analyze_with_discovery(&extractions, &resolution, discovery);
-        if let Some(reason) = resolver.degraded_reason() {
-            analysis.qualify(&reason);
+        let mut analysis = devmap_analyze::analyze_with_packages(
+            &extractions,
+            &resolution,
+            discovery,
+            Some(&package_manifests),
+        );
+        // What `devmap build` records about its own resolver run, recorded the
+        // same way: this resolver read `DEVMAP_DISABLE_RUNG` too, and meets the
+        // same old payloads.
+        if let Some(reason) = &resolver_degraded_reason {
+            analysis.qualify(reason);
         }
         let head_sha = head.sha;
         let (write_input, affected_paths, deleted_paths): (&[devmap_extract::Extraction], _, _) =
@@ -2318,8 +2523,17 @@ impl Daemon {
                 deleted_paths,
                 repo_root: Some(root.to_string_lossy().into_owned()),
                 build_started: Some(resync_started),
+                // Always `Some` on this path: both branches above produced a
+                // complete inventory for the tree, so the drain has measured
+                // discovery even when it did not re-walk it.
                 discovery_refusals: Some(inventory.refusals.clone()),
                 over_limit: Some(inventory.over_limit.clone()),
+                package_manifests: Some(package_manifests),
+                // The daemon is the most frequent writer there is, and the
+                // scoping exists for exactly its shape: an edit batch that
+                // changes a handful of files — or a moved HEAD whose scan found
+                // a handful changed. A full rebuild takes the unscoped path
+                // anyway, off the empty affected set above.
                 verify_every_row: false,
             },
             &head_sha,
@@ -2327,6 +2541,33 @@ impl Daemon {
             Some(&policy_rule_set),
         )?;
 
+        // Update the shared resolution-reuse cache so subsequent CLI builds and
+        // daemon drains reuse unchanged files instead of seeing an unbound cache.
+        // The generation is already committed; a cache failure is logged and
+        // must not fail the drain.
+        if disabled_rung {
+            if let Err(error) = unbind_reuse_cache(&self.root) {
+                warn!(
+                    "resolution reuse: could not unbind reuse cache during degraded drain: {error}"
+                );
+            }
+        } else if let Err(error) = persist_resolution_reuse(
+            &self.root,
+            &self.store,
+            generation_id,
+            &extractions,
+            &produced,
+            full_resolve,
+            &limits,
+            usage,
+        ) {
+            warn!("resolution reuse: generation {generation_id} committed but reuse cache update failed: {error}");
+        }
+
+        // Bound retention on the write path that runs most often. An always-on
+        // watcher commits a generation per edit batch, and each one carries a
+        // full copy of the repository (SC1). Vacuuming is left to the
+        // maintenance loop so a watcher tick never stalls on an exclusive lock.
         self.store
             .prune_generations_except_latest(GENERATION_RETENTION)?;
         self.store.prune_extraction_cache()?;
@@ -2336,7 +2577,12 @@ impl Daemon {
         self.store.clear_claimed_pending_paths(&succeeded)?;
 
         // Warm resident state for subsequent drains and delegated builds.
-        if resolver.degraded_reason().is_none() {
+        if resolver_degraded_reason.is_none() {
+            if full_resolve {
+                resident_file_resolutions = produced;
+            } else {
+                resident_file_resolutions.extend(produced);
+            }
             let extraction_map = extractions
                 .into_iter()
                 .map(|ext| (ext.file_path.clone(), ext))
@@ -2348,8 +2594,12 @@ impl Daemon {
                 manifests,
                 extractions: extraction_map,
                 resolver,
-                file_resolutions: outcome.produced,
-                last_full_usage: Some(outcome.budget),
+                file_resolutions: resident_file_resolutions,
+                last_full_usage: if full_resolve {
+                    Some(usage)
+                } else {
+                    saved_usage
+                },
                 limits,
                 inventory,
                 last_used: std::time::Instant::now(),
@@ -2431,6 +2681,8 @@ impl Daemon {
 
         let scanned = devmap_extract::scan_tree(&root)?;
         let manifests = collect_project_manifests(&root)?;
+        let package_manifests =
+            devmap_extract::PackageManifestSet::from_project_manifests(&manifests);
         let policy = PathPolicy::for_root(&root);
         let policy_rule_set = policy.rule_set_stamp();
         let excluded_by_policy = devmap_store::excluded_by_policy_inventory(&scanned.report);
@@ -2483,6 +2735,8 @@ impl Daemon {
                 && policy_matches
                 && excluded_matches
                 && inventory_matches
+                && self.store.latest_package_manifests()?.fingerprint
+                    == package_manifests.fingerprint
                 && !resolver_degraded
                 && scanned.matches_file_hashes(&previous_hashes)
                 && self.store.latest_analysis_status()?.is_none_or(|status| {
@@ -2558,141 +2812,179 @@ impl Daemon {
                     previous_hashes.len(),
                 ));
 
-        let (extractions, resolution, files_resolved, warmed_state, cache_hits) =
-            if can_use_resident {
-                let mut state = resident.expect("checked Some");
-                let mut old_touched = std::collections::BTreeMap::new();
-                for path in changed_paths.iter().chain(deleted_paths.iter()) {
-                    if let Some(old) = state.extractions.get(path) {
-                        old_touched.insert(path.clone(), old.clone());
+        let (
+            extractions,
+            resolution,
+            files_resolved,
+            warmed_state,
+            cache_hits,
+            produced,
+            full_resolve,
+            usage,
+        ) = if can_use_resident {
+            let mut state = resident.expect("checked Some");
+            let mut old_touched = std::collections::BTreeMap::new();
+            for path in changed_paths.iter().chain(deleted_paths.iter()) {
+                if let Some(old) = state.extractions.get(path) {
+                    old_touched.insert(path.clone(), old.clone());
+                }
+            }
+            for path in &deleted_paths {
+                state.extractions.remove(path);
+            }
+            for (relative, source) in &scanned.sources {
+                if changed_paths.contains(relative) {
+                    let ext = extract_file(relative, source);
+                    state.extractions.insert(ext.file_path.clone(), ext);
+                }
+            }
+            let extractions = state.sorted_extractions();
+            let patch_report =
+                state
+                    .resolver
+                    .patch_extractions(&extractions, &changed_paths, &deleted_paths);
+            state
+                .resolver
+                .mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+                    &root,
+                    extractions.iter().map(|ext| ext.file_path.as_str()),
+                ));
+            let closure = crate::resident::compute_resident_affected_closure(
+                &old_touched,
+                &state.extractions,
+                &state.file_resolutions,
+                &changed_paths,
+                &deleted_paths,
+                &patch_report,
+            );
+            let mut reused = std::collections::BTreeMap::new();
+            if let Some(ref closure_set) = closure {
+                for (path, cached) in &state.file_resolutions {
+                    if !closure_set.contains(path) && state.extractions.contains_key(path.as_str())
+                    {
+                        reused.insert(path.clone(), cached.clone());
                     }
                 }
-                for path in &deleted_paths {
-                    state.extractions.remove(path);
-                }
-                for (relative, source) in &scanned.sources {
-                    if changed_paths.contains(relative) {
-                        let ext = extract_file(relative, source);
-                        state.extractions.insert(ext.file_path.clone(), ext);
-                    }
-                }
-                let extractions = state.sorted_extractions();
-                let patch_report =
-                    state
-                        .resolver
-                        .patch_extractions(&extractions, &changed_paths, &deleted_paths);
-                state.resolver.mark_go_dirs_incomplete(
-                    devmap_extract::go_dirs_with_unindexed_files(
-                        &root,
-                        extractions.iter().map(|ext| ext.file_path.as_str()),
-                    ),
-                );
-                let closure = crate::resident::compute_resident_affected_closure(
-                    &old_touched,
-                    &state.extractions,
-                    &state.file_resolutions,
-                    &changed_paths,
-                    &deleted_paths,
-                    &patch_report,
-                );
-                let mut reused = std::collections::BTreeMap::new();
-                if let Some(ref closure_set) = closure {
-                    for (path, cached) in &state.file_resolutions {
-                        if !closure_set.contains(path)
-                            && state.extractions.contains_key(path.as_str())
-                        {
-                            reused.insert(path.clone(), cached.clone());
-                        }
-                    }
-                }
-                let outcome = state.resolver.resolve_all_with_limits_reusing(
-                    &extractions,
-                    limits,
-                    &reused,
-                )?;
-                let (resolution, resolved_count) = if crate::resident::reuse_must_fall_back(
-                    &reused,
+            }
+            let reused_any = !reused.is_empty();
+            let outcome =
+                state
+                    .resolver
+                    .resolve_all_with_limits_reusing(&extractions, limits, reused)?;
+            let (resolution, resolved_count, produced, full_resolve, usage) =
+                if reuse_must_fall_back(
+                    reused_any,
                     state.last_full_usage.as_ref(),
                     &outcome,
                     &limits,
                 ) {
-                    let empty = std::collections::BTreeMap::new();
                     let full = state.resolver.resolve_all_with_limits_reusing(
                         &extractions,
                         limits,
-                        &empty,
+                        std::collections::BTreeMap::new(),
                     )?;
                     let count = extractions.len();
                     state.last_full_usage = Some(full.budget);
-                    state.file_resolutions = full.produced;
+                    state.file_resolutions = full.produced.clone();
                     self.resident_stats.record_rebuild();
-                    (full.result, count)
+                    (full.result, count, full.produced, true, full.budget)
                 } else {
                     let count = outcome.produced.len();
                     for path in &deleted_paths {
                         state.file_resolutions.remove(path);
                     }
-                    state.file_resolutions.extend(outcome.produced);
-                    if reused.is_empty() {
+                    state.file_resolutions.extend(outcome.produced.clone());
+                    if !reused_any {
                         state.last_full_usage = Some(outcome.budget);
                     }
                     self.resident_stats.record_hit();
-                    (outcome.result, count)
+                    (
+                        outcome.result,
+                        count,
+                        outcome.produced,
+                        !reused_any,
+                        outcome.budget,
+                    )
                 };
-                (
-                    extractions,
-                    resolution,
-                    resolved_count,
-                    Some(state),
-                    unchanged,
-                )
+            (
+                extractions,
+                resolution,
+                resolved_count,
+                Some(state),
+                unchanged,
+                produced,
+                full_resolve,
+                usage,
+            )
+        } else {
+            drop(resident);
+            let mut extractions = devmap_store::extract_scanned_for_generation(
+                &self.store,
+                &scanned,
+                None,
+                Some(self.build_cancel.flag()),
+            )?;
+            extractions.sort_by(|left, right| left.file_path.cmp(&right.file_path));
+            let mut resolver = Resolver::new();
+            resolver.index_project_manifests(&manifests);
+            resolver.index_extractions(&extractions);
+            resolver.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+                &root,
+                extractions.iter().map(|ext| ext.file_path.as_str()),
+            ));
+            let outcome = resolver.resolve_all_with_limits_reusing(
+                &extractions,
+                limits,
+                std::collections::BTreeMap::new(),
+            )?;
+            let count = extractions.len();
+            let produced = outcome.produced;
+            let usage = outcome.budget;
+            let state = if resolver.degraded_reason().is_none() {
+                Some(crate::resident::ResidentState {
+                    generation_id: 0,
+                    head_sha: head_sha.clone(),
+                    policy_rule_set: policy_rule_set.clone(),
+                    manifests: manifests.clone(),
+                    extractions: extractions
+                        .iter()
+                        .map(|ext| (ext.file_path.clone(), ext.clone()))
+                        .collect(),
+                    resolver,
+                    file_resolutions: produced.clone(),
+                    last_full_usage: Some(usage),
+                    limits,
+                    inventory: inventory.clone(),
+                    last_used: std::time::Instant::now(),
+                })
             } else {
-                drop(resident);
-                let mut extractions = devmap_store::extract_scanned_for_generation(
-                    &self.store,
-                    &scanned,
-                    None,
-                    Some(self.build_cancel.flag()),
-                )?;
-                extractions.sort_by(|left, right| left.file_path.cmp(&right.file_path));
-                let mut resolver = Resolver::new();
-                resolver.index_project_manifests(&manifests);
-                resolver.index_extractions(&extractions);
-                resolver.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
-                    &root,
-                    extractions.iter().map(|ext| ext.file_path.as_str()),
-                ));
-                let empty = std::collections::BTreeMap::new();
-                let outcome =
-                    resolver.resolve_all_with_limits_reusing(&extractions, limits, &empty)?;
-                let count = extractions.len();
-                let state = if resolver.degraded_reason().is_none() {
-                    Some(crate::resident::ResidentState {
-                        generation_id: 0,
-                        head_sha: head_sha.clone(),
-                        policy_rule_set: policy_rule_set.clone(),
-                        manifests: manifests.clone(),
-                        extractions: extractions
-                            .iter()
-                            .map(|ext| (ext.file_path.clone(), ext.clone()))
-                            .collect(),
-                        resolver,
-                        file_resolutions: outcome.produced,
-                        last_full_usage: Some(outcome.budget),
-                        limits,
-                        inventory: inventory.clone(),
-                        last_used: std::time::Instant::now(),
-                    })
-                } else {
-                    None
-                };
-                self.resident_stats.record_rebuild();
-                (extractions, outcome.result, count, state, unchanged)
+                None
             };
+            self.resident_stats.record_rebuild();
+            (
+                extractions,
+                outcome.result,
+                count,
+                state,
+                unchanged,
+                produced,
+                true,
+                usage,
+            )
+        };
 
         let discovery = inventory.coverage();
-        let mut analysis = analyze_with_discovery(&extractions, &resolution, discovery);
-        if let Some(reason) = Resolver::new().degraded_reason() {
+        let mut analysis = devmap_analyze::analyze_with_packages(
+            &extractions,
+            &resolution,
+            discovery,
+            Some(&package_manifests),
+        );
+        let resolver_degraded_reason = Resolver::new().degraded_reason();
+        let disabled_rung = resolver_degraded_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+        if let Some(reason) = resolver_degraded_reason {
             analysis.qualify(&reason);
         }
 
@@ -2728,12 +3020,30 @@ impl Daemon {
                 build_started: Some(build_started),
                 discovery_refusals: Some(inventory.refusals.clone()),
                 over_limit: Some(inventory.over_limit.clone()),
+                package_manifests: Some(package_manifests),
                 verify_every_row: req.verify_rows,
             },
             &head_sha,
             Some(excluded_by_policy.as_slice()),
             Some(&policy_rule_set),
         )?;
+        if disabled_rung {
+            if let Err(error) = unbind_reuse_cache(&self.root) {
+                warn!("resolution reuse: could not unbind reuse cache during degraded delegated build: {error}");
+            }
+        } else if let Err(error) = persist_resolution_reuse(
+            &self.root,
+            &self.store,
+            gen_id,
+            &extractions,
+            &produced,
+            full_resolve,
+            &limits,
+            usage,
+        ) {
+            warn!("resolution reuse: generation {gen_id} committed but reuse cache update failed: {error}");
+        }
+        drop(produced);
         self.store
             .prune_generations_except_latest(GENERATION_RETENTION)?;
         self.store.prune_extraction_cache()?;
@@ -2891,6 +3201,45 @@ impl Daemon {
         Ok(elapsed)
     }
 
+    /// Refresh on-disk consumer artifacts (`repo_map.json`, `<db>.artifacts.json`,
+    /// and existing `code_graph.json` / marker-guarded guides) from the latest
+    /// committed SQLite generation, outside the SQLite writer lock.
+    fn refresh_artifacts_with(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> anyhow::Result<Option<devmap_query::ConsumerArtifactOutcome>> {
+        self.artifact_refreshes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        if let Some(probe) = &self.artifact_probe {
+            probe();
+        }
+        let Some(db_path) = self.store_path.as_deref().or_else(|| self.store.path()) else {
+            return Ok(None);
+        };
+        let output = devmap_extract::paths::repo_map_path(&self.root);
+        let graph_output = devmap_extract::paths::code_graph_path(&self.root);
+        let include_code_graph = graph_output.is_file();
+        let outcome = devmap_query::write_consumer_artifacts_default(
+            &self.store,
+            devmap_query::ConsumerArtifactRequest {
+                path: &self.root,
+                db: db_path,
+                output: &output,
+                graph_output: &graph_output,
+                compact_graph_output: None,
+                include_code_graph,
+                force: false,
+                supplied_stamps: None,
+                inventory: devmap_query::freshness::InventoryLimits::default(),
+                guides: devmap_query::GuideRefreshMode::ExistingOnly,
+                cancel: Some(cancel),
+                build_cancel: Some(&self.build_cancel),
+            },
+        )?;
+        Ok(Some(outcome))
+    }
+
     /// Whether a freshness walk started now would be wasted: an edit is queued
     /// in the store, or the watcher holds one it has not queued yet. Either way
     /// the walk's verdict would be discarded (`status` refuses to certify over a
@@ -2963,11 +3312,19 @@ impl Daemon {
             info!("bounded-idle retirement disabled (DEVMAP_MAX_IDLE_SECS=0)");
         }
 
-        let mut serve_state = crate::protocol::ServeState::default();
+        let mut state_val = crate::protocol::ServeState::with_identity(
+            crate::protocol::ServeIdentity {
+                build_id: self.build_id.clone(),
+                store_path: self.store_path.clone(),
+                started_executable: started_as.clone(),
+            },
+            Arc::clone(&self.shutdown),
+        );
+        state_val.owner_root = Some(self.root.clone());
+        state_val.cache_sync.seed_from_env();
         let build_daemon = self.clone();
-        serve_state.build_handler =
-            Some(Arc::new(move |req| build_daemon.run_delegated_build(req)));
-        let state = Arc::new(serve_state);
+        state_val.build_handler = Some(Arc::new(move |req| build_daemon.run_delegated_build(req)));
+        let state = Arc::new(state_val);
         state.unapplied.begin_initial_sweep();
         let max_idle = self.resolved_max_idle();
 
@@ -3038,6 +3395,18 @@ impl Daemon {
         // not aged out. The guard clears it however this loop leaves.
         let _watching = WatcherLive::mark(&self.store);
 
+        // IPC queries read through a bounded pool of read-only handles sharing
+        // `self.store`'s live-watcher and freshness state, while the watcher
+        // callback and background drain worker keep `self.store` for writes.
+        let reader_pool_path = self
+            .store_path
+            .clone()
+            .or_else(|| self.store.db_path().map(std::path::Path::to_path_buf));
+        let reader_pool = Arc::new(crate::protocol::DaemonReaderPool::new(
+            Arc::clone(&self.store),
+            reader_pool_path,
+        ));
+
         #[cfg(unix)]
         let mut ipc_task = AbortTaskOnDrop({
             let server = crate::protocol::UnixIpcServer::bind(&self.ipc_path)?;
@@ -3045,13 +3414,11 @@ impl Daemon {
             // so this is where the endpoint is live — before the accept loop is
             // even spawned, exactly as a connecting client sees it.
             self.announce_serving();
-            let store = Arc::clone(&self.store);
-            tokio::spawn(server.run(store, Arc::clone(&state)))
+            tokio::spawn(server.run_with_pool(reader_pool, Arc::clone(&state)))
         });
 
         #[cfg(windows)]
         let mut ipc_task = AbortTaskOnDrop({
-            let store = Arc::clone(&self.store);
             let state = Arc::clone(&state);
             let name = self.ipc_path.to_string_lossy().into_owned();
             // The named pipe's first instance is created inside the loop rather
@@ -3060,8 +3427,10 @@ impl Daemon {
             // would announce a spawned task, not a live endpoint.
             let serving = self.clone();
             tokio::spawn(async move {
-                crate::protocol::run_named_pipe(store, &name, state, || serving.announce_serving())
-                    .await
+                crate::protocol::run_named_pipe_with_pool(reader_pool, &name, state, || {
+                    serving.announce_serving()
+                })
+                .await
             })
         });
 
@@ -3155,6 +3524,33 @@ impl Daemon {
         let mut verdict_due: Option<tokio::time::Instant> = None;
         let mut verdict_walk: Option<tokio::task::JoinHandle<anyhow::Result<Duration>>> = None;
         let mut walk_token: Option<Arc<std::sync::atomic::AtomicBool>> = None;
+        enum CacheSyncJobOutcome {
+            Pull(Result<(), String>),
+            Push {
+                generation: Option<u32>,
+                result: Result<(), String>,
+            },
+        }
+        let mut cache_push_due: Option<tokio::time::Instant> = None;
+        let mut cache_sync_task: Option<tokio::task::JoinHandle<CacheSyncJobOutcome>> = None;
+        if state.cache_sync.take_pull_request() {
+            if let Some(creds) = state.cache_sync.credentials() {
+                state.cache_sync.begin_pull();
+                let runner = Arc::clone(&self.cache_sync_runner);
+                let root = self.root.clone();
+                cache_sync_task = Some(tokio::task::spawn_blocking(move || {
+                    let res = runner
+                        .run_pull(&root, &creds)
+                        .map_err(|err| crate::cache_sync::scrub_secrets(&err.to_string(), &creds));
+                    CacheSyncJobOutcome::Pull(res)
+                }));
+            }
+        }
+        let mut artifact_due: Option<tokio::time::Instant> = None;
+        let mut artifact_refresh: Option<
+            tokio::task::JoinHandle<anyhow::Result<Option<devmap_query::ConsumerArtifactOutcome>>>,
+        > = None;
+        let mut artifact_token: Option<Arc<std::sync::atomic::AtomicBool>> = None;
         // An untouched activity record means no consumer ever spoke to this
         // daemon — idle time runs from loop start, not from zero. That is the
         // orphan case: spawned, used once, client died, nothing left to ask.
@@ -3223,6 +3619,87 @@ impl Daemon {
                         ),
                         Err(error) => warn!(
                             "post-drain freshness verification task failed: {error}"
+                        ),
+                    }
+                }
+                _ = state.cache_sync.notified(), if cache_sync_task.is_none() => {
+                    if state.cache_sync.take_pull_request() {
+                        if let Some(creds) = state.cache_sync.credentials() {
+                            state.cache_sync.begin_pull();
+                            let runner = Arc::clone(&self.cache_sync_runner);
+                            let root = self.root.clone();
+                            cache_sync_task = Some(tokio::task::spawn_blocking(move || {
+                                let res = runner.run_pull(&root, &creds).map_err(|err| {
+                                    crate::cache_sync::scrub_secrets(&err.to_string(), &creds)
+                                });
+                                CacheSyncJobOutcome::Pull(res)
+                            }));
+                        }
+                    }
+                }
+                joined = async {
+                    match cache_sync_task.as_mut() {
+                        Some(task) => task.await,
+                        None => std::future::pending().await,
+                    }
+                }, if cache_sync_task.is_some() => {
+                    cache_sync_task = None;
+                    match joined {
+                        Ok(CacheSyncJobOutcome::Pull(outcome)) => {
+                            if let Err(ref err) = outcome {
+                                warn!("background devmap cache pull failed: {err}");
+                            }
+                            state.cache_sync.finish_pull(outcome);
+                        }
+                        Ok(CacheSyncJobOutcome::Push { generation, result }) => {
+                            if let Err(ref err) = result {
+                                warn!("background devmap cache push failed: {err}");
+                            }
+                            state.cache_sync.finish_push(generation, result);
+                        }
+                        Err(error) => {
+                            warn!("background devmap cache sync task failed: {error}");
+                            state.cache_sync.finish_pull(Err(format!("cache sync task failed: {error}")));
+                        }
+                    }
+                }
+                joined = async {
+                    match artifact_refresh.as_mut() {
+                        Some(refresh) => refresh.await,
+                        None => std::future::pending().await,
+                    }
+                }, if artifact_refresh.is_some() => {
+                    artifact_refresh = None;
+                    let drain_cancelled = artifact_token.take().is_some_and(|token| {
+                        token.load(std::sync::atomic::Ordering::SeqCst)
+                    });
+                    match joined {
+                        Ok(Ok(Some(outcome))) => {
+                            if !outcome.artifacts_unchanged {
+                                tracing::debug!(
+                                    "post-drain artifact refresh wrote generation #{} ({})",
+                                    outcome.generation_id,
+                                    outcome.output.display()
+                                );
+                            }
+                        }
+                        Ok(Ok(None)) => {}
+                        Ok(Err(_))
+                            if self.walk_cancel.load(std::sync::atomic::Ordering::SeqCst)
+                                || self.build_cancel.is_cancelled() => {}
+                        Ok(Err(ref error))
+                            if drain_cancelled
+                                && error.is::<devmap_query::ArtifactWriteCancelled>() =>
+                        {
+                            artifact_due.get_or_insert(
+                                tokio::time::Instant::now() + self.freshness_settle,
+                            );
+                        }
+                        Ok(Err(error)) => warn!(
+                            "post-drain artifact refresh failed; store remains current: {error}"
+                        ),
+                        Err(error) => warn!(
+                            "post-drain artifact refresh task failed: {error}"
                         ),
                     }
                 }
@@ -3322,7 +3799,7 @@ impl Daemon {
                             ),
                         }
                     }
-                    if should_retire_for_new_binary(started_as, executable_identity()) {
+                    if should_retire_for_new_binary(&started_as, &executable_identity()) {
                         info!(
                             "devmap binary changed on disk since this daemon started; \
                              retiring so the next client gets the current kernel \
@@ -3358,6 +3835,59 @@ impl Daemon {
                             }
                         }
                     }
+                    if cache_sync_task.is_none() {
+                        if state.cache_sync.take_pull_request() {
+                            if let Some(creds) = state.cache_sync.credentials() {
+                                state.cache_sync.begin_pull();
+                                let runner = Arc::clone(&self.cache_sync_runner);
+                                let root = self.root.clone();
+                                cache_sync_task = Some(tokio::task::spawn_blocking(move || {
+                                    let res = runner.run_pull(&root, &creds).map_err(|err| {
+                                        crate::cache_sync::scrub_secrets(&err.to_string(), &creds)
+                                    });
+                                    CacheSyncJobOutcome::Pull(res)
+                                }));
+                            }
+                        } else if let Some(due) = cache_push_due {
+                            let now = tokio::time::Instant::now();
+                            if now >= due {
+                                if self.freshness_walk_blocked() {
+                                    cache_push_due = Some(now + self.cache_push_debounce);
+                                } else {
+                                    cache_push_due = None;
+                                    if let Some(creds) = state.cache_sync.credentials() {
+                                        let latest_gen = self
+                                            .store
+                                            .status("daemon")
+                                            .ok()
+                                            .and_then(|s| s.latest_generation);
+                                        if latest_gen.is_some()
+                                            && latest_gen != state.cache_sync.last_synced_generation()
+                                        {
+                                            state.cache_sync.begin_push();
+                                            let runner = Arc::clone(&self.cache_sync_runner);
+                                            let root = self.root.clone();
+                                            cache_sync_task =
+                                                Some(tokio::task::spawn_blocking(move || {
+                                                    let res = runner
+                                                        .run_push(&root, &creds)
+                                                        .map_err(|err| {
+                                                            crate::cache_sync::scrub_secrets(
+                                                                &err.to_string(),
+                                                                &creds,
+                                                            )
+                                                        });
+                                                    CacheSyncJobOutcome::Push {
+                                                        generation: latest_gen,
+                                                        result: res,
+                                                    }
+                                                }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if verdict_walk.is_none() {
                         if let Some(due) = verdict_due {
                             let now = tokio::time::Instant::now();
@@ -3379,6 +3909,24 @@ impl Daemon {
                             }
                         }
                     }
+                    if artifact_refresh.is_none() {
+                        if let Some(due) = artifact_due {
+                            let now = tokio::time::Instant::now();
+                            if now >= due {
+                                if self.freshness_walk_blocked() {
+                                    artifact_due = Some(now + self.freshness_settle);
+                                } else {
+                                    artifact_due = None;
+                                    let worker = self.clone();
+                                    let token = self.begin_artifact_token();
+                                    artifact_token = Some(Arc::clone(&token));
+                                    artifact_refresh = Some(tokio::task::spawn_blocking(move || {
+                                        worker.refresh_artifacts_with(&token)
+                                    }));
+                                }
+                            }
+                        }
+                    }
                     if tokio::time::Instant::now() < next_attempt {
                         continue;
                     }
@@ -3388,6 +3936,9 @@ impl Daemon {
                     // (empty queue) changes nothing and leaves it be.
                     if verdict_walk.is_some() && self.freshness_walk_blocked() {
                         self.cancel_walk_for_drain();
+                    }
+                    if artifact_refresh.is_some() && self.freshness_walk_blocked() {
+                        self.cancel_artifact_for_drain();
                     }
                     let written_before = self.written_bytes();
                     let drain_started = std::time::Instant::now();
@@ -3508,8 +4059,11 @@ impl Daemon {
                             // already running describes the tree before this
                             // drain; it was cancelled when the drain began, and
                             // this arms the next one.
-                            verdict_due =
-                                Some(tokio::time::Instant::now() + self.freshness_settle);
+                            let settle_at = tokio::time::Instant::now() + self.freshness_settle;
+                            verdict_due = Some(settle_at);
+                            artifact_due = Some(settle_at);
+                            cache_push_due =
+                                Some(tokio::time::Instant::now() + self.cache_push_debounce);
                         }
                         Err(err) => {
                             // A failed drain is the loudest symptom of a
@@ -3542,6 +4096,7 @@ impl Daemon {
         // blocking thread to return at the next directory entry.
         self.stop_walks();
         drop(verdict_walk);
+        drop(artifact_refresh);
 
         match exit {
             // The IPC future has already completed, so `UnixIpcServer::drop`
@@ -8108,7 +8663,7 @@ mod tests {
                 &daemon.store,
                 crate::protocol::IpcRequest {
                     version: crate::protocol::PROTOCOL_VERSION,
-                    command: crate::protocol::IpcCommand::Status,
+                    command: crate::protocol::IpcCommand::Status { summary: false },
                 },
                 &devmap_query::Cancel::new(),
                 unapplied,
@@ -8204,7 +8759,7 @@ mod tests {
             store,
             crate::protocol::IpcRequest {
                 version: crate::protocol::PROTOCOL_VERSION,
-                command: crate::protocol::IpcCommand::Status,
+                command: crate::protocol::IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             unapplied,
@@ -9093,6 +9648,188 @@ mod tests {
         assert_eq!(
             wal_before, wal_after,
             "idle run_loop ticks must not write to the WAL"
+        );
+    }
+
+    #[cfg(unix)]
+    async fn artifact_fixture(
+        tag: &str,
+        settle: Duration,
+    ) -> (
+        Daemon,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+        std::path::PathBuf,
+    ) {
+        let root = short_unix_fixture_dir(tag).canonicalize().unwrap();
+        fs::write(root.join("a.py"), "def a():\n    return 0\n").unwrap();
+        fs::create_dir_all(root.join(".devmap")).unwrap();
+        let db_path = root.join(".devmap").join("index.db");
+        let mut daemon = Daemon::new(Store::open(&db_path).unwrap(), root.clone())
+            .with_ipc_path(root.join(format!("{tag}.sock")))
+            .with_idle_poll(Duration::from_millis(20))
+            .with_max_idle(None)
+            .with_freshness_settle(settle);
+        daemon.write_meter = Some(Arc::new(|| Some(0)));
+        let watching = daemon.clone();
+        let mut task = tokio::spawn(async move { daemon.run_loop().await });
+        serving_or_dead(&watching, &mut task).await;
+        (watching, task, root)
+    }
+
+    /// Editing a tracked file while the daemon runs commits a new SQLite
+    /// generation and refreshes `repo_map.json` + `<db>.artifacts.json` after
+    /// the settle window, without creating absent `AGENTS.md`, `CLAUDE.md`, or
+    /// `code_graph.json` files. `IpcCommand::Status` then reports
+    /// `artifacts.current == true` and `lag_generations == 0`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settled_drain_refreshes_repo_map_and_stamp_and_reports_current_status() {
+        let (daemon, task, root) =
+            artifact_fixture("artifact-settle", Duration::from_millis(80)).await;
+        let store = Arc::clone(&daemon.store);
+        wait_for_drained_generation(&store).await;
+
+        let map_path = devmap_extract::paths::repo_map_path(&root);
+        let graph_path = devmap_extract::paths::code_graph_path(&root);
+        let db_path = store.path().expect("disk store path").to_path_buf();
+        let stamp_path = devmap_query::artifact_stamp_path(&db_path);
+
+        // Wait for the settled artifact refresh to write repo_map.json and stamp.
+        let settled = tokio::time::timeout(Duration::from_secs(15), async {
+            while !map_path.is_file() || !stamp_path.is_file() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            settled.is_ok(),
+            "settled artifact refresh never wrote repo_map.json"
+        );
+        assert!(
+            !graph_path.exists(),
+            "daemon refresh must not create absent code_graph.json"
+        );
+        assert!(
+            !root.join("AGENTS.md").exists() && !root.join("CLAUDE.md").exists(),
+            "daemon refresh must not create absent AGENTS.md or CLAUDE.md"
+        );
+
+        let gen1 = store.latest_generation_id().unwrap().expect("gen1");
+        let status = crate::protocol::dispatch_with_stacked(
+            &store,
+            None,
+            crate::protocol::IpcRequest {
+                version: crate::protocol::PROTOCOL_VERSION,
+                command: crate::protocol::IpcCommand::Status { summary: false },
+            },
+            &devmap_query::Cancel::new(),
+            &crate::protocol::UnappliedEdits::default(),
+        )
+        .expect("status");
+        assert_eq!(
+            status["artifacts"]["current"],
+            serde_json::json!(true),
+            "{status}"
+        );
+        assert_eq!(
+            status["artifacts"]["lag_generations"],
+            serde_json::json!(0),
+            "{status}"
+        );
+        assert_eq!(
+            status["artifacts"]["store_generation"],
+            serde_json::json!(gen1),
+            "{status}"
+        );
+
+        // Now edit a file and verify the settled refresh updates repo_map.json
+        // and the stamp to the new generation.
+        fs::write(root.join("b.py"), "def settled_gen2():\n    return 2\n").unwrap();
+        store
+            .enqueue_pending_paths(&[root.join("b.py").display().to_string()])
+            .unwrap();
+        let gen2_settled = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Some(stamp) = devmap_query::ArtifactStamp::read(&stamp_path) {
+                    let cur = devmap_query::ArtifactCurrency::of(
+                        Some(&stamp),
+                        store.latest_generation_id().ok().flatten(),
+                    );
+                    if cur.current && cur.store_generation.is_some_and(|g| g > u64::from(gen1)) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        assert!(gen2_settled.is_ok(), "second edit did not settle artifacts");
+        let map_text = fs::read_to_string(&map_path).unwrap();
+        assert!(
+            map_text.contains("b.py"),
+            "refreshed repo_map.json did not include edited b.py"
+        );
+
+        daemon.request_shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(15), task).await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Burst edits coalesce into a single settled artifact refresh without
+    /// failing drains, and the final on-disk `repo_map.json` + stamp match the
+    /// latest committed generation.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn burst_edits_coalesce_artifact_refreshes_and_converge() {
+        let (daemon, task, root) =
+            artifact_fixture("artifact-burst", Duration::from_millis(250)).await;
+        let store = Arc::clone(&daemon.store);
+        wait_for_drained_generation(&store).await;
+
+        let db_path = store.path().expect("disk store path").to_path_buf();
+        let stamp_path = devmap_query::artifact_stamp_path(&db_path);
+
+        // Fire 4 edits faster than the 250ms settle window.
+        for i in 1..=4 {
+            let file = root.join(format!("burst_{i}.py"));
+            fs::write(&file, format!("def burst_{i}():\n    return {i}\n")).unwrap();
+            store
+                .enqueue_pending_paths(&[file.display().to_string()])
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+
+        let converged = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let pending_empty = store.get_pending_paths().is_ok_and(|p| p.is_empty());
+                if pending_empty {
+                    if let Some(stamp) = devmap_query::ArtifactStamp::read(&stamp_path) {
+                        let cur = devmap_query::ArtifactCurrency::of(
+                            Some(&stamp),
+                            store.latest_generation_id().ok().flatten(),
+                        );
+                        let map_ok =
+                            fs::read_to_string(devmap_extract::paths::repo_map_path(&root))
+                                .is_ok_and(|t| t.contains("burst_4.py"));
+                        if cur.current && map_ok {
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+
+        let refreshes = daemon.artifact_refreshes();
+        daemon.request_shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(15), task).await;
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(converged.is_ok(), "burst edits did not converge artifacts");
+        assert!(
+            (1..=3).contains(&refreshes),
+            "burst edits should coalesce artifact refreshes rather than run once per edit (ran {refreshes})"
         );
     }
 }

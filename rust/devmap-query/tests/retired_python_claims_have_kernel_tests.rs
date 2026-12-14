@@ -255,7 +255,10 @@ fn a_function_named_only_in_comments_and_strings_stays_dead() {
         ),
         (
             "py/app.py",
-            "def orphan_py():\n    return 1\n\ndef api():\n    # orphan_py()\n    return orphan_py()\n",
+            // `api` runs as the script's entry: under iterative dead peeling
+            // (#300) a caller that is itself uncalled would not keep
+            // `orphan_py` live, and the control would not isolate the call.
+            "def orphan_py():\n    return 1\n\ndef api():\n    # orphan_py()\n    return orphan_py()\n\n\nif __name__ == \"__main__\":\n    api()\n",
         ),
         (
             "js/app.js",

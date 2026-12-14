@@ -25,6 +25,7 @@ pub(super) struct FileIndexJournal {
     // Pass 1 inverted-table keys
     pub(super) symbol_index_keys: BTreeSet<String>,
     pub(super) type_methods_keys: BTreeSet<(LangFamily, String, String)>,
+    pub(super) type_fields_keys: BTreeSet<(LangFamily, String, String)>,
     pub(super) selector_keys: BTreeSet<String>,
     pub(super) entry_name_keys: BTreeSet<String>,
     pub(super) rust_blanket_keys: BTreeSet<String>,
@@ -37,7 +38,7 @@ pub(super) struct FileIndexJournal {
     pub(super) decl_loss_go_dir: Option<String>,
     pub(super) swift_modules: Vec<String>,
     pub(super) swift_module_sym_keys: BTreeSet<(String, String)>,
-    pub(super) swift_type_aliases: BTreeSet<String>,
+    pub(super) swift_type_alias_keys: BTreeSet<String>,
     pub(super) swift_type_header_mentions: BTreeSet<(String, String)>,
     pub(super) jvm_pkg_sym_keys: BTreeSet<(String, String)>,
     pub(super) pass1_uppercase_locals: BTreeSet<String>,
@@ -46,6 +47,7 @@ pub(super) struct FileIndexJournal {
     pub(super) declared_symbol_names: BTreeSet<String>,
     // Pass 2 inverted-table keys
     pub(super) supertype_edges: BTreeSet<(LangFamily, String, String)>,
+    pub(super) ruby_mixin_edges: BTreeSet<(String, String)>,
     pub(super) rust_aliased_names: BTreeSet<String>,
     pub(super) inert_values: BTreeSet<String>,
     pub(super) pass2_uppercase_locals: BTreeSet<String>,
@@ -58,6 +60,7 @@ impl Default for FileIndexJournal {
             family: LangFamily::Generic,
             symbol_index_keys: BTreeSet::new(),
             type_methods_keys: BTreeSet::new(),
+            type_fields_keys: BTreeSet::new(),
             selector_keys: BTreeSet::new(),
             entry_name_keys: BTreeSet::new(),
             rust_blanket_keys: BTreeSet::new(),
@@ -70,7 +73,7 @@ impl Default for FileIndexJournal {
             decl_loss_go_dir: None,
             swift_modules: Vec::new(),
             swift_module_sym_keys: BTreeSet::new(),
-            swift_type_aliases: BTreeSet::new(),
+            swift_type_alias_keys: BTreeSet::new(),
             swift_type_header_mentions: BTreeSet::new(),
             jvm_pkg_sym_keys: BTreeSet::new(),
             pass1_uppercase_locals: BTreeSet::new(),
@@ -78,6 +81,7 @@ impl Default for FileIndexJournal {
             declared_type_names: BTreeSet::new(),
             declared_symbol_names: BTreeSet::new(),
             supertype_edges: BTreeSet::new(),
+            ruby_mixin_edges: BTreeSet::new(),
             rust_aliased_names: BTreeSet::new(),
             inert_values: BTreeSet::new(),
             pass2_uppercase_locals: BTreeSet::new(),
@@ -93,8 +97,10 @@ pub(super) struct IncrementalIndexState {
     pub(super) path_depth_counts: BTreeMap<usize, usize>,
     pub(super) rust_deref_by_owner: BTreeMap<String, BTreeMap<String, String>>,
     pub(super) supertype_counts: BTreeMap<(LangFamily, String, String), usize>,
+    pub(super) ruby_mixin_counts: BTreeMap<(String, String), usize>,
     pub(super) rust_aliased_name_counts: BTreeMap<String, usize>,
-    pub(super) swift_type_alias_counts: BTreeMap<String, usize>,
+    pub(super) swift_type_aliases_by_name:
+        BTreeMap<String, BTreeMap<String, Vec<devmap_extract::model::SwiftTypeAlias>>>,
     pub(super) swift_type_header_counts: BTreeMap<(String, String), usize>,
     pub(super) go_member_veto_counts: BTreeMap<(String, String, String), usize>,
     pub(super) go_unvouched_dir_counts: BTreeMap<String, usize>,
@@ -113,8 +119,9 @@ impl IncrementalIndexState {
         self.path_depth_counts.clear();
         self.rust_deref_by_owner.clear();
         self.supertype_counts.clear();
+        self.ruby_mixin_counts.clear();
         self.rust_aliased_name_counts.clear();
-        self.swift_type_alias_counts.clear();
+        self.swift_type_aliases_by_name.clear();
         self.swift_type_header_counts.clear();
         self.go_member_veto_counts.clear();
         self.go_unvouched_dir_counts.clear();
@@ -132,65 +139,79 @@ pub(super) struct Pass2CorpusCtx {
     pub(super) jvm_package_dirs: BTreeSet<String>,
 }
 
-/// Remove every entry whose first tuple element equals `file` from a `BTreeMap<(String, K2), V>`.
-fn remove_file_pair_map<K2: Ord + Clone, V>(map: &mut BTreeMap<(String, K2), V>, file: &str) {
-    let keys: Vec<(String, K2)> = map.keys().filter(|(f, _)| f == file).cloned().collect();
+/// Remove every entry whose first tuple element equals `file` from a `TrackedMap<(String, K2), V>`.
+fn remove_file_pair_map<K2: Ord + Clone, V>(map: &mut TrackedMap<(String, K2), V>, file: &str) {
+    let inner = map.as_mut_untracked();
+    let keys: Vec<(String, K2)> = inner.keys().filter(|(f, _)| f == file).cloned().collect();
     for key in keys {
-        map.remove(&key);
+        inner.remove(&key);
     }
 }
 
-/// Remove every entry whose first tuple element equals `file` from a `BTreeSet<(String, K2)>`.
-fn remove_file_pair_set<K2: Ord + Clone>(set: &mut BTreeSet<(String, K2)>, file: &str) {
-    let keys: Vec<(String, K2)> = set.iter().filter(|(f, _)| f == file).cloned().collect();
+/// Remove every entry whose first tuple element equals `file` from a `TrackedSet<(String, K2)>`.
+fn remove_file_pair_set<K2: Ord + Clone>(set: &mut TrackedSet<(String, K2)>, file: &str) {
+    let inner = set.as_mut_untracked();
+    let keys: Vec<(String, K2)> = inner.iter().filter(|(f, _)| f == file).cloned().collect();
     for key in keys {
-        set.remove(&key);
+        inner.remove(&key);
     }
 }
 
-/// Remove every entry whose first tuple element equals `file` from a `BTreeMap<(String, K2, K3), V>`.
+/// Remove every entry whose first tuple element equals `file` from a `TrackedMap<(String, K2, K3), V>`.
 fn remove_file_triple_map<K2: Ord + Clone, K3: Ord + Clone, V>(
-    map: &mut BTreeMap<(String, K2, K3), V>,
+    map: &mut TrackedMap<(String, K2, K3), V>,
     file: &str,
 ) {
-    let keys: Vec<(String, K2, K3)> = map.keys().filter(|(f, _, _)| f == file).cloned().collect();
+    let inner = map.as_mut_untracked();
+    let keys: Vec<(String, K2, K3)> = inner
+        .keys()
+        .filter(|(f, _, _)| f == file)
+        .cloned()
+        .collect();
     for key in keys {
-        map.remove(&key);
+        inner.remove(&key);
     }
 }
 
-/// Remove every entry whose first tuple element equals `file` from a `BTreeSet<(String, K2, K3)>`.
+/// Remove every entry whose first tuple element equals `file` from a `TrackedSet<(String, K2, K3)>`.
 fn remove_file_triple_set<K2: Ord + Clone, K3: Ord + Clone>(
-    set: &mut BTreeSet<(String, K2, K3)>,
+    set: &mut TrackedSet<(String, K2, K3)>,
     file: &str,
 ) {
-    let keys: Vec<(String, K2, K3)> = set.iter().filter(|(f, _, _)| f == file).cloned().collect();
+    let inner = set.as_mut_untracked();
+    let keys: Vec<(String, K2, K3)> = inner
+        .iter()
+        .filter(|(f, _, _)| f == file)
+        .cloned()
+        .collect();
     for key in keys {
-        set.remove(&key);
+        inner.remove(&key);
     }
 }
 
 /// Remove every key starting with `prefix` (where `prefix` ends with `':'`) in O(log N + k).
-fn remove_colon_prefix_map<V>(map: &mut BTreeMap<String, V>, prefix_without_colon: &str) {
+fn remove_colon_prefix_map<V>(map: &mut TrackedMap<String, V>, prefix_without_colon: &str) {
+    let inner = map.as_mut_untracked();
     let start = format!("{prefix_without_colon}:");
     let end = format!("{prefix_without_colon};");
-    let keys: Vec<String> = map.range(start..end).map(|(k, _)| k.clone()).collect();
+    let keys: Vec<String> = inner.range(start..end).map(|(k, _)| k.clone()).collect();
     for key in keys {
-        map.remove(&key);
+        inner.remove(&key);
     }
 }
 
 /// Remove every key starting with `prefix` (where `prefix` ends with `':'`) in O(log N + k).
-fn remove_colon_prefix_set(set: &mut BTreeSet<String>, prefix_without_colon: &str) {
+fn remove_colon_prefix_set(set: &mut TrackedSet<String>, prefix_without_colon: &str) {
+    let inner = set.as_mut_untracked();
     let start = format!("{prefix_without_colon}:");
     let end = format!("{prefix_without_colon};");
-    let keys: Vec<String> = set.range(start..end).cloned().collect();
+    let keys: Vec<String> = inner.range(start..end).cloned().collect();
     for key in keys {
-        set.remove(&key);
+        inner.remove(&key);
     }
 }
 
-fn dec_refcount<K: Ord + Clone>(counts: &mut BTreeMap<K, usize>, set: &mut BTreeSet<K>, key: &K) {
+fn dec_refcount<K: Ord + Clone>(counts: &mut BTreeMap<K, usize>, set: &mut TrackedSet<K>, key: &K) {
     if let Some(count) = counts.get_mut(key) {
         *count = count.saturating_sub(1);
         if *count == 0 {
@@ -202,7 +223,7 @@ fn dec_refcount<K: Ord + Clone>(counts: &mut BTreeMap<K, usize>, set: &mut BTree
 
 pub(super) fn inc_refcount<K: Ord + Clone>(
     counts: &mut BTreeMap<K, usize>,
-    set: &mut BTreeSet<K>,
+    set: &mut TrackedSet<K>,
     key: K,
 ) {
     let count = counts.entry(key.clone()).or_insert(0);
@@ -223,8 +244,8 @@ impl Resolver {
         // Depth tracking for `max_indexed_path_depth`.
         let depth = file_path.split('/').count();
         *self.incremental.path_depth_counts.entry(depth).or_insert(0) += 1;
-        if depth > self.max_indexed_path_depth {
-            self.max_indexed_path_depth = depth;
+        if depth > *self.max_indexed_path_depth.get() {
+            self.max_indexed_path_depth.set(depth);
         }
         // Basename tracking for `unique_basename`.
         let basename = file_path
@@ -272,13 +293,14 @@ impl Resolver {
                 self.incremental.path_depth_counts.remove(&depth);
             }
         }
-        self.max_indexed_path_depth = self
-            .incremental
-            .path_depth_counts
-            .keys()
-            .next_back()
-            .copied()
-            .unwrap_or(0);
+        self.max_indexed_path_depth.set(
+            self.incremental
+                .path_depth_counts
+                .keys()
+                .next_back()
+                .copied()
+                .unwrap_or(0),
+        );
 
         let basename = file_path
             .rsplit('/')
@@ -338,17 +360,28 @@ impl Resolver {
         self.local_module_roots.remove(file_path);
         self.python_import_binds.remove(file_path);
         self.python_dynamic_all.remove(file_path);
+        self.py_facts_extracted.remove(file_path);
 
         remove_file_pair_map(&mut self.python_bases, file_path);
         remove_file_pair_set(&mut self.python_decorated, file_path);
         remove_file_pair_map(&mut self.python_class_enclosers, file_path);
         remove_file_pair_map(&mut self.python_scoped_import_bindings, file_path);
         remove_file_pair_set(&mut self.python_ambiguous_scoped_imports, file_path);
+        remove_file_triple_set(&mut self.py_local_rebindings, file_path);
+        remove_file_triple_set(&mut self.py_multi_bound_locals, file_path);
+        remove_file_triple_set(&mut self.py_callable_params, file_path);
+        remove_file_triple_map(&mut self.py_attr_assigns, file_path);
+        remove_file_triple_map(&mut self.py_tuple_unpacks, file_path);
+        remove_file_pair_map(&mut self.py_return_shapes, file_path);
+        remove_file_pair_map(&mut self.py_fixtures, file_path);
+        remove_file_pair_set(&mut self.py_fixture_functions, file_path);
+        remove_file_pair_map(&mut self.py_parametrized_params, file_path);
         remove_file_pair_map(&mut self.value_imports, file_path);
         remove_file_pair_map(&mut self.module_value_types, file_path);
         remove_file_pair_map(&mut self.module_value_members, file_path);
         remove_file_pair_map(&mut self.module_value_factories, file_path);
         remove_file_triple_map(&mut self.rust_import_targets, file_path);
+        remove_file_triple_map(&mut self.kotlin_binding_type_args, file_path);
 
         remove_colon_prefix_map(&mut self.receiver_types, file_path);
         remove_colon_prefix_map(&mut self.scoped_receiver_types, file_path);
@@ -381,6 +414,21 @@ impl Resolver {
                             set.remove(&subtype);
                             if set.is_empty() {
                                 self.subtypes.remove(&(family, supertype));
+                            }
+                        }
+                    }
+                }
+            }
+            for edge in std::mem::take(&mut journal.ruby_mixin_edges) {
+                if let Some(count) = self.incremental.ruby_mixin_counts.get_mut(&edge) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        self.incremental.ruby_mixin_counts.remove(&edge);
+                        let (supertype, subtype) = edge;
+                        if let Some(set) = self.ruby_mixin_includers.get_mut(&supertype) {
+                            set.remove(&subtype);
+                            if set.is_empty() {
+                                self.ruby_mixin_includers.remove(&supertype);
                             }
                         }
                     }
@@ -448,6 +496,7 @@ impl Resolver {
         remove_file_pair_set(&mut self.rust_cfg_bodies, file_path);
         remove_file_triple_map(&mut self.rust_method_impls, file_path);
         remove_file_triple_map(&mut self.swift_unassigned_type_mentions, file_path);
+        remove_file_pair_map(&mut self.kotlin_fn_facts, file_path);
 
         // Inverted Pass 1 tables
         for key in &journal.symbol_index_keys {
@@ -472,6 +521,14 @@ impl Resolver {
                 hits.retain(|(f, _)| f != file_path);
                 if hits.is_empty() {
                     self.type_methods.remove(key);
+                }
+            }
+        }
+        for key in &journal.type_fields_keys {
+            if let Some(hits) = self.type_fields.get_mut(key) {
+                hits.retain(|(f, _)| f != file_path);
+                if hits.is_empty() {
+                    self.type_fields.remove(key);
                 }
             }
         }
@@ -574,12 +631,23 @@ impl Resolver {
                 }
             }
         }
-        for alias in &journal.swift_type_aliases {
-            dec_refcount(
-                &mut self.incremental.swift_type_alias_counts,
-                &mut self.swift_type_aliases,
-                alias,
-            );
+        for alias_name in &journal.swift_type_alias_keys {
+            if let Some(by_file) = self
+                .incremental
+                .swift_type_aliases_by_name
+                .get_mut(alias_name)
+            {
+                by_file.remove(file_path);
+                if by_file.is_empty() {
+                    self.incremental
+                        .swift_type_aliases_by_name
+                        .remove(alias_name);
+                    self.swift_type_aliases.remove(alias_name);
+                } else {
+                    let rebuilt: Vec<_> = by_file.values().flatten().cloned().collect();
+                    self.swift_type_aliases.insert(alias_name.clone(), rebuilt);
+                }
+            }
         }
         for mention in &journal.swift_type_header_mentions {
             dec_refcount(
@@ -716,11 +784,13 @@ impl Resolver {
         // Step 2: Run Pass 1 only on changed files.
         let mut touched_symbol_keys: BTreeSet<String> = BTreeSet::new();
         let mut touched_type_method_keys: BTreeSet<(LangFamily, String, String)> = BTreeSet::new();
+        let mut touched_type_field_keys: BTreeSet<(LangFamily, String, String)> = BTreeSet::new();
         let mut touched_selector_keys: BTreeSet<String> = BTreeSet::new();
         let mut touched_rust_blanket_keys: BTreeSet<String> = BTreeSet::new();
         let mut touched_go_pkg_sym_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
         let mut touched_go_pkg_method_keys: BTreeSet<(String, String, String)> = BTreeSet::new();
         let mut touched_swift_mod_sym_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut touched_swift_alias_keys: BTreeSet<String> = BTreeSet::new();
         let mut new_type_names: BTreeSet<String> = BTreeSet::new();
         let mut new_swift_modules: BTreeSet<String> = BTreeSet::new();
         let mut symbols_changed = file_set_changed;
@@ -732,11 +802,13 @@ impl Resolver {
             if let Some(journal) = self.incremental.file_journals.get(&ext.file_path) {
                 touched_symbol_keys.extend(journal.symbol_index_keys.iter().cloned());
                 touched_type_method_keys.extend(journal.type_methods_keys.iter().cloned());
+                touched_type_field_keys.extend(journal.type_fields_keys.iter().cloned());
                 touched_selector_keys.extend(journal.selector_keys.iter().cloned());
                 touched_rust_blanket_keys.extend(journal.rust_blanket_keys.iter().cloned());
                 touched_go_pkg_sym_keys.extend(journal.go_pkg_sym_keys.iter().cloned());
                 touched_go_pkg_method_keys.extend(journal.go_pkg_method_keys.iter().cloned());
                 touched_swift_mod_sym_keys.extend(journal.swift_module_sym_keys.iter().cloned());
+                touched_swift_alias_keys.extend(journal.swift_type_alias_keys.iter().cloned());
                 new_type_names.extend(journal.declared_type_names.iter().cloned());
                 new_swift_modules.extend(journal.swift_modules.iter().cloned());
                 if old_symbol_names_by_file.get(&ext.file_path)
@@ -769,6 +841,11 @@ impl Resolver {
                 hits.sort_by(|a, b| a.0.cmp(&b.0));
             }
         }
+        for key in &touched_type_field_keys {
+            if let Some(hits) = self.type_fields.get_mut(key) {
+                hits.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+        }
         for key in &touched_selector_keys {
             if let Some(hits) = self.selector_symbols.get_mut(key) {
                 hits.sort_by(|a, b| a.file.cmp(&b.file));
@@ -792,6 +869,12 @@ impl Resolver {
         for key in &touched_swift_mod_sym_keys {
             if let Some(hits) = self.swift_module_symbols.get_mut(key) {
                 hits.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+        }
+        for alias_name in &touched_swift_alias_keys {
+            if let Some(by_file) = self.incremental.swift_type_aliases_by_name.get(alias_name) {
+                let rebuilt: Vec<_> = by_file.values().flatten().cloned().collect();
+                self.swift_type_aliases.insert(alias_name.clone(), rebuilt);
             }
         }
 
@@ -820,6 +903,10 @@ impl Resolver {
             self.csharp_index.clear();
             self.index_csharp_extractions(all_extractions);
         }
+        if touched_languages.contains("php") {
+            self.php_index.clear();
+            self.index_php_extractions(all_extractions);
+        }
 
         // Step 4: Intermediate cross-file tables (only when affected).
         let mut reexports_recomputed = false;
@@ -839,14 +926,16 @@ impl Resolver {
             // Recompute reexport chains when exports, file set, or symbols changed.
             let (chains, public_cutoff, glob_collisions) =
                 self.compute_reexport_chains(all_extractions);
-            self.reexport_chains = chains;
-            self.rust_glob_collisions = glob_collisions;
+            self.reexport_chains.replace(chains);
+            self.rust_glob_collisions.replace(glob_collisions);
             self.demote_restricted_rust_chains();
             let restricted = self.compute_rust_restricted_reexports(all_extractions);
-            self.rust_restricted_reexports = restricted.hops;
-            self.rust_restricted_module_globs = restricted.module_globs;
-            self.rust_glob_collisions = restricted.collisions;
-            self.reexport_glob_cutoff = Self::merge_glob_cutoffs(public_cutoff, restricted.cutoff);
+            self.rust_restricted_reexports.replace(restricted.hops);
+            self.rust_restricted_module_globs
+                .replace(restricted.module_globs);
+            self.rust_glob_collisions.replace(restricted.collisions);
+            self.reexport_glob_cutoff
+                .set(Self::merge_glob_cutoffs(public_cutoff, restricted.cutoff));
             reexports_recomputed = true;
         }
 
@@ -914,6 +1003,14 @@ impl Resolver {
                 self.index_file_pass2(ext, &ctx);
             }
         }
+        if touched_families.contains(&LangFamily::Swift) {
+            for ext in all_extractions {
+                if LangFamily::from_lang(&ext.language) == LangFamily::Swift {
+                    self.index_swift_static_property_initializers(ext);
+                }
+            }
+        }
+        self.refresh_bucket_fingerprints();
 
         PatchReport {
             pass2_reindexed: pass2_targets,
@@ -943,7 +1040,7 @@ mod tests {
             fresh.selector_symbols.keys().collect::<Vec<_>>(),
             "{context}: selector_symbols keys"
         );
-        for (k, v) in &fresh.selector_symbols {
+        for (k, v) in fresh.selector_symbols.as_untracked() {
             let pv = patched.selector_symbols.get(k).unwrap();
             let p_pairs: Vec<(&str, bool)> = pv
                 .iter()
@@ -979,6 +1076,10 @@ mod tests {
         assert_eq!(
             patched.rust_crate_roots, fresh.rust_crate_roots,
             "{context}: rust_crate_roots"
+        );
+        assert_eq!(
+            patched.rust_crate_dep_roots, fresh.rust_crate_dep_roots,
+            "{context}: rust_crate_dep_roots"
         );
         assert_eq!(
             patched.rust_declared_roots, fresh.rust_declared_roots,
@@ -1057,10 +1158,18 @@ mod tests {
             "{context}: type_methods"
         );
         assert_eq!(
+            patched.type_fields, fresh.type_fields,
+            "{context}: type_fields"
+        );
+        assert_eq!(
             patched.supertypes, fresh.supertypes,
             "{context}: supertypes"
         );
         assert_eq!(patched.subtypes, fresh.subtypes, "{context}: subtypes");
+        assert_eq!(
+            patched.ruby_mixin_includers, fresh.ruby_mixin_includers,
+            "{context}: ruby_mixin_includers"
+        );
         assert_eq!(
             patched.python_bases, fresh.python_bases,
             "{context}: python_bases"
@@ -1200,6 +1309,58 @@ mod tests {
         assert_eq!(
             patched.swift_type_aliases, fresh.swift_type_aliases,
             "{context}: swift_type_aliases"
+        );
+        assert_eq!(
+            patched.kotlin_fn_facts, fresh.kotlin_fn_facts,
+            "{context}: kotlin_fn_facts"
+        );
+        assert_eq!(
+            patched.kotlin_binding_type_args, fresh.kotlin_binding_type_args,
+            "{context}: kotlin_binding_type_args"
+        );
+        assert_eq!(
+            patched.py_facts_extracted, fresh.py_facts_extracted,
+            "{context}: py_facts_extracted"
+        );
+        assert_eq!(
+            patched.py_local_rebindings, fresh.py_local_rebindings,
+            "{context}: py_local_rebindings"
+        );
+        assert_eq!(
+            patched.py_multi_bound_locals, fresh.py_multi_bound_locals,
+            "{context}: py_multi_bound_locals"
+        );
+        assert_eq!(
+            patched.py_callable_params, fresh.py_callable_params,
+            "{context}: py_callable_params"
+        );
+        assert_eq!(
+            patched.py_attr_assigns, fresh.py_attr_assigns,
+            "{context}: py_attr_assigns"
+        );
+        assert_eq!(
+            patched.py_tuple_unpacks, fresh.py_tuple_unpacks,
+            "{context}: py_tuple_unpacks"
+        );
+        assert_eq!(
+            patched.py_return_shapes, fresh.py_return_shapes,
+            "{context}: py_return_shapes"
+        );
+        assert_eq!(
+            patched.py_fixtures, fresh.py_fixtures,
+            "{context}: py_fixtures"
+        );
+        assert_eq!(
+            patched.py_fixture_functions, fresh.py_fixture_functions,
+            "{context}: py_fixture_functions"
+        );
+        assert_eq!(
+            patched.py_parametrized_params, fresh.py_parametrized_params,
+            "{context}: py_parametrized_params"
+        );
+        assert_eq!(
+            patched.bucket_fingerprints, fresh.bucket_fingerprints,
+            "{context}: bucket_fingerprints"
         );
         assert_eq!(
             patched.swift_unassigned_type_mentions, fresh.swift_unassigned_type_mentions,

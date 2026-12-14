@@ -12,9 +12,7 @@ use std::time::{Duration, Instant};
 
 use devmap_extract::model::Extraction;
 use devmap_extract::ProjectManifests;
-use devmap_resolve::resolver::{
-    PatchReport, ResolutionBudgetUsage, ResolveReuse, ReusedFileResolution,
-};
+use devmap_resolve::resolver::{PatchReport, ResolutionBudgetUsage, ReusedFileResolution};
 use devmap_resolve::{LimitPolicy, ResolutionLimits, Resolver};
 use devmap_store::DiscoveryInventory;
 use serde::{Deserialize, Serialize};
@@ -272,35 +270,6 @@ pub(crate) fn head_change_exceeds_threshold(changed_count: usize, total_files: u
     }
     changed_count.saturating_mul(HEAD_CHANGE_REBUILD_RATIO_DEN)
         > total_files.saturating_mul(HEAD_CHANGE_REBUILD_RATIO_NUM)
-}
-
-/// Whether a partial resolution pass reusing cached per-file results must fall
-/// back to a full resolve because a resolution budget was exceeded or could
-/// have been exceeded when combined with the reused files' prior budget.
-pub(crate) fn reuse_must_fall_back(
-    reused: &BTreeMap<String, ReusedFileResolution>,
-    saved: Option<&ResolutionBudgetUsage>,
-    outcome: &ResolveReuse,
-    limits: &ResolutionLimits,
-) -> bool {
-    if reused.is_empty() {
-        return false;
-    }
-    let Some(saved) = saved else {
-        return true;
-    };
-    if !outcome.result.budget_gaps().is_empty() {
-        return true;
-    }
-    saved.visits.saturating_add(outcome.budget.visits) > limits.candidate_visits
-        || saved
-            .retained_bytes
-            .saturating_add(outcome.budget.retained_bytes)
-            > limits.retained_candidate_bytes
-        || saved
-            .evidence_bytes
-            .saturating_add(outcome.budget.evidence_bytes)
-            > limits.ambiguity_evidence_bytes
 }
 
 /// Compute the set of files that must be re-resolved after patching `changed`

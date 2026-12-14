@@ -236,17 +236,76 @@ establish — run `devmap build`, or restart the daemon once the store accepts w
 pub type BuildHandler =
     Arc<dyn Fn(crate::resident::DelegatedBuildRequest) -> anyhow::Result<Value> + Send + Sync>;
 
+/// Static identity of a running daemon, reported in [`IpcCommand::Handshake`]
+/// so CLI clients can verify binary, schema, and store ownership before routing
+/// queries over the socket.
+#[derive(Debug, Default, Clone)]
+pub struct ServeIdentity {
+    pub build_id: Option<String>,
+    pub store_path: Option<std::path::PathBuf>,
+    pub(crate) started_executable: crate::binary_identity::ExecutableIdentity,
+}
+
 /// The daemon-side state an IPC handler has to see.
 ///
 /// One object rather than a parameter per fact. Both members answer questions
 /// the store cannot: how long since a consumer asked for anything, and what this
 /// daemon knows it failed to write down. A handler given only the store answers
 /// both wrongly — the second one silently.
-#[derive(Default)]
 pub struct ServeState {
     pub activity: Activity,
     pub unapplied: UnappliedEdits,
     pub build_handler: Option<BuildHandler>,
+    pub identity: ServeIdentity,
+    /// Canonical repository root owned by a running `devmap serve` daemon.
+    /// When present, `IpcCommand::FederateImpact` is answered from this root's
+    /// workspace registry over the local Unix socket.
+    pub owner_root: Option<std::path::PathBuf>,
+    /// In-memory background cache sync coordinator state and ephemeral credentials.
+    pub cache_sync: Arc<crate::cache_sync::CacheSyncState>,
+    retire_requested: std::sync::atomic::AtomicBool,
+    retire_notify: Arc<tokio::sync::Notify>,
+}
+
+impl Default for ServeState {
+    fn default() -> Self {
+        Self {
+            activity: Activity::default(),
+            unapplied: UnappliedEdits::default(),
+            build_handler: None,
+            identity: ServeIdentity::default(),
+            owner_root: None,
+            cache_sync: Arc::new(crate::cache_sync::CacheSyncState::default()),
+            retire_requested: std::sync::atomic::AtomicBool::new(false),
+            retire_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+impl ServeState {
+    pub fn with_identity(identity: ServeIdentity, retire_notify: Arc<tokio::sync::Notify>) -> Self {
+        Self {
+            activity: Activity::default(),
+            unapplied: UnappliedEdits::default(),
+            build_handler: None,
+            identity,
+            owner_root: None,
+            cache_sync: Arc::new(crate::cache_sync::CacheSyncState::default()),
+            retire_requested: std::sync::atomic::AtomicBool::new(false),
+            retire_notify,
+        }
+    }
+
+    pub fn request_retire(&self) {
+        self.retire_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.retire_notify.notify_one();
+    }
+
+    pub fn is_retire_requested(&self) -> bool {
+        self.retire_requested
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 fn default_true() -> bool {
@@ -258,11 +317,11 @@ fn default_workspace_rows() -> u32 {
 }
 
 fn default_budget() -> u32 {
-    2_000
+    devmap_query::params::DEFAULT_TOKEN_BUDGET
 }
 
 fn default_depth() -> usize {
-    3
+    devmap_query::params::DEFAULT_WALK_DEPTH
 }
 
 /// Walk depth for the two git-joined directions.
@@ -287,7 +346,13 @@ fn default_cone_depth() -> u32 {
 /// would scan a different tree or nothing — and a scan of nothing reports every
 /// route as uncalled. The CLI falls back to its path argument; a socket or MCP
 /// request has no path argument to fall back to, so it refuses.
-fn route_scan_root(store: &Store) -> anyhow::Result<std::path::PathBuf> {
+fn route_scan_root(
+    store: &Store,
+    stacked: Option<&devmap_query::stacked::StackedStore>,
+) -> anyhow::Result<std::path::PathBuf> {
+    if let Some(stacked) = stacked {
+        return Ok(stacked.worktree_root().to_path_buf());
+    }
     store
         .latest_repo_root()?
         .map(std::path::PathBuf::from)
@@ -299,8 +364,14 @@ fn route_scan_root(store: &Store) -> anyhow::Result<std::path::PathBuf> {
         })
 }
 
-fn git_joined_graph(store: &Store) -> anyhow::Result<dc_regress_store::StoreGraph<'_>> {
-    dc_regress_store::StoreGraph::for_indexed_repo(store)
+fn git_joined_graph<'a>(
+    store: &'a Store,
+    stacked: Option<&'a devmap_query::stacked::StackedStore>,
+) -> anyhow::Result<dc_regress_store::StoreGraph<'a>> {
+    match stacked {
+        Some(stacked) => dc_regress_store::StoreGraph::from_stacked(stacked),
+        None => dc_regress_store::StoreGraph::for_indexed_repo(store),
+    }
 }
 
 /// Which of `blast`'s two selectors was given, refusing neither and both.
@@ -399,16 +470,106 @@ fn indexed_head_of(graph: &dc_regress_store::StoreGraph<'_>) -> anyhow::Result<S
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(try_from = "StrictRequestMap")]
 pub struct IpcRequest {
     pub version: u32,
-    #[serde(flatten)]
     pub command: IpcCommand,
+}
+
+/// The wire shape `IpcRequest` is read through once `cmd` has been checked.
+#[derive(Deserialize)]
+struct WireRequest {
+    version: u32,
+    #[serde(flatten)]
+    command: IpcCommand,
+}
+
+/// The request's top-level object, read with duplicate keys refused.
+///
+/// A plain `Map` keeps the last of two equal keys, which would let
+/// `"budget":10,"budget":999999` pass validation on one value and dispatch on
+/// another; the derived struct visitor refused that as a duplicate field, and
+/// this keeps the refusal. Every command field is a scalar or a list of
+/// strings, so the top level is the only place a key can repeat.
+pub struct StrictRequestMap(serde_json::Map<String, Value>);
+
+impl<'de> Deserialize<'de> for StrictRequestMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StrictRequestMap;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a request object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut map = serde_json::Map::new();
+                while let Some(key) = access.next_key::<String>()? {
+                    if map.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format_args!(
+                            "duplicate field `{key}`"
+                        )));
+                    }
+                    let value: Value = access.next_value()?;
+                    map.insert(key, value);
+                }
+                Ok(StrictRequestMap(map))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+/// A command is named, never numbered. serde's tag matcher also accepts a
+/// variant *index*, so `{"cmd":1}` would silently select whichever variant is
+/// declared second (today `status`) — a guess, and one that moves whenever a
+/// variant is inserted above it. Anything but a string tag is refused here,
+/// before the derived matcher can read it as an index.
+impl TryFrom<StrictRequestMap> for IpcRequest {
+    type Error = String;
+
+    fn try_from(StrictRequestMap(map): StrictRequestMap) -> Result<Self, Self::Error> {
+        match map.get("cmd") {
+            None | Some(Value::String(_)) => {}
+            Some(other) => {
+                return Err(format!(
+                    "`cmd` must be a command name (a string), got {other}"
+                ))
+            }
+        }
+        let wire: WireRequest =
+            serde_json::from_value(Value::Object(map)).map_err(|error| error.to_string())?;
+        Ok(Self {
+            version: wire.version,
+            command: wire.command,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
-    Status,
+    /// Fast liveness and binary/schema/store identity check for CLI socket
+    /// routing. Answered directly without touching SQLite; triggers immediate
+    /// graceful daemon retirement when a binary or build mismatch is detected.
+    Handshake {
+        #[serde(default)]
+        client_build_id: Option<String>,
+        #[serde(default)]
+        client_binary_version: Option<String>,
+        #[serde(default)]
+        client_schema_version: Option<i32>,
+    },
+    Status {
+        /// Omit per-bucket `paths` arrays in `coverage_gaps`, keeping only
+        /// counts (`total`, `shown: 0`, `truncated`).
+        #[serde(default)]
+        summary: bool,
+    },
     Search {
         query: String,
         #[serde(default = "default_budget")]
@@ -438,9 +599,14 @@ pub enum IpcCommand {
         query: String,
         #[serde(default = "default_budget")]
         budget: u32,
-        /// Minimum call-edge confidence. Defaults to the deterministic rung.
-        #[serde(default = "default_ask_confidence")]
-        min_confidence: f32,
+        /// Minimum call-edge confidence. Defaults to the deterministic rung
+        /// (`ASK_DEFAULT_MIN_CONFIDENCE`) when neither `min_confidence` nor
+        /// `min_rung` is given.
+        #[serde(default)]
+        min_confidence: Option<f32>,
+        /// Optional named rung floor on the resolution ladder.
+        #[serde(default)]
+        min_rung: Option<String>,
         /// Path prefixes to rank within; see `scope_of`.
         #[serde(default)]
         paths: Vec<String>,
@@ -455,8 +621,10 @@ pub enum IpcCommand {
         query: String,
         #[serde(default = "default_budget")]
         budget: u32,
-        #[serde(default = "default_ask_confidence")]
-        min_confidence: f32,
+        #[serde(default)]
+        min_confidence: Option<f32>,
+        #[serde(default)]
+        min_rung: Option<String>,
         #[serde(default)]
         paths: Vec<String>,
         #[serde(default)]
@@ -478,6 +646,10 @@ pub enum IpcCommand {
         /// deterministic edges should not have to know that means 1.0.
         #[serde(default)]
         min_rung: Option<String>,
+        /// Optional symbol access-mode filter (`read`, `write`, `read_write`,
+        /// `unrecorded`). Absent means unfiltered and omits `access_accounting`.
+        #[serde(default)]
+        access_modes: Option<Vec<String>>,
     },
     Impact {
         target: String,
@@ -485,17 +657,24 @@ pub enum IpcCommand {
         budget: u32,
         #[serde(default = "default_depth")]
         depth: usize,
+        #[serde(default)]
+        min_confidence: f32,
         /// See `Deps::min_rung`. `impact` and `trace` took no threshold at all
         /// before this, so the two queries a refactor actually runs were the
         /// two that could not be narrowed.
         #[serde(default)]
         min_rung: Option<String>,
+        /// Optional symbol access-mode filter (`read`, `write`, `read_write`,
+        /// `unrecorded`). Refused together with `layers: true`.
+        #[serde(default)]
+        access_modes: Option<Vec<String>>,
         /// Band the reached symbols by distance as well as listing the edges.
         ///
         /// Defaulted false, so a client that predates this sends the request it
         /// always sent and reads the response it always read. Refused together
-        /// with `min_rung`: the band walk takes a confidence floor and no rung,
-        /// so honouring one would narrow half the answer.
+        /// with `min_rung` or `access_modes`: the band walk takes a confidence
+        /// floor and neither filter, so honouring one would narrow half the
+        /// answer.
         #[serde(default)]
         layers: bool,
     },
@@ -507,6 +686,8 @@ pub enum IpcCommand {
         budget: u32,
         #[serde(default = "default_depth")]
         depth: usize,
+        #[serde(default)]
+        min_confidence: f32,
         /// See `Deps::min_rung`.
         #[serde(default)]
         min_rung: Option<String>,
@@ -532,10 +713,22 @@ pub enum IpcCommand {
         /// floor, which is what every caller predating it already sent.
         #[serde(default)]
         min_rung: Option<String>,
+        /// Optional symbol access-mode filter applied uniformly to both
+        /// callers and callees.
+        #[serde(default)]
+        access_modes: Option<Vec<String>>,
     },
     Dead {
         #[serde(default = "default_budget")]
         budget: u32,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        languages: Vec<String>,
+        #[serde(default)]
+        kinds: Vec<String>,
+        #[serde(default)]
+        min_confidence: f32,
     },
     /// Definitions in one file as signature plus span — never the body.
     Skeleton {
@@ -559,6 +752,8 @@ pub enum IpcCommand {
         depth: usize,
         #[serde(default)]
         min_confidence: f32,
+        #[serde(default)]
+        min_rung: Option<String>,
         /// Path prefixes, applied to the definition search before it is cut.
         #[serde(default)]
         paths: Vec<String>,
@@ -599,6 +794,16 @@ pub enum IpcCommand {
         #[serde(default = "default_true")]
         default_excludes: bool,
     },
+    /// Subsystem cycle detection, boundary rule enforcement, and generation
+    /// structural diffs (`devmap_query::arch_check`).
+    ArchCheck {
+        #[serde(default)]
+        config: Option<String>,
+        #[serde(default)]
+        min_confidence: Option<f32>,
+        #[serde(default)]
+        since: Option<u32>,
+    },
     /// Test files reachable through the inbound blast radius of some targets.
     Affected {
         targets: Vec<String>,
@@ -608,6 +813,8 @@ pub enum IpcCommand {
         depth: usize,
         #[serde(default)]
         min_confidence: f32,
+        #[serde(default)]
+        min_rung: Option<String>,
     },
     /// Which commits since `since` could have caused a symptom.
     ///
@@ -685,6 +892,27 @@ pub enum IpcCommand {
         #[serde(default = "default_workspace_rows")]
         limit: u32,
     },
+    /// Cross-repository exact and structural clone grouping over the calling
+    /// repository's own workspace registry.
+    WorkspaceClones {
+        /// `exact`, `structural`, or absent for both.
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        min_nodes: u32,
+        #[serde(default)]
+        cross_repo_only: bool,
+        #[serde(default = "default_workspace_rows")]
+        limit: u32,
+    },
+    /// Cross-repository exported dead-symbol analysis over the calling
+    /// repository's own workspace registry.
+    WorkspaceDead {
+        #[serde(default)]
+        source_repo: Option<String>,
+        #[serde(default = "default_workspace_rows")]
+        limit: u32,
+    },
     Preview {
         /// Repository-relative path the buffer would be written to.
         file: String,
@@ -701,9 +929,9 @@ pub enum IpcCommand {
     Clones {
         #[serde(default = "default_budget")]
         budget: u32,
-        /// `exact`, `structural`, or absent for both. Rejected rather than
-        /// silently ignored when it is anything else, so a typo cannot come
-        /// back as a full report the caller reads as filtered.
+        /// `exact`, `structural`, `near`, or absent for all. Rejected rather
+        /// than silently ignored when it is anything else, so a typo cannot
+        /// come back as a full report the caller reads as filtered.
         #[serde(default)]
         kind: Option<String>,
         #[serde(default)]
@@ -712,6 +940,14 @@ pub enum IpcCommand {
         /// symbol from it. Absent for every group.
         #[serde(default)]
         path: Option<String>,
+        #[serde(default)]
+        include_tests: bool,
+        #[serde(default)]
+        cross_file_only: bool,
+        #[serde(default)]
+        min_similarity: Option<f32>,
+        #[serde(default)]
+        granularity: Option<String>,
     },
     /// Delegated incremental build executed in-process against the daemon's
     /// resident resolver index.
@@ -725,6 +961,92 @@ pub enum IpcCommand {
         #[serde(default)]
         resolve_limits: Option<crate::resident::IpcResolveLimits>,
     },
+    /// Ephemeral credential handoff from Waylode's AccountService over the
+    /// local domain socket. Secrets are held strictly in memory inside
+    /// `RedactedSecret` wrappers and never touch disk, logs, or argv.
+    CacheSyncConfig {
+        relay_url: String,
+        relay_token: crate::cache_sync::RedactedSecret,
+        encryption_key: crate::cache_sync::RedactedSecret,
+        scope: String,
+        #[serde(default)]
+        space_id: Option<String>,
+        #[serde(default)]
+        crypto_preview: bool,
+        #[serde(default)]
+        pull_on_attach: bool,
+    },
+    /// Architectural layers, subsystem boundaries, entry points, and
+    /// cross-subsystem edges from normalized store tables (merged with live
+    /// worktree delta overlays).
+    Architecture {
+        #[serde(default)]
+        subsystem: Option<String>,
+        #[serde(default)]
+        layer: Option<String>,
+        #[serde(default)]
+        depth: Option<u32>,
+        #[serde(default = "default_budget")]
+        budget: u32,
+    },
+    /// Oversized symbols and god files measured from persisted `payload_nodes`.
+    Bloat {
+        #[serde(default = "default_budget")]
+        budget: u32,
+        /// Optional override for minimum AST `body_nodes` count (>= 1).
+        #[serde(default)]
+        min_nodes: Option<u32>,
+        /// Optional override for minimum byte span (>= 1).
+        #[serde(default)]
+        min_bytes: Option<usize>,
+        /// Optional repository-relative file or directory prefix.
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Hardened graph intelligence: god nodes, circular imports, and churn hotspots.
+    Intel {
+        #[serde(default = "default_budget")]
+        budget: u32,
+        /// `god_nodes`, `circular_imports`, `hotspots`, or absent for all three.
+        #[serde(default)]
+        kind: Option<String>,
+        /// Optional repository-relative file or directory prefix.
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Unified diagnostics facade over dead symbols, filtered clones, and
+    /// `code_graph.json` health panels (`god_nodes`, `circular_imports`,
+    /// `hotspots`, and provenance metadata).
+    Diagnostics {
+        /// Which diagnostic check to run: `dead_symbols`, `clones`, or
+        /// `graph_health`.
+        check: String,
+        #[serde(default = "default_budget")]
+        budget: u32,
+        /// Clone-only filter: `exact`, `structural`, or absent for both.
+        #[serde(default)]
+        kind: Option<String>,
+        /// Clone-only filter: ignore groups smaller than this AST node count.
+        #[serde(default)]
+        min_nodes: u32,
+        /// Clone-only filter: repository-relative file or directory.
+        #[serde(default)]
+        path: Option<String>,
+    },
+    /// Compare two branches or worktree paths for hunk-scoped direct and
+    /// 1-hop caller/callee semantic conflicts against the shared base CSR graph.
+    SemanticConflicts {
+        target_a: String,
+        target_b: String,
+        #[serde(default)]
+        base_ref: Option<String>,
+        #[serde(default = "default_semantic_conflicts_limit")]
+        limit: usize,
+    },
+}
+
+fn default_semantic_conflicts_limit() -> usize {
+    devmap_query::DEFAULT_SEMANTIC_CONFLICTS_LIMIT
 }
 
 fn default_preview_confidence() -> f32 {
@@ -834,12 +1156,35 @@ fn parsed_min_rung(min_rung: &Option<String>) -> Option<devmap_query::Rung> {
 /// parameter and forgets the validation is one edit, not two.
 fn request_min_rung(command: &IpcCommand) -> Option<&str> {
     match command {
-        IpcCommand::Deps { min_rung, .. }
+        IpcCommand::Ask { min_rung, .. }
+        | IpcCommand::AskEvidence { min_rung, .. }
+        | IpcCommand::Deps { min_rung, .. }
         | IpcCommand::Impact { min_rung, .. }
         | IpcCommand::Trace { min_rung, .. }
-        | IpcCommand::Neighbors { min_rung, .. } => min_rung.as_deref(),
+        | IpcCommand::Neighbors { min_rung, .. }
+        | IpcCommand::Explore { min_rung, .. }
+        | IpcCommand::Affected { min_rung, .. } => min_rung.as_deref(),
         _ => None,
     }
+}
+
+/// The `access_modes` filter a command carries, if it accepts one.
+fn request_access_modes(command: &IpcCommand) -> Option<&[String]> {
+    match command {
+        IpcCommand::Deps { access_modes, .. }
+        | IpcCommand::Impact { access_modes, .. }
+        | IpcCommand::Neighbors { access_modes, .. } => access_modes.as_deref(),
+        _ => None,
+    }
+}
+
+/// The requested access modes, parsed after [`validate_request`] has checked them.
+fn parsed_access_modes(
+    access_modes: &Option<Vec<String>>,
+) -> Option<Vec<devmap_query::AccessMode>> {
+    access_modes
+        .as_deref()
+        .and_then(|raw| devmap_query::parse_access_modes(raw).ok())
 }
 
 /// The scope a ranking command carries, checked for shape.
@@ -926,11 +1271,16 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
         }
     }
 
+    if let Some(modes) = request_access_modes(&request.command) {
+        devmap_query::parse_access_modes(modes)?;
+    }
+
     // Refused rather than half-applied, exactly as the CLI refuses
-    // `--layers --min-rung`: the band walk takes a confidence floor and knows
-    // nothing of rungs, so serving both would return edges cut to the floor
-    // beside bands that were not — one answer whose halves describe different
-    // graphs, and nothing in it saying so.
+    // `--layers --min-rung` and `--layers --access-mode`: the band walk takes
+    // a confidence floor and knows nothing of rungs or access modes, so
+    // serving both would return edges cut to the filter beside bands that were
+    // not — one answer whose halves describe different graphs, and nothing in
+    // it saying so.
     if let IpcCommand::Impact {
         layers: true,
         min_rung: Some(_),
@@ -944,9 +1294,22 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 .to_string(),
         );
     }
+    if let IpcCommand::Impact {
+        layers: true,
+        access_modes: Some(_),
+        ..
+    } = &request.command
+    {
+        return Err(
+            "impact cannot take both layers and access_modes: the distance bands are walked \
+             without an access-mode filter, so the two halves of the answer would describe \
+             different graphs"
+                .to_string(),
+        );
+    }
 
     let (text, budget, depth, min_confidence) = match &request.command {
-        IpcCommand::Status => return Ok(()),
+        IpcCommand::Handshake { .. } | IpcCommand::Status { .. } => return Ok(()),
         // The two git-joined directions take a revision or a location rather
         // than a graph query, and carry no token budget or confidence floor.
         // They are checked here and returned, rather than being given a
@@ -1024,6 +1387,51 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             check_workspace_rows(*limit)?;
             return Ok(());
         }
+        IpcCommand::WorkspaceClones {
+            kind,
+            min_nodes: _,
+            cross_repo_only: _,
+            limit,
+        } => {
+            if let Some(raw) = kind.as_deref() {
+                if devmap_query::parse_clone_kind(raw).is_none() {
+                    return Err(format!(
+                        "unknown clone kind {raw:?}: expected `exact` or `structural`"
+                    ));
+                }
+            }
+            check_workspace_rows(*limit)?;
+            return Ok(());
+        }
+        IpcCommand::WorkspaceDead { source_repo, limit } => {
+            if source_repo
+                .as_ref()
+                .is_some_and(|repo| repo.len() > MAX_QUERY_BYTES)
+            {
+                return Err(format!("source_repo exceeds {MAX_QUERY_BYTES} bytes"));
+            }
+            check_workspace_rows(*limit)?;
+            return Ok(());
+        }
+        IpcCommand::CacheSyncConfig {
+            relay_url,
+            relay_token,
+            encryption_key,
+            scope,
+            space_id,
+            crypto_preview,
+            ..
+        } => {
+            crate::cache_sync::CacheSyncCredentials::validated(
+                relay_url,
+                relay_token.as_str(),
+                encryption_key.as_str(),
+                scope,
+                space_id.as_deref(),
+                *crypto_preview,
+            )?;
+            return Ok(());
+        }
         IpcCommand::Cypher { query, limit } => {
             if query.len() > MAX_QUERY_BYTES {
                 return Err(format!("cypher query exceeds {MAX_QUERY_BYTES} bytes"));
@@ -1051,7 +1459,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             budget,
             min_confidence,
             ..
-        } => (query.as_str(), *budget, 1, Some(*min_confidence)),
+        } => (query.as_str(), *budget, 1, *min_confidence),
         IpcCommand::Deps {
             target,
             budget,
@@ -1062,13 +1470,15 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             target,
             budget,
             depth,
+            min_confidence,
             ..
-        } => (target.as_str(), *budget, *depth, None),
+        } => (target.as_str(), *budget, *depth, Some(*min_confidence)),
         IpcCommand::Trace {
             from,
             to,
             budget,
             depth,
+            min_confidence,
             ..
         } => {
             if to
@@ -1077,7 +1487,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             {
                 return Err(format!("trace destination exceeds {MAX_QUERY_BYTES} bytes"));
             }
-            (from.as_str(), *budget, *depth, None)
+            (from.as_str(), *budget, *depth, Some(*min_confidence))
         }
         IpcCommand::Neighbors {
             targets,
@@ -1107,7 +1517,11 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             ("", *budget, *depth, Some(*min_confidence))
         }
-        IpcCommand::Dead { budget } => ("", *budget, 1, None),
+        IpcCommand::Dead {
+            budget,
+            min_confidence,
+            ..
+        } => ("", *budget, 1, Some(*min_confidence)),
         IpcCommand::Skeleton { file, budget } => (file.as_str(), *budget, 1, None),
         IpcCommand::Explore {
             query,
@@ -1158,11 +1572,34 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             ("", *budget, 1, None)
         }
+        IpcCommand::ArchCheck {
+            config,
+            min_confidence,
+            ..
+        } => {
+            if let Some(path) = config {
+                if path.len() > MAX_QUERY_BYTES {
+                    return Err(format!(
+                        "arch_check config path exceeds {MAX_QUERY_BYTES} bytes: {} bytes",
+                        path.len()
+                    ));
+                }
+            }
+            if let Some(conf) = min_confidence {
+                if !conf.is_finite() || !(0.0..=1.0).contains(conf) {
+                    return Err(format!(
+                        "arch_check min_confidence must be in 0.0..=1.0, got {conf}"
+                    ));
+                }
+            }
+            ("", 1, 1, None)
+        }
         IpcCommand::Affected {
             targets,
             budget,
             depth,
             min_confidence,
+            ..
         } => {
             if targets.len() > devmap_query::MAX_NEIGHBOR_TARGETS {
                 return Err(format!(
@@ -1189,16 +1626,35 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             ..
         } => (file.as_str(), *budget, 1, Some(*min_confidence)),
         IpcCommand::Clones {
-            budget, kind, path, ..
+            budget,
+            kind,
+            path,
+            min_similarity,
+            granularity,
+            ..
         } => {
-            // Asks the parser rather than re-listing the names: a third kind
+            // Asks the parser rather than re-listing the names: a new kind
             // added later must not be accepted here and then silently ignored
             // by the filter, which is how a caller ends up reading an
             // unfiltered report as a filtered one.
             if let Some(kind) = kind {
                 if devmap_query::parse_clone_kind(kind).is_none() {
                     return Err(format!(
-                        "clone kind must be 'exact' or 'structural', got '{kind}'"
+                        "clone kind must be 'exact', 'structural', or 'near', got '{kind}'"
+                    ));
+                }
+            }
+            if let Some(gran) = granularity {
+                if devmap_query::parse_clone_granularity(gran).is_none() {
+                    return Err(format!(
+                        "clone granularity must be 'symbols', 'blocks', or 'all', got '{gran}'"
+                    ));
+                }
+            }
+            if let Some(sim) = min_similarity {
+                if !sim.is_finite() || *sim <= 0.0 || *sim > 1.0 {
+                    return Err(format!(
+                        "clone min_similarity must be a finite number in (0.0, 1.0], got '{sim}'"
                     ));
                 }
             }
@@ -1224,6 +1680,147 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 }
             }
             return Ok(());
+        }
+        IpcCommand::Architecture {
+            subsystem,
+            layer,
+            depth,
+            budget,
+        } => {
+            if let Some(sub) = subsystem.as_deref() {
+                if sub.len() > MAX_QUERY_BYTES {
+                    return Err(format!("subsystem filter exceeds {MAX_QUERY_BYTES} bytes"));
+                }
+            }
+            if let Some(l) = layer.as_deref() {
+                if l.len() > MAX_QUERY_BYTES {
+                    return Err(format!("layer filter exceeds {MAX_QUERY_BYTES} bytes"));
+                }
+            }
+            if let Some(d) = depth {
+                if *d as usize > MAX_TRAVERSAL_DEPTH {
+                    return Err(format!("depth exceeds {MAX_TRAVERSAL_DEPTH}"));
+                }
+            }
+            (
+                subsystem.as_deref().or(layer.as_deref()).unwrap_or(""),
+                *budget,
+                1,
+                None,
+            )
+        }
+        IpcCommand::Bloat {
+            budget,
+            min_nodes,
+            min_bytes,
+            path,
+        } => {
+            if *min_nodes == Some(0) {
+                return Err("min_nodes must be at least 1".to_string());
+            }
+            if *min_bytes == Some(0) {
+                return Err("min_bytes must be at least 1".to_string());
+            }
+            if let Some(path) = path.as_deref() {
+                if !std::path::Path::new(path).is_absolute() {
+                    devmap_query::clone_path_scope(path, None)?;
+                }
+            }
+            (path.as_deref().unwrap_or(""), *budget, 1, None)
+        }
+        IpcCommand::Intel { budget, kind, path } => {
+            if let Some(kind) = kind {
+                if devmap_query::parse_graph_intel_kind(kind).is_none() {
+                    return Err(format!(
+                        "intel kind must be 'god_nodes', 'circular_imports', or 'hotspots', got '{kind}'"
+                    ));
+                }
+            }
+            if let Some(path) = path.as_deref() {
+                if !std::path::Path::new(path).is_absolute() {
+                    devmap_query::clone_path_scope(path, None)?;
+                }
+            }
+            (path.as_deref().unwrap_or(""), *budget, 1, None)
+        }
+        IpcCommand::Diagnostics {
+            check,
+            budget,
+            kind,
+            min_nodes,
+            path,
+        } => match check.as_str() {
+            "dead_symbols" | "graph_health" => {
+                let mut rejected = Vec::new();
+                if kind.is_some() {
+                    rejected.push("kind");
+                }
+                if *min_nodes > 0 {
+                    rejected.push("min_nodes");
+                }
+                if path.is_some() {
+                    rejected.push("path");
+                }
+                if !rejected.is_empty() {
+                    return Err(format!(
+                        "clone-only parameter{} ({}) cannot be used when check is '{check}'",
+                        if rejected.len() == 1 { "" } else { "s" },
+                        rejected.join(", ")
+                    ));
+                }
+                ("", *budget, 1, None)
+            }
+            "clones" => {
+                if let Some(kind) = kind {
+                    if devmap_query::parse_clone_kind(kind).is_none() {
+                        return Err(format!(
+                            "clone kind must be 'exact' or 'structural', got '{kind}'"
+                        ));
+                    }
+                }
+                if let Some(path) = path.as_deref() {
+                    if !std::path::Path::new(path).is_absolute() {
+                        devmap_query::clone_path_scope(path, None)?;
+                    }
+                }
+                (path.as_deref().unwrap_or(""), *budget, 1, None)
+            }
+            other => {
+                return Err(format!(
+                    "diagnostics check must be 'dead_symbols', 'clones', or 'graph_health', got '{other}'"
+                ));
+            }
+        },
+        IpcCommand::SemanticConflicts {
+            target_a,
+            target_b,
+            base_ref,
+            limit,
+        } => {
+            if target_a.trim().is_empty() || target_b.trim().is_empty() {
+                return Err(
+                    "semantic_conflicts requires non-empty target_a and target_b".to_string(),
+                );
+            }
+            if target_a.len() > MAX_QUERY_BYTES || target_b.len() > MAX_QUERY_BYTES {
+                return Err(format!(
+                    "semantic_conflicts target exceeds {MAX_QUERY_BYTES} bytes"
+                ));
+            }
+            if let Some(base) = base_ref {
+                if base.len() > MAX_QUERY_BYTES {
+                    return Err(format!(
+                        "semantic_conflicts base_ref exceeds {MAX_QUERY_BYTES} bytes"
+                    ));
+                }
+            }
+            if *limit == 0 {
+                return Err("semantic_conflicts limit must be at least 1".to_string());
+            }
+            if *limit > 1024 {
+                return Err("semantic_conflicts limit exceeds 1024".to_string());
+            }
+            ("", default_budget(), 1, None)
         }
     };
     if text.len() > MAX_QUERY_BYTES {
@@ -1295,66 +1892,18 @@ pub fn index_is_fresh(status: &StoreStatus) -> bool {
 /// `devmap_store::COVERAGE_GAP_SAMPLE`, and a capped list that does not say so
 /// reads exactly like a complete one.
 pub fn coverage_gaps_json(status: &StoreStatus) -> serde_json::Value {
-    let sample = |gap: &devmap_store::CoverageGapSample| {
-        json!({
-            "total": gap.total,
-            "shown": gap.shown.len(),
-            "truncated": gap.truncated(),
-            "paths": gap.shown.iter().map(|row| json!({
-                "path": row.path,
-                "reason": row.reason,
-            })).collect::<Vec<_>>(),
-        })
-    };
-    let over_limit = {
-        let gap = &status.coverage_gaps.over_limit;
-        json!({
-            "total": gap.total,
-            "shown": gap.shown.len(),
-            "truncated": gap.truncated(),
-            "paths": gap.shown.iter().map(|row| {
-                let sizes = devmap_extract::DiscoverySkipReason::parse_over_limit(&row.reason);
-                json!({
-                    "path": row.path,
-                    "reason": row.reason,
-                    "bytes": sizes.map(|(bytes, _)| bytes),
-                    "limit": sizes.map(|(_, limit)| limit),
-                })
-            }).collect::<Vec<_>>(),
-        })
-    };
-    json!({
-        "discovery_refused": sample(&status.coverage_gaps.discovery_refused),
-        "parse_failed": sample(&status.coverage_gaps.parse_failed),
-        "pattern_recovered": sample(&status.coverage_gaps.pattern_recovered),
-        // Not failures: the grammar succeeded and this build has no extractor
-        // for the language. Reported alongside the three failure kinds because
-        // a reader deciding whether to act on a finding needs to know which
-        // kind of blindness produced it — a transient hole a re-index may fill,
-        // or a permanent one no re-run will.
-        "call_blind": sample(&status.coverage_gaps.call_blind),
-        "import_blind": sample(&status.coverage_gaps.import_blind),
-        // Also not a failure, and the only kind here the extractor chose. A
-        // minified bundle contributes no edges because nobody asked it to; the
-        // path is listed so that absence is a stated decision rather than an
-        // empty answer indistinguishable from a file with no dependencies.
-        "not_parsed": sample(&status.coverage_gaps.not_parsed),
-        // Read by a grammar, with ERROR/MISSING nodes: the reason names the
-        // byte ranges lost, because error recovery can swallow everything
-        // after the fault and "parsed" alone hid that.
-        "partial_parse": sample(&status.coverage_gaps.partial_parse),
-        // Not a file: a resolution budget that was exceeded and degraded some
-        // candidate lists instead of refusing the build. One row per budget,
-        // the reason says what was capped and by how much.
-        "resolution_budget": sample(&status.coverage_gaps.resolution_budget),
-        // Skipped for size: never retried, never a refusal, and listed with
-        // the two numbers that explain it. A row whose stored wording does
-        // not parse carries `null` for both rather than an invented zero.
-        "over_limit": over_limit,
-        // Excluded by `PathPolicy` (built-in untracked directory exclusions or
-        // `DEVMAP_INDEX_EXCLUDES`): visible in status rather than silently skipped.
-        "excluded_by_policy": sample(&status.coverage_gaps.excluded_by_policy),
-    })
+    coverage_gaps_json_with_summary(status, false)
+}
+
+/// Like [`coverage_gaps_json`], but when `summary` is true omits per-file
+/// `paths` lists while preserving `total`, `shown: 0`, and `truncated`.
+///
+/// Serialized from the typed [`devmap_store::CoverageGapSummary`], the one
+/// owner of the ten-category shape.
+pub fn coverage_gaps_json_with_summary(status: &StoreStatus, summary: bool) -> serde_json::Value {
+    let gaps = devmap_store::CoverageGapSummary::from_store_status(status);
+    let gaps = if summary { gaps.counts_only() } else { gaps };
+    serde_json::to_value(gaps).expect("CoverageGapSummary serialization is infallible")
 }
 
 /// A source delta as both `status` surfaces render it.
@@ -1682,10 +2231,9 @@ pub(crate) fn dispatch(
 }
 
 /// [`dispatch`] over a stacked worktree: `stacked` carries the lane's delta, and
-/// the engine answers from the base merged with it. `store` must be the stacked
-/// store's own base (`StackedStore::base_store`); the commands that read the
-/// store directly (`status`, `blast`, `suspects`, the graph and route views)
-/// still answer from that base alone.
+/// the engine, git-joined commands (`blast`, `suspects`), and route views
+/// (`routes`, `api_impact`) answer from the base merged with it. `store` must
+/// be the stacked store's own base (`StackedStore::base_store`).
 pub(crate) fn dispatch_with_stacked(
     store: &Store,
     stacked: Option<&devmap_query::stacked::StackedStore>,
@@ -1704,8 +2252,54 @@ pub(crate) fn dispatch_with_stacked(
         .with_stacked(stacked)
         .with_cancel(cancel.clone());
     match request.command {
-        IpcCommand::Status => {
+        IpcCommand::Handshake { .. } => Ok(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "binary_version": env!("CARGO_PKG_VERSION"),
+            "schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+            "retiring": false,
+        })),
+        IpcCommand::Status { summary } => {
             let status = store.status("daemon")?;
+            // Read once and shared by the degraded reason and the
+            // `budget_refused` listing (the same join `daemon_status_reason`
+            // makes, without reading the refusals twice).
+            let budget_refused = store.latest_budget_refusals()?;
+            let degraded_reason = with_unapplied(
+                store_degraded_reason(store, &status, budget_refused.as_ref())?,
+                unapplied,
+            );
+            // Same shape as the CLI's `status`, including `--summary`.
+            let budget_refused_json = budget_refused.as_ref().map(|sample| {
+                if summary {
+                    json!({
+                        "total": sample.total,
+                        "shown": 0,
+                        "truncated": sample.total > 0,
+                        "paths": [],
+                    })
+                } else {
+                    json!({
+                        "total": sample.total,
+                        "shown": sample.shown.len(),
+                        "truncated": sample.truncated(),
+                        "paths": sample.shown.iter().map(|row| json!({
+                            "path": row.path,
+                            "reason": row.reason,
+                        })).collect::<Vec<_>>(),
+                    })
+                }
+            });
+            let search_index_damaged = store.search_index_damage()?.is_some();
+            let schema_outdated = false;
+            let rebuild_reason =
+                crate::rebuild_required_reason(degraded_reason.as_deref(), schema_outdated);
+            let rebuild_required = rebuild_reason.is_some();
+            let query_ready = status.latest_generation.is_some() && !search_index_damaged;
+            let source_freshness = devmap_query::contract::status_source_freshness(
+                status.source_freshness,
+                status.latest_generation,
+                degraded_reason.clone(),
+            );
             Ok(json!({
                 "generation_id": status.latest_generation,
                 "pending_count": status.pending_count,
@@ -1716,19 +2310,32 @@ pub(crate) fn dispatch_with_stacked(
                 // a daemon that reported `index_is_fresh` alone reported an
                 // empty queue as a current index. See `UnappliedEdits`.
                 "is_fresh": daemon_index_is_fresh(&status, unapplied),
-                "source_freshness": status.source_freshness,
+                "query_ready": query_ready,
+                "rebuild_required": rebuild_required,
+                "rebuild_reason": rebuild_reason,
+                "schema_outdated": schema_outdated,
+                "schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+                "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+                "host_contract_version": devmap_query::contract::HOST_CONTRACT_VERSION,
+                "source_freshness": source_freshness,
+                "source_freshness_verified": status.source_freshness,
                 "analyzer_freshness": status.analyzer_freshness,
-                "degraded_reason": daemon_status_reason(store, &status, unapplied)?,
+                "degraded_reason": degraded_reason,
                 // The commit this generation was built from, or `"unavailable"`
                 // when git could not say; `null` with no generation.
                 "head_sha": status.head_sha,
+                "search_index_damaged": store.search_index_damage()?.is_some(),
                 "delta": status.source_delta.as_ref().map(source_delta_json),
                 "quarantined_count": status.quarantined_count,
+                "quarantined_paths": status.quarantined_paths,
                 // The paths behind the numbers `degraded_reason` states
                 // (freshness, discovery refusals and the analysis status).
                 // Without them "1 refused by discovery" is a fact an operator
                 // cannot act on or check.
-                "coverage_gaps": coverage_gaps_json(&status),
+                "coverage_gaps": coverage_gaps_json_with_summary(&status, summary),
+                "policy_rule_set": status.policy_rule_set,
+                "policy_stamp_current": status.policy_stamp_current,
+                "budget_refused": budget_refused_json,
                 // Whether this generation's edges carry the evidence the
                 // resolver recorded or a reconstruction; `null` with no
                 // generation or no edges. Same owner as the CLI's `status`.
@@ -1741,6 +2348,20 @@ pub(crate) fn dispatch_with_stacked(
                 // Same persisted object `devmap build` prints. `null` when
                 // absent — unexplained is not zero. Shared owner with the CLI.
                 "resolution_rate": store.latest_resolution_rate()?,
+                // Currency of on-disk architectural artifacts (`repo_map.json`,
+                // `code_graph.json`) relative to `generation_id`, read from the
+                // `<db>.artifacts.json` sidecar. Shared owner with CLI `status`.
+                "artifacts": devmap_query::ArtifactCurrency::of(
+                    store
+                        .path()
+                        .and_then(|db| {
+                            devmap_query::ArtifactStamp::read(&devmap_query::artifact_stamp_path(
+                                db,
+                            ))
+                        })
+                        .as_ref(),
+                    status.latest_generation,
+                ),
             }))
         }
         IpcCommand::Search {
@@ -1781,14 +2402,21 @@ pub(crate) fn dispatch_with_stacked(
             query,
             budget,
             min_confidence,
+            min_rung,
             paths,
             languages,
         } => {
             let scope = scope_from(&paths, &languages, true).map_err(anyhow::Error::msg)?;
+            let effective_confidence = match (min_confidence, parsed_min_rung(&min_rung)) {
+                (Some(conf), Some(_)) => conf.max(rung_floor(&min_rung)),
+                (Some(conf), None) => conf,
+                (None, Some(_)) => rung_floor(&min_rung),
+                (None, None) => default_ask_confidence(),
+            };
             Ok(serde_json::to_value(engine.ask_scoped(
                 &query,
                 budget,
-                min_confidence,
+                effective_confidence,
                 scope.as_ref(),
             )?)?)
         }
@@ -1796,14 +2424,21 @@ pub(crate) fn dispatch_with_stacked(
             query,
             budget,
             min_confidence,
+            min_rung,
             paths,
             languages,
         } => {
             let scope = scope_from(&paths, &languages, true).map_err(anyhow::Error::msg)?;
+            let effective_confidence = match (min_confidence, parsed_min_rung(&min_rung)) {
+                (Some(conf), Some(_)) => conf.max(rung_floor(&min_rung)),
+                (Some(conf), None) => conf,
+                (None, Some(_)) => rung_floor(&min_rung),
+                (None, None) => default_ask_confidence(),
+            };
             Ok(serde_json::to_value(engine.ask_evidence_scoped(
                 &query,
                 budget,
-                min_confidence,
+                effective_confidence,
                 scope.as_ref(),
             )?)?)
         }
@@ -1812,6 +2447,7 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             min_confidence,
             min_rung,
+            access_modes,
             // The two floors are applied at different places, and both are
             // applied. `min_confidence` goes to the store, which drops rows
             // below it before the engine sees them; the rung is applied in the
@@ -1819,29 +2455,36 @@ pub(crate) fn dispatch_with_stacked(
             // can report what it removed. A caller sending both means the
             // intersection, and gets it — but only the rung's cut is
             // *countable*, which is why the named parameter exists.
-        } => Ok(serde_json::to_value(engine.dependencies_at_rung(
-            Request {
-                query: target,
-                min_confidence,
-                token_budget: budget,
-                max_depth: 1,
-            },
-            parsed_min_rung(&min_rung),
-        )?)?),
+        } => {
+            let modes = parsed_access_modes(&access_modes);
+            Ok(serde_json::to_value(engine.dependencies_at_rung(
+                Request {
+                    query: target,
+                    min_confidence,
+                    token_budget: budget,
+                    max_depth: 1,
+                },
+                parsed_min_rung(&min_rung),
+                modes.as_deref(),
+            )?)?)
+        }
         IpcCommand::Impact {
             target,
             budget,
             depth,
+            min_confidence,
             min_rung,
+            access_modes,
             layers: true,
         } => {
-            // `min_rung` alongside `layers` was refused in `validate_request`,
-            // so it is `None` here by construction rather than by being dropped.
+            // `min_rung` and `access_modes` alongside `layers` were refused in
+            // `validate_request`, so both are `None` here by construction.
             debug_assert!(min_rung.is_none());
+            debug_assert!(access_modes.is_none());
             Ok(serde_json::to_value(engine.impact_layered(Request {
                 query: target,
                 token_budget: budget,
-                min_confidence: 0.0,
+                min_confidence,
                 max_depth: depth,
             })?)?)
         }
@@ -1849,22 +2492,29 @@ pub(crate) fn dispatch_with_stacked(
             target,
             budget,
             depth,
+            min_confidence,
             min_rung,
+            access_modes,
             layers: false,
-        } => Ok(serde_json::to_value(engine.impact_at_rung(
-            Request {
-                query: target,
-                token_budget: budget,
-                min_confidence: 0.0,
-                max_depth: depth,
-            },
-            parsed_min_rung(&min_rung),
-        )?)?),
+        } => {
+            let modes = parsed_access_modes(&access_modes);
+            Ok(serde_json::to_value(engine.impact_at_rung(
+                Request {
+                    query: target,
+                    token_budget: budget,
+                    min_confidence,
+                    max_depth: depth,
+                },
+                parsed_min_rung(&min_rung),
+                modes.as_deref(),
+            )?)?)
+        }
         IpcCommand::Trace {
             from,
             to,
             budget,
             depth,
+            min_confidence,
             min_rung,
         } => {
             let response = if let Some(destination) = to {
@@ -1876,7 +2526,7 @@ pub(crate) fn dispatch_with_stacked(
                 engine.trace_between(Request {
                     query: (from, destination),
                     token_budget: budget,
-                    min_confidence: rung_floor(&min_rung),
+                    min_confidence: min_confidence.max(rung_floor(&min_rung)),
                     max_depth: depth,
                 })?
             } else {
@@ -1884,7 +2534,7 @@ pub(crate) fn dispatch_with_stacked(
                     Request {
                         query: from,
                         token_budget: budget,
-                        min_confidence: 0.0,
+                        min_confidence,
                         max_depth: depth,
                     },
                     parsed_min_rung(&min_rung),
@@ -1898,16 +2548,35 @@ pub(crate) fn dispatch_with_stacked(
             depth,
             min_confidence,
             min_rung,
-        } => Ok(json!({
-            "neighbors": engine.neighbors_at_rung(
-                &targets,
+            access_modes,
+        } => {
+            let modes = parsed_access_modes(&access_modes);
+            Ok(json!({
+                "neighbors": engine.neighbors_at_rung(
+                    &targets,
+                    budget,
+                    min_confidence,
+                    depth,
+                    parsed_min_rung(&min_rung),
+                    modes.as_deref(),
+                )?,
+            }))
+        }
+        IpcCommand::Dead {
+            budget,
+            paths,
+            languages,
+            kinds,
+            min_confidence,
+        } => {
+            let filter = devmap_query::NameQueryFilter::new(&paths, &languages, &kinds)
+                .map_err(anyhow::Error::msg)?;
+            Ok(serde_json::to_value(engine.dead_symbols_filtered(
                 budget,
+                filter.as_ref(),
                 min_confidence,
-                depth,
-                parsed_min_rung(&min_rung),
-            )?,
-        })),
-        IpcCommand::Dead { budget } => Ok(serde_json::to_value(engine.dead_symbols(budget)?)?),
+            )?)?)
+        }
         IpcCommand::Skeleton { file, budget } => {
             Ok(serde_json::to_value(engine.skeleton(&file, budget)?)?)
         }
@@ -1917,17 +2586,19 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             depth,
             min_confidence,
+            min_rung,
             paths,
             languages,
             kinds,
         } => {
             let filter = devmap_query::NameQueryFilter::new(&paths, &languages, &kinds)
                 .map_err(anyhow::Error::msg)?;
+            let effective_confidence = min_confidence.max(rung_floor(&min_rung));
             Ok(serde_json::to_value(engine.explore_filtered(
                 &query,
                 limit,
                 budget,
-                min_confidence,
+                effective_confidence,
                 depth,
                 filter.as_ref(),
             )?)?)
@@ -1950,15 +2621,27 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             default_excludes,
         )?)?),
+        IpcCommand::ArchCheck {
+            config,
+            min_confidence,
+            since,
+        } => Ok(serde_json::to_value(engine.arch_check(
+            &devmap_query::ArchCheckOptions {
+                config_path: config,
+                min_confidence,
+                since_generation: since,
+            },
+        )?)?),
         IpcCommand::Affected {
             targets,
             budget,
             depth,
             min_confidence,
+            min_rung,
         } => Ok(serde_json::to_value(engine.affected_tests(
             &targets,
             budget,
-            min_confidence,
+            min_confidence.max(rung_floor(&min_rung)),
             depth,
         )?)?),
         IpcCommand::Suspects {
@@ -1968,7 +2651,7 @@ pub(crate) fn dispatch_with_stacked(
         } => {
             // Before the store, for the same reason as `Blast` above.
             check_since(&since).map_err(|error| anyhow::anyhow!(error))?;
-            let graph = git_joined_graph(store)?;
+            let graph = git_joined_graph(store, stacked)?;
             let root = graph.indexed_repo().to_path_buf();
             let until = indexed_head_of(&graph)?;
             Ok(serde_json::to_value(
@@ -1990,7 +2673,7 @@ pub(crate) fn dispatch_with_stacked(
             // cannot.
             let selector = blast_selector(since.as_deref(), at.as_deref())
                 .map_err(|error| anyhow::anyhow!(error))?;
-            let graph = git_joined_graph(store)?;
+            let graph = git_joined_graph(store, stacked)?;
             let root = graph.indexed_repo().to_path_buf();
             let until = indexed_head_of(&graph)?;
             let report = match selector {
@@ -2021,37 +2704,63 @@ pub(crate) fn dispatch_with_stacked(
             Ok(serde_json::to_value(report)?)
         }
         IpcCommand::Routes { filter, budget } => {
-            let root = route_scan_root(store)?;
-            let graph = devmap_query::graph_core_for_store_cancellable(store, cancel)?;
-            let mut mapped =
-                devmap_query::api_routes::route_map(&root, &graph, &route_scan_budget(cancel));
+            let root = route_scan_root(store, stacked)?;
+            let mut mapped = match stacked {
+                Some(stacked) => {
+                    let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
+                    let mut mapped = devmap_query::api_routes::route_map(
+                        &root,
+                        &graph,
+                        &route_scan_budget(cancel),
+                    );
+                    if let Some(filter) = filter.as_deref() {
+                        devmap_query::api_routes::retain_matching_routes(&mut mapped, filter);
+                    }
+                    mapped
+                }
+                None => devmap_query::api_routes::route_map_from_store(
+                    &root,
+                    store,
+                    &route_scan_budget(cancel),
+                    filter.as_deref(),
+                )?,
+            };
             // A scan the caller abandoned says so in `scan.cancelled`, but the
             // dispatcher's contract is the engine arms': a cancelled request
             // answers with `QueryCancelled`, never a value that could be read
             // as a finished route map. A cancel that arrives after a complete
             // scan returns `QueryCancelled` too, on purpose: the caller is gone.
             cancel.check()?;
-            if let Some(filter) = filter.as_deref() {
-                devmap_query::api_routes::retain_matching_routes(&mut mapped, filter);
-            }
             devmap_query::api_routes::budget_routes(&mut mapped, budget);
             Ok(mapped)
         }
         IpcCommand::ApiImpact { route } => {
-            let root = route_scan_root(store)?;
-            let graph = devmap_query::graph_core_for_store_cancellable(store, cancel)?;
-            let impact = devmap_query::api_routes::api_impact(
-                &root,
-                &graph,
-                &route_scan_budget(cancel),
-                &route,
-            );
+            let root = route_scan_root(store, stacked)?;
+            let impact = match stacked {
+                Some(stacked) => {
+                    let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
+                    devmap_query::api_routes::api_impact(
+                        &root,
+                        &graph,
+                        &route_scan_budget(cancel),
+                        &route,
+                    )
+                }
+                None => devmap_query::api_routes::api_impact_from_store(
+                    &root,
+                    store,
+                    &route_scan_budget(cancel),
+                    &route,
+                )?,
+            };
             cancel.check()?;
             Ok(impact)
         }
         IpcCommand::WorkspaceSearch { .. }
         | IpcCommand::WorkspaceLinks { .. }
-        | IpcCommand::FederateImpact { .. } => {
+        | IpcCommand::FederateImpact { .. }
+        | IpcCommand::WorkspaceClones { .. }
+        | IpcCommand::WorkspaceDead { .. } => {
             // Refused here rather than answered from the root this store
             // recorded: a store can be copied between checkouts, and the
             // registry these read decides which other repositories are opened.
@@ -2064,10 +2773,7 @@ pub(crate) fn dispatch_with_stacked(
             )
         }
         IpcCommand::Cypher { query, limit } => {
-            let graph = devmap_query::graph_core_for_store_cancellable(store, cancel)?;
-            let result = devmap_query::cypher::run(&graph, &query, limit);
-            // `cypher::run` does not observe cancel, so this check changes what
-            // is returned, not the work done; the row ceiling bounds that work.
+            let result = devmap_query::cypher::run_from_store(store, &query, limit, cancel)?;
             cancel.check()?;
             // A refusal is an error, exactly as the CLI exits non-zero on one:
             // "your query was not run" must not arrive looking like "your query
@@ -2096,21 +2802,286 @@ pub(crate) fn dispatch_with_stacked(
             kind,
             min_nodes,
             path,
+            include_tests,
+            cross_file_only,
+            min_similarity,
+            granularity,
         } => {
-            // `validate` has already rejected any kind string that is neither
-            // of the two, so `None` here means "no filter requested".
             let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
-            Ok(serde_json::to_value(engine.clones(
+            let gran = granularity
+                .as_deref()
+                .and_then(devmap_query::parse_clone_granularity)
+                .unwrap_or(devmap_analyze::CloneGranularity::Symbols);
+            let options = devmap_query::CloneQueryOptions {
+                kind: wanted,
+                min_nodes,
+                under: path.as_deref(),
+                include_tests,
+                cross_file_only,
+                min_similarity: min_similarity
+                    .unwrap_or(devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY),
+                granularity: gran,
+            };
+            Ok(serde_json::to_value(
+                engine.clones_with_options(budget, &options)?,
+            )?)
+        }
+        IpcCommand::CacheSyncConfig { .. } => {
+            anyhow::bail!(
+                "cache_sync_config is handled by the daemon transport, not store dispatch"
+            )
+        }
+        IpcCommand::Architecture {
+            subsystem,
+            layer,
+            depth,
+            budget,
+        } => {
+            let query = devmap_query::ArchitectureQuery {
+                subsystem,
+                layer,
+                depth,
+                budget,
+            };
+            Ok(serde_json::to_value(engine.architecture(&query)?)?)
+        }
+        IpcCommand::Bloat {
+            budget,
+            min_nodes,
+            min_bytes,
+            path,
+        } => Ok(serde_json::to_value(engine.bloat(
+            budget,
+            min_nodes,
+            min_bytes,
+            path.as_deref(),
+        )?)?),
+        IpcCommand::Intel { budget, kind, path } => {
+            let wanted = kind
+                .as_deref()
+                .and_then(devmap_query::parse_graph_intel_kind);
+            Ok(serde_json::to_value(engine.graph_intel(
                 budget,
                 wanted,
-                min_nodes,
                 path.as_deref(),
             )?)?)
         }
         IpcCommand::Build { .. } => {
             anyhow::bail!("delegated build is only supported over the daemon IPC socket")
         }
+        IpcCommand::Diagnostics {
+            check,
+            budget,
+            kind,
+            min_nodes,
+            path,
+        } => match check.as_str() {
+            "dead_symbols" => {
+                let mut payload = serde_json::to_value(engine.dead_symbols(budget)?)?;
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("check".to_string(), json!("dead_symbols"));
+                }
+                Ok(payload)
+            }
+            "clones" => {
+                let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
+                let mut payload = serde_json::to_value(engine.clones(
+                    budget,
+                    wanted,
+                    min_nodes,
+                    path.as_deref(),
+                )?)?;
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("check".to_string(), json!("clones"));
+                }
+                Ok(payload)
+            }
+            "graph_health" => load_graph_health_from_store(store),
+            other => anyhow::bail!(
+                "diagnostics check must be 'dead_symbols', 'clones', or 'graph_health', got '{other}'"
+            ),
+        },
+        IpcCommand::SemanticConflicts {
+            target_a,
+            target_b,
+            base_ref,
+            limit,
+        } => {
+            let root = route_scan_root(store, None)?;
+            let report = devmap_query::query_semantic_conflicts(
+                &root,
+                store,
+                &target_a,
+                &target_b,
+                base_ref.as_deref(),
+                limit,
+            )?;
+            cancel.check()?;
+            Ok(serde_json::to_value(report)?)
+        }
     }
+}
+
+fn unavailable_graph_health(reason: impl Into<String>, path: Option<String>) -> Value {
+    let reason_str = reason.into();
+    json!({
+        "check": "graph_health",
+        "available": false,
+        "reason": reason_str,
+        "path": path,
+        "generation_id": null,
+        "analysis_status": null,
+        "god_nodes": [],
+        "god_nodes_computed": false,
+        "god_nodes_shown": 0,
+        "god_nodes_total": 0,
+        "god_nodes_truncated": false,
+        "circular_imports": [],
+        "circular_imports_computed": false,
+        "circular_imports_shown": 0,
+        "circular_imports_total": 0,
+        "circular_imports_truncated": false,
+        "hotspots": [],
+        "hotspots_computed": false,
+        "hotspots_unavailable_reason": reason_str,
+        "hotspots_shown": 0,
+        "hotspots_total": 0,
+        "hotspots_truncated": false,
+        "hotspots_churn_truncated": false,
+        "unavailable": [],
+    })
+}
+
+fn load_graph_health_from_store(store: &Store) -> anyhow::Result<Value> {
+    let Some(repo_root) = store.latest_repo_root()? else {
+        return Ok(unavailable_graph_health(
+            "no indexed repository root recorded in store; run `devmap build --manifest` first",
+            None,
+        ));
+    };
+    let path = devmap_query::paths::code_graph_path(&repo_root);
+    let path_str = path.to_string_lossy().into_owned();
+    if !path.is_file() {
+        return Ok(unavailable_graph_health(
+            format!("no code_graph.json at {path_str}; run `devmap build --manifest` first"),
+            Some(path_str),
+        ));
+    }
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            return Ok(unavailable_graph_health(
+                format!("failed to read code_graph.json at {path_str}: {err}"),
+                Some(path_str),
+            ));
+        }
+    };
+    let doc: Value = match serde_json::from_str(&raw) {
+        Ok(doc) => doc,
+        Err(err) => {
+            return Ok(unavailable_graph_health(
+                format!("failed to parse code_graph.json at {path_str}: {err}"),
+                Some(path_str),
+            ));
+        }
+    };
+    let Some(meta) = doc.get("meta").and_then(Value::as_object) else {
+        return Ok(unavailable_graph_health(
+            format!("code_graph.json at {path_str} is missing a `meta` object"),
+            Some(path_str),
+        ));
+    };
+    let rust_meta = meta.get("devmap_rust").and_then(Value::as_object);
+
+    let god_nodes = meta
+        .get("god_nodes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let circular_imports = meta
+        .get("circular_imports")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let hotspots = meta
+        .get("hotspots")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let bool_field = |key: &str| -> bool {
+        rust_meta
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    };
+    let usize_field = |key: &str, fallback: usize| -> usize {
+        rust_meta
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(fallback)
+    };
+    let str_field = |key: &str| -> String {
+        rust_meta
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    let god_nodes_shown = usize_field("god_nodes_shown", god_nodes.len());
+    let god_nodes_total = usize_field("god_nodes_total", god_nodes_shown);
+    let circular_imports_shown = usize_field("circular_imports_shown", circular_imports.len());
+    let circular_imports_total = usize_field("circular_imports_total", circular_imports_shown);
+    let hotspots_shown = usize_field("hotspots_shown", hotspots.len());
+    let hotspots_total = usize_field("hotspots_total", hotspots_shown);
+    let hotspots_computed = bool_field("hotspots_computed");
+    let mut hotspots_unavailable_reason = str_field("hotspots_unavailable_reason");
+    if !hotspots_computed && hotspots_unavailable_reason.is_empty() {
+        hotspots_unavailable_reason =
+            "hotspots were not computed in this code_graph.json".to_string();
+    }
+
+    let generation_id = rust_meta
+        .and_then(|m| m.get("generation_id"))
+        .and_then(Value::as_i64);
+    let analysis_status = rust_meta
+        .and_then(|m| m.get("analysis_status"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let unavailable = rust_meta
+        .and_then(|m| m.get("unavailable"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    Ok(json!({
+        "check": "graph_health",
+        "available": true,
+        "reason": null,
+        "path": path_str,
+        "generation_id": generation_id,
+        "analysis_status": analysis_status,
+        "god_nodes": god_nodes,
+        "god_nodes_computed": bool_field("god_nodes_computed"),
+        "god_nodes_shown": god_nodes_shown,
+        "god_nodes_total": god_nodes_total,
+        "god_nodes_truncated": bool_field("god_nodes_truncated"),
+        "circular_imports": circular_imports,
+        "circular_imports_computed": bool_field("circular_imports_computed"),
+        "circular_imports_shown": circular_imports_shown,
+        "circular_imports_total": circular_imports_total,
+        "circular_imports_truncated": bool_field("circular_imports_truncated"),
+        "hotspots": hotspots,
+        "hotspots_computed": hotspots_computed,
+        "hotspots_unavailable_reason": hotspots_unavailable_reason,
+        "hotspots_shown": hotspots_shown,
+        "hotspots_total": hotspots_total,
+        "hotspots_truncated": bool_field("hotspots_truncated"),
+        "hotspots_churn_truncated": bool_field("hotspots_churn_truncated"),
+        "unavailable": unavailable,
+    }))
 }
 
 async fn write_envelope<S>(stream: &mut S, envelope: &Envelope) -> anyhow::Result<()>
@@ -2263,9 +3234,283 @@ fn frame_read_refusal(error: &FrameReadError) -> Option<Envelope> {
     }
 }
 
+/// Default maximum number of pooled read-only `Store` handles used by the
+/// daemon's IPC transport.
+pub const DAEMON_READER_POOL_CAP: usize = crate::repo_scope::STORE_POOL_CAP;
+
+struct ReaderPoolState {
+    idle: Vec<Arc<Store>>,
+    checked_out: usize,
+    cap: usize,
+}
+
+/// Bounded pool of read-only `Store` handles for daemon IPC read dispatch.
+///
+/// The daemon keeps its dedicated read-write `primary` `Arc<Store>` for the
+/// file watcher (`enqueue_pending_paths_under_root`), `WatcherLive`, and
+/// background `drain_pending_batch`. Concurrent IPC queries check out separate
+/// read-only WAL handles from this pool (sharing `primary`'s in-memory
+/// source-freshness verdict cache and live-watcher flag via
+/// [`Store::share_freshness_state_from`]) so reads never stall behind
+/// `Store::save_generation_tuned` or behind each other.
+///
+/// For in-memory stores (`store_path == None`), or if opening a read-only
+/// handle fails (e.g. file unlinked during shutdown), checkouts fall back
+/// cleanly to sharing `primary`.
+pub struct DaemonReaderPool {
+    primary: Arc<Store>,
+    store_path: Option<std::path::PathBuf>,
+    state: Arc<std::sync::Mutex<ReaderPoolState>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl DaemonReaderPool {
+    pub fn new(primary: Arc<Store>, store_path: Option<std::path::PathBuf>) -> Self {
+        Self::with_cap(primary, store_path, DAEMON_READER_POOL_CAP)
+    }
+
+    pub fn with_cap(
+        primary: Arc<Store>,
+        store_path: Option<std::path::PathBuf>,
+        cap: usize,
+    ) -> Self {
+        Self {
+            primary,
+            store_path,
+            state: Arc::new(std::sync::Mutex::new(ReaderPoolState {
+                idle: Vec::new(),
+                checked_out: 0,
+                cap: cap.max(1),
+            })),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// Construct a pool backed by `primary`'s on-disk path when it has one,
+    /// falling back to single-handle sharing for in-memory stores.
+    pub fn from_store(primary: Arc<Store>) -> Self {
+        let store_path = primary.db_path().map(std::path::Path::to_path_buf);
+        Self::new(primary, store_path)
+    }
+
+    /// Single-handle fallback pool that always serves `primary` directly.
+    pub fn single(primary: Arc<Store>) -> Self {
+        Self::new(primary, None)
+    }
+
+    fn try_checkout(&self) -> Option<DaemonStoreLease> {
+        let Some(ref path) = self.store_path else {
+            return Some(DaemonStoreLease::shared(Arc::clone(&self.primary)));
+        };
+
+        enum Action {
+            Hit(Arc<Store>),
+            NeedOpen,
+            Full,
+        }
+
+        let (action, dropped) = {
+            let mut state = crate::lock_recover(&self.state);
+            let mut dropped = Vec::new();
+            let mut hit = None;
+            while let Some(store) = state.idle.pop() {
+                if store.is_poisoned() {
+                    dropped.push(store);
+                    continue;
+                }
+                state.checked_out += 1;
+                hit = Some(store);
+                break;
+            }
+            let action = if let Some(store) = hit {
+                Action::Hit(store)
+            } else if state.checked_out < state.cap {
+                state.checked_out += 1;
+                Action::NeedOpen
+            } else {
+                Action::Full
+            };
+            (action, dropped)
+        };
+        drop(dropped);
+
+        match action {
+            Action::Hit(store) => Some(DaemonStoreLease::pooled(
+                store,
+                Arc::downgrade(&self.state),
+                Arc::clone(&self.notify),
+            )),
+            Action::NeedOpen => {
+                let reservation = DaemonOpenReservation {
+                    state: Arc::downgrade(&self.state),
+                    notify: Arc::clone(&self.notify),
+                    active: true,
+                };
+                match Store::open_read_only_with(path, crate::repo_scope::POOLED_READER_MEMORY) {
+                    Ok(mut reader) => {
+                        reader.share_freshness_state_from(&self.primary);
+                        Some(reservation.into_lease(Arc::new(reader)))
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            "daemon reader pool could not open {path:?} read-only, falling back to primary store: {error}"
+                        );
+                        drop(reservation);
+                        Some(DaemonStoreLease::shared(Arc::clone(&self.primary)))
+                    }
+                }
+            }
+            Action::Full => None,
+        }
+    }
+
+    pub async fn checkout(
+        &self,
+        limit: Duration,
+        cancel: &devmap_query::Cancel,
+    ) -> Result<DaemonStoreLease, String> {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(lease) = self.try_checkout() {
+                return Ok(lease);
+            }
+            if cancel.is_cancelled() {
+                return Err("query cancelled while waiting for a reader handle".to_string());
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "query exceeded {limit:?} waiting for a reader handle"
+                ));
+            }
+            let wait = remaining.min(Duration::from_millis(50));
+            let _ = tokio::time::timeout(wait, notified).await;
+        }
+    }
+}
+
+struct DaemonLeaseReturn {
+    state: std::sync::Weak<std::sync::Mutex<ReaderPoolState>>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+/// RAII lease for a [`Store`] checked out from [`DaemonReaderPool`].
+///
+/// Dropping the lease (including during a `spawn_blocking` worker panic)
+/// returns a healthy handle to the pool or drops a poisoned handle outside the
+/// pool lock and wakes a waiting task.
+pub struct DaemonStoreLease {
+    store: Option<Arc<Store>>,
+    return_target: Option<DaemonLeaseReturn>,
+}
+
+impl DaemonStoreLease {
+    fn pooled(
+        store: Arc<Store>,
+        state: std::sync::Weak<std::sync::Mutex<ReaderPoolState>>,
+        notify: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            store: Some(store),
+            return_target: Some(DaemonLeaseReturn { state, notify }),
+        }
+    }
+
+    fn shared(store: Arc<Store>) -> Self {
+        Self {
+            store: Some(store),
+            return_target: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        self.store
+            .as_ref()
+            .expect("DaemonStoreLease always holds a Store until Drop")
+    }
+}
+
+impl std::ops::Deref for DaemonStoreLease {
+    type Target = Store;
+
+    fn deref(&self) -> &Self::Target {
+        self.store
+            .as_ref()
+            .expect("DaemonStoreLease always holds a Store until Drop")
+    }
+}
+
+impl Drop for DaemonStoreLease {
+    fn drop(&mut self) {
+        let Some(store) = self.store.take() else {
+            return;
+        };
+        let Some(target) = self.return_target.take() else {
+            drop(store);
+            return;
+        };
+        let to_drop = if let Some(state) = target.state.upgrade() {
+            let mut guard = crate::lock_recover(&state);
+            guard.checked_out = guard.checked_out.saturating_sub(1);
+            if !store.is_poisoned() && guard.idle.len() + guard.checked_out < guard.cap {
+                guard.idle.push(store);
+                None
+            } else {
+                Some(store)
+            }
+        } else {
+            Some(store)
+        };
+        target.notify.notify_one();
+        drop(to_drop);
+    }
+}
+
+struct DaemonOpenReservation {
+    state: std::sync::Weak<std::sync::Mutex<ReaderPoolState>>,
+    notify: Arc<tokio::sync::Notify>,
+    active: bool,
+}
+
+impl DaemonOpenReservation {
+    fn into_lease(mut self, store: Arc<Store>) -> DaemonStoreLease {
+        self.active = false;
+        DaemonStoreLease::pooled(store, self.state.clone(), Arc::clone(&self.notify))
+    }
+}
+
+impl Drop for DaemonOpenReservation {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(state) = self.state.upgrade() {
+            let mut guard = crate::lock_recover(&state);
+            guard.checked_out = guard.checked_out.saturating_sub(1);
+        }
+        self.notify.notify_one();
+    }
+}
+
 pub async fn handle_stream_with_state<S>(
-    mut stream: S,
+    stream: S,
     store: Arc<Store>,
+    state: &ServeState,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_stream_with_pool(stream, Arc::new(DaemonReaderPool::single(store)), state).await
+}
+
+pub async fn handle_stream_with_pool<S>(
+    mut stream: S,
+    pool: Arc<DaemonReaderPool>,
     state: &ServeState,
 ) -> anyhow::Result<()>
 where
@@ -2295,38 +3540,155 @@ where
         Ok(request) => match validate_request(&request) {
             Err(error) => failure("invalid_parameters", error),
             Ok(()) => {
-                state.activity.touch();
-                match request.command {
-                    IpcCommand::Build {
-                        affected,
-                        deleted,
-                        verify_rows,
-                        resolve_limits,
-                    } => {
-                        if let Some(handler) = state.build_handler.as_ref().map(Arc::clone) {
-                            let build_req = crate::resident::DelegatedBuildRequest {
-                                affected,
-                                deleted,
-                                verify_rows,
-                                resolve_limits,
-                            };
-                            dispatch_build_with_timeout(handler, build_req, BUILD_TIMEOUT).await
-                        } else {
-                            failure(
-                                "build_unavailable",
-                                "delegated build is not enabled on this IPC endpoint",
-                            )
-                        }
-                    }
-                    _ => {
-                        dispatch_with_timeout(
-                            Arc::clone(&store),
-                            request,
-                            QUERY_TIMEOUT,
-                            devmap_query::Cancel::new(),
-                            &state.unapplied,
+                if let IpcCommand::Handshake {
+                    client_build_id,
+                    client_binary_version,
+                    client_schema_version,
+                } = &request.command
+                {
+                    if request.version != PROTOCOL_VERSION {
+                        failure(
+                            "request_failed",
+                            format!(
+                                "unsupported protocol version {}; server requires {}",
+                                request.version, PROTOCOL_VERSION
+                            ),
                         )
-                        .await
+                    } else {
+                        let binary_replaced = crate::binary_identity::should_retire_for_new_binary(
+                            &state.identity.started_executable,
+                            &crate::binary_identity::executable_identity(),
+                        );
+                        let build_mismatch = match (
+                            client_build_id.as_deref(),
+                            state.identity.build_id.as_deref(),
+                        ) {
+                            (Some(client), Some(server)) => client != server,
+                            _ => false,
+                        };
+                        let version_mismatch = client_binary_version
+                            .as_deref()
+                            .is_some_and(|v| v != env!("CARGO_PKG_VERSION"));
+                        let schema_mismatch = client_schema_version
+                            .is_some_and(|s| s != devmap_store::CURRENT_SCHEMA_VERSION);
+                        let retiring = state.is_retire_requested()
+                            || binary_replaced
+                            || build_mismatch
+                            || version_mismatch
+                            || schema_mismatch;
+                        if retiring {
+                            state.request_retire();
+                        }
+                        success(json!({
+                            "protocol_version": PROTOCOL_VERSION,
+                            "binary_version": env!("CARGO_PKG_VERSION"),
+                            "build_id": state.identity.build_id,
+                            "schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+                            "store_path": state
+                                .identity
+                                .store_path
+                                .as_ref()
+                                .map(|p| p.display().to_string()),
+                            "retiring": retiring,
+                        }))
+                    }
+                } else {
+                    state.activity.touch();
+                    match request.command {
+                        IpcCommand::Build {
+                            affected,
+                            deleted,
+                            verify_rows,
+                            resolve_limits,
+                        } => {
+                            if let Some(handler) = state.build_handler.as_ref().map(Arc::clone) {
+                                let build_req = crate::resident::DelegatedBuildRequest {
+                                    affected,
+                                    deleted,
+                                    verify_rows,
+                                    resolve_limits,
+                                };
+                                dispatch_build_with_timeout(handler, build_req, BUILD_TIMEOUT).await
+                            } else {
+                                failure(
+                                    "build_unavailable",
+                                    "delegated build is not enabled on this IPC endpoint",
+                                )
+                            }
+                        }
+                        IpcCommand::CacheSyncConfig {
+                            relay_url,
+                            relay_token,
+                            encryption_key,
+                            scope,
+                            space_id,
+                            crypto_preview,
+                            pull_on_attach,
+                        } => match crate::cache_sync::CacheSyncCredentials::validated(
+                            &relay_url,
+                            relay_token.as_str(),
+                            encryption_key.as_str(),
+                            &scope,
+                            space_id.as_deref(),
+                            crypto_preview,
+                        ) {
+                            Ok(creds) => {
+                                let pull_queued = state.cache_sync.configure(creds, pull_on_attach);
+                                success(json!({
+                                    "configured": true,
+                                    "pull_queued": pull_queued,
+                                }))
+                            }
+                            Err(err) => failure("invalid_parameters", err),
+                        },
+                        IpcCommand::FederateImpact { .. } if state.owner_root.is_some() => {
+                            let owner = state.owner_root.clone().unwrap();
+                            let cancel = devmap_query::Cancel::new();
+                            let worker_cancel = cancel.clone();
+                            let cmd = request.command;
+                            let dispatched = tokio::time::timeout(
+                                QUERY_TIMEOUT,
+                                tokio::task::spawn_blocking(move || {
+                                    crate::workspace_tools::answer(&owner, &cmd, &worker_cancel)
+                                }),
+                            )
+                            .await;
+                            match dispatched {
+                                Err(_) => {
+                                    cancel.cancel();
+                                    failure(
+                                        "query_timeout",
+                                        format!("query exceeded {QUERY_TIMEOUT:?}"),
+                                    )
+                                }
+                                Ok(Err(error)) => {
+                                    failure("internal_error", format!("query task failed: {error}"))
+                                }
+                                Ok(Ok(Ok(result))) => success(result),
+                                Ok(Ok(Err(error))) => failure("request_failed", error.to_string()),
+                            }
+                        }
+                        _ => {
+                            let is_status = matches!(request.command, IpcCommand::Status { .. });
+                            let mut env = dispatch_with_pool_timeout(
+                                pool,
+                                request,
+                                QUERY_TIMEOUT,
+                                devmap_query::Cancel::new(),
+                                &state.unapplied,
+                            )
+                            .await;
+                            if is_status && state.owner_root.is_some() {
+                                if let Some(Value::Object(ref mut map)) = env.result {
+                                    if let Ok(sync_val) =
+                                        serde_json::to_value(state.cache_sync.snapshot())
+                                    {
+                                        map.insert("cache_sync".into(), sync_val);
+                                    }
+                                }
+                            }
+                            env
+                        }
                     }
                 }
             }
@@ -2477,6 +3839,7 @@ pub fn send_ipc_build_request(
 ///
 /// `cancel` is a parameter rather than a local so a test can hold the same
 /// handle the abandoned task was given and assert it was actually tripped.
+#[cfg_attr(not(test), allow(dead_code))]
 async fn dispatch_with_timeout(
     store: Arc<Store>,
     request: IpcRequest,
@@ -2484,14 +3847,43 @@ async fn dispatch_with_timeout(
     cancel: devmap_query::Cancel,
     unapplied: &UnappliedEdits,
 ) -> Envelope {
+    dispatch_with_pool_timeout(
+        Arc::new(DaemonReaderPool::single(store)),
+        request,
+        limit,
+        cancel,
+        unapplied,
+    )
+    .await
+}
+
+async fn dispatch_with_pool_timeout(
+    pool: Arc<DaemonReaderPool>,
+    request: IpcRequest,
+    limit: Duration,
+    cancel: devmap_query::Cancel,
+    unapplied: &UnappliedEdits,
+) -> Envelope {
+    let started = std::time::Instant::now();
+    let lease = match pool.checkout(limit, &cancel).await {
+        Ok(lease) => lease,
+        Err(message) => {
+            cancel.cancel();
+            return failure("query_timeout", message);
+        }
+    };
+    let remaining = limit.saturating_sub(started.elapsed());
     let worker_cancel = cancel.clone();
     // Read out of the shared record before the work moves to the blocking pool:
     // `status` needs the daemon's view of what it failed to write down, and the
     // closure cannot borrow it across the spawn.
     let dropped = unapplied.snapshot();
     let dispatched = tokio::time::timeout(
-        limit,
-        tokio::task::spawn_blocking(move || dispatch(&store, request, &worker_cancel, &dropped)),
+        remaining,
+        tokio::task::spawn_blocking(move || {
+            let lease = lease;
+            dispatch(&lease, request, &worker_cancel, &dropped)
+        }),
     )
     .await;
     match dispatched {
@@ -2701,6 +4093,15 @@ impl UnixIpcServer {
     }
 
     pub async fn run(self, store: Arc<Store>, state: Arc<ServeState>) -> anyhow::Result<()> {
+        self.run_with_pool(Arc::new(DaemonReaderPool::from_store(store)), state)
+            .await
+    }
+
+    pub async fn run_with_pool(
+        self,
+        pool: Arc<DaemonReaderPool>,
+        state: Arc<ServeState>,
+    ) -> anyhow::Result<()> {
         let admission = crate::admission::Admission::new(MAX_CONCURRENT_CONNECTIONS);
         let mut consecutive_accept_errors: u32 = 0;
         loop {
@@ -2717,11 +4118,11 @@ impl UnixIpcServer {
                         .admit()
                         .await
                         .ok_or_else(|| anyhow::anyhow!("connection semaphore closed"))?;
-                    let store = Arc::clone(&store);
+                    let pool = Arc::clone(&pool);
                     let state = Arc::clone(&state);
                     tokio::spawn(async move {
                         let _permit = permit;
-                        if let Err(error) = handle_stream_with_state(stream, store, &state).await {
+                        if let Err(error) = handle_stream_with_pool(stream, pool, &state).await {
                             tracing::warn!("IPC connection failed: {error}");
                         }
                     });
@@ -2788,6 +4189,22 @@ pub async fn run_named_pipe(
     state: Arc<ServeState>,
     on_listening: impl FnOnce(),
 ) -> anyhow::Result<()> {
+    run_named_pipe_with_pool(
+        Arc::new(DaemonReaderPool::from_store(store)),
+        name,
+        state,
+        on_listening,
+    )
+    .await
+}
+
+#[cfg(windows)]
+pub async fn run_named_pipe_with_pool(
+    pool: Arc<DaemonReaderPool>,
+    name: &str,
+    state: Arc<ServeState>,
+    on_listening: impl FnOnce(),
+) -> anyhow::Result<()> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     // A Unix-shaped `--socket C:\..\x.sock` reaches here as-is. Windows would
@@ -2834,11 +4251,11 @@ pub async fn run_named_pipe(
             .ok_or_else(|| anyhow::anyhow!("connection semaphore closed"))?;
         let connected = server;
         server = ServerOptions::new().create(name)?;
-        let store = Arc::clone(&store);
+        let pool = Arc::clone(&pool);
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(error) = handle_stream_with_state(connected, store, &state).await {
+            if let Err(error) = handle_stream_with_pool(connected, pool, &state).await {
                 tracing::warn!("named-pipe IPC connection failed: {error}");
             }
         });
@@ -3049,6 +4466,7 @@ mod tests {
                 budget: 10,
                 min_confidence,
                 min_rung: None,
+                access_modes: None,
             },
         };
 
@@ -3141,6 +4559,7 @@ mod tests {
                 budget: 8_000,
                 depth: 2,
                 min_confidence: 0.0,
+                min_rung: None,
                 paths: Vec::new(),
                 languages: Vec::new(),
                 kinds: Vec::new(),
@@ -3248,7 +4667,8 @@ mod tests {
             command: IpcCommand::Ask {
                 query: "widget".to_string(),
                 budget: 2_000,
-                min_confidence: devmap_query::ASK_DEFAULT_MIN_CONFIDENCE,
+                min_confidence: Some(devmap_query::ASK_DEFAULT_MIN_CONFIDENCE),
+                min_rung: None,
                 paths: vec!["frontend".to_string()],
                 languages: Vec::new(),
             },
@@ -3370,6 +4790,7 @@ mod tests {
                 budget: 2_000,
                 depth: 2,
                 min_confidence: 0.0,
+                min_rung: None,
             },
         };
         let value = dispatch(
@@ -3410,6 +4831,7 @@ mod tests {
                 budget: 2_000,
                 depth: 1,
                 min_confidence: 0.0,
+                min_rung: None,
                 paths: Vec::new(),
                 languages: Vec::new(),
                 kinds: Vec::new(),
@@ -3425,6 +4847,7 @@ mod tests {
                 budget: 2_000,
                 depth: 1,
                 min_confidence: 0.0,
+                min_rung: None,
             },
         };
         assert!(validate_request(&affected(devmap_query::MAX_NEIGHBOR_TARGETS)).is_ok());
@@ -3439,6 +4862,7 @@ mod tests {
                 budget: 2_000,
                 depth: 1,
                 min_confidence: 0.0,
+                min_rung: None,
             },
         };
         assert!(validate_request(&oversized).is_err());
@@ -3467,6 +4891,7 @@ mod tests {
                 depth: 1,
                 min_confidence: 0.0,
                 min_rung: None,
+                access_modes: None,
             },
         };
         let value = dispatch(
@@ -3530,6 +4955,7 @@ mod tests {
                 depth: 1,
                 min_confidence: 0.0,
                 min_rung: None,
+                access_modes: None,
             },
         };
         let limit = devmap_query::MAX_NEIGHBOR_TARGETS;
@@ -3686,7 +5112,9 @@ mod tests {
                 target: "a.go::T.m".to_string(),
                 budget: 10,
                 depth,
+                min_confidence: 0.0,
                 min_rung: None,
+                access_modes: None,
                 layers: false,
             },
         };
@@ -3701,6 +5129,7 @@ mod tests {
                 to: Some(to),
                 budget: 10,
                 depth: 1,
+                min_confidence: 0.0,
                 min_rung: None,
             },
         };
@@ -3727,7 +5156,9 @@ mod tests {
                 target: "a.py::f".to_string(),
                 budget: 10,
                 depth: 2,
+                min_confidence: 0.0,
                 min_rung: min_rung.map(str::to_string),
+                access_modes: None,
                 layers,
             },
         };
@@ -3911,7 +5342,7 @@ mod tests {
         let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
         let request = IpcRequest {
             version: PROTOCOL_VERSION,
-            command: IpcCommand::Status,
+            command: IpcCommand::Status { summary: false },
         };
         let cancel = devmap_query::Cancel::new();
 
@@ -4343,6 +5774,7 @@ mod tests {
                 to: Some(destination),
                 budget: 2_000,
                 depth: 3,
+                min_confidence: 0.0,
                 min_rung: None,
             },
         };
@@ -4410,7 +5842,7 @@ mod tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -4491,7 +5923,7 @@ mod tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -4525,7 +5957,7 @@ mod tests {
                 store,
                 IpcRequest {
                     version: PROTOCOL_VERSION,
-                    command: IpcCommand::Status,
+                    command: IpcCommand::Status { summary: false },
                 },
                 &devmap_query::Cancel::new(),
                 &UnappliedEdits::default(),
@@ -5267,7 +6699,7 @@ mod hardening_limit_tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -5342,7 +6774,7 @@ mod hardening_limit_tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status,
+                command: IpcCommand::Status { summary: false },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -5358,6 +6790,328 @@ mod hardening_limit_tests {
             "by_language must be on the status payload: {ipc}"
         );
         drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ipc_handshake_accepts_matching_identity_and_retires_on_build_mismatch() {
+        let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let state = ServeState::with_identity(
+            ServeIdentity {
+                build_id: Some("build-aaa".to_owned()),
+                store_path: Some(std::path::PathBuf::from("/tmp/example/devmap.sqlite")),
+                started_executable: crate::binary_identity::executable_identity(),
+            },
+            Arc::clone(&notify),
+        );
+
+        async fn send_handshake(
+            req: serde_json::Value,
+            state: &ServeState,
+            store: Arc<Store>,
+        ) -> serde_json::Value {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let mut line = serde_json::to_vec(&req).unwrap();
+            line.push(b'\n');
+            client.write_all(&line).await.unwrap();
+            client.shutdown().await.unwrap();
+            handle_stream_with_state(server, store, state)
+                .await
+                .expect("handshake stream must succeed");
+            let mut resp = String::new();
+            tokio::io::AsyncReadExt::read_to_string(&mut client, &mut resp)
+                .await
+                .unwrap();
+            serde_json::from_str::<serde_json::Value>(resp.trim()).unwrap()
+        }
+
+        // Matching handshake: ok, retiring=false, state not retired.
+        let matched = send_handshake(
+            json!({
+                "version": PROTOCOL_VERSION,
+                "cmd": "handshake",
+                "client_build_id": "build-aaa",
+                "client_binary_version": env!("CARGO_PKG_VERSION"),
+                "client_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+            }),
+            &state,
+            Arc::clone(&store),
+        )
+        .await;
+        assert_eq!(matched["ok"], true, "matched handshake: {matched}");
+        assert_eq!(matched["result"]["build_id"], "build-aaa");
+        assert_eq!(
+            matched["result"]["schema_version"],
+            devmap_store::CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(matched["result"]["retiring"], false);
+        assert!(
+            !state.is_retire_requested(),
+            "matching handshake must not trigger retirement"
+        );
+
+        // Mismatched build_id: retiring=true and daemon retirement flag set.
+        let mismatched = send_handshake(
+            json!({
+                "version": PROTOCOL_VERSION,
+                "cmd": "handshake",
+                "client_build_id": "build-bbb",
+                "client_binary_version": env!("CARGO_PKG_VERSION"),
+                "client_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+            }),
+            &state,
+            Arc::clone(&store),
+        )
+        .await;
+        assert_eq!(mismatched["ok"], true, "mismatched handshake: {mismatched}");
+        assert_eq!(mismatched["result"]["retiring"], true);
+        assert!(
+            state.is_retire_requested(),
+            "build_id mismatch must request daemon retirement"
+        );
+    }
+
+    #[test]
+    fn ipc_status_includes_cli_parity_fields() {
+        let store = Store::open_in_memory().expect("in-memory store");
+        let ipc = dispatch(
+            &store,
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::Status { summary: false },
+            },
+            &devmap_query::Cancel::new(),
+            &UnappliedEdits::default(),
+        )
+        .unwrap();
+        for key in [
+            "search_index_damaged",
+            "quarantined_paths",
+            "policy_rule_set",
+            "policy_stamp_current",
+            "budget_refused",
+        ] {
+            assert!(
+                ipc.get(key).is_some(),
+                "IPC Status must include CLI parity field `{key}`: {ipc}"
+            );
+        }
+        assert_eq!(ipc["search_index_damaged"], false);
+        assert!(ipc["quarantined_paths"].is_array());
+        assert!(ipc["budget_refused"].is_null());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn daemon_reader_pool_serves_reads_without_waiting_for_writer_and_shares_freshness() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-daemon-pool-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("lib.py"), "def helper():\n    return 42\n").unwrap();
+        let extraction = devmap_extract::extract_file(
+            "lib.py",
+            &std::fs::read_to_string(root.join("lib.py")).unwrap(),
+        );
+        let extractions = vec![extraction];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+
+        let db = root.join("index.sqlite");
+        let primary = Arc::new(Store::open(&db).unwrap());
+        primary
+            .save_generation_with_opts(
+                &extractions,
+                &resolution,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(root.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Mark WatcherLive on primary and populate freshness verdict.
+        primary.set_watcher_live(true);
+        let _ = primary.status("daemon").unwrap();
+
+        let pool = Arc::new(DaemonReaderPool::new(
+            Arc::clone(&primary),
+            Some(db.clone()),
+        ));
+        let cancel = devmap_query::Cancel::new();
+
+        // Checked-out pooled handle is distinct from primary, uses
+        // POOLED_READER_MEMORY, and shares WatcherLive + freshness state.
+        let lease = pool
+            .checkout(Duration::from_secs(5), &cancel)
+            .await
+            .expect("checkout pooled daemon reader");
+        assert!(!Arc::ptr_eq(lease.store(), &primary));
+        assert_eq!(
+            lease.memory_settings().unwrap(),
+            crate::repo_scope::POOLED_READER_MEMORY
+        );
+        assert!(
+            lease.watcher_live(),
+            "pooled reader must observe WatcherLive"
+        );
+        assert_eq!(
+            lease.query_source_freshness().fresh,
+            Some(true),
+            "pooled reader must observe primary's freshness verdict"
+        );
+        primary.set_watcher_live(false);
+        assert!(
+            !lease.watcher_live(),
+            "clearing WatcherLive on primary must propagate to pooled reader"
+        );
+        primary.set_watcher_live(true);
+        drop(lease);
+
+        // Dispatch concurrent IPC search + status through the reader pool while
+        // primary runs a generation write in parallel on a blocking thread.
+        let writer_primary = Arc::clone(&primary);
+        let writer_root = root.clone();
+        let writer_extractions = extractions.clone();
+        let writer_resolution = resolution;
+        let writer_analysis = analysis;
+        let writer = tokio::task::spawn_blocking(move || {
+            for _ in 0..3 {
+                writer_primary
+                    .save_generation_with_opts(
+                        &writer_extractions,
+                        &writer_resolution,
+                        &writer_analysis,
+                        devmap_store::GenerationWriteOpts {
+                            repo_root: Some(writer_root.to_string_lossy().into_owned()),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
+        });
+
+        let mut read_tasks = Vec::new();
+        for _ in 0..4 {
+            let pool = Arc::clone(&pool);
+            read_tasks.push(tokio::spawn(async move {
+                let unapplied = UnappliedEdits::default();
+                let search = dispatch_with_pool_timeout(
+                    Arc::clone(&pool),
+                    IpcRequest {
+                        version: PROTOCOL_VERSION,
+                        command: IpcCommand::Search {
+                            query: "helper".to_string(),
+                            budget: 4000,
+                            semantic: false,
+                            paths: Vec::new(),
+                            languages: Vec::new(),
+                            kinds: Vec::new(),
+                        },
+                    },
+                    Duration::from_secs(5),
+                    devmap_query::Cancel::new(),
+                    &unapplied,
+                )
+                .await;
+                assert!(search.ok, "pooled search must succeed: {search:?}");
+                let status = dispatch_with_pool_timeout(
+                    pool,
+                    IpcRequest {
+                        version: PROTOCOL_VERSION,
+                        command: IpcCommand::Status { summary: false },
+                    },
+                    Duration::from_secs(5),
+                    devmap_query::Cancel::new(),
+                    &unapplied,
+                )
+                .await;
+                assert!(status.ok, "pooled status must succeed: {status:?}");
+            }));
+        }
+
+        writer.await.expect("writer finished");
+        for task in read_tasks {
+            task.await.expect("reader finished");
+        }
+
+        drop(pool);
+        drop(primary);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn panic_inside_spawn_blocking_ipc_worker_releases_daemon_pool_permit() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-daemon-panic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("index.sqlite");
+        let primary = Arc::new(Store::open(&db).unwrap());
+        let pool = Arc::new(DaemonReaderPool::with_cap(
+            Arc::clone(&primary),
+            Some(db.clone()),
+            2,
+        ));
+        let cancel = devmap_query::Cancel::new();
+
+        // Trigger 4 panics (> cap=2) while holding DaemonStoreLeases inside
+        // spawn_blocking. Every unwind must return its slot cleanly.
+        for _ in 0..4 {
+            let lease = pool
+                .checkout(Duration::from_secs(5), &cancel)
+                .await
+                .expect("checkout before panic");
+            let joined = tokio::task::spawn_blocking(move || {
+                let _held = lease;
+                panic!("simulated IPC worker panic while holding DaemonStoreLease");
+            })
+            .await;
+            assert!(joined.unwrap_err().is_panic());
+        }
+
+        // Pool must still allow 2 concurrent checkouts and serve requests.
+        let l1 = pool
+            .checkout(Duration::from_secs(5), &cancel)
+            .await
+            .expect("first checkout after panics");
+        let l2 = pool
+            .checkout(Duration::from_secs(5), &cancel)
+            .await
+            .expect("second checkout after panics");
+        assert!(!Arc::ptr_eq(l1.store(), l2.store()));
+        drop((l1, l2));
+
+        let env = dispatch_with_pool_timeout(
+            Arc::clone(&pool),
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::Status { summary: false },
+            },
+            Duration::from_secs(5),
+            devmap_query::Cancel::new(),
+            &UnappliedEdits::default(),
+        )
+        .await;
+        assert!(env.ok, "status must succeed after worker panics: {env:?}");
+
+        drop(pool);
+        drop(primary);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
@@ -5389,6 +7143,49 @@ mod workspace_socket_tests {
                 refused.to_string().contains("answered only over MCP"),
                 "{request}: {refused}"
             );
+        }
+    }
+
+    #[test]
+    fn access_modes_validation_and_impact_layers_refusal() {
+        // layers: true + access_modes is refused.
+        let layered_impact: IpcRequest = serde_json::from_value(json!({
+            "version": 1,
+            "cmd": "impact",
+            "target": "hub",
+            "layers": true,
+            "access_modes": ["write"]
+        }))
+        .expect("deserialize impact");
+        let err = validate_request(&layered_impact)
+            .expect_err("impact with both layers and access_modes must be refused");
+        assert!(
+            err.contains("layers") && err.contains("access_modes"),
+            "{err}"
+        );
+
+        // Invalid access_mode values and empty lists are refused across deps, impact, neighbors.
+        for bad in [
+            json!({"version": 1, "cmd": "deps", "target": "hub", "access_modes": []}),
+            json!({"version": 1, "cmd": "deps", "target": "hub", "access_modes": ["bogus"]}),
+            json!({"version": 1, "cmd": "impact", "target": "hub", "access_modes": ["mutate"]}),
+            json!({"version": 1, "cmd": "neighbors", "targets": ["hub"], "access_modes": ["nope"]}),
+        ] {
+            let req: IpcRequest = serde_json::from_value(bad.clone()).expect("deserialize");
+            assert!(
+                validate_request(&req).is_err(),
+                "expected refusal for {bad}"
+            );
+        }
+
+        // Valid access_modes pass validation on deps, impact (layers: false), and neighbors.
+        for good in [
+            json!({"version": 1, "cmd": "deps", "target": "hub", "access_modes": ["read", "write"]}),
+            json!({"version": 1, "cmd": "impact", "target": "hub", "access_modes": ["write", "read_write"]}),
+            json!({"version": 1, "cmd": "neighbors", "targets": ["hub"], "access_modes": ["unrecorded"]}),
+        ] {
+            let req: IpcRequest = serde_json::from_value(good.clone()).expect("deserialize");
+            validate_request(&req).unwrap_or_else(|e| panic!("unexpected refusal for {good}: {e}"));
         }
     }
 }

@@ -2,6 +2,7 @@ pub mod admission;
 mod binary_identity;
 #[cfg(test)]
 mod blast_cancel_tests;
+pub mod cache_sync;
 pub mod daemon;
 pub mod diag;
 pub mod mcp;
@@ -19,9 +20,9 @@ pub use daemon::{default_ipc_path_for, Daemon, ShutdownSignals, DEFAULT_DRAIN_BA
 pub use mcp::{serve_stdio, tool_for_command, tool_specs, StoreSlot};
 pub use mcp_http::serve_http;
 pub use protocol::{
-    coverage_gaps_json, freshness_degraded_reason, handle_stream, index_is_fresh,
-    send_ipc_build_request, source_delta_json, store_degraded_reason, IpcClientError, IpcCommand,
-    IpcRequest, PROTOCOL_VERSION,
+    coverage_gaps_json, coverage_gaps_json_with_summary, freshness_degraded_reason, handle_stream,
+    index_is_fresh, send_ipc_build_request, source_delta_json, store_degraded_reason,
+    IpcClientError, IpcCommand, IpcRequest, PROTOCOL_VERSION,
 };
 pub use resident::{
     DelegatedBuildRequest, IpcResolveLimits, ResidentStatsSnapshot, DEFAULT_RESIDENT_IDLE_SECS,
