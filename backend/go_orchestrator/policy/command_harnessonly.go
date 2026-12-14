@@ -3,6 +3,7 @@ package policy
 import (
 	"path"
 	"strings"
+	"unicode/utf8"
 )
 
 // The commands only the harness may run. See RuleCommandHarnessOnly.
@@ -371,17 +372,22 @@ func harnessOnlyInCommand(words []shellWord, depth int) string {
 		if commandPosition || wrapped || depth > 0 {
 			switch binaryOf(word.text) {
 			case "host":
-				return hostReviewWrite(words[i+1:])
+				if reason := hostReviewWrite(words[i+1:]); reason != "" {
+					return reason
+				}
 			case "store":
-				return storeReviewWrite(words[i+1:])
+				if reason := storeReviewWrite(words[i+1:]); reason != "" {
+					return reason
+				}
 			}
 		}
-		// A quoted multi-word argument is read as command lines when
-		// something before it may run one.
+		// A quoted argument is read as command lines when something before it
+		// may run one and the argument contains whitespace, operators,
+		// expansion tokens, code punctuation, or escape sequences.
 		if i > 0 && (words[0].expands || codeFlag(words[i-1].text)) {
 			runner = true
 		}
-		if runner && strings.ContainsAny(word.text, " \t\n;&|") {
+		if runner && strings.ContainsAny(word.text, " \t\n\r;&|${}(),[]'\"`\\") {
 			if depth >= maxHarnessDepth {
 				return "a command line nested more than four levels deep cannot be read to the end, so " +
 					"whether it records a review — which only the harness may — cannot be told."
@@ -503,10 +509,16 @@ func storeReviewWrite(args []shellWord) string {
 func binaryOf(word string) string {
 	word = strings.TrimLeft(word, "({")
 	base := strings.ToLower(path.Base(strings.ReplaceAll(word, `\`, "/")))
-	switch strings.TrimSuffix(base, ".exe") {
-	case "dev", "devcouncil":
+	for _, suffix := range []string{".exe", ".cmd", ".bat"} {
+		if strings.HasSuffix(base, suffix) {
+			base = strings.TrimSuffix(base, suffix)
+			break
+		}
+	}
+	switch base {
+	case "dev", "devc", "devcouncil":
 		return "host"
-	case "dcstore":
+	case "dcstore", "devc-store", "dc-store":
 		return "store"
 	}
 	return ""
@@ -535,17 +547,79 @@ func codeFlag(word string) bool {
 	return strings.ContainsAny(strings.ToLower(word[1:]), "ce")
 }
 
-// codeWords reads a command line that may be code in another language: the
-// punctuation that separates a call from its arguments there (`(`, `)`, `,`,
-// `[`, `]`, quotes) separates words here, so
-// `os.system('devcouncil review record')` reads as `devcouncil review record`.
-// `;` stays, to separate commands.
+// codeWords reads a command line that may be code in another language: valid
+// escape sequences (\xHH, \uHHHH, \UHHHHHHHH, \t, \n, \r) are decoded, the
+// punctuation that separates a call from its arguments (`(`, `)`, `,`, `[`,
+// `]`, `{`, `}`, quotes) separates words here, and `$` is separated from any
+// preceding token so `devcouncil${IFS}review${IFS}record`,
+// `{devcouncil,review,record}`, and `os.system('\x64evc review record')` can
+// all be inspected by shellWords and binaryOf. `;` stays, to separate commands.
 func codeWords(text string) string {
-	return strings.Map(func(r rune) rune {
-		switch r {
-		case '(', ')', ',', '[', ']', '\'', '"', '`':
-			return ' '
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := 0; i < len(text); {
+		var r rune
+		var advance int
+		if text[i] == '\\' && i+1 < len(text) {
+			switch text[i+1] {
+			case 't':
+				r, advance = '\t', 2
+			case 'n':
+				r, advance = '\n', 2
+			case 'r':
+				r, advance = '\r', 2
+			case 'x':
+				if val, ok := decodeHexEscape(text[i+2:], 2); ok {
+					r, advance = val, 4
+				}
+			case 'u':
+				if val, ok := decodeHexEscape(text[i+2:], 4); ok {
+					r, advance = val, 6
+				}
+			case 'U':
+				if val, ok := decodeHexEscape(text[i+2:], 8); ok {
+					r, advance = val, 10
+				}
+			}
 		}
-		return r
-	}, text)
+		if advance == 0 {
+			r, advance = utf8.DecodeRuneInString(text[i:])
+		}
+		i += advance
+		switch r {
+		case '(', ')', ',', '[', ']', '{', '}', '\'', '"', '`':
+			b.WriteByte(' ')
+		case '$':
+			b.WriteString(" $")
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func decodeHexEscape(s string, digits int) (rune, bool) {
+	if len(s) < digits {
+		return 0, false
+	}
+	var val uint32
+	for i := 0; i < digits; i++ {
+		c := s[i]
+		var d uint32
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint32(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint32(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint32(c-'A') + 10
+		default:
+			return 0, false
+		}
+		val = (val << 4) | d
+	}
+	if val > utf8.MaxRune || !utf8.ValidRune(rune(val)) {
+		return 0, false
+	}
+	return rune(val), true
 }
