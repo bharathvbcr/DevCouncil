@@ -79,7 +79,7 @@ fn build_fixture() -> (
 fn bloat_query_reads_v30_payload_nodes_with_denominators_and_path_scoping() {
     // payload_nodes arrived at schema v30; the integration branch's ladder has
     // since moved past it, so pin the floor rather than the exact version.
-    assert!(CURRENT_SCHEMA_VERSION >= 30);
+    const { assert!(CURRENT_SCHEMA_VERSION >= 30) };
     let (store, _, _, _) = build_fixture();
     let engine = StoreQueryEngine::new(&store);
 
