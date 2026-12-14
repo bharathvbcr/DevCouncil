@@ -2203,6 +2203,20 @@ pub struct GenerationWriteOpts {
     /// Normalized package boundaries, member prefixes, and declared inter-package
     /// dependencies to persist for this generation.
     pub package_manifests: Option<devmap_extract::PackageManifestSet>,
+    /// Precomputed whole-tree architectural snapshot (layers, subsystems, file
+    /// membership, and cross-subsystem edges) derived from the full merged
+    /// extractions before acquiring the SQLite write transaction.
+    ///
+    /// Required on differential writes that carry forward untouched files
+    /// (`!full_rewrite && !carry.is_empty()`), because a differential caller may
+    /// pass only the freshly re-extracted slice to `save_generation_*`. When
+    /// `None`, the store derives architecture from the passed `extractions` only
+    /// on full rewrites or when `carry` is empty, and refuses differential writes
+    /// that would otherwise silently truncate the v36 architecture tables.
+    ///
+    /// Any `generation_id` set on the snapshot before the transaction is ignored;
+    /// the store always stamps the committed `gen_id`.
+    pub architecture: Option<crate::architecture::StoredArchitecture>,
 }
 
 /// What one generation write spent, charged to the relation that spent it.
