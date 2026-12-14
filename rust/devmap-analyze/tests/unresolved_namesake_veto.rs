@@ -56,9 +56,9 @@ fn row(callee: &str, kind: UnresolvedKind, class: UnresolvedClass) -> Unresolved
         source_symbol: "caller.py::main".to_string(),
         callee_name: callee.to_string(),
         kind,
-        resolution: Resolution::Unresolved {
+        resolution: std::sync::Arc::new(Resolution::Unresolved {
             reason: "test fixture".to_string(),
-        },
+        }),
         class,
         receiver: None,
         site: None,
