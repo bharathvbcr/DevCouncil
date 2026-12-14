@@ -90,8 +90,11 @@ devcouncil integrate cursor --check
 ```
 
 `devcouncil integrate <host>` runs `devmap integrate <host> --servers-stdin`
-and passes it the `devcouncil` server: this binary by absolute path, `mcp`, and
-`DEVCOUNCIL_PROJECT_ROOT`. DevMap writes that entry into the host's project
+and passes it the `devcouncil` server: this binary by absolute path and `mcp`
+(without pinning `DEVCOUNCIL_PROJECT_ROOT` or `cwd`, so tracked host configs
+can be shared across git worktrees; `devcouncil mcp` resolves the repository
+from the host working directory when `DEVCOUNCIL_PROJECT_ROOT` is unset, and
+tools accept per-call `repo_path`). DevMap writes that entry into the host's project
 document in the host's own shape, beside its own `devmap` entry, and reports
 every file it examined; the Go receipt is that report. It needs a `devmap`
 (`--devmap-bin`, `DEVMAP_BIN`, or one on `PATH` outside the repository) and
