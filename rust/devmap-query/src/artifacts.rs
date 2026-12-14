@@ -1254,22 +1254,57 @@ fn write_guides_for_mode(
 }
 
 /// The file an output path names, for comparing two outputs before either
-/// exists: the parent directory resolved through the filesystem (links and
-/// `.`/`..` included) joined with the file name, or the path with `.`
-/// components dropped when the parent does not exist yet.
+/// exists: the parent directory resolved as [`directory_identity`] does,
+/// joined with the file name (a link at the name itself is replaced by the
+/// write, not followed).
+///
+/// Limit: names that differ only in letter case, in the part that does not
+/// exist yet or in the file name, compare unequal although a case-insensitive
+/// file system would make them one file.
 fn output_identity(path: &Path) -> std::path::PathBuf {
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        let parent = if parent.as_os_str().is_empty() {
-            Path::new(".")
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => directory_identity(parent).join(name),
+        _ => directory_identity(path),
+    }
+}
+
+/// A directory path resolved as far as it exists: the deepest existing
+/// ancestor through the file system (links, `.` and `..` included), the rest
+/// lexically. A `..` in the rest removes the previous component, or climbs
+/// from the resolved ancestor, so two spellings of one directory that does
+/// not exist yet compare equal. Nothing in the rest exists, so no link there
+/// can be resolved.
+fn directory_identity(path: &Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    let parts: Vec<Component<'_>> = path.components().collect();
+    for split in (0..=parts.len()).rev() {
+        let prefix: PathBuf = parts[..split].iter().collect();
+        let prefix = if prefix.as_os_str().is_empty() {
+            PathBuf::from(".")
         } else {
-            parent
+            prefix
         };
-        if let Ok(parent) = parent.canonicalize() {
-            return parent.join(name);
+        let Ok(mut resolved) = prefix.canonicalize() else {
+            continue;
+        };
+        for part in &parts[split..] {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                other => resolved.push(other.as_os_str()),
+            }
         }
+        return resolved;
     }
     path.components()
-        .filter(|part| !matches!(part, std::path::Component::CurDir))
+        .filter(|part| !matches!(part, Component::CurDir))
         .collect()
 }
 
@@ -2467,11 +2502,65 @@ mod existing_guide_tests {
         );
 
         // Distinct paths still write both.
+        // The same not-yet-existing file, spelled through a `..` under a
+        // directory that does not exist yet: creating the directories would
+        // make both spellings one file.
+        let fresh = dir.join("new/map.json");
+        let error = request(&fresh, Path::new("new/sub/../map.json"))
+            .expect_err("one not-yet-existing path for both outputs must be refused");
+        assert!(
+            error.to_string().contains("same file"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !dir.join("new").exists(),
+            "a directory was created before the refusal"
+        );
+
         let graph_output = dir.join("out/code_graph.json");
         request(&output, &graph_output).expect("distinct outputs are written");
         assert!(output.is_file() && graph_output.is_file());
 
         drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two spellings of one path whose directories do not exist yet compare
+    /// equal: the deepest existing ancestor is resolved through the file
+    /// system and the rest is normalised lexically, with a `..` that climbs
+    /// past the missing part continuing from the resolved ancestor.
+    #[cfg(unix)]
+    #[test]
+    fn output_identity_normalises_the_part_that_does_not_exist_yet() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-output-identity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("real/deep")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        std::os::unix::fs::symlink(dir.join("real/deep"), dir.join("link")).unwrap();
+
+        let same =
+            |a: &str, b: &str| output_identity(&dir.join(a)) == output_identity(&dir.join(b));
+
+        // `..` inside the missing part.
+        assert!(same("new/map.json", "new/sub/../map.json"));
+        assert!(same("new/map.json", "new/./sub/.././map.json"));
+        // `..` that climbs out of the missing part into the existing ancestor.
+        assert!(same("map.json", "new/../map.json"));
+        assert!(same("map.json", "new/sub/../../map.json"));
+        // `..` that climbs past the missing part continues from the resolved
+        // link target, not from the link's lexical parent.
+        assert!(same("real/m.json", "link/missing/../../m.json"));
+        assert!(!same("m.json", "link/missing/../../m.json"));
+        // Distinct files stay distinct.
+        assert!(!same("new/map.json", "new/sub/map.json"));
+        assert!(!same("new/a.json", "new/sub/../b.json"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
