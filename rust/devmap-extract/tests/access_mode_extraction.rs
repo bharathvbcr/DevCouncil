@@ -30,10 +30,11 @@ struct ExtractionV30Reader {
 
 /// `access_mode` is an optional, skip-if-none field, so adding it moved no
 /// extraction schema number; the pin tracks the number the other extractor
-/// changes in this tree set (v121 #332, v122 #355, v123 #370).
+/// changes in this tree set (v121 #332, v122 #355, v123 #370, v124 #422,
+/// v125 #425, v126 #424).
 #[test]
 fn extraction_schema_version_is_not_moved_by_access_mode() {
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "123");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "126");
 }
 
 #[test]

@@ -10,7 +10,7 @@ use crate::installation::{
     duplicate_registration_message, host_command_defect_warning, host_mcp_binary_inventory,
     inventory_devmap_binaries, mcp_registration_inventory, missing_binary_warning,
     plugin_cleanup_note, plugin_warning, post_tool_use_matcher_warning, profile_hooks_warning,
-    stale_server_warning, stray_state_warning, user_home_dir,
+    stale_server_warning, stray_state_warning, user_home_dir, user_prompt_submit_configured,
 };
 use crate::output::emit_json;
 
@@ -84,7 +84,7 @@ fn doctor_report(
     let mcp_registrations = mcp_registration_inventory(&abs_root);
     let duplicate_mcp = duplicate_registration_message(&mcp_registrations);
     let store_probe = probe_doctor_store(db, schema_version);
-    let mismatches = doctor_edge_confidence_mismatches(db, &store_probe);
+    let mismatches = probe_edge_confidence_mismatches(&store_probe);
     let (search_index_damaged, search_index_warning) = doctor_search_index_health(&store_probe);
     let (missing_indexes, store_index_warning) = doctor_store_index_health(&store_probe);
     let mut report = serde_json::json!({
@@ -120,6 +120,7 @@ fn doctor_report(
             &crate::hook::canonicalize_existing(root).unwrap_or_else(|_| root.to_path_buf()),
         ),
         "session_log_warning": devmap_serve::session_log::live_log_cap_warning(db),
+        "session_attribution_warning": session_attribution_warning(db, &abs_root),
         "session_telemetry_warning": crate::session::zero_query_sessions_warning(db),
         "mcp_registrations": mcp_registrations,
         "host_mcp_binaries": host_mcp_binary_inventory(&abs_root),
@@ -133,6 +134,31 @@ fn doctor_report(
     });
     extend_agent_tools(&mut report, root);
     Ok(report)
+}
+
+/// Warn when a DevMap `UserPromptSubmit` hook is configured on a store where
+/// `attribution_seen` is false, which silently suppresses every zero-query
+/// prompt nudge until attribution capability or an attributed query is
+/// recorded. Read-only.
+fn session_attribution_warning(db: &Path, cwd: &Path) -> Option<String> {
+    session_attribution_warning_for(db, user_prompt_submit_configured(cwd))
+}
+
+fn session_attribution_warning_for(db: &Path, prompt_hook_configured: bool) -> Option<String> {
+    if !prompt_hook_configured
+        || !devmap_serve::session_log::has_store_anchor(db)
+        || devmap_serve::session_log::attribution_seen(db)
+    {
+        return None;
+    }
+    Some(format!(
+        "UserPromptSubmit hook is configured, but session attribution has never been seen beside \
+         {} (`attribution_seen` is false), so zero-query prompt nudges are suppressed; start a \
+         session from a host that exports {} (triggering MCP `initialize` or `SessionStart`) or \
+         remove `UserPromptSubmit` on hosts without session attribution",
+        db.display(),
+        devmap_serve::session_log::HOST_SESSION_ENV,
+    ))
 }
 
 /// Whether every skill file recorded in `.devcouncil-skills.json` under `root`
@@ -363,9 +389,21 @@ enum DoctorStoreProbe {
     },
 }
 
-/// Only when the stored schema is the one this binary speaks — `Store::open`
-/// migrates, and a probe must not rewrite a store it was only asked to judge.
+/// Probe the local store read-only, falling back to a stacked worktree's
+/// `stack_lease.json` base snapshot when no local store exists.
+///
+/// Only opens when the stored schema is the one this binary speaks —
+/// `Store::open` migrates, and a probe must not rewrite a store it was only
+/// asked to judge.
 fn probe_doctor_store(db: &std::path::Path, schema_version: Option<i32>) -> DoctorStoreProbe {
+    match probe_doctor_store_at(db, schema_version) {
+        DoctorStoreProbe::Missing => probe_stacked_lease_store(db),
+        other => other,
+    }
+}
+
+/// Probe a single store path read-only without consulting `stack_lease.json`.
+fn probe_doctor_store_at(db: &std::path::Path, schema_version: Option<i32>) -> DoctorStoreProbe {
     match schema_version {
         None => DoctorStoreProbe::Missing,
         Some(version) if version != devmap_store::CURRENT_SCHEMA_VERSION => {
@@ -386,6 +424,49 @@ fn probe_doctor_store(db: &std::path::Path, schema_version: Option<i32>) -> Doct
                 }
             }
         },
+    }
+}
+
+/// Resolve a stacked worktree's `stack_lease.json` next to `db` and probe its
+/// leased `base.sqlite` snapshot read-only.
+fn probe_stacked_lease_store(db: &std::path::Path) -> DoctorStoreProbe {
+    let lease_path = db.parent().map(|dir| dir.join("stack_lease.json"));
+    match lease_path {
+        Some(path) if path.is_file() => {
+            let lease = match devmap_query::stacked::StackLease::read_from(&path) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    return DoctorStoreProbe::Unreadable {
+                        reason: format!("stacked worktree lease is corrupt or unreadable: {error}"),
+                        missing_indexes: None,
+                        store_index_warning: None,
+                    };
+                }
+            };
+            let base_sqlite = lease.base_sqlite_path();
+            if !base_sqlite.is_file() {
+                return DoctorStoreProbe::Unreadable {
+                    reason: format!(
+                        "stacked worktree lease points to missing base snapshot {}",
+                        base_sqlite.display()
+                    ),
+                    missing_indexes: None,
+                    store_index_warning: None,
+                };
+            }
+            let base_schema = match Store::stored_schema_version(&base_sqlite) {
+                Ok(schema) => schema,
+                Err(error) => {
+                    return DoctorStoreProbe::Unreadable {
+                        reason: format!("stacked base store unreadable: {error}"),
+                        missing_indexes: None,
+                        store_index_warning: None,
+                    };
+                }
+            };
+            probe_doctor_store_at(&base_sqlite, base_schema)
+        }
+        _ => DoctorStoreProbe::Missing,
     }
 }
 
@@ -412,47 +493,11 @@ fn doctor_store_index_health(probe: &DoctorStoreProbe) -> (Option<Vec<String>>, 
 /// not mask edge confidence health, and only when the stored schema is the one
 /// this binary speaks — `Store::open` migrates, and a probe must not rewrite a
 /// store it was only asked to judge. A stacked worktree with no store of its
-/// own is judged through its lease's base snapshot. `Err` carries why edge
-/// confidence was not measured — no store, a schema this binary does not read,
-/// no generation, or a read that failed — so the report can say so instead of
-/// failing the whole diagnosis over one check.
-fn doctor_edge_confidence_mismatches(
-    db: &std::path::Path,
-    probe: &DoctorStoreProbe,
-) -> Result<usize, String> {
-    match probe {
-        DoctorStoreProbe::Missing => {
-            let lease_path = db.parent().map(|dir| dir.join("stack_lease.json"));
-            match lease_path {
-                Some(path) if path.is_file() => {
-                    let lease =
-                        devmap_query::stacked::StackLease::read_from(&path).map_err(|error| {
-                            format!("stacked worktree lease is corrupt or unreadable: {error}")
-                        })?;
-                    let base_sqlite = lease.base_sqlite_path();
-                    if !base_sqlite.is_file() {
-                        return Err(format!(
-                            "stacked worktree lease points to missing base snapshot {}",
-                            base_sqlite.display()
-                        ));
-                    }
-                    let base_schema = Store::stored_schema_version(&base_sqlite)
-                        .map_err(|error| format!("stacked base store unreadable: {error}"))?;
-                    match probe_doctor_store(&base_sqlite, base_schema) {
-                        DoctorStoreProbe::Missing => {
-                            Err("no devmap store at this path".to_string())
-                        }
-                        base_probe => probe_edge_confidence_mismatches(&base_probe),
-                    }
-                }
-                _ => Err("no devmap store at this path".to_string()),
-            }
-        }
-        other => probe_edge_confidence_mismatches(other),
-    }
-}
-
-/// Edge-confidence mismatches read from an already-probed store.
+/// own is judged through its lease's base snapshot (resolved once during
+/// [`probe_doctor_store`]). `Err` carries why edge confidence was not measured
+/// — no store, a schema this binary does not read, no generation, or a read
+/// that failed — so the report can say so instead of failing the whole
+/// diagnosis over one check.
 fn probe_edge_confidence_mismatches(probe: &DoctorStoreProbe) -> Result<usize, String> {
     match probe {
         DoctorStoreProbe::Missing => Err("no devmap store at this path".to_string()),
@@ -769,5 +814,85 @@ mod tests {
             "git": { "warning": "git too old", "error": null },
         });
         assert!(has_active_warnings(&with_git_warning));
+    }
+
+    #[test]
+    fn session_attribution_warning_detects_deadlock_and_clears_after_capability() {
+        let dir =
+            std::env::temp_dir().join(format!("devmap-doctor-attr-warning-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let codeintel = dir.join("codeintel");
+        std::fs::create_dir_all(&codeintel).unwrap();
+        let db = codeintel.join("devmap.sqlite");
+
+        // No store anchor yet -> no warning.
+        assert!(session_attribution_warning_for(&db, true).is_none());
+
+        // Store exists, UserPromptSubmit not configured -> no warning.
+        std::fs::write(&db, b"").unwrap();
+        assert!(session_attribution_warning_for(&db, false).is_none());
+
+        // Store exists, UserPromptSubmit configured, attribution_seen == false -> warns.
+        let warning = session_attribution_warning_for(&db, true)
+            .expect("expected attribution deadlock warning");
+        assert!(warning.contains("UserPromptSubmit"), "{warning}");
+        assert!(warning.contains("attribution_seen"), "{warning}");
+        assert!(
+            !devmap_serve::session_log::sessions_dir(&db).exists(),
+            "doctor attribution check must remain read-only"
+        );
+
+        // Recording attribution capability clears the warning.
+        assert!(devmap_serve::session_log::record_attribution_capability(&db).unwrap());
+        assert!(session_attribution_warning_for(&db, true).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_prompt_submit_configured_in_detects_project_settings_and_plugin_hooks() {
+        let dir =
+            std::env::temp_dir().join(format!("devmap-doctor-ups-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let settings = dir.join("settings.json");
+        let plugin = dir.join("hooks.json");
+
+        assert!(!crate::installation::user_prompt_submit_configured_in(
+            std::slice::from_ref(&settings),
+            std::slice::from_ref(&plugin),
+        ));
+
+        // Non-devmap UserPromptSubmit in settings.json does not match.
+        std::fs::write(
+            &settings,
+            r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo hi"}]}]}}"#,
+        )
+        .unwrap();
+        assert!(!crate::installation::user_prompt_submit_configured_in(
+            std::slice::from_ref(&settings),
+            &[],
+        ));
+
+        // DevMap UserPromptSubmit in settings.json matches.
+        std::fs::write(
+            &settings,
+            r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"'/usr/local/bin/devmap' hook user-prompt-submit"}]}]}}"#,
+        )
+        .unwrap();
+        assert!(crate::installation::user_prompt_submit_configured_in(
+            std::slice::from_ref(&settings),
+            &[],
+        ));
+
+        // Enabled DevMap plugin hooks.json with UserPromptSubmit matches.
+        std::fs::write(&plugin, r#"{"hooks":{"UserPromptSubmit":[]}}"#).unwrap();
+        assert!(crate::installation::user_prompt_submit_configured_in(
+            &[],
+            std::slice::from_ref(&plugin),
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

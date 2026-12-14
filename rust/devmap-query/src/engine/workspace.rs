@@ -180,25 +180,26 @@ pub fn workspace_search(
 
 /// What one repository declares to the others: module prefixes with their
 /// evidence, its Rust packages, and what could not be read.
-pub(super) struct Provided {
-    pub(super) declared: Vec<Declaration>,
-    pub(super) rust_crates: Vec<devmap_extract::RustCrateManifest>,
-    pub(super) gaps: Vec<String>,
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Provided {
+    pub(crate) declared: Vec<Declaration>,
+    pub(crate) rust_crates: Vec<devmap_extract::RustCrateManifest>,
+    pub(crate) gaps: Vec<String>,
 }
 
 /// One module prefix a repository declares, where it is declared, and the
 /// evidence.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Declaration {
-    pub(super) prefix: String,
-    pub(super) evidence: String,
-    pub(super) origin: DeclarationOrigin,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Declaration {
+    pub(crate) prefix: String,
+    pub(crate) evidence: String,
+    pub(crate) origin: DeclarationOrigin,
 }
 
 /// Where a declared prefix lives in its repository, which decides what an
 /// import under it reaches.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum DeclarationOrigin {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub(crate) enum DeclarationOrigin {
     /// A `go.mod` in this repo-relative directory.
     GoModule { dir: String },
     /// A Python package directory under this repo-relative base (`""` or
@@ -207,6 +208,12 @@ pub(super) enum DeclarationOrigin {
     /// A root `package.json` name, which says nothing about where inside the
     /// repository an import lands.
     NpmPackage,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LIVE_PROVIDED_MODULES_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Modules each repository *provides*, and the Rust packages its manifests
@@ -230,7 +237,9 @@ pub(super) enum DeclarationOrigin {
 /// `package.json` that does not parse. Each of those was an `if let Ok` that
 /// dropped the error, so a provider whose `go.mod` was unreadable simply
 /// provided nothing and every import of it read as unlinked.
-pub(super) fn provided_modules(root: &std::path::Path) -> Provided {
+pub(crate) fn provided_modules(root: &std::path::Path) -> Provided {
+    #[cfg(test)]
+    LIVE_PROVIDED_MODULES_CALLS.with(|c| c.set(c.get() + 1));
     let mut provided: Vec<Declaration> = Vec::new();
     let mut gaps: Vec<String> = Vec::new();
 
@@ -508,6 +517,17 @@ impl ImportProviders {
     pub(crate) fn collect<'a>(
         repos: impl IntoIterator<Item = (&'a str, &'a std::path::Path)>,
     ) -> Self {
+        let empty = std::collections::BTreeMap::new();
+        Self::collect_with_cache(repos, &empty)
+    }
+
+    /// Like [`Self::collect`], reusing preloaded [`Provided`] declarations from
+    /// `.devmap/workspace_index.sqlite` for repositories whose live stamp
+    /// matched and falling back to live [`provided_modules`] for the rest.
+    pub(crate) fn collect_with_cache<'a>(
+        repos: impl IntoIterator<Item = (&'a str, &'a std::path::Path)>,
+        cached_provided: &std::collections::BTreeMap<&str, Provided>,
+    ) -> Self {
         use crate::workspace::RepoUnavailable;
         let repos: Vec<(&str, &std::path::Path)> = repos.into_iter().collect();
         let roots: Vec<(&str, std::path::PathBuf)> = repos
@@ -538,7 +558,10 @@ impl ImportProviders {
                 declared: modules,
                 rust_crates,
                 gaps: repo_gaps,
-            } = provided_modules(root);
+            } = cached_provided
+                .get(*name)
+                .cloned()
+                .unwrap_or_else(|| provided_modules(root));
             gaps.extend(repo_gaps.into_iter().map(|reason| RepoUnavailable {
                 repo: (*name).to_string(),
                 reason,
@@ -775,15 +798,56 @@ pub fn link_candidates(
     use crate::workspace::{LinkCandidate, LinkKind, RepoUnavailable};
     use devmap_extract::model::ReferenceKind;
 
+    // Open the materialized workspace index cache strictly read-only if present
+    // and valid; any missing, refused, or stale repo falls back to live reads.
+    let cache_reader =
+        crate::workspace_index::WorkspaceIndexReader::open_read_only(workspace.manifest_path());
+
+    // Open each admitted repository first (in parallel) so we can verify its
+    // live `(resolved_root, db_path, generation_id, pending_count)` stamp
+    // against `workspace_index.sqlite` and reuse cached `Provided` declarations
+    // without walking every repository's directory tree for manifests.
+    let opened_entries = workspace.map_entries_parallel(|entry| workspace.open_entry(entry));
+
+    let mut cached_provided: std::collections::BTreeMap<&str, Provided> =
+        std::collections::BTreeMap::new();
+    if let Some(reader) = &cache_reader {
+        for (entry, opened_res) in workspace.entries.iter().zip(&opened_entries) {
+            if entry.admitted_root.is_none() {
+                continue;
+            }
+            if let Ok(opened) = opened_res {
+                let repo_name = entry.spec.name.as_str();
+                if reader
+                    .repo_stamp_matches(
+                        repo_name,
+                        &opened.resolved_root,
+                        &opened.db_path,
+                        opened.latest_generation,
+                        opened.pending_count,
+                    )
+                    .is_some()
+                {
+                    if let Some(provided) = reader.repo_provided(repo_name) {
+                        cached_provided.insert(repo_name, provided);
+                    }
+                }
+            }
+        }
+    }
+
     // What each repository provides, and what of that could not be read.
     // Only an admitted root is read from disk: a root confinement or the
     // symlink guard refused is never walked for its manifests either.
-    let providers = ImportProviders::collect(workspace.entries.iter().filter_map(|entry| {
-        entry
-            .admitted_root
-            .as_deref()
-            .map(|root| (entry.spec.name.as_str(), root))
-    }));
+    let providers = ImportProviders::collect_with_cache(
+        workspace.entries.iter().filter_map(|entry| {
+            entry
+                .admitted_root
+                .as_deref()
+                .map(|root| (entry.spec.name.as_str(), root))
+        }),
+        &cached_provided,
+    );
     let mut coverage_gaps: Vec<RepoUnavailable> = providers.gaps.clone();
     let mut stale: Vec<RepoUnavailable> = Vec::new();
     let mut candidates: Vec<LinkCandidate> = Vec::new();
@@ -800,13 +864,9 @@ pub fn link_candidates(
     // entry point.
     let mut entry_names: Vec<(String, String, String, Option<String>)> = Vec::new();
 
-    // Open the materialized workspace index cache strictly read-only if present
-    // and valid; any missing, refused, or stale repo falls back to live reads.
     // The reader holds one SQLite connection, which is `Send` but not `Sync`,
     // so the parallel workers below share it through a mutex.
-    let cache_lock = std::sync::Mutex::new(
-        crate::workspace_index::WorkspaceIndexReader::open_read_only(workspace.manifest_path()),
-    );
+    let cache_lock = std::sync::Mutex::new(cache_reader);
     let mut cached_repos: Vec<String> = Vec::new();
 
     enum LinkEntryOutcome {
@@ -833,13 +893,31 @@ pub fn link_candidates(
     // immediately. A repository whose cached stamp matches is answered from the
     // workspace index instead. Outcomes are aggregated in deterministic
     // manifest order.
+    let opened_slots: Vec<
+        std::sync::Mutex<
+            Option<Result<crate::federate::OpenedRepo, crate::federate::FederatedDegradedRepo>>,
+        >,
+    > = opened_entries
+        .into_iter()
+        .map(|item| std::sync::Mutex::new(Some(item)))
+        .collect();
     let outcomes = workspace.map_entries_parallel(|entry| {
         let repo_name = entry.spec.name.as_str();
+        let entry_idx = workspace
+            .entries
+            .iter()
+            .position(|candidate| std::ptr::eq(candidate, entry))
+            .expect("entry belongs to workspace");
         // A repository whose store is missing, refused or will not open
         // contributes no imports. Recorded, as `workspace_search` records it:
         // this was a `let Ok(Some(..)) else continue`, and a workspace answer
         // assembled from a subset read exactly like the whole.
-        let opened = match workspace.open_entry(entry) {
+        let opened = match opened_slots[entry_idx]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("each entry visited once")
+        {
             Ok(opened) => opened,
             Err(refused) => {
                 let unread = if entry.admitted_root.is_some() {
