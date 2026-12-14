@@ -2006,22 +2006,14 @@ pub fn api_impact_from_store(
     Ok(api_impact_over(&mapped, target))
 }
 
-/// Direct store-backed route map returning a typed [`RouteMapReport`] ready to
-/// be stamped by [`crate::StoreQueryEngine::exit`].
-pub fn route_map_report_from_store(
-    root: &Path,
-    store: &devmap_store::Store,
-    budget: &ScanBudget,
-    filter: Option<&str>,
-) -> anyhow::Result<RouteMapReport> {
-    let mapped = route_map_from_store(root, store, budget, filter)?;
+fn route_map_report_from_value(mapped: Value) -> RouteMapReport {
     let routes = mapped["routes"].as_array().cloned().unwrap_or_default();
     let count = mapped["count"].as_u64().unwrap_or(0) as usize;
     let shown = mapped
         .get("shown")
         .and_then(Value::as_u64)
         .map(|v| v as usize);
-    Ok(RouteMapReport {
+    RouteMapReport {
         index_state: IndexState::Ready,
         recovery_action: None,
         source_freshness: SourceFreshness::unverified("not checked"),
@@ -2035,36 +2027,43 @@ pub fn route_map_report_from_store(
         scan: mapped["scan"].clone(),
         capabilities: mapped["capabilities"].clone(),
         walk_incomplete: None,
-    })
+    }
 }
 
-/// Direct store-backed API impact returning a typed [`ApiImpactReport`] ready
-/// to be stamped by [`crate::StoreQueryEngine::exit`].
-pub fn api_impact_report_from_store(
+/// Graph-backed route map returning a typed [`RouteMapReport`] ready to be
+/// stamped by [`crate::StoreQueryEngine::exit`] (used for stacked delta views).
+pub fn route_map_report_from_graph(
+    root: &Path,
+    graph: &Value,
+    budget: &ScanBudget,
+    filter: Option<&str>,
+) -> RouteMapReport {
+    let mut mapped = route_map(root, graph, budget);
+    if let Some(filter) = filter {
+        retain_matching_routes(&mut mapped, filter);
+    }
+    route_map_report_from_value(mapped)
+}
+
+/// Direct store-backed route map returning a typed [`RouteMapReport`] ready to
+/// be stamped by [`crate::StoreQueryEngine::exit`].
+pub fn route_map_report_from_store(
     root: &Path,
     store: &devmap_store::Store,
     budget: &ScanBudget,
-    target: &str,
-    corpus_incomplete: bool,
-) -> anyhow::Result<ApiImpactReport> {
-    let mapped = route_map_from_store(root, store, budget, Some(target))?;
-    let none_matched = mapped["routes"].as_array().is_none_or(Vec::is_empty);
-    let value = if none_matched {
-        let (all_rows, _, _) = routes_from_store(root, store, &budget.cancel)?;
-        api_impact_miss(
-            target,
-            &route_rows_for_hints(&all_rows),
-            mapped["scan"].clone(),
-        )
-    } else {
-        api_impact_over_with_corpus(&mapped, target, corpus_incomplete)
-    };
+    filter: Option<&str>,
+) -> anyhow::Result<RouteMapReport> {
+    let mapped = route_map_from_store(root, store, budget, filter)?;
+    Ok(route_map_report_from_value(mapped))
+}
+
+fn api_impact_report_from_value(value: Value, target: &str) -> ApiImpactReport {
     let found = value["found"].as_bool().unwrap_or(false);
     let recovery = value
         .get("recovery")
         .cloned()
         .and_then(|v| serde_json::from_value::<RecoveryHint>(v).ok());
-    Ok(ApiImpactReport {
+    ApiImpactReport {
         index_state: IndexState::Ready,
         recovery_action: None,
         source_freshness: SourceFreshness::unverified("not checked"),
@@ -2092,7 +2091,54 @@ pub fn api_impact_report_from_store(
         scan: value["scan"].clone(),
         walk_incomplete: None,
         recovery,
-    })
+    }
+}
+
+/// Graph-backed API impact returning a typed [`ApiImpactReport`] ready to be
+/// stamped by [`crate::StoreQueryEngine::exit`] (used for stacked delta views).
+pub fn api_impact_report_from_graph(
+    root: &Path,
+    graph: &Value,
+    budget: &ScanBudget,
+    target: &str,
+    corpus_incomplete: bool,
+) -> ApiImpactReport {
+    let (rows, _) = routes_from_graph(graph);
+    let value = if !rows.iter().any(|row| route_row_matches_filter(row, target)) {
+        api_impact_miss(
+            target,
+            &route_rows_for_hints(&rows),
+            ScanReport::default().to_json(),
+        )
+    } else {
+        let mapped = route_map(root, graph, budget);
+        api_impact_over_with_corpus(&mapped, target, corpus_incomplete)
+    };
+    api_impact_report_from_value(value, target)
+}
+
+/// Direct store-backed API impact returning a typed [`ApiImpactReport`] ready
+/// to be stamped by [`crate::StoreQueryEngine::exit`].
+pub fn api_impact_report_from_store(
+    root: &Path,
+    store: &devmap_store::Store,
+    budget: &ScanBudget,
+    target: &str,
+    corpus_incomplete: bool,
+) -> anyhow::Result<ApiImpactReport> {
+    let mapped = route_map_from_store(root, store, budget, Some(target))?;
+    let none_matched = mapped["routes"].as_array().is_none_or(Vec::is_empty);
+    let value = if none_matched {
+        let (all_rows, _, _) = routes_from_store(root, store, &budget.cancel)?;
+        api_impact_miss(
+            target,
+            &route_rows_for_hints(&all_rows),
+            mapped["scan"].clone(),
+        )
+    } else {
+        api_impact_over_with_corpus(&mapped, target, corpus_incomplete)
+    };
+    Ok(api_impact_report_from_value(value, target))
 }
 
 /// Risk, and why.
