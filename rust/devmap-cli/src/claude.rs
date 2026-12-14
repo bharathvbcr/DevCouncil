@@ -2967,6 +2967,203 @@ fn manifest_version(dir: &Path) -> Option<String> {
     value.get("version")?.as_str().map(str::to_string)
 }
 
+/// Shared scope-traversal and project-key-matching helpers for Claude Code's
+/// global config documents (`~/.claude.json` and sibling profile
+/// `~/.claude-*/.claude.json`).
+///
+/// Claude Code stores user-scope MCP servers under top-level `mcpServers` and
+/// local-scope per-repository MCP servers under
+/// `projects.<repo>.mcpServers`. Every diagnostic reader in `installation.rs`
+/// and every mutator in `integrate.rs` goes through this module so project-key
+/// normalization, symlink matching, and scope labeling never drift apart.
+pub mod config_scope {
+    use std::path::{Path, PathBuf};
+
+    use serde_json::{Map, Value};
+
+    /// Which scope inside a Claude Code `.claude.json` document an MCP map or
+    /// server entry came from.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum McpScope {
+        /// Top-level `mcpServers`.
+        User,
+        /// Per-repository local scope `projects.<project_key>.mcpServers`.
+        Project(String),
+    }
+
+    impl McpScope {
+        /// Format `base_label` with `[project: <key>]` for local-scope entries,
+        /// or unchanged for top-level user-scope entries.
+        pub fn label_for(&self, base_label: &str) -> String {
+            match self {
+                McpScope::User => base_label.to_string(),
+                McpScope::Project(key) => format!("{base_label} [project: {key}]"),
+            }
+        }
+
+        /// The `projects.<key>` key for local-scope entries, or `None` for
+        /// top-level user scope.
+        pub fn project_key(&self) -> Option<&str> {
+            match self {
+                McpScope::User => None,
+                McpScope::Project(key) => Some(key.as_str()),
+            }
+        }
+    }
+
+    /// Which `projects.<repo>.mcpServers` entries to include alongside
+    /// top-level `mcpServers`.
+    #[derive(Debug, Clone, Copy)]
+    pub enum ProjectFilter<'a> {
+        /// Inspect only top-level `mcpServers`.
+        None,
+        /// Inspect top-level `mcpServers` plus `projects.<key>.mcpServers`
+        /// entries matching `root` (raw or canonicalized, ignoring trailing
+        /// path separators).
+        Matching(&'a Path),
+        /// Inspect top-level `mcpServers` plus every
+        /// `projects.<key>.mcpServers` entry in deterministic key order.
+        All,
+    }
+
+    /// One `mcpServers` object map paired with its [`McpScope`].
+    #[derive(Debug, Clone)]
+    pub struct ScopedMcpServers<'a> {
+        pub scope: McpScope,
+        pub servers: &'a Map<String, Value>,
+    }
+
+    /// One named server entry paired with its [`McpScope`].
+    #[derive(Debug, Clone)]
+    pub struct ScopedServerEntry<'a> {
+        pub scope: McpScope,
+        pub entry: &'a Value,
+    }
+
+    /// Normalize a path's lexical representation by collecting its components,
+    /// which strips trailing path separators and redundant `.` segments while
+    /// preserving root and drive prefixes.
+    fn normalize_lexical(path: &Path) -> PathBuf {
+        path.components().collect()
+    }
+
+    /// Whether a `projects.<project_key>` key in `~/.claude.json` refers to the
+    /// repository at `root`, matching both raw and canonicalized paths and
+    /// ignoring trailing path separators.
+    pub fn project_key_matches(project_key: &str, root: &Path) -> bool {
+        if project_key.is_empty() {
+            return false;
+        }
+        let key_path = Path::new(project_key);
+        let norm_key = normalize_lexical(key_path);
+        let norm_root = normalize_lexical(root);
+        if norm_key == norm_root {
+            return true;
+        }
+        let canon_root = root.canonicalize().ok().map(|p| normalize_lexical(&p));
+        if canon_root.as_deref() == Some(norm_key.as_path()) {
+            return true;
+        }
+        let canon_key = key_path.canonicalize().ok().map(|p| normalize_lexical(&p));
+        if let Some(canon_key) = canon_key {
+            if canon_key == norm_root || canon_root.as_deref() == Some(canon_key.as_path()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Deterministically sorted keys under `document["projects"]` that match
+    /// `root` according to [`project_key_matches`].
+    pub fn matching_project_keys(document: &Value, root: &Path) -> Vec<String> {
+        let Some(projects) = document.get("projects").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let mut keys: Vec<String> = projects
+            .keys()
+            .filter(|key| project_key_matches(key, root))
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Return every `mcpServers` map in `document` selected by `filter`:
+    /// top-level `mcpServers` (if present and an object) followed by matching
+    /// `projects.<key>.mcpServers` maps sorted by `key`.
+    pub fn mcp_server_maps<'a>(
+        document: &'a Value,
+        filter: ProjectFilter<'_>,
+    ) -> Vec<ScopedMcpServers<'a>> {
+        let mut out = Vec::new();
+        if let Some(servers) = document.get("mcpServers").and_then(Value::as_object) {
+            out.push(ScopedMcpServers {
+                scope: McpScope::User,
+                servers,
+            });
+        }
+        let Some(projects) = document.get("projects").and_then(Value::as_object) else {
+            return out;
+        };
+        let mut keys: Vec<&String> = match filter {
+            ProjectFilter::None => return out,
+            ProjectFilter::Matching(root) => projects
+                .keys()
+                .filter(|key| project_key_matches(key, root))
+                .collect(),
+            ProjectFilter::All => projects.keys().collect(),
+        };
+        keys.sort();
+        for key in keys {
+            if let Some(servers) = projects
+                .get(key)
+                .and_then(|project| project.get("mcpServers"))
+                .and_then(Value::as_object)
+            {
+                out.push(ScopedMcpServers {
+                    scope: McpScope::Project(key.clone()),
+                    servers,
+                });
+            }
+        }
+        out
+    }
+
+    /// Return every entry named `server_name` across the scopes selected by
+    /// `filter`.
+    pub fn server_entries<'a>(
+        document: &'a Value,
+        server_name: &str,
+        filter: ProjectFilter<'_>,
+    ) -> Vec<ScopedServerEntry<'a>> {
+        mcp_server_maps(document, filter)
+            .into_iter()
+            .filter_map(|scoped| {
+                scoped
+                    .servers
+                    .get(server_name)
+                    .map(|entry| ScopedServerEntry {
+                        scope: scoped.scope,
+                        entry,
+                    })
+            })
+            .collect()
+    }
+
+    /// Mutable access to `projects.<project_key>.mcpServers` when it exists and
+    /// is a JSON object.
+    pub fn project_mcp_servers_mut<'a>(
+        document: &'a mut Value,
+        project_key: &str,
+    ) -> Option<&'a mut Map<String, Value>> {
+        document
+            .get_mut("projects")?
+            .get_mut(project_key)?
+            .get_mut("mcpServers")?
+            .as_object_mut()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4405,5 +4602,97 @@ mod tests {
         assert!(command_word_defect("'$CLAUDE_PROJECT_DIR'/devmap hook x").is_some());
         assert!(command_word_defect(&format!("'{usr_bin}' hook x")).is_none());
         assert!(command_word_defect("devmap hook x").is_some());
+    }
+
+    #[test]
+    fn config_scope_matches_raw_trailing_slash_and_symlinked_project_paths() {
+        let base =
+            std::env::temp_dir().join(format!("devmap-claude-scope-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_repo = base.join("real-repo");
+        let other_repo = base.join("other-repo");
+        std::fs::create_dir_all(&real_repo).unwrap();
+        std::fs::create_dir_all(&other_repo).unwrap();
+
+        let real_str = real_repo.to_string_lossy().to_string();
+        let real_trailing = format!("{real_str}/");
+        let other_str = other_repo.to_string_lossy().to_string();
+
+        assert!(config_scope::project_key_matches(&real_str, &real_repo));
+        assert!(config_scope::project_key_matches(
+            &real_trailing,
+            &real_repo
+        ));
+        assert!(config_scope::project_key_matches(
+            &real_str,
+            Path::new(&real_trailing)
+        ));
+        assert!(!config_scope::project_key_matches(&other_str, &real_repo));
+        assert!(!config_scope::project_key_matches("", &real_repo));
+
+        #[cfg(unix)]
+        {
+            let link_repo = base.join("link-repo");
+            std::os::unix::fs::symlink(&real_repo, &link_repo).unwrap();
+            let link_str = link_repo.to_string_lossy().to_string();
+
+            assert!(config_scope::project_key_matches(&real_str, &link_repo));
+            assert!(config_scope::project_key_matches(&link_str, &real_repo));
+            assert!(config_scope::project_key_matches(
+                &format!("{link_str}/"),
+                &real_repo
+            ));
+
+            let doc = json!({
+                "mcpServers": {
+                    "devmap": { "command": "/opt/user/devmap", "args": ["mcp"] }
+                },
+                "projects": {
+                    link_str.clone(): {
+                        "mcpServers": {
+                            "devmap": { "command": "/opt/link/devmap", "args": ["mcp"] }
+                        }
+                    },
+                    other_str.clone(): {
+                        "mcpServers": {
+                            "devmap": { "command": "/opt/other/devmap", "args": ["mcp"] }
+                        }
+                    }
+                }
+            });
+
+            let matched = config_scope::server_entries(
+                &doc,
+                MCP_SERVER_NAME,
+                config_scope::ProjectFilter::Matching(&real_repo),
+            );
+            assert_eq!(matched.len(), 2);
+            assert_eq!(matched[0].scope, config_scope::McpScope::User);
+            assert_eq!(
+                matched[1].scope,
+                config_scope::McpScope::Project(link_str.clone())
+            );
+            assert_eq!(
+                matched[1].scope.label_for("~/.claude.json"),
+                format!("~/.claude.json [project: {link_str}]")
+            );
+
+            let all = config_scope::server_entries(
+                &doc,
+                MCP_SERVER_NAME,
+                config_scope::ProjectFilter::All,
+            );
+            assert_eq!(all.len(), 3);
+
+            let user_only = config_scope::server_entries(
+                &doc,
+                MCP_SERVER_NAME,
+                config_scope::ProjectFilter::None,
+            );
+            assert_eq!(user_only.len(), 1);
+            assert_eq!(user_only[0].scope, config_scope::McpScope::User);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
