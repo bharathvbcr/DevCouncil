@@ -298,46 +298,55 @@ func (c *config) installDevCouncil(t Task, arm, repo, home, tmp string) error {
 		return err
 	}
 	type step struct {
-		bin  string
-		args []string
+		bin   string
+		args  []string
+		stdin []byte
+		name  string
 	}
-	steps := []step{{c.binFor(arm), []string{"build", "--manifest", "--guides", "--json"}}}
+	steps := []step{{bin: c.binFor(arm), args: []string{"build", "--manifest", "--guides", "--json"}}}
 	if plugin(arm) {
 		bundle := filepath.Join(repo, ".devmap", "devmap-plugin")
 		steps = append(steps,
-			step{c.binFor(arm), []string{"claude", "plugin", "--out", bundle, "--json"}},
-			step{c.claudeBin, []string{"plugin", "marketplace", "add", bundle}},
-			step{c.claudeBin, []string{"plugin", "install", "devmap@devmap-local"}},
-			step{c.claudeBin, []string{"plugin", "list"}},
+			step{bin: c.binFor(arm), args: []string{"claude", "plugin", "--out", bundle, "--json"}},
+			step{bin: c.claudeBin, args: []string{"plugin", "marketplace", "add", bundle}},
+			step{bin: c.claudeBin, args: []string{"plugin", "install", "devmap@devmap-local"}},
+			step{bin: c.claudeBin, args: []string{"plugin", "list"}},
 		)
 	}
 	steps = append(steps,
-		step{c.binFor(arm), []string{"integrate", "claude", "--json"}},
-		step{c.binFor(arm), []string{"build", "--manifest", "--json"}},
-		step{c.binFor(arm), []string{"status", "--json"}},
+		step{bin: c.binFor(arm), args: []string{"integrate", "claude", "--json"}},
+		step{bin: c.binFor(arm), args: []string{"build", "--manifest", "--json"}},
+		step{bin: c.binFor(arm), args: []string{"status", "--json"}},
 	)
+	if retrievalArm(arm) && c.dcgrepBin != "" {
+		req, err := json.Marshal(map[string]string{"root": repo})
+		if err != nil {
+			return fmt.Errorf("marshal dcgrep index request: %w", err)
+		}
+		steps = append(steps, step{
+			bin:   c.dcgrepBin,
+			args:  []string{"index"},
+			stdin: req,
+			name:  "dcgrep-index",
+		})
+	}
 	for i, s := range steps {
 		cmd := exec.Command(s.bin, s.args...)
 		cmd.Dir, cmd.Env = repo, env
+		if len(s.stdin) > 0 {
+			cmd.Stdin = bytes.NewReader(s.stdin)
+		}
 		out, err := cmd.CombinedOutput()
-		name := s.args[0]
-		if s.bin == c.claudeBin {
-			name = "claude-" + strings.Join(s.args[:2], "-")
+		name := s.name
+		if name == "" {
+			name = s.args[0]
+			if s.bin == c.claudeBin {
+				name = "claude-" + strings.Join(s.args[:2], "-")
+			}
 		}
 		_ = os.WriteFile(filepath.Join(rec, fmt.Sprintf("%d-%s.out", i, name)), out, 0o644)
 		if err != nil {
 			return fmt.Errorf("%s %v: %w\n%s", filepath.Base(s.bin), s.args, err, tail(string(out), 1500))
-		}
-	}
-	if retrievalArm(arm) && c.dcgrepBin != "" {
-		req, _ := json.Marshal(map[string]string{"root": repo})
-		cmd := exec.Command(c.dcgrepBin, "index")
-		cmd.Dir, cmd.Env = repo, env
-		cmd.Stdin = bytes.NewReader(req)
-		out, err := cmd.CombinedOutput()
-		_ = os.WriteFile(filepath.Join(rec, fmt.Sprintf("%d-dcgrep-index.out", len(steps))), out, 0o644)
-		if err != nil {
-			return fmt.Errorf("dcgrep index: %w\n%s", err, tail(string(out), 1500))
 		}
 	}
 	return nil
