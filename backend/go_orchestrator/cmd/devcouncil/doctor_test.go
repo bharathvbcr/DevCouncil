@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 func writeExecutableScript(t *testing.T, dir, name, body string) string {
@@ -310,4 +312,86 @@ func TestDoctorReportsCorruptDevmapFtsAndExitsOne(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("runDoctor exit code = %d, want 1", code)
 	}
+}
+
+func TestDoctorFailsOnClaudeLocalScopeDuplicateBesidePlugin(t *testing.T) {
+	t.Setenv("DEVMAP_BIN", testsupport.Devmap(t))
+	home := t.TempDir()
+	root := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+
+	// Set up an enabled Dev Map plugin in ~/.claude.
+	pluginDir := filepath.Join(home, ".claude", "plugins", "cache", "devmap-local", "devmap", "1.0.0")
+	if err := os.MkdirAll(pluginDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(pluginDir, ".mcp.json"),
+		[]byte(`{"mcpServers":{"devmap":{"command":"/opt/plugin/devmap","args":["mcp"]}}}`),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	installedPlugins := `{"plugins":{"devmap@devmap-local":[{"installPath":` + mustJSONString(t, pluginDir) + `}]}}`
+	if err := os.WriteFile(
+		filepath.Join(home, ".claude", "plugins", "installed_plugins.json"),
+		[]byte(installedPlugins),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(home, ".claude", "settings.json"),
+		[]byte(`{"enabledPlugins":{"devmap@devmap-local":true}}`),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Register a local-scope devmap entry for this repo in ~/.claude.json (no top-level mcpServers).
+	claudeJSON := `{"projects":{` + mustJSONString(t, root) + `:{"mcpServers":{"devmap":{"command":"/opt/local/devmap","args":["mcp"]}}}}}`
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(claudeJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	code, jsonOut := captureStdout(t, func() int {
+		return runDoctor([]string{"--project-root", root, "--json"})
+	})
+	if code != 1 {
+		t.Fatalf("runDoctor exit code = %d, want 1; output:\n%s", code, jsonOut)
+	}
+
+	var rep doctorReport
+	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+		t.Fatalf("doctor --json output is not valid JSON (%v):\n%s", err, jsonOut)
+	}
+	if rep.OK {
+		t.Fatalf("expected ok=false when local-scope duplicate exists beside plugin: %+v", rep)
+	}
+	if rep.HostConfig == nil || rep.HostConfig.DuplicateMCPRegistrationWarning == "" {
+		t.Fatalf("expected non-empty duplicate_mcp_registration_warning, got host_config=%+v", rep.HostConfig)
+	}
+	if !strings.Contains(rep.HostConfig.DuplicateMCPRegistrationWarning, "[project: "+root+"]") {
+		t.Errorf("duplicate_mcp_registration_warning = %q, want mention of [project: %s]", rep.HostConfig.DuplicateMCPRegistrationWarning, root)
+	}
+	var foundProblem bool
+	for _, p := range rep.Problems {
+		if strings.HasPrefix(p, "duplicate mcp:") {
+			foundProblem = true
+			break
+		}
+	}
+	if !foundProblem {
+		t.Errorf("expected duplicate mcp problem in Problems, got: %v", rep.Problems)
+	}
+}
+
+func mustJSONString(t *testing.T, s string) string {
+	t.Helper()
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
