@@ -69,6 +69,7 @@ pub mod change;
 pub mod history;
 pub mod join;
 pub mod rank;
+pub mod slice;
 pub mod suspects;
 
 pub use blame::{BlameLine, BlameRefusal, FileBlame};
@@ -79,11 +80,15 @@ pub use blast::{
 pub use blob::BlobReader;
 pub use budget::{Budget, Exhausted};
 pub use change::{
-    ChangeRefusal, ChangeSet, ChangeStatus, ChangedRange, FileChange, MergeMode, PartialCoverage,
-    WHOLE_FILE_END_LINE,
+    diff_hunks_between, ChangeRefusal, ChangeSet, ChangeStatus, ChangedRange, DiffHunk, FileChange,
+    MergeMode, PartialCoverage, WHOLE_FILE_END_LINE,
 };
 pub use join::{attribute, Attribution, SymbolBlame};
 pub use rank::{rank, EvidenceClass, RankInputs, Suspect, TouchedSymbol};
+pub use slice::{
+    slice_pr, SliceContextSymbol, SliceHunk, SlicePrOptions, SlicePrReport, SliceSymbol,
+    DEFAULT_MAX_HUNKS, DEFAULT_SLICE_BUDGET, MAX_SLICE_HUNKS,
+};
 pub use suspects::{suspects, DEFAULT_CONE_DEPTH};
 
 /// The identity of the bytes a span set or a blame result was computed against.

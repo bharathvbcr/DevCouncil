@@ -1,5 +1,5 @@
 use crate::cli::Cli;
-use crate::output::{emit_store_answer, open_for_read};
+use crate::output::{open_for_read, ReadStore};
 
 #[derive(clap::Args)]
 #[group(id = "Suspects")]
@@ -27,10 +27,20 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         since,
         depth,
     } = args;
-    let store = open_for_read(cli)?.require_plain()?;
-    let root =
-        std::path::absolute(cli.root_hint()).unwrap_or_else(|_| cli.root_hint().to_path_buf());
-    let graph = dc_regress_store::StoreGraph::new(&store, &root)?;
+    let read_store = open_for_read(cli)?;
+    let (root, graph) = match &read_store {
+        ReadStore::Plain(store) => {
+            let root = std::path::absolute(cli.root_hint())
+                .unwrap_or_else(|_| cli.root_hint().to_path_buf());
+            let graph = dc_regress_store::StoreGraph::new(store, &root)?;
+            (root, graph)
+        }
+        ReadStore::Stacked(stacked) => {
+            let root = stacked.worktree_root().to_path_buf();
+            let graph = dc_regress_store::StoreGraph::from_stacked(stacked)?;
+            (root, graph)
+        }
+    };
     // The analysis runs against the commit the index was built at, not
     // against HEAD. Anything else compares spans taken from one
     // revision with lines from another — which the join refuses, so
@@ -45,9 +55,10 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     })?;
     let report = dc_regress::suspects(&root, &graph, symptom, since, &until, *depth);
     if cli.json {
-        emit_store_answer(cli, &store, serde_json::to_value(&report)?)?;
+        read_store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
         emit_suspects(&report);
+        read_store.warn_incomplete()?;
     }
     Ok(())
 }
