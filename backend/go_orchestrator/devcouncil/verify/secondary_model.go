@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 
@@ -222,29 +224,89 @@ type SecondaryJudgeGap struct {
 	RecommendedFix string `json:"recommended_fix"`
 }
 
+// SecondaryJudgeReviewer configures one independent secondary judge reviewer run.
+type SecondaryJudgeReviewer struct {
+	ID       string
+	Persona  string
+	Model    string
+	Evaluate func(ctx context.Context, prompt string) (*SecondaryJudgeResponse, error)
+}
+
+type rawSecondaryJudgeResponse struct {
+	AllPassed    *bool               `json:"all_passed"`
+	Summary      string              `json:"summary"`
+	BlockingGaps []SecondaryJudgeGap `json:"blocking_gaps"`
+}
+
+func validateSecondaryJudgeResponse(resp *SecondaryJudgeResponse) error {
+	if resp == nil {
+		return fmt.Errorf("secondary judge response is nil")
+	}
+	if !resp.AllPassed && len(resp.BlockingGaps) == 0 {
+		return fmt.Errorf("secondary judge response reports all_passed=false with no blocking_gaps")
+	}
+	if resp.AllPassed && len(resp.BlockingGaps) > 0 {
+		return fmt.Errorf("secondary judge response reports all_passed=true with %d blocking_gaps", len(resp.BlockingGaps))
+	}
+	for i, g := range resp.BlockingGaps {
+		if strings.TrimSpace(g.Description) == "" {
+			return fmt.Errorf("secondary judge response blocking_gaps[%d] has empty description", i)
+		}
+	}
+	return nil
+}
+
 // ParseSecondaryJudgeOutput parses model output adhering to SecondaryJudgeResponse.
+// It rejects empty JSON objects, missing all_passed fields, unknown fields,
+// trailing data, and contradictory all_passed/blocking_gaps combinations.
 func ParseSecondaryJudgeOutput(rawOutput string) (*SecondaryJudgeResponse, error) {
 	text := strings.TrimSpace(rawOutput)
-	// Strip markdown code fences if wrapped
+	// Strip markdown code fences if wrapped.
 	if strings.HasPrefix(text, "```") {
-		if idx := strings.Index(text, "\n"); idx != -1 {
-			text = text[idx+1:]
+		idx := strings.Index(text, "\n")
+		if idx == -1 {
+			return nil, fmt.Errorf("parsing secondary judge response: malformed markdown code fence")
 		}
-		if idx := strings.LastIndex(text, "```"); idx != -1 {
-			text = text[:idx]
+		text = text[idx+1:]
+		if !strings.HasSuffix(text, "```") {
+			return nil, fmt.Errorf("parsing secondary judge response: unclosed markdown code fence or trailing data")
 		}
-		text = strings.TrimSpace(text)
+		text = strings.TrimSpace(strings.TrimSuffix(text, "```"))
+	}
+	if text == "" {
+		return nil, fmt.Errorf("parsing secondary judge response: empty output")
 	}
 
-	var resp SecondaryJudgeResponse
-	if err := json.Unmarshal([]byte(text), &resp); err != nil {
+	dec := json.NewDecoder(strings.NewReader(text))
+	dec.DisallowUnknownFields()
+
+	var raw rawSecondaryJudgeResponse
+	if err := dec.Decode(&raw); err != nil {
 		return nil, fmt.Errorf("parsing secondary judge response: %w", err)
 	}
-	return &resp, nil
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, fmt.Errorf("parsing secondary judge response: trailing data after JSON object")
+	}
+	if raw.AllPassed == nil {
+		return nil, fmt.Errorf("parsing secondary judge response: missing required field \"all_passed\"")
+	}
+
+	resp := &SecondaryJudgeResponse{
+		AllPassed:    *raw.AllPassed,
+		Summary:      raw.Summary,
+		BlockingGaps: raw.BlockingGaps,
+	}
+	if err := validateSecondaryJudgeResponse(resp); err != nil {
+		return nil, fmt.Errorf("parsing secondary judge response: %w", err)
+	}
+	return resp, nil
 }
 
 // CreateSignedReviewRecord creates, signs, and validates a dc.ReviewRecord from
 // secondary judge evaluation results using the repository's trusted signing key.
+// The caller supplies the actual reviewer runs and isolation probe result;
+// nil or contradictory responses are rejected before signing.
 func CreateSignedReviewRecord(
 	taskID string,
 	criterionID string,
@@ -254,23 +316,35 @@ func CreateSignedReviewRecord(
 	rubricBytes []byte,
 	keyID string,
 	privKey ed25519.PrivateKey,
+	isolation dc.ReviewIsolation,
+	reviewers []dc.ReviewerRun,
 	resp *SecondaryJudgeResponse,
 ) (*dc.ReviewRecord, error) {
+	if err := validateSecondaryJudgeResponse(resp); err != nil {
+		return nil, err
+	}
+
 	rubricSum := sha256.Sum256(rubricBytes)
 	rubricHex := hex.EncodeToString(rubricSum[:])
 
 	var findings []dc.ReviewFinding
-	if resp != nil {
-		for i, g := range resp.BlockingGaps {
-			findings = append(findings, dc.ReviewFinding{
-				ID:         fmt.Sprintf("GAP-%d", i+1),
-				Severity:   dc.SeverityBlocker,
-				Summary:    g.Description,
-				Location:   fmt.Sprintf("%s:%d", g.File, g.Line),
-				Resolution: dc.ResolutionOpen,
-			})
+	for i, g := range resp.BlockingGaps {
+		location := ""
+		if g.File != "" && g.Line > 0 {
+			location = fmt.Sprintf("%s:%d", g.File, g.Line)
+		} else if g.File != "" {
+			location = g.File
 		}
+		findings = append(findings, dc.ReviewFinding{
+			ID:         fmt.Sprintf("GAP-%d", i+1),
+			Severity:   dc.SeverityBlocker,
+			Summary:    g.Description,
+			Location:   location,
+			Resolution: dc.ResolutionOpen,
+		})
 	}
+
+	reviewersCopy := append([]dc.ReviewerRun(nil), reviewers...)
 
 	record := dc.ReviewRecord{
 		Schema:                dc.ReviewRecordSchema,
@@ -283,25 +357,9 @@ func CreateSignedReviewRecord(
 			Path:   rubricPath,
 			SHA256: rubricHex,
 		},
-		Isolation: dc.ReviewIsolation{
-			Probe:  dc.IsolationPassed,
-			Detail: "CDATA XML isolated diff prompt with comment stripping",
-		},
-		Reviewers: []dc.ReviewerRun{
-			{
-				ID:      "judge-primary",
-				Persona: "forensic_auditor",
-				Model:   "gemini-2.5-pro",
-				Status:  dc.ReviewerCompleted,
-			},
-			{
-				ID:      "judge-secondary",
-				Persona: "spec_validator",
-				Model:   "gemini-2.5-flash",
-				Status:  dc.ReviewerCompleted,
-			},
-		},
-		Findings: findings,
+		Isolation: isolation,
+		Reviewers: reviewersCopy,
+		Findings:  findings,
 	}
 
 	if err := record.Sign(keyID, privKey); err != nil {
@@ -313,9 +371,9 @@ func CreateSignedReviewRecord(
 	return &record, nil
 }
 
-// ExecuteSecondaryJudgeVerification executes secondary judge model verification,
-// builds isolated prompt with stripped comments, evaluates criteria, signs a ReviewRecord,
-// and appends it to the store.
+// ExecuteSecondaryJudgeVerification executes independent secondary judge model
+// evaluations, builds an isolated prompt with stripped comments, aggregates
+// reviewer findings and statuses, signs a ReviewRecord, and appends it to the store.
 func ExecuteSecondaryJudgeVerification(
 	ctx context.Context,
 	client *store.Client,
@@ -330,17 +388,87 @@ func ExecuteSecondaryJudgeVerification(
 	rubricBytes []byte,
 	signingKeyID string,
 	privKey ed25519.PrivateKey,
-	evaluator func(prompt string) (*SecondaryJudgeResponse, error),
+	isolation dc.ReviewIsolation,
+	reviewers []SecondaryJudgeReviewer,
 ) (*dc.ReviewRecord, []Gap, error) {
+	if len(reviewers) < dc.MinIndependentReviewers {
+		return nil, nil, fmt.Errorf("secondary judge verification requires at least %d independent reviewers, got %d", dc.MinIndependentReviewers, len(reviewers))
+	}
+
+	seenIDs := make(map[string]bool, len(reviewers))
+	for i, rev := range reviewers {
+		if strings.TrimSpace(rev.ID) == "" {
+			return nil, nil, fmt.Errorf("secondary judge reviewer[%d] id is required", i)
+		}
+		if seenIDs[rev.ID] {
+			return nil, nil, fmt.Errorf("duplicate secondary judge reviewer id %q", rev.ID)
+		}
+		seenIDs[rev.ID] = true
+		if strings.TrimSpace(rev.Persona) == "" {
+			return nil, nil, fmt.Errorf("secondary judge reviewer %q persona is required", rev.ID)
+		}
+		if rev.Evaluate == nil {
+			return nil, nil, fmt.Errorf("secondary judge reviewer %q evaluator is required", rev.ID)
+		}
+	}
+
 	sanitizedDiff := StripComments(diffContent)
 	prompt := SecondaryJudgePrompt(specText, contractSchema, sanitizedDiff, testLogs)
 
-	if evaluator == nil {
-		return nil, nil, fmt.Errorf("secondary judge evaluator is required")
+	runs := make([]dc.ReviewerRun, 0, len(reviewers))
+	aggregated := SecondaryJudgeResponse{AllPassed: true}
+	var summaries []string
+	var evalErrs []error
+	completed := 0
+
+	for _, rev := range reviewers {
+		resp, err := rev.Evaluate(ctx, prompt)
+		if err != nil {
+			status := dc.ReviewerFailed
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				status = dc.ReviewerCancelled
+			}
+			runs = append(runs, dc.ReviewerRun{
+				ID:      rev.ID,
+				Persona: rev.Persona,
+				Model:   rev.Model,
+				Status:  status,
+				Error:   err.Error(),
+			})
+			evalErrs = append(evalErrs, fmt.Errorf("reviewer %s: %w", rev.ID, err))
+			continue
+		}
+
+		if err := validateSecondaryJudgeResponse(resp); err != nil {
+			return nil, nil, fmt.Errorf("invalid response from reviewer %q: %w", rev.ID, err)
+		}
+
+		completed++
+		runs = append(runs, dc.ReviewerRun{
+			ID:      rev.ID,
+			Persona: rev.Persona,
+			Model:   rev.Model,
+			Status:  dc.ReviewerCompleted,
+		})
+		if !resp.AllPassed {
+			aggregated.AllPassed = false
+		}
+		if len(resp.BlockingGaps) > 0 {
+			aggregated.BlockingGaps = append(aggregated.BlockingGaps, resp.BlockingGaps...)
+		}
+		if s := strings.TrimSpace(resp.Summary); s != "" {
+			summaries = append(summaries, fmt.Sprintf("%s: %s", rev.ID, s))
+		}
 	}
-	resp, err := evaluator(prompt)
-	if err != nil {
-		return nil, nil, fmt.Errorf("evaluating secondary judge prompt: %w", err)
+
+	if completed < dc.MinIndependentReviewers {
+		return nil, nil, fmt.Errorf("secondary judge verification failed: %d of %d reviewers completed (minimum %d required): %w",
+			completed, len(reviewers), dc.MinIndependentReviewers, errors.Join(evalErrs...))
+	}
+
+	aggregated.Summary = strings.Join(summaries, "; ")
+	if err := validateSecondaryJudgeResponse(&aggregated); err != nil {
+		return nil, nil, err
 	}
 
 	digest := dc.CriterionDigest(criterion)
@@ -353,7 +481,9 @@ func ExecuteSecondaryJudgeVerification(
 		rubricBytes,
 		signingKeyID,
 		privKey,
-		resp,
+		isolation,
+		runs,
+		&aggregated,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -366,8 +496,8 @@ func ExecuteSecondaryJudgeVerification(
 	}
 
 	var gaps []Gap
-	if !resp.AllPassed {
-		for i, bg := range resp.BlockingGaps {
+	if !aggregated.AllPassed {
+		for i, bg := range aggregated.BlockingGaps {
 			fileCopy := bg.File
 			lineCopy := bg.Line
 			gapID := fmt.Sprintf("GAP-JUDGE-%s-%d", criterion.ID, i+1)
