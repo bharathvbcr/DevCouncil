@@ -355,6 +355,16 @@ pub const TOOL_SPECS: &[ToolBudgetSpec] = &[
         narrowing_params: &["--limit", "--max-json-bytes"],
         note: None,
     },
+    ToolBudgetSpec {
+        name: "access",
+        narrowing_params: &["--depth", "--budget", "--limit", "--max-json-bytes"],
+        note: None,
+    },
+    ToolBudgetSpec {
+        name: "writers",
+        narrowing_params: &["--depth", "--budget", "--limit", "--max-json-bytes"],
+        note: None,
+    },
 ];
 
 /// Look up a tool or CLI command in [`TOOL_SPECS`].

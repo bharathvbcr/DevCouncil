@@ -389,6 +389,8 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	check("cypher_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "cypher", "MATCH (a)-[r:calls]->(b) RETURN a, b LIMIT 5"))
 	previewCandidate := []byte("package pkga\n\nfunc Alpha() int { return 42 }\n")
 	check("preview_result", devmapStdout(t, bin, home, previewCandidate, "--root", root, "--json", "preview", "--file", "pkga/a.go", "--content", "-"))
+	check("access_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "access", "--depth", "2", "--budget", "2000", "--limit", "50", "Alpha"))
+	check("writers_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "writers", "--depth", "2", "--budget", "2000", "--limit", "50", "Alpha"))
 
 	// Error envelope: a refusal writes the envelope, and the envelope is not a report.
 	jsonc := filepath.Join(home, ".cursor", "mcp.json")
