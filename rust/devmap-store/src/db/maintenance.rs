@@ -1069,6 +1069,10 @@ impl Store {
                 params![old_gen],
             )?;
             tx.execute(
+                "DELETE FROM generation_summary_snapshots WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
                 "DELETE FROM generation_status_summary WHERE generation_id = ?1",
                 params![old_gen],
             )?;

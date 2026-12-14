@@ -7,7 +7,7 @@ use crate::model::{BlastLayer, BlastRadius, ResolutionAvailability, UnresolvedNa
 use devmap_analyze::traversal::TraversalStop;
 use devmap_resolve::model::{AccessMode, LangFamily, ResolutionKind, ResolvedEdge};
 use devmap_store::GenerationEdges;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 /// Every node a walk reached, with the file it was reached in: its starts and
@@ -335,6 +335,152 @@ pub(super) fn indexed_traversal_starts(
         refuse_ambiguous(target, &starts)?;
     }
     Ok(starts)
+}
+
+/// Resolves traversal starts for a batch of targets against `index` in a single
+/// pass over `index.symbols(reverse)` for all `StartQuery::Qualified` targets,
+/// falling back to [`indexed_traversal_starts`] for any non-qualified target.
+///
+/// Mathematically identical to calling [`indexed_traversal_starts`] for each
+/// target in order, while avoiding `O(targets * |symbols|)` linear scans when
+/// `explore` fans out across up to 20 definitions or `blast_walk` seeds from
+/// many targets.
+pub(super) fn indexed_traversal_starts_batch(
+    index: &GenerationEdges,
+    targets: &[&str],
+    reverse: bool,
+    min_confidence: f32,
+    cancel: &Cancel,
+) -> anyhow::Result<Vec<Vec<(String, String)>>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    if targets.len() == 1 {
+        return Ok(vec![indexed_traversal_starts(
+            index,
+            targets[0],
+            reverse,
+            min_confidence,
+            cancel,
+        )?]);
+    }
+
+    struct QualifiedTarget<'a> {
+        index: usize,
+        trimmed: &'a str,
+        symbol: &'a str,
+    }
+
+    let mut qualified: Vec<QualifiedTarget<'_>> = Vec::new();
+    let mut qualified_by_leaf: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut non_qualified: Vec<usize> = Vec::new();
+
+    for (ti, target) in targets.iter().enumerate() {
+        match crate::query_match::classify(target) {
+            crate::query_match::StartQuery::Qualified { symbol, .. } => {
+                let qi = qualified.len();
+                let leaf = symbol.rsplit('.').next().unwrap_or(symbol);
+                qualified.push(QualifiedTarget {
+                    index: ti,
+                    trimmed: target.trim(),
+                    symbol,
+                });
+                qualified_by_leaf.entry(leaf).or_default().push(qi);
+            }
+            _ => non_qualified.push(ti),
+        }
+    }
+
+    let mut results: Vec<Option<Vec<(String, String)>>> = vec![None; targets.len()];
+
+    if !qualified.is_empty() {
+        let mut per_q_ids: Vec<Vec<u32>> = vec![Vec::new(); qualified.len()];
+        let mut per_q_matched_file_or_mod: Vec<bool> = vec![false; qualified.len()];
+
+        for (checked, (candidate, group)) in index.symbols(reverse).enumerate() {
+            cancel.check_every(checked)?;
+            let tail = candidate.rsplit("::").next().unwrap_or(candidate);
+            let leaf = tail.rsplit('.').next().unwrap_or(tail);
+            let bare = leaf.trim_start_matches(['-', '+']);
+
+            let check_bucket =
+                |bucket: &[usize],
+                 per_q_ids: &mut [Vec<u32>],
+                 per_q_matched_file_or_mod: &mut [bool]| {
+                    for &qi in bucket {
+                        let qt = &qualified[qi];
+                        if !crate::query_match::symbol_matches(candidate, qt.symbol) {
+                            continue;
+                        }
+                        for &id in group {
+                            let path = if reverse {
+                                index.target_file(id)
+                            } else {
+                                index.source_file(id)
+                            };
+                            if crate::query_match::qualified_file_or_module_matches(
+                                qt.trimmed, candidate, path,
+                            ) {
+                                per_q_matched_file_or_mod[qi] = true;
+                                per_q_ids[qi].push(id);
+                            } else if crate::query_match::scoped_symbol_matches(
+                                candidate, qt.trimmed,
+                            ) {
+                                per_q_ids[qi].push(id);
+                            }
+                        }
+                    }
+                };
+
+            if let Some(bucket) = qualified_by_leaf.get(leaf) {
+                check_bucket(bucket, &mut per_q_ids, &mut per_q_matched_file_or_mod);
+            }
+            if bare != leaf {
+                if let Some(bucket) = qualified_by_leaf.get(bare) {
+                    check_bucket(bucket, &mut per_q_ids, &mut per_q_matched_file_or_mod);
+                }
+            }
+        }
+
+        for (qi, qt) in qualified.iter().enumerate() {
+            let mut ids = std::mem::take(&mut per_q_ids[qi]);
+            let symbol_fallback = !ids.is_empty() && !per_q_matched_file_or_mod[qi];
+            ids.retain(|id| index.admits(*id, min_confidence));
+            ids.sort_unstable();
+            let starts: Vec<(String, String)> = ids
+                .into_iter()
+                .map(|id| {
+                    if reverse {
+                        (
+                            index.target_symbol(id).to_string(),
+                            index.target_file(id).to_string(),
+                        )
+                    } else {
+                        (
+                            index.source_symbol(id).to_string(),
+                            index.source_file(id).to_string(),
+                        )
+                    }
+                })
+                .collect();
+            if symbol_fallback {
+                refuse_ambiguous(targets[qt.index], &starts)?;
+            }
+            results[qt.index] = Some(starts);
+        }
+    }
+
+    for ti in non_qualified {
+        results[ti] = Some(indexed_traversal_starts(
+            index,
+            targets[ti],
+            reverse,
+            min_confidence,
+            cancel,
+        )?);
+    }
+
+    Ok(results.into_iter().map(|r| r.unwrap_or_default()).collect())
 }
 
 /// What an answer says about a component its bare name did not reach.

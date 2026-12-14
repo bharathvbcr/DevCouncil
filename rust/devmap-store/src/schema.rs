@@ -2117,7 +2117,19 @@ pub const MIGRATION_V39_TO_V40_BYTES_COLUMN: &str = r#"
 ALTER TABLE file_payloads ADD COLUMN route_sites_bytes INTEGER;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 40;
+/// v41: persist precomputed per-generation symbol-name, file-metadata, and
+/// bounded unattributed-site summary snapshots so `explore`, `neighbors`, and
+/// `impact` avoid live `payload_nodes`, `unresolved_rows`, and `file_payloads`
+/// scans. Additive table only, so `MIN_READER_SCHEMA_VERSION` stays at 30.
+pub const MIGRATION_V40_TO_V41: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_summary_snapshots (
+    generation_id  INTEGER PRIMARY KEY,
+    format_version INTEGER NOT NULL,
+    snapshot_blob  BLOB NOT NULL
+) WITHOUT ROWID;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 41;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2171,6 +2183,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (38, 30),
     (39, 30),
     (40, 30),
+    (41, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2273,6 +2286,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // `file_payloads.route_sites_bytes`.
     MIGRATION_V39_TO_V40,
     MIGRATION_V39_TO_V40_BYTES_COLUMN,
+    // v41 adds `generation_summary_snapshots` for precomputed symbol, file, and ledger summaries.
+    MIGRATION_V40_TO_V41,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

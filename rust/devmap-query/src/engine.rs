@@ -55,10 +55,10 @@ pub(crate) use self::trace::PathSearch;
 pub use self::traversal::EDGE_TOKENS;
 use self::traversal::{
     bare_callee_name, blast_radius_from_edges, component_note, family_of_path,
-    indexed_traversal_starts, indexed_traversed_edges, near_indexed_symbol_candidates, node_id_of,
-    reached_by, symbol_not_indexed_reason, BlastBand, BlastWalk, NamesakeRead,
-    AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS, EXPLORE_DEFINITION_OVERHEAD_TOKENS,
-    NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
+    indexed_traversal_starts, indexed_traversal_starts_batch, indexed_traversed_edges,
+    near_indexed_symbol_candidates, node_id_of, reached_by, symbol_not_indexed_reason, BlastBand,
+    BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS,
+    EXPLORE_DEFINITION_OVERHEAD_TOKENS, NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges};
 
@@ -2158,6 +2158,53 @@ impl<'a> StoreQueryEngine<'a> {
             .0)
     }
 
+    pub(super) fn generation_summary(
+        &self,
+        generation: Option<u32>,
+    ) -> anyhow::Result<Option<std::sync::Arc<devmap_store::GenerationSummarySnapshot>>> {
+        let Some(gen_id) = generation else {
+            return Ok(None);
+        };
+        Ok(self.store.generation_summary_snapshot(gen_id)?)
+    }
+
+    fn definition_language_with_summary(
+        &self,
+        path: &str,
+        summary: Option<&devmap_store::GenerationSummarySnapshot>,
+    ) -> anyhow::Result<Option<String>> {
+        if let Some(summary) = summary {
+            if let Some(stacked) = self.stacked {
+                return match stacked.overlay_file_override(path) {
+                    crate::stacked::OverlayFileOverride::Tombstoned
+                    | crate::stacked::OverlayFileOverride::InvalidPath => Ok(None),
+                    crate::stacked::OverlayFileOverride::Added(ext) => {
+                        Ok(Some(if ext.language == "c" {
+                            devmap_extract::model::code_language_of(&ext.language, &ext.engine)
+                                .to_string()
+                        } else {
+                            ext.language.clone()
+                        }))
+                    }
+                    crate::stacked::OverlayFileOverride::FallbackBase(normalized) => Ok(summary
+                        .file_meta(&normalized)
+                        .map(|m| m.display_language.to_string())),
+                };
+            }
+            return Ok(summary
+                .file_meta(path)
+                .map(|m| m.display_language.to_string()));
+        }
+        Ok(self.latest_file(path)?.map(|file| {
+            if file.language == "c" {
+                devmap_extract::model::code_language_of(&file.language, &file.engine).to_string()
+            } else {
+                file.language
+            }
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn traverse_over_deferred(
         &self,
         index: &GenerationEdges,
@@ -2165,9 +2212,22 @@ impl<'a> StoreQueryEngine<'a> {
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
         access_modes: Option<&[devmap_resolve::model::AccessMode]>,
+        summary: Option<&devmap_store::GenerationSummarySnapshot>,
+        precomputed_starts: Option<Vec<(String, String)>>,
+        precomputed_opposite_starts: Option<&[(String, String)]>,
     ) -> anyhow::Result<(Response<ResolvedEdge>, Option<DeferredAttributionGap>)> {
-        let (response, _, deferred) =
-            self.traverse_walked_inner(index, direction, req, min_rung, access_modes, None, true)?;
+        let (response, _, deferred) = self.traverse_walked_inner(
+            index,
+            direction,
+            req,
+            min_rung,
+            access_modes,
+            None,
+            true,
+            summary,
+            precomputed_starts,
+            precomputed_opposite_starts,
+        )?;
         Ok((response, deferred))
     }
 
@@ -2196,6 +2256,7 @@ impl<'a> StoreQueryEngine<'a> {
         access_modes: Option<&[devmap_resolve::model::AccessMode]>,
         band_budget: Option<u32>,
     ) -> anyhow::Result<(Response<ResolvedEdge>, Option<BlastRadius>)> {
+        let summary = self.generation_summary(index.generation())?;
         let (response, bands, _) = self.traverse_walked_inner(
             index,
             direction,
@@ -2204,6 +2265,9 @@ impl<'a> StoreQueryEngine<'a> {
             access_modes,
             band_budget,
             false,
+            summary.as_deref(),
+            None,
+            None,
         )?;
         Ok((response, bands))
     }
@@ -2218,6 +2282,9 @@ impl<'a> StoreQueryEngine<'a> {
         access_modes: Option<&[devmap_resolve::model::AccessMode]>,
         band_budget: Option<u32>,
         defer_attribution: bool,
+        summary: Option<&devmap_store::GenerationSummarySnapshot>,
+        precomputed_starts: Option<Vec<(String, String)>>,
+        precomputed_opposite_starts: Option<&[(String, String)]>,
     ) -> anyhow::Result<(
         Response<ResolvedEdge>,
         Option<BlastRadius>,
@@ -2240,17 +2307,22 @@ impl<'a> StoreQueryEngine<'a> {
         // is asked of the nodes the walk reached, below — see
         // `radius_attribution_gap`.
         let coverage_gap = analysis_status_gap(index.analysis());
-        let starts =
-            indexed_traversal_starts(index, target, reverse, min_confidence, &self.cancel)?;
+        let starts = match precomputed_starts {
+            Some(starts) => starts,
+            None => indexed_traversal_starts(index, target, reverse, min_confidence, &self.cancel)?,
+        };
         // P2.7a. The corpus-level marker above cannot see this: a `.tf` beside
         // Python hides no Python caller, so the analysis stays `Ok` — and then
         // `impact` on the `.tf` symbol itself answered `total: 0, Available`
         // for a file whose calls were never looked for. With no start, the file
         // the query names is the only one there is to ask about.
         let call_blind = if starts.is_empty() {
-            self.call_blind_starts(query_file(target))?
+            self.call_blind_starts_with_summary(query_file(target), summary)?
         } else {
-            self.call_blind_starts(starts.iter().map(|(_, file)| file.as_str()))?
+            self.call_blind_starts_with_summary(
+                starts.iter().map(|(_, file)| file.as_str()),
+                summary,
+            )?
         };
         let start: Vec<String> = starts.iter().map(|(symbol, _)| symbol.clone()).collect();
         if start.is_empty() {
@@ -2273,7 +2345,10 @@ impl<'a> StoreQueryEngine<'a> {
                 crate::query_match::StartQuery::Path(_) | crate::query_match::StartQuery::Nothing
             );
             let indexed_in = if is_symbol && call_blind.reason().is_none() {
-                indexed_traversal_starts(index, target, !reverse, 0.0, &self.cancel)?
+                match precomputed_opposite_starts {
+                    Some(starts) => starts.to_vec(),
+                    None => indexed_traversal_starts(index, target, !reverse, 0.0, &self.cancel)?,
+                }
             } else {
                 Vec::new()
             };
@@ -2312,11 +2387,12 @@ impl<'a> StoreQueryEngine<'a> {
                         }),
                     ),
                     Some((side, keys)) => (
-                        self.radius_attribution_gap(
+                        self.radius_attribution_gap_with_summary(
                             index.generation(),
                             index.analysis(),
                             &keys,
                             side,
+                            summary,
                         )?,
                         None,
                     ),
@@ -2336,7 +2412,8 @@ impl<'a> StoreQueryEngine<'a> {
             let checked = if files.iter().all(|file| call_blind.clean.contains(*file)) {
                 call_blind.clean.clone()
             } else {
-                self.call_blind_starts(files.iter().copied())?.clean
+                self.call_blind_starts_with_summary(files.iter().copied(), summary)?
+                    .clean
             };
             let read_whole = !files.is_empty() && files.iter().all(|file| checked.contains(*file));
             if read_whole {
@@ -2472,7 +2549,13 @@ impl<'a> StoreQueryEngine<'a> {
             )
         } else {
             (
-                self.radius_attribution_gap(index.generation(), index.analysis(), &reached, side)?,
+                self.radius_attribution_gap_with_summary(
+                    index.generation(),
+                    index.analysis(),
+                    &reached,
+                    side,
+                    summary,
+                )?,
                 None,
             )
         };
@@ -2569,6 +2652,14 @@ impl<'a> StoreQueryEngine<'a> {
         &self,
         files: impl IntoIterator<Item = &'f str>,
     ) -> anyhow::Result<CallBlindStarts> {
+        self.call_blind_starts_with_summary(files, None)
+    }
+
+    fn call_blind_starts_with_summary<'f>(
+        &self,
+        files: impl IntoIterator<Item = &'f str>,
+        summary: Option<&devmap_store::GenerationSummarySnapshot>,
+    ) -> anyhow::Result<CallBlindStarts> {
         let distinct: BTreeSet<&str> = files.into_iter().collect();
         let mut starts = CallBlindStarts {
             unchecked: distinct.len().saturating_sub(MAX_CALL_BLIND_FILES_CHECKED),
@@ -2576,6 +2667,43 @@ impl<'a> StoreQueryEngine<'a> {
         };
         for path in distinct.into_iter().take(MAX_CALL_BLIND_FILES_CHECKED) {
             self.cancel.check()?;
+            if let Some(summary) = summary {
+                if let Some(stacked) = self.stacked {
+                    match stacked.overlay_file_override(path) {
+                        crate::stacked::OverlayFileOverride::Tombstoned
+                        | crate::stacked::OverlayFileOverride::InvalidPath => {
+                            starts.checked += 1;
+                        }
+                        crate::stacked::OverlayFileOverride::Added(ext) => {
+                            starts.record(
+                                &ext.file_path,
+                                &ext.language,
+                                &ext.engine,
+                                &ext.parse_outcome,
+                            );
+                        }
+                        crate::stacked::OverlayFileOverride::FallbackBase(normalized) => {
+                            if let Some(meta) = summary.file_meta(&normalized) {
+                                starts.record_summary(
+                                    &normalized,
+                                    meta.language,
+                                    meta.is_clean,
+                                    meta.is_call_blind,
+                                );
+                            } else {
+                                starts.checked += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(meta) = summary.file_meta(path) {
+                    starts.record_summary(path, meta.language, meta.is_clean, meta.is_call_blind);
+                } else {
+                    starts.checked += 1;
+                }
+                continue;
+            }
             let Some(file) = self.latest_file(path)? else {
                 starts.checked += 1;
                 continue;
@@ -2786,24 +2914,18 @@ impl<'a> StoreQueryEngine<'a> {
         definitions.hidden = definitions.total.saturating_sub(definitions.shown);
         definitions.truncated = definitions.hidden > 0;
         definitions.walk_incomplete = coverage_gap;
-        // Looked up only for the definitions that survived the budget, and left
-        // `None` when the generation holds no row for the file — a definition
-        // whose language was never recorded must not be labelled with a guess.
-        for definition in &mut definitions.items {
-            definition.language = self.latest_file(&definition.file_path)?.map(|file| {
-                if file.language == "c" {
-                    devmap_extract::model::code_language_of(&file.language, &file.engine)
-                        .to_string()
-                } else {
-                    file.language
-                }
-            });
-        }
-
         self.cancel.check()?;
         let Some(index) = self.generation_edges()? else {
             return Ok(empty("no persisted generation is available".to_string()));
         };
+        let summary = self.generation_summary(index.generation())?;
+        // Looked up only for the definitions that survived the budget, and left
+        // `None` when the generation holds no row for the file — a definition
+        // whose language was never recorded must not be labelled with a guess.
+        for definition in &mut definitions.items {
+            definition.language =
+                self.definition_language_with_summary(&definition.file_path, summary.as_deref())?;
+        }
         // One directed view per direction for the whole fan-out. There are only
         // ever two directions, so there are only ever two views, and each is a
         // borrow of the generation index the store already holds.
@@ -2812,9 +2934,25 @@ impl<'a> StoreQueryEngine<'a> {
         let per_direction = edges_per_direction(&budget, definitions.shown);
         let mut budget = budget;
         budget.edges_per_direction = per_direction;
+        let def_ids: Vec<&str> = definitions
+            .items
+            .iter()
+            .map(|definition| definition.id.as_str())
+            .collect();
+        let inbound_starts =
+            indexed_traversal_starts_batch(&index, &def_ids, true, min_confidence, &self.cancel)?;
+        let outbound_starts =
+            indexed_traversal_starts_batch(&index, &def_ids, false, min_confidence, &self.cancel)?;
         let mut deferred_slots: Vec<(usize, bool, DeferredAttributionGap)> = Vec::new();
-        for (idx, definition) in definitions.items.iter_mut().enumerate() {
+        for ((idx, definition), (in_starts, out_starts)) in definitions
+            .items
+            .iter_mut()
+            .enumerate()
+            .zip(inbound_starts.iter().zip(outbound_starts.iter()))
+        {
             self.cancel.check()?;
+            let opposite_for_callers = (min_confidence == 0.0).then_some(out_starts.as_slice());
+            let opposite_for_callees = (min_confidence == 0.0).then_some(in_starts.as_slice());
             let (callers, callers_deferred) = self.traverse_over_deferred(
                 &index,
                 &inbound,
@@ -2826,6 +2964,9 @@ impl<'a> StoreQueryEngine<'a> {
                 },
                 None,
                 None,
+                summary.as_deref(),
+                Some(in_starts.clone()),
+                opposite_for_callers,
             )?;
             definition.callers = callers;
             if let Some(gap) = callers_deferred {
@@ -2842,6 +2983,9 @@ impl<'a> StoreQueryEngine<'a> {
                 },
                 None,
                 None,
+                summary.as_deref(),
+                Some(out_starts.clone()),
+                opposite_for_callees,
             )?;
             definition.callees = callees;
             if let Some(gap) = callees_deferred {
@@ -2853,10 +2997,11 @@ impl<'a> StoreQueryEngine<'a> {
                 .iter()
                 .map(|(_, _, gap)| (gap.side, &gap.reached))
                 .collect();
-            let notes = self.radius_attribution_gaps_batched(
+            let notes = self.radius_attribution_gaps_batched_with_summary(
                 index.generation(),
                 index.analysis(),
                 &requests,
+                summary.as_deref(),
             )?;
             for ((idx, is_callers, gap), note) in deferred_slots.into_iter().zip(notes) {
                 let response = if is_callers {
@@ -2885,7 +3030,14 @@ impl<'a> StoreQueryEngine<'a> {
             .map(|definition| definition.id.clone())
             .collect();
         let mut blast_radius = self
-            .blast_walk(&index, &seeds, max_depth, min_confidence)?
+            .blast_walk_with_summary(
+                &index,
+                &seeds,
+                max_depth,
+                min_confidence,
+                summary.as_deref(),
+                Some(inbound_starts),
+            )?
             .into_radius(budget.blast_radius);
         if definitions.hidden > 0 {
             qualify_response(&mut blast_radius.layers, &format!(
@@ -3079,15 +3231,49 @@ impl<'a> StoreQueryEngine<'a> {
         max_depth: usize,
         min_confidence: f32,
     ) -> anyhow::Result<BlastWalk> {
+        let summary = self.generation_summary(index.generation())?;
+        self.blast_walk_with_summary(
+            index,
+            targets,
+            max_depth,
+            min_confidence,
+            summary.as_deref(),
+            None,
+        )
+    }
+
+    fn blast_walk_with_summary(
+        &self,
+        index: &GenerationEdges,
+        targets: &[String],
+        max_depth: usize,
+        min_confidence: f32,
+        summary: Option<&devmap_store::GenerationSummarySnapshot>,
+        precomputed_starts: Option<Vec<Vec<(String, String)>>>,
+    ) -> anyhow::Result<BlastWalk> {
         let min_confidence = devmap_store::checked_min_confidence(min_confidence)?;
         let depth_cap = max_depth.min(MAX_TRAVERSAL_DEPTH);
         let mut seed_set: BTreeSet<(String, String)> = BTreeSet::new();
         let mut unmatched: Vec<String> = Vec::new();
-        let repo_root = self.latest_repo_root()?;
-        for target in targets {
-            let normalized = crate::path_norm::normalize_query_target(target, repo_root.as_deref());
-            let matched =
-                indexed_traversal_starts(index, &normalized, true, min_confidence, &self.cancel)?;
+        let resolved_starts = match precomputed_starts {
+            Some(starts) => starts,
+            None => {
+                let repo_root = self.latest_repo_root()?;
+                let normalized: Vec<String> = targets
+                    .iter()
+                    .map(|t| crate::path_norm::normalize_query_target(t, repo_root.as_deref()))
+                    .collect();
+                let target_refs: Vec<&str> = normalized.iter().map(|t| t.trim()).collect();
+                indexed_traversal_starts_batch(
+                    index,
+                    &target_refs,
+                    true,
+                    min_confidence,
+                    &self.cancel,
+                )?
+            }
+        };
+        for (target, matched) in targets.iter().zip(resolved_starts) {
             if matched.is_empty() {
                 unmatched.push(target.clone());
                 continue;
@@ -3207,11 +3393,12 @@ impl<'a> StoreQueryEngine<'a> {
                     .flat_map(|band| band.members.iter().cloned()),
             )
             .collect();
-        let radius = self.radius_attribution_gap(
+        let radius = self.radius_attribution_gap_with_summary(
             index.generation(),
             index.analysis(),
             &reached,
             RadiusSide::Callers,
+            summary,
         )?;
         // `walk.coverage_gap` holds the corpus half alone until here.
         let corpus = self.radius_corpus_gap(

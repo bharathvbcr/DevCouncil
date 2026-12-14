@@ -1859,6 +1859,81 @@ impl Store {
         Ok(Some((gen, index)))
     }
 
+    /// Load and decode the precomputed [`crate::summary_snapshot::GenerationSummarySnapshot`]
+    /// for `generation`, caching the most recently loaded generation in memory.
+    ///
+    /// Returns `Ok(None)` when `generation` does not exist (e.g. pruned mid-query),
+    /// when `generation_summary_snapshots` is absent (pre-v41 store), when no
+    /// snapshot row exists for `generation`, or when the stored blob fails
+    /// format/integrity validation — in all such cases callers fall back cleanly
+    /// to live SQLite queries.
+    pub fn generation_summary_snapshot(
+        &self,
+        generation: u32,
+    ) -> Result<Option<std::sync::Arc<crate::summary_snapshot::GenerationSummarySnapshot>>> {
+        // Fast path: return cached snapshot if it matches `generation` AND
+        // `generation` still exists in `generations` (so a pruned generation
+        // never serves a stale cached summary).
+        if let Ok(cache) = self.summary_snapshot.lock() {
+            if let Some((cached_gen, snapshot)) = cache.as_ref() {
+                if *cached_gen == generation {
+                    let conn = lock_conn(&self.conn)?;
+                    let exists: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM generations WHERE id = ?1)",
+                        params![generation],
+                        |row| row.get(0),
+                    )?;
+                    if exists {
+                        return Ok(Some(std::sync::Arc::clone(snapshot)));
+                    }
+                    drop(conn);
+                    drop(cache);
+                    if let Ok(mut cache) = self.summary_snapshot.lock() {
+                        *cache = None;
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+
+        let decoded = {
+            let conn = lock_conn(&self.conn)?;
+            let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+                return Ok(None);
+            };
+            if !Self::relation_is_table(&snapshot, "generation_summary_snapshots")? {
+                return Ok(None);
+            }
+            let row: Option<(i64, Vec<u8>)> = snapshot
+                .query_row(
+                    "SELECT format_version, snapshot_blob
+                       FROM generation_summary_snapshots
+                      WHERE generation_id = ?1",
+                    params![generation],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((format_version, blob)) = row else {
+                return Ok(None);
+            };
+            if format_version != i64::from(crate::summary_snapshot::SUMMARY_SNAPSHOT_FORMAT_VERSION)
+            {
+                return Ok(None);
+            }
+            match crate::summary_snapshot::GenerationSummarySnapshot::decode_snapshot(
+                &blob, generation,
+            ) {
+                Ok(parsed) => std::sync::Arc::new(parsed),
+                Err(_) => return Ok(None),
+            }
+        };
+
+        if let Ok(mut cache) = self.summary_snapshot.lock() {
+            *cache = Some((generation, std::sync::Arc::clone(&decoded)));
+        }
+        Ok(Some(decoded))
+    }
+
     /// Refuse a decoded edge snapshot that names a file with no `paths` row.
     fn refuse_snapshot_files_missing_from_paths(
         snapshot: &Connection,

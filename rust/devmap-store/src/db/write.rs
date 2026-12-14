@@ -3417,6 +3417,195 @@ impl Store {
                     i64::from(unconverted_payloads == 0),
                 ],
             )?;
+
+            // Persist the precomputed per-generation symbol-name, file-metadata,
+            // and bounded unattributed-site summary snapshot atomically inside
+            // the commit transaction.
+            let extractions_cover_all = extractions
+                .iter()
+                .filter(|ext| !deleted.contains(&ext.file_path))
+                .count()
+                == member_files.len();
+            let (live_file_inputs, live_symbol_names) = if extractions_cover_all {
+                let mut files = Vec::with_capacity(member_files.len());
+                let mut sym_names = std::collections::BTreeSet::new();
+                for ext in extractions {
+                    if deleted.contains(&ext.file_path) {
+                        continue;
+                    }
+                    let display_language = if ext.language == "c" {
+                        devmap_extract::model::code_language_of(&ext.language, &ext.engine)
+                            .to_string()
+                    } else {
+                        ext.language.clone()
+                    };
+                    files.push(crate::summary_snapshot::SummaryFileInput {
+                        path: ext.file_path.clone(),
+                        language: ext.language.clone(),
+                        display_language,
+                        is_clean: matches!(
+                            ext.parse_outcome,
+                            devmap_extract::model::ParseOutcome::Clean
+                        ),
+                        is_call_blind: devmap_extract::model::is_call_blind(
+                            &ext.language,
+                            &ext.engine,
+                            &ext.parse_outcome,
+                        ),
+                    });
+                    for sym in &ext.symbols {
+                        sym_names.insert(sym.name.clone());
+                    }
+                }
+                (files, sym_names)
+            } else {
+                let prev_summary = prev_gen.and_then(|pg| {
+                    tx.query_row(
+                        "SELECT format_version, snapshot_blob
+                           FROM generation_summary_snapshots
+                          WHERE generation_id = ?1",
+                        params![pg],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .filter(|(ver, _)| {
+                        *ver == i64::from(crate::summary_snapshot::SUMMARY_SNAPSHOT_FORMAT_VERSION)
+                    })
+                    .and_then(|(_, blob)| {
+                        crate::summary_snapshot::GenerationSummarySnapshot::decode_snapshot(
+                            &blob, pg,
+                        )
+                        .ok()
+                    })
+                });
+                let files = if let Some(prev) = prev_summary {
+                    let mut out = Vec::with_capacity(member_files.len());
+                    for (path, meta) in prev.iter_live_files() {
+                        if carry.contains(path) {
+                            out.push(crate::summary_snapshot::SummaryFileInput {
+                                path: path.to_string(),
+                                language: meta.language.to_string(),
+                                display_language: meta.display_language.to_string(),
+                                is_clean: meta.is_clean,
+                                is_call_blind: meta.is_call_blind,
+                            });
+                        }
+                    }
+                    for ext in &fresh {
+                        let display_language = if ext.language == "c" {
+                            devmap_extract::model::code_language_of(&ext.language, &ext.engine)
+                                .to_string()
+                        } else {
+                            ext.language.clone()
+                        };
+                        out.push(crate::summary_snapshot::SummaryFileInput {
+                            path: ext.file_path.clone(),
+                            language: ext.language.clone(),
+                            display_language,
+                            is_clean: matches!(
+                                ext.parse_outcome,
+                                devmap_extract::model::ParseOutcome::Clean
+                            ),
+                            is_call_blind: devmap_extract::model::is_call_blind(
+                                &ext.language,
+                                &ext.engine,
+                                &ext.parse_outcome,
+                            ),
+                        });
+                    }
+                    out
+                } else {
+                    let mut out = Vec::with_capacity(member_files.len());
+                    let mut stmt = tx.prepare(
+                        "SELECT p.path, fp.language, fp.engine_json, fp.parse_outcome_json
+                           FROM file_rows r
+                           JOIN paths p ON p.id = r.file_id
+                           JOIN file_payloads fp ON fp.payload_id = r.payload_id
+                          WHERE r.valid_to IS NULL",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let path: String = row.get(0)?;
+                        let language: String = row.get(1)?;
+                        let engine_json: String = row.get(2)?;
+                        let outcome_json: String = row.get(3)?;
+                        let engine: devmap_extract::model::ExtractionEngine =
+                            serde_json::from_str(&engine_json).map_err(|err| {
+                                refusal(format!("could not decode engine_json for {path}: {err}"))
+                            })?;
+                        let parse_outcome: devmap_extract::model::ParseOutcome =
+                            serde_json::from_str(&outcome_json).map_err(|err| {
+                                refusal(format!(
+                                    "could not decode parse_outcome_json for {path}: {err}"
+                                ))
+                            })?;
+                        let display_language = if language == "c" {
+                            devmap_extract::model::code_language_of(&language, &engine).to_string()
+                        } else {
+                            language.clone()
+                        };
+                        let is_clean =
+                            matches!(parse_outcome, devmap_extract::model::ParseOutcome::Clean);
+                        let is_call_blind = devmap_extract::model::is_call_blind(
+                            &language,
+                            &engine,
+                            &parse_outcome,
+                        );
+                        out.push(crate::summary_snapshot::SummaryFileInput {
+                            path,
+                            language,
+                            display_language,
+                            is_clean,
+                            is_call_blind,
+                        });
+                    }
+                    out
+                };
+                let mut sym_names = std::collections::BTreeSet::new();
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT n.name
+                       FROM file_rows r
+                       JOIN payload_nodes n ON n.payload_id = r.payload_id
+                      WHERE r.valid_to IS NULL",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    sym_names.insert(row.get::<_, String>(0)?);
+                }
+                (files, sym_names)
+            };
+            let unresolved_inputs: Vec<crate::summary_snapshot::SummaryUnresolvedInput<'_>> =
+                resolution
+                    .unresolved
+                    .iter()
+                    .map(|u| crate::summary_snapshot::SummaryUnresolvedInput {
+                        source_file: u.source_file.as_str(),
+                        source_symbol: u.source_symbol.as_str(),
+                        callee_name: u.callee_name.as_str(),
+                        receiver: u.receiver.as_deref(),
+                        is_explained: u.class.is_explained(),
+                    })
+                    .collect();
+            let summary_snapshot = crate::summary_snapshot::GenerationSummarySnapshot::build(
+                gen_id,
+                &live_file_inputs,
+                live_symbol_names,
+                &unresolved_inputs,
+            )
+            .map_err(refusal)?;
+            let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO generation_summary_snapshots
+                 (generation_id, format_version, snapshot_blob)
+                 VALUES (?1, ?2, ?3)",
+                params![
+                    gen_id,
+                    i64::from(crate::summary_snapshot::SUMMARY_SNAPSHOT_FORMAT_VERSION),
+                    summary_blob,
+                ],
+            )?;
         }
 
         if let Some(manifests) = opts.package_manifests.as_ref() {
