@@ -3,6 +3,7 @@ name = "dc-verify"
 version.workspace = true
 edition = "2024"
 license.workspace = true
+repository.workspace = true
 description = "Deterministic verifier core: diff parsing and planned-scope classification"
 
 [dependencies]
@@ -31,7 +32,7 @@ tree-sitter-c-sharp = { workspace = true }
 [lints]
 workspace = true
 
-# Installed by `devcouncil install`. Disting this package would also ship
-# the dcjsoncheck helper binary on every GitHub Release.
-[package.metadata.dist]
-dist = false
+# Package only `dcverify` in cargo-dist releases; `dcjsoncheck` is an internal
+# test/verification helper binary and must not be shipped in release archives.
+[package.metadata.dist.binaries]
+"*" = ["dcverify"]

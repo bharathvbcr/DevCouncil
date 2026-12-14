@@ -32,6 +32,7 @@ install-path = "~/.local/bin"
 # failed MSVC grammar build must fail the release rather than ship a silently
 # missing target.
 targets = [
+    "aarch64-unknown-linux-gnu",
     "x86_64-unknown-linux-gnu",
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
@@ -41,9 +42,11 @@ targets = [
 hosting = "github"
 # Checksums are published beside every archive (sha256).
 # Pull requests only plan — full builds run on version tags.
-# Only `devmap-cli` is dist-able. Analysis binaries and test helpers set
+# The four shipping crates (`devmap-cli`, `dc-verify`, `dc-store`, `dc-grep`)
+# are dist-able; `dc-verify` restricts packaged binaries to `dcverify` (excluding
+# `dcjsoncheck`). Test helpers and internal tools set
 # `[package.metadata.dist] dist = false` so cargo-dist cannot ship
-# `hold_uncommitted_child` or take the release down with tgrep-core on MSVC.
+# `hold_uncommitted_child` or internal tooling.
 pr-run-mode = "plan"
 # Keep hand edits to .github/workflows/release.yml (fail-fast=true so a
 # missing Windows target cannot ship).

@@ -68,8 +68,15 @@ func TestARelativeArtifactsDirectoryIsReadFromTheRoot(t *testing.T) {
 	}
 	// A path resolved against the module directory would not exist and every
 	// archive would be named missing; the planted one tells the two apart.
-	if err := os.WriteFile(filepath.Join(art, "devmap-cli-aarch64-apple-darwin.tar.xz"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{
+		"devmap-cli-aarch64-apple-darwin.tar.xz",
+		"devmap-cli-aarch64-apple-darwin.tar.xz.cdx.json",
+		"devmap-cli-aarch64-apple-darwin.tar.xz.sigstore.json",
+		"devmap-cli-aarch64-apple-darwin.tar.xz.cdx.json.sigstore.json",
+	} {
+		if err := os.WriteFile(filepath.Join(art, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	code, _, stderr := runArgs("--root", root, "--artifacts", rel)
 	if code != 1 || strings.Contains(stderr, "devmap-cli-aarch64-apple-darwin.tar.xz") || !strings.Contains(stderr, "devmap-cli-x86_64-pc-windows-msvc.zip") {

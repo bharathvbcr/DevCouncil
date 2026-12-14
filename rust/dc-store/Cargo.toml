@@ -3,6 +3,7 @@ name = "dc-store"
 version.workspace = true
 edition = "2024"
 license.workspace = true
+repository.workspace = true
 description = "DevCouncil state store: tasks and the lease that makes concurrent building safe"
 
 [dependencies]
@@ -14,9 +15,3 @@ rusqlite.workspace = true
 
 [lints]
 workspace = true
-
-# Installed by `devcouncil install`. cargo-dist would otherwise announce this
-# package beside the CLI and a Windows tgrep-core failure could take the
-# whole GitHub Release with it.
-[package.metadata.dist]
-dist = false

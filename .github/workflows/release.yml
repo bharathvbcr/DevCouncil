@@ -127,8 +127,20 @@ jobs:
           base="https://github.com/axodotdev/cargo-dist/releases/download/v${version}"
           case "${RUNNER_OS}" in
             Linux)
-              name="cargo-dist-x86_64-unknown-linux-gnu.tar.xz"
-              sha="eb52f9fae0d0506774e9f1801c1168f87fa2c87a45e2d64d3ae7c89401929946"
+              case "$(uname -m)" in
+                arm64|aarch64)
+                  name="cargo-dist-aarch64-unknown-linux-gnu.tar.xz"
+                  sha="d29bcffeb3f8b0c517b4ce0dd2470926ed5cb0bb29d78c6bdd5f88d76ee14a6a"
+                  ;;
+                x86_64)
+                  name="cargo-dist-x86_64-unknown-linux-gnu.tar.xz"
+                  sha="eb52f9fae0d0506774e9f1801c1168f87fa2c87a45e2d64d3ae7c89401929946"
+                  ;;
+                *)
+                  printf '%s\n' "unsupported Linux architecture" >&2
+                  exit 1
+                  ;;
+              esac
               ;;
             macOS)
               case "$(uname -m)" in
@@ -317,8 +329,20 @@ jobs:
           base="https://github.com/axodotdev/cargo-dist/releases/download/v${version}"
           case "${RUNNER_OS}" in
             Linux)
-              name="cargo-dist-x86_64-unknown-linux-gnu.tar.xz"
-              sha="eb52f9fae0d0506774e9f1801c1168f87fa2c87a45e2d64d3ae7c89401929946"
+              case "$(uname -m)" in
+                arm64|aarch64)
+                  name="cargo-dist-aarch64-unknown-linux-gnu.tar.xz"
+                  sha="d29bcffeb3f8b0c517b4ce0dd2470926ed5cb0bb29d78c6bdd5f88d76ee14a6a"
+                  ;;
+                x86_64)
+                  name="cargo-dist-x86_64-unknown-linux-gnu.tar.xz"
+                  sha="eb52f9fae0d0506774e9f1801c1168f87fa2c87a45e2d64d3ae7c89401929946"
+                  ;;
+                *)
+                  printf '%s\n' "unsupported Linux architecture" >&2
+                  exit 1
+                  ;;
+              esac
               ;;
             macOS)
               case "$(uname -m)" in
@@ -420,6 +444,101 @@ jobs:
           fi
           dist build "${args[@]}" > dist-manifest.json
           echo "dist ran successfully"
+      - name: Sign and notarize macOS binaries
+        if: ${{ runner.os == 'macOS' }}
+        shell: bash
+        env:
+          APPLE_DEVELOPER_ID_CERTIFICATE_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_P12 }}
+          APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+          APPLE_DEVELOPER_ID_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+          APPLE_NOTARY_API_KEY_P8: ${{ secrets.APPLE_NOTARY_API_KEY_P8 }}
+          APPLE_NOTARY_API_KEY_ID: ${{ secrets.APPLE_NOTARY_API_KEY_ID }}
+          APPLE_NOTARY_API_ISSUER_ID: ${{ secrets.APPLE_NOTARY_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for var in \
+            APPLE_DEVELOPER_ID_CERTIFICATE_P12 \
+            APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD \
+            APPLE_DEVELOPER_ID_IDENTITY \
+            APPLE_NOTARY_API_KEY_P8 \
+            APPLE_NOTARY_API_KEY_ID \
+            APPLE_NOTARY_API_ISSUER_ID; do
+            if [ -z "${!var:-}" ]; then
+              printf 'ERROR: required macOS signing secret %s is not set\n' "$var" >&2
+              exit 1
+            fi
+          done
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/devcouncil-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
+          CERT_PATH="${RUNNER_TEMP}/devcouncil-signing.p12"
+          NOTARY_KEY_PATH="${RUNNER_TEMP}/devcouncil-notary-key.p8"
+          STAGE_ROOT="${RUNNER_TEMP}/notarize-stage"
+          rm -rf "$STAGE_ROOT"
+          mkdir -p "$STAGE_ROOT"
+
+          printf '%s' "$APPLE_DEVELOPER_ID_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+          chmod 600 "$CERT_PATH"
+          printf '%s' "$APPLE_NOTARY_API_KEY_P8" | base64 --decode > "$NOTARY_KEY_PATH"
+          chmod 600 "$NOTARY_KEY_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" \
+            -P "$APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+          shopt -s nullglob
+          archives=(target/distrib/*-apple-darwin.tar.xz)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            printf '%s\n' "ERROR: no macOS archives found under target/distrib" >&2
+            exit 1
+          fi
+
+          for archive in "${archives[@]}"; do
+            base="$(basename "$archive")"
+            top_dir="${base%.tar.xz}"
+            stage="${STAGE_ROOT}/${top_dir}"
+            mkdir -p "$stage"
+            tar -xJf "$archive" -C "$stage"
+
+            signed_count=0
+            while IFS= read -r -d '' candidate; do
+              if file "$candidate" | grep -q "Mach-O"; then
+                codesign --force --options runtime --timestamp \
+                  --keychain "$KEYCHAIN_PATH" \
+                  --sign "$APPLE_DEVELOPER_ID_IDENTITY" \
+                  "$candidate"
+                codesign --verify --deep --strict --verbose=2 "$candidate"
+                notary_zip="${stage}/$(basename "$candidate").notary.zip"
+                ditto -c -k --keepParent "$candidate" "$notary_zip"
+                xcrun notarytool submit "$notary_zip" \
+                  --key "$NOTARY_KEY_PATH" \
+                  --key-id "$APPLE_NOTARY_API_KEY_ID" \
+                  --issuer "$APPLE_NOTARY_API_ISSUER_ID" \
+                  --wait
+                rm -f "$notary_zip"
+                spctl --assess --type execute --verbose=2 "$candidate"
+                signed_count=$((signed_count + 1))
+              fi
+            done < <(find "${stage}/${top_dir}" -type f -perm -111 -print0)
+
+            if [ "$signed_count" -eq 0 ]; then
+              printf 'ERROR: no Mach-O binaries found in %s\n' "$archive" >&2
+              exit 1
+            fi
+
+            tar -cJf "$archive" -C "$stage" "$top_dir"
+            (
+              cd target/distrib
+              shasum -a 256 "$base" > "${base}.sha256"
+              shasum -a 256 -c "${base}.sha256"
+            )
+          done
       - id: cargo-dist
         name: Post-build
         # We force bash here just because github makes it really hard to get values up
@@ -442,6 +561,16 @@ jobs:
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
+      - name: Clean up macOS signing credentials
+        if: ${{ always() && runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          security delete-keychain "${RUNNER_TEMP}/devcouncil-signing.keychain-db" >/dev/null 2>&1 || true
+          rm -rf \
+            "${RUNNER_TEMP}/devcouncil-signing.p12" \
+            "${RUNNER_TEMP}/devcouncil-notary-key.p8" \
+            "${RUNNER_TEMP}/notarize-stage"
 
   # Build and package all the platform-agnostic(ish) things
   build-global-artifacts:
@@ -521,6 +650,9 @@ jobs:
       fail-fast: true
       matrix:
         include:
+          - runner: ubuntu-22.04-arm
+            os: linux
+            arch: arm64
           - runner: ubuntu-22.04
             os: linux
             arch: amd64
@@ -545,12 +677,10 @@ jobs:
       - name: Build release devmap, dcverify, and dcredact (schema 30)
         working-directory: rust
         run: cargo build --locked --release -p devmap-cli --bin devmap -p dc-verify --bin dcverify -p dc-redact-cli --bin dcredact
-      - name: Build devcouncil and package verified standalone tarball + sha256
+      - name: Build devcouncil and stage standalone binaries
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
-          BUNDLE_OS: ${{ matrix.os }}
-          BUNDLE_ARCH: ${{ matrix.arch }}
           GOTOOLCHAIN: local
         run: |
           set -euo pipefail
@@ -570,16 +700,90 @@ jobs:
               ;;
           esac
 
-          OUT_DIR="${RUNNER_TEMP}/standalone-out"
           STAGE_DIR="${RUNNER_TEMP}/standalone-stage"
-          rm -rf "$OUT_DIR" "$STAGE_DIR"
-          mkdir -p "$OUT_DIR" "$STAGE_DIR"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
 
           (cd backend/go_orchestrator && go build -o "${STAGE_DIR}/devcouncil" ./cmd/devcouncil)
           cp rust/target/release/devmap "${STAGE_DIR}/devmap"
           cp rust/target/release/dcverify "${STAGE_DIR}/dcverify"
           cp rust/target/release/dcredact "${STAGE_DIR}/dcredact"
           chmod +x "${STAGE_DIR}/devcouncil" "${STAGE_DIR}/devmap" "${STAGE_DIR}/dcverify" "${STAGE_DIR}/dcredact"
+      - name: Sign and notarize macOS standalone binaries
+        if: ${{ runner.os == 'macOS' }}
+        shell: bash
+        env:
+          APPLE_DEVELOPER_ID_CERTIFICATE_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_P12 }}
+          APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+          APPLE_DEVELOPER_ID_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+          APPLE_NOTARY_API_KEY_P8: ${{ secrets.APPLE_NOTARY_API_KEY_P8 }}
+          APPLE_NOTARY_API_KEY_ID: ${{ secrets.APPLE_NOTARY_API_KEY_ID }}
+          APPLE_NOTARY_API_ISSUER_ID: ${{ secrets.APPLE_NOTARY_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for var in \
+            APPLE_DEVELOPER_ID_CERTIFICATE_P12 \
+            APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD \
+            APPLE_DEVELOPER_ID_IDENTITY \
+            APPLE_NOTARY_API_KEY_P8 \
+            APPLE_NOTARY_API_KEY_ID \
+            APPLE_NOTARY_API_ISSUER_ID; do
+            if [ -z "${!var:-}" ]; then
+              printf 'ERROR: required macOS signing secret %s is not set\n' "$var" >&2
+              exit 1
+            fi
+          done
+
+          KEYCHAIN_PATH="${RUNNER_TEMP}/devcouncil-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
+          CERT_PATH="${RUNNER_TEMP}/devcouncil-signing.p12"
+          NOTARY_KEY_PATH="${RUNNER_TEMP}/devcouncil-notary-key.p8"
+          STAGE_DIR="${RUNNER_TEMP}/standalone-stage"
+
+          printf '%s' "$APPLE_DEVELOPER_ID_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+          chmod 600 "$CERT_PATH"
+          printf '%s' "$APPLE_NOTARY_API_KEY_P8" | base64 --decode > "$NOTARY_KEY_PATH"
+          chmod 600 "$NOTARY_KEY_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" \
+            -P "$APPLE_DEVELOPER_ID_CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+          for tool in devcouncil devmap dcverify dcredact; do
+            bin="${STAGE_DIR}/${tool}"
+            codesign --force --options runtime --timestamp \
+              --keychain "$KEYCHAIN_PATH" \
+              --sign "$APPLE_DEVELOPER_ID_IDENTITY" \
+              "$bin"
+            codesign --verify --deep --strict --verbose=2 "$bin"
+            notary_zip="${RUNNER_TEMP}/${tool}.notary.zip"
+            ditto -c -k --keepParent "$bin" "$notary_zip"
+            xcrun notarytool submit "$notary_zip" \
+              --key "$NOTARY_KEY_PATH" \
+              --key-id "$APPLE_NOTARY_API_KEY_ID" \
+              --issuer "$APPLE_NOTARY_API_ISSUER_ID" \
+              --wait
+            rm -f "$notary_zip"
+            spctl --assess --type execute --verbose=2 "$bin"
+          done
+      - name: Package verified standalone tarball + sha256
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          BUNDLE_OS: ${{ matrix.os }}
+          BUNDLE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="${RUNNER_TEMP}/standalone-out"
+          STAGE_DIR="${RUNNER_TEMP}/standalone-stage"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
 
           ASSET="devcouncil_${RELEASE_TAG}_${BUNDLE_OS}_${BUNDLE_ARCH}.tar.gz"
           tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" devcouncil devmap dcverify dcredact
@@ -598,11 +802,22 @@ jobs:
         with:
           name: artifacts-standalone-${{ matrix.os }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/standalone-out/*
+      - name: Clean up macOS signing credentials
+        if: ${{ always() && runner.os == 'macOS' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          security delete-keychain "${RUNNER_TEMP}/devcouncil-signing.keychain-db" >/dev/null 2>&1 || true
+          rm -f \
+            "${RUNNER_TEMP}/devcouncil-signing.p12" \
+            "${RUNNER_TEMP}/devcouncil-notary-key.p8" \
+            "${RUNNER_TEMP}"/*.notary.zip
 
   # Determines if we should publish/announce
   host:
     permissions:
       "contents": "write"
+      "id-token": "write"
     needs:
       - plan
       - create-release
@@ -638,6 +853,52 @@ jobs:
           pattern: artifacts-*
           path: target/distrib/
           merge-multiple: true
+      - name: Install cosign and syft
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin_dir="${RUNNER_TEMP}/release-signing-bin"
+          mkdir -p "$bin_dir"
+
+          cosign_version="3.1.6"
+          cosign_sha="318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            -o "${bin_dir}/cosign" \
+            "https://github.com/sigstore/cosign/releases/download/v${cosign_version}/cosign-linux-amd64"
+          printf '%s  %s\n' "$cosign_sha" "${bin_dir}/cosign" | sha256sum -c -
+          chmod +x "${bin_dir}/cosign"
+
+          syft_version="1.57.2"
+          syft_sha="ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b"
+          syft_archive="${RUNNER_TEMP}/syft_${syft_version}_linux_amd64.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            -o "$syft_archive" \
+            "https://github.com/anchore/syft/releases/download/v${syft_version}/syft_${syft_version}_linux_amd64.tar.gz"
+          printf '%s  %s\n' "$syft_sha" "$syft_archive" | sha256sum -c -
+          tar -xzf "$syft_archive" -C "$bin_dir" syft
+          chmod +x "${bin_dir}/syft"
+
+          echo "$bin_dir" >> "$GITHUB_PATH"
+      - name: Generate CycloneDX SBOMs and sign release archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(
+            target/distrib/*.tar.xz
+            target/distrib/*.zip
+            target/distrib/devcouncil_*.tar.gz
+          )
+          if [ "${#archives[@]}" -eq 0 ]; then
+            printf '%s\n' "ERROR: no release archives found under target/distrib" >&2
+            exit 1
+          fi
+          for archive in "${archives[@]}"; do
+            sbom="${archive}.cdx.json"
+            syft scan "file:${archive}" -o "cyclonedx-json=${sbom}"
+            cosign sign-blob --yes --bundle "${archive}.sigstore.json" "$archive"
+            cosign sign-blob --yes --bundle "${sbom}.sigstore.json" "$sbom"
+          done
       - name: Require every declared target before publishing
         # Must run before `dist host --steps=release`. A missing Windows zip
         # used to be noticed only at `gh release create`, after cargo-dist
@@ -674,8 +935,10 @@ jobs:
           merge-multiple: true
       - name: Cleanup
         run: |
-          # Remove the granular manifests
+          # Remove the granular manifests and copy generated SBOMs + cosign bundles
           rm -f artifacts/*-dist-manifest.json
+          cp target/distrib/*.cdx.json artifacts/
+          cp target/distrib/*.sigstore.json artifacts/
       - name: Require every declared target
         # Second look, after the flattened download. A missing zip must
         # fail the release loudly — never publish a partial set of platforms.

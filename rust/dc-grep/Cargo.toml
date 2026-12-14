@@ -3,6 +3,7 @@ name = "dc-grep"
 version.workspace = true
 edition = "2024"
 license.workspace = true
+repository.workspace = true
 description = "Repository search with ripgrep matching and verified tgrep candidate indexing"
 rust-version.workspace = true
 
@@ -71,12 +72,6 @@ schemars = "1"
 
 [lints]
 workspace = true
-
-# Installed by `devcouncil install`. Disting this package would compile
-# tgrep-core for every cargo-dist target, including Windows MSVC, and a
-# grammar/C failure there would drop the whole GitHub Release.
-[package.metadata.dist]
-dist = false
 
 # Already in the tree — grep-searcher pulls it through memmap2 — so naming it
 # directly costs nothing new to audit and buys the two open(2) flags below

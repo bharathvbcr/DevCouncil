@@ -47,12 +47,19 @@ func scratchTree(t *testing.T, v tree) string {
 		"packages": map[string]any{"": map[string]any{"version": v.pkg}},
 	}))
 	write(t, filepath.Join(dir, "rust", "Cargo.toml"),
-		"[workspace]\nmembers = [\"devmap-cli\", \"devmap-store\"]\n\n[workspace.package]\nversion = \""+v.rust+"\"\n")
+		"[workspace]\nmembers = [\"devmap-cli\", \"dc-verify\", \"dc-store\", \"dc-grep\", \"devmap-store\"]\n\n[workspace.package]\nversion = \""+v.rust+"\"\n")
 	write(t, filepath.Join(dir, "rust", "Cargo.lock"), "[[package]]\nname = \""+DistPackage+"\"\nversion = \""+v.rust+"\"\n")
 	write(t, filepath.Join(dir, "backend", "go_orchestrator", "devcouncil", "version", "version.go"),
 		"package version\n\nconst Version = \""+v.goVer+"\"\n")
 	write(t, filepath.Join(dir, "rust", "devmap-cli", "Cargo.toml"), "[package]\nname = \""+DistPackage+"\"\nversion.workspace = true\n")
 	write(t, filepath.Join(dir, "rust", "devmap-cli", "src", "main.rs"), "fn main() {}\n")
+	write(t, filepath.Join(dir, "rust", "dc-verify", "Cargo.toml"), "[package]\nname = \"dc-verify\"\nversion.workspace = true\n[package.metadata.dist.binaries]\n\"*\" = [\"dcverify\"]\n")
+	write(t, filepath.Join(dir, "rust", "dc-verify", "src", "bin", "dcverify.rs"), "fn main() {}\n")
+	write(t, filepath.Join(dir, "rust", "dc-verify", "src", "bin", "dcjsoncheck.rs"), "fn main() {}\n")
+	write(t, filepath.Join(dir, "rust", "dc-store", "Cargo.toml"), "[package]\nname = \"dc-store\"\nversion.workspace = true\n")
+	write(t, filepath.Join(dir, "rust", "dc-store", "src", "bin", "dcstore.rs"), "fn main() {}\n")
+	write(t, filepath.Join(dir, "rust", "dc-grep", "Cargo.toml"), "[package]\nname = \"dc-grep\"\nversion.workspace = true\n")
+	write(t, filepath.Join(dir, "rust", "dc-grep", "src", "bin", "dcgrep.rs"), "fn main() {}\n")
 	store := "[package]\nname = \"devmap-store\"\nversion.workspace = true\n"
 	if !v.distStore {
 		store += "[package.metadata.dist]\ndist = false\n"
@@ -70,6 +77,7 @@ func scratchTree(t *testing.T, v tree) string {
 		"",
 		"[dist]",
 		"targets = [",
+		`    "aarch64-unknown-linux-gnu",`,
 		`    "x86_64-unknown-linux-gnu",`,
 		`    "aarch64-apple-darwin",`,
 		`    "x86_64-apple-darwin",`,
@@ -319,7 +327,7 @@ func TestInspectFailsWhenANestedWorkspaceMemberBinaryIsDistable(t *testing.T) {
 	// scanned only direct children.
 	root := scratchTree(t, defaultTree())
 	write(t, filepath.Join(root, "rust", "Cargo.toml"),
-		"[workspace]\nmembers = [\"devmap-cli\", \"devmap-store\", \"tools/soak\"]\n\n[workspace.package]\nversion = \"0.2.0\"\n")
+		"[workspace]\nmembers = [\"devmap-cli\", \"dc-verify\", \"dc-store\", \"dc-grep\", \"devmap-store\", \"tools/soak\"]\n\n[workspace.package]\nversion = \"0.2.0\"\n")
 	write(t, filepath.Join(root, "rust", "tools", "soak", "Cargo.toml"), "[package]\nname = \"dc-soak\"\nversion.workspace = true\n")
 	write(t, filepath.Join(root, "rust", "tools", "soak", "src", "main.rs"), "fn main() {}\n")
 	if errs := Inspect(DefaultSources(root), Options{}).Errors; !anyContains(errs, "helper/analysis binaries", "dc-soak") {
@@ -341,8 +349,18 @@ func TestInspectFailsWhenDistWorkspaceTomlMissesARequiredTarget(t *testing.T) {
 
 func distWorkspaceWithInstallers(installers string) string {
 	return "[workspace]\nmembers = [\"cargo:./rust\"]\n\n[dist]\ntargets = [\n" +
+		"    \"aarch64-unknown-linux-gnu\",\n" +
 		"    \"x86_64-unknown-linux-gnu\",\n    \"aarch64-apple-darwin\",\n" +
 		"    \"x86_64-apple-darwin\",\n    \"x86_64-pc-windows-msvc\",\n]\n" + installers
+}
+
+func plantAllReleaseArtifacts(t *testing.T, art string) {
+	t.Helper()
+	for _, list := range [][]string{RequiredArchives, RequiredInstallers, RequiredSBOMs, RequiredSignatures} {
+		for _, name := range list {
+			write(t, filepath.Join(art, name), "x")
+		}
+	}
 }
 
 func TestParsersParseInstallersFromDistWorkspaceToml(t *testing.T) {
@@ -351,9 +369,17 @@ func TestParsersParseInstallersFromDistWorkspaceToml(t *testing.T) {
 }
 
 func TestRequiredInstallersNameEveryReadmeInstallRoute(t *testing.T) {
-	// curl | sh and irm | iex each download one of these. Homebrew is opt-in:
-	// its formula is required only when dist-workspace.toml declares it.
-	mustEqual(t, RequiredInstallers, []string{"devmap-cli-installer.sh", "devmap-cli-installer.ps1"})
+	// curl | sh and irm | iex each download one of these per shipping crate.
+	// Homebrew is opt-in: its formula is required only when dist-workspace.toml declares it.
+	mustEqual(t, RequiredInstallers, []string{
+		"devmap-cli-installer.sh", "devmap-cli-installer.ps1",
+		"dc-verify-installer.sh", "dc-verify-installer.ps1",
+		"dc-store-installer.sh", "dc-store-installer.ps1",
+		"dc-grep-installer.sh", "dc-grep-installer.ps1",
+	})
+	mustEqual(t, len(RequiredArchives), 20)
+	mustEqual(t, len(RequiredSBOMs), 20)
+	mustEqual(t, len(RequiredSignatures), 40)
 }
 
 func TestInspectRefusesAFormulaWhileHomebrewIsOff(t *testing.T) {
@@ -381,9 +407,7 @@ func TestInspectRequiresTheDevmapFormulaNameWhenHomebrewIsOn(t *testing.T) {
 func TestInspectRequiresTheFormulaOnlyWhenHomebrewIsDeclared(t *testing.T) {
 	root := scratchTree(t, defaultTree())
 	art := filepath.Join(root, "artifacts")
-	for _, name := range append(append([]string{}, RequiredArchives...), RequiredInstallers...) {
-		write(t, filepath.Join(art, name), "x")
-	}
+	plantAllReleaseArtifacts(t, art)
 	// Homebrew off (the shipped config): no formula is needed.
 	mustEqual(t, Inspect(DefaultSources(root), Options{ArtifactsDir: art}).Errors, []string(nil))
 
@@ -449,10 +473,46 @@ func TestInspectFailsWhenArtifactsCarryEveryArchiveButNoInstaller(t *testing.T) 
 			t.Fatalf("%s not named; errors: %v", asset, errs)
 		}
 	}
-	for _, name := range RequiredInstallers {
-		write(t, filepath.Join(art, name), "x")
+	if !anyContains(errs, "required release SBOMs missing") {
+		t.Fatalf("missing SBOMs not reported; errors: %v", errs)
 	}
+	if !anyContains(errs, "required release cosign bundles missing") {
+		t.Fatalf("missing cosign bundles not reported; errors: %v", errs)
+	}
+	plantAllReleaseArtifacts(t, art)
 	mustEqual(t, Inspect(DefaultSources(root), Options{ArtifactsDir: art}).Errors, []string(nil))
+}
+
+func TestInspectFailsWhenDcVerifyDoesNotExcludeDcjsoncheck(t *testing.T) {
+	root := scratchTree(t, defaultTree())
+	write(t, filepath.Join(root, "rust", "dc-verify", "Cargo.toml"), "[package]\nname = \"dc-verify\"\nversion.workspace = true\n")
+	if errs := Inspect(DefaultSources(root), Options{}).Errors; !anyContains(errs, "dcjsoncheck", "dcverify") {
+		t.Fatalf("errors: %v", errs)
+	}
+}
+
+func TestInspectFailsWhenOneSbomOrCosignBundleIsMissing(t *testing.T) {
+	root := scratchTree(t, defaultTree())
+	art := filepath.Join(root, "artifacts")
+	plantAllReleaseArtifacts(t, art)
+	mustEqual(t, Inspect(DefaultSources(root), Options{ArtifactsDir: art}).Errors, []string(nil))
+
+	sbom := RequiredSBOMs[0]
+	if err := os.Remove(filepath.Join(art, sbom)); err != nil {
+		t.Fatal(err)
+	}
+	if errs := Inspect(DefaultSources(root), Options{ArtifactsDir: art}).Errors; !anyContains(errs, "required release SBOMs missing", sbom) {
+		t.Fatalf("errors: %v", errs)
+	}
+	write(t, filepath.Join(art, sbom), "x")
+
+	sig := RequiredSignatures[0]
+	if err := os.Remove(filepath.Join(art, sig)); err != nil {
+		t.Fatal(err)
+	}
+	if errs := Inspect(DefaultSources(root), Options{ArtifactsDir: art}).Errors; !anyContains(errs, "required release cosign bundles missing", sig) {
+		t.Fatalf("errors: %v", errs)
+	}
 }
 
 func TestInspectReportsUnparseablePackageJSONInsteadOfCrashing(t *testing.T) {
@@ -683,8 +743,9 @@ func TestReleaseLineHoldsForThisRepository(t *testing.T) {
 	mustEqual(t, ReleaseLineGaps(filepath.Join(root, "docs", "releases"), version), []string(nil))
 }
 
-func TestThisRepositoryOnlyDistablesTheCLIPackage(t *testing.T) {
-	// So hold_uncommitted_child cannot ship.
+func TestThisRepositoryOnlyDistablesTheShippingPackages(t *testing.T) {
+	// Only the four allowlisted shipping crates are distable; test helpers and
+	// internal tools (hold_uncommitted_child, tools/*, etc.) stay dist = false.
 	packages := BinaryPackages(filepath.Join(repoRoot(t), "rust"))
 	var distable []string
 	storeHeld := false
@@ -696,7 +757,9 @@ func TestThisRepositoryOnlyDistablesTheCLIPackage(t *testing.T) {
 			storeHeld = true
 		}
 	}
-	mustEqual(t, distable, []string{DistPackage})
+	want := slices.Clone(DistPackages)
+	slices.Sort(want)
+	mustEqual(t, distable, want)
 	if !storeHeld {
 		t.Fatal("devmap-store is not held back from cargo-dist")
 	}

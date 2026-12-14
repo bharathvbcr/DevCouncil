@@ -33,34 +33,108 @@ import (
 	"unicode/utf8"
 )
 
-// DistPackage is the one cargo-dist package that ships.
+// DistPackage is the primary cargo-dist package (used for workspace lock and
+// optional Homebrew formula checks).
 const DistPackage = "devmap-cli"
 
-// RequiredArchives is every archive a release must carry.
-var RequiredArchives = []string{
-	"devmap-cli-x86_64-unknown-linux-gnu.tar.xz",
-	"devmap-cli-aarch64-apple-darwin.tar.xz",
-	"devmap-cli-x86_64-apple-darwin.tar.xz",
-	"devmap-cli-x86_64-pc-windows-msvc.zip",
+// DistPackages is the allowlist of cargo-dist packages that ship in every
+// GitHub Release. Any other binary crate under rust/ must set
+// `[package.metadata.dist] dist = false`.
+var DistPackages = []string{
+	"devmap-cli",
+	"dc-verify",
+	"dc-store",
+	"dc-grep",
 }
 
-// RequiredInstallers is every installer asset a release must carry. The
-// README's `curl | sh` and `irm | iex` lines download these by name, so a
-// release without one breaks a documented install command. Optional kinds
-// (homebrew) are required only while dist-workspace.toml declares them; see
+// RequiredTargets is every target triple a release must build for every
+// shipping package.
+var RequiredTargets = []string{
+	"aarch64-unknown-linux-gnu",
+	"x86_64-unknown-linux-gnu",
+	"aarch64-apple-darwin",
+	"x86_64-apple-darwin",
+	"x86_64-pc-windows-msvc",
+}
+
+// RequiredArchives is every archive a release must carry (4 packages x 5 targets = 20).
+var RequiredArchives = buildRequiredArchives()
+
+// RequiredInstallers is every installer asset a release must carry (shell +
+// powershell for each shipping package). Optional kinds (homebrew) are
+// required only while dist-workspace.toml declares them; see
 // declaredInstallerAssets.
-var RequiredInstallers = []string{
-	"devmap-cli-installer.sh",
-	"devmap-cli-installer.ps1",
+var RequiredInstallers = buildRequiredInstallers()
+
+// RequiredSBOMs is the CycloneDX SBOM required alongside every release archive.
+var RequiredSBOMs = buildRequiredSBOMs()
+
+// RequiredSignatures is the Sigstore cosign bundle required for every release
+// archive and every CycloneDX SBOM.
+var RequiredSignatures = buildRequiredSignatures()
+
+func archiveForPackage(pkg, target string) string {
+	if strings.Contains(target, "windows") {
+		return pkg + "-" + target + ".zip"
+	}
+	return pkg + "-" + target + ".tar.xz"
 }
 
-// installerAssets maps a dist-workspace.toml installer kind to the asset
-// cargo-dist publishes for it. The formula is named by
-// [package.metadata.dist] formula in rust/devmap-cli/Cargo.toml.
-var installerAssets = map[string]string{
-	"shell":      "devmap-cli-installer.sh",
-	"powershell": "devmap-cli-installer.ps1",
-	"homebrew":   "devmap.rb",
+func buildRequiredArchives() []string {
+	out := make([]string, 0, len(DistPackages)*len(RequiredTargets))
+	for _, pkg := range DistPackages {
+		for _, target := range RequiredTargets {
+			out = append(out, archiveForPackage(pkg, target))
+		}
+	}
+	return out
+}
+
+func buildRequiredInstallers() []string {
+	out := make([]string, 0, len(DistPackages)*2)
+	for _, pkg := range DistPackages {
+		out = append(out, pkg+"-installer.sh", pkg+"-installer.ps1")
+	}
+	return out
+}
+
+func buildRequiredSBOMs() []string {
+	out := make([]string, 0, len(RequiredArchives))
+	for _, archive := range RequiredArchives {
+		out = append(out, archive+".cdx.json")
+	}
+	return out
+}
+
+func buildRequiredSignatures() []string {
+	out := make([]string, 0, len(RequiredArchives)*2)
+	for _, archive := range RequiredArchives {
+		out = append(out, archive+".sigstore.json", archive+".cdx.json.sigstore.json")
+	}
+	return out
+}
+
+// installerAssetsForKind maps a dist-workspace.toml installer kind to the
+// assets cargo-dist publishes for it.
+func installerAssetsForKind(kind string) ([]string, bool) {
+	switch kind {
+	case "shell":
+		out := make([]string, 0, len(DistPackages))
+		for _, pkg := range DistPackages {
+			out = append(out, pkg+"-installer.sh")
+		}
+		return out, true
+	case "powershell":
+		out := make([]string, 0, len(DistPackages))
+		for _, pkg := range DistPackages {
+			out = append(out, pkg+"-installer.ps1")
+		}
+		return out, true
+	case "homebrew":
+		return []string{"devmap.rb"}, true
+	default:
+		return nil, false
+	}
 }
 
 // WithdrawnMarker is what a notes file carries when its version is not in
@@ -362,6 +436,32 @@ func PackageIsDistable(source string) bool {
 		}
 	}
 	return true
+}
+
+// DistBinariesOverride reads the `"*" = [...]` binary allowlist from
+// `[package.metadata.dist.binaries]` in a crate Cargo.toml, if present.
+func DistBinariesOverride(source string) ([]string, bool) {
+	inSection := false
+	for _, raw := range splitLines(source) {
+		line := strings.TrimSpace(commentRe.ReplaceAllString(raw, ""))
+		if sectionHeaderRe.MatchString(line) {
+			inSection = line == "[package.metadata.dist.binaries]"
+			continue
+		}
+		if !inSection {
+			continue
+		}
+		if strings.HasPrefix(line, `"*"`) || strings.HasPrefix(line, `'*'`) {
+			idx := strings.Index(line, "[")
+			if idx >= 0 {
+				vals, unreadable := stringArray(line[idx+1:])
+				if len(unreadable) == 0 {
+					return vals, true
+				}
+			}
+		}
+	}
+	return nil, false
 }
 
 // ParseWorkspaceMembers is the `[workspace] members` list, in declaration
@@ -864,13 +964,6 @@ type stamp struct {
 	ok      bool
 }
 
-func archiveFor(target string) string {
-	if strings.Contains(target, "windows") {
-		return DistPackage + "-" + target + ".zip"
-	}
-	return DistPackage + "-" + target + ".tar.xz"
-}
-
 // Inspect runs the gate.
 func Inspect(src Sources, opts Options) Result {
 	var errs []string
@@ -985,23 +1078,34 @@ func Inspect(src Sources, opts Options) Result {
 
 	if exists(src.RustRoot) {
 		packages := BinaryPackages(src.RustRoot)
+		byName := make(map[string]BinaryPackage, len(packages))
 		var extras []string
-		var dist *BinaryPackage
-		for i, p := range packages {
-			if p.Name == DistPackage {
-				dist = &packages[i]
-			} else if p.Distable {
+		for _, p := range packages {
+			byName[p.Name] = p
+			if !slices.Contains(DistPackages, p.Name) && p.Distable {
 				extras = append(extras, p.Name)
 			}
 		}
 		if len(extras) > 0 {
 			errs = append(errs, fmt.Sprintf("cargo-dist would ship helper/analysis binaries: %s. Set [package.metadata.dist] dist = false on each.", strings.Join(extras, ", ")))
 		}
-		switch {
-		case dist == nil:
-			errs = append(errs, fmt.Sprintf("binary package %s was not found under rust/", DistPackage))
-		case !dist.Distable:
-			errs = append(errs, DistPackage+" has dist = false; GitHub Releases would have no archives")
+		for _, want := range DistPackages {
+			p, found := byName[want]
+			switch {
+			case !found:
+				errs = append(errs, fmt.Sprintf("binary package %s was not found under rust/", want))
+			case !p.Distable:
+				errs = append(errs, want+" has dist = false; GitHub Releases would miss its archives")
+			}
+		}
+		if p, found := byName["dc-verify"]; found && p.Distable {
+			if exists(filepath.Join(p.Dir, "src", "bin", "dcjsoncheck.rs")) {
+				manifest, _ := readText(filepath.Join(p.Dir, "Cargo.toml"))
+				bins, ok := DistBinariesOverride(manifest)
+				if !ok || !slices.Equal(bins, []string{"dcverify"}) {
+					errs = append(errs, `rust/dc-verify/Cargo.toml must set [package.metadata.dist.binaries] "*" = ["dcverify"] so dcjsoncheck is excluded from GitHub Releases`)
+				}
+			}
 		}
 	}
 
@@ -1013,12 +1117,14 @@ func Inspect(src Sources, opts Options) Result {
 		if len(targets) == 0 {
 			errs = append(errs, "dist-workspace.toml declares no targets")
 		} else {
-			declared := make([]string, 0, len(targets))
-			for _, target := range targets {
-				archive := archiveFor(target)
-				declared = append(declared, archive)
-				if !slices.Contains(RequiredArchives, archive) {
-					errs = append(errs, fmt.Sprintf("dist-workspace.toml target %s (%s) is missing from REQUIRED_ARCHIVES", target, archive))
+			declared := make([]string, 0, len(targets)*len(DistPackages))
+			for _, pkg := range DistPackages {
+				for _, target := range targets {
+					archive := archiveForPackage(pkg, target)
+					declared = append(declared, archive)
+					if !slices.Contains(RequiredArchives, archive) {
+						errs = append(errs, fmt.Sprintf("dist-workspace.toml target %s (%s) is missing from REQUIRED_ARCHIVES", target, archive))
+					}
 				}
 			}
 			for _, req := range RequiredArchives {
@@ -1071,6 +1177,12 @@ func Inspect(src Sources, opts Options) Result {
 		if missing := MissingArchives(opts.ArtifactsDir, required); len(missing) > 0 {
 			errs = append(errs, "required release installers missing: "+strings.Join(missing, ", "))
 		}
+		if missing := MissingArchives(opts.ArtifactsDir, RequiredSBOMs); len(missing) > 0 {
+			errs = append(errs, "required release SBOMs missing: "+strings.Join(missing, ", "))
+		}
+		if missing := MissingArchives(opts.ArtifactsDir, RequiredSignatures); len(missing) > 0 {
+			errs = append(errs, "required release cosign bundles missing: "+strings.Join(missing, ", "))
+		}
 	}
 
 	return Result{Version: identity, Errors: errs}
@@ -1084,14 +1196,16 @@ func Inspect(src Sources, opts Options) Result {
 func formulaGaps(distToml, crateToml string) []string {
 	installers, _ := distWorkspaceInstallers(distToml)
 	homebrew := slices.Contains(installers, "homebrew")
-	want := strings.TrimSuffix(installerAssets["homebrew"], ".rb")
+	hbAssets, _ := installerAssetsForKind("homebrew")
+	formulaAsset := hbAssets[0]
+	want := strings.TrimSuffix(formulaAsset, ".rb")
 	m := distFormulaRe.FindStringSubmatch(crateToml)
 	crate := "rust/" + DistPackage + "/Cargo.toml"
 	switch {
 	case !homebrew && m != nil:
 		return []string{fmt.Sprintf("%s sets a Homebrew formula (%q) while dist-workspace.toml does not declare the homebrew installer; cargo-dist still builds %s.rb and publish-homebrew-formula would run", crate, m[1], m[1])}
 	case homebrew && (m == nil || m[1] != want):
-		return []string{fmt.Sprintf("dist-workspace.toml declares the homebrew installer but %s does not set [package.metadata.dist] formula = %q, so the asset would not be %s", crate, want, installerAssets["homebrew"])}
+		return []string{fmt.Sprintf("dist-workspace.toml declares the homebrew installer but %s does not set [package.metadata.dist] formula = %q, so the asset would not be %s", crate, want, formulaAsset)}
 	}
 	return nil
 }
@@ -1103,8 +1217,8 @@ func declaredInstallerAssets(distToml string) []string {
 	installers, _ := distWorkspaceInstallers(distToml)
 	var assets []string
 	for _, kind := range installers {
-		if asset, known := installerAssets[kind]; known {
-			assets = append(assets, asset)
+		if kindAssets, known := installerAssetsForKind(kind); known {
+			assets = append(assets, kindAssets...)
 		}
 	}
 	return assets
@@ -1119,14 +1233,14 @@ func distInstallerGaps(distToml string) []string {
 	for _, entry := range unreadable {
 		errs = append(errs, fmt.Sprintf("dist-workspace.toml installers has an entry this gate cannot read: %s", entry))
 	}
-	declared := make([]string, 0, len(installers))
+	declared := make([]string, 0, len(installers)*len(DistPackages))
 	for _, kind := range installers {
-		asset, known := installerAssets[kind]
+		kindAssets, known := installerAssetsForKind(kind)
 		if !known {
 			errs = append(errs, fmt.Sprintf("dist-workspace.toml installer %s has no asset this gate knows; add it to REQUIRED_INSTALLERS", kind))
 			continue
 		}
-		declared = append(declared, asset)
+		declared = append(declared, kindAssets...)
 	}
 	for _, req := range RequiredInstallers {
 		if !slices.Contains(declared, req) {

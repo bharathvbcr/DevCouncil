@@ -1201,7 +1201,7 @@ export function supplyChainFailures(files) {
       if (onPullRequest && perms.idToken === "write") {
         failures.push(`${name}: job ${job.id} holds id-token: write on pull_request`);
       }
-      if (perms.idToken === "write" && job.id !== "publish") {
+      if (perms.idToken === "write" && job.id !== "publish" && job.id !== "host") {
         failures.push(`${name}: job ${job.id} holds id-token: write`);
       }
     }
