@@ -154,6 +154,15 @@ func RunAutoFixLoop(ctx context.Context, cfg AutoFixConfig, req AutoFixRequest) 
 	for iter := 1; iter <= maxIter; iter++ {
 		res.Iterations = iter
 		prompt := buildAutoFixPrompt(req.Findings, req.Context, feedback)
+		// Scrub the fully assembled prompt before it leaves the process; fail
+		// closed (no provider call) when scrubbing fails.
+		if cfg.Scrubber != nil {
+			scrubbed, err := cfg.Scrubber.Scrub(ctx, prompt)
+			if err != nil {
+				return nil, fmt.Errorf("prreview: redact auto-fix prompt: %w", err)
+			}
+			prompt = scrubbed
+		}
 		raw, err := invokeProviderText(ctx, metered, llm.Request{
 			Model: model,
 			System: "You generate minimal, surgical code fixes for verified PR review findings. " +

@@ -44,6 +44,7 @@ type mockBedrockServer struct {
 	calls        atomic.Int64
 	mu           sync.Mutex
 	serviceTiers []string
+	bodies       []string
 	responses    []string
 }
 
@@ -59,6 +60,7 @@ func newMockBedrockServer(t *testing.T, responses []string) *mockBedrockServer {
 		_ = json.Unmarshal(bodyBytes, &parsed)
 		m.mu.Lock()
 		m.serviceTiers = append(m.serviceTiers, parsed.ServiceTier)
+		m.bodies = append(m.bodies, string(bodyBytes))
 		m.mu.Unlock()
 
 		text := `{"findings":[]}`

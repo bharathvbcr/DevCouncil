@@ -251,6 +251,12 @@ func (r *Runner) Run(ctx context.Context, req ReviewRequest) (*ReviewResult, err
 		"<pr_review_slice>\n<![CDATA[\n%s\n]]>\n</pr_review_slice>\nReview the changed hunks and impacted symbols above and return JSON findings.",
 		strings.ReplaceAll(sliced.PromptText, "]]>", "]] >"),
 	)
+	// Scrub the fully assembled prompt before it leaves the process; fail
+	// closed (no provider call) when scrubbing fails.
+	isolatedUserPrompt, err := scrubText(ctx, r.cfg.Scrubber, isolatedUserPrompt)
+	if err != nil {
+		return nil, fmt.Errorf("prreview: redact review prompt: %w", err)
+	}
 
 	var (
 		reviewerRuns   []dc.ReviewerRun
