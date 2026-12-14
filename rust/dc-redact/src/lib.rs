@@ -1052,7 +1052,7 @@ fn slack_legacy_workspace_body(body: &str) -> bool {
 /// wolf gets waved through — so each requires the *literal* value and refuses
 /// a reference to one: an environment lookup, a template, a variable, a
 /// placeholder.
-type ContextSpanFn = fn(&str, &dyn Fn(usize) -> bool) -> Vec<std::ops::Range<usize>>;
+type ContextSpanFn = fn(&str, &dyn Fn(usize) -> bool, ScanOptions) -> Vec<std::ops::Range<usize>>;
 
 struct ContextPattern {
     name: &'static str,
@@ -1639,8 +1639,9 @@ fn join_quoted_literals(line: &str) -> Option<Joined> {
 /// a span that crosses its pieces is mapped back onto the original.
 fn detections(
     line: &str,
+    options: ScanOptions,
 ) -> impl Iterator<Item = (&'static str, std::ops::Range<usize>, usize)> + '_ {
-    detections_at(line, &|_| false)
+    detections_at(line, &|_| false, options)
 }
 
 /// [`detections`] where `boundary(p)` also says that a token may start at byte
@@ -1648,13 +1649,14 @@ fn detections(
 fn detections_at<'a>(
     line: &'a str,
     boundary: &'a dyn Fn(usize) -> bool,
+    options: ScanOptions,
 ) -> impl Iterator<Item = (&'static str, std::ops::Range<usize>, usize)> + 'a {
     let prefixed = SECRET_PATTERNS.iter().flat_map(move |p| {
         p.spans(line, boundary)
             .map(move |s| (p.name, s, p.prefix.len()))
     });
     let contextual = CONTEXT_PATTERNS.iter().flat_map(move |p| {
-        (p.spans)(line, boundary)
+        (p.spans)(line, boundary, options)
             .into_iter()
             .map(move |s| (p.name, s, p.keep))
     });
@@ -1674,7 +1676,11 @@ const MAX_JWT_HEADER_LEN: usize = 4096;
 /// Each run of base64url characters, dots, and optional `=` padding is split
 /// on `.` once in linear time and scanned across adjacent 5-segment JWE and
 /// 3-segment JWT windows.
-fn jwt_spans(line: &str, boundary: &dyn Fn(usize) -> bool) -> Vec<std::ops::Range<usize>> {
+fn jwt_spans(
+    line: &str,
+    boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
     let in_run = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'=');
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
@@ -2022,7 +2028,11 @@ fn json_parse_number(bytes: &[u8], i: &mut usize) -> bool {
 /// whose token is a literal — long, with both a letter and a digit, so
 /// `Bearer ${TOKEN}` and prose do not match — or `Basic <base64>` whose value
 /// decodes to `user:password`.
-fn auth_scheme_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::ops::Range<usize>> {
+fn auth_scheme_spans(
+    line: &str,
+    _boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
     let lowered = line.to_ascii_lowercase();
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
@@ -2126,6 +2136,7 @@ fn decode_base64url(text: &str) -> Option<Vec<u8>> {
 fn url_password_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     line.match_indices("://")
         .filter_map(|(at, sep)| {
@@ -2163,6 +2174,7 @@ fn url_password_spans(
 fn gitlab_incoming_email_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     /// Longest local part read. RFC 5321 allows 64 octets; a long project
     /// path can pass that, and the bound keeps a line of `incoming+` from
@@ -2232,56 +2244,199 @@ fn gitlab_incoming_email_spans(
 /// a credential — `token_ttl`, `secret_name`, `PASSWORD_MIN_LENGTH`. The value
 /// must then be a literal: no template, environment lookup, call, member
 /// access or variable name.
-fn assignment_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::ops::Range<usize>> {
-    #[derive(Clone, Copy)]
+/// Finds sorted, non-overlapping byte ranges `(start, end)` of balanced,
+/// closed template expressions on `line` whose interior `=` and `:` separators
+/// are template syntax rather than credential assignments.
+///
+/// Tracks inline block comments (`/* ... */`), line comments (`//`, excluding
+/// `://` and `///` URL sequences), quotes (`"`, `'`, `` ` ``) with backslash
+/// escapes, and balanced brace depth in a single `O(n)` pass. Template frames
+/// are scoped to the lexical context in which they opened so openers inside
+/// comments or quotes can never leak into surrounding code, and unclosed
+/// templates are discarded fail-closed.
+fn template_suppressed_ranges(line: &str, allow_double_brace: bool) -> Vec<(usize, usize)> {
+    if !line.contains("${") && !(allow_double_brace && line.contains("{{")) {
+        return Vec::new();
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum TemplateKind {
         DollarBrace,
         DoubleBrace,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Scope {
+        Code,
+        Quote(u8),
+        BlockComment,
+        LineComment,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Frame {
+        kind: TemplateKind,
+        start: usize,
+        depth: usize,
+        scope: Scope,
+    }
+
+    fn push_suppressed(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+        while ranges.last().is_some_and(|&(s, _)| s >= start) {
+            ranges.pop();
+        }
+        ranges.push((start, end));
+    }
+
+    let bytes = line.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut scope = Scope::Code;
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        let prev = i.checked_sub(1).map(|j| bytes[j]);
+        let next = bytes.get(i + 1).copied();
+
+        match scope {
+            Scope::BlockComment => {
+                if b == b'*' && next == Some(b'/') {
+                    scope = Scope::Code;
+                    while stack
+                        .last()
+                        .is_some_and(|frame| frame.scope == Scope::BlockComment)
+                    {
+                        stack.pop();
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            Scope::LineComment => {}
+            Scope::Quote(q) => {
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                    i += 1;
+                    continue;
+                }
+                if b == q {
+                    scope = Scope::Code;
+                    while stack
+                        .last()
+                        .is_some_and(|frame| frame.scope == Scope::Quote(q))
+                    {
+                        stack.pop();
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            Scope::Code => {
+                if b == b'/' && next == Some(b'*') {
+                    scope = Scope::BlockComment;
+                    i += 2;
+                    continue;
+                }
+                if b == b'/' && next == Some(b'/') && prev != Some(b':') && prev != Some(b'/') {
+                    scope = Scope::LineComment;
+                    i += 2;
+                    continue;
+                }
+                let opens_quote = matches!(b, b'"' | b'`')
+                    || (b == b'\''
+                        && !(prev.is_some_and(|p| p.is_ascii_alphanumeric())
+                            && next.is_some_and(|n| n.is_ascii_alphanumeric())));
+                if opens_quote {
+                    scope = Scope::Quote(b);
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        let in_comment = matches!(scope, Scope::BlockComment | Scope::LineComment);
+
+        if b == b'$' && next == Some(b'{') {
+            stack.push(Frame {
+                kind: TemplateKind::DollarBrace,
+                start: i,
+                depth: 1,
+                scope,
+            });
+            i += 2;
+            continue;
+        }
+        if allow_double_brace && !in_comment && b == b'{' && next == Some(b'{') {
+            stack.push(Frame {
+                kind: TemplateKind::DoubleBrace,
+                start: i,
+                depth: 1,
+                scope,
+            });
+            i += 2;
+            continue;
+        }
+        if b == b'{' {
+            if let Some(top) = stack.last_mut()
+                && top.scope == scope
+                && top.kind == TemplateKind::DollarBrace
+            {
+                top.depth += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'}'
+            && let Some(top) = stack.last_mut()
+            && top.scope == scope
+        {
+            match top.kind {
+                TemplateKind::DollarBrace => {
+                    top.depth -= 1;
+                    if top.depth == 0 {
+                        let frame = stack.pop().unwrap();
+                        push_suppressed(&mut ranges, frame.start, i);
+                    }
+                    i += 1;
+                    continue;
+                }
+                TemplateKind::DoubleBrace if next == Some(b'}') => {
+                    let frame = stack.pop().unwrap();
+                    push_suppressed(&mut ranges, frame.start, i);
+                    i += 2;
+                    continue;
+                }
+                TemplateKind::DoubleBrace => {}
+            }
+        }
+        i += 1;
+    }
+
+    ranges
+}
+
+fn assignment_spans(
+    line: &str,
+    _boundary: &dyn Fn(usize) -> bool,
+    options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
-    // Track quote state and open template markers (`${` vs `{{`) forward in
-    // one pass so minified lines stay linear. An opener inside a quoted string
-    // cannot extend past that string's matching unescaped closing quote, and
-    // `{{` closes only on `}}`.
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    let mut open_tpl: Option<(TemplateKind, bool)> = None;
-    let final_single_close = line.rfind('}');
-    let final_double_close = line.rfind("}}");
+    let suppressed =
+        template_suppressed_ranges(line, options.templates == TemplatePolicy::AllowDoubleBrace);
+    let mut sup_idx = 0;
     let mut ends = ValueEnds::default();
     for (i, &b) in bytes.iter().enumerate() {
         let prev = i.checked_sub(1).map(|j| bytes[j]);
         let next = bytes.get(i + 1).copied();
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == q {
-                quote = None;
-                if open_tpl.is_some_and(|(_, in_quote)| in_quote) {
-                    open_tpl = None;
-                }
-            }
-        } else if matches!(b, b'"' | b'\'' | b'`') {
-            quote = Some(b);
-            escaped = false;
-        }
-        if !escaped {
-            if b == b'{' && prev == Some(b'$') {
-                open_tpl = Some((TemplateKind::DollarBrace, quote.is_some()));
-            } else if b == b'{' && prev == Some(b'{') {
-                open_tpl = Some((TemplateKind::DoubleBrace, quote.is_some()));
-            } else if b == b'}' {
-                match open_tpl {
-                    Some((TemplateKind::DollarBrace, _)) => open_tpl = None,
-                    Some((TemplateKind::DoubleBrace, _)) if prev == Some(b'}') => open_tpl = None,
-                    _ => {}
-                }
-            }
-        }
         let value_from = match b {
             b'=' if matches!(next, Some(b'=' | b'>'))
                 || matches!(prev, Some(b'=' | b'!' | b'<' | b'>' | b':')) =>
@@ -2294,18 +2449,13 @@ fn assignment_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::o
             b':' => i + 1,
             _ => continue,
         };
-        // Inside an unclosed `${…}` or `{{…}}` a separator is template
-        // syntax (`${API_KEY:?missing}`), not an assignment.
-        let in_template = match open_tpl {
-            Some((TemplateKind::DollarBrace, _)) => {
-                final_single_close.is_some_and(|close| close > i)
-            }
-            Some((TemplateKind::DoubleBrace, _)) => {
-                final_double_close.is_some_and(|close| close > i)
-            }
-            None => false,
-        };
-        if in_template {
+        // Inside a balanced, closed `${…}` (or `{{…}}` when enabled by policy)
+        // outside comments, a separator is template syntax (`${API_KEY:?missing}`),
+        // not an assignment.
+        while sup_idx < suppressed.len() && suppressed[sup_idx].1 <= i {
+            sup_idx += 1;
+        }
+        if sup_idx < suppressed.len() && suppressed[sup_idx].0 <= i {
             continue;
         }
         let Some(key) = declared_name(line, i) else {
@@ -2729,6 +2879,7 @@ fn reads_as_words(text: &str, min: usize) -> bool {
 fn cli_password_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     const ATTACHED: &[&str] = &[
         "mysql",
@@ -2954,6 +3105,47 @@ fn annotates_a_type(line: &str, colon: usize) -> bool {
     assigned || named_type
 }
 
+/// Policy for suppressing assignment separators (`=`, `:`) inside template
+/// delimiters on a line.
+///
+/// Balanced, closed `${...}` parameter expansions outside comments are always
+/// suppressed. Unquoted `{{...}}` collides with Go composite literals
+/// (`[]Cred{{Password: "..."}}`) and JSX object props (`config={{ apiKey: "..." }}`),
+/// so `{{...}}` suppression is opt-in for dedicated template files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TemplatePolicy {
+    /// Suppress only balanced `${...}` expansions (default for raw text and
+    /// programming-language source files).
+    #[default]
+    DollarBraceOnly,
+    /// Suppress balanced `${...}` expansions and closed `{{...}}` blocks (for
+    /// dedicated template files such as `.tmpl`, `.gotmpl`, `.j2`, `.hbs`).
+    AllowDoubleBrace,
+}
+
+/// Configuration for secret scanning and redaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct ScanOptions {
+    /// Whether closed `{{...}}` blocks suppress interior `=` and `:` separators.
+    pub templates: TemplatePolicy,
+}
+
+impl ScanOptions {
+    /// Default fail-closed scan options for raw text and source files.
+    pub const fn new() -> Self {
+        Self {
+            templates: TemplatePolicy::DollarBraceOnly,
+        }
+    }
+
+    /// Returns a copy of these options with the given [`TemplatePolicy`].
+    pub const fn with_templates(mut self, templates: TemplatePolicy) -> Self {
+        self.templates = templates;
+        self
+    }
+}
+
 /// A credential found on a line: which shape it has, and the token rendered
 /// the way every report shows it — the identifying prefix, then its length.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2973,7 +3165,13 @@ pub struct SecretMatch {
 /// of another's evidence field. Table order is what makes the most specific
 /// vendor win when one prefix starts another.
 pub fn find_secret(line: &str) -> Option<SecretMatch> {
-    if let Some((name, span, keep)) = detections(line).next() {
+    find_secret_with_options(line, ScanOptions::default())
+}
+
+/// [`find_secret`] with explicit [`ScanOptions`] (such as enabling `{{...}}`
+/// template suppression for dedicated template files).
+pub fn find_secret_with_options(line: &str, options: ScanOptions) -> Option<SecretMatch> {
+    if let Some((name, span, keep)) = detections(line, options).next() {
         return Some(SecretMatch {
             name,
             redacted: redact(&line[span], keep),
@@ -2983,7 +3181,7 @@ pub fn find_secret(line: &str) -> Option<SecretMatch> {
     // only in the joined copy, and only when the match itself crosses.
     let joined = join_quoted_literals(line)?;
     let boundary = |p: usize| joined.is_piece_start(p);
-    detections_at(&joined.shadow, &boundary)
+    detections_at(&joined.shadow, &boundary, options)
         .find(|(_, span, _)| joined.crosses(span))
         .map(|(name, span, keep)| SecretMatch {
             name,
@@ -3001,7 +3199,12 @@ pub fn find_secret(line: &str) -> Option<SecretMatch> {
 /// gate reports. A token is replaced wherever it appears, not only at its
 /// first occurrence.
 pub fn redact_secrets(text: &str) -> String {
-    redact_text(text, None)
+    redact_secrets_with_options(text, ScanOptions::default())
+}
+
+/// [`redact_secrets`] with explicit [`ScanOptions`].
+pub fn redact_secrets_with_options(text: &str, options: ScanOptions) -> String {
+    redact_text(text, options, None)
 }
 
 /// What [`redact_secrets_report`] answers: the redacted text and an exact
@@ -3027,8 +3230,13 @@ pub struct RedactionReport {
 /// shapes it matched, where [`find_secret`] names only the first shape on a
 /// line. Additive: the output text is identical to `redact_secrets`.
 pub fn redact_secrets_report(text: &str) -> RedactionReport {
+    redact_secrets_report_with_options(text, ScanOptions::default())
+}
+
+/// [`redact_secrets_report`] with explicit [`ScanOptions`].
+pub fn redact_secrets_report_with_options(text: &str, options: ScanOptions) -> RedactionReport {
     let mut tally = Tally::default();
-    let text = redact_text(text, Some(&mut tally));
+    let text = redact_text(text, options, Some(&mut tally));
     RedactionReport {
         text,
         spans: tally.spans,
@@ -3043,7 +3251,7 @@ struct Tally {
     kinds: std::collections::BTreeSet<&'static str>,
 }
 
-fn redact_text(text: &str, mut tally: Option<&mut Tally>) -> String {
+fn redact_text(text: &str, options: ScanOptions, mut tally: Option<&mut Tally>) -> String {
     // One line at a time, as `contains_secret` reads, plus cross-line state for
     // PEM private-key blocks so base64 body lines between a private-key header
     // and its matching footer (or EOF, failing closed) are redacted without
@@ -3059,7 +3267,7 @@ fn redact_text(text: &str, mut tally: Option<&mut Tally>) -> String {
                 out.push_str(&redact_pem_segment(&line[..footer_end], pem_diff_mode));
                 let tail = &line[footer_end..];
                 if !tail.is_empty() {
-                    out.push_str(&redact_line(tail, tally.as_deref_mut()));
+                    out.push_str(&redact_line(tail, options, tally.as_deref_mut()));
                 }
                 in_pem_block = opens_unclosed_pem_block(tail);
                 pem_diff_mode = in_pem_block && is_diff_prefixed_pem_header(tail);
@@ -3067,7 +3275,7 @@ fn redact_text(text: &str, mut tally: Option<&mut Tally>) -> String {
                 out.push_str(&redact_pem_segment(line, pem_diff_mode));
             }
         } else {
-            out.push_str(&redact_line(line, tally.as_deref_mut()));
+            out.push_str(&redact_line(line, options, tally.as_deref_mut()));
             if opens_unclosed_pem_block(line) {
                 in_pem_block = true;
                 pem_diff_mode = is_diff_prefixed_pem_header(line);
@@ -3092,13 +3300,13 @@ const MAX_REDACTION_PASSES: usize = 16;
 /// a single pass. Redaction must leave nothing a scan would still stop, so it
 /// runs until a scan stops nothing. A line that has not converged at the cap
 /// is redacted whole: fail closed, never return a line still carrying one.
-fn redact_line(line: &str, mut tally: Option<&mut Tally>) -> String {
-    let mut text = redact_pass(line, tally.as_deref_mut());
+fn redact_line(line: &str, options: ScanOptions, mut tally: Option<&mut Tally>) -> String {
+    let mut text = redact_pass(line, options, tally.as_deref_mut());
     if text == line {
         return text;
     }
     for _ in 1..MAX_REDACTION_PASSES {
-        let next = redact_pass(&text, tally.as_deref_mut());
+        let next = redact_pass(&text, options, tally.as_deref_mut());
         if next == text {
             return text;
         }
@@ -3117,10 +3325,10 @@ fn redact_line(line: &str, mut tally: Option<&mut Tally>) -> String {
 /// are merged in line coordinates exactly as a line with no join is, and a
 /// merged span's marker is rendered from the whole merged text, so a line
 /// with no join comes out byte for byte as it always did.
-fn redact_pass(text: &str, mut tally: Option<&mut Tally>) -> String {
+fn redact_pass(text: &str, options: ScanOptions, mut tally: Option<&mut Tally>) -> String {
     // (span in `text`, bytes kept, found on the joined copy)
     let mut hits: Vec<(std::ops::Range<usize>, usize, bool)> = Vec::new();
-    for (name, span, keep) in detections(text) {
+    for (name, span, keep) in detections(text, options) {
         if let Some(tally) = tally.as_deref_mut() {
             tally.kinds.insert(name);
         }
@@ -3129,7 +3337,7 @@ fn redact_pass(text: &str, mut tally: Option<&mut Tally>) -> String {
     let joined = join_quoted_literals(text);
     if let Some(joined) = &joined {
         let boundary = |p: usize| joined.is_piece_start(p);
-        for (name, span, keep) in detections_at(&joined.shadow, &boundary) {
+        for (name, span, keep) in detections_at(&joined.shadow, &boundary, options) {
             if !joined.crosses(&span) {
                 continue;
             }
@@ -3206,11 +3414,17 @@ fn redact_pass(text: &str, mut tally: Option<&mut Tally>) -> String {
 /// Callers that must *refuse* rather than redact use this: a value that cannot
 /// be safely stored is not the same as one that was stored redacted.
 pub fn contains_secret(text: &str) -> bool {
+    contains_secret_with_options(text, ScanOptions::default())
+}
+
+/// [`contains_secret`] with explicit [`ScanOptions`].
+pub fn contains_secret_with_options(text: &str, options: ScanOptions) -> bool {
     text.lines().any(|line| {
-        detections(line).next().is_some()
+        detections(line, options).next().is_some()
             || join_quoted_literals(line).is_some_and(|joined| {
                 let boundary = |p: usize| joined.is_piece_start(p);
-                detections_at(&joined.shadow, &boundary).any(|(_, span, _)| joined.crosses(&span))
+                detections_at(&joined.shadow, &boundary, options)
+                    .any(|(_, span, _)| joined.crosses(&span))
             })
     })
 }
@@ -4220,7 +4434,7 @@ mod redaction_tests {
                 state ^= state << 17;
                 line.push_str(pieces[(state >> 32) as usize % pieces.len()]);
             }
-            let mut got = jwt_spans(&line, &|_| false);
+            let mut got = jwt_spans(&line, &|_| false, ScanOptions::default());
             got.sort_by_key(|r| r.start);
             assert_eq!(got, reference(&line), "{line:?}");
             hits += usize::from(!got.is_empty());
@@ -5070,6 +5284,103 @@ mod redaction_tests {
             fixture("Authorization: Bas¦ic\tnot_base64"),
         ] {
             assert!(!contains_secret(line), "flagged: {line}");
+        }
+    }
+
+    /// Unquoted `{{...}}` in Go composite literals and JSX object props, as
+    /// well as `${` inside inline comments or unclosed `${` before an object
+    /// literal, must be caught by default fail-closed scanning.
+    #[test]
+    fn double_brace_code_and_comment_openers_do_not_bypass_redaction() {
+        for (line, secret) in [
+            (
+                fixture(r#"[]Cred{{Password¦: "SuperSecretPassword123!"}}"#),
+                "SuperSecretPassword123!",
+            ),
+            (
+                fixture(r#"<Client config={{ apiKey¦: "SuperSecretKey12345!" }} />"#),
+                "SuperSecretKey12345!",
+            ),
+            (
+                fixture(r#"/* ${env */ const cfg = { password¦: "SuperSecretPassword123!" };"#),
+                "SuperSecretPassword123!",
+            ),
+            (
+                fixture(
+                    r#"/*/*/ /* ${env */ const cfg = { password¦: "SuperSecretPassword123!" };"#,
+                ),
+                "SuperSecretPassword123!",
+            ),
+            (
+                fixture(r#"// ${env} password¦ = "SuperSecretPassword123!""#),
+                "SuperSecretPassword123!",
+            ),
+            (
+                fixture(r#"// password¦ = "SuperSecretPassword123!""#),
+                "SuperSecretPassword123!",
+            ),
+            (
+                fixture(r#"/* api_key¦: "SuperSecretKey12345!" */"#),
+                "SuperSecretKey12345!",
+            ),
+            (
+                fixture(
+                    r#"const x = ${unclosed ; const cfg = { password¦: "SuperSecretPassword123!" };"#,
+                ),
+                "SuperSecretPassword123!",
+            ),
+        ] {
+            assert!(contains_secret(line), "missed: {line}");
+            let out = redact_secrets(line);
+            assert!(!out.contains(secret), "{line} -> {out}");
+        }
+    }
+
+    /// Balanced `${...}` expansions outside comments remain suppressed
+    /// everywhere, while `{{...}}` interior suppression is opt-in via
+    /// `TemplatePolicy::AllowDoubleBrace`.
+    #[test]
+    fn template_policy_controls_double_brace_suppression() {
+        let tpl_opts = ScanOptions::new().with_templates(TemplatePolicy::AllowDoubleBrace);
+
+        // Genuine `${...}` templates stay unflagged in both modes, including
+        // after `https://` URLs.
+        for line in [
+            "api_key: ${API_KEY:?missing}",
+            "url=https://example.test/?k=${API_KEY:?missing}",
+            "api_key: ${API_KEY:?isn't_set1234}",
+            "token: ${{ secrets.DEPLOY_KEY }}",
+        ] {
+            assert!(!contains_secret(line), "flagged default: {line}");
+            assert!(
+                !contains_secret_with_options(line, tpl_opts),
+                "flagged template: {line}"
+            );
+        }
+
+        // Closed `{{...}}` with interior `:`/`=` is suppressed only when
+        // `AllowDoubleBrace` is enabled.
+        let double_brace_expr = fixture(r#"{{ dict "api_key"¦: "SuperSecretKey12345!" }}"#);
+        assert!(
+            contains_secret(double_brace_expr),
+            "default mode must catch: {double_brace_expr}"
+        );
+        assert!(
+            !contains_secret_with_options(double_brace_expr, tpl_opts),
+            "template mode must suppress: {double_brace_expr}"
+        );
+
+        // Even with `AllowDoubleBrace`, `{{` inside a comment or unclosed `{{`
+        // must not hide later credentials.
+        for line in [
+            fixture(r#"/* {{ */ const password¦ = "SuperSecretPassword123!"; /* }} */"#),
+            fixture(r#"{{ unclosed ; password¦ = "SuperSecretPassword123!""#),
+            fixture(r#"{{ .Values.ok }} password¦ = "SuperSecretPassword123!""#),
+        ] {
+            assert!(
+                contains_secret_with_options(line, tpl_opts),
+                "template mode must still catch: {line}"
+            );
         }
     }
 }

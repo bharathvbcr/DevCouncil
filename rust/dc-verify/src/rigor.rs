@@ -1745,6 +1745,44 @@ fn is_comment_or_string(trimmed: &str) -> bool {
         || trimmed.contains("// todo")
 }
 
+/// Classifies a repository path for secret scanning, enabling `{{...}}`
+/// interior separator suppression only for dedicated template file extensions.
+///
+/// Programming-language files recognized by [`stub_ast::Lang::for_path`] (and
+/// all unrecognized or pathless inputs) stay on the fail-closed default
+/// [`dc_redact::TemplatePolicy::DollarBraceOnly`] so Go composite literals
+/// (`[]Cred{{Password: "..."}}`) and JSX object props
+/// (`config={{ apiKey: "..." }}`) are never skipped.
+pub fn secret_scan_options_for_path(path: &str) -> dc_redact::ScanOptions {
+    if stub_ast::Lang::for_path(path).is_some() {
+        return dc_redact::ScanOptions::new();
+    }
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return dc_redact::ScanOptions::new();
+    };
+    let is_template = matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "tmpl"
+            | "gotmpl"
+            | "tpl"
+            | "j2"
+            | "jinja"
+            | "jinja2"
+            | "njk"
+            | "twig"
+            | "hbs"
+            | "handlebars"
+            | "mustache"
+            | "liquid"
+    );
+    if is_template {
+        dc_redact::ScanOptions::new().with_templates(dc_redact::TemplatePolicy::AllowDoubleBrace)
+    } else {
+        dc_redact::ScanOptions::new()
+    }
+}
+
 /// Scans added lines for credential shapes.
 ///
 /// This is the gate whose *absence* mattered most. The write gate refuses to
@@ -1754,8 +1792,9 @@ fn is_comment_or_string(trimmed: &str) -> bool {
 pub fn scan_secrets(files: &[FileDiff]) -> Vec<Finding> {
     let mut findings = Vec::new();
     for file in files {
+        let options = secret_scan_options_for_path(&file.path);
         for (line_no, content) in &file.added_lines {
-            if let Some(secret) = dc_redact::find_secret(content) {
+            if let Some(secret) = dc_redact::find_secret_with_options(content, options) {
                 findings.push(Finding {
                     gate: "secret_scan",
                     severity: Severity::Blocking,

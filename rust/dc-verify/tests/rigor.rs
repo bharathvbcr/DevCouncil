@@ -775,3 +775,80 @@ fn a_java_or_csharp_throw_is_read_across_lines_and_not_inside_text() {
         );
     }
 }
+
+/// Go composite literals, JSX object props, and inline comments containing `${`
+/// must not suppress `secret_scan` in programming-language diffs, while
+/// dedicated template files keep `{{...}}` suppression and balanced `${...}`
+/// expansions stay unflagged everywhere.
+#[test]
+fn secret_scan_gates_double_brace_templates_by_file_extension() {
+    let go_line = concat!(
+        r#"creds := []Cred{{Password"#,
+        r#": "SuperSecretPassword123!"}}"#,
+    );
+    let tsx_line = concat!(
+        r#"const el = <Client config={{ apiKey"#,
+        r#": "SuperSecretKey12345!" }} />;"#,
+    );
+    let ts_comment_line = concat!(
+        r#"/* ${env */ const cfg = { password"#,
+        r#": "SuperSecretPassword123!" };"#,
+    );
+
+    for (path, line) in [
+        ("pkg/auth/creds.go", go_line),
+        ("web/Client.tsx", tsx_line),
+        ("web/config.ts", ts_comment_line),
+    ] {
+        let findings = scan_secrets(&[diff_of(path, &[(10, line)])]);
+        assert_eq!(
+            findings.len(),
+            1,
+            "{path} should produce one secret_scan finding: {findings:?}"
+        );
+        assert_eq!(findings[0].gate, "secret_scan");
+        assert_eq!(findings[0].severity, Severity::Blocking);
+        assert_eq!(findings[0].path, path);
+    }
+
+    // Dedicated template files suppress interior `:`/`=` inside closed `{{...}}`.
+    let template_expr = concat!(r#"{{ dict "api_key""#, r#": "SuperSecretKey12345!" }}"#);
+    for path in [
+        "charts/app/templates/config.tmpl",
+        "deploy/values.gotmpl",
+        "ansible/config.j2",
+        "views/client.hbs",
+    ] {
+        let findings = scan_secrets(&[diff_of(path, &[(4, template_expr)])]);
+        assert!(
+            findings.is_empty(),
+            "{path} should suppress closed double-brace template syntax: {findings:?}"
+        );
+        // Credentials outside `{{...}}` or hidden behind a comment `{{` are
+        // still blocked even in template files.
+        let leaked = concat!(
+            r#"/* {{ */ password"#,
+            r#" = "SuperSecretPassword123!" /* }} */"#,
+        );
+        let findings = scan_secrets(&[diff_of(path, &[(5, leaked)])]);
+        assert_eq!(
+            findings.len(),
+            1,
+            "{path} must still catch credentials outside real template blocks: {findings:?}"
+        );
+    }
+
+    // Genuine `${API_KEY:?missing}` expansions remain unflagged everywhere.
+    for path in [
+        "pkg/auth/creds.go",
+        "web/Client.tsx",
+        "deploy/app.tmpl",
+        "docker-compose.yml",
+    ] {
+        let findings = scan_secrets(&[diff_of(path, &[(2, "api_key: ${API_KEY:?missing}")])]);
+        assert!(
+            findings.is_empty(),
+            "{path} flagged genuine parameter expansion: {findings:?}"
+        );
+    }
+}
