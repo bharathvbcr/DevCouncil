@@ -312,20 +312,39 @@ enum BlobRead {
     Unreadable(String),
 }
 
+/// Decide from what `git cat-file -s` printed whether a blob may be read
+/// under `limit`: `None` to go on and read it, or the result to return before
+/// any of its content is read. Output that is not one decimal size (empty,
+/// not a number, out of range, or cut off by the output cap) is
+/// `Unreadable`: without a size the content read would not be bounded by
+/// `limit`, so the blob is left unverified instead.
+fn blob_size_refusal(stdout: &[u8], truncated: bool, limit: u64) -> Option<BlobRead> {
+    let size = std::str::from_utf8(stdout)
+        .ok()
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|text| text.parse::<u64>().ok());
+    match size {
+        Some(bytes) if !truncated => (bytes > limit).then_some(BlobRead::TooLarge { bytes }),
+        _ => Some(BlobRead::Unreadable(
+            "git did not report a size that could be read for the blob; it is unverified"
+                .to_string(),
+        )),
+    }
+}
+
 /// Read the blob at `rev:rel_path`, reading no more than `limit` bytes of its
 /// content (plus one, to tell a blob over the limit from one at it). A blob
 /// whose size git reports as over `limit` is `TooLarge` with that size and
-/// its content is not read; when the size cannot be parsed, the content read
-/// is capped and an over-limit blob is `TooLarge` with the bytes read.
+/// its content is not read; when git reports no usable size the blob is
+/// `Unreadable` and its content is not read either.
 fn git_read_blob(root: &Path, rev: &str, rel_path: &str, limit: u64) -> BlobRead {
     let spec = format!("{rev}:{rel_path}");
     let size_out = run_git(root, &["cat-file", "-s", &spec], GIT_BOUNDS.stdout_cap);
     match size_out {
         Ok(out) if out.status.success() => {
-            if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
-                if bytes > limit {
-                    return BlobRead::TooLarge { bytes };
-                }
+            if let Some(refusal) = blob_size_refusal(&out.stdout, out.stdout_truncated, limit) {
+                return refusal;
             }
         }
         Ok(out) => {
@@ -1670,6 +1689,58 @@ mod tests {
         assert!(matches!(read("one.txt", 1), BlobRead::Content(text) if text == "y"));
 
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// The size `git cat-file -s` reports decides a read before any content
+    /// is read. A valid size at or under the limit goes on to the read; one
+    /// over it is `TooLarge`. Output that is not a usable size (empty, not a
+    /// decimal number, out of range, or cut off) is `Unreadable`: the blob is
+    /// unverified, and its content is never read with no bound on its size.
+    #[test]
+    fn a_blob_size_git_did_not_report_usably_is_refused_before_reading() {
+        let decide = |stdout: &[u8], truncated: bool, limit: u64| {
+            blob_size_refusal(stdout, truncated, limit)
+        };
+        // Valid sizes, as git prints them and with surrounding whitespace.
+        assert!(decide(b"99\n", false, 100).is_none());
+        assert!(decide(b"100\n", false, 100).is_none());
+        assert!(decide(b"  100 \r\n", false, 100).is_none());
+        assert!(decide(b"0\n", false, 0).is_none());
+        assert!(matches!(
+            decide(b"101\n", false, 100),
+            Some(BlobRead::TooLarge { bytes: 101 })
+        ));
+        assert!(matches!(
+            decide(b"18446744073709551615\n", false, u64::MAX - 1),
+            Some(BlobRead::TooLarge { bytes: u64::MAX })
+        ));
+        assert!(decide(b"18446744073709551615\n", false, u64::MAX).is_none());
+
+        // Not a usable size, whatever the limit.
+        let unusable: [(&[u8], bool); 11] = [
+            (b"", false),
+            (b"\n", false),
+            (b"abc\n", false),
+            (b"12abc\n", false),
+            (b"12 34\n", false),
+            (b"-5\n", false),
+            (b"+5\n", false),
+            (b"18446744073709551616\n", false),
+            (b"\xff\xfe\n", false),
+            // Cut off by the stdout cap: even a number that parses is partial.
+            (b"5", true),
+            (b"5\n", true),
+        ];
+        for (stdout, truncated) in unusable {
+            for limit in [0, 5, u64::MAX] {
+                match decide(stdout, truncated, limit) {
+                    Some(BlobRead::Unreadable(reason)) => {
+                        assert!(reason.contains("unverified"), "{stdout:?}: {reason}");
+                    }
+                    _ => panic!("{stdout:?} (truncated {truncated}) at limit {limit} is no size"),
+                }
+            }
+        }
     }
 
     /// A head blob over the bytes the checkout check has left is refused on
