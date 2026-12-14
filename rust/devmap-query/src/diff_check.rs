@@ -86,8 +86,9 @@ pub struct DiffCheckOptions {
     pub head: Option<String>,
     /// Minimum caller edge confidence for `broken_callers`.
     pub min_confidence: f32,
-    /// File count cap for route consumer scanning, and for the head-blob
-    /// reads that check a dirty checkout against the head.
+    /// File count cap for route consumer scanning. The head-blob reads that
+    /// check a dirty checkout against the head spend what the scan left of
+    /// this cap and of its byte cap.
     pub max_route_files: usize,
     /// Per-file byte cap for route consumer scanning.
     pub max_route_file_bytes: u64,
@@ -860,9 +861,10 @@ fn route_index_unbound_reason(indexed_head: Option<&str>, head_sha: &str) -> Opt
 /// set read from the checkout although it is a consumer at `head_sha`.
 ///
 /// Each such file costs a head-blob read (each at most
-/// `MAX_SOURCE_BYTES`). At most `max_head_reads` are made, and `cancel` is
-/// checked before each; a check stopped early has not verified the binding
-/// and says so, rather than reporting the checkout as bound.
+/// `MAX_SOURCE_BYTES`). At most `max_head_reads` are made, reading at most
+/// `max_head_bytes` in all, and `cancel` is checked before each; a check
+/// stopped early has not verified the binding and says so, rather than
+/// reporting the checkout as bound.
 fn route_checkout_unbound_reason(
     root: &Path,
     head_sha: &str,
@@ -871,6 +873,7 @@ fn route_checkout_unbound_reason(
     mapped: &serde_json::Value,
     cancel: &Cancel,
     max_head_reads: usize,
+    max_head_bytes: u64,
 ) -> Option<String> {
     let checkout_head = match git_rev_parse(root, "HEAD") {
         Ok(sha) => sha,
@@ -901,6 +904,7 @@ fn route_checkout_unbound_reason(
         }
     };
     let mut head_reads = 0usize;
+    let mut head_bytes = 0u64;
     let mut tokens = out.stdout.split(|&b| b == 0).filter(|tok| !tok.is_empty());
     while let Some(entry) = tokens.next() {
         if entry.len() < 4 {
@@ -932,15 +936,26 @@ fn route_checkout_unbound_reason(
                         .to_string(),
                 );
             }
-            if head_reads >= max_head_reads {
+            if head_reads >= max_head_reads || head_bytes >= max_head_bytes {
                 return Some(format!(
-                    "more than {max_head_reads} uncommitted indexed files would need a read at \
-                     {head_sha}; the route inputs' binding is unverified"
+                    "the uncommitted indexed files need more reads at {head_sha} than the \
+                     route scan left ({max_head_reads} files, {max_head_bytes} bytes); the \
+                     route inputs' binding is unverified"
                 ));
             }
             head_reads += 1;
+            let left = max_head_bytes - head_bytes;
             let head_consumer = match git_read_blob(root, head_sha, &candidate) {
-                BlobRead::Content(text) => text_may_consume_mapped_route(&text, mapped),
+                BlobRead::Content(text) if text.len() as u64 > left => {
+                    return Some(format!(
+                        "`{candidate}` at {head_sha} is larger than the {left} bytes the route \
+                         scan left; the route inputs' binding is unverified"
+                    ));
+                }
+                BlobRead::Content(text) => {
+                    head_bytes += text.len() as u64;
+                    text_may_consume_mapped_route(&text, mapped)
+                }
                 // Unread at the head, it may have been a consumer there.
                 BlobRead::TooLarge { .. } | BlobRead::Unreadable(_) => true,
             };
@@ -1003,6 +1018,15 @@ fn run_route_shape_checks(
         ..ScanBudget::default()
     };
     let mapped = route_map(root, &graph, &budget);
+    // The checkout check below spends what this scan left of its budget.
+    let scan = &mapped["scan"];
+    let files_left = scan["files_attempted"]
+        .as_u64()
+        .and_then(|used| usize::try_from(used).ok())
+        .map_or(0, |used| budget.file_limit().saturating_sub(used));
+    let bytes_left = scan["source_bytes_read"].as_u64().map_or(0, |used| {
+        crate::api_routes::SOURCE_BYTES_LIMIT.saturating_sub(used)
+    });
     let routes_count = mapped["routes"].as_array().map(Vec::len).unwrap_or(0);
     if routes_count == 0 {
         return Ok(());
@@ -1064,7 +1088,8 @@ fn run_route_shape_checks(
         &graph_paths,
         &mapped,
         &options.cancel,
-        options.max_route_files,
+        files_left,
+        bytes_left,
     ) {
         degraded.push(DiffCheckDegraded {
             code: "route_inputs_unbound".to_string(),
@@ -1555,7 +1580,7 @@ mod tests {
         let route_paths = BTreeSet::new();
         let graph_paths: BTreeSet<&str> = ["a.ts", "b.ts"].into_iter().collect();
         let mapped = serde_json::json!({"routes": [{"path": "/api/me", "verb": "GET"}]});
-        let check = |cancel: &Cancel, max_head_reads: usize| {
+        let check = |cancel: &Cancel, max_head_reads: usize, max_head_bytes: u64| {
             route_checkout_unbound_reason(
                 &repo,
                 &head_sha,
@@ -1564,20 +1589,109 @@ mod tests {
                 &mapped,
                 cancel,
                 max_head_reads,
+                max_head_bytes,
             )
         };
 
         // Neither file consumes a route at the head: verified, bound.
-        assert_eq!(check(&Cancel::new(), 10), None);
+        assert_eq!(check(&Cancel::new(), 10, u64::MAX), None);
 
         let cancelled = Cancel::new();
         cancelled.cancel();
-        let reason = check(&cancelled, 10).expect("a cancelled check is not a bound checkout");
+        let reason =
+            check(&cancelled, 10, u64::MAX).expect("a cancelled check is not a bound checkout");
         assert!(reason.contains("unverified"), "{reason}");
 
-        let reason = check(&Cancel::new(), 1).expect("an exhausted check is not a bound checkout");
+        let reason =
+            check(&Cancel::new(), 1, u64::MAX).expect("an exhausted check is not a bound checkout");
         assert!(reason.contains("unverified"), "{reason}");
 
+        // Each head blob is 20 bytes: 40 bytes verify both, fewer do not.
+        assert_eq!(check(&Cancel::new(), 10, 40), None);
+        for bytes in [0, 20, 39] {
+            let reason = check(&Cancel::new(), 10, bytes)
+                .expect("a check out of bytes is not a bound checkout");
+            assert!(reason.contains("unverified"), "{bytes} bytes: {reason}");
+        }
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// The checkout check spends what the route scan left of its file
+    /// budget. A scan that used every file it was allowed leaves no head-blob
+    /// read for a dirty indexed file, so the binding is unverified rather
+    /// than bound.
+    #[test]
+    fn a_route_scan_that_used_its_file_budget_leaves_no_checkout_reads() {
+        let (repo, _) = init_repo();
+        let server = route_server("meShort");
+        let files: [(&str, &str); 4] = [
+            ("server.ts", &server),
+            ("handlers.ts", ROUTE_HANDLERS),
+            ("web/app.ts", ROUTE_CLIENT),
+            ("util.ts", "export const u = 1;\n"),
+        ];
+        let head_sha = write_and_commit(&repo, &files, "head");
+        let store = build_store(&repo, &files, &head_sha);
+        // Dirty, indexed, and no route consumer at the head: verifying it
+        // takes one head-blob read.
+        fs::write(repo.join("util.ts"), "export const u = 2;\n").unwrap();
+
+        // The route scan reads all four indexed files and stops exactly at its cap.
+        let options = DiffCheckOptions {
+            max_route_files: files.len(),
+            ..DiffCheckOptions::default()
+        };
+        let mut findings = Vec::new();
+        let mut degraded = Vec::new();
+        let changed = BTreeSet::new();
+        run_route_shape_checks(
+            &store,
+            &repo,
+            &changed,
+            Some(&head_sha),
+            &head_sha,
+            &options,
+            &mut findings,
+            &mut degraded,
+        )
+        .unwrap();
+        assert!(
+            !degraded.iter().any(|d| d.code == "route_scan_incomplete"),
+            "the scan itself fit its budget: {degraded:?}"
+        );
+        assert!(
+            degraded
+                .iter()
+                .any(|d| d.code == "route_inputs_unbound" && d.reason.contains("unverified")),
+            "degraded: {degraded:?}"
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+
+        // With room left after the scan, the same read verifies the binding.
+        let options = DiffCheckOptions {
+            max_route_files: files.len() + 1,
+            ..DiffCheckOptions::default()
+        };
+        let mut findings = Vec::new();
+        let mut degraded = Vec::new();
+        run_route_shape_checks(
+            &store,
+            &repo,
+            &changed,
+            Some(&head_sha),
+            &head_sha,
+            &options,
+            &mut findings,
+            &mut degraded,
+        )
+        .unwrap();
+        assert!(
+            !degraded.iter().any(|d| d.code == "route_inputs_unbound"),
+            "degraded: {degraded:?}"
+        );
+
+        drop(store);
         let _ = fs::remove_dir_all(&repo);
     }
 

@@ -75,6 +75,13 @@ impl Default for ScanBudget {
     }
 }
 
+impl ScanBudget {
+    /// Files the scan may open: `max_files`, never more than 5,000.
+    pub fn file_limit(&self) -> usize {
+        self.max_files.min(5_000)
+    }
+}
+
 impl std::fmt::Debug for ScanBudget {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -344,7 +351,7 @@ fn graph_files(graph: &Value) -> Vec<String> {
     files.into_iter().collect()
 }
 
-const SOURCE_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
+pub(crate) const SOURCE_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
 const HANDLER_BYTES_LIMIT: u64 = 64 * 1024 * 1024;
 
 fn scan_sites(
@@ -376,7 +383,7 @@ fn scan_sites_for_files(
             report.files_skipped_cancelled = files.len() - position;
             break;
         }
-        if report.files_attempted >= budget.max_files.min(5_000)
+        if report.files_attempted >= budget.file_limit()
             || report.source_bytes_read >= SOURCE_BYTES_LIMIT
         {
             report.files_skipped_budget += 1;
