@@ -1044,11 +1044,14 @@ func gitSafetyLine(normalized, taskID string) (Decision, bool) {
 	// split it, and with its substitutions cut out (redirectionReadings). A
 	// redirection may stand between `git` and its subcommand, and a
 	// substitution may be the value of a global option, and neither is a word
-	// git is handed: `git 2>&1 push`, `git -c x=$(echo y) push`. Only the line
-	// as written is dequoted; a quoted `'>'` is a literal argument, not an
-	// operator to remove.
+	// git is handed: `git 2>&1 push`, `git -c x=$(echo y) push`. Each of those
+	// readings is dequoted after its redirections are removed, so a quoted
+	// binary word (`'git' 2>&1 push`, `g''it >/dev/null push`) is read as git;
+	// the line is never dequoted before they are removed, because a quoted
+	// `'>'` is a literal argument, not an operator to remove.
 	for _, v := range redirectionReadings(normalized)[1:] {
 		add(v)
+		add(shellDequote(v))
 	}
 	// Each variant is also read with git's global options removed. The rules
 	// below are written against `git <subcommand> …` and matched by adjacency,

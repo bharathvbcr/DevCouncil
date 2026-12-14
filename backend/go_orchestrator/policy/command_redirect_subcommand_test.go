@@ -380,3 +380,33 @@ func TestWithoutLineContinuations(t *testing.T) {
 		}
 	}
 }
+
+// A quoted or escaped git binary word is still git, and a redirection after
+// it is still not a word of the command: the redirection-stripped reading is
+// dequoted too. Every refused row was allowed under a `*` allowlist at
+// 6e068f3fe. Quoted operators stay literal words.
+func TestQuotedGitWordIsReadPastRedirections(t *testing.T) {
+	gate, task := redirectSubcommandGate()
+	for _, cmd := range []string{
+		"'git' 2>&1 push origin feat",
+		`"git" >/dev/null push origin feat`,
+		"g''it 2>&1 push origin feat",
+		"g''it >/dev/null push origin feat",
+		`g\it 2>&1 push origin feat`,
+		"'/usr/bin/git' 2>&1 push origin feat",
+	} {
+		d := gate.EvaluateCommand(cmd, task)
+		if !d.Blocked() || d.Rule != RuleCommandRemotePush {
+			t.Errorf("%q may push and must be denied under %s, got %s (%s)", cmd, RuleCommandRemotePush, d.Action, d.Rule)
+		}
+	}
+	for _, cmd := range []string{
+		"'git' 2>&1 status",
+		"'git' '>' push origin feat",
+		`"git" ">" push origin feat`,
+	} {
+		if d := gate.EvaluateCommand(cmd, task); d.Blocked() {
+			t.Errorf("%q must stay allowed, got %s (%s): %s", cmd, d.Action, d.Rule, d.Reason)
+		}
+	}
+}
