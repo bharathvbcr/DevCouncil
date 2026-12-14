@@ -165,6 +165,9 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	} else if meta.GateMode == "" {
 		meta.GateMode = "off"
 	}
+	if verificationSkipped(meta.GateMode) && (in.EnvPolicy.Err != "" || in.VerificationConfig.Err != "") {
+		meta.GateMode = "enforce"
+	}
 	meta.Env = in.EnvPolicy
 	meta.Difficulty = in.Difficulty
 	if meta.Difficulty == "" && in.Task != nil {

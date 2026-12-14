@@ -348,7 +348,7 @@ func (r *Registry) callVerify(ctx context.Context, args map[string]any) any {
 		Root: r.Root, Store: r.Store, TaskID: taskID, GateMode: gate.Mode, Sandbox: verify.SandboxLocal,
 		GateOrigin: gate.Origin, GateConfigPath: gate.ConfigPath, GateConfigError: gate.Error,
 	})
-	if out.Decision.Skipped {
+	if out.Decision.Skipped && out.MCP.Status != "skipped" {
 		return ErrorPayload{OK: false, Code: "verify_error", Error: out.Decision.Reason}
 	}
 	return out.MCP

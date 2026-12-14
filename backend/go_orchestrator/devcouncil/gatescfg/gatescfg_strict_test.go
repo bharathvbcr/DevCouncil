@@ -172,3 +172,115 @@ func TestResolveWorkbenchDBAcceptsValidAndMissingConfig(t *testing.T) {
 	}
 	_ = os.RemoveAll(root)
 }
+
+func TestLoadRejectsInvalidVerificationExecutionAndVerifySections(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		wantSub string
+	}{
+		{
+			name:    "unknown verification key with gates.mode omitted",
+			body:    "verification:\n  diff_coverage:\n    enforse: true\n",
+			wantSub: "verification.diff_coverage.enforse",
+		},
+		{
+			name:    "unknown verification key with gates.mode off",
+			body:    "gates:\n  mode: off\nverification:\n  diff_coverage:\n    enforse: true\n",
+			wantSub: "verification.diff_coverage.enforse",
+		},
+		{
+			name:    "out-of-range min_ratio with gates.mode off",
+			body:    "gates:\n  mode: off\nverification:\n  diff_coverage:\n    min_ratio: 1.5\n",
+			wantSub: "min_ratio",
+		},
+		{
+			name:    "invalid rigor mode with gates.mode off",
+			body:    "gates:\n  mode: off\nverification:\n  rigor:\n    stub_detection: extreme\n",
+			wantSub: "stub_detection",
+		},
+		{
+			name:    "retired execution.default_executor with gates.mode omitted",
+			body:    "execution:\n  default_executor: claude\n",
+			wantSub: "execution.default_executor",
+		},
+		{
+			name:    "retired execution.enforce_file_scope_pre_verify with gates.mode off",
+			body:    "gates:\n  mode: off\nexecution:\n  enforce_file_scope_pre_verify: true\n",
+			wantSub: "execution.enforce_file_scope_pre_verify",
+		},
+		{
+			name:    "unknown execution key with gates.mode off",
+			body:    "gates:\n  mode: off\nexecution:\n  mystery: 1\n",
+			wantSub: "execution.mystery",
+		},
+		{
+			name:    "block-list verify.env_allow with gates.mode omitted",
+			body:    "verify:\n  env_allow:\n    - FOO\n",
+			wantSub: "verify.env_allow",
+		},
+		{
+			name:    "block-list verify.env_allow with gates.mode off",
+			body:    "gates:\n  mode: off\nverify:\n  env_allow:\n    - FOO\n",
+			wantSub: "verify.env_allow",
+		},
+		{
+			name:    "unknown verify key with gates.mode off",
+			body:    "gates:\n  mode: off\nverify:\n  env_allw: [FOO]\n",
+			wantSub: "verify.env_allw",
+		},
+		{
+			name:    "scalar verify section with gates.mode off",
+			body:    "gates:\n  mode: off\nverify: true\n",
+			wantSub: "verify",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeCfg(t, root, tc.body)
+			for _, snap := range []Snapshot{Load(root), Resolve(root)} {
+				if snap.VerificationMode != ModeEnforce {
+					t.Errorf("VerificationMode = %q, want %q (snap=%+v)", snap.VerificationMode, ModeEnforce, snap)
+				}
+				if snap.VerificationOrigin != OriginInvalid {
+					t.Errorf("VerificationOrigin = %q, want %q (snap=%+v)", snap.VerificationOrigin, OriginInvalid, snap)
+				}
+				if !snap.ConfigPresent {
+					t.Errorf("ConfigPresent = false, want true (snap=%+v)", snap)
+				}
+				if snap.Error == "" {
+					t.Fatalf("expected non-empty Error for %s", tc.name)
+				}
+				if !strings.Contains(snap.Error, tc.wantSub) {
+					t.Errorf("Error %q does not mention %q", snap.Error, tc.wantSub)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadAcceptsValidFullConfigWithModeOff(t *testing.T) {
+	root := t.TempDir()
+	body := `gates:
+  mode: off
+execution:
+  command_timeout: 600
+verify:
+  env_allow: [FOO, BAR]
+verification:
+  diff_coverage:
+    enforce: false
+    measure: true
+    min_ratio: 0.5
+  rigor:
+    enabled: true
+    stub_detection: hard
+`
+	writeCfg(t, root, body)
+	snap := Load(root)
+	if snap.VerificationMode != ModeOff || snap.VerificationOrigin != OriginConfig || snap.Error != "" {
+		t.Fatalf("valid full config = %+v, want off/config with no error", snap)
+	}
+}

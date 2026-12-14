@@ -61,15 +61,26 @@ type Outcome struct {
 
 // Evaluate runs verification (unless skipped) and maps it to a stop decision.
 //
-// Invariant: SkipVerify / store-unavailable / verify error → Allow=false with
-// Skipped=true and an explicit reason. Never Allow=true because a check did
-// not run.
+// Invariant: SkipVerify / store-unavailable / verify error / skipped gate mode
+// (gates.mode: off) → Allow=false with Skipped=true, StopDecision="CONTINUE",
+// and an explicit reason. Never Allow=true because a check did not run.
+//
+// Breaking change for host hooks: previously, Run forced Allow=true and
+// Reason="verified" when gates.mode was "off" (the default). Host hooks that
+// intentionally permit unverified termination when verification is skipped
+// must now check Decision.Skipped / Decision.Status == "skipped" explicitly.
 func Evaluate(ctx context.Context, in Input) Result {
 	return Run(ctx, in).Decision
 }
 
 // Run is the MCP/host entry: one verify, then both the stop decision and the
 // MCP payload. Callers that only need the decision use Evaluate.
+//
+// Allow is true only when mcp.Passed is true and in.GateOrigin != "invalid".
+// When gates.mode is "off" (mcp.Status == "skipped"), Run returns Allow=false,
+// StopDecision="CONTINUE", Skipped=true, and
+// Reason="verification skipped (gate mode off)" so the host hook explicitly
+// decides whether to allow unverified termination.
 func Run(ctx context.Context, in Input) Outcome {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if in.SkipVerify {
@@ -124,20 +135,26 @@ func Run(ctx context.Context, in Input) Outcome {
 			blocking++
 		}
 	}
-	allow := mcp.Passed && gateMode != "off" && in.GateOrigin != "invalid"
-	if gateMode == "off" && in.GateOrigin != "invalid" {
-		allow = true
-	}
+	allow := mcp.Passed && in.GateOrigin != "invalid"
 	reason := "verified"
 	stopDecision := "TERMINATE"
+	skipped := false
+	skipReason := ""
 	if !allow {
-		reason = "blocked by verification"
 		stopDecision = "CONTINUE"
+		if mcp.Status == "skipped" {
+			reason = "verification skipped (gate mode off)"
+			skipped = true
+			skipReason = reason
+		} else {
+			reason = "blocked by verification"
+		}
 	}
 	return Outcome{
 		Decision: Result{
 			OK: true, Allow: allow, StopDecision: stopDecision, Reason: reason, TaskID: in.TaskID,
 			Status: mcp.Status, BlockingGapCount: blocking,
+			Skipped: skipped, SkipReason: skipReason,
 			VerifiedAt: now, NextActions: actions,
 		},
 		MCP:  mcp,
