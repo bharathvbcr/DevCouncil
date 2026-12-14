@@ -1404,10 +1404,9 @@ fn every_rerouted_cli_command_names_the_edits_a_lane_answer_does_not_cover() {
     );
 }
 
-/// `dead` over a lane lists the base's abandoned cycles from the base's own
-/// scan. A delta that deletes the cycle's file makes that list false, and the
-/// delta cannot be re-scanned here, so the scan is dropped and the answer says
-/// so, naming the delta.
+/// `dead` over a lane recomputes abandoned cycles over the merged graph when
+/// the delta has changes. A delta that deletes a base cycle's file removes it
+/// from `dead_clusters` without dropping the cluster scan.
 #[test]
 fn dead_over_a_lane_does_not_list_a_cycle_the_delta_deleted() {
     let fx = Fixture::new();
@@ -1440,10 +1439,12 @@ fn dead_over_a_lane_does_not_list_a_cycle_the_delta_deleted() {
         "the deleted cycle is still listed: {dead}"
     );
     assert!(
-        dead["dead_clusters_incomplete"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("delta") && reason.contains("src/cyc.py")),
-        "the answer must say the cluster scan was dropped, naming the delta: {dead}"
+        dead["dead_clusters"].as_array().is_some_and(Vec::is_empty),
+        "the recomputed cluster scan must be empty after deleting the cycle: {dead}"
+    );
+    assert!(
+        dead["dead_clusters_incomplete"].is_null(),
+        "the cluster scan was recomputed over the merged graph, not dropped: {dead}"
     );
 }
 
