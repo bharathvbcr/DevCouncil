@@ -4927,6 +4927,16 @@ mod tests {
             serde_json::to_string_pretty(&known).unwrap(),
         )
         .unwrap();
+        // #439 probes an in-place marketplace only when the plugin is enabled
+        // or recorded as installed, so this profile enables it.
+        std::fs::write(
+            home.join(".claude-work").join("settings.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "enabledPlugins": { format!("{PLUGIN_NAME}@{MARKETPLACE_NAME}"): true }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
 
         // 2. Sibling profile ~/.claude-cached with a stale cached LoadOrigin::InstallRecord install.
         let cached_plugins = home.join(".claude-cached").join("plugins");
