@@ -616,3 +616,60 @@ EOF
 		t.Errorf("plugin_cleanup_note must not appear in text output:\n%s", textOut)
 	}
 }
+
+func TestDoctorSurfacesMissingDevcouncilHostBinaries(t *testing.T) {
+	root := t.TempDir()
+	binDir := t.TempDir()
+	fakeDevmap := writeExecutableScript(t, binDir, "devmap", `#!/bin/sh
+cat <<'EOF'
+{
+  "host_mcp_binaries": {
+    "devcouncil": [
+      {
+        "path": "/usr/local/bin/devcouncil",
+        "source": "~/.claude.json",
+        "exists": true
+      },
+      {
+        "path": "/tmp/devcouncil-bootstrap-123/dcinstall",
+        "source": "~/.cursor/mcp.json,.mcp.json",
+        "exists": false
+      }
+    ]
+  }
+}
+EOF
+`)
+	t.Setenv("DEVMAP_BIN", fakeDevmap)
+
+	_, jsonOut := captureStdout(t, func() int {
+		return runDoctor([]string{"--project-root", root, "--json"})
+	})
+	var rep doctorReport
+	if err := json.Unmarshal([]byte(jsonOut), &rep); err != nil {
+		t.Fatalf("invalid JSON (%v):\n%s", err, jsonOut)
+	}
+	if len(rep.HostWarnings) != 1 {
+		t.Fatalf("len(host_warnings) = %d, want 1: %v", len(rep.HostWarnings), rep.HostWarnings)
+	}
+	w := rep.HostWarnings[0]
+	for _, want := range []string{
+		"/tmp/devcouncil-bootstrap-123/dcinstall",
+		"~/.cursor/mcp.json,.mcp.json",
+		"devcouncil integrate <host> --apply",
+	} {
+		if !strings.Contains(w, want) {
+			t.Errorf("host warning %q missing %q", w, want)
+		}
+	}
+	if strings.Contains(w, "/usr/local/bin/devcouncil") {
+		t.Errorf("existing devcouncil binary unexpectedly warned: %q", w)
+	}
+
+	_, textOut := captureStdout(t, func() int {
+		return runDoctor([]string{"--project-root", root})
+	})
+	if !strings.Contains(textOut, "host warning: missing devcouncil binary: /tmp/devcouncil-bootstrap-123/dcinstall (~/.cursor/mcp.json,.mcp.json); run `devcouncil integrate <host> --apply`") {
+		t.Errorf("text output missing missing-devcouncil host warning:\n%s", textOut)
+	}
+}

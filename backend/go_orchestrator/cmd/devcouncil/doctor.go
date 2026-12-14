@@ -389,6 +389,20 @@ func extractHostConfig(env *devmapDoctorEnvelope) (*hostConfigReport, []string) 
 		cfg.PluginWarning = msg
 		warnings = append(warnings, "plugin: "+msg)
 	}
+	for _, entry := range env.HostMCPBinaries.Devcouncil {
+		if entry.Exists == nil || *entry.Exists {
+			continue
+		}
+		p := strings.TrimSpace(entry.Path)
+		if p == "" {
+			continue
+		}
+		if src := strings.TrimSpace(entry.Source); src != "" {
+			warnings = append(warnings, fmt.Sprintf("missing devcouncil binary: %s (%s); run `devcouncil integrate <host> --apply`", p, src))
+		} else {
+			warnings = append(warnings, fmt.Sprintf("missing devcouncil binary: %s; run `devcouncil integrate <host> --apply`", p))
+		}
+	}
 	return cfg, warnings
 }
 

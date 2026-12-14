@@ -168,6 +168,9 @@ func Run(opts Options) (*Receipt, error) {
 			return nil, fmt.Errorf("cannot name this devcouncil binary for the MCP entry: %w", err)
 		}
 	}
+	if err := validateSelfBin(selfBin); err != nil {
+		return nil, err
+	}
 	if opts.DevmapCommand != "" && !filepath.IsAbs(opts.DevmapCommand) {
 		return nil, fmt.Errorf("the devmap command %q is relative; a host launches it from "+
 			"its own directory, so it must be an absolute path", opts.DevmapCommand)
@@ -262,6 +265,23 @@ func devcouncilServer(selfBin string) devmap.Server {
 		Command: selfBin,
 		Args:    []string{"mcp"},
 	}
+}
+
+// validateSelfBin ensures the binary registered for `devcouncil mcp` is an
+// absolute path and never the temporary `dcinstall` bootstrap executable.
+func validateSelfBin(selfBin string) error {
+	if !filepath.IsAbs(selfBin) {
+		return fmt.Errorf("the devcouncil command %q is relative; a host launches it from "+
+			"its own directory, so it must be an absolute path", selfBin)
+	}
+	base := selfBin
+	if i := strings.LastIndexAny(base, `/\`); i >= 0 {
+		base = base[i+1:]
+	}
+	if strings.TrimSuffix(strings.ToLower(base), ".exe") == "dcinstall" {
+		return fmt.Errorf("cannot register %q as the devcouncil MCP server: dcinstall is a bootstrap installer and cannot serve `devcouncil mcp`", selfBin)
+	}
+	return nil
 }
 
 const codexConfigRel = ".codex/config.toml"

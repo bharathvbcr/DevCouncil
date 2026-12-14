@@ -63,14 +63,7 @@ func refreshInstalledAssets(prefix string, opts Options) RefreshReport {
 			devmapBin = ""
 		}
 	}
-	hostBin := filepath.Join(bindir, hostBinaryName())
-	if _, err := os.Stat(hostBin); err != nil {
-		if exe, err := os.Executable(); err == nil {
-			hostBin = exe
-		} else {
-			hostBin = ""
-		}
-	}
+	hostBin := resolveRefreshHostBin(bindir, opts.lookPath(), os.Executable)
 
 	root := opts.RefreshRoot
 	if root == "" {
@@ -85,6 +78,10 @@ func refreshInstalledAssets(prefix string, opts Options) RefreshReport {
 		for _, host := range hosts {
 			if devmapBin == "" {
 				report.Notes = append(report.Notes, fmt.Sprintf("skipped integrate:%s refresh (devmap binary not found)", host))
+				continue
+			}
+			if hostBin == "" {
+				report.Notes = append(report.Notes, fmt.Sprintf("skipped integrate:%s refresh (devcouncil host binary not found)", host))
 				continue
 			}
 			_, err := integrate.Run(integrate.Options{
@@ -189,6 +186,52 @@ func refreshInstalledAssets(prefix string, opts Options) RefreshReport {
 	}
 
 	return report
+}
+
+// resolveRefreshHostBin locates a real `devcouncil` host binary for
+// post-install host MCP refresh: first under `<prefix>/bin`, then on PATH, and
+// finally `os.Executable()` only when it is actually the `devcouncil` host
+// (`devcouncil`, `devc`, or `dev`) — never the temporary `dcinstall` bootstrap.
+func resolveRefreshHostBin(bindir string, lookPath func(string) (string, error), executable func() (string, error)) string {
+	hostName := hostBinaryName()
+	cand := filepath.Join(bindir, hostName)
+	if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+		if abs, aerr := filepath.Abs(cand); aerr == nil {
+			return abs
+		}
+		return cand
+	}
+	if lookPath != nil {
+		if found, err := lookPath(hostName); err == nil && strings.TrimSpace(found) != "" {
+			if abs, aerr := filepath.Abs(found); aerr == nil {
+				return abs
+			}
+			return found
+		}
+	}
+	if executable != nil {
+		if exe, err := executable(); err == nil && isRefreshHostExecutable(exe) {
+			if abs, aerr := filepath.Abs(exe); aerr == nil {
+				return abs
+			}
+			return exe
+		}
+	}
+	return ""
+}
+
+func isRefreshHostExecutable(path string) bool {
+	base := strings.TrimSpace(path)
+	if i := strings.LastIndexAny(base, `/\`); i >= 0 {
+		base = base[i+1:]
+	}
+	base = strings.TrimSuffix(strings.ToLower(base), ".exe")
+	switch base {
+	case "devcouncil", "devc", "dev":
+		return true
+	default:
+		return false
+	}
 }
 
 // recordedIntegrateHosts returns sorted host names that have a valid
