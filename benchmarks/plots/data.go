@@ -139,6 +139,85 @@ func loadEffectiveness(root string) ([]EffRun, error) {
 	return runs, nil
 }
 
+// ---- native A/B/C effectiveness (Go/Rust native harness) -------------------
+
+// NativeArmOverview mirrors benchmarks/agenttokens.ArmOverview.
+type NativeArmOverview struct {
+	Runs         int     `json:"runs"`
+	Graded       int     `json:"graded"`
+	PassRate     float64 `json:"pass_rate"`
+	MeanScore    float64 `json:"mean_score"`
+	MeanWallS    float64 `json:"mean_wall_s"`
+	MedianWallS  float64 `json:"median_wall_s"`
+	MeanCostUSD  float64 `json:"mean_cost_usd"`
+	MeanTokens   float64 `json:"mean_tokens"`
+	FatalCrashes int     `json:"fatal_crashes"`
+	Invalid      int     `json:"invalid"`
+}
+
+// NativeVerdictCalibration mirrors benchmarks/agenttokens.VerdictCalibration.
+type NativeVerdictCalibration struct {
+	TotalNonError      int     `json:"total_non_error"`
+	Passed             int     `json:"passed"`
+	Blocked            int     `json:"blocked"`
+	Incomplete         int     `json:"incomplete"`
+	FatalCrashes       int     `json:"fatal_crashes"`
+	Precision          float64 `json:"precision"`
+	Recall             float64 `json:"recall"`
+	DecisiveAccuracy   float64 `json:"decisive_accuracy"`
+	CalibrationInclInc float64 `json:"calibration_incl_incomplete"`
+	IncompleteRate     float64 `json:"incomplete_rate"`
+}
+
+// NativeABCSummary is a committed summary.json from benchmarks/agenttokens
+// under benchmarks/results/native-abc-*/summary.json.
+type NativeABCSummary struct {
+	Tag         string                       `json:"tag"`
+	Status      string                       `json:"status"`
+	Repeats     int                          `json:"repeats"`
+	Arms        []string                     `json:"arms"`
+	ArmSummary  map[string]NativeArmOverview `json:"arm_summary"`
+	PassDelta   map[string][5]float64        `json:"pass_rate_delta"`
+	Calibration *NativeVerdictCalibration    `json:"verdict_calibration"`
+}
+
+// Completed reports whether the study has at least one graded run (as opposed
+// to a pending_live_run scaffold).
+func (s NativeABCSummary) Completed() bool {
+	if s.Status == "pending_live_run" {
+		return false
+	}
+	for _, a := range s.ArmSummary {
+		if a.Graded > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// loadNativeABC loads native multi-repeat A/B/C summaries from
+// benchmarks/results/native-abc-*/summary.json, strictly separated from
+// archived legacy Python-CLI 2026*.json files.
+func loadNativeABC(root string) ([]NativeABCSummary, error) {
+	paths, err := filepath.Glob(filepath.Join(root, "benchmarks/results/native-abc-*/summary.json"))
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(paths)
+	var out []NativeABCSummary
+	for _, p := range paths {
+		var s NativeABCSummary
+		if err := readJSON(p, &s); err != nil {
+			return nil, fmt.Errorf("%s: %w", p, err)
+		}
+		if s.Tag == "" {
+			s.Tag = filepath.Base(filepath.Dir(p))
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
 // runLabel turns 20260620T150003Z into "06-20 15:00".
 func runLabel(stem string) string {
 	if len(stem) >= 13 && stem[8] == 'T' {

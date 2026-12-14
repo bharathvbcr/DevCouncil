@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"path"
 	"regexp"
@@ -10,12 +11,16 @@ import (
 // Task is one benchmark task. Kind "edit" is graded by hidden tests; kind
 // "nav" by its callers key or facts.
 type Task struct {
-	ID        string `json:"id"`
-	Repo      string `json:"repo"`
-	Kind      string `json:"kind"`
-	Stratum   string `json:"stratum"`
-	Prompt    string `json:"prompt"`
-	FixCommit string `json:"fix_commit,omitempty"`
+	ID       string `json:"id"`
+	Repo     string `json:"repo"`
+	Language string `json:"language,omitempty"`
+	Kind     string `json:"kind"`
+	Stratum  string `json:"stratum"`
+	Prompt   string `json:"prompt"`
+	// ElaboratedPrompt is used by Arm C (raw agent with elaborated prompt
+	// control) to isolate prompt elaboration from DevCouncil's native loop.
+	ElaboratedPrompt string `json:"elaborated_prompt,omitempty"`
+	FixCommit        string `json:"fix_commit,omitempty"`
 	// HiddenTests are repo-relative test files taken from the pinned commit
 	// and kept outside the agent's tree until grading.
 	HiddenTests []string `json:"hidden_tests,omitempty"`
@@ -81,6 +86,143 @@ func (c Caller) named(name string) bool {
 // Fact passes when every pattern matches the final answer.
 type Fact struct {
 	All []string `json:"all"`
+}
+
+// PromptForArm returns the prompt text for the given arm. Arm C receives the
+// elaborated control prompt when provided; all other arms receive the terse
+// baseline prompt.
+func (t Task) PromptForArm(arm string) string {
+	if isElaborated(arm) && strings.TrimSpace(t.ElaboratedPrompt) != "" {
+		return t.ElaboratedPrompt
+	}
+	return t.Prompt
+}
+
+// VerifyResult records the outcome of running DevCouncil's native verification
+// binaries (devcouncil verify and dcverify) on an Arm B workspace.
+type VerifyResult struct {
+	Verdict    string `json:"verdict,omitempty"` // "passed", "blocked", "incomplete", "error"
+	ExitCode   int    `json:"exit_code,omitempty"`
+	FatalCrash bool   `json:"fatal_crash,omitempty"`
+	Tool       string `json:"tool,omitempty"`
+	Detail     string `json:"detail,omitempty"`
+}
+
+var fatalCrashMarkers = []string{
+	"traceback (most recent call last)",
+	"attributeerror:",
+	"optioninfo",
+	"panic:",
+	"segmentation fault",
+	"fatal error:",
+	"thread 'main' panicked",
+	"stack backtrace:",
+	"sigsegv",
+}
+
+func hasFatalCrashSignature(text string) bool {
+	low := strings.ToLower(text)
+	for _, m := range fatalCrashMarkers {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseVerifyOutput classifies stdout/stderr and exit code from native
+// devcouncil verify / dcverify into a structured VerifyResult. Any fatal CLI
+// crash or unexpected exit-code failure without a structured verdict is marked
+// FatalCrash=true and Verdict="error", never a clean pass.
+func parseVerifyOutput(tool, stdout, stderr string, exitCode int, runErr error) VerifyResult {
+	combined := strings.TrimSpace(stdout + "\n" + stderr)
+	v := VerifyResult{
+		ExitCode: exitCode,
+		Tool:     tool,
+		Detail:   tail(combined, 1000),
+	}
+	if hasFatalCrashSignature(combined) {
+		v.Verdict = "error"
+		v.FatalCrash = true
+		return v
+	}
+	var payload struct {
+		Verdict string `json:"verdict"`
+		Status  string `json:"status"`
+		Passed  *bool  `json:"passed"`
+		OK      *bool  `json:"ok"`
+	}
+	parsedJSON := false
+	if s := strings.TrimSpace(stdout); s != "" {
+		if json.Unmarshal([]byte(s), &payload) == nil {
+			parsedJSON = true
+		}
+	}
+	verdict := strings.ToLower(strings.TrimSpace(payload.Verdict))
+	if verdict == "" {
+		verdict = strings.ToLower(strings.TrimSpace(payload.Status))
+	}
+	switch verdict {
+	case "passed", "pass", "ok":
+		verdict = "passed"
+	case "blocked", "fail", "failed", "rejected":
+		verdict = "blocked"
+	case "incomplete", "inconclusive", "unknown":
+		verdict = "incomplete"
+	case "error", "crash":
+		verdict = "error"
+	default:
+		if parsedJSON {
+			if payload.Passed != nil {
+				if *payload.Passed {
+					verdict = "passed"
+				} else {
+					verdict = "blocked"
+				}
+			} else if payload.OK != nil {
+				if *payload.OK {
+					verdict = "passed"
+				} else {
+					verdict = "blocked"
+				}
+			}
+		}
+	}
+	// Exit code failure without a recognized blocked/incomplete verdict is a
+	// fatal CLI crash/error, never a clean pass.
+	if runErr != nil || exitCode != 0 {
+		if (verdict == "blocked" || verdict == "incomplete") && exitCode == 1 {
+			v.Verdict = verdict
+			return v
+		}
+		v.Verdict = "error"
+		v.FatalCrash = true
+		return v
+	}
+	if verdict == "" {
+		v.Verdict = "passed"
+	} else {
+		v.Verdict = verdict
+		if verdict == "error" {
+			v.FatalCrash = true
+		}
+	}
+	return v
+}
+
+// classifyArmBOutcome enforces the guardrail that any Arm B run with a fatal
+// CLI crash or exit-code failure counts as an invalid/error outcome, never as
+// a clean pass.
+func classifyArmBOutcome(row *Row, v VerifyResult) {
+	row.Verify = &v
+	if v.FatalCrash || v.Verdict == "error" {
+		row.Valid = false
+		row.Grade.Pass = false
+		row.Grade.Score = 0
+		if row.Invalid == "" {
+			row.Invalid = fmt.Sprintf("arm B fatal CLI crash (%s exit=%d): %s", v.Tool, v.ExitCode, tail(v.Detail, 200))
+		}
+	}
 }
 
 // Grade is the outcome of one graded run.

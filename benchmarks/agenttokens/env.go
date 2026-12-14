@@ -92,6 +92,18 @@ func (c *config) buildBin(arm string) (string, error) {
 			return "", err
 		}
 	}
+	if isNativeLoop(arm) {
+		if c.devcouncilBin != "" && fileExists(c.devcouncilBin) {
+			if err := link("devcouncil", c.devcouncilBin); err != nil {
+				return "", err
+			}
+		}
+		if c.dcverifyBin != "" && fileExists(c.dcverifyBin) {
+			if err := link("dcverify", c.dcverifyBin); err != nil {
+				return "", err
+			}
+		}
+	}
 	return dir, nil
 }
 

@@ -1,4 +1,7 @@
 {
+  "archived_historical_python_cli": true,
+  "harness_status": "retired-python-cli",
+  "archive_note": "Historical record from the retired Python dev CLI effectiveness harness (single-repeat toy tasks). Not evidence for the shipped native Go/Rust binaries.",
   "model": "google/gemini-2.5-flash",
   "executor": "claude",
   "monitor": {

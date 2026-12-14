@@ -1,0 +1,84 @@
+{
+  "tag": "native-abc-pending",
+  "status": "pending_live_run",
+  "repeats": 3,
+  "arms": [
+    "A",
+    "B",
+    "C"
+  ],
+  "tasks": [],
+  "estimates": {},
+  "pass_rate_delta": {},
+  "wall_s_delta": {},
+  "exercise": {},
+  "arm_totals": {
+    "A": [0, 0, 0],
+    "B": [0, 0, 0],
+    "C": [0, 0, 0]
+  },
+  "arm_summary": {
+    "A": {
+      "runs": 0,
+      "graded": 0,
+      "pass_rate": 0,
+      "mean_score": 0,
+      "mean_wall_s": 0,
+      "median_wall_s": 0,
+      "mean_cost_usd": 0,
+      "mean_tokens": 0,
+      "fatal_crashes": 0,
+      "invalid": 0
+    },
+    "B": {
+      "runs": 0,
+      "graded": 0,
+      "pass_rate": 0,
+      "mean_score": 0,
+      "mean_wall_s": 0,
+      "median_wall_s": 0,
+      "mean_cost_usd": 0,
+      "mean_tokens": 0,
+      "fatal_crashes": 0,
+      "invalid": 0
+    },
+    "C": {
+      "runs": 0,
+      "graded": 0,
+      "pass_rate": 0,
+      "mean_score": 0,
+      "mean_wall_s": 0,
+      "median_wall_s": 0,
+      "mean_cost_usd": 0,
+      "mean_tokens": 0,
+      "fatal_crashes": 0,
+      "invalid": 0
+    }
+  },
+  "verdict_calibration": {
+    "total_non_error": 0,
+    "passed": 0,
+    "blocked": 0,
+    "incomplete": 0,
+    "fatal_crashes": 0,
+    "true_positives": 0,
+    "false_positives": 0,
+    "true_negatives": 0,
+    "false_negatives": 0,
+    "incomplete_cautious": 0,
+    "incomplete_under": 0,
+    "precision": 0,
+    "recall": 0,
+    "defect_recall": 0,
+    "decisive_accuracy": 0,
+    "calibration_incl_incomplete": 0,
+    "incomplete_rate": 0
+  },
+  "leave_one_repo_out": {},
+  "leave_one_repo_out_pass_delta": {},
+  "verdicts": {
+    "all B/A": "pending first live multi-repeat native A/B/C sweep (-reps 3)",
+    "all B/C": "pending first live multi-repeat native A/B/C sweep (-reps 3)"
+  },
+  "spent_usd": 0
+}

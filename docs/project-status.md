@@ -50,7 +50,13 @@ must not be reused as certification of the current task MCP loop.
 
 [Benchmark reports](devmap/comparison.md) are frozen measurements of named
 executables, corpora and interfaces. A historical benchmark is not a current
-release claim or a measure of overall agent task success.
+release claim or a measure of overall agent task success. The legacy Python
+effectiveness harness (`benchmarks/run_bench.py`, `tasks.py`, `analyze.py`,
+`_validate.py`, `calibration_dashboard.py`) and its archived single-repeat
+`20260706T182554Z` (`+0.14`, 3/3 Arm B CLI crashes) record are retired and must
+not be cited as current native evidence; native multi-repeat A/B/C effectiveness
+evaluation uses `benchmarks/agenttokens/` (first live sweep pending; see
+[`benchmarks/results/native-abc-pending/REPORT.md`](../benchmarks/results/native-abc-pending/REPORT.md)).
 
 For current commands use [CLI reference](cli-reference.md), installed help and
 the live MCP catalog. For setup use [quickstart](quickstart.md). For a host

@@ -1,4 +1,7 @@
 {
+  "archived_historical_python_cli": true,
+  "harness_status": "retired-python-cli",
+  "archive_note": "Historical record from the retired Python dev CLI effectiveness harness (single-repeat toy tasks). Not evidence for the shipped native Go/Rust binaries.",
   "binary": {
     "mtime": "2026-09-05T11:24:53.475001+00:00",
     "path": "/Users/bharath/Code/devtools/DevCouncil/.claude/worktrees/dev-map-hardening-4a1062/rust-port/target/release/devmap",

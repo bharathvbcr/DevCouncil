@@ -10,6 +10,14 @@ handling) which a terse natural-language goal omits. The agent never sees the
 hidden tests; they are applied only at scoring time. This is what separates
 "passes the happy path" from "actually correct".
 
+> **Native effectiveness status: PENDING first live multi-repeat A/B/C sweep.**
+> The retired Python-CLI `+0.14` lift figure (`results/20260706T182554Z.md`: 3 toy
+> Python tasks, `repeats=1`, 3/3 Arm B CLI crashes with `AttributeError: 'OptionInfo'
+> object has no attribute 'expanduser'`, 0% verdict calibration, no Arm C control)
+> is archived history and is **not** evidence for the shipped native Go and Rust
+> binaries. See [`results/native-abc-pending/REPORT.md`](results/native-abc-pending/REPORT.md)
+> and [`results/LEGACY_PYTHON_CLI.md`](results/LEGACY_PYTHON_CLI.md).
+
 ## What is tracked, and where raw runs live
 
 `results/` keeps the summary layer in git: every `REPORT.md`, `summary.json`,
@@ -22,167 +30,87 @@ under `.devcouncil/benchmarks/<run>/`, both local-only. A capture a report links
 by name is kept tracked so the link resolves; to cite another one, `git add -f`
 that single file and link it from the REPORT.
 
-Status of the Python here under the language policy: the scripts are throwaway
-analysis and reference harnesses, not shipped tooling. `map_bench.py`,
+Status of the Python here under the language policy: the remaining scripts are
+throwaway analysis and reference harnesses, not shipped tooling. `map_bench.py`,
 `competition_bench.py` and the three `*_ab.py` drivers (each carries its own copy
 of the ABBA `schedule()`) produced the published speed claims and stay as the
-provenance of those numbers until a Rust harness reproduces them. The
-effectiveness harness (`run_bench.py`, `tasks.py`, `analyze.py`, `_validate.py`,
-`calibration_dashboard.py`) drives the retired Python `dev` CLI from a project
-`.venv`. Nothing in CI runs any of it; CI runs only the Go plot program in
-`benchmarks/plots`.
+provenance of those numbers until a Rust harness reproduces them. The legacy
+Python effectiveness harness (`run_bench.py`, `tasks.py`, `analyze.py`,
+`_validate.py`, `calibration_dashboard.py`) that drove the retired Python `dev`
+CLI has been **retired and removed**. Effectiveness evaluation now runs via the
+native Go harness in [`benchmarks/agenttokens/`](agenttokens/README.md). CI runs
+deterministic unit tests for both `benchmarks/agenttokens` and `benchmarks/plots`
+(never live LLM sweeps).
 
 ## What it measures
 
-For the **same terse goal**, run two (optionally three) arms and score each arm's
-final code against the hidden ground truth:
+For the **same task on a real multi-language repository** (Go, TypeScript, Rust),
+run three paired arms across at least 3 interleaved repeats (`-reps >= 3`) on
+clean sealed workspaces and score each arm's final code against hidden ground-truth
+tests:
 
 | Arm | Description |
 |-----|-------------|
-| **A. raw** | The coding agent alone, terse prompt (`claude -p`). The realistic baseline. |
-| **B. devcouncil** | `dev e2e --force` — full plan → gated execution → verify → report. |
-| **C. raw+spec** *(optional)* | The agent alone, but with an elaborated prompt that lists edge cases. Isolates whether DevCouncil's value is just "a better prompt" vs. the gating/verification. |
+| **A. raw (terse)** | The coding agent alone, terse prompt (`claude -p`), no DevCouncil binaries or MCP servers. The realistic baseline. |
+| **B. native DevCouncil** | Native shipped Go/Rust binaries only (`devmap`, `devcouncil verify`, `dcverify`). Any fatal CLI crash or non-verdict exit-code failure counts as an invalid/error outcome, never a clean pass. |
+| **C. raw + elaborated prompt** | The coding agent alone with an elaborated prompt control (`elaborated_prompt`), isolating prompt elaboration from DevCouncil's native code-graph and verification loop. |
 
 ### Metrics
 
-Per task:
-- **ground_truth_score** — `passed / total` hidden checks for each arm's final code.
-- **devcouncil_verdict** — `passed` / `blocked` (arm B only).
-- **cost_usd**, **wall_seconds** — planning cost (OpenRouter) and time.
+Per run (`benchmarks/agenttokens/analyze.go`):
+- **ground_truth pass / score** — hidden-test pass rate and score on real repositories.
+- **Arm B verdict calibration** — precision (`passed` & actually passed), recall (`blocked` & actually failed), decisive accuracy, calibration including `incomplete`, incomplete rate, and **fatal CLI crash count** (must be 0 for published runs).
+- **cost_usd**, **total_tokens**, **wall_s** — token cost and wall-clock seconds per run.
 
-Aggregate (the headline numbers):
-- **Correctness lift** — `mean(B.score) − mean(A.score)`. Does the gated loop produce more-correct code?
-- **Verdict calibration** — of arm-B tasks DevCouncil reported `passed`, what
-  fraction actually scored `== 1.0` (precision); of those it `blocked`, what
-  fraction actually scored `< 1.0` (recall of real problems). This is the core
-  trust metric: *when DevCouncil says done, is it done?* Reported two ways:
-  - **Decisive-verdict accuracy** — over hard claims only (`passed`/`blocked`).
-  - **Verdict calibration incl. incomplete** — over *every* non-error task, so a
-    run is never silently dropped from the denominator. DevCouncil's third verdict,
-    `incomplete` (nothing failing, but some acceptance criterion lacks passing
-    evidence), is scored as *cautious-correct* when the code really wasn't full and
-    as an *under-credit* (too conservative) when the code actually scored `1.0`.
-    The summary also prints the incomplete breakdown (cautious vs. under-credited),
-    which typically rises when the reviewer model is too weak to prove the criteria.
-- **Silent-failure conversion** — fraction of tasks where the raw agent shipped
-  `< 1.0` (an undetected defect) that DevCouncil instead surfaced as `blocked`.
-  This is DevCouncil's headline value: turning false confidence into honest gaps.
-- **Overhead** — total cost and added wall-clock vs. the lift.
+Aggregate (published with 95% confidence intervals):
+- **Paired bootstrap 95% CIs** for Arm B vs Arm A and Arm B vs Arm C (pass-rate delta, wall-time delta/ratio, and token/cost ratios).
+- **Leave-one-repo-out sensitivity checks** so no single repository carries the headline unseen.
+- **Overhead** — mean/median wall-clock seconds and token cost alongside pass-rate lift.
 
-## Running it
+## Running the native A/B/C harness
 
-Requires: `dev` on PATH (or in the project venv), a coding agent (`claude`),
-and `OPENROUTER_API_KEY` in the environment for DevCouncil planning.
+Requires: shipped native `devmap`, `devcouncil`, and `dcverify` binaries (never
+the retired Python `dev` CLI), a coding agent (`claude`), and operator API
+credentials. Publishable campaigns enforce `-reps >= 3` and cumulative/per-run
+spend caps (`-cap-usd`, `-run-cap-usd`).
 
 ```bash
-export OPENROUTER_API_KEY=sk-or-...           # for DevCouncil planning (arm B)
-python benchmarks/run_bench.py \
-    --arms A,B \
-    --tasks all \
-    --model z-ai/glm-5.2 \                      # OpenRouter planner
-    --executor claude \                         # Claude Code
-    --out benchmarks/results
+cd benchmarks/agenttokens
+GOWORK=off go test ./...                                      # deterministic unit tests (runs in CI)
+GOWORK=off go build -o ~/.local/share/dc-agent-bench/agenttokens .
+B=~/.local/share/dc-agent-bench/agenttokens
+
+$B prepare  -arms A,B,C                                       # sealed A/B/C workspaces per task
+$B validate -times 3                                          # hidden tests: fail before, pass after, 3/3
+$B smoke    -arms A,B,C -model claude-haiku-5-5               # wiring check: A/C raw, B native devmap
+$B run      -tag native-abc-v1 -arms A,B,C -reps 3 -jobs 1 -cap-usd 75 -run-cap-usd 4
+$B analyze  -tag native-abc-v1                                # writes summary.json and REPORT.md
 ```
 
-Defaults for arm B (OpenRouter planner + OpenRouter monitor + Claude executor):
-- `--model z-ai/glm-5.2` — OpenRouter planner for all council roles.
-- `--dc-timeout 2400` — generous e2e budget for planning + monitoring API calls.
-- `--monitor-model z-ai/glm-5.2` with `--monitor-provider openrouter`
-  (pass `--monitor-model ''` to skip per-role monitor routing).
-- `OPENROUTER_RPM=15` (unless set) — client-side request pacing so a run stays
-  under common ~20 RPM endpoint caps instead of tripping 429s mid-run; 429s that
-  still occur get their own retry budget (`DEVCOUNCIL_RATE_LIMIT_RETRIES`, default 8).
-- Executor infra failures (agent session/usage limits, exhausted credits, the
-  executor failing to launch) classify as `verdict=error`: retried on a fresh
-  workspace, and excluded from means/calibration — they measure the
-  infrastructure, not DevCouncil. Session/usage-limit errors are NOT retried
-  (an immediate retry fails identically after burning full planning cost).
-- Executor preflight & halt (`--executor-preflight`, on by default): one trivial
-  agent call before the sweep catches a session-limited/logged-out executor up
-  front; a mid-sweep executor infra failure re-probes the agent and halts the
-  sweep (results so far are kept, `"halted"` reason recorded in the JSON) if it
-  is still down. Disable with `--no-executor-preflight`.
-- A 429 response pushes a cooldown shared by ALL in-flight OpenRouter calls
-  (honoring `Retry-After`), so concurrent acceptance-check fan-out backs off
-  together instead of each call slamming the same exhausted window.
-- `--ac-samples 1` — single check per criterion (no per-criterion flag).
-- Loads `OPENROUTER_API_KEY` from `.devcouncil/secrets.env` when the env var is unset.
-- When `--monitor-provider ollama`, sets `OLLAMA_THINK=false` and `OLLAMA_TIMEOUT=900` unless
-  already set. Override per run with `--monitor-think false|true|low|medium|high` and
-  `--monitor-num-predict N` (recorded in results JSON as `ollama_env`).
-- Preflight: verifies `OPENROUTER_API_KEY` is set; when monitor provider is Ollama, also checks
-  that the local server is up and the model is pulled.
-- Harness timeouts surface as `verdict=timeout` and are **not** retried (planner/setup errors are).
-
-Useful flags:
-- `--tasks median,chunk` — run a subset.
-- `--arms A,B,C` — include the elaborated-prompt control.
-- `--repeats 3` — repeat each task to measure variance (agents are stochastic).
-- `--timeout 360` — per-arm raw-agent wall-clock cap.
-- `--dc-timeout 3600` — raise further if a larger local monitor still runs long.
-- `--keep-workspaces` — keep the temp repos for inspection.
-
-Arm-B acceptance-check tuning (how DevCouncil proves each acceptance criterion):
-- `--ac-samples N` — generate `N` *independent* per-criterion checks and decide by
-  **majority vote** (default `1` for the benchmark pass). A criterion is proven only
-  when a strict majority pass; an all-fail is a real defect (blocks); a split is
-  inconclusive (non-blocking). `>1` outvotes a single mis-generated check — useful
-  for local-monitor calibration, not the default e2e run.
-- `--ac-repair-attempts N` — when a compiled check *fails to run* (wrong import, broken
-  one-liner) feed the error back and regenerate the command up to `N` times (default
-  `1`). Rescues the under-credited `incomplete`; can never weaken the gate, since a
-  check that never ran proves nothing.
-- `--ac-per-criterion` — compile **one** acceptance check per model call instead of
-  batching every criterion into a single prompt. A weak/local monitor batching N criteria
-  into one JSON routinely omits or mis-attributes some (a false `incomplete`); a focused
-  single-criterion prompt is far more reliable. Costs N× the calls — cheap on a local
-  monitor. Compounds with `--ac-samples`.
-
-For calibrating a weak/local reviewer (not the default e2e pass), use
-the e2e flags
-`--ac-samples 3 --ac-repair-attempts 2 --ac-per-criterion` alongside a larger
-`--monitor-model`.
-
-## Calibration dashboard
-
-Track false-positive / false-negative rates over time across saved result files:
+Copy `summary.json`, `REPORT.md`, and `metadata.json` into
+`benchmarks/results/native-abc-v1/` and regenerate plots:
 
 ```bash
-python benchmarks/calibration_dashboard.py
-python benchmarks/calibration_dashboard.py benchmarks/results/<run>.json
+GOWORK=off go run -C benchmarks/plots . -root "$(git rev-parse --show-toplevel)"
+GOWORK=off go test -C benchmarks/plots .
 ```
 
-Reports decisive accuracy (passed/blocked), overall calibration including `incomplete`
-verdicts, and infra-error exclusions per run.
-
-The local-monitor probe (`local_monitor_probe.py`) was removed under ft-bc87301a:
-it drove the retired Python `devcouncil` package (including the removed
-OllamaProvider and AcceptanceTestCompiler classes), which no longer exists in this tree, so it could not
-run. Its recorded runs, `results/local_monitor_*.{json,md}`, stay and are still
-plotted; `git log -- benchmarks/local_monitor_probe.py` has the source.
-
-Output: a `results/<timestamp>.json` (raw per-run data, including the
-`acceptance_checks` settings used) and a printed Markdown summary table.
+The local-monitor probe (`local_monitor_probe.py`) was removed under ft-bc87301a
+and its recorded runs (`results/local_monitor_*.{json,md}`) remain archived.
 
 ## Methodology notes & honesty caveats
 
-- **Cheap planner, capable executor.** DevCouncil planning runs on a small model
-  (gemini-flash) to keep cost near-zero; execution uses the agent (Claude). The
-  brutal investigation showed *free* models break structured planning, so this
-  benchmark uses a cheap-but-capable planner by default. Run with
-  `--model <stronger>` to measure the ceiling.
-- **Stochasticity.** Coding agents are non-deterministic; use `--repeats` for
-  signal. A single run is illustrative, not conclusive.
-- **Small, self-contained tasks.** Tasks are single-module functions so the
-  ground truth is unambiguous and runs fast. This favors clarity over realism;
-  it does not measure large-codebase behavior.
-- **The hidden tests are the benchmark's bias.** They encode *one* reasonable
-  reading of each goal's full intent. They are intentionally strict about edge
-  cases a terse prompt omits — that strictness is the point, but it means the
-  absolute scores depend on how demanding the hidden suite is. Relative
-  arm-to-arm comparison is the trustworthy signal, not the absolute numbers.
-
-See `tasks.py` for the task suite and each task's hidden checks.
+- **Stochasticity.** Coding agents are non-deterministic; publishable campaigns
+  enforce `-reps >= 3` with rotated Latin-square arm interleaving on clean sealed
+  workspaces. Single-repeat runs are refused for publishable tags.
+- **Real multi-language repositories.** `benchmarks/agenttokens/tasks.json` uses
+  real reversed bug fixes and caller-analysis tasks across Go, TypeScript, and
+  Rust repositories, replacing the retired single-file Python toy functions.
+- **Honest reporting.** If a native A/B/C study shows null or negative lift over
+  Arm A or Arm C, the full report and 95% CIs are published as measured without
+  cherry-picking tasks.
+- **No live LLM sweeps in CI.** Pull-request CI runs deterministic unit tests
+  for grading, analysis, calibration, and SVG plotting only.
 
 ## Plots of every recorded run
 
@@ -201,19 +129,32 @@ interleaved repeats, with a tick at the median and a whisker to the maximum.
 Score charts use the mean, as `analyze.py` does. Log axes are labelled. These
 runs were taken on a shared, loaded machine; read ratios, not absolutes.
 
-### Effectiveness: does the gated loop beat the raw agent?
+### Native A/B/C effectiveness (shipped Go/Rust binaries)
 
-![Hidden-test score per run](../docs/assets/benchmarks/effectiveness-score.svg)
+Native multi-repeat A/B/C summary charts (`native-abc-pass-rate.svg`,
+`native-abc-wall-time.svg`, `native-abc-cost.svg`, and
+`native-abc-verdict-calibration.svg`) are automatically rendered by
+`benchmarks/plots` from `benchmarks/results/native-abc-*/summary.json` once a
+completed live sweep (`-reps >= 3`) is committed. Current status: **pending
+first live sweep** ([`results/native-abc-pending/REPORT.md`](results/native-abc-pending/REPORT.md)).
 
-Only the 10 runs that have both a raw-agent arm (A) and a DevCouncil arm (B)
-are scored. Nine files are left out: one run scored 0% on both arms (a broken
-run, not a data point), and eight have no baseline arm (arm B only, including
-`diag/`). The B-only runs still appear in the verdict and cost charts below.
-Run sizes differ (1 to 11 tasks), so the label carries `n`.
+### Legacy Python-CLI effectiveness (archived, retired CLI)
 
-![Wall time per task](../docs/assets/benchmarks/effectiveness-wall-time.svg)
-![DevCouncil verdicts per run](../docs/assets/benchmarks/effectiveness-verdicts.svg)
-![Planning cost of arm B](../docs/assets/benchmarks/effectiveness-cost.svg)
+> **Archived historical records only:** the four charts below plot retired
+> single-repeat (`repeats=1`) Python `dev` CLI runs from `results/2026*.json`
+> and `results/diag/2026*.json`. They are **not** evidence for the shipped
+> native Go and Rust binaries; see [`results/LEGACY_PYTHON_CLI.md`](results/LEGACY_PYTHON_CLI.md).
+
+![Legacy Python-CLI hidden-test score per run](../docs/assets/benchmarks/effectiveness-score.svg)
+
+Only the 10 legacy runs that have both a raw-agent arm (A) and a DevCouncil arm
+(B) are scored. Nine files are left out: one run scored 0% on both arms (a
+broken run, not a data point), and eight have no baseline arm (arm B only,
+including `diag/`). Run sizes differ (1 to 11 tasks), so the label carries `n`.
+
+![Legacy Python-CLI wall time per task](../docs/assets/benchmarks/effectiveness-wall-time.svg)
+![Legacy Python-CLI DevCouncil verdicts per run](../docs/assets/benchmarks/effectiveness-verdicts.svg)
+![Legacy Python-CLI planning cost of arm B](../docs/assets/benchmarks/effectiveness-cost.svg)
 
 ### Local monitor: do acceptance checks discriminate?
 

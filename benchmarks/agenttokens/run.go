@@ -22,28 +22,29 @@ import (
 
 // Row is one agent run, graded. Rows are appended to results/<tag>/runs.jsonl.
 type Row struct {
-	Tag          string     `json:"tag"`
-	Task         string     `json:"task"`
-	Stratum      string     `json:"stratum"`
-	Rep          int        `json:"rep"`
-	Arm          string     `json:"arm"`
-	Order        string     `json:"order"`
-	Model        string     `json:"model"`
-	Metrics      RunMetrics `json:"metrics"`
-	Grade        Grade      `json:"grade"`
-	Valid        bool       `json:"valid"`
-	Invalid      string     `json:"invalid,omitempty"`
-	Exercise     string     `json:"exercise,omitempty"`
-	Censored     bool       `json:"censored,omitempty"`
-	WallS        float64    `json:"wall_s"`
-	LaunchErr    string     `json:"launch_err,omitempty"`
-	Started      string     `json:"started"`
-	Claude       string     `json:"claude_version"`
-	Devmap       string     `json:"devmap_version"`
-	DevmapSHA    string     `json:"devmap_sha256"`
-	LoadAvg      string     `json:"loadavg"`
-	PromptSuffix string     `json:"prompt_suffix,omitempty"`
-	Overlay      string     `json:"overlay,omitempty"`
+	Tag          string        `json:"tag"`
+	Task         string        `json:"task"`
+	Stratum      string        `json:"stratum"`
+	Rep          int           `json:"rep"`
+	Arm          string        `json:"arm"`
+	Order        string        `json:"order"`
+	Model        string        `json:"model"`
+	Metrics      RunMetrics    `json:"metrics"`
+	Grade        Grade         `json:"grade"`
+	Verify       *VerifyResult `json:"verify,omitempty"`
+	Valid        bool          `json:"valid"`
+	Invalid      string        `json:"invalid,omitempty"`
+	Exercise     string        `json:"exercise,omitempty"`
+	Censored     bool          `json:"censored,omitempty"`
+	WallS        float64       `json:"wall_s"`
+	LaunchErr    string        `json:"launch_err,omitempty"`
+	Started      string        `json:"started"`
+	Claude       string        `json:"claude_version"`
+	Devmap       string        `json:"devmap_version"`
+	DevmapSHA    string        `json:"devmap_sha256"`
+	LoadAvg      string        `json:"loadavg"`
+	PromptSuffix string        `json:"prompt_suffix,omitempty"`
+	Overlay      string        `json:"overlay,omitempty"`
 	// Halt, when set, stops the study. A run refused before launch (wrong
 	// devmap build, disk below the floor) is not recorded and not charged, so
 	// it never uses up one of the key's tries.
@@ -220,7 +221,7 @@ func (c *config) runOne(t Task, rep int, arm, order string) Row {
 	_ = os.MkdirAll(dir, 0o755)
 	base := filepath.Join(dir, fmt.Sprintf("%s.%d.%s", t.ID, rep, arm))
 	t0 := time.Now()
-	prompt := t.Prompt
+	prompt := t.PromptForArm(arm)
 	if c.promptSuffix != "" {
 		prompt += "\n\n" + c.promptSuffix
 	}
@@ -255,10 +256,10 @@ func (c *config) runOne(t Task, rep int, arm, order string) Row {
 	case c.answerLeak(row.Metrics.ToolInputs) != "":
 		row.Invalid = "answer leak: a tool input reached " + c.answerLeak(row.Metrics.ToolInputs)
 		return row
-	case arm == ArmV && row.Metrics.DevmapShell > 0:
+	case isRawControl(arm) && row.Metrics.DevmapShell > 0:
 		row.Invalid = fmt.Sprintf("control leak: %d shell command(s) named a DevCouncil binary", row.Metrics.DevmapShell)
 		return row
-	case arm == ArmV && len(row.Metrics.MCPServers) > 0:
+	case isRawControl(arm) && len(row.Metrics.MCPServers) > 0:
 		row.Invalid = "control leak: MCP servers connected: " + strings.Join(row.Metrics.MCPServers, ",")
 		return row
 	case apiFailure(row.Metrics):
@@ -276,7 +277,64 @@ func (c *config) runOne(t Task, rep int, arm, order string) Row {
 		}
 	}
 	row.Grade = c.grade(t, root, row.Metrics.FinalText)
+	if isNativeLoop(arm) {
+		v := c.runNativeVerify(t, root, arm)
+		classifyArmBOutcome(&row, v)
+	}
 	return row
+}
+
+// runNativeVerify runs DevCouncil's native verification binaries (dcverify and,
+// when present, devcouncil) on the Arm B workspace. It never invokes the
+// retired Python CLI. Any fatal CLI crash or unexpected exit-code failure
+// returns Verdict="error" and FatalCrash=true.
+func (c *config) runNativeVerify(t Task, root, arm string) VerifyResult {
+	env, err := c.armEnv(arm, filepath.Join(root, "home"), filepath.Join(root, "tmp"))
+	if err != nil {
+		return VerifyResult{Verdict: "error", FatalCrash: true, Tool: "armEnv", Detail: err.Error()}
+	}
+	repoDir := filepath.Join(root, t.Repo)
+	ctx, cancel := context.WithTimeout(context.Background(), c.testWall)
+	defer cancel()
+
+	// Prefer native dcverify rigor check on the workspace diff; if devcouncil
+	// is available alongside dcverify, run devcouncil verify --json first if a
+	// task ledger exists, otherwise run dcverify directly on the repo diff.
+	bin := c.dcverifyBin
+	tool := "dcverify"
+	args := []string{"check", "--json"}
+	if bin == "" || !fileExists(bin) {
+		if c.devcouncilBin != "" && fileExists(c.devcouncilBin) {
+			bin = c.devcouncilBin
+			tool = "devcouncil verify"
+			args = []string{"verify", "--json"}
+		} else {
+			return VerifyResult{
+				Verdict:    "error",
+				FatalCrash: true,
+				ExitCode:   127,
+				Tool:       "dcverify/devcouncil",
+				Detail:     fmt.Sprintf("native verifier binary missing (dcverify=%q devcouncil=%q)", c.dcverifyBin, c.devcouncilBin),
+			}
+		}
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = repoDir
+	cmd.Env = env
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	exitCode := 0
+	if runErr != nil {
+		var ee *exec.ExitError
+		if errors.As(runErr, &ee) {
+			exitCode = ee.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	return parseVerifyOutput(tool, stdout.String(), stderr.String(), exitCode, runErr)
 }
 
 func hasDevmapServer(s []string) bool {
@@ -469,8 +527,8 @@ func schedule(tasks []Task, reps int, arms string) []unit {
 }
 
 func cmdRun(c *config) error {
-	if c.tag == "" {
-		return errors.New("-tag is required")
+	if err := c.validateRunConfig(); err != nil {
+		return err
 	}
 	tasks, err := c.loadTasks()
 	if err != nil {

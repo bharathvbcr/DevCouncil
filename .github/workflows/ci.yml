@@ -101,6 +101,15 @@ jobs:
         working-directory: benchmarks/plots
         run: go test ./... -count=1
 
+      # benchmarks/agenttokens deterministic unit tests (grading, calibration,
+      # wall-time aggregation, bootstrap CIs). Live LLM sweeps stay out of CI.
+      - name: Benchmark agenttokens unit tests
+        working-directory: benchmarks/agenttokens
+        run: |
+          test -z "$(gofmt -l .)"
+          GOWORK=off go vet ./...
+          GOWORK=off go test ./... -count=1
+
       # tools/accuracy is its own Go module (the go/types labeller behind the
       # DevMap corpus record); its golden test keeps
       # rust/testdata/accuracy/go.labels.json equal to the labeller's output.

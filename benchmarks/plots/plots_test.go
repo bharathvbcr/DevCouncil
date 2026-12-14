@@ -170,5 +170,84 @@ func TestRunAgainstCommittedResults(t *testing.T) {
 		if !strings.HasSuffix(strings.TrimSpace(s), "</svg>") || strings.Contains(s, "NaN") || strings.Contains(s, "Inf") {
 			t.Errorf("%s malformed", filepath.Base(f))
 		}
+		if strings.HasPrefix(filepath.Base(f), "effectiveness-") && !strings.Contains(s, "Legacy Python-CLI (archived)") {
+			t.Errorf("%s must be clearly labelled as Legacy Python-CLI (archived)", filepath.Base(f))
+		}
+	}
+}
+
+func TestNativeABCChartsSeparateFromLegacyAndRenderCleanSVG(t *testing.T) {
+	root := t.TempDir()
+	resDir := filepath.Join(root, "benchmarks", "results")
+	nativeDir := filepath.Join(resDir, "native-abc-sample")
+	if err := os.MkdirAll(nativeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Plant one legacy Python-CLI file and one completed native A/B/C summary.
+	legacy := `{"archived_historical_python_cli":true,"records":[{"task":"median","arms":{"A":{"seconds":10,"fraction":0.5},"B":{"seconds":50,"fraction":1.0,"verdict":"passed","cost_usd":1.0}}}]}`
+	if err := os.WriteFile(filepath.Join(resDir, "20260706T182554Z.json"), []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	native := `{
+		"tag": "native-abc-sample",
+		"repeats": 3,
+		"arms": ["A", "B", "C"],
+		"arm_summary": {
+			"A": {"runs": 9, "graded": 9, "pass_rate": 0.56, "mean_wall_s": 32.0, "median_wall_s": 30.0, "mean_cost_usd": 0.45, "fatal_crashes": 0},
+			"B": {"runs": 9, "graded": 9, "pass_rate": 0.89, "mean_wall_s": 48.0, "median_wall_s": 46.0, "mean_cost_usd": 0.72, "fatal_crashes": 0},
+			"C": {"runs": 9, "graded": 9, "pass_rate": 0.67, "mean_wall_s": 36.0, "median_wall_s": 35.0, "mean_cost_usd": 0.52, "fatal_crashes": 0}
+		},
+		"verdict_calibration": {
+			"total_non_error": 9,
+			"passed": 7,
+			"blocked": 1,
+			"incomplete": 1,
+			"fatal_crashes": 0,
+			"precision": 1.0,
+			"recall": 1.0,
+			"decisive_accuracy": 1.0,
+			"calibration_incl_incomplete": 0.889,
+			"incomplete_rate": 0.111
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(nativeDir, "summary.json"), []byte(native), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	effRuns, err := loadEffectiveness(root)
+	if err != nil || len(effRuns) != 1 {
+		t.Fatalf("loadEffectiveness: len=%d err=%v", len(effRuns), err)
+	}
+	nativeRuns, err := loadNativeABC(root)
+	if err != nil || len(nativeRuns) != 1 || !nativeRuns[0].Completed() {
+		t.Fatalf("loadNativeABC: %+v err=%v", nativeRuns, err)
+	}
+
+	out := t.TempDir()
+	w := &writer{dir: out}
+	if err := effectiveness(root, w); err != nil {
+		t.Fatal(err)
+	}
+	if err := nativeEffectiveness(root, w); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{
+		"effectiveness-score.svg",
+		"native-abc-pass-rate.svg",
+		"native-abc-wall-time.svg",
+		"native-abc-cost.svg",
+		"native-abc-verdict-calibration.svg",
+	} {
+		raw, err := os.ReadFile(filepath.Join(out, name))
+		if err != nil {
+			t.Fatalf("missing chart %s: %v", name, err)
+		}
+		s := string(raw)
+		if !strings.HasSuffix(strings.TrimSpace(s), "</svg>") || strings.Contains(s, "NaN") || strings.Contains(s, "Inf") {
+			t.Errorf("%s malformed", name)
+		}
+		if strings.HasPrefix(name, "native-abc-") && strings.Contains(s, "Legacy Python-CLI") {
+			t.Errorf("native chart %s must not be labelled legacy", name)
+		}
 	}
 }

@@ -1,19 +1,23 @@
-// Command agenttokens measures the tokens and dollars a coding agent spends on
-// the same task with and without DevCouncil installed.
+// Command agenttokens measures coding agent effectiveness, verdict
+// calibration, wall time, tokens, and cost across paired arms on real
+// multi-language repositories using only shipped native Go and Rust binaries.
 //
-// Arm V is headless Claude Code on a tree with every agent instruction file
-// and DevCouncil artifact removed, an empty config dir and a PATH without any
-// DevCouncil binary. Arm D is the same tree after DevCouncil's documented
-// install (devmap build --manifest --guides; devmap integrate claude) under
-// its own empty HOME. Nothing else differs: same Claude Code binary, model,
-// prompt, flags and toolchain. See PREREG.md for the protocol.
+// Supported study modes:
 //
-//	agenttokens prepare  [-tasks ids] [-force]
-//	agenttokens smoke    -model claude-haiku-5-5
-//	agenttokens validate [-tasks ids] [-times 3]
-//	agenttokens run      -tag NAME [-tasks ids] [-reps 3] [-cap-usd 75]
-//	agenttokens analyze  -tag NAME
-//	agenttokens launch   SPEC.json        (internal: exec claude in a clean env)
+//   - Paired A/B/C effectiveness (-arms A,B,C -reps 3):
+//     Arm A: raw agent with terse prompt (baseline, no DevCouncil).
+//     Arm B: native devmap + devcouncil verify + dcverify loop.
+//     Arm C: raw agent with elaborated prompt control (no DevCouncil).
+//
+//   - Paired token study (-arms V,D,P / V,E,F):
+//     Arm V: vanilla Claude Code; Arms D/P/E/F: DevMap quickstart/plugin builds.
+//
+//     agenttokens prepare  [-tasks ids] [-force]
+//     agenttokens smoke    -model claude-haiku-5-5
+//     agenttokens validate [-tasks ids] [-times 3]
+//     agenttokens run      -tag NAME [-tasks ids] [-reps 3] [-cap-usd 75]
+//     agenttokens analyze  -tag NAME
+//     agenttokens launch   SPEC.json        (internal: exec claude in a clean env)
 package main
 
 import (

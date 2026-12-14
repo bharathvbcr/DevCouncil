@@ -44,7 +44,7 @@ func run(root, out string) error {
 		return err
 	}
 	w := &writer{dir: out}
-	steps := []func(string, *writer) error{effectiveness, localMonitor, mapHistory, competition, competitionDrift, v022Detail, abCompare, buildCost}
+	steps := []func(string, *writer) error{effectiveness, nativeEffectiveness, localMonitor, mapHistory, competition, competitionDrift, v022Detail, abCompare, buildCost}
 	for _, s := range steps {
 		if err := s(root, w); err != nil {
 			return err
@@ -113,12 +113,12 @@ func effectiveness(root string, w *writer) error {
 		}
 	}
 	if err := w.write("effectiveness-score.svg", barChart(BarOpts{
-		Title: "Effectiveness: hidden-test score per run", Sub: "Mean fraction of hidden ground-truth checks passed; only runs with both arm A and arm B (n = tasks).",
+		Title: "Legacy Python-CLI (archived): hidden-test score per run", Sub: "Archived retired Python CLI runs (repeats=1 on toy tasks); not native Go/Rust evidence. Only runs with both arm A and arm B (n = tasks).",
 		YLabel: "mean hidden-test pass fraction", Groups: labels, Series: arms, Cells: cells, YMax: 1, Fmt: fmtPct, Labels: true})); err != nil {
 		return err
 	}
 	if err := w.write("effectiveness-wall-time.svg", barChart(BarOpts{
-		Title: "Effectiveness: wall time per task", Sub: "Median seconds per task (whisker: slowest task). Log scale: the gated loop plans, executes and verifies.",
+		Title: "Legacy Python-CLI (archived): wall time per task", Sub: "Archived retired Python CLI runs (repeats=1). Median seconds per task (whisker: slowest task). Log scale.",
 		YLabel: "seconds per task", Groups: labels, Series: arms, Cells: times, Log: true, Fmt: seconds})); err != nil {
 		return err
 	}
@@ -139,7 +139,7 @@ func effectiveness(root string, w *writer) error {
 		}
 	}
 	if err := w.write("effectiveness-verdicts.svg", barChart(BarOpts{
-		Title: "Effectiveness: DevCouncil verdicts per run", Sub: "Arm B verdict counts, all runs that have an arm B (including runs with no baseline arm).",
+		Title: "Legacy Python-CLI (archived): DevCouncil verdicts per run", Sub: "Archived retired Python CLI arm B verdict counts (not native Go/Rust evidence).",
 		YLabel: "tasks", Groups: vl, Series: vs, Cells: vc, Fmt: func(v float64) string { return fmt.Sprintf("%.0f", v) }, Labels: true})); err != nil {
 		return err
 	}
@@ -148,9 +148,118 @@ func effectiveness(root string, w *writer) error {
 		cost[i] = []Cell{single(r.CostB)}
 	}
 	return w.write("effectiveness-cost.svg", barChart(BarOpts{
-		Title: "Effectiveness: planning cost of arm B", Sub: "Summed cost_usd of the gated loop per run (arm A and C run on the executor's own plan).",
+		Title: "Legacy Python-CLI (archived): planning cost of arm B", Sub: "Archived retired Python CLI summed cost_usd per run (not native Go/Rust evidence).",
 		YLabel: "USD per run", Groups: vl, Series: []Series{{"arm B cost", "#2a78d6"}}, Cells: cost,
 		Fmt: func(v float64) string { return fmt.Sprintf("$%.2f", v) }, Labels: true}))
+}
+
+func nativeEffectiveness(root string, w *writer) error {
+	all, err := loadNativeABC(root)
+	if err != nil {
+		return err
+	}
+	var studies []NativeABCSummary
+	for _, s := range all {
+		if s.Completed() {
+			studies = append(studies, s)
+		}
+	}
+	if len(studies) == 0 {
+		return nil
+	}
+	arms := []Series{
+		{"A: raw agent (terse)", "#898781"},
+		{"B: native DevCouncil loop", "#2a78d6"},
+		{"C: raw agent + elaborated prompt", "#1baf7a"},
+	}
+	letters := []string{"A", "B", "C"}
+	labels := make([]string, len(studies))
+	passCells := make([][]Cell, len(studies))
+	wallCells := make([][]Cell, len(studies))
+	costCells := make([][]Cell, len(studies))
+	for i, s := range studies {
+		labels[i] = fmt.Sprintf("%s (reps=%d)", s.Tag, s.Repeats)
+		passCells[i] = make([]Cell, 3)
+		wallCells[i] = make([]Cell, 3)
+		costCells[i] = make([]Cell, 3)
+		for j, l := range letters {
+			o, ok := s.ArmSummary[l]
+			if !ok || o.Graded == 0 {
+				passCells[i][j] = missing()
+				wallCells[i][j] = missing()
+				costCells[i][j] = missing()
+				continue
+			}
+			passCells[i][j] = single(o.PassRate)
+			if o.MeanWallS > 0 {
+				med := o.MedianWallS
+				if med <= 0 {
+					med = absent
+				}
+				wallCells[i][j] = Cell{o.MeanWallS, med, absent}
+			} else {
+				wallCells[i][j] = missing()
+			}
+			if o.MeanCostUSD > 0 {
+				costCells[i][j] = single(o.MeanCostUSD)
+			} else {
+				costCells[i][j] = missing()
+			}
+		}
+	}
+	if err := w.write("native-abc-pass-rate.svg", barChart(BarOpts{
+		Title:  "Native A/B/C effectiveness: pass rate by arm",
+		Sub:    "Shipped native Go/Rust binaries (devmap + devcouncil verify + dcverify); multi-repeat paired runs on real repositories.",
+		YLabel: "pass rate", Groups: labels, Series: arms, Cells: passCells, YMax: 1, Fmt: fmtPct, Labels: true,
+	})); err != nil {
+		return err
+	}
+	if err := w.write("native-abc-wall-time.svg", barChart(BarOpts{
+		Title:  "Native A/B/C effectiveness: wall-clock seconds by arm",
+		Sub:    "Mean wall-clock seconds per run (tick: median) across paired multi-repeat runs.",
+		YLabel: "seconds per run", Groups: labels, Series: arms, Cells: wallCells, Fmt: seconds, Labels: true,
+	})); err != nil {
+		return err
+	}
+	if err := w.write("native-abc-cost.svg", barChart(BarOpts{
+		Title:  "Native A/B/C effectiveness: mean token cost by arm",
+		Sub:    "Mean USD per run from Claude Code result events across paired multi-repeat runs.",
+		YLabel: "USD per run", Groups: labels, Series: arms, Cells: costCells,
+		Fmt: func(v float64) string { return fmt.Sprintf("$%.2f", v) }, Labels: true,
+	})); err != nil {
+		return err
+	}
+	var calLabels []string
+	var calCells [][]Cell
+	calSeries := []Series{
+		{"precision (passed)", "#2a78d6"},
+		{"recall (blocked)", "#1baf7a"},
+		{"decisive accuracy", "#6250d6"},
+		{"calibration incl. incomplete", "#eda100"},
+		{"incomplete rate", "#898781"},
+	}
+	for _, s := range studies {
+		if s.Calibration == nil || s.Calibration.TotalNonError == 0 {
+			continue
+		}
+		c := s.Calibration
+		calLabels = append(calLabels, fmt.Sprintf("%s (crashes=%d)", s.Tag, c.FatalCrashes))
+		calCells = append(calCells, []Cell{
+			single(c.Precision),
+			single(c.Recall),
+			single(c.DecisiveAccuracy),
+			single(c.CalibrationInclInc),
+			single(c.IncompleteRate),
+		})
+	}
+	if len(calLabels) == 0 {
+		return nil
+	}
+	return w.write("native-abc-verdict-calibration.svg", barChart(BarOpts{
+		Title:  "Native A/B/C effectiveness: Arm B verdict calibration",
+		Sub:    "Native devcouncil verify + dcverify trust metrics across non-error Arm B runs.",
+		YLabel: "fraction", Groups: calLabels, Series: calSeries, Cells: calCells, YMax: 1, Fmt: fmtPct, Labels: true,
+	}))
 }
 
 func localMonitor(root string, w *writer) error {

@@ -12,30 +12,92 @@ import (
 	"strings"
 )
 
-// Comparisons, x over y. The first two are the preregistered primaries and
-// share alpha 0.05 (Bonferroni: each is claimed on its 97.5% interval); P/D is
-// secondary and answers whether the plugin adds anything over the quickstart.
-// comparisons, primaries first: the agent build installed the documented
-// two ways (E: quickstart, F: with the plugin) against vanilla. Then the base
-// build's plugin install (the "before"), the improvement F/P, and the base
-// quickstart. A comparison whose arms have no data is skipped.
-var comparisons = [][2]string{{ArmE, ArmV}, {ArmF, ArmV}, {ArmP, ArmV}, {ArmF, ArmP}, {ArmD, ArmV}, {ArmE, ArmD}}
+// Comparisons, x over y.
+// Token-study comparisons (V/D/P/E/F) come first, followed by native A/B/C
+// effectiveness comparisons (B/A, B/C, C/A). A comparison whose arms have no
+// data is skipped.
+var tokenComparisons = [][2]string{{ArmE, ArmV}, {ArmF, ArmV}, {ArmP, ArmV}, {ArmF, ArmP}, {ArmD, ArmV}, {ArmE, ArmD}}
+var abcComparisons = [][2]string{{ArmB, ArmA}, {ArmB, ArmC}, {ArmC, ArmA}}
+var comparisons = append(append([][2]string{}, tokenComparisons...), abcComparisons...)
 
 const primaryAlpha = 0.05 / 2
 
+// primaryComparisons returns the two primary comparisons for the study:
+// B/A and B/C when A/B/C arms are present, otherwise E/V and F/V.
+func primaryComparisons(stats []TaskStat) [][2]string {
+	hasABC := false
+	for _, t := range stats {
+		if _, ok := t.Arms[ArmA]; ok {
+			hasABC = true
+			break
+		}
+		if _, ok := t.Arms[ArmB]; ok {
+			hasABC = true
+			break
+		}
+		if _, ok := t.Arms[ArmC]; ok {
+			hasABC = true
+			break
+		}
+	}
+	if hasABC {
+		return abcComparisons[:2]
+	}
+	return tokenComparisons[:2]
+}
+
 // ArmStat is one arm's summary on one task.
 type ArmStat struct {
-	Runs      int        `json:"runs"`   // valid, uncensored: the token and cost means
-	Graded    int        `json:"graded"` // valid, censored included: the pass rate
-	Pass      float64    `json:"pass_rate"`
-	Tokens    float64    `json:"mean_tokens"`
-	Uncached  float64    `json:"mean_uncached_tokens"`
-	Cost      float64    `json:"mean_cost_usd"`
-	Class     [4]float64 `json:"mean_class"` // input, cache read, cache write, output
-	CV        float64    `json:"cv_tokens"`
-	Exercised int        `json:"exercised"` // runs that called DevCouncil (treated arms)
-	Censored  int        `json:"censored"`
-	Invalid   int        `json:"invalid"`
+	Runs         int        `json:"runs"`   // valid, uncensored: the token and cost means
+	Graded       int        `json:"graded"` // valid, censored included: the pass rate
+	Pass         float64    `json:"pass_rate"`
+	MeanScore    float64    `json:"mean_score"`
+	Tokens       float64    `json:"mean_tokens"`
+	Uncached     float64    `json:"mean_uncached_tokens"`
+	Cost         float64    `json:"mean_cost_usd"`
+	MeanWallS    float64    `json:"mean_wall_s"`
+	MedianWallS  float64    `json:"median_wall_s"`
+	Class        [4]float64 `json:"mean_class"` // input, cache read, cache write, output
+	CV           float64    `json:"cv_tokens"`
+	Exercised    int        `json:"exercised"` // runs that called DevCouncil (treated arms)
+	Censored     int        `json:"censored"`
+	Invalid      int        `json:"invalid"`
+	FatalCrashes int        `json:"fatal_crashes"`
+}
+
+// ArmOverview summarizes one arm across all tasks in a study.
+type ArmOverview struct {
+	Runs         int     `json:"runs"`
+	Graded       int     `json:"graded"`
+	PassRate     float64 `json:"pass_rate"`
+	MeanScore    float64 `json:"mean_score"`
+	MeanWallS    float64 `json:"mean_wall_s"`
+	MedianWallS  float64 `json:"median_wall_s"`
+	MeanCostUSD  float64 `json:"mean_cost_usd"`
+	MeanTokens   float64 `json:"mean_tokens"`
+	FatalCrashes int     `json:"fatal_crashes"`
+	Invalid      int     `json:"invalid"`
+}
+
+// VerdictCalibration aggregates Arm B verifier trust metrics.
+type VerdictCalibration struct {
+	TotalNonError      int     `json:"total_non_error"`
+	Passed             int     `json:"passed"`
+	Blocked            int     `json:"blocked"`
+	Incomplete         int     `json:"incomplete"`
+	FatalCrashes       int     `json:"fatal_crashes"`
+	TruePositives      int     `json:"true_positives"`      // verdict=="passed" && grade.Pass
+	FalsePositives     int     `json:"false_positives"`     // verdict=="passed" && !grade.Pass
+	TrueNegatives      int     `json:"true_negatives"`      // verdict=="blocked" && !grade.Pass
+	FalseNegatives     int     `json:"false_negatives"`     // verdict=="blocked" && grade.Pass
+	IncompleteCautious int     `json:"incomplete_cautious"` // verdict=="incomplete" && !grade.Pass
+	IncompleteUnder    int     `json:"incomplete_under"`    // verdict=="incomplete" && grade.Pass
+	Precision          float64 `json:"precision"`           // TP / (TP + FP)
+	Recall             float64 `json:"recall"`              // TN / (TN + FN): blocked-verdict accuracy on real defects
+	DefectRecall       float64 `json:"defect_recall"`       // TN / (TN + FP): share of decisive defects caught as blocked
+	DecisiveAccuracy   float64 `json:"decisive_accuracy"`   // (TP + TN) / (TP + FP + TN + FN)
+	CalibrationInclInc float64 `json:"calibration_incl_incomplete"`
+	IncompleteRate     float64 `json:"incomplete_rate"`
 }
 
 type TaskStat struct {
@@ -72,17 +134,24 @@ type Estimate struct {
 }
 
 type Summary struct {
-	Tag       string                `json:"tag"`
-	Tasks     []TaskStat            `json:"tasks"`
-	Estimates map[string]Estimate   `json:"estimates"`
-	PassDelta map[string][5]float64 `json:"pass_rate_delta"` // est, lo95, hi95, loAdj, hiAdj
-	Exercise  map[string][2]int     `json:"exercise"`        // arm -> exercised, valid runs
-	ArmTotals map[string][3]int     `json:"arm_totals"`      // arm -> graded (valid), censored, invalid
+	Tag         string                 `json:"tag"`
+	Status      string                 `json:"status,omitempty"`
+	Repeats     int                    `json:"repeats,omitempty"`
+	Arms        []string               `json:"arms,omitempty"`
+	Tasks       []TaskStat             `json:"tasks"`
+	Estimates   map[string]Estimate    `json:"estimates"`
+	PassDelta   map[string][5]float64  `json:"pass_rate_delta"` // est, lo95, hi95, loAdj, hiAdj
+	WallDelta   map[string][5]float64  `json:"wall_s_delta,omitempty"`
+	Exercise    map[string][2]int      `json:"exercise"`   // arm -> exercised, valid runs
+	ArmTotals   map[string][3]int      `json:"arm_totals"` // arm -> graded (valid), censored, invalid
+	ArmSummary  map[string]ArmOverview `json:"arm_summary,omitempty"`
+	Calibration *VerdictCalibration    `json:"verdict_calibration,omitempty"`
 	// LeaveOneRepoOut is the primary estimate recomputed without each
 	// repository's tasks, so one repository cannot carry the headline unseen.
-	LeaveOneRepoOut map[string]Estimate `json:"leave_one_repo_out"`
-	Verdicts        map[string]string   `json:"verdicts"`
-	SpentUSD        float64             `json:"spent_usd"`
+	LeaveOneRepoOut          map[string]Estimate   `json:"leave_one_repo_out"`
+	LeaveOneRepoOutPassDelta map[string][5]float64 `json:"leave_one_repo_out_pass_delta,omitempty"`
+	Verdicts                 map[string]string     `json:"verdicts"`
+	SpentUSD                 float64               `json:"spent_usd"`
 }
 
 func jsonIndent() json.Options { return jsontext.WithIndent("  ") }
@@ -113,6 +182,7 @@ func cmdAnalyze(c *config) error {
 	s := summarizeTuned(c.tag, rows, tuned)
 	s.SpentUSD, _, _ = c.spent()
 	s.LeaveOneRepoOut = leaveOneRepoOut(s.Tasks, repoOf)
+	s.LeaveOneRepoOutPassDelta = leaveOneRepoOutPassDelta(s.Tasks, repoOf)
 	b, err := json.Marshal(s, jsonIndent())
 	if err != nil {
 		return err
@@ -135,7 +205,37 @@ func summarize(tag string, rows []Row) Summary { return summarizeTuned(tag, rows
 // saving is not claimed when the two point in opposite directions.
 func summarizeTuned(tag string, rows []Row, tuned map[string]bool) Summary {
 	stats := taskStats(rows)
-	s := Summary{Tag: tag, Tasks: stats, Estimates: map[string]Estimate{}, PassDelta: map[string][5]float64{}, Exercise: map[string][2]int{}, ArmTotals: map[string][3]int{}, Verdicts: map[string]string{}}
+	s := Summary{
+		Tag:        tag,
+		Tasks:      stats,
+		Estimates:  map[string]Estimate{},
+		PassDelta:  map[string][5]float64{},
+		WallDelta:  map[string][5]float64{},
+		Exercise:   map[string][2]int{},
+		ArmTotals:  map[string][3]int{},
+		ArmSummary: map[string]ArmOverview{},
+		Verdicts:   map[string]string{},
+	}
+	armSet := map[string]bool{}
+	maxRep := -1
+	for _, r := range rows {
+		armSet[r.Arm] = true
+		if r.Rep > maxRep {
+			maxRep = r.Rep
+		}
+	}
+	if maxRep >= 0 {
+		s.Repeats = maxRep + 1
+	}
+	for _, a := range strings.Split(ValidArms, "") {
+		if armSet[a] {
+			s.Arms = append(s.Arms, a)
+		}
+	}
+	s.ArmSummary = armOverviews(rows)
+	if cal := computeVerdictCalibration(rows); cal != nil {
+		s.Calibration = cal
+	}
 	for _, t := range stats {
 		for arm, a := range t.Arms {
 			e := s.Exercise[arm]
@@ -171,22 +271,48 @@ func summarizeTuned(tag string, rows []Row, tuned map[string]bool) Summary {
 		}
 		for _, cmp := range comparisons {
 			x, y := cmp[0], cmp[1]
+			hasAny := false
+			for _, t := range sub {
+				if t.Arms[x].Graded > 0 && t.Arms[y].Graded > 0 {
+					hasAny = true
+					break
+				}
+			}
+			if !hasAny {
+				continue
+			}
 			k := name + " " + x + "/" + y
 			has := func(t TaskStat) bool { return t.Arms[x].Runs > 0 && t.Arms[y].Runs > 0 }
 			s.Estimates[k+" tokens"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { return t.Arms[x].Tokens, t.Arms[y].Tokens, has(t) })
 			s.Estimates[k+" uncached"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { return t.Arms[x].Uncached, t.Arms[y].Uncached, has(t) })
 			s.Estimates[k+" cost"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { return t.Arms[x].Cost, t.Arms[y].Cost, has(t) })
+			s.Estimates[k+" wall_s"] = pooled(sub, func(t TaskStat) (float64, float64, bool) {
+				return t.Arms[x].MeanWallS, t.Arms[y].MeanWallS, t.Arms[x].MeanWallS > 0 && t.Arms[y].MeanWallS > 0
+			})
 			bp := func(t TaskStat) BothPass { return t.BothPass[x+"/"+y] }
 			s.Estimates[k+" tokens both-pass"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { b := bp(t); return b.MeanTokX, b.MeanTokY, b.Pairs > 0 })
 			s.Estimates[k+" cost both-pass"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { b := bp(t); return b.MeanCostX, b.MeanCostY, b.Pairs > 0 })
 			s.PassDelta[k] = passDelta(sub, x, y)
+			s.WallDelta[k] = wallDelta(sub, x, y)
 		}
 	}
 	// The preregistered verdict for each primary comparison.
-	for _, cmp := range comparisons[:2] {
+	primaries := primaryComparisons(stats)
+	for _, cmp := range primaries {
 		k := "all " + cmp[0] + "/" + cmp[1]
 		e := s.Estimates[k+" tokens both-pass"]
 		pd := s.PassDelta[k]
+		if cmp[0] == ArmB {
+			switch {
+			case pd[1] > 0:
+				s.Verdicts[k] = fmt.Sprintf("LIFT: %+.2f pass-rate delta (95%% CI [%+.2f, %+.2f])", pd[0], pd[1], pd[2])
+			case pd[2] < 0:
+				s.Verdicts[k] = fmt.Sprintf("REGRESSION: %+.2f pass-rate delta (95%% CI [%+.2f, %+.2f])", pd[0], pd[1], pd[2])
+			default:
+				s.Verdicts[k] = fmt.Sprintf("no detectable pass-rate difference (%+.2f, 95%% CI [%+.2f, %+.2f])", pd[0], pd[1], pd[2])
+			}
+			continue
+		}
 		switch {
 		case e.Tasks == 0:
 			s.Verdicts[k] = "no both-pass pairs: nothing to compare"
@@ -227,11 +353,16 @@ func taskStats(rows []Row) []TaskStat {
 		tok := map[string][]float64{}
 		unc := map[string][]float64{}
 		cost := map[string][]float64{}
+		wall := map[string][]float64{}
+		scores := map[string][]float64{}
 		cls := map[string][4][]float64{}
 		pass := map[string]float64{}
 		pair := map[int]map[string]Row{} // rep -> arm -> the last valid row
 		for _, r := range rs {
 			a := ts.Arms[r.Arm]
+			if r.Verify != nil && (r.Verify.FatalCrash || r.Verify.Verdict == "error") {
+				a.FatalCrashes++
+			}
 			if !r.Valid {
 				a.Invalid++
 				ts.Arms[r.Arm] = a
@@ -244,6 +375,14 @@ func taskStats(rows []Row) []TaskStat {
 			a.Graded++
 			if r.Grade.Pass {
 				pass[r.Arm]++
+			}
+			sc := r.Grade.Score
+			if sc == 0 && r.Grade.Pass {
+				sc = 1
+			}
+			scores[r.Arm] = append(scores[r.Arm], sc)
+			if r.WallS > 0 {
+				wall[r.Arm] = append(wall[r.Arm], r.WallS)
 			}
 			if r.Exercise == "exercised" {
 				a.Exercised++
@@ -268,6 +407,8 @@ func taskStats(rows []Row) []TaskStat {
 		for arm, a := range ts.Arms {
 			a.Runs = len(tok[arm])
 			a.Tokens, a.Uncached, a.Cost, a.CV = mean(tok[arm]), mean(unc[arm]), mean(cost[arm]), cvOf(tok[arm])
+			a.MeanWallS, a.MedianWallS = mean(wall[arm]), median(wall[arm])
+			a.MeanScore = mean(scores[arm])
 			for i := range a.Class {
 				a.Class[i] = mean(cls[arm][i])
 			}
@@ -369,6 +510,151 @@ func passDelta(ts []TaskStat, x, y string) [5]float64 {
 	return [5]float64{mean(ds), quantile(boot, 0.025), quantile(boot, 0.975), quantile(boot, primaryAlpha/2), quantile(boot, 1-primaryAlpha/2)}
 }
 
+// wallDelta is the mean over tasks of mean_wall_s(x) - mean_wall_s(y), with
+// 95% and Bonferroni intervals: [est, lo95, hi95, loAdj, hiAdj].
+func wallDelta(ts []TaskStat, x, y string) [5]float64 {
+	var ds []float64
+	for _, t := range ts {
+		if t.Arms[x].MeanWallS > 0 && t.Arms[y].MeanWallS > 0 {
+			ds = append(ds, t.Arms[x].MeanWallS-t.Arms[y].MeanWallS)
+		}
+	}
+	if len(ds) == 0 {
+		return [5]float64{}
+	}
+	boot := bootstrap(ds, 3, mean)
+	return [5]float64{mean(ds), quantile(boot, 0.025), quantile(boot, 0.975), quantile(boot, primaryAlpha/2), quantile(boot, 1-primaryAlpha/2)}
+}
+
+// computeVerdictCalibration aggregates Arm B verdict precision, recall,
+// decisive accuracy, calibration including incomplete, incomplete rate, and
+// fatal CLI crash count.
+func computeVerdictCalibration(rows []Row) *VerdictCalibration {
+	var cal VerdictCalibration
+	seen := false
+	for _, r := range rows {
+		if r.Verify == nil {
+			continue
+		}
+		seen = true
+		if r.Verify.FatalCrash || r.Verify.Verdict == "error" || !r.Valid {
+			if r.Verify.FatalCrash || r.Verify.Verdict == "error" {
+				cal.FatalCrashes++
+			}
+			continue
+		}
+		cal.TotalNonError++
+		switch r.Verify.Verdict {
+		case "passed":
+			cal.Passed++
+			if r.Grade.Pass {
+				cal.TruePositives++
+			} else {
+				cal.FalsePositives++
+			}
+		case "blocked":
+			cal.Blocked++
+			if !r.Grade.Pass {
+				cal.TrueNegatives++
+			} else {
+				cal.FalseNegatives++
+			}
+		case "incomplete":
+			cal.Incomplete++
+			if !r.Grade.Pass {
+				cal.IncompleteCautious++
+			} else {
+				cal.IncompleteUnder++
+			}
+		}
+	}
+	if !seen {
+		return nil
+	}
+	if d := cal.TruePositives + cal.FalsePositives; d > 0 {
+		cal.Precision = float64(cal.TruePositives) / float64(d)
+	}
+	if d := cal.TrueNegatives + cal.FalseNegatives; d > 0 {
+		cal.Recall = float64(cal.TrueNegatives) / float64(d)
+	}
+	if d := cal.TrueNegatives + cal.FalsePositives; d > 0 {
+		cal.DefectRecall = float64(cal.TrueNegatives) / float64(d)
+	}
+	if d := cal.TruePositives + cal.FalsePositives + cal.TrueNegatives + cal.FalseNegatives; d > 0 {
+		cal.DecisiveAccuracy = float64(cal.TruePositives+cal.TrueNegatives) / float64(d)
+	}
+	if cal.TotalNonError > 0 {
+		cal.CalibrationInclInc = float64(cal.TruePositives+cal.TrueNegatives+cal.IncompleteCautious) / float64(cal.TotalNonError)
+		cal.IncompleteRate = float64(cal.Incomplete) / float64(cal.TotalNonError)
+	}
+	return &cal
+}
+
+// armOverviews aggregates per-arm pass rate, wall time, cost, tokens, and
+// fatal crashes across all rows.
+func armOverviews(rows []Row) map[string]ArmOverview {
+	out := map[string]ArmOverview{}
+	walls := map[string][]float64{}
+	costs := map[string][]float64{}
+	toks := map[string][]float64{}
+	scores := map[string][]float64{}
+	passes := map[string]int{}
+	for _, r := range rows {
+		o := out[r.Arm]
+		if r.Verify != nil && (r.Verify.FatalCrash || r.Verify.Verdict == "error") {
+			o.FatalCrashes++
+		}
+		if !r.Valid {
+			o.Invalid++
+			out[r.Arm] = o
+			continue
+		}
+		o.Graded++
+		if r.Grade.Pass {
+			passes[r.Arm]++
+		}
+		sc := r.Grade.Score
+		if sc == 0 && r.Grade.Pass {
+			sc = 1
+		}
+		scores[r.Arm] = append(scores[r.Arm], sc)
+		if r.WallS > 0 {
+			walls[r.Arm] = append(walls[r.Arm], r.WallS)
+		}
+		if !r.Censored {
+			o.Runs++
+			costs[r.Arm] = append(costs[r.Arm], r.Metrics.CostUSD)
+			toks[r.Arm] = append(toks[r.Arm], float64(r.Metrics.TotalTokens))
+		}
+		out[r.Arm] = o
+	}
+	for arm, o := range out {
+		if o.Graded > 0 {
+			o.PassRate = float64(passes[arm]) / float64(o.Graded)
+		}
+		o.MeanScore = mean(scores[arm])
+		o.MeanWallS = mean(walls[arm])
+		o.MedianWallS = median(walls[arm])
+		o.MeanCostUSD = mean(costs[arm])
+		o.MeanTokens = mean(toks[arm])
+		out[arm] = o
+	}
+	return out
+}
+
+func median(xs []float64) float64 {
+	if len(xs) == 0 {
+		return 0
+	}
+	s := append([]float64(nil), xs...)
+	sort.Float64s(s)
+	m := len(s) / 2
+	if len(s)%2 == 0 {
+		return (s[m-1] + s[m]) / 2
+	}
+	return s[m]
+}
+
 func mean(xs []float64) float64 {
 	if len(xs) == 0 {
 		return 0
@@ -409,7 +695,7 @@ func leaveOneRepoOut(stats []TaskStat, repoOf map[string]string) map[string]Esti
 		repos[repoOf[t.Task]] = true
 	}
 	out := map[string]Estimate{}
-	for _, cmp := range comparisons[:2] {
+	for _, cmp := range primaryComparisons(stats) {
 		k := cmp[0] + "/" + cmp[1]
 		for repo := range repos {
 			var sub []TaskStat
@@ -430,6 +716,34 @@ func leaveOneRepoOut(stats []TaskStat, repoOf map[string]string) map[string]Esti
 	return out
 }
 
+// leaveOneRepoOutPassDelta recomputes the paired pass-rate delta and 95% CI
+// for each primary comparison leaving out one repository's tasks at a time.
+func leaveOneRepoOutPassDelta(stats []TaskStat, repoOf map[string]string) map[string][5]float64 {
+	repos := map[string]bool{}
+	for _, t := range stats {
+		if r := repoOf[t.Task]; r != "" {
+			repos[r] = true
+		}
+	}
+	out := map[string][5]float64{}
+	for _, cmp := range primaryComparisons(stats) {
+		k := cmp[0] + "/" + cmp[1]
+		for repo := range repos {
+			var sub []TaskStat
+			for _, t := range stats {
+				if repoOf[t.Task] != repo {
+					sub = append(sub, t)
+				}
+			}
+			if len(sub) == 0 {
+				continue
+			}
+			out[k+" without "+repo] = passDelta(sub, cmp[0], cmp[1])
+		}
+	}
+	return out
+}
+
 func report(s Summary) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Agent token study: %s\n\nSpent (ledger, all tags): $%.2f\n\n## Verdicts (preregistered primaries)\n\n", s.Tag, s.SpentUSD)
@@ -443,10 +757,29 @@ func report(s Summary) string {
 			fmt.Fprintf(&b, "- arm %s: %d / %d\n", k, e[0], e[1])
 		}
 	}
-	b.WriteString("\n## Runs per arm\n\n| arm | graded (valid) | censored (counted as fails, out of token means) | invalid (excluded) |\n|---|---|---|---|\n")
+	b.WriteString("\n## Runs per arm\n\n| arm | graded (valid) | pass rate | mean wall (s) | median wall (s) | mean cost | fatal crashes | censored | invalid |\n|---|---|---|---|---|---|---|---|---|\n")
 	for _, k := range sortedKeys(s.ArmTotals) {
 		n := s.ArmTotals[k]
-		fmt.Fprintf(&b, "| %s | %d | %d | %d |\n", k, n[0], n[1], n[2])
+		o := s.ArmSummary[k]
+		fmt.Fprintf(&b, "| %s | %d | %.2f | %.1f | %.1f | $%.3f | %d | %d | %d |\n", k, n[0], o.PassRate, o.MeanWallS, o.MedianWallS, o.MeanCostUSD, o.FatalCrashes, n[1], n[2])
+	}
+	if s.Calibration != nil {
+		c := s.Calibration
+		b.WriteString("\n## Arm B verdict calibration\n\n")
+		fmt.Fprintf(&b, "- **Non-error verdicts:** %d (passed=%d, blocked=%d, incomplete=%d)\n", c.TotalNonError, c.Passed, c.Blocked, c.Incomplete)
+		fmt.Fprintf(&b, "- **Fatal CLI crashes:** %d\n", c.FatalCrashes)
+		fmt.Fprintf(&b, "- **Precision (passed & actually passed):** %.1f%% (%d/%d)\n", 100*c.Precision, c.TruePositives, c.TruePositives+c.FalsePositives)
+		fmt.Fprintf(&b, "- **Recall (blocked & actually failed):** %.1f%% (%d/%d)\n", 100*c.Recall, c.TrueNegatives, c.TrueNegatives+c.FalseNegatives)
+		fmt.Fprintf(&b, "- **Decisive accuracy:** %.1f%%\n", 100*c.DecisiveAccuracy)
+		fmt.Fprintf(&b, "- **Calibration incl. incomplete:** %.1f%%\n", 100*c.CalibrationInclInc)
+		fmt.Fprintf(&b, "- **Incomplete rate:** %.1f%% (cautious=%d, under-credited=%d)\n", 100*c.IncompleteRate, c.IncompleteCautious, c.IncompleteUnder)
+	}
+	if len(s.LeaveOneRepoOutPassDelta) > 0 {
+		b.WriteString("\n## Leave one repository out (pass-rate delta)\n\n| comparison | delta | 95% CI | Bonferroni CI |\n|---|---|---|---|\n")
+		for _, k := range sortedKeys(s.LeaveOneRepoOutPassDelta) {
+			d := s.LeaveOneRepoOutPassDelta[k]
+			fmt.Fprintf(&b, "| %s | %+.2f | [%+.2f, %+.2f] | [%+.2f, %+.2f] |\n", k, d[0], d[1], d[2], d[3], d[4])
+		}
 	}
 	if len(s.LeaveOneRepoOut) > 0 {
 		b.WriteString("\n## Leave one repository out (primary: tokens, both-pass pairs)\n\n| estimate | tasks | ratio | 95% CI | Bonferroni CI |\n|---|---|---|---|---|\n")
@@ -465,12 +798,17 @@ func report(s Summary) string {
 		d := s.PassDelta[k]
 		fmt.Fprintf(&b, "| %s | %+.2f | [%+.2f, %+.2f] | [%+.2f, %+.2f] |\n", k, d[0], d[1], d[2], d[3], d[4])
 	}
-	b.WriteString("\n## Per task and arm\n\n| task | stratum | arm | runs | pass | mean tokens | uncached | mean cost | CV | used DC | censored | invalid | input / cache read / cache write / output |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+	b.WriteString("\n## Wall-clock difference (mean over tasks, seconds)\n\n| comparison | delta (s) | 95% CI | Bonferroni CI |\n|---|---|---|---|\n")
+	for _, k := range sortedKeys(s.WallDelta) {
+		d := s.WallDelta[k]
+		fmt.Fprintf(&b, "| %s | %+.1f | [%+.1f, %+.1f] | [%+.1f, %+.1f] |\n", k, d[0], d[1], d[2], d[3], d[4])
+	}
+	b.WriteString("\n## Per task and arm\n\n| task | stratum | arm | runs | pass | mean wall (s) | mean tokens | uncached | mean cost | CV | used DC | fatal crashes | censored | invalid | input / cache read / cache write / output |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, t := range s.Tasks {
 		for _, arm := range sortedKeys(t.Arms) {
 			a := t.Arms[arm]
-			fmt.Fprintf(&b, "| %s | %s | %s | %d | %.2f | %.0f | %.0f | $%.3f | %.2f | %d | %d | %d | %.0f / %.0f / %.0f / %.0f |\n",
-				t.Task, t.Stratum, arm, a.Runs, a.Pass, a.Tokens, a.Uncached, a.Cost, a.CV, a.Exercised, a.Censored, a.Invalid, a.Class[0], a.Class[1], a.Class[2], a.Class[3])
+			fmt.Fprintf(&b, "| %s | %s | %s | %d | %.2f | %.1f | %.0f | %.0f | $%.3f | %.2f | %d | %d | %d | %d | %.0f / %.0f / %.0f / %.0f |\n",
+				t.Task, t.Stratum, arm, a.Runs, a.Pass, a.MeanWallS, a.Tokens, a.Uncached, a.Cost, a.CV, a.Exercised, a.FatalCrashes, a.Censored, a.Invalid, a.Class[0], a.Class[1], a.Class[2], a.Class[3])
 		}
 	}
 	return b.String()

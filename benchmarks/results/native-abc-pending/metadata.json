@@ -1,0 +1,20 @@
+{
+  "tag": "native-abc-pending",
+  "status": "pending_live_run",
+  "harness": "benchmarks/agenttokens",
+  "arms": ["A", "B", "C"],
+  "arm_descriptions": {
+    "A": "Raw coding agent with terse prompt (baseline control, no DevCouncil)",
+    "B": "Native DevCouncil loop (devmap + devcouncil verify + dcverify)",
+    "C": "Raw coding agent with elaborated prompt control (no DevCouncil)"
+  },
+  "repeats": 3,
+  "interleaved_schedule": "rotated_latin_square",
+  "clean_sealed_workspaces": true,
+  "native_binaries": ["devmap", "devcouncil", "dcverify"],
+  "languages": ["go", "typescript", "rust"],
+  "cap_usd": 75.0,
+  "run_cap_usd": 4.0,
+  "arm_b_fatal_crashes": 0,
+  "note": "Pending first live LLM sweep. No simulated or fabricated scores are recorded here; the retired +0.14 Python-CLI figure (20260706T182554Z) is archived and no longer presented as native evidence."
+}

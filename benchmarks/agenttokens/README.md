@@ -1,24 +1,40 @@
-# agenttokens: does DevCouncil save an agent tokens?
+# agenttokens: native paired A/B/C effectiveness and token harness
 
-A paired A/B harness: the same headless Claude Code session, same model, prompt
-and toolchain, on the same task tree, with (arm D) and without (arm V)
-DevCouncil installed. It measures total tokens (every model, cache included) and
-dollars from Claude Code's own result event, and grades each run (hidden tests
-for edit tasks, a verified key for read-only tasks). The protocol, strata, gates
-and the rule for when a saving may be claimed are fixed in [PREREG.md](PREREG.md).
+A native Go paired benchmark harness that runs headless Claude Code sessions on
+real multi-language repositories (Go, TypeScript, Rust) with clean sealed
+workspaces, interleaved rotated Latin-square arm order, hidden-test grading,
+spend caps, and bootstrap confidence intervals.
 
-Run from this directory (the module is outside go.work, so GOWORK=off):
+It supports two paired study modes:
+- **Native A/B/C effectiveness (`-arms A,B,C -reps 3`)**: replaces the retired
+  Python `run_bench.py` harness.
+  - **Arm A:** raw agent with terse prompt (no DevCouncil binaries or MCP).
+  - **Arm B:** native `devmap` + `devcouncil verify` + `dcverify` loop (shipped
+    Go/Rust binaries only; fatal CLI crashes invalidate the run and never count
+    as a clean pass).
+  - **Arm C:** raw agent with elaborated prompt control (`elaborated_prompt`).
+  - Aggregates pass-rate lift with paired bootstrap 95% CIs (`B vs A`, `B vs C`),
+    leave-one-repo-out sensitivity checks, Arm B verdict calibration (precision,
+    recall, decisive accuracy, incomplete rate, fatal crash count), wall-clock
+    seconds, tokens, and cost.
+  - Publishable campaigns enforce `-reps >= 3`.
+- **Token study (`-arms V,D,P` / `-arms V,E,F`)**: compares vanilla Claude Code
+  (arm V) against DevMap quickstart/plugin builds (arms D/P/E/F); protocol fixed
+  in [PREREG.md](PREREG.md).
+
+Run from this directory (the module is outside `go.work`, so `GOWORK=off`):
 
 ```bash
 GOWORK=off go test ./...
 GOWORK=off go build -o ~/.local/share/dc-agent-bench/agenttokens .
 B=~/.local/share/dc-agent-bench/agenttokens
-$B prepare                              # sealed V/D trees per task, DevCouncil install, leak check
-$B validate -times 3                    # hidden tests: fail before, pass after, 3/3
-$B smoke -model claude-haiku-5-5        # wiring: V has no MCP, D has devmap connected
-$B run -tag pilot -tasks <ids> -reps 1  # pilot: per-run cost
-$B run -tag main -reps 3 -jobs 2 -cap-usd 75
-$B analyze -tag main                    # results/main/REPORT.md and summary.json
+
+# Native multi-repeat A/B/C effectiveness sweep:
+$B prepare  -arms A,B,C
+$B validate -times 3
+$B smoke    -arms A,B,C -model claude-haiku-5-5
+$B run      -tag native-abc-v1 -arms A,B,C -reps 3 -jobs 1 -cap-usd 75 -run-cap-usd 4
+$B analyze  -tag native-abc-v1   # writes summary.json and REPORT.md
 ```
 
 Work trees, snapshots, raw transcripts and the spend ledger live under
@@ -27,6 +43,6 @@ Work trees, snapshots, raw transcripts and the spend ledger live under
 the ledger, and a run that the remaining cap cannot cover at the per-run ceiling
 (`-run-cap-usd`, default $4) is refused.
 
-The tasks come from the owner's repositories at the commits pinned in
-`tasks.json`. Each edit task is a real fix, reversed in a fresh one-commit
-repository so its history cannot leak the answer.
+The tasks come from real repositories at the commits pinned in `tasks.json`
+(spanning Go, TypeScript, and Rust). Each edit task is a real fix, reversed in
+a fresh one-commit repository so its history cannot leak the answer.

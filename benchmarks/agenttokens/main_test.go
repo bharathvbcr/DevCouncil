@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -391,5 +393,251 @@ func TestRegradeAnswersAppliesTheCurrentKeyToRecordedAnswers(t *testing.T) {
 	}
 	if rows[1].Grade.Pass {
 		t.Fatalf("an invalid row keeps its grade: %+v", rows[1].Grade)
+	}
+}
+
+func TestArmABCConfigWiringAndPublishableRepsGuard(t *testing.T) {
+	c := defaultConfig()
+	c.arms = "A,B,C"
+	if got := strings.Join(c.armList(), ""); got != "ABC" {
+		t.Fatalf("armList(A,B,C) = %q, want ABC", got)
+	}
+	c.arms = "CBA"
+	if got := strings.Join(c.armList(), ""); got != "ABC" {
+		t.Fatalf("armList(CBA) = %q, want canonical ABC", got)
+	}
+	if !isRawControl(ArmA) || !isRawControl(ArmC) || isRawControl(ArmB) {
+		t.Fatalf("raw control classification wrong: A=%v B=%v C=%v", isRawControl(ArmA), isRawControl(ArmB), isRawControl(ArmC))
+	}
+	if treated(ArmA) || treated(ArmC) || !treated(ArmB) {
+		t.Fatalf("treated classification wrong: A=%v B=%v C=%v", treated(ArmA), treated(ArmB), treated(ArmC))
+	}
+	if !isNativeLoop(ArmB) || isNativeLoop(ArmA) || isNativeLoop(ArmC) {
+		t.Fatalf("native loop classification wrong")
+	}
+
+	task := Task{Prompt: "terse prompt", ElaboratedPrompt: "elaborated prompt"}
+	if got := task.PromptForArm(ArmA); got != "terse prompt" {
+		t.Fatalf("Arm A prompt = %q", got)
+	}
+	if got := task.PromptForArm(ArmB); got != "terse prompt" {
+		t.Fatalf("Arm B prompt = %q", got)
+	}
+	if got := task.PromptForArm(ArmC); got != "elaborated prompt" {
+		t.Fatalf("Arm C prompt = %q", got)
+	}
+
+	// Publishable campaign must require -reps >= 3.
+	c.tag = "native-abc-v1"
+	c.publishable = true
+	c.reps = 2
+	if err := c.validateRunConfig(); err == nil || !strings.Contains(err.Error(), "requires -reps >= 3") {
+		t.Fatalf("expected reps >= 3 refusal, got: %v", err)
+	}
+	c.reps = 3
+	if err := c.validateRunConfig(); err != nil {
+		t.Fatalf("reps=3 publishable campaign should pass: %v", err)
+	}
+	// Pilot tags may use reps=1.
+	c.tag = "pilot"
+	c.reps = 1
+	if err := c.validateRunConfig(); err != nil {
+		t.Fatalf("pilot tag with reps=1 should pass: %v", err)
+	}
+	// Schedule with ABC and 3 reps must interleave every arm across all 3 positions.
+	tasks := []Task{{ID: "t1"}, {ID: "t2"}, {ID: "t3"}}
+	us := schedule(tasks, 3, ABCArms)
+	if len(us) != 9 {
+		t.Fatalf("schedule len = %d, want 9", len(us))
+	}
+	seenOrder := map[string]bool{}
+	for _, u := range us {
+		seenOrder[u.order] = true
+	}
+	if len(seenOrder) != 3 {
+		t.Fatalf("expected 3 interleaved rotations (ABC, BCA, CAB), got %v", seenOrder)
+	}
+}
+
+func TestArmBFatalCLICrashNeverCountsAsCleanPass(t *testing.T) {
+	// Legacy OptionInfo crash signature must be classified as fatal crash.
+	vCrash := parseVerifyOutput("devcouncil verify", "", "AttributeError: 'OptionInfo' object has no attribute 'expanduser'", 1, errors.New("exit status 1"))
+	if !vCrash.FatalCrash || vCrash.Verdict != "error" {
+		t.Fatalf("expected fatal crash error, got %+v", vCrash)
+	}
+	r := Row{Arm: ArmB, Valid: true, Grade: Grade{Pass: true, Score: 1.0}}
+	classifyArmBOutcome(&r, vCrash)
+	if r.Valid || r.Grade.Pass || r.Grade.Score != 0 || r.Invalid == "" {
+		t.Fatalf("fatal crash must invalidate run and zero pass/score, got %+v", r)
+	}
+
+	// Non-zero exit without structured verdict is also a fatal crash.
+	vExit := parseVerifyOutput("dcverify", "unexpected failure", "", 2, errors.New("exit status 2"))
+	if !vExit.FatalCrash || vExit.Verdict != "error" {
+		t.Fatalf("exit=2 without verdict must be fatal crash, got %+v", vExit)
+	}
+
+	// Structured blocked verdict with exit=1 is a legitimate blocked verdict, not a crash.
+	vBlocked := parseVerifyOutput("dcverify", `{"verdict":"blocked"}`, "", 1, errors.New("exit status 1"))
+	if vBlocked.FatalCrash || vBlocked.Verdict != "blocked" {
+		t.Fatalf("structured blocked verdict misclassified: %+v", vBlocked)
+	}
+	rBlocked := Row{Arm: ArmB, Valid: true, Grade: Grade{Pass: false, Score: 0}}
+	classifyArmBOutcome(&rBlocked, vBlocked)
+	if !rBlocked.Valid || rBlocked.Verify.Verdict != "blocked" {
+		t.Fatalf("valid blocked verdict should remain valid: %+v", rBlocked)
+	}
+
+	// Clean pass verdict.
+	vPass := parseVerifyOutput("dcverify", `{"verdict":"passed"}`, "", 0, nil)
+	if vPass.FatalCrash || vPass.Verdict != "passed" {
+		t.Fatalf("clean pass misclassified: %+v", vPass)
+	}
+}
+
+func TestSummarizeABCCalibrationWallTimeAndCI(t *testing.T) {
+	mkABC := func(task, arm string, rep int, pass bool, wallS float64, tokens int64, cost float64, verdict string, fatal bool) Row {
+		score := 0.0
+		if pass {
+			score = 1.0
+		}
+		r := Row{
+			Task:    task,
+			Stratum: "edit",
+			Arm:     arm,
+			Rep:     rep,
+			Valid:   !fatal,
+			WallS:   wallS,
+			Grade:   Grade{Pass: pass, Score: score},
+			Metrics: RunMetrics{TotalTokens: tokens, CostUSD: cost},
+		}
+		if arm == ArmB {
+			r.Exercise = "exercised"
+			r.Verify = &VerifyResult{Verdict: verdict, FatalCrash: fatal}
+		}
+		return r
+	}
+
+	var rows []Row
+	tasks := []string{"dc-1", "dc-2", "gp-1", "gp-2"}
+	repoOf := map[string]string{"dc-1": "DevCouncil", "dc-2": "DevCouncil", "gp-1": "GitPulse", "gp-2": "GitPulse"}
+	for _, id := range tasks {
+		for rep := 0; rep < 3; rep++ {
+			// Arm A: passes 1/3 reps (0.333), 30s, $0.50
+			rows = append(rows, mkABC(id, ArmA, rep, rep == 0, 30, 10000, 0.50, "", false))
+			// Arm C: passes 2/3 reps (0.667), 35s, $0.60
+			rows = append(rows, mkABC(id, ArmC, rep, rep < 2, 35, 11000, 0.60, "", false))
+			// Arm B: passes 3/3 reps on dc-1/dc-2/gp-1; on gp-2 rep 2 fails & is blocked; rep 1 on gp-2 is incomplete
+			bPass := !(id == "gp-2" && rep == 2)
+			verdict := "passed"
+			if id == "gp-2" && rep == 2 {
+				verdict = "blocked"
+			} else if id == "gp-2" && rep == 1 {
+				verdict = "incomplete"
+			}
+			rows = append(rows, mkABC(id, ArmB, rep, bPass, 45, 12000, 0.75, verdict, false))
+		}
+	}
+
+	s := summarize("native-abc-test", rows)
+	s.LeaveOneRepoOut = leaveOneRepoOut(s.Tasks, repoOf)
+	s.LeaveOneRepoOutPassDelta = leaveOneRepoOutPassDelta(s.Tasks, repoOf)
+
+	if s.Repeats != 3 {
+		t.Fatalf("Repeats = %d, want 3", s.Repeats)
+	}
+	if strings.Join(s.Arms, "") != "ABC" {
+		t.Fatalf("Arms = %v, want [A B C]", s.Arms)
+	}
+
+	// Pass-rate delta B vs A: B mean = 11/12 (0.9167), A mean = 4/12 (0.3333), delta = +0.5833
+	ba := s.PassDelta["all B/A"]
+	if math.Abs(ba[0]-(11.0/12.0-4.0/12.0)) > 1e-6 {
+		t.Fatalf("all B/A pass delta = %+v, want ~+0.583", ba)
+	}
+	if ba[1] <= 0 || ba[2] < ba[1] {
+		t.Fatalf("all B/A 95%% CI should be strictly positive: %+v", ba)
+	}
+	// B vs C: B mean = 11/12, C mean = 8/12, delta = +0.25
+	bc := s.PassDelta["all B/C"]
+	if math.Abs(bc[0]-(11.0/12.0-8.0/12.0)) > 1e-6 {
+		t.Fatalf("all B/C pass delta = %+v, want ~+0.25", bc)
+	}
+
+	// Wall-time aggregation: Arm A = 30s, Arm B = 45s -> delta = +15s, ratio = 1.5
+	if math.Abs(s.ArmSummary[ArmA].MeanWallS-30) > 1e-9 || math.Abs(s.ArmSummary[ArmB].MeanWallS-45) > 1e-9 {
+		t.Fatalf("wall time summary: A=%+v B=%+v", s.ArmSummary[ArmA], s.ArmSummary[ArmB])
+	}
+	wd := s.WallDelta["all B/A"]
+	if math.Abs(wd[0]-15) > 1e-9 {
+		t.Fatalf("all B/A wall delta = %+v, want +15", wd)
+	}
+	wr := s.Estimates["all B/A wall_s"]
+	if math.Abs(wr.Ratio-1.5) > 1e-6 {
+		t.Fatalf("all B/A wall ratio = %+v, want 1.5", wr)
+	}
+
+	// Verdict calibration: 12 non-error runs: 10 TP (passed & pass), 0 FP, 1 TN (blocked & fail), 0 FN, 1 incomplete-under
+	if s.Calibration == nil {
+		t.Fatal("expected non-nil verdict calibration")
+	}
+	c := s.Calibration
+	if c.FatalCrashes != 0 || c.TotalNonError != 12 || c.TruePositives != 10 || c.TrueNegatives != 1 || c.IncompleteUnder != 1 {
+		t.Fatalf("calibration counts unexpected: %+v", c)
+	}
+	if math.Abs(c.Precision-1.0) > 1e-9 || math.Abs(c.Recall-1.0) > 1e-9 || math.Abs(c.DecisiveAccuracy-1.0) > 1e-9 {
+		t.Fatalf("calibration precision/recall/acc unexpected: %+v", c)
+	}
+	if math.Abs(c.IncompleteRate-1.0/12.0) > 1e-9 {
+		t.Fatalf("incomplete rate = %v, want 1/12", c.IncompleteRate)
+	}
+
+	// Leave-one-repo-out sensitivity checks must cover both B/A and B/C for both repos.
+	for _, k := range []string{"B/A without DevCouncil", "B/A without GitPulse", "B/C without DevCouncil", "B/C without GitPulse"} {
+		if _, ok := s.LeaveOneRepoOutPassDelta[k]; !ok {
+			t.Fatalf("missing leave-one-repo-out pass delta key %q (have %v)", k, sortedKeys(s.LeaveOneRepoOutPassDelta))
+		}
+	}
+
+	// Report must include verdict calibration and wall-clock sections.
+	md := report(s)
+	for _, want := range []string{"Arm B verdict calibration", "Wall-clock difference", "Leave one repository out (pass-rate delta)", "Fatal CLI crashes:** 0"} {
+		if !strings.Contains(md, want) {
+			t.Errorf("report missing %q", want)
+		}
+	}
+}
+
+func TestTasksJSONCoversGoTypeScriptRustAndArmCPrompts(t *testing.T) {
+	b, err := os.ReadFile("tasks.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Pins  map[string]string `json:"pins"`
+		Tasks []Task            `json:"tasks"`
+	}
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatal(err)
+	}
+	editLangs := map[string]int{}
+	for _, task := range doc.Tasks {
+		if task.Dropped != "" {
+			continue
+		}
+		if task.Language == "" {
+			t.Errorf("task %s missing language", task.ID)
+		}
+		if strings.TrimSpace(task.ElaboratedPrompt) == "" {
+			t.Errorf("task %s missing elaborated_prompt for Arm C", task.ID)
+		}
+		if task.Kind == "edit" {
+			editLangs[task.Language]++
+		}
+	}
+	for _, lang := range []string{"go", "typescript", "rust"} {
+		if editLangs[lang] == 0 {
+			t.Errorf("tasks.json must have at least one live %s edit task (got %v)", lang, editLangs)
+		}
 	}
 }
