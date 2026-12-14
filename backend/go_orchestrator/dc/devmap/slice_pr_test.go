@@ -109,7 +109,7 @@ func writeFakeSliceDevmap(t *testing.T, scriptBody string) string {
 
 func TestClientSlicePRRejectsHeadMismatchCapabilityAndGenerationDrift(t *testing.T) {
 	statusJSON := func(gen int, capSlice bool) string {
-		return fmt.Sprintf(`{"db_path":"/tmp/devmap.sqlite","generation_id":%d,"host_contract_version":1,"schema_relation":"current","reader_ready":true,"query_ready":true,"capabilities":{"slice_pr":%t}}`, gen, capSlice)
+		return fmt.Sprintf(`{"db_path":"/tmp/devmap.sqlite","generation_id":%d,"host_contract_version":2,"schema_relation":"current","reader_ready":true,"query_ready":true,"capabilities":{"slice_pr":%t}}`, gen, capSlice)
 	}
 	validSlice := sliceDoc(sliceTestHead, 8000, 40, 2, 2, 0, false)
 

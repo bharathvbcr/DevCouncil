@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -27,7 +28,11 @@ func diffPaths(d devcouncil.DiffResult) []string {
 var starPlan = []dc.PlannedFile{{Path: "*", AllowedChange: dc.ChangeModify}}
 
 // Pinned: names that look like pathspec magic or git options are one file each,
-// never an option and never a second pathspec, in both modes.
+// never an option and never a second pathspec, in both modes. A name with a
+// colon in a component is hard-denied since PR #163 (on Windows it spells an
+// NTFS Alternate Data Stream), so "*" does not cover the three magic-looking
+// names: they are left out, and must still never act as magic (":!src" and
+// ":(exclude)src/a.py" must not exclude src/a.py).
 func TestGetDiffTaskScopedMagicAndOptionNames(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("these names are not valid on Windows")
@@ -47,6 +52,12 @@ func TestGetDiffTaskScopedMagicAndOptionNames(t *testing.T) {
 		got[p] = true
 	}
 	for _, n := range append([]string{"src/a.py"}, names...) {
+		if strings.ContainsRune(n, ':') {
+			if got[n] {
+				t.Errorf("no-paths mode listed hard-denied colon name %q: %v", n, diffPaths(whole))
+			}
+			continue
+		}
 		if !got[n] {
 			t.Errorf("no-paths mode lost %q: %v", n, diffPaths(whole))
 		}
@@ -56,6 +67,12 @@ func TestGetDiffTaskScopedMagicAndOptionNames(t *testing.T) {
 	}
 	for _, n := range names {
 		one := mustDiff(t, getDiff(t, root, taskDiffArgs(false, starPlan, n)))
+		if strings.ContainsRune(n, ':') {
+			if !one.OK || len(one.Files) != 0 {
+				t.Errorf("explicit hard-denied %q: ok=%v files=%v err=%q", n, one.OK, diffPaths(one), one.Error)
+			}
+			continue
+		}
 		if !one.OK || len(one.Files) != 1 || one.Files[0].Path != n {
 			t.Errorf("explicit %q: ok=%v files=%v err=%q", n, one.OK, diffPaths(one), one.Error)
 		}
