@@ -32,6 +32,11 @@ var cmdUnmodelledInvocations = []string{
 	"nohup cmd /C 'echo hi'",
 	"find . -exec cmd /C 'echo hi' ';'",
 	"echo x | xargs cmd /C",
+	"echo x | xargs xargs xargs xargs xargs xargs xargs xargs xargs cmd /C 'echo hi'",
+	"conhost.exe. cmd /C 'echo hi'",
+	`'conhost.exe::$DATA' cmd /C 'echo hi'`,
+	`C:\Windows\System32\conhost.exe. cmd /C 'echo hi'`,
+	"env.exe. cmd /C 'echo hi'",
 }
 
 func TestCmdModelOwnsEveryInvocationOfCmd(t *testing.T) {
@@ -104,5 +109,33 @@ func TestCmdStringRefusesWindowsWriters(t *testing.T) {
 		if d.Action != Deny || d.Severity != Hard || !IsUnreadableRule(d.Rule) {
 			t.Errorf("%q = %s/%s/%s (%s); want a hard refusal", command, d.Action, d.Rule, d.Severity, d.Reason)
 		}
+	}
+}
+
+// Nested PowerShell invocations inside cmd /C can carry encoded or arbitrary
+// scripts that the gate does not model, so they are refused hard with
+// RuleCommandReparse and marked opaque for RedirectWrites.
+func TestCmdStringRefusesNestedPowerShell(t *testing.T) {
+	gate := CommandGate{HardRules: true, Root: t.TempDir()}
+	task := &dc.Task{ID: "TASK-CMD", AllowedCommands: []string{"*", "pwsh *", "powershell *", "echo *"}}
+	for _, command := range []string{
+		"cmd /C 'pwsh -e ZQBjAGgAbwAgAGgAaQA'",
+		"cmd /C 'powershell -enc ZQBjAGgAbwAgAGgAaQA'",
+		"cmd /C 'pwsh.exe -c echo'",
+		"cmd /C 'powershell.exe -Command echo'",
+		"cmd /C 'echo hi & pwsh -e ZQBjAGgAbwAgAGgAaQA'",
+		"cmd /C 'PWSH -e ZQBjAGgAbwAgAGgAaQA'",
+	} {
+		d := gate.EvaluateCommand(command, task)
+		if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandReparse {
+			t.Errorf("%q = %s/%s/%s (%s); want hard %s", command, d.Action, d.Rule, d.Severity, d.Reason, RuleCommandReparse)
+		}
+		if set, err := RedirectWrites(command); err != nil || !set.Opaque {
+			t.Errorf("%q: %+v, %v; want its writes opaque", command, set, err)
+		}
+	}
+	// Non-cmd uses of pwsh keep their current behavior (not claimed by the cmd model).
+	if set, err := RedirectWrites("pwsh -v"); err != nil || set.Opaque {
+		t.Errorf("non-cmd pwsh: %+v, %v; want not opaque", set, err)
 	}
 }
