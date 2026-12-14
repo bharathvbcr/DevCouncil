@@ -13,7 +13,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::Result;
 use devmap_extract::languages::{liveness_unit_for_language, LivenessUnit};
@@ -167,18 +166,41 @@ fn validate_rev(rev: &str, label: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
+/// Bounds for every git read here. A diff-check runs inside the PR gate, so a
+/// git that hangs or floods must fail the check rather than the gate.
+const GIT_BOUNDS: devmap_extract::subprocess::Bounds = devmap_extract::subprocess::Bounds {
+    deadline: std::time::Duration::from_secs(30),
+    stdout_cap: 64 * 1024 * 1024,
+    stderr_cap: 64 * 1024,
+};
+
+/// Run git in `root` through the kernel's bounded runner (deadline, output
+/// caps, no prompts), with `stdout_cap` as the stdout bound.
+fn run_git(
+    root: &Path,
+    args: &[&str],
+    stdout_cap: usize,
+) -> Result<devmap_extract::subprocess::Captured> {
+    let mut command = devmap_extract::subprocess::git(root, args.iter().copied())
+        .map_err(|e| anyhow::anyhow!("git {args:?} in {}: {e}", root.display()))?;
+    devmap_extract::subprocess::run_bounded(
+        &mut command,
+        devmap_extract::subprocess::Bounds {
+            stdout_cap,
+            ..GIT_BOUNDS
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("git {args:?} in {}: {e}", root.display()))
+}
+
 fn git_rev_parse(root: &Path, rev: &str) -> Result<String> {
     let rev = validate_rev(rev, "git")?;
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{rev}^{{commit}}"),
-        ])
-        .output()?;
+    let verify = format!("{rev}^{{commit}}");
+    let out = run_git(
+        root,
+        &["rev-parse", "--verify", "--quiet", &verify],
+        GIT_BOUNDS.stdout_cap,
+    )?;
     if !out.status.success() {
         anyhow::bail!(
             "git rev-parse {rev} failed: {}",
@@ -190,22 +212,22 @@ fn git_rev_parse(root: &Path, rev: &str) -> Result<String> {
 
 fn git_changed_files(root: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<ChangedEntry>> {
     let range = format!("{base_sha}..{head_sha}");
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "diff",
-            "--name-status",
-            "--find-renames",
-            "-z",
-            &range,
-            "--",
-        ])
-        .output()?;
+    let out = run_git(
+        root,
+        &["diff", "--name-status", "--find-renames", "-z", &range, "--"],
+        GIT_BOUNDS.stdout_cap,
+    )?;
     if !out.status.success() {
         anyhow::bail!(
             "git diff {range} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    if out.stdout_truncated {
+        anyhow::bail!(
+            "git diff {range} produced more than {} bytes; the changed-file list would be \
+             incomplete",
+            GIT_BOUNDS.stdout_cap
         );
     }
     let tokens: Vec<&[u8]> = out
@@ -283,11 +305,7 @@ enum BlobRead {
 
 fn git_read_blob(root: &Path, rev: &str, rel_path: &str) -> BlobRead {
     let spec = format!("{rev}:{rel_path}");
-    let size_out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["cat-file", "-s", &spec])
-        .output();
+    let size_out = run_git(root, &["cat-file", "-s", &spec], GIT_BOUNDS.stdout_cap);
     match size_out {
         Ok(out) if out.status.success() => {
             if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
@@ -302,14 +320,15 @@ fn git_read_blob(root: &Path, rev: &str, rel_path: &str) -> BlobRead {
         Err(err) => return BlobRead::Unreadable(err.to_string()),
     }
 
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["cat-file", "-p", &spec])
-        .output();
+    // One byte past the source ceiling is enough to know the blob is over it.
+    let blob_cap = usize::try_from(devmap_extract::MAX_SOURCE_BYTES)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1);
+    let out = run_git(root, &["cat-file", "-p", &spec], blob_cap);
     match out {
         Ok(out) if out.status.success() => {
-            if out.stdout.len() as u64 > devmap_extract::MAX_SOURCE_BYTES {
+            if out.stdout_truncated || out.stdout.len() as u64 > devmap_extract::MAX_SOURCE_BYTES
+            {
                 return BlobRead::TooLarge {
                     bytes: out.stdout.len() as u64,
                 };
@@ -893,7 +912,12 @@ fn run_route_shape_checks(
     Ok(())
 }
 
-#[cfg(all(test, feature = "parse"))]
+// Split rather than `#[cfg(all(test, feature = "parse"))]`: the kernel's
+// runner audit (`every_child_process_in_the_kernel_goes_through_the_runner`)
+// recognises a test module by its `#[cfg(test)]` line, and these tests spawn
+// git for their fixtures, which is legitimate.
+#[cfg(test)]
+#[cfg(feature = "parse")]
 mod tests {
     use super::*;
     use std::fs;

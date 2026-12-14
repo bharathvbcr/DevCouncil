@@ -6146,22 +6146,11 @@ enum ConflictDeltaKind {
     Deleted,
 }
 
+/// Through the kernel's bounded runner, like every other git read here: a
+/// deadline, output caps, and an `Err` for every failure, so a git that could
+/// not answer never reads as an empty delta.
 fn run_git_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let output = std::process::Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .with_context(|| format!("failed to spawn git {args:?} in {}", dir.display()))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!(
-            "git {:?} failed (status {}): {}",
-            args,
-            output.status,
-            stderr.trim()
-        );
-    }
-    Ok(output.stdout)
+    run_git_checked(dir, args)
 }
 
 fn parse_nul_name_status(stdout: &[u8]) -> Vec<(String, ConflictDeltaKind)> {
