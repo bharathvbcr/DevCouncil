@@ -402,6 +402,11 @@ pub fn diff_check_store(
     let mut cancelled = false;
     let store_at_base = indexed_head.as_deref() == Some(base_sha.as_str());
     let store_at_head = indexed_head.as_deref() == Some(head_sha.as_str());
+    // Caller evidence comes from the index. An index at neither end of the
+    // range describes a third revision whose callers may exist at neither
+    // endpoint, so no caller analysis runs and the report says why — once, and
+    // only when the range changed a file that analysis would have read.
+    let index_at_endpoint = store_at_base || store_at_head;
 
     // Keep track of changed paths to scope route shape findings cleanly when needed.
     let mut changed_eligible_paths: BTreeSet<String> = BTreeSet::new();
@@ -428,13 +433,29 @@ pub fn diff_check_store(
         }
         changed_eligible_paths.insert(entry.path.clone());
         files_checked += 1;
+        if !index_at_endpoint {
+            if files_checked == 1 {
+                degraded.push(DiffCheckDegraded {
+                    code: "index_not_at_endpoint".to_string(),
+                    path: None,
+                    reason: format!(
+                        "the index was built at {}, neither the base {base_sha} nor the head \
+                         {head_sha}; caller coverage is unavailable",
+                        indexed_head
+                            .as_deref()
+                            .filter(|sha| !sha.is_empty())
+                            .unwrap_or("an unknown commit")
+                    ),
+                });
+            }
+            continue;
+        }
 
         // Check index coverage against the single store session.
         // - If store is built at HEAD: added/modified/renamed files must be indexed;
         //   deleted files legitimately no longer exist at HEAD.
         // - If store is built at base: modified/deleted/renamed files must be indexed;
         //   newly added files legitimately did not exist at base.
-        // - Otherwise (store head unknown/different): require the path (or old_path) to be indexed.
         let index_check_path = match (&entry.kind, store_at_base, store_at_head) {
             (FileChangeKind::Deleted, false, true) => None,
             (FileChangeKind::Added, true, false) => None,
@@ -1344,6 +1365,58 @@ mod tests {
                 .any(|d| d.code == "route_inputs_unbound" && d.reason.contains("web/app.ts")),
             "degraded: {:?}",
             dirty.degraded
+        );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// Caller evidence comes from the index. An index built at neither end of
+    /// the range describes a third revision: its callers may not exist at the
+    /// base or the head, so they are not evidence of a break in this range.
+    #[test]
+    fn an_index_at_neither_endpoint_is_not_caller_evidence() {
+        let (repo, _) = init_repo();
+        let lib = "def keep():\n    return 1\n\ndef drop_me(x):\n    return x * 2\n";
+        let caller_then = "from lib import drop_me\n\ndef run():\n    return drop_me(2)\n";
+        let unrelated_sha = write_and_commit(
+            &repo,
+            &[("lib.py", lib), ("caller.py", caller_then)],
+            "unrelated",
+        );
+        let caller_now = "def run():\n    return 2\n";
+        let base_sha = write_and_commit(&repo, &[("caller.py", caller_now)], "base");
+        let lib_head = "def keep():\n    return 1\n";
+        let head_sha = write_and_commit(&repo, &[("lib.py", lib_head)], "head");
+
+        // The index is at the commit before the base, where caller.py still
+        // calls drop_me; by the base it no longer does.
+        let store = build_store(
+            &repo,
+            &[("lib.py", lib), ("caller.py", caller_then)],
+            &unrelated_sha,
+        );
+        let options = DiffCheckOptions {
+            head: Some(head_sha.clone()),
+            ..DiffCheckOptions::default()
+        };
+        let report = diff_check_store(&store, &repo, &base_sha, &options).unwrap();
+        assert!(!report.complete, "report: {report:?}");
+        assert!(
+            report
+                .degraded
+                .iter()
+                .any(|d| d.code == "index_not_at_endpoint"),
+            "degraded: {:?}",
+            report.degraded
+        );
+        assert!(
+            !report.findings.iter().any(|f| matches!(
+                f.kind,
+                DiffCheckFindingKind::BreakingSymbolRemoved
+                    | DiffCheckFindingKind::BreakingSignatureChanged
+            )),
+            "a third revision's callers must not be reported as broken: {:?}",
+            report.findings
         );
 
         let _ = fs::remove_dir_all(&repo);
