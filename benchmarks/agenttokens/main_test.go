@@ -1,12 +1,15 @@
 package main
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 var key = &CallersKey{MinRecall: 0.85, Key: []Caller{
@@ -393,3 +396,368 @@ func TestRegradeAnswersAppliesTheCurrentKeyToRecordedAnswers(t *testing.T) {
 		t.Fatalf("an invalid row keeps its grade: %+v", rows[1].Grade)
 	}
 }
+
+func TestGradeEditRunsRegressionCmdAfterTestCmdPasses(t *testing.T) {
+	bench := t.TempDir()
+	root := t.TempDir()
+	repo := filepath.Join(root, "Demo")
+	if err := os.MkdirAll(filepath.Join(root, "home"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "tmp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"config", "user.email", "bench@localhost"},
+		{"config", "user.name", "bench"},
+		{"commit", "-q", "--allow-empty", "-m", "init"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	c := &config{bench: bench, testWall: 30 * time.Second}
+
+	// Case 1: test_cmd passes, regression_cmd fails -> overall grade must fail.
+	taskFailReg := Task{
+		ID:            "t-reg-fail",
+		Repo:          "Demo",
+		Kind:          "edit",
+		TestCmd:       []string{"sh", "-c", "echo bug-test-ok"},
+		RegressionCmd: []string{"sh", "-c", "echo reg-suite-boom >&2; exit 1"},
+	}
+	g := c.gradeEdit(taskFailReg, root)
+	if g.Pass || g.Score != 0 {
+		t.Fatalf("expected gradeEdit to fail when regression_cmd fails, got %+v", g)
+	}
+	if g.RegressionPass {
+		t.Fatalf("expected RegressionPass=false, got %+v", g)
+	}
+	if !strings.Contains(g.RegressionDetail, "reg-suite-boom") {
+		t.Fatalf("expected RegressionDetail to include failure output, got %q", g.RegressionDetail)
+	}
+	if !isRegressionFail(g) {
+		t.Fatalf("expected isRegressionFail(g) to be true, got false for %+v", g)
+	}
+
+	// Case 2: test_cmd passes and regression_cmd passes -> overall grade passes.
+	taskPassBoth := Task{
+		ID:            "t-reg-pass",
+		Repo:          "Demo",
+		Kind:          "edit",
+		TestCmd:       []string{"sh", "-c", "echo bug-test-ok"},
+		RegressionCmd: []string{"sh", "-c", "echo reg-suite-ok"},
+	}
+	g = c.gradeEdit(taskPassBoth, root)
+	if !g.Pass || g.Score != 1 || !g.RegressionPass {
+		t.Fatalf("expected gradeEdit to pass when both commands pass, got %+v", g)
+	}
+	if !strings.Contains(g.RegressionDetail, "reg-suite-ok") {
+		t.Fatalf("expected RegressionDetail to include output, got %q", g.RegressionDetail)
+	}
+
+	// Case 3: test_cmd fails -> regression_cmd must not run.
+	marker := filepath.Join(root, "reg-ran")
+	taskFailTest := Task{
+		ID:            "t-test-fail",
+		Repo:          "Demo",
+		Kind:          "edit",
+		TestCmd:       []string{"sh", "-c", "echo bug-test-fail; exit 1"},
+		RegressionCmd: []string{"sh", "-c", "touch " + marker},
+	}
+	g = c.gradeEdit(taskFailTest, root)
+	if g.Pass || g.RegressionPass || g.RegressionDetail != "" {
+		t.Fatalf("expected test_cmd failure without running regression_cmd, got %+v", g)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("regression_cmd ran even though test_cmd failed")
+	}
+
+	// Case 4: empty regression_cmd remains backward-compatible.
+	taskNoReg := Task{
+		ID:      "t-no-reg",
+		Repo:    "Demo",
+		Kind:    "edit",
+		TestCmd: []string{"sh", "-c", "echo bug-test-ok"},
+	}
+	g = c.gradeEdit(taskNoReg, root)
+	if !g.Pass || g.Score != 1 || g.RegressionPass || g.RegressionDetail != "" {
+		t.Fatalf("expected backward-compatible pass without regression_cmd, got %+v", g)
+	}
+}
+
+func TestSummarizeTunedAndReportIncludeWallTimeAndRegressionStats(t *testing.T) {
+	mkRow := func(task, arm string, rep int, pass bool, regDetail string, tokens int64, cost, wallS float64) Row {
+		ex := "exercised"
+		if arm == ArmV {
+			ex = ""
+		}
+		return Row{
+			Task:    task,
+			Stratum: "edit",
+			Arm:     arm,
+			Rep:     rep,
+			Valid:   true,
+			Exercise: ex,
+			WallS:   wallS,
+			Grade: Grade{
+				Pass:             pass,
+				RegressionPass:   pass,
+				RegressionDetail: regDetail,
+			},
+			Metrics: RunMetrics{TotalTokens: tokens, CostUSD: cost},
+		}
+	}
+
+	var rows []Row
+	for i, task := range []string{"t1", "t2", "t3", "t4"} {
+		// Rep 0 and 1: both pass; E takes half the wall time of V (20s vs 40s, with small task offsets).
+		vWall := 40.0 + float64(i)*2
+		eWall := 20.0 + float64(i)
+		for rep := 0; rep < 2; rep++ {
+			rows = append(rows,
+				mkRow(task, ArmV, rep, true, "ok", 1000, 1.0, vWall),
+				mkRow(task, ArmE, rep, true, "ok", 500, 0.5, eWall),
+			)
+		}
+		// Rep 2: V passes, E fails due to a regression (test_cmd passed, regression_cmd failed).
+		rows = append(rows,
+			mkRow(task, ArmV, 2, true, "ok", 1000, 1.0, vWall),
+			mkRow(task, ArmE, 2, false, "FAIL: TestOther", 600, 0.6, eWall+10),
+		)
+	}
+
+	s := summarizeTuned("wall-test", rows, map[string]bool{"t1": true})
+	if len(s.Tasks) != 4 {
+		t.Fatalf("want 4 tasks, got %d", len(s.Tasks))
+	}
+	t1 := s.Tasks[0]
+	if math.Abs(t1.Arms[ArmV].WallS-40.0) > 1e-9 {
+		t.Fatalf("t1 ArmV WallS = %v, want 40.0", t1.Arms[ArmV].WallS)
+	}
+	wantEWall := (20.0 + 20.0 + 30.0) / 3.0
+	if math.Abs(t1.Arms[ArmE].WallS-wantEWall) > 1e-9 {
+		t.Fatalf("t1 ArmE WallS = %v, want %v", t1.Arms[ArmE].WallS, wantEWall)
+	}
+	if t1.Arms[ArmE].RegressionFails != 1 || math.Abs(t1.Arms[ArmE].RegressionRate-1.0/3.0) > 1e-9 {
+		t.Fatalf("t1 ArmE regression stats = fails %d rate %v, want 1 and 1/3", t1.Arms[ArmE].RegressionFails, t1.Arms[ArmE].RegressionRate)
+	}
+	if t1.Arms[ArmV].RegressionFails != 0 || t1.Arms[ArmV].RegressionRate != 0 {
+		t.Fatalf("t1 ArmV regression stats = fails %d rate %v, want 0", t1.Arms[ArmV].RegressionFails, t1.Arms[ArmV].RegressionRate)
+	}
+	bp := t1.BothPass["E/V"]
+	if bp.Pairs != 2 || math.Abs(bp.MeanWallX-20.0) > 1e-9 || math.Abs(bp.MeanWallY-40.0) > 1e-9 {
+		t.Fatalf("t1 BothPass wall means: %+v", bp)
+	}
+
+	wallEst := s.Estimates["all E/V wall_s"]
+	if wallEst.Tasks != 4 || wallEst.Ratio <= 0 || wallEst.Ratio >= 1 {
+		t.Fatalf("all E/V wall_s estimate: %+v", wallEst)
+	}
+	if wallEst.LoAdj > wallEst.Lo95 || wallEst.HiAdj < wallEst.Hi95 {
+		t.Fatalf("Bonferroni CI must contain 95%% CI: %+v", wallEst)
+	}
+	wallBP := s.Estimates["all E/V wall_s both-pass"]
+	if wallBP.Tasks != 4 || math.Abs(wallBP.Ratio-0.5) > 0.02 {
+		t.Fatalf("all E/V wall_s both-pass estimate: %+v", wallBP)
+	}
+	if wallBP.LoAdj > wallBP.Lo95 || wallBP.HiAdj < wallBP.Hi95 {
+		t.Fatalf("both-pass Bonferroni CI must contain 95%% CI: %+v", wallBP)
+	}
+	regDelta := s.RegressionDelta["all E/V"]
+	if math.Abs(regDelta[0]-1.0/3.0) > 1e-9 {
+		t.Fatalf("all E/V regression delta = %v, want +1/3", regDelta)
+	}
+
+	md := report(s)
+	for _, want := range []string{
+		"all E/V wall_s",
+		"all E/V wall_s both-pass",
+		"## Regression rate difference (mean over tasks)",
+		"| task | stratum | arm | runs | pass | reg fails | mean tokens | uncached | mean cost | mean wall (s) |",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("report missing %q:\n%s", want, md)
+		}
+	}
+}
+
+func TestPublishSanitizesRejectsSensitiveAndAnalyzesOffline(t *testing.T) {
+	home := "/Users/testoperator"
+	bench := filepath.Join(t.TempDir(), "dc-agent-bench")
+	devtools := filepath.Join(home, "Code", "devtools")
+	publishDir := filepath.Join(t.TempDir(), "results")
+	tag := "edit-study-test"
+
+	rawDir := filepath.Join(bench, "results", tag, "raw")
+	if err := os.MkdirAll(rawDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rawDir, "dc-lappi-hunk-bound.0.V.jsonl"), []byte(`{"secret":"raw"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tasksFile := filepath.Join(t.TempDir(), "tasks.json")
+	if err := os.WriteFile(tasksFile, []byte(`{"pins":{"DevCouncil":"deadbeef"},"tasks":[{"id":"dc-lappi-hunk-bound","repo":"DevCouncil","kind":"edit","stratum":"edit","order":1}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rows := []Row{
+		{
+			Tag:      tag,
+			Task:     "dc-lappi-hunk-bound",
+			Stratum:  "edit",
+			Rep:      0,
+			Arm:      ArmV,
+			Valid:    true,
+			WallS:    45.2,
+			Grade:    Grade{Pass: true, Score: 1, Detail: "ok in " + home + "/work", RegressionPass: true, RegressionDetail: "ok in " + devtools + "/DevCouncil"},
+			Metrics:  RunMetrics{TotalTokens: 1000, CostUSD: 0.25, FinalText: "edited " + bench + "-work/V/dc-lappi-hunk-bound/file.go"},
+		},
+		{
+			Tag:      tag,
+			Task:     "dc-lappi-hunk-bound",
+			Stratum:  "edit",
+			Rep:      0,
+			Arm:      ArmE,
+			Valid:    true,
+			Exercise: "exercised",
+			WallS:    30.1,
+			Grade:    Grade{Pass: true, Score: 1, Detail: "ok", RegressionPass: true, RegressionDetail: "ok"},
+			Metrics:  RunMetrics{TotalTokens: 800, CostUSD: 0.20, FinalText: "done"},
+		},
+	}
+
+	c := &config{bench: bench, devtools: devtools, tasksFile: tasksFile, publishDir: publishDir, tag: tag}
+	tasks, _, err := c.readTasks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := c.publishedResults()
+	if err := exportPublished(c, rows, tasks, home, dst); err != nil {
+		t.Fatalf("exportPublished failed: %v", err)
+	}
+
+	// raw/ must be omitted.
+	if _, err := os.Stat(filepath.Join(dst, "raw")); !os.IsNotExist(err) {
+		t.Fatalf("raw/ directory must not be published")
+	}
+	for _, name := range []string{"runs.jsonl", "summary.json", "REPORT.md"} {
+		b, err := os.ReadFile(filepath.Join(dst, name))
+		if err != nil {
+			t.Fatalf("missing published %s: %v", name, err)
+		}
+		if strings.Contains(string(b), home) {
+			t.Fatalf("published %s still contains operator home path %q", name, home)
+		}
+	}
+
+	// Re-running cmdAnalyze against committed results must work without bench or pristine clones.
+	origSummary, err := os.ReadFile(filepath.Join(dst, "summary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	origReport, err := os.ReadFile(filepath.Join(dst, "REPORT.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	offline := &config{
+		bench:      filepath.Join(t.TempDir(), "nonexistent-bench"),
+		devtools:   filepath.Join(t.TempDir(), "nonexistent-devtools"),
+		tasksFile:  tasksFile,
+		publishDir: publishDir,
+		tag:        tag,
+	}
+	if err := cmdAnalyze(offline); err != nil {
+		t.Fatalf("offline cmdAnalyze failed: %v", err)
+	}
+	gotSummary, _ := os.ReadFile(filepath.Join(dst, "summary.json"))
+	gotReport, _ := os.ReadFile(filepath.Join(dst, "REPORT.md"))
+	if string(gotSummary) != string(origSummary) {
+		t.Fatalf("offline analyze summary.json differed from published summary.json")
+	}
+	if string(gotReport) != string(origReport) {
+		t.Fatalf("offline analyze REPORT.md differed from published REPORT.md")
+	}
+
+	// Credentials must be rejected.
+	credRow := rows[0]
+	credRow.Grade.Detail = "leaked sk-ant-api03-abcdefghijklmnopqrstuvwxyz"
+	if err := exportPublished(c, []Row{credRow}, tasks, home, filepath.Join(t.TempDir(), "bad-cred")); err == nil {
+		t.Fatalf("expected exportPublished to reject row containing credential")
+	}
+
+	// Foreign unstripped operator home path must be rejected.
+	foreignRow := rows[0]
+	foreignRow.Grade.Detail = "path /Users/someoneelse/private/file.go"
+	if err := exportPublished(c, []Row{foreignRow}, tasks, home, filepath.Join(t.TempDir(), "bad-home")); err == nil {
+		t.Fatalf("expected exportPublished to reject row containing unstripped operator home path")
+	}
+}
+
+func TestTasksJSONActiveEditTasksHaveRegressionCmd(t *testing.T) {
+	c := &config{tasksFile: "tasks.json"}
+	tasks, _, err := c.readTasks()
+	if err != nil {
+		t.Fatalf("readTasks(tasks.json): %v", err)
+	}
+	activeEdit := 0
+	for _, task := range tasks {
+		if task.Kind != "edit" {
+			if len(task.RegressionCmd) != 0 {
+				t.Errorf("non-edit task %s unexpectedly sets regression_cmd: %v", task.ID, task.RegressionCmd)
+			}
+			continue
+		}
+		activeEdit++
+		if len(task.RegressionCmd) == 0 {
+			t.Errorf("active edit task %s is missing regression_cmd", task.ID)
+			continue
+		}
+		if task.RegressionCmd[0] == "go" {
+			for _, arg := range task.RegressionCmd {
+				if arg == "-run" {
+					t.Errorf("Go task %s regression_cmd must not use -run: %v", task.ID, task.RegressionCmd)
+				}
+			}
+		}
+		if task.RegressionCmd[0] == "npx" {
+			last := task.RegressionCmd[len(task.RegressionCmd)-1]
+			if strings.HasSuffix(last, ".test.ts") {
+				t.Errorf("TypeScript task %s regression_cmd must target a directory, not a single test file: %v", task.ID, task.RegressionCmd)
+			}
+		}
+	}
+	if activeEdit != 10 {
+		t.Fatalf("expected 10 active edit tasks in tasks.json, got %d", activeEdit)
+	}
+
+	// Verify tasks-callers.json stays backward-compatible.
+	callersCfg := &config{tasksFile: "tasks-callers.json"}
+	callerTasks, _, err := callersCfg.readTasks()
+	if err != nil {
+		t.Fatalf("readTasks(tasks-callers.json): %v", err)
+	}
+	if len(callerTasks) == 0 {
+		t.Fatalf("expected caller tasks in tasks-callers.json")
+	}
+	// Verify valid JSON round-trip of Grade with new fields.
+	b, err := json.Marshal(Grade{Pass: false, Detail: "ok", RegressionPass: false, RegressionDetail: "FAIL"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g Grade
+	if err := json.Unmarshal(b, &g); err != nil {
+		t.Fatal(err)
+	}
+	if !isRegressionFail(g) {
+		t.Fatalf("expected round-tripped Grade to be recognized as regression fail: %+v", g)
+	}
+}
+

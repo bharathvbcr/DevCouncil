@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"math"
 	"math/rand/v2"
@@ -25,17 +26,20 @@ const primaryAlpha = 0.05 / 2
 
 // ArmStat is one arm's summary on one task.
 type ArmStat struct {
-	Runs      int        `json:"runs"`   // valid, uncensored: the token and cost means
-	Graded    int        `json:"graded"` // valid, censored included: the pass rate
-	Pass      float64    `json:"pass_rate"`
-	Tokens    float64    `json:"mean_tokens"`
-	Uncached  float64    `json:"mean_uncached_tokens"`
-	Cost      float64    `json:"mean_cost_usd"`
-	Class     [4]float64 `json:"mean_class"` // input, cache read, cache write, output
-	CV        float64    `json:"cv_tokens"`
-	Exercised int        `json:"exercised"` // runs that called DevCouncil (treated arms)
-	Censored  int        `json:"censored"`
-	Invalid   int        `json:"invalid"`
+	Runs            int        `json:"runs"`   // valid, uncensored: the token, cost and wall-time means
+	Graded          int        `json:"graded"` // valid, censored included: the pass rate
+	Pass            float64    `json:"pass_rate"`
+	RegressionFails int        `json:"regression_fails"`
+	RegressionRate  float64    `json:"regression_rate"`
+	Tokens          float64    `json:"mean_tokens"`
+	Uncached        float64    `json:"mean_uncached_tokens"`
+	Cost            float64    `json:"mean_cost_usd"`
+	WallS           float64    `json:"mean_wall_s"`
+	Class           [4]float64 `json:"mean_class"` // input, cache read, cache write, output
+	CV              float64    `json:"cv_tokens"`
+	Exercised       int        `json:"exercised"` // runs that called DevCouncil (treated arms)
+	Censored        int        `json:"censored"`
+	Invalid         int        `json:"invalid"`
 }
 
 type TaskStat struct {
@@ -43,7 +47,7 @@ type TaskStat struct {
 	Stratum string             `json:"stratum"`
 	Arms    map[string]ArmStat `json:"arms"`
 	// BothPass[x+"/"+y] holds, over (rep) pairs where both arms passed and
-	// neither was censored, the mean tokens and cost of x and of y.
+	// neither was censored, the mean tokens, cost, and wall time of x and of y.
 	BothPass map[string]BothPass `json:"both_pass"`
 }
 
@@ -56,6 +60,8 @@ type BothPass struct {
 	MeanTokY     float64 `json:"mean_tokens_y"`
 	MeanCostX    float64 `json:"mean_cost_x"`
 	MeanCostY    float64 `json:"mean_cost_y"`
+	MeanWallX    float64 `json:"mean_wall_s_x"`
+	MeanWallY    float64 `json:"mean_wall_s_y"`
 }
 
 // Estimate is a pooled ratio x/y: the geometric mean over tasks of per-task
@@ -72,12 +78,13 @@ type Estimate struct {
 }
 
 type Summary struct {
-	Tag       string                `json:"tag"`
-	Tasks     []TaskStat            `json:"tasks"`
-	Estimates map[string]Estimate   `json:"estimates"`
-	PassDelta map[string][5]float64 `json:"pass_rate_delta"` // est, lo95, hi95, loAdj, hiAdj
-	Exercise  map[string][2]int     `json:"exercise"`        // arm -> exercised, valid runs
-	ArmTotals map[string][3]int     `json:"arm_totals"`      // arm -> graded (valid), censored, invalid
+	Tag             string                `json:"tag"`
+	Tasks           []TaskStat            `json:"tasks"`
+	Estimates       map[string]Estimate   `json:"estimates"`
+	PassDelta       map[string][5]float64 `json:"pass_rate_delta"`       // est, lo95, hi95, loAdj, hiAdj
+	RegressionDelta map[string][5]float64 `json:"regression_rate_delta"` // est, lo95, hi95, loAdj, hiAdj
+	Exercise        map[string][2]int     `json:"exercise"`              // arm -> exercised, valid runs
+	ArmTotals       map[string][3]int     `json:"arm_totals"`            // arm -> graded (valid), censored, invalid
 	// LeaveOneRepoOut is the primary estimate recomputed without each
 	// repository's tasks, so one repository cannot carry the headline unseen.
 	LeaveOneRepoOut map[string]Estimate `json:"leave_one_repo_out"`
@@ -85,23 +92,63 @@ type Summary struct {
 	SpentUSD        float64             `json:"spent_usd"`
 }
 
-func jsonIndent() json.Options { return jsontext.WithIndent("  ") }
+func jsonIndent() json.Options {
+	return json.JoinOptions(jsontext.WithIndent("  "), json.Deterministic(true))
+}
 
 func cmdAnalyze(c *config) error {
 	if c.tag == "" {
 		return fmt.Errorf("-tag is required")
 	}
-	rows := c.rows()
-	if len(rows) == 0 {
-		return fmt.Errorf("no rows under %s", c.results())
+	resultsDir := c.results()
+	rows, err := readRows(filepath.Join(resultsDir, "runs.jsonl"))
+	if errors.Is(err, os.ErrNotExist) {
+		pubDir := c.publishedResults()
+		if pubRows, pubErr := readRows(filepath.Join(pubDir, "runs.jsonl")); pubErr == nil {
+			resultsDir = pubDir
+			rows = pubRows
+			err = nil
+		}
 	}
-	tasks, err := c.loadTasks()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("no rows under %s or %s", c.results(), c.publishedResults())
+		}
+		return err
+	}
+	if len(rows) == 0 {
+		return fmt.Errorf("no rows under %s", resultsDir)
+	}
+	tasks, _, err := c.readTasks()
 	if err != nil {
 		return err
 	}
 	if err := regradeAnswers(c, rows, tasks); err != nil {
 		return err
 	}
+	s := buildSummary(c.tag, rows, tasks)
+	if resultsDir == c.results() {
+		s.SpentUSD, _, _ = c.spent()
+	}
+	if s.SpentUSD == 0 {
+		s.SpentUSD = sumRowCost(rows)
+	}
+	b, err := json.Marshal(s, jsonIndent())
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(resultsDir, "summary.json"), b, 0o644); err != nil {
+		return err
+	}
+	md := report(s)
+	if err := os.WriteFile(filepath.Join(resultsDir, "REPORT.md"), []byte(md), 0o644); err != nil {
+		return err
+	}
+	fmt.Print(md)
+	return nil
+}
+
+func buildSummary(tag string, rows []Row, tasks []Task) Summary {
 	repoOf := map[string]string{}
 	tuned := map[string]bool{}
 	for _, t := range tasks {
@@ -110,22 +157,21 @@ func cmdAnalyze(c *config) error {
 			tuned[t.ID] = true
 		}
 	}
-	s := summarizeTuned(c.tag, rows, tuned)
-	s.SpentUSD, _, _ = c.spent()
+	s := summarizeTuned(tag, rows, tuned)
 	s.LeaveOneRepoOut = leaveOneRepoOut(s.Tasks, repoOf)
-	b, err := json.Marshal(s, jsonIndent())
-	if err != nil {
-		return err
+	return s
+}
+
+func sumRowCost(rows []Row) float64 {
+	var total float64
+	for _, r := range rows {
+		total += r.Metrics.CostUSD
 	}
-	if err := os.WriteFile(filepath.Join(c.results(), "summary.json"), b, 0o644); err != nil {
-		return err
-	}
-	md := report(s)
-	if err := os.WriteFile(filepath.Join(c.results(), "REPORT.md"), []byte(md), 0o644); err != nil {
-		return err
-	}
-	fmt.Print(md)
-	return nil
+	return total
+}
+
+func isRegressionFail(g Grade) bool {
+	return !g.Pass && !g.RegressionPass && g.RegressionDetail != ""
 }
 
 func summarize(tag string, rows []Row) Summary { return summarizeTuned(tag, rows, nil) }
@@ -135,7 +181,16 @@ func summarize(tag string, rows []Row) Summary { return summarizeTuned(tag, rows
 // saving is not claimed when the two point in opposite directions.
 func summarizeTuned(tag string, rows []Row, tuned map[string]bool) Summary {
 	stats := taskStats(rows)
-	s := Summary{Tag: tag, Tasks: stats, Estimates: map[string]Estimate{}, PassDelta: map[string][5]float64{}, Exercise: map[string][2]int{}, ArmTotals: map[string][3]int{}, Verdicts: map[string]string{}}
+	s := Summary{
+		Tag:             tag,
+		Tasks:           stats,
+		Estimates:       map[string]Estimate{},
+		PassDelta:       map[string][5]float64{},
+		RegressionDelta: map[string][5]float64{},
+		Exercise:        map[string][2]int{},
+		ArmTotals:       map[string][3]int{},
+		Verdicts:        map[string]string{},
+	}
 	for _, t := range stats {
 		for arm, a := range t.Arms {
 			e := s.Exercise[arm]
@@ -176,10 +231,13 @@ func summarizeTuned(tag string, rows []Row, tuned map[string]bool) Summary {
 			s.Estimates[k+" tokens"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { return t.Arms[x].Tokens, t.Arms[y].Tokens, has(t) })
 			s.Estimates[k+" uncached"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { return t.Arms[x].Uncached, t.Arms[y].Uncached, has(t) })
 			s.Estimates[k+" cost"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { return t.Arms[x].Cost, t.Arms[y].Cost, has(t) })
+			s.Estimates[k+" wall_s"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { return t.Arms[x].WallS, t.Arms[y].WallS, has(t) })
 			bp := func(t TaskStat) BothPass { return t.BothPass[x+"/"+y] }
 			s.Estimates[k+" tokens both-pass"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { b := bp(t); return b.MeanTokX, b.MeanTokY, b.Pairs > 0 })
 			s.Estimates[k+" cost both-pass"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { b := bp(t); return b.MeanCostX, b.MeanCostY, b.Pairs > 0 })
+			s.Estimates[k+" wall_s both-pass"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { b := bp(t); return b.MeanWallX, b.MeanWallY, b.Pairs > 0 })
 			s.PassDelta[k] = passDelta(sub, x, y)
+			s.RegressionDelta[k] = regressionDelta(sub, x, y)
 		}
 	}
 	// The preregistered verdict for each primary comparison.
@@ -227,6 +285,7 @@ func taskStats(rows []Row) []TaskStat {
 		tok := map[string][]float64{}
 		unc := map[string][]float64{}
 		cost := map[string][]float64{}
+		wall := map[string][]float64{}
 		cls := map[string][4][]float64{}
 		pass := map[string]float64{}
 		pair := map[int]map[string]Row{} // rep -> arm -> the last valid row
@@ -245,6 +304,9 @@ func taskStats(rows []Row) []TaskStat {
 			if r.Grade.Pass {
 				pass[r.Arm]++
 			}
+			if isRegressionFail(r.Grade) {
+				a.RegressionFails++
+			}
 			if r.Exercise == "exercised" {
 				a.Exercised++
 			}
@@ -258,6 +320,7 @@ func taskStats(rows []Row) []TaskStat {
 			tok[r.Arm] = append(tok[r.Arm], float64(m.TotalTokens))
 			unc[r.Arm] = append(unc[r.Arm], c4[0]+c4[2]+c4[3])
 			cost[r.Arm] = append(cost[r.Arm], m.CostUSD)
+			wall[r.Arm] = append(wall[r.Arm], r.WallS)
 			cc := cls[r.Arm]
 			for i := range c4 {
 				cc[i] = append(cc[i], c4[i])
@@ -267,19 +330,20 @@ func taskStats(rows []Row) []TaskStat {
 		}
 		for arm, a := range ts.Arms {
 			a.Runs = len(tok[arm])
-			a.Tokens, a.Uncached, a.Cost, a.CV = mean(tok[arm]), mean(unc[arm]), mean(cost[arm]), cvOf(tok[arm])
+			a.Tokens, a.Uncached, a.Cost, a.WallS, a.CV = mean(tok[arm]), mean(unc[arm]), mean(cost[arm]), mean(wall[arm]), cvOf(tok[arm])
 			for i := range a.Class {
 				a.Class[i] = mean(cls[arm][i])
 			}
 			if a.Graded > 0 {
 				a.Pass = pass[arm] / float64(a.Graded)
+				a.RegressionRate = float64(a.RegressionFails) / float64(a.Graded)
 			}
 			ts.Arms[arm] = a
 		}
 		for _, cmp := range comparisons {
 			x, y := cmp[0], cmp[1]
 			var b BothPass
-			var tx, ty, cx, cy []float64
+			var tx, ty, cx, cy, wx, wy []float64
 			for _, p := range pair {
 				rx, okx := p[x]
 				ry, oky := p[y]
@@ -288,10 +352,13 @@ func taskStats(rows []Row) []TaskStat {
 					ty = append(ty, float64(ry.Metrics.TotalTokens))
 					cx = append(cx, rx.Metrics.CostUSD)
 					cy = append(cy, ry.Metrics.CostUSD)
+					wx = append(wx, rx.WallS)
+					wy = append(wy, ry.WallS)
 				}
 			}
 			b.Pairs = len(tx)
 			b.MeanTokX, b.MeanTokY, b.MeanCostX, b.MeanCostY = mean(tx), mean(ty), mean(cx), mean(cy)
+			b.MeanWallX, b.MeanWallY = mean(wx), mean(wy)
 			ts.BothPass[x+"/"+y] = b
 		}
 		out = append(out, ts)
@@ -366,6 +433,22 @@ func passDelta(ts []TaskStat, x, y string) [5]float64 {
 		return [5]float64{}
 	}
 	boot := bootstrap(ds, 2, mean)
+	return [5]float64{mean(ds), quantile(boot, 0.025), quantile(boot, 0.975), quantile(boot, primaryAlpha/2), quantile(boot, 1-primaryAlpha/2)}
+}
+
+// regressionDelta is the mean over tasks of regression_rate_x - regression_rate_y,
+// with 95% and Bonferroni intervals: [est, lo95, hi95, loAdj, hiAdj].
+func regressionDelta(ts []TaskStat, x, y string) [5]float64 {
+	var ds []float64
+	for _, t := range ts {
+		if t.Arms[x].Graded > 0 && t.Arms[y].Graded > 0 {
+			ds = append(ds, t.Arms[x].RegressionRate-t.Arms[y].RegressionRate)
+		}
+	}
+	if len(ds) == 0 {
+		return [5]float64{}
+	}
+	boot := bootstrap(ds, 3, mean)
 	return [5]float64{mean(ds), quantile(boot, 0.025), quantile(boot, 0.975), quantile(boot, primaryAlpha/2), quantile(boot, 1-primaryAlpha/2)}
 }
 
@@ -465,12 +548,19 @@ func report(s Summary) string {
 		d := s.PassDelta[k]
 		fmt.Fprintf(&b, "| %s | %+.2f | [%+.2f, %+.2f] | [%+.2f, %+.2f] |\n", k, d[0], d[1], d[2], d[3], d[4])
 	}
-	b.WriteString("\n## Per task and arm\n\n| task | stratum | arm | runs | pass | mean tokens | uncached | mean cost | CV | used DC | censored | invalid | input / cache read / cache write / output |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+	if len(s.RegressionDelta) > 0 {
+		b.WriteString("\n## Regression rate difference (mean over tasks)\n\n| comparison | delta | 95% CI | Bonferroni CI |\n|---|---|---|---|\n")
+		for _, k := range sortedKeys(s.RegressionDelta) {
+			d := s.RegressionDelta[k]
+			fmt.Fprintf(&b, "| %s | %+.2f | [%+.2f, %+.2f] | [%+.2f, %+.2f] |\n", k, d[0], d[1], d[2], d[3], d[4])
+		}
+	}
+	b.WriteString("\n## Per task and arm\n\n| task | stratum | arm | runs | pass | reg fails | mean tokens | uncached | mean cost | mean wall (s) | CV | used DC | censored | invalid | input / cache read / cache write / output |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, t := range s.Tasks {
 		for _, arm := range sortedKeys(t.Arms) {
 			a := t.Arms[arm]
-			fmt.Fprintf(&b, "| %s | %s | %s | %d | %.2f | %.0f | %.0f | $%.3f | %.2f | %d | %d | %d | %.0f / %.0f / %.0f / %.0f |\n",
-				t.Task, t.Stratum, arm, a.Runs, a.Pass, a.Tokens, a.Uncached, a.Cost, a.CV, a.Exercised, a.Censored, a.Invalid, a.Class[0], a.Class[1], a.Class[2], a.Class[3])
+			fmt.Fprintf(&b, "| %s | %s | %s | %d | %.2f | %d | %.0f | %.0f | $%.3f | %.1f | %.2f | %d | %d | %d | %.0f / %.0f / %.0f / %.0f |\n",
+				t.Task, t.Stratum, arm, a.Runs, a.Pass, a.RegressionFails, a.Tokens, a.Uncached, a.Cost, a.WallS, a.CV, a.Exercised, a.Censored, a.Invalid, a.Class[0], a.Class[1], a.Class[2], a.Class[3])
 		}
 	}
 	return b.String()

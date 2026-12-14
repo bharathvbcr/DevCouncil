@@ -19,6 +19,7 @@ $B smoke -model claude-haiku-5-5        # wiring: V has no MCP, D has devmap con
 $B run -tag pilot -tasks <ids> -reps 1  # pilot: per-run cost
 $B run -tag main -reps 3 -jobs 2 -cap-usd 75
 $B analyze -tag main                    # results/main/REPORT.md and summary.json
+$B publish -tag main                    # sanitized runs.jsonl, summary.json, REPORT.md under results/main/
 ```
 
 Work trees, snapshots, raw transcripts and the spend ledger live under

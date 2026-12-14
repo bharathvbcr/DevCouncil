@@ -21,7 +21,10 @@ type Task struct {
 	HiddenTests []string `json:"hidden_tests,omitempty"`
 	// TestCmd runs in TestDir (repo-relative) and must exit 0 for a pass.
 	TestCmd []string `json:"test_cmd,omitempty"`
-	TestDir string   `json:"test_dir,omitempty"`
+	// RegressionCmd, when set, runs in TestDir after TestCmd passes and must
+	// also exit 0 for an edit task to pass.
+	RegressionCmd []string `json:"regression_cmd,omitempty"`
+	TestDir       string   `json:"test_dir,omitempty"`
 	// Siblings are checked out beside the task's repository, as "Repo" (its
 	// pinned commit) or "Repo@commit" (the commit the task's repository pins
 	// that dependency to), where its replace directives and go.work resolve.
@@ -85,9 +88,11 @@ type Fact struct {
 
 // Grade is the outcome of one graded run.
 type Grade struct {
-	Pass   bool    `json:"pass"`
-	Score  float64 `json:"score"`
-	Detail string  `json:"detail"`
+	Pass             bool    `json:"pass"`
+	Score            float64 `json:"score"`
+	Detail           string  `json:"detail"`
+	RegressionPass   bool    `json:"regression_pass,omitempty"`
+	RegressionDetail string  `json:"regression_detail,omitempty"`
 }
 
 var callerLine = regexp.MustCompile(`(?m)^\s*[-*]?\s*\x60?CALLER\x60?\s+\x60?([^\s\x60]+)\x60?\s+\x60?([^\s\x60]+)\x60?`)

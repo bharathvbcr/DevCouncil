@@ -350,23 +350,46 @@ func (c *config) gradeEdit(t Task, root string) Grade {
 	}
 	ok, out := c.testCmd(t, root)
 	g := Grade{Pass: ok, Detail: tail(out, 1500)}
-	if ok {
-		g.Score = 1
+	if !ok {
+		return g
 	}
+	if len(t.RegressionCmd) > 0 {
+		regOK, regOut := c.execTaskCmd(t, root, t.RegressionCmd)
+		g.RegressionPass = regOK
+		g.RegressionDetail = tail(regOut, 1500)
+		if !regOK {
+			if strings.TrimSpace(g.RegressionDetail) == "" {
+				g.RegressionDetail = "regression command failed"
+			}
+			g.Pass = false
+			return g
+		}
+	}
+	g.Pass = true
+	g.Score = 1
 	return g
 }
 
 func (c *config) testCmd(t Task, root string) (bool, string) {
+	return c.execTaskCmd(t, root, t.TestCmd)
+}
+
+func (c *config) execTaskCmd(t Task, root string, argv []string) (bool, string) {
+	if len(argv) == 0 {
+		return false, "empty test command"
+	}
 	env, err := c.armEnv(ArmV, filepath.Join(root, "home"), filepath.Join(root, "tmp"))
 	if err != nil {
 		return false, err.Error()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), c.testWall)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, t.TestCmd[0], t.TestCmd[1:]...)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	// The test command resolves its tool from the arm's PATH, not the operator's.
-	if p, ok := lookIn(env, t.TestCmd[0]); ok {
-		cmd.Path = p
+	if !filepath.IsAbs(argv[0]) {
+		if p, ok := lookIn(env, argv[0]); ok {
+			cmd.Path = p
+		}
 	}
 	cmd.Dir = filepath.Join(root, t.Repo, t.TestDir)
 	cmd.Env = env
@@ -586,27 +609,42 @@ func (c *config) doneRuns() map[string]bool {
 	return done
 }
 
-func (c *config) rows() []Row {
-	f, err := os.Open(filepath.Join(c.results(), "runs.jsonl"))
+func readRows(path string) ([]Row, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer f.Close()
 	var rows []Row
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 1<<20), 64<<20)
 	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
 		var r Row
-		if json.Unmarshal(sc.Bytes(), &r) == nil {
+		if json.Unmarshal([]byte(line), &r) == nil {
 			rows = append(rows, r)
 		}
 	}
 	if err := sc.Err(); err != nil {
-		// A partial read would re-run (and re-pay for) recorded runs and
-		// analyse a subset as if it were the study: stop instead.
-		fmt.Fprintf(os.Stderr, "runs.jsonl: read failed after %d rows: %v\n", len(rows), err)
-		os.Exit(1)
+		return nil, fmt.Errorf("runs.jsonl: read failed after %d rows: %w", len(rows), err)
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].Task < rows[j].Task })
+	return rows, nil
+}
+
+func (c *config) rows() []Row {
+	rows, err := readRows(filepath.Join(c.results(), "runs.jsonl"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		// A partial read would re-run (and re-pay for) recorded runs and
+		// analyse a subset as if it were the study: stop instead.
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
 	return rows
 }

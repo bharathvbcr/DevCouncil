@@ -65,9 +65,10 @@ func (c *config) shaFor(arm string) string {
 }
 
 type config struct {
-	bench     string // work root, outside every repository so no parent CLAUDE.md is read
-	devtools  string // where the pinned source repositories live
-	tasksFile string
+	bench      string // work root, outside every repository so no parent CLAUDE.md is read
+	devtools   string // where the pinned source repositories live
+	tasksFile  string
+	publishDir string // destination directory for committed sanitized results
 	claudeBin string
 	baseBin   string // devmap built from the base commit, for arms D and P
 	baseSHA   string // its sha256; a run refuses any other
@@ -105,9 +106,10 @@ func defaultConfig() *config {
 		// Not under ~/Library/Caches: on 2026-11-29, while the host's disk was
 		// critical, a cache sweep deleted that whole directory (sealed trees,
 		// hidden tests, transcripts and the ledger) in the middle of a run.
-		bench:     filepath.Join(home, ".local", "share", "dc-agent-bench"),
-		devtools:  filepath.Join(home, "Code", "devtools"),
-		tasksFile: filepath.Join(here, "tasks.json"),
+		bench:      filepath.Join(home, ".local", "share", "dc-agent-bench"),
+		devtools:   filepath.Join(home, "Code", "devtools"),
+		tasksFile:  filepath.Join(here, "tasks.json"),
+		publishDir: filepath.Join(here, "results"),
 		claudeBin: filepath.Join(home, ".local", "share", "claude", "versions", "2.1.332"),
 		// Both builds are commit c6cc7c78 (store schema 29), built the same way
 		// (release profile with lto=false, codegen-units=16, so each arm's
@@ -134,6 +136,7 @@ func (c *config) bind(fs *flag.FlagSet) {
 	fs.StringVar(&c.bench, "bench", c.bench, "work root")
 	fs.StringVar(&c.devtools, "devtools", c.devtools, "directory holding the source repositories")
 	fs.StringVar(&c.tasksFile, "task-file", c.tasksFile, "tasks.json")
+	fs.StringVar(&c.publishDir, "publish-dir", c.publishDir, "directory for committed sanitized results")
 	fs.StringVar(&c.claudeBin, "claude", c.claudeBin, "Claude Code binary")
 	fs.StringVar(&c.baseBin, "devmap-base", c.baseBin, "base devmap build, installed into arms D and P")
 	fs.StringVar(&c.baseSHA, "devmap-base-sha256", c.baseSHA, "sha256 the base build must have")
@@ -156,20 +159,17 @@ func (c *config) bind(fs *flag.FlagSet) {
 	fs.DurationVar(&c.testWall, "test-wall", c.testWall, "wall-clock bound per hidden-test run")
 }
 
-func (c *config) loadTasks() ([]Task, error) {
+func (c *config) readTasks() ([]Task, map[string]string, error) {
 	b, err := os.ReadFile(c.tasksFile)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var doc struct {
 		Pins  map[string]string `json:"pins"`
 		Tasks []Task            `json:"tasks"`
 	}
 	if err := json.Unmarshal(b, &doc); err != nil {
-		return nil, fmt.Errorf("%s: %w", c.tasksFile, err)
-	}
-	if err := c.checkPins(doc.Pins); err != nil {
-		return nil, err
+		return nil, nil, fmt.Errorf("%s: %w", c.tasksFile, err)
 	}
 	live := doc.Tasks[:0]
 	for _, t := range doc.Tasks {
@@ -179,7 +179,7 @@ func (c *config) loadTasks() ([]Task, error) {
 	}
 	doc.Tasks = live
 	if len(c.only) == 0 {
-		return doc.Tasks, nil
+		return doc.Tasks, doc.Pins, nil
 	}
 	want := map[string]bool{}
 	for _, id := range c.only {
@@ -193,9 +193,20 @@ func (c *config) loadTasks() ([]Task, error) {
 		}
 	}
 	for id := range want {
-		return nil, fmt.Errorf("no task %q", id)
+		return nil, nil, fmt.Errorf("no task %q", id)
 	}
-	return out, nil
+	return out, doc.Pins, nil
+}
+
+func (c *config) loadTasks() ([]Task, error) {
+	tasks, pins, err := c.readTasks()
+	if err != nil {
+		return nil, err
+	}
+	if err := c.checkPins(pins); err != nil {
+		return nil, err
+	}
+	return tasks, nil
 }
 
 // checkPins refuses to run when a pristine clone is not at its pinned commit:
@@ -242,6 +253,7 @@ func (c *config) snap(task, arm string) string { return filepath.Join(c.bench, "
 func (c *config) work(task, arm string) string { return filepath.Join(c.bench+"-work", arm, task) }
 func (c *config) hidden(task string) string    { return filepath.Join(c.bench, "hidden", task) }
 func (c *config) results() string              { return filepath.Join(c.bench, "results", c.tag) }
+func (c *config) publishedResults() string     { return filepath.Join(c.publishDir, c.tag) }
 func (c *config) ledger() string               { return filepath.Join(c.bench, "ledger.jsonl") }
 
 func run(dir string, env []string, name string, args ...string) error {

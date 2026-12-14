@@ -13,6 +13,7 @@
 //	agenttokens validate [-tasks ids] [-times 3]
 //	agenttokens run      -tag NAME [-tasks ids] [-reps 3] [-cap-usd 75]
 //	agenttokens analyze  -tag NAME
+//	agenttokens publish  -tag NAME
 //	agenttokens launch   SPEC.json        (internal: exec claude in a clean env)
 package main
 
@@ -25,7 +26,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: agenttokens prepare|smoke|validate|run|analyze|launch ...")
+		fmt.Fprintln(os.Stderr, "usage: agenttokens prepare|smoke|validate|run|analyze|publish|launch ...")
 		os.Exit(2)
 	}
 	cmd, args := os.Args[1], os.Args[2:]
@@ -37,7 +38,7 @@ func main() {
 			break
 		}
 		err = launch(args[0])
-	case "prepare", "smoke", "validate", "run", "analyze":
+	case "prepare", "smoke", "validate", "run", "analyze", "publish":
 		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 		c := defaultConfig()
 		c.bind(fs)
@@ -55,6 +56,8 @@ func main() {
 			err = cmdRun(c)
 		case "analyze":
 			err = cmdAnalyze(c)
+		case "publish":
+			err = cmdPublish(c)
 		}
 	default:
 		err = fmt.Errorf("unknown command %q", cmd)

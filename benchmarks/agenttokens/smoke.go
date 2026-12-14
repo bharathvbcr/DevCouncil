@@ -97,7 +97,7 @@ func cmdValidate(c *config) error {
 		if t.Kind != "edit" {
 			continue
 		}
-		var after, before, buildFail int
+		var after, regAfter, before, buildFail int
 		var note string
 		for i := 0; i < c.times; i++ {
 			// Pass-after first: if the fixed tree cannot build and pass, a
@@ -118,10 +118,16 @@ func cmdValidate(c *config) error {
 			if err := run(filepath.Join(root, t.Repo), nil, "git", args...); err != nil {
 				return fmt.Errorf("%s: forward fix: %w", t.ID, err)
 			}
-			if g := c.gradeEdit(t, root); g.Pass {
+			gAfter := c.gradeEdit(t, root)
+			if gAfter.Pass {
 				after++
+				if len(t.RegressionCmd) == 0 || gAfter.RegressionPass {
+					regAfter++
+				}
+			} else if len(t.RegressionCmd) > 0 && !gAfter.RegressionPass && gAfter.RegressionDetail != "" {
+				note = "fixed tree failed regression_cmd: " + tail(gAfter.RegressionDetail, 400)
 			} else {
-				note = "fixed tree did not pass: " + tail(g.Detail, 400)
+				note = "fixed tree did not pass: " + tail(gAfter.Detail, 400)
 			}
 			root, err = c.restore(t, ArmV)
 			if err != nil {
@@ -134,8 +140,8 @@ func cmdValidate(c *config) error {
 			}
 			g := c.gradeEdit(t, root)
 			switch {
-			case g.Pass:
-				note = "buggy tree PASSED"
+			case g.Pass || g.RegressionPass || g.RegressionDetail != "":
+				note = "buggy tree PASSED test_cmd"
 			case buildFailure(g.Detail):
 				buildFail++
 				note = "buggy tree failed to BUILD, not by assertion: " + tail(g.Detail, 400)
@@ -144,11 +150,15 @@ func cmdValidate(c *config) error {
 			}
 		}
 		verdict := "ok"
-		if after != c.times || before != c.times {
+		if after != c.times || regAfter != c.times || before != c.times {
 			verdict = "REJECT"
 			bad++
 		}
-		fmt.Printf("%-28s pass-after %d/%d  fail-before(assertion) %d/%d  build-fail %d  %s %s\n", t.ID, after, c.times, before, c.times, buildFail, verdict, strings.ReplaceAll(note, "\n", " | "))
+		if len(t.RegressionCmd) > 0 {
+			fmt.Printf("%-28s pass-after %d/%d (reg %d/%d)  fail-before(assertion) %d/%d  build-fail %d  %s %s\n", t.ID, after, c.times, regAfter, c.times, before, c.times, buildFail, verdict, strings.ReplaceAll(note, "\n", " | "))
+		} else {
+			fmt.Printf("%-28s pass-after %d/%d  fail-before(assertion) %d/%d  build-fail %d  %s %s\n", t.ID, after, c.times, before, c.times, buildFail, verdict, strings.ReplaceAll(note, "\n", " | "))
+		}
 	}
 	if bad > 0 {
 		return fmt.Errorf("%d task(s) not valid every time; drop them before measuring and record the drop in PREREG.md", bad)

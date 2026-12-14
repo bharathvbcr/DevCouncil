@@ -57,7 +57,7 @@ type binResult struct {
 // armBin builds the bin directory an arm sees, once per process, so a
 // running agent never sees a tool vanish while another unit relinks it.
 func (c *config) armBin(arm string) (string, error) {
-	v, _ := binOnce.LoadOrStore(arm, &binResult{})
+	v, _ := binOnce.LoadOrStore(c.bench+"\x00"+arm, &binResult{})
 	r := v.(*binResult)
 	r.once.Do(func() { r.dir, r.err = c.buildBin(arm) })
 	return r.dir, r.err
