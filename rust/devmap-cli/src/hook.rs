@@ -13290,6 +13290,7 @@ mod attack_hook_trust {
                     is_exempt: false,
                     exemption_reason: None,
                     evidence: None,
+                    delta_status: None,
                 });
         }
         store

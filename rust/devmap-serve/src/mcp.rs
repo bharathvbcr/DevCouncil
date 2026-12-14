@@ -2159,7 +2159,11 @@ explaining when the unwired scan is absent or dropped on a dirty stacked worktre
                     "kind": singular_filter_prop(
                         "One symbol kind, ignoring case. Same as a single entry of kinds."),
                     "kinds": scope_kinds_prop(),
-                    "min_confidence": confidence_prop()
+                    "min_confidence": confidence_prop(),
+                    "since": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Git revision (e.g. `origin/main`, `HEAD~1`) to scope findings to touched files, or to diff against when `delta` is true."},
+                    "delta": {"type": "boolean", "default": false,
+                        "description": "When true (requires `since`), diff HEAD against the persisted generation for `since`, classifying findings as `new` and dropping unchanged legacy rows."}
                 },
                 "additionalProperties": false
             }),
@@ -2191,11 +2195,9 @@ and a path the index does not contain are different envelopes (`presence`: `inde
                     "min_nodes": {"type": "integer", "minimum": 1,
                         "description": "Ignore groups whose members are smaller than this AST node count."},
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "Repository-relative file or directory (an absolute path under the \
-indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each \
-with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the \
-whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is \
-under."},
+                        "description": "One repository-relative file or directory (or absolute path under the \
+indexed root). Same as a single entry of `paths`."},
+                    "paths": scope_paths_prop("the clone query"),
                     "include_tests": {"type": "boolean", "default": false,
                         "description": "Include test files and test fixtures (excluded by default)."},
                     "cross_file_only": {"type": "boolean", "default": false,
@@ -2204,7 +2206,11 @@ under."},
                         "default": devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
                         "description": "Minimum AST shingle Jaccard similarity in (0.0, 1.0] for Type-3 `near` clone groups."},
                     "granularity": {"type": "string", "enum": ["symbols", "blocks", "all"], "default": "symbols",
-                        "description": "Report whole-symbol groups (`symbols`), non-subsumed sub-function compound AST block groups (`blocks`), or both (`all`)."}
+                        "description": "Report whole-symbol groups (`symbols`), non-subsumed sub-function compound AST block groups (`blocks`), or both (`all`)."},
+                    "since": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Git revision (e.g. `origin/main`, `HEAD~1`) to scope clone groups to touched files, or to diff against when `delta` is true."},
+                    "delta": {"type": "boolean", "default": false,
+                        "description": "When true (requires `since`), diff HEAD clone groups against the persisted generation for `since`, returning only `new` or `expanded` groups."}
                 },
                 "additionalProperties": false
             }),
@@ -2260,20 +2266,41 @@ Filter by subsystem prefix, layer name, hierarchy depth, and token budget.",
         "diagnostics" => (
             "Unified structural health facade: dead symbols (with dead clusters and exclusions), \
 filtered clones, or `code_graph.json` health panels (`god_nodes`, `circular_imports`, `hotspots`, \
-and provenance flags). Select one check via `check`. Clone-only parameters (`kind`, `min_nodes`, \
-`path`) are accepted only when `check` is `clones` and rejected otherwise. Always pass `repo_path`.",
+and provenance flags). Select one check via `check`. Supports full dead-symbol filters \
+(`path`/`paths`, `language`/`languages`, `kinds`, `min_confidence`), full clone filters (`kind`, \
+`min_nodes`, `path`/`paths`, `include_tests`, `cross_file_only`, `min_similarity`, `granularity`), \
+and baseline delta comparison (`since`, `delta`) on `dead_symbols` and `clones`. Always pass `repo_path`.",
             json!({
                 "type": "object",
                 "properties": {
                     "check": {"type": "string", "enum": ["dead_symbols", "clones", "graph_health"],
                         "description": "Which diagnostic check to run: `dead_symbols`, `clones`, or `graph_health`."},
                     "budget": budget_prop(2000),
-                    "kind": {"type": "string", "enum": ["exact", "structural"],
+                    "kind": {"type": "string", "enum": ["exact", "structural", "near"],
                         "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones`."},
                     "min_nodes": {"type": "integer", "minimum": 1,
                         "description": "Clone-only filter: ignore groups whose members are smaller than this AST node count. Rejected unless `check` is `clones`."},
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "Clone-only filter: repository-relative file or directory (or absolute path under the indexed root). Rejected unless `check` is `clones`."}
+                        "description": "Repository-relative file or directory (or absolute path under the indexed root) for `dead_symbols` or `clones`. Rejected when `check` is `graph_health`."},
+                    "paths": scope_paths_prop("the diagnostics query (dead_symbols or clones)"),
+                    "language": singular_filter_prop(
+                        "Dead-symbols-only filter: one language as indexed. Same as a single entry of languages."),
+                    "languages": scope_languages_prop("the dead_symbols diagnostics check"),
+                    "kinds": scope_kinds_prop(),
+                    "min_confidence": confidence_prop(),
+                    "include_tests": {"type": "boolean", "default": false,
+                        "description": "Clone-only filter: include test files and test fixtures (excluded by default)."},
+                    "cross_file_only": {"type": "boolean", "default": false,
+                        "description": "Clone-only filter: return only clone groups spanning at least two distinct files."},
+                    "min_similarity": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0,
+                        "default": devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
+                        "description": "Clone-only filter: minimum AST shingle Jaccard similarity in (0.0, 1.0] for `near` clones."},
+                    "granularity": {"type": "string", "enum": ["symbols", "blocks", "all"], "default": "symbols",
+                        "description": "Clone-only filter: `symbols`, `blocks`, or `all`."},
+                    "since": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Git revision (e.g. `origin/main`, `HEAD~1`) to scope `dead_symbols` or `clones` to touched files, or to diff against when `delta` is true."},
+                    "delta": {"type": "boolean", "default": false,
+                        "description": "When true (requires `since`), diff HEAD against the persisted generation for `since`."}
                 },
                 "required": ["check"],
                 "additionalProperties": false
@@ -2929,7 +2956,8 @@ Candidate list to verify, not a delete list.",
         compared."},
                 "unsigned_symbols": {"type": "integer",
                     "description": "Symbols that could not be compared at all. `groups` empty \
-        with this large means 'we could not look', not 'there is no duplication'."}
+        with this large means 'we could not look', not 'there is no duplication'."},
+                "delta_basis": devmap_query::contract::delta_basis_schema()
             },
             "required": ["groups", "signed_symbols", "unsigned_symbols"],
             "additionalProperties": true
@@ -2995,7 +3023,8 @@ Candidate list to verify, not a delete list.",
                 "hotspots_shown": {"type": "integer"},
                 "hotspots_total": {"type": "integer"},
                 "hotspots_truncated": {"type": "boolean"},
-                "hotspots_churn_truncated": {"type": "boolean"}
+                "hotspots_churn_truncated": {"type": "boolean"},
+                "delta_basis": devmap_query::contract::delta_basis_schema()
             },
             "required": ["check"],
             "additionalProperties": true
@@ -3849,6 +3878,16 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }
     } else if matches!(cmd, "ask" | "ask_evidence") {
+        if let Err(reason) = fold_one_alias(&mut object, "path", "paths")
+            .and_then(|()| fold_one_alias(&mut object, "language", "languages"))
+        {
+            return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
+        }
+    } else if cmd == "clones" {
+        if let Err(reason) = fold_one_alias(&mut object, "path", "paths") {
+            return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
+        }
+    } else if cmd == "diagnostics" {
         if let Err(reason) = fold_one_alias(&mut object, "path", "paths")
             .and_then(|()| fold_one_alias(&mut object, "language", "languages"))
         {

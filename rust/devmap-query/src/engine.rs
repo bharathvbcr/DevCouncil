@@ -3256,48 +3256,151 @@ impl<'a> StoreQueryEngine<'a> {
         filter: Option<&crate::scope::NameQueryFilter>,
         min_confidence: f32,
     ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
+        self.dead_symbols_with_options(
+            token_budget,
+            &DeadQueryOptions {
+                filter,
+                min_confidence,
+                since: None,
+                delta: false,
+            },
+        )
+    }
+
+    /// [`Self::dead_symbols_filtered`] extended with `--since <REV>` touched-file
+    /// scoping and `--delta` baseline generation comparison.
+    pub fn dead_symbols_with_options(
+        &self,
+        token_budget: u32,
+        options: &DeadQueryOptions<'_>,
+    ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
         self.exit(|| {
-            devmap_store::checked_min_confidence(min_confidence)?;
-            let dead_filter = match filter {
-                Some(f) => {
-                    let repo_root = self
-                        .stacked
-                        .map(|s| s.worktree_root().to_string_lossy().into_owned())
-                        .or_else(|| self.store.latest_repo_root().ok().flatten());
-                    let mut paths = Vec::with_capacity(f.paths().len());
-                    for raw in f.paths() {
-                        let rel = crate::scope::relative_to_root(raw, repo_root.as_deref())?;
-                        if !paths.contains(&rel) {
-                            paths.push(rel);
-                        }
-                    }
-                    Some(devmap_store::DeadFilter {
-                        paths,
-                        languages: f.languages().to_vec(),
-                        kinds: f.kinds().to_vec(),
-                        min_confidence,
-                    })
-                }
-                None if min_confidence > 0.0 => Some(devmap_store::DeadFilter {
-                    min_confidence,
-                    ..devmap_store::DeadFilter::default()
-                }),
-                None => None,
+            devmap_store::checked_min_confidence(options.min_confidence)?;
+            if options.delta && options.since.is_none() {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "--delta requires --since <REV> to select a base revision".to_string(),
+                }));
+            }
+            let repo_root = self
+                .stacked
+                .map(|s| s.worktree_root().to_string_lossy().into_owned())
+                .or_else(|| self.store.latest_repo_root().ok().flatten());
+            let head_generation_id = self.store.latest_generation_id()?;
+            let Some(head_gen) = head_generation_id else {
+                return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: "no persisted generation is available".to_string(),
+                }));
             };
-            // One snapshot. This resolved the generation three times — an existence
-            // check, the analysis, then the rows — so the coverage disclosure could
-            // describe a different generation than the findings it was attached to.
-            // That combination is what promotes a row from "look at this" to "safe
-            // to delete": a disclosure saying the corpus was fully covered, over
-            // rows from a generation where it was not.
-            //
-            // Bounded by the answer, not by the corpus. The exempt filter and the
-            // cut both run in SQL now; this used to materialise every dead row of
-            // the generation and drop almost all of them here — 80,000 read to show
-            // 66 on the benchmark corpus. One more row than the budget can seat is
-            // read on purpose, so `budget_take` still sees something it cannot fit
-            // and reports `truncated` for the right reason.
-            let limit = (token_budget / DEAD_SYMBOL_TOKENS) as usize + 1;
+
+            let mut explicit_paths: Vec<String> = Vec::new();
+            let mut languages: Vec<String> = Vec::new();
+            let mut kinds: Vec<String> = Vec::new();
+            if let Some(f) = options.filter {
+                for raw in f.paths() {
+                    let rel = crate::scope::relative_to_root(raw, repo_root.as_deref())?;
+                    if !explicit_paths.contains(&rel) {
+                        explicit_paths.push(rel);
+                    }
+                }
+                languages = f.languages().to_vec();
+                kinds = f.kinds().to_vec();
+            }
+
+            let mut delta_basis: Option<crate::model::DeltaBasis> = None;
+            let mut effective_paths = explicit_paths.clone();
+            let mut empty_touched_scope = false;
+
+            if let Some(since) = options.since {
+                let mode = if options.delta {
+                    crate::model::DeltaMode::Delta
+                } else {
+                    crate::model::DeltaMode::Touched
+                };
+                let mut basis = crate::delta::resolve_delta_basis(
+                    self.store,
+                    repo_root.as_deref().map(std::path::Path::new),
+                    since,
+                    mode,
+                    Some(head_gen),
+                )?;
+                if let Some(reason) = basis.delta_incomplete.clone() {
+                    let mut resp = budget_take(Vec::new(), token_budget, |_| DEAD_SYMBOL_TOKENS);
+                    resp.walk_incomplete = Some(reason);
+                    resp.delta_basis = Some(basis);
+                    return Ok(resp);
+                }
+                if mode == crate::model::DeltaMode::Touched {
+                    let base_sha = basis.base_sha.as_deref().unwrap_or("");
+                    let head_sha = if self.stacked.is_some_and(|s| s.has_delta_changes()) {
+                        None
+                    } else {
+                        self.store.latest_generation_head_sha().ok().flatten()
+                    };
+                    let root_path = repo_root
+                        .as_deref()
+                        .map(std::path::Path::new)
+                        .expect("repo_root checked by resolve_delta_basis");
+                    let mut changed =
+                        match crate::delta::git_changed_files(root_path, base_sha, head_sha.as_deref()) {
+                            Ok(files) => files,
+                            Err(reason) => {
+                                basis.delta_incomplete = Some(reason.clone());
+                                let mut resp =
+                                    budget_take(Vec::new(), token_budget, |_| DEAD_SYMBOL_TOKENS);
+                                resp.walk_incomplete = Some(reason);
+                                resp.delta_basis = Some(basis);
+                                return Ok(resp);
+                            }
+                        };
+                    if !explicit_paths.is_empty() {
+                        changed.retain(|p| {
+                            explicit_paths
+                                .iter()
+                                .any(|prefix| devmap_analyze::path_is_under(p, prefix))
+                        });
+                    }
+                    if changed.is_empty() {
+                        empty_touched_scope = true;
+                    } else {
+                        effective_paths = changed;
+                    }
+                }
+                delta_basis = Some(basis);
+            }
+
+            if empty_touched_scope {
+                let mut resp = budget_take(Vec::new(), token_budget, |_| DEAD_SYMBOL_TOKENS);
+                resp.excluded = Some(devmap_analyze::ExcludedPopulation::default());
+                resp.dead_clusters = Some(Vec::new());
+                resp.unreachable_files = Some(Vec::new());
+                resp.unwired_candidates = Some(Vec::new());
+                resp.delta_basis = delta_basis;
+                return Ok(resp);
+            }
+
+            let dead_filter = if effective_paths.is_empty()
+                && languages.is_empty()
+                && kinds.is_empty()
+                && options.min_confidence == 0.0
+            {
+                None
+            } else {
+                Some(devmap_store::DeadFilter {
+                    paths: effective_paths,
+                    languages,
+                    kinds,
+                    min_confidence: options.min_confidence,
+                })
+            };
+
+            let is_delta = delta_basis
+                .as_ref()
+                .is_some_and(|b| b.mode == crate::model::DeltaMode::Delta);
+            let limit = if is_delta {
+                usize::MAX
+            } else {
+                (token_budget / DEAD_SYMBOL_TOKENS) as usize + 1
+            };
             self.cancel.check()?;
             let page = if let Some(stacked) = self.stacked {
                 stacked.dead_page_filtered(limit, dead_filter.as_ref(), &self.cancel)?
@@ -3309,32 +3412,73 @@ impl<'a> StoreQueryEngine<'a> {
                     reason: "no persisted generation is available".to_string(),
                 }));
             };
+
             let mut rows = page.rows;
+            let mut total_non_exempt = page.total_non_exempt;
+            let mut dead_clusters = page.dead_clusters;
+            let mut unwired = page.unwired;
+
+            if is_delta {
+                let base_gen = delta_basis
+                    .as_ref()
+                    .and_then(|b| b.base_generation_id)
+                    .expect("delta mode checked base_generation_id");
+                self.cancel.check()?;
+                let Some(base_page) = self.store.dead_page_filtered_for_generation(
+                    base_gen,
+                    usize::MAX,
+                    dead_filter.as_ref(),
+                )? else {
+                    let reason = format!(
+                        "base generation {base_gen} was pruned before delta comparison completed; \
+                         rebuild the base revision or omit `--delta`"
+                    );
+                    if let Some(ref mut basis) = delta_basis {
+                        basis.delta_incomplete = Some(reason.clone());
+                    }
+                    let mut resp = budget_take(Vec::new(), token_budget, |_| DEAD_SYMBOL_TOKENS);
+                    resp.walk_incomplete = Some(reason);
+                    resp.delta_basis = delta_basis;
+                    return Ok(resp);
+                };
+                rows = crate::delta::diff_dead_rows(rows, &base_page.rows);
+                total_non_exempt = rows.len();
+                if let (Some(ref mut head_scan), Some(base_scan)) =
+                    (&mut dead_clusters, base_page.dead_clusters)
+                {
+                    if !head_scan.refused_oversized_graph && !base_scan.refused_oversized_graph {
+                        head_scan.clusters = crate::delta::diff_dead_clusters(
+                            std::mem::take(&mut head_scan.clusters),
+                            &base_scan.clusters,
+                        );
+                        head_scan.unreachable_files = crate::delta::diff_string_paths(
+                            std::mem::take(&mut head_scan.unreachable_files),
+                            &base_scan.unreachable_files,
+                        );
+                    }
+                }
+                if let (Some(ref mut head_unwired), Some(base_unwired)) =
+                    (&mut unwired, base_page.unwired)
+                {
+                    head_unwired.paths = crate::delta::diff_string_paths(
+                        std::mem::take(&mut head_unwired.paths),
+                        &base_unwired.paths,
+                    );
+                }
+            }
+
             self.locate_dead_evidence(&mut rows)?;
             let mut response = budget_take(rows, token_budget, |_| DEAD_SYMBOL_TOKENS);
             response.excluded = Some(page.excluded);
-            // `budget_take` counts the page it was handed, and the page is now a
-            // bounded read — so the generation-wide count has to be restored as the
-            // denominator, exactly as `explore` does for definitions. Without this
-            // a capped list would report itself as the whole truth.
-            response.total = u32::try_from(page.total_non_exempt)
+            response.total = u32::try_from(total_non_exempt)
                 .unwrap_or(u32::MAX)
                 .max(response.shown);
             response.hidden = response.total.saturating_sub(response.shown);
             response.truncated = response.hidden > 0;
             response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
             self.note_failed_parses(&mut response)?;
-            // The other half of the answer, and until now the half nothing could
-            // see. A one-hop inbound-edge join structurally cannot report a
-            // subsystem whose functions call each other, so a `dead` answer without
-            // the component pass is not a shorter list — it is a list missing an
-            // entire class of finding. `DeadClusterScan::clusters` is capped at
-            // `DEAD_CLUSTER_CAP` by the producer, so this needs no budget of its
-            // own; what the cap dropped travels beside it.
-            if let Some(scan) = page.dead_clusters {
+            if let Some(scan) = dead_clusters {
                 if scan.refused_oversized_graph {
-                    // The one outcome an `Option<Vec<_>>` cannot hold. Leaving the
-                    // empty list here would say the walk ran and found nothing.
                     response.dead_clusters_incomplete = Some(format!(
                         "the call graph exceeded {} distinct symbols, so no \
                      component scan ran for this generation",
@@ -3354,7 +3498,7 @@ impl<'a> StoreQueryEngine<'a> {
             let unwired_dropped = self.stacked.and_then(|s| s.unwired_dropped_reason());
             if let Some(reason) = unwired_dropped {
                 response.unwired_incomplete = Some(reason);
-            } else if let Some(scan) = page.unwired {
+            } else if let Some(scan) = unwired {
                 response.unwired_excluded = Some(scan.excluded());
                 response.unwired_candidates = Some(scan.paths);
             } else {
@@ -3363,6 +3507,7 @@ impl<'a> StoreQueryEngine<'a> {
                         .to_string(),
                 );
             }
+            response.delta_basis = delta_basis;
             Ok(response)
         })
     }
@@ -3493,15 +3638,26 @@ impl<'a> StoreQueryEngine<'a> {
                     ),
                 }));
             }
-            if self.store.latest_generation_id()?.is_none() {
+            if options.delta && options.since.is_none() {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "--delta requires --since <REV> to select a base revision".to_string(),
+                }));
+            }
+            let Some(head_gen) = self.store.latest_generation_id()? else {
                 return Ok(CloneReport {
                     groups: unavailable_response(ResolutionAvailability::Unavailable {
                         reason: "no persisted generation is available".to_string(),
                     }),
                     signed_symbols: 0,
                     unsigned_symbols: 0,
+                    delta_basis: None,
                 });
-            }
+            };
+            let repo_root = self
+                .stacked
+                .map(|s| s.worktree_root().to_string_lossy().into_owned())
+                .or_else(|| self.latest_repo_root().ok().flatten());
+
             // Both the candidate read and the grouping cover every signed symbol of
             // the generation before the budget cuts anything.
             self.cancel.check()?;
@@ -3528,18 +3684,22 @@ impl<'a> StoreQueryEngine<'a> {
                 });
             }
             self.cancel.check()?;
-            let under = match options.under {
-                None => None,
-                Some(raw) => {
-                    let root = self.latest_repo_root()?;
-                    let scope = clone_path_scope(raw, root.as_deref())
+
+            // Normalize explicit path prefixes (`under` and `paths`).
+            let mut explicit_scopes: Vec<String> = Vec::new();
+            let raw_explicit: Vec<&str> = options
+                .under
+                .into_iter()
+                .chain(options.paths.iter().map(String::as_str))
+                .collect();
+            if !raw_explicit.is_empty() {
+                let scope_files = self.latest_scope_inputs()?;
+                for raw in raw_explicit {
+                    let scope = clone_path_scope(raw, repo_root.as_deref())
                         .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
-                    // Asked of the candidates first, then of every indexed file:
-                    // a file with no signed body is still a path the caller may
-                    // name, and its answer is "no groups" rather than a refusal.
                     let indexed = candidates.iter().any(|candidate| {
                         devmap_analyze::path_is_under(&candidate.file_path, &scope)
-                    }) || self.latest_scope_inputs()?.is_some_and(|(_, _, files)| {
+                    }) || scope_files.as_ref().is_some_and(|(_, _, files)| {
                         files
                             .iter()
                             .any(|(path, _)| devmap_analyze::path_is_under(path, &scope))
@@ -3554,11 +3714,102 @@ impl<'a> StoreQueryEngine<'a> {
                             ),
                         }));
                     }
-                    Some(scope)
+                    if !explicit_scopes.contains(&scope) {
+                        explicit_scopes.push(scope);
+                    }
                 }
-            };
+            }
+
+            let mut delta_basis: Option<crate::model::DeltaBasis> = None;
+            let mut effective_scopes = explicit_scopes.clone();
+            let mut empty_touched_scope = false;
+
+            if let Some(since) = options.since {
+                let mode = if options.delta {
+                    crate::model::DeltaMode::Delta
+                } else {
+                    crate::model::DeltaMode::Touched
+                };
+                let mut basis = crate::delta::resolve_delta_basis(
+                    self.store,
+                    repo_root.as_deref().map(std::path::Path::new),
+                    since,
+                    mode,
+                    Some(head_gen),
+                )?;
+                if let Some(reason) = basis.delta_incomplete.clone() {
+                    let mut groups = budget_take(Vec::new(), token_budget, clone_group_tokens);
+                    groups.walk_incomplete = Some(reason);
+                    groups.delta_basis = Some(basis.clone());
+                    let signed_symbols = candidates.iter().filter(|c| !c.is_block).count();
+                    return Ok(CloneReport {
+                        groups,
+                        signed_symbols,
+                        unsigned_symbols: unsigned,
+                        delta_basis: Some(basis),
+                    });
+                }
+                if mode == crate::model::DeltaMode::Touched {
+                    let base_sha = basis.base_sha.as_deref().unwrap_or("");
+                    let head_sha = if self.stacked.is_some_and(|s| s.has_delta_changes()) {
+                        None
+                    } else {
+                        self.store.latest_generation_head_sha().ok().flatten()
+                    };
+                    let root_path = repo_root
+                        .as_deref()
+                        .map(std::path::Path::new)
+                        .expect("repo_root checked by resolve_delta_basis");
+                    let mut changed =
+                        match crate::delta::git_changed_files(root_path, base_sha, head_sha.as_deref()) {
+                            Ok(files) => files,
+                            Err(reason) => {
+                                basis.delta_incomplete = Some(reason.clone());
+                                let mut groups =
+                                    budget_take(Vec::new(), token_budget, clone_group_tokens);
+                                groups.walk_incomplete = Some(reason);
+                                groups.delta_basis = Some(basis.clone());
+                                let signed_symbols =
+                                    candidates.iter().filter(|c| !c.is_block).count();
+                                return Ok(CloneReport {
+                                    groups,
+                                    signed_symbols,
+                                    unsigned_symbols: unsigned,
+                                    delta_basis: Some(basis),
+                                });
+                            }
+                        };
+                    if !explicit_scopes.is_empty() {
+                        changed.retain(|p| {
+                            explicit_scopes
+                                .iter()
+                                .any(|prefix| devmap_analyze::path_is_under(p, prefix))
+                        });
+                    }
+                    if changed.is_empty() {
+                        empty_touched_scope = true;
+                    } else {
+                        effective_scopes = changed;
+                    }
+                }
+                delta_basis = Some(basis);
+            }
+
+            if empty_touched_scope {
+                let mut groups = budget_take(Vec::new(), token_budget, clone_group_tokens);
+                groups.delta_basis = delta_basis.clone();
+                let signed_symbols = candidates.iter().filter(|c| !c.is_block).count();
+                return Ok(CloneReport {
+                    groups,
+                    signed_symbols,
+                    unsigned_symbols: unsigned,
+                    delta_basis,
+                });
+            }
+
             let include_near =
                 options.kind.is_none() || options.kind == Some(devmap_analyze::CloneKind::Near);
+            let under_refs: Vec<&str> = effective_scopes.iter().map(String::as_str).collect();
             let summary = devmap_analyze::group_clones_with_options(
                 &candidates,
                 unsigned,
@@ -3566,10 +3817,10 @@ impl<'a> StoreQueryEngine<'a> {
                     min_similarity: options.min_similarity,
                     include_near,
                     cross_file_only: options.cross_file_only,
-                    under: under.as_deref(),
+                    under: &under_refs,
                 },
             );
-            let matching: Vec<_> = summary
+            let mut matching: Vec<_> = summary
                 .groups
                 .into_iter()
                 .filter(|group| options.kind.is_none_or(|wanted| group.kind == wanted))
@@ -3580,10 +3831,75 @@ impl<'a> StoreQueryEngine<'a> {
                     devmap_analyze::CloneGranularity::All => true,
                 })
                 .collect();
+
+            if delta_basis
+                .as_ref()
+                .is_some_and(|b| b.mode == crate::model::DeltaMode::Delta)
+            {
+                let base_gen = delta_basis
+                    .as_ref()
+                    .and_then(|b| b.base_generation_id)
+                    .expect("delta mode checked base_generation_id");
+                self.cancel.check()?;
+                let Some((mut base_candidates, base_unsigned)) =
+                    self.store.clone_candidates_for_generation(base_gen)?
+                else {
+                    let reason = format!(
+                        "base generation {base_gen} was pruned before clone delta comparison completed; \
+                         rebuild the base revision or omit `--delta`"
+                    );
+                    if let Some(ref mut basis) = delta_basis {
+                        basis.delta_incomplete = Some(reason.clone());
+                    }
+                    let mut groups = budget_take(Vec::new(), token_budget, clone_group_tokens);
+                    groups.walk_incomplete = Some(reason);
+                    groups.delta_basis = delta_basis.clone();
+                    return Ok(CloneReport {
+                        groups,
+                        signed_symbols: summary.signed_symbols,
+                        unsigned_symbols: summary.unsigned_symbols,
+                        delta_basis,
+                    });
+                };
+                if matches!(
+                    options.granularity,
+                    devmap_analyze::CloneGranularity::Blocks
+                        | devmap_analyze::CloneGranularity::All
+                ) {
+                    if let Some(base_blocks) =
+                        self.store.clone_block_candidates_for_generation(base_gen)?
+                    {
+                        base_candidates.extend(base_blocks);
+                    }
+                }
+                if !options.include_tests {
+                    base_candidates.retain(|candidate| {
+                        !devmap_extract::languages::is_test_path(&candidate.file_path)
+                    });
+                }
+                // Group BASE without path scoping so an existing group that
+                // expands into a newly scoped path is classified as `Expanded`
+                // rather than `New`.
+                let base_summary = devmap_analyze::group_clones_with_options(
+                    &base_candidates,
+                    base_unsigned,
+                    devmap_analyze::CloneGroupOptions {
+                        min_similarity: options.min_similarity,
+                        include_near,
+                        cross_file_only: options.cross_file_only,
+                        under: &[],
+                    },
+                );
+                matching = crate::delta::diff_clone_groups(matching, &base_summary.groups);
+            }
+
+            let mut groups = budget_take(matching, token_budget, clone_group_tokens);
+            groups.delta_basis = delta_basis.clone();
             Ok(CloneReport {
-                groups: budget_take(matching, token_budget, clone_group_tokens),
+                groups,
                 signed_symbols: summary.signed_symbols,
                 unsigned_symbols: summary.unsigned_symbols,
+                delta_basis,
             })
         })
     }
@@ -3898,8 +4214,30 @@ impl<'a> StoreQueryEngine<'a> {
         paths: &[String],
         include_churn: bool,
     ) -> anyhow::Result<DiagnosticsReport> {
+        self.diagnostics_with_options(
+            token_budget,
+            &DiagnosticsOptions {
+                paths,
+                include_churn,
+                ..DiagnosticsOptions::default()
+            },
+        )
+    }
+
+    /// Unified diagnostics envelope with full SQL-filtered dead-symbol options,
+    /// multi-path clone filtering, and `--since` / `--delta` baseline diffing.
+    pub fn diagnostics_with_options(
+        &self,
+        token_budget: u32,
+        options: &DiagnosticsOptions<'_>,
+    ) -> anyhow::Result<DiagnosticsReport> {
         self.exit(|| {
             self.cancel.check()?;
+            if options.delta && options.since.is_none() {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "--delta requires --since <REV> to select a base revision".to_string(),
+                }));
+            }
             let freshness = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
                 stacked.delta_source_freshness()
             } else {
@@ -3928,6 +4266,7 @@ impl<'a> StoreQueryEngine<'a> {
                         }),
                         signed_symbols: 0,
                         unsigned_symbols: 0,
+                        delta_basis: None,
                     },
                     graph_intel: DiagnosticsGraphIntel {
                         hotspots_computed: false,
@@ -3935,125 +4274,77 @@ impl<'a> StoreQueryEngine<'a> {
                         incomplete_reason: Some(reason),
                         ..DiagnosticsGraphIntel::default()
                     },
+                    delta_basis: None,
                 });
             };
 
-            let repo_root = self.latest_repo_root()?;
-            let scoped_paths = normalize_diagnostic_scopes(paths, repo_root.as_deref())?;
+            let repo_root = self
+                .stacked
+                .map(|s| s.worktree_root().to_string_lossy().into_owned())
+                .or_else(|| self.latest_repo_root().ok().flatten());
+            let scoped_paths = normalize_diagnostic_scopes(options.paths, repo_root.as_deref())?;
             let in_scope = |file_path: &str| -> bool {
                 scoped_paths.is_empty()
                     || scoped_paths
                         .iter()
                         .any(|scope| devmap_analyze::path_is_under(file_path, scope))
             };
+            let include_churn = options.include_churn;
 
             // Split token budget across dead symbols and clones so neither
             // starves the other.
             let dead_budget = (token_budget / 2).max(DEAD_SYMBOL_TOKENS);
             let clone_budget = token_budget.saturating_sub(dead_budget).max(128);
 
-            // 1. Dead symbols + abandoned clusters + excluded population.
-            // When scoped, read a generous page before filtering so legacy
-            // dead symbols outside the diff do not starve changed files.
-            let dead_limit = if scoped_paths.is_empty() {
-                (dead_budget / DEAD_SYMBOL_TOKENS) as usize + 1
-            } else {
-                ((dead_budget / DEAD_SYMBOL_TOKENS) as usize)
-                    .saturating_mul(16)
-                    .clamp(512, 8192)
-            };
+            // 1. Dead symbols + abandoned clusters + excluded population via
+            // SQL filtering (eliminating the legacy 512..8192 in-memory cap).
             self.cancel.check()?;
-            let dead_page = if let Some(stacked) = self.stacked {
-                stacked.dead_page(dead_limit, &self.cancel)?
-            } else {
-                self.store.dead_page(dead_limit)?
-            };
-            let mut dead = match dead_page {
-                None => unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: "no persisted generation is available".to_string(),
-                }),
-                Some(page) => {
-                    let page_truncated_before_scope =
-                        !scoped_paths.is_empty() && page.total_non_exempt > page.rows.len();
-                    let mut rows: Vec<_> = page
-                        .rows
-                        .into_iter()
-                        .filter(|row| in_scope(&row.file_path))
-                        .collect();
-                    self.locate_dead_evidence(&mut rows)?;
-                    let mut response = budget_take(rows, dead_budget, |_| DEAD_SYMBOL_TOKENS);
-                    response.source_freshness = freshness.clone();
-                    response.excluded = Some(page.excluded);
-                    if scoped_paths.is_empty() {
-                        response.total = u32::try_from(page.total_non_exempt)
-                            .unwrap_or(u32::MAX)
-                            .max(response.shown);
-                        response.hidden = response.total.saturating_sub(response.shown);
-                        response.truncated = response.hidden > 0;
-                    }
-                    response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
-                    if page_truncated_before_scope {
-                        response.walk_incomplete = devmap_analyze::combine_reasons(
-                            response.walk_incomplete.take(),
-                            Some(format!(
-                                "dead symbol scan capped at {} of {} generation rows before path scoping",
-                                dead_limit, page.total_non_exempt
-                            )),
-                        );
-                    }
-                    self.note_failed_parses(&mut response)?;
-                    if let Some(scan) = page.dead_clusters {
-                        if scan.refused_oversized_graph {
-                            response.dead_clusters_incomplete = Some(format!(
-                                "the call graph exceeded {} distinct symbols, so no \
-                                 component scan ran for this generation",
-                                devmap_analyze::dead_clusters::DEAD_CLUSTER_MAX_NODES
-                            ));
-                        } else {
-                            response.dead_clusters_truncated = scan.truncated_clusters;
-                            let clusters: Vec<_> = scan
-                                .clusters
-                                .into_iter()
-                                .filter(|cluster| {
-                                    scoped_paths.is_empty()
-                                        || cluster.members.iter().any(|member| {
-                                            let file = member.split("::").next().unwrap_or(member);
-                                            in_scope(file)
-                                        })
-                                })
-                                .collect();
-                            response.dead_clusters = Some(clusters);
-                        }
-                    }
-                    response
+            let name_filter = crate::scope::NameQueryFilter::new(
+                &scoped_paths,
+                options.languages,
+                options.kinds,
+            )?;
+            let mut dead = self.dead_symbols_with_options(
+                dead_budget,
+                &DeadQueryOptions {
+                    filter: name_filter.as_ref(),
+                    min_confidence: options.min_confidence,
+                    since: options.since,
+                    delta: options.delta,
+                },
+            )?;
+            dead.source_freshness = freshness.clone();
+            if let Some(ref mut clusters) = dead.dead_clusters {
+                if !scoped_paths.is_empty() {
+                    clusters.retain(|cluster| {
+                        cluster.members.iter().any(|member| {
+                            let file = member.split("::").next().unwrap_or(member);
+                            in_scope(file)
+                        })
+                    });
                 }
-            };
+            }
+            let delta_basis = dead.delta_basis.clone();
 
-            // 2. Clones (scoped to groups touching any scoped path, keeping
-            // every member of matching groups so the duplicate location is visible).
+            // 2. Clones (multi-path + optional baseline delta, keeping every
+            // member of matching groups so duplicate locations remain visible).
             self.cancel.check()?;
-            let (candidates, unsigned) = if let Some(stacked) = self.stacked {
-                stacked.latest_clone_candidates()?
-            } else {
-                self.store.latest_clone_candidates()?
-            };
-            self.cancel.check()?;
-            let summary = devmap_analyze::group_clones(&candidates, unsigned);
-            let matching_clones: Vec<_> = summary
-                .groups
-                .into_iter()
-                .filter(|group| {
-                    scoped_paths.is_empty()
-                        || group.members.iter().any(|member| in_scope(&member.file_path))
-                })
-                .collect();
-            let mut clone_groups = budget_take(matching_clones, clone_budget, clone_group_tokens);
-            clone_groups.source_freshness = freshness.clone();
-            let clones = CloneReport {
-                groups: clone_groups,
-                signed_symbols: summary.signed_symbols,
-                unsigned_symbols: summary.unsigned_symbols,
-            };
+            let mut clones = self.clones_with_options(
+                clone_budget,
+                &CloneQueryOptions {
+                    kind: options.clone_kind,
+                    min_nodes: options.min_nodes,
+                    under: None,
+                    paths: &scoped_paths,
+                    include_tests: options.include_tests,
+                    cross_file_only: options.cross_file_only,
+                    min_similarity: options.min_similarity,
+                    granularity: options.granularity,
+                    since: options.since,
+                    delta: options.delta,
+                },
+            )?;
+            clones.groups.source_freshness = freshness.clone();
 
             // 3. Extractions + edges for unwired_candidates and graph_intel.
             self.cancel.check()?;
@@ -4160,6 +4451,7 @@ impl<'a> StoreQueryEngine<'a> {
                 unwired,
                 clones,
                 graph_intel,
+                delta_basis,
             })
         })
     }
@@ -5523,6 +5815,7 @@ impl<'a> StoreQueryEngine<'a> {
                 scope: None,
                 recovery: None,
                 access_accounting: None,
+                delta_basis: None,
             };
 
             // `Skipped` is here for the same reason `Failed` is, and the reason is
@@ -5841,16 +6134,28 @@ fn parse_status_name(outcome: &ParseOutcome) -> &'static str {
     }
 }
 
+/// Options for [`StoreQueryEngine::dead_symbols_with_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DeadQueryOptions<'a> {
+    pub filter: Option<&'a crate::scope::NameQueryFilter>,
+    pub min_confidence: f32,
+    pub since: Option<&'a str>,
+    pub delta: bool,
+}
+
 /// Options for [`StoreQueryEngine::clones_with_options`].
 #[derive(Debug, Clone, Copy)]
 pub struct CloneQueryOptions<'a> {
     pub kind: Option<devmap_analyze::CloneKind>,
     pub min_nodes: u32,
     pub under: Option<&'a str>,
+    pub paths: &'a [String],
     pub include_tests: bool,
     pub cross_file_only: bool,
     pub min_similarity: f32,
     pub granularity: devmap_analyze::CloneGranularity,
+    pub since: Option<&'a str>,
+    pub delta: bool,
 }
 
 impl Default for CloneQueryOptions<'_> {
@@ -5859,10 +6164,51 @@ impl Default for CloneQueryOptions<'_> {
             kind: None,
             min_nodes: 0,
             under: None,
+            paths: &[],
             include_tests: false,
             cross_file_only: false,
             min_similarity: devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
             granularity: devmap_analyze::CloneGranularity::Symbols,
+            since: None,
+            delta: false,
+        }
+    }
+}
+
+/// Options for [`StoreQueryEngine::diagnostics_with_options`].
+#[derive(Debug, Clone, Copy)]
+pub struct DiagnosticsOptions<'a> {
+    pub paths: &'a [String],
+    pub languages: &'a [String],
+    pub kinds: &'a [String],
+    pub min_confidence: f32,
+    pub clone_kind: Option<devmap_analyze::CloneKind>,
+    pub min_nodes: u32,
+    pub include_tests: bool,
+    pub cross_file_only: bool,
+    pub min_similarity: f32,
+    pub granularity: devmap_analyze::CloneGranularity,
+    pub include_churn: bool,
+    pub since: Option<&'a str>,
+    pub delta: bool,
+}
+
+impl Default for DiagnosticsOptions<'_> {
+    fn default() -> Self {
+        Self {
+            paths: &[],
+            languages: &[],
+            kinds: &[],
+            min_confidence: 0.0,
+            clone_kind: None,
+            min_nodes: 0,
+            include_tests: false,
+            cross_file_only: false,
+            min_similarity: devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
+            granularity: devmap_analyze::CloneGranularity::Symbols,
+            include_churn: true,
+            since: None,
+            delta: false,
         }
     }
 }

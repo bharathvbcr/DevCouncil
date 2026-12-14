@@ -2147,8 +2147,10 @@ impl Daemon {
         // watcher commits a generation per edit batch, and each one carries a
         // full copy of the repository (SC1). Vacuuming is left to the
         // maintenance loop so a watcher tick never stalls on an exclusive lock.
+        let pinned_owned = devmap_store::resolve_base_branch_head_shas(&self.root);
+        let pinned_refs: Vec<&str> = pinned_owned.iter().map(String::as_str).collect();
         self.store
-            .prune_generations_except_latest(GENERATION_RETENTION)?;
+            .prune_generations_keeping(GENERATION_RETENTION, &pinned_refs)?;
         // The watcher is where the cache leak actually bites: one row per edit
         // per file, forever (SC7). Runs after the generation prune so it sees
         // the retained set.
