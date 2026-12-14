@@ -283,10 +283,11 @@ func TestGateOnlyLetsGitReadAndRecordInARegisteredSiblingWorktree(t *testing.T) 
 		"push",
 	}
 	// Unmodelled git subcommands are now refused even earlier by the top-level
-	// closed git subcommand allowlist (command.git_read_argument).
+	// closed git subcommand allowlist (command.git_read_argument). Note that
+	// `update-ref` is refused even earlier by command.bypass_flag.
 	refusedByGitAllowlist := []string{
 		"stash", "stash drop", "stash pop", "stash push -m x", "stash list", "stash show",
-		"am fix.patch", "read-tree HEAD", "update-ref -d refs/heads/feat",
+		"am fix.patch", "read-tree HEAD",
 		"worktree remove ../x", "worktree list", "gc",
 	}
 	allowed := []string{

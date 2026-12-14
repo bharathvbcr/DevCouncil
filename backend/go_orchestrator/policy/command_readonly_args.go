@@ -84,12 +84,6 @@ func safeGitConfig(setting string) bool {
 	if key == "core.pager" || strings.HasPrefix(key, "pager.") {
 		return safePagers[value]
 	}
-	// Skipping the repository's own hooks is allowed only when pointed at the
-	// null device (/dev/null or NUL); any other value can point git at a
-	// writable hook directory.
-	if key == "core.hookspath" {
-		return hasEq && isNullDevice(value)
-	}
 	// Disabling fsmonitor is safe; any other value names a program git runs.
 	if key == "core.fsmonitor" {
 		return hasEq && strings.EqualFold(value, "false")
@@ -103,12 +97,6 @@ func safeGitConfig(setting string) bool {
 		}
 	}
 	return false
-}
-
-// isNullDevice reports whether value names the platform null device (/dev/null
-// on Unix or NUL on Windows).
-func isNullDevice(value string) bool {
-	return value == "/dev/null" || strings.EqualFold(value, "NUL")
 }
 
 // safeGitEnvironment reports whether a GIT_* assignment ahead of a git

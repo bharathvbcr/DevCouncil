@@ -61,7 +61,6 @@ func TestCommonReadOnlyGitOrientationPasses(t *testing.T) {
 		"git -c core.quotepath=off status --short",
 		`git -c "core.pager=less -R" diff`,
 		"git -c color.ui=always diff --stat",
-		"git -c core.hooksPath=/dev/null log -1 --oneline",
 		"GIT_PAGER=cat git log -3",
 		"GIT_INDEX_FILE=build/rank.index git diff --cached --stat HEAD",
 		"for b in main dev; do git log --oneline -1 $b; done",
@@ -87,21 +86,66 @@ func TestCommonReadOnlyGitOrientationPasses(t *testing.T) {
 	}
 }
 
-// Skipping the repository's own hooks is the person's call (owner decision,
-// 2026-10-24): --no-verify on a commit or a push is no longer a git-safety
-// refusal, while the force push beside it still is.
-func TestNoVerifyIsNotAGitSafetyRefusal(t *testing.T) {
-	for _, command := range []string{
+// Managed git hooks enforce secret scanning at commit, push, and ref-update
+// boundaries, so every hook-bypass vector is a hard command.bypass_flag denial.
+func TestHookBypassVectorsAreBlocked(t *testing.T) {
+	blocked := []string{
 		"git commit --no-verify -m x",
-		"git push --no-verify origin feature",
+		"git push --no-verify --dry-run origin feature",
 		`git commit "--no-verify" -m x`,
-	} {
-		if d := GitSafety(command); d.Action == Deny {
-			t.Errorf("GitSafety(%q) = deny %s: %s", command, d.Rule, d.Reason)
+		`git commit --no-'v'erify -m x`,
+		"git commit -n -m x",
+		"git commit -anm x",
+		"git commit -an",
+		"git -C . commit -n -m x",
+		"git -c core.hooksPath=/dev/null commit -m x",
+		"git -c core.hooksPath=/dev/null log -1 --oneline",
+		"git -c CORE.HOOKSPATH=/tmp/empty push origin feat",
+		"git --config-env=core.hooksPath=X commit -m x",
+		"git config core.hooksPath /dev/null",
+		"git config --local user.name bob",
+		"git config --unset core.hooksPath",
+		"git config --edit",
+		"git config set user.name bob",
+		"unset GIT_CONFIG_PARAMETERS",
+		"GIT_CONFIG_PARAMETERS= git commit -m x",
+		"env -u GIT_CONFIG_PARAMETERS git commit -m x",
+		"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath git commit -m x",
+		"env -i git commit -m x",
+		"git update-ref HEAD HEAD~1",
+		"git -C . update-ref refs/heads/main HEAD",
+		"git send-pack origin HEAD:refs/heads/feat",
+		"git commit-tree HEAD^{tree} -m x",
+		"git fast-import",
+	}
+	for _, command := range blocked {
+		d := GitSafety(command)
+		if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandBypassFlag {
+			t.Errorf("GitSafety(%q) = %s/%s/%s (%s); want deny/hard/%s",
+				command, d.Action, d.Severity, d.Rule, d.Reason, RuleCommandBypassFlag)
 		}
 	}
-	if d := GitSafety("git push --no-verify --force origin main"); d.Action != Deny || d.Rule != RuleCommandForcePush {
-		t.Errorf("a force push with --no-verify must still refuse as a force push, got %s/%s", d.Action, d.Rule)
+
+	allowed := []string{
+		"git commit -m x",
+		"git commit -am 'nice message'",
+		"git commit -m '-n'",
+		"git log -n 5",
+		"git clean -n",
+		"git add -n .",
+		"git config --get user.name",
+		"git config --list",
+		"git config -l",
+		"git config user.name",
+		"git push --dry-run origin feature",
+	}
+	for _, command := range allowed {
+		if d := GitSafety(command); d.Action == Deny {
+			t.Errorf("GitSafety(%q) = deny %s: %s; want allowed", command, d.Rule, d.Reason)
+		}
+	}
+	if d := GitSafety("git push --no-verify origin feature"); d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandBypassFlag {
+		t.Errorf("a non-dry-run push with --no-verify must refuse as a hard %s before the soft %s rule is reached, got %s/%s/%s", RuleCommandBypassFlag, RuleCommandRemotePush, d.Action, d.Severity, d.Rule)
 	}
 }
 
@@ -150,8 +194,8 @@ func TestClosedGitSubcommandAllowlistRefusesUnmodelledAndAliases(t *testing.T) {
 		{"git reflog -p", "reflog"},
 		{"git stash show -p", "stash"},
 		{"git stash pop", "stash"},
-		{"git config core.hooksPath ./hooks", "config"},
-		{"git update-ref HEAD HEAD", "update-ref"},
+		{"git config --list", "config"},
+		{"git read-tree HEAD", "read-tree"},
 		{"git am p.patch", "am"},
 		{"git difftool HEAD", "difftool"},
 		{"git archive HEAD .env", "archive"},
@@ -177,14 +221,29 @@ func TestGitGlobalOptionsAndEnvCheckedAcrossAllAllowlistedSubcommands(t *testing
 	gate := CommandGate{HardRules: true, Root: readOnlyRoot(t)}
 	broadTask := &dc.Task{ID: "t1", AllowedCommands: []string{"git *", "env *"}}
 
-	refused := []string{
-		// Writable core.hooksPath must be refused on every subcommand.
+	// core.hooksPath overrides (including null-device values) and GIT_CONFIG_COUNT
+	// are refused hard by command.bypass_flag before read-only argument checks.
+	hookBypass := []string{
 		"git -c core.hooksPath=./hooks status",
 		"git -c core.hooksPath=.githooks commit -m x",
 		"git -c core.hooksPath=.husky add a.go",
 		"git -c CORE.HOOKSPATH=./hooks status",
 		"git -c core.hooksPath status",
 		"git -c core.hooksPath=/dev/null/../hooks status",
+		"git -c core.hooksPath=/dev/null status",
+		"git -c core.hooksPath=NUL status",
+		"git -c core.hooksPath=/dev/null commit -m x",
+		"GIT_CONFIG_COUNT=0 git commit -m x",
+	}
+	for _, command := range hookBypass {
+		d := gate.EvaluateCommand(command, broadTask)
+		if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandBypassFlag {
+			t.Errorf("%q = %s/%s/%s (%s); want deny/hard/%s",
+				command, d.Action, d.Severity, d.Rule, d.Reason, RuleCommandBypassFlag)
+		}
+	}
+
+	refused := []string{
 		// Non-false core.fsmonitor must be refused.
 		"git -c core.fsmonitor=./evil.sh status",
 		"git -c core.fsmonitor=true status",
@@ -203,7 +262,7 @@ func TestGitGlobalOptionsAndEnvCheckedAcrossAllAllowlistedSubcommands(t *testing
 		"GIT_EXTERNAL_DIFF=./evil.sh git commit -m x",
 		"GIT_EDITOR=./evil.sh git commit",
 		"GIT_EXEC_PATH=/tmp git add a.go",
-		"GIT_CONFIG_COUNT=0 git commit -m x",
+		"GIT_CONFIG_GLOBAL=/tmp/cfg git commit -m x",
 		"GIT_DIR=/etc git branch",
 		"env GIT_SSH_COMMAND='sh -c id' git push origin feat",
 	}
@@ -215,11 +274,8 @@ func TestGitGlobalOptionsAndEnvCheckedAcrossAllAllowlistedSubcommands(t *testing
 		}
 	}
 
-	// Null-device core.hooksPath and core.fsmonitor=false remain allowed.
+	// core.fsmonitor=false and version queries remain allowed.
 	for _, command := range []string{
-		"git -c core.hooksPath=/dev/null status",
-		"git -c core.hooksPath=NUL status",
-		"git -c core.hooksPath=/dev/null commit -m x",
 		"git -c core.fsmonitor=false status",
 		"git --version",
 		"git version",
@@ -254,7 +310,7 @@ func TestAllowlistedGitSubcommandsAndSecretContentChecks(t *testing.T) {
 		"git restore a.go",
 		"git switch main",
 		"git fetch origin",
-		"git push origin feature",
+		"git push --dry-run origin feature",
 		"git pull origin feature",
 		"git merge feature",
 		"git rebase main",
