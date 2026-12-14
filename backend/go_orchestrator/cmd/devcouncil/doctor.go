@@ -76,6 +76,8 @@ type hostConfigReport struct {
 	HostCommandDefectWarning        string `json:"host_command_defect_warning,omitempty"`
 	DuplicateMCPRegistrationWarning string `json:"duplicate_mcp_registration_warning,omitempty"`
 	DuplicateSkillsWarning          string `json:"duplicate_skills_warning,omitempty"`
+	SkillsReceiptWarning            string `json:"skills_receipt_warning,omitempty"`
+	PluginWarning                   string `json:"plugin_warning,omitempty"`
 }
 
 // componentReceiptsReport summarizes components.json under the install prefix.
@@ -253,6 +255,8 @@ func inspectHostConfig(parent context.Context, root string, budget time.Duration
 		HostCommandDefectWarning        *string `json:"host_command_defect_warning"`
 		DuplicateMCPRegistrationWarning *string `json:"duplicate_mcp_registration_warning"`
 		DuplicateSkillsWarning          *string `json:"duplicate_skills_warning"`
+		SkillsReceiptWarning            *string `json:"skills_receipt_warning"`
+		PluginWarning                   *string `json:"plugin_warning"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
 		return nil, nil, fmt.Errorf("devmap doctor returned invalid JSON: %w", err)
@@ -281,6 +285,14 @@ func inspectHostConfig(parent context.Context, root string, budget time.Duration
 	if payload.DuplicateSkillsWarning != nil && *payload.DuplicateSkillsWarning != "" {
 		cfg.DuplicateSkillsWarning = *payload.DuplicateSkillsWarning
 		warnings = append(warnings, "duplicate skills: "+cfg.DuplicateSkillsWarning)
+	}
+	if payload.SkillsReceiptWarning != nil && *payload.SkillsReceiptWarning != "" {
+		cfg.SkillsReceiptWarning = *payload.SkillsReceiptWarning
+		warnings = append(warnings, "skills receipt: "+cfg.SkillsReceiptWarning)
+	}
+	if payload.PluginWarning != nil && *payload.PluginWarning != "" {
+		cfg.PluginWarning = *payload.PluginWarning
+		warnings = append(warnings, "plugin: "+cfg.PluginWarning)
 	}
 	return cfg, warnings, nil
 }

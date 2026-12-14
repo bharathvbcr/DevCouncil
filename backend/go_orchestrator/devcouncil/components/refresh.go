@@ -105,32 +105,34 @@ func refreshInstalledAssets(prefix string, opts Options) RefreshReport {
 		// 2. Refresh embedded skills when .devcouncil-skills.json exists.
 		skillsReceipt := filepath.Join(root, ".devcouncil-skills.json")
 		if info, err := os.Stat(skillsReceipt); err == nil && !info.IsDir() {
-			dests := existingSkillDestinations(root, skillsReceipt)
-			if len(dests) > 0 {
-				if devmapBin == "" {
-					report.Notes = append(report.Notes, "skipped skills refresh (devmap binary not found)")
+			if devmapBin == "" {
+				report.Notes = append(report.Notes, "skipped skills refresh (devmap binary not found)")
+			} else {
+				loaded, err := skills.Embedded.Load()
+				if err != nil {
+					report.Errors = append(report.Errors, fmt.Sprintf("skills (domain): %v", err))
 				} else {
-					loaded, err := skills.Embedded.Load()
-					if err != nil {
-						report.Errors = append(report.Errors, fmt.Sprintf("skills (domain): %v", err))
-					} else if _, err := skills.Scaffold(skills.Options{
-						Root:         root,
-						Skills:       loaded,
-						Destinations: dests,
-						DevmapBin:    devmapBin,
-					}); err != nil {
-						report.Errors = append(report.Errors, fmt.Sprintf("skills (domain): %v", err))
-					} else {
-						report.Refreshed = append(report.Refreshed, "skills:domain")
+					domainDests := recordedDomainSkillDestinations(skillsReceipt, loaded)
+					if len(domainDests) > 0 {
+						if _, err := skills.Scaffold(skills.Options{
+							Root:         root,
+							Skills:       loaded,
+							Destinations: domainDests,
+							DevmapBin:    devmapBin,
+						}); err != nil {
+							report.Errors = append(report.Errors, fmt.Sprintf("skills (domain): %v", err))
+						} else {
+							report.Refreshed = append(report.Refreshed, "skills:domain")
+						}
 					}
+				}
 
-					args := []string{"skills", "install", "--root", root}
-					for _, d := range dests {
-						args = append(args, "--dest", d)
-					}
-					if err := opts.runner().Run(devmapBin, args, root, nil); err != nil {
-						report.Errors = append(report.Errors, fmt.Sprintf("skills (devmap): %v", err))
-					} else {
+				res, err := devmap.New(devmapBin, root).RefreshDevmapSkills(context.Background(), nil, devmap.InstallApply)
+				if err != nil {
+					report.Errors = append(report.Errors, fmt.Sprintf("skills (devmap): %v", err))
+				} else {
+					report.Notes = append(report.Notes, res.Notes...)
+					if res.Matched > 0 || len(res.Written) > 0 {
 						report.Refreshed = append(report.Refreshed, "skills:devmap")
 					}
 				}
@@ -167,17 +169,21 @@ func refreshInstalledAssets(prefix string, opts Options) RefreshReport {
 	if home == "" {
 		home, _ = os.UserHomeDir()
 	}
-	if home != "" {
-		marketplaces := discoverManagedClaudePluginDirs(home)
-		for _, dir := range marketplaces {
-			if devmapBin == "" {
-				report.Notes = append(report.Notes, fmt.Sprintf("skipped claude-plugin refresh for %s (devmap binary not found)", dir))
-				continue
-			}
-			if err := opts.runner().Run(devmapBin, []string{"claude", "plugin", "--out", dir}, "", nil); err != nil {
-				report.Errors = append(report.Errors, fmt.Sprintf("claude-plugin (%s): %v", dir, err))
-			} else {
+	if home != "" && devmapBin != "" {
+		clientRoot := root
+		if clientRoot == "" {
+			clientRoot = home
+		}
+		res, err := devmap.New(devmapBin, clientRoot).RefreshClaudePlugins(context.Background(), home, "")
+		if err != nil {
+			report.Errors = append(report.Errors, fmt.Sprintf("claude-plugin: %v", err))
+		} else {
+			for _, dir := range res.Refreshed {
 				report.Refreshed = append(report.Refreshed, "claude-plugin:"+dir)
+			}
+			report.Notes = append(report.Notes, res.Notes...)
+			for _, errMsg := range res.Errors {
+				report.Errors = append(report.Errors, "claude-plugin: "+errMsg)
 			}
 		}
 	}
@@ -224,102 +230,47 @@ func recordedIntegrateHosts(root string) []string {
 	return hosts
 }
 
-// existingSkillDestinations returns skill layout roots recorded in the skills
-// receipt (or default destinations that already exist on disk).
-func existingSkillDestinations(root, receiptPath string) []string {
+// recordedDomainSkillDestinations returns skill layout roots recorded in the
+// skills receipt for DevCouncil's embedded domain skills. Unrecorded
+// directories on disk are never added, and DevMap-only entries are ignored so
+// `skills.Scaffold` is skipped when no domain skills appear in the receipt.
+func recordedDomainSkillDestinations(receiptPath string, domainSkills []skills.Skill) []string {
+	domainNames := make(map[string]bool, len(domainSkills))
+	for _, sk := range domainSkills {
+		domainNames[sk.Name] = true
+	}
+	if len(domainNames) == 0 {
+		return nil
+	}
+	raw, err := os.ReadFile(receiptPath)
+	if err != nil {
+		return nil
+	}
+	var parsed struct {
+		Schema int               `json:"schema"`
+		Files  map[string]string `json:"files"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.Schema != 1 {
+		return nil
+	}
 	seen := map[string]bool{}
 	var dests []string
-	add := func(d string) {
-		d = filepath.ToSlash(strings.TrimSpace(d))
-		if d == "" || seen[d] {
-			return
+	for rel := range parsed.Files {
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if len(parts) < 3 || parts[len(parts)-1] != "SKILL.md" {
+			continue
 		}
-		if info, err := os.Stat(filepath.Join(root, filepath.FromSlash(d))); err == nil && info.IsDir() {
-			seen[d] = true
-			dests = append(dests, d)
+		skillName := parts[len(parts)-2]
+		if !domainNames[skillName] {
+			continue
 		}
-	}
-	if raw, err := os.ReadFile(receiptPath); err == nil {
-		var parsed struct {
-			Files map[string]string `json:"files"`
+		dest := strings.TrimSpace(strings.Join(parts[:len(parts)-2], "/"))
+		if dest == "" || seen[dest] {
+			continue
 		}
-		if err := json.Unmarshal(raw, &parsed); err == nil {
-			for rel := range parsed.Files {
-				parts := strings.Split(filepath.ToSlash(rel), "/")
-				if len(parts) >= 3 && parts[len(parts)-1] == "SKILL.md" {
-					add(strings.Join(parts[:len(parts)-2], "/"))
-				}
-			}
-		}
-	}
-	for _, def := range []string{".claude/skills", ".cursor/skills", ".agents/skills"} {
-		add(def)
+		seen[dest] = true
+		dests = append(dests, dest)
 	}
 	slices.Sort(dests)
 	return dests
-}
-
-// discoverManagedClaudePluginDirs finds existing local-directory marketplace
-// roots for the managed `devmap-local` Claude plugin across ~/.claude,
-// $CLAUDE_CONFIG_DIR, and sibling ~/.claude-* profiles.
-func discoverManagedClaudePluginDirs(home string) []string {
-	var profiles []string
-	if envDir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR")); envDir != "" {
-		profiles = append(profiles, envDir)
-	}
-	profiles = append(profiles, filepath.Join(home, ".claude"))
-	if entries, err := os.ReadDir(home); err == nil {
-		for _, e := range entries {
-			if e.IsDir() && strings.HasPrefix(e.Name(), ".claude-") {
-				profiles = append(profiles, filepath.Join(home, e.Name()))
-			}
-		}
-	}
-
-	seen := map[string]bool{}
-	var out []string
-	addMarketplace := func(dir string) {
-		dir = filepath.Clean(dir)
-		if dir == "" || seen[dir] {
-			return
-		}
-		// Only refresh directories that already contain a managed DevMap plugin layout.
-		pluginDir := filepath.Join(dir, "devmap")
-		if _, err := os.Stat(filepath.Join(pluginDir, ".claude-plugin", "plugin.json")); err != nil {
-			if _, err2 := os.Stat(filepath.Join(pluginDir, "hooks", "hooks.json")); err2 != nil {
-				return
-			}
-		}
-		seen[dir] = true
-		out = append(out, dir)
-	}
-
-	for _, profile := range profiles {
-		knownPath := filepath.Join(profile, "plugins", "known_marketplaces.json")
-		raw, err := os.ReadFile(knownPath)
-		if err != nil {
-			continue
-		}
-		var known map[string]struct {
-			Source struct {
-				Source string `json:"source"`
-				Path   string `json:"path"`
-			} `json:"source"`
-			InstallLocation string `json:"installLocation"`
-		}
-		if err := json.Unmarshal(raw, &known); err != nil {
-			continue
-		}
-		entry, ok := known["devmap-local"]
-		if !ok {
-			continue
-		}
-		if entry.Source.Source == "directory" && entry.Source.Path != "" {
-			addMarketplace(entry.Source.Path)
-		} else if entry.InstallLocation != "" {
-			addMarketplace(entry.InstallLocation)
-		}
-	}
-	slices.Sort(out)
-	return out
 }
