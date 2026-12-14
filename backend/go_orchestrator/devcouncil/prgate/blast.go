@@ -28,6 +28,10 @@ const (
 	BlastDegPartialCoverage    = "blast_partial_coverage"
 	BlastDegUnknownUnavailable = "blast_unknown_unavailable"
 	BlastDegUnknownUnattrib    = "blast_unknown_unattributed"
+	// BlastDegResultTruncated: devmap cut lists out of its answer to fit a
+	// JSON byte budget. Not a completeness gap the incomplete-blast waiver
+	// covers: the walk may have finished, but the gate did not receive it.
+	BlastDegResultTruncated = "blast_result_truncated"
 
 	BlastNoticeImpactIncomplete   = "blast_impact_incomplete"
 	BlastNoticeTestsIncomplete    = "blast_affected_tests_incomplete"
@@ -518,6 +522,17 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 		}
 	}
 
+	// An answer cut to fit devmap's byte budget holds a prefix of each cut
+	// list, so every count and list above is a lower bound. It is Degraded,
+	// never a notice and never waived, and the blast is never complete.
+	if tr := blast.Truncation; tr != nil {
+		q.Complete = false
+		q.Degraded = append(q.Degraded, DegradedItem{
+			Code:    BlastDegResultTruncated,
+			Message: blastTruncationMessage(tr),
+		})
+	}
+
 	// The producer marks the blast incomplete for causes this qualifier treats
 	// as notice-only (owners_unavailable, binary no_post_image_lines). When
 	// every stated cause is notice-only, the blast is complete for the gate.
@@ -530,6 +545,33 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 	q.Degraded = sortDegradedItems(q.Degraded)
 	q.Notices = sortNoticeItems(q.Notices)
 	return q
+}
+
+// blastTruncationLists are the lists a truncation message names by name. The
+// pointer comes from the producer; only these fixed words reach the report.
+var blastTruncationLists = []string{"changed_files", "seeds", "impacted", "tests", "files", "modules", "unattributed", "unavailable", "owners"}
+
+// blastTruncationMessage describes a byte-budget cut in fixed vocabulary and
+// numbers only.
+func blastTruncationMessage(tr *devmap.BlastTruncation) string {
+	var cut []string
+	named := 0
+	for _, list := range blastTruncationLists {
+		for _, a := range tr.Arrays {
+			if a.Pointer == "/"+list {
+				named++
+				cut = append(cut, fmt.Sprintf("%s kept %d of %d", list, a.Kept, a.Total))
+				break
+			}
+		}
+	}
+	if len(tr.Arrays) == 0 {
+		cut = append(cut, "the lists cut were not named")
+	} else if other := max(tr.ArraysTotal, len(tr.Arrays)) - named; other > 0 {
+		cut = append(cut, fmt.Sprintf("%d other list(s) cut", other))
+	}
+	return fmt.Sprintf("DevMap cut its blast answer to fit a %d-byte budget (%d bytes uncut): %s; changed files, impact and affected tests are a lower bound.",
+		tr.BudgetBytes, tr.OriginalBytes, strings.Join(cut, ", "))
 }
 
 func summarizeBlastSubsystems(blast *devmap.Blast, m *repomap.Map) ([]SubsystemBlast, []string) {

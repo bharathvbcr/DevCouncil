@@ -600,8 +600,14 @@ func Evaluate(in EvalInput) Report {
 			break
 		}
 	}
+	// A changed_files list devmap cut to fit its byte budget is a prefix of
+	// the real one: it is held to the same subset rule (no foreign paths),
+	// and blast_result_truncated in blastQ.Degraded keeps the gate from passing.
+	// Compared exactly, 1 kept file of 526 read as a disagreement with git and
+	// hid every blocking finding behind blast_changed_files_mismatch.
+	changedCut := in.Blast != nil && in.Blast.Truncation.Cut("/changed_files")
 	blastChangedMismatch := blastQ.Available && !in.Range.RigorError && !blastQ.Error &&
-		!changedFilesConsistent(in.Range.ChangedFiles, in.Blast.ChangedFiles, blastPartial)
+		!changedFilesConsistent(in.Range.ChangedFiles, in.Blast.ChangedFiles, blastPartial || changedCut)
 
 	// Strict fail-closed outcome & exit-code mapping.
 	// Degraded NEVER maps to neutral or success.
