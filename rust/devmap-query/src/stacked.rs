@@ -3869,6 +3869,7 @@ impl StackedStore {
             if let Some(ext) = self.overlay.added_extractions.get(path) {
                 for block in &ext.clone_blocks {
                     candidates.push(devmap_analyze::CloneCandidate {
+                        repo: None,
                         file_path: path.clone(),
                         symbol_name: block.owner_name.clone(),
                         qualified_name: block.owner_qualified_name.clone(),

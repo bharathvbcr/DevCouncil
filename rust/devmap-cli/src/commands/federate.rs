@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use devmap_query::{
-    federate_clones_with_opts, federate_dead_with_opts, federate_impact_in, federate_status_in,
-    parse_clone_kind, workspace::workspace_path, FederateOptions, Freshness, OpenedWorkspace,
-    DEFAULT_FEDERATE_LIMIT,
+    federate_clones_with_options, federate_dead_with_opts, federate_impact_in, federate_status_in,
+    parse_clone_granularity, parse_clone_kind, workspace::workspace_path, FederateOptions,
+    FederatedCloneOptions, Freshness, OpenedWorkspace, DEFAULT_FEDERATE_LIMIT,
 };
 
 use crate::cli::{root_parser, Cli};
@@ -55,13 +55,13 @@ pub(crate) enum FederateAction {
         #[arg(long, default_value_t = false)]
         check_freshness: bool,
     },
-    /// Detect exact and structural duplicate code across sibling repositories in a workspace.
+    /// Detect exact, structural, and near duplicate code across sibling repositories in a workspace.
     Clones {
         /// Path to multi-repo workspace.json (defaults to this repository's workspace.json).
         #[arg(long, value_parser = root_parser())]
         workspace: Option<PathBuf>,
-        /// Filter by clone kind (`exact` or `structural`). Omit for both.
-        #[arg(long)]
+        /// Filter by clone kind (`exact`, `structural`, or `near`). Omit for all.
+        #[arg(long, value_parser = ["exact", "structural", "near"])]
         kind: Option<String>,
         /// Minimum AST node count for reported clone groups.
         #[arg(long, default_value_t = 0)]
@@ -69,6 +69,15 @@ pub(crate) enum FederateAction {
         /// Only report clone groups spanning two or more distinct repositories.
         #[arg(long, default_value_t = false)]
         cross_repo_only: bool,
+        /// Clone granularity: whole symbols, sub-function AST blocks, or both.
+        #[arg(long, value_parser = ["symbols", "blocks", "all"], default_value = "symbols")]
+        granularity: String,
+        /// Minimum AST shingle Jaccard similarity in (0.0, 1.0] for `near` clones.
+        #[arg(long, default_value_t = devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY)]
+        min_similarity: f32,
+        /// Include test files and test fixtures (excluded by default).
+        #[arg(long, default_value_t = false)]
+        include_tests: bool,
         /// Maximum clone groups to return (bounded completeness envelope; default 200, max 1000).
         #[arg(long, default_value_t = DEFAULT_FEDERATE_LIMIT)]
         limit: usize,
@@ -241,28 +250,40 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             kind,
             min_nodes,
             cross_repo_only,
+            granularity,
+            min_similarity,
+            include_tests,
             limit,
             allow_external_roots,
         } => {
             let parsed_kind = match kind.as_deref() {
                 Some(raw) => Some(parse_clone_kind(raw).ok_or_else(|| {
-                    anyhow::anyhow!("unknown clone kind {raw:?}: expected `exact` or `structural`")
+                    anyhow::anyhow!(
+                        "unknown clone kind {raw:?}: expected `exact`, `structural`, or `near`"
+                    )
                 })?),
                 None => None,
             };
+            let parsed_granularity = parse_clone_granularity(granularity).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unknown clone granularity {granularity:?}: expected `symbols`, `blocks`, or `all`"
+                )
+            })?;
             let (ws_path, registry_owner) = resolve_workspace_path(cli, workspace.as_ref());
             let opts = FederateOptions {
                 allow_external_roots: *allow_external_roots,
                 registry_owner,
             };
-            let report = federate_clones_with_opts(
-                &ws_path,
-                parsed_kind,
-                *min_nodes,
-                *cross_repo_only,
-                *limit,
-                opts,
-            )?;
+            let clone_opts = FederatedCloneOptions {
+                kind: parsed_kind,
+                min_nodes: *min_nodes,
+                cross_repo_only: *cross_repo_only,
+                granularity: parsed_granularity,
+                min_similarity: *min_similarity,
+                include_tests: *include_tests,
+                limit: *limit,
+            };
+            let report = federate_clones_with_options(&ws_path, clone_opts, opts)?;
             if cli.json {
                 emit_json(cli, &serde_json::to_value(&report)?)?;
             } else {
@@ -280,8 +301,13 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     report.walk_incomplete
                 );
                 for group in &report.groups {
+                    let scope = if group.is_block { " [block]" } else { "" };
+                    let sim = group
+                        .similarity
+                        .map(|s| format!(" sim={:.0}%", s * 100.0))
+                        .unwrap_or_default();
                     outln!(
-                        "  group    kind={:?} sig={:#018x} min_nodes={} repos={} cross_repo={} members={}",
+                        "  group    kind={:?}{scope}{sim} sig={:#018x} min_nodes={} repos={} cross_repo={} members={}",
                         group.kind,
                         group.signature,
                         group.min_nodes,
@@ -290,14 +316,28 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                         group.members.len() + group.members_omitted
                     );
                     for member in &group.members {
-                        outln!(
-                            "    member [{}] {}:{} ({}, nodes={})",
-                            member.repo,
-                            member.file_path,
-                            member.symbol_name,
-                            member.qualified_name,
-                            member.nodes
-                        );
+                        if let Some(block_kind) = member.block_kind.as_deref() {
+                            outln!(
+                                "    member [{}] {}:{}..{} {} ({}, block={}, nodes={})",
+                                member.repo,
+                                member.file_path,
+                                member.span_start,
+                                member.span_end,
+                                member.symbol_name,
+                                member.qualified_name,
+                                block_kind,
+                                member.nodes
+                            );
+                        } else {
+                            outln!(
+                                "    member [{}] {}:{} ({}, nodes={})",
+                                member.repo,
+                                member.file_path,
+                                member.symbol_name,
+                                member.qualified_name,
+                                member.nodes
+                            );
+                        }
                     }
                 }
                 for deg in &report.repos_degraded {

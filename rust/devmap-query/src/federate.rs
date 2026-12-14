@@ -207,7 +207,8 @@ pub struct FederatedImpactReport {
     pub hits: Vec<FederatedImpactHit>,
 }
 
-/// One symbol member inside a federated clone group, tagged with its repository.
+/// One symbol or sub-function block member inside a federated clone group,
+/// tagged with its repository.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FederatedCloneMember {
     pub repo: String,
@@ -217,10 +218,14 @@ pub struct FederatedCloneMember {
     pub span_start: usize,
     pub span_end: usize,
     pub nodes: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_block: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_kind: Option<String>,
 }
 
-/// One exact or structural duplicate group across workspace repositories.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One exact, structural, or near duplicate group across workspace repositories.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FederatedCloneGroup {
     pub kind: devmap_analyze::CloneKind,
     pub signature: u64,
@@ -230,6 +235,39 @@ pub struct FederatedCloneGroup {
     pub members: Vec<FederatedCloneMember>,
     #[serde(default)]
     pub members_omitted: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity: Option<f32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_block: bool,
+}
+
+/// Options controlling federated clone detection across workspace repositories.
+///
+/// Defaults match single-repo [`Engine::clones`](crate::StoreQueryEngine):
+/// whole symbols only, `DEFAULT_NEAR_MIN_SIMILARITY`, and test paths excluded.
+#[derive(Debug, Clone, Copy)]
+pub struct FederatedCloneOptions {
+    pub kind: Option<devmap_analyze::CloneKind>,
+    pub min_nodes: u32,
+    pub cross_repo_only: bool,
+    pub granularity: devmap_analyze::CloneGranularity,
+    pub min_similarity: f32,
+    pub include_tests: bool,
+    pub limit: usize,
+}
+
+impl Default for FederatedCloneOptions {
+    fn default() -> Self {
+        Self {
+            kind: None,
+            min_nodes: 0,
+            cross_repo_only: false,
+            granularity: devmap_analyze::CloneGranularity::Symbols,
+            min_similarity: devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
+            include_tests: false,
+            limit: DEFAULT_FEDERATE_LIMIT,
+        }
+    }
 }
 
 /// Bounded completeness envelope returned by `devmap federate clones`.
@@ -2763,8 +2801,8 @@ pub fn federate_impact_in(
     })
 }
 
-/// Group exact and structural code clones across every healthy repository in
-/// `workspace_path` using persisted 64-bit hashes.
+/// Group exact, structural, and near code clones across every healthy
+/// repository in `workspace_path` using persisted signatures and sketches.
 pub fn federate_clones(
     workspace_path: &Path,
     kind: Option<devmap_analyze::CloneKind>,
@@ -2791,12 +2829,33 @@ pub fn federate_clones_with_opts(
     limit: usize,
     opts: FederateOptions,
 ) -> Result<FederatedCloneReport> {
-    let workspace = OpenedWorkspace::from_manifest(workspace_path, &opts, Freshness::WalkTree)?;
-    federate_clones_in(&workspace, kind, min_nodes, cross_repo_only, limit)
+    federate_clones_with_options(
+        workspace_path,
+        FederatedCloneOptions {
+            kind,
+            min_nodes,
+            cross_repo_only,
+            limit,
+            ..FederatedCloneOptions::default()
+        },
+        opts,
+    )
 }
 
-/// Group exact and structural code clones across an already-opened workspace,
-/// opening one SQLite store at a time and dropping it before opening the next.
+/// Group code clones across every healthy repository in `workspace_path` using
+/// full [`FederatedCloneOptions`] and explicit root-confinement options.
+pub fn federate_clones_with_options(
+    workspace_path: &Path,
+    clone_opts: FederatedCloneOptions,
+    opts: FederateOptions,
+) -> Result<FederatedCloneReport> {
+    let workspace = OpenedWorkspace::from_manifest(workspace_path, &opts, Freshness::WalkTree)?;
+    federate_clones_in_with_options(&workspace, clone_opts)
+}
+
+/// Group exact, structural, and near code clones across an already-opened
+/// workspace with default granularity (`Symbols`), `DEFAULT_NEAR_MIN_SIMILARITY`,
+/// and test paths excluded.
 pub fn federate_clones_in(
     workspace: &OpenedWorkspace,
     kind: Option<devmap_analyze::CloneKind>,
@@ -2804,20 +2863,51 @@ pub fn federate_clones_in(
     cross_repo_only: bool,
     limit: usize,
 ) -> Result<FederatedCloneReport> {
-    use devmap_analyze::clones::MAX_GROUP_MEMBERS;
-    use devmap_analyze::{CloneCandidate, CloneKind};
-    use devmap_extract::model::SymbolKind;
-    use std::collections::{HashMap, HashSet};
+    federate_clones_in_with_options(
+        workspace,
+        FederatedCloneOptions {
+            kind,
+            min_nodes,
+            cross_repo_only,
+            limit,
+            ..FederatedCloneOptions::default()
+        },
+    )
+}
+
+/// Group exact, structural, and near code clones (whole symbols and/or
+/// sub-function AST blocks) across an already-opened workspace, opening one
+/// SQLite store at a time and dropping it before opening the next.
+pub fn federate_clones_in_with_options(
+    workspace: &OpenedWorkspace,
+    options: FederatedCloneOptions,
+) -> Result<FederatedCloneReport> {
+    use devmap_analyze::{CloneCandidate, CloneGranularity, CloneGroupOptions, CloneKind};
+
+    if !options.min_similarity.is_finite()
+        || options.min_similarity <= 0.0
+        || options.min_similarity > 1.0
+    {
+        return Err(anyhow::Error::new(crate::InvalidParameter {
+            message: format!(
+                "clone min_similarity must be a finite number in (0.0, 1.0], got {}",
+                options.min_similarity
+            ),
+        }));
+    }
 
     let workspace_path = workspace.manifest_path.as_path();
-    let capped_limit = limit.clamp(1, MAX_FEDERATE_LIMIT);
+    let capped_limit = options.limit.clamp(1, MAX_FEDERATE_LIMIT);
+    let load_blocks = matches!(
+        options.granularity,
+        CloneGranularity::Blocks | CloneGranularity::All
+    );
 
     let mut repos_degraded: Vec<FederatedDegradedRepo> = Vec::new();
     let mut repos_unexamined: Vec<String> = Vec::new();
     let mut repos_queried: usize = 0;
-    let mut signed_symbols: usize = 0;
     let mut unsigned_symbols: usize = 0;
-    let mut tagged: Vec<(String, CloneCandidate)> = Vec::new();
+    let mut all_candidates: Vec<CloneCandidate> = Vec::new();
 
     for entry in &workspace.entries {
         let opened = match workspace.open_entry(entry) {
@@ -2836,7 +2926,7 @@ pub fn federate_clones_in(
                 degraded_reason: stale_reason.clone(),
             });
         }
-        let (candidates, unsigned) = match opened.store.latest_clone_candidates() {
+        let (mut candidates, unsigned) = match opened.store.latest_clone_candidates() {
             Ok(pair) => pair,
             Err(err) => {
                 repos_unexamined.push(opened.spec.name.clone());
@@ -2849,114 +2939,96 @@ pub fn federate_clones_in(
                 continue;
             }
         };
+        if load_blocks {
+            match opened.store.latest_clone_block_candidates() {
+                Ok(blocks) => candidates.extend(blocks),
+                Err(err) => {
+                    repos_unexamined.push(opened.spec.name.clone());
+                    repos_degraded.push(FederatedDegradedRepo {
+                        repo: opened.spec.name.clone(),
+                        root: opened.resolved_root.display().to_string(),
+                        db_path: opened.db_path.display().to_string(),
+                        degraded_reason: format!("clone block candidates could not be read: {err}"),
+                    });
+                    continue;
+                }
+            }
+        }
         repos_queried += 1;
-        signed_symbols += candidates.len();
         unsigned_symbols += unsigned;
-        for candidate in candidates {
-            tagged.push((entry.spec.name.clone(), candidate));
+        for mut candidate in candidates {
+            if !options.include_tests
+                && devmap_extract::languages::is_test_path(&candidate.file_path)
+            {
+                continue;
+            }
+            candidate.repo = Some(entry.spec.name.clone());
+            all_candidates.push(candidate);
         }
         // Explicitly drop the opened store before opening the next sibling store.
         drop(opened);
     }
 
-    let structurally_comparable =
-        |sym_kind: SymbolKind| matches!(sym_kind, SymbolKind::Function | SymbolKind::Method);
+    let include_near = options.kind.is_none() || options.kind == Some(CloneKind::Near);
+    let summary = devmap_analyze::group_clones_with_options(
+        &all_candidates,
+        unsigned_symbols,
+        CloneGroupOptions {
+            min_similarity: options.min_similarity,
+            include_near,
+            cross_file_only: false,
+            under: None,
+        },
+    );
 
-    let mut by_exact: HashMap<u64, Vec<usize>> = HashMap::new();
-    let mut by_structural: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (index, (_, candidate)) in tagged.iter().enumerate() {
-        by_exact.entry(candidate.exact).or_default().push(index);
-        if structurally_comparable(candidate.kind) {
-            by_structural
-                .entry(candidate.structural)
-                .or_default()
-                .push(index);
-        }
-    }
-
-    let build_group =
-        |group_kind: CloneKind, signature: u64, member_indices: &[usize]| -> FederatedCloneGroup {
-            let group_min_nodes = member_indices
-                .iter()
-                .map(|idx| tagged[*idx].1.nodes)
-                .min()
-                .unwrap_or(0);
-            let distinct_repos: BTreeSet<&str> = member_indices
-                .iter()
-                .map(|idx| tagged[*idx].0.as_str())
-                .collect();
-            let repo_count = distinct_repos.len();
-            let mut members: Vec<FederatedCloneMember> = member_indices
-                .iter()
-                .map(|idx| {
-                    let (repo, cand) = &tagged[*idx];
-                    FederatedCloneMember {
-                        repo: repo.clone(),
-                        file_path: cand.file_path.clone(),
-                        symbol_name: cand.symbol_name.clone(),
-                        qualified_name: cand.qualified_name.clone(),
-                        span_start: cand.span_start,
-                        span_end: cand.span_end,
-                        nodes: cand.nodes,
-                    }
-                })
-                .collect();
-            members.sort_by(|a, b| {
-                (&a.repo, &a.file_path, a.span_start, &a.symbol_name).cmp(&(
-                    &b.repo,
-                    &b.file_path,
-                    b.span_start,
-                    &b.symbol_name,
-                ))
-            });
-            let members_omitted = members.len().saturating_sub(MAX_GROUP_MEMBERS);
-            members.truncate(MAX_GROUP_MEMBERS);
+    let mut groups: Vec<FederatedCloneGroup> = summary
+        .groups
+        .into_iter()
+        .filter(|group| options.kind.is_none_or(|wanted| group.kind == wanted))
+        .filter(|group| group.min_nodes >= options.min_nodes)
+        .filter(|group| match options.granularity {
+            CloneGranularity::Symbols => !group.is_block,
+            CloneGranularity::Blocks => group.is_block,
+            CloneGranularity::All => true,
+        })
+        .filter(|group| !options.cross_repo_only || group.repo_count >= 2)
+        .map(|group| {
+            let repo_count = group.repo_count;
             FederatedCloneGroup {
-                kind: group_kind,
-                signature,
-                min_nodes: group_min_nodes,
+                kind: group.kind,
+                signature: group.signature,
+                min_nodes: group.min_nodes,
                 repo_count,
                 cross_repo: repo_count >= 2,
-                members,
-                members_omitted,
+                members: group
+                    .members
+                    .into_iter()
+                    .map(|m| FederatedCloneMember {
+                        repo: m.repo.unwrap_or_default(),
+                        file_path: m.file_path,
+                        symbol_name: m.symbol_name,
+                        qualified_name: m.qualified_name,
+                        span_start: m.span_start,
+                        span_end: m.span_end,
+                        nodes: m.nodes,
+                        is_block: m.is_block,
+                        block_kind: m.block_kind,
+                    })
+                    .collect(),
+                members_omitted: group.members_omitted,
+                similarity: group.similarity,
+                is_block: group.is_block,
             }
-        };
-
-    let mut groups: Vec<FederatedCloneGroup> = Vec::new();
-    for (signature, members) in &by_exact {
-        if members.len() < 2 {
-            continue;
-        }
-        groups.push(build_group(CloneKind::Exact, *signature, members));
-    }
-    for (signature, members) in &by_structural {
-        if members.len() < 2 {
-            continue;
-        }
-        // Match single-repo `group_clones`: drop structural groups whose members
-        // are all byte-identical (already covered by the Exact group).
-        let distinct_exact: HashSet<u64> = members.iter().map(|idx| tagged[*idx].1.exact).collect();
-        if distinct_exact.len() < 2 {
-            continue;
-        }
-        groups.push(build_group(CloneKind::Structural, *signature, members));
-    }
-
-    // Apply filters before sorting and truncation.
-    groups.retain(|group| {
-        kind.is_none_or(|wanted| group.kind == wanted)
-            && group.min_nodes >= min_nodes
-            && (!cross_repo_only || group.cross_repo)
-    });
+        })
+        .collect();
 
     // Rank matching single-repo `group_clones`: largest body first, then total
-    // member count, then signature, with Exact before Structural on ties.
+    // member count, then symbol-before-block, then signature, with Exact before
+    // Structural before Near on ties.
     groups.sort_by(|a, b| {
         let kind_rank = |k: CloneKind| match k {
             CloneKind::Exact => 0u8,
             CloneKind::Structural => 1u8,
-            // The federated join only builds Exact and Structural groups from
-            // persisted hashes; Near ranks last should it ever be filtered in.
             CloneKind::Near => 2u8,
         };
         b.min_nodes
@@ -2964,6 +3036,7 @@ pub fn federate_clones_in(
             .then_with(|| {
                 (b.members.len() + b.members_omitted).cmp(&(a.members.len() + a.members_omitted))
             })
+            .then_with(|| a.is_block.cmp(&b.is_block))
             .then_with(|| a.signature.cmp(&b.signature))
             .then_with(|| kind_rank(a.kind).cmp(&kind_rank(b.kind)))
     });
@@ -3001,8 +3074,8 @@ pub fn federate_clones_in(
         repos_unexamined,
         walk_incomplete,
         walk_incomplete_reasons,
-        signed_symbols,
-        unsigned_symbols,
+        signed_symbols: summary.signed_symbols,
+        unsigned_symbols: summary.unsigned_symbols,
         truncated,
         total,
         shown,
@@ -4048,6 +4121,229 @@ export function onlyInRepoA2(xs: number[]): number {
         assert_eq!(cancelled.repos_queried, 0);
         assert_eq!(cancelled.repos_unexamined.len(), 2);
         assert!(cancelled.walk_incomplete);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn federate_clones_supports_near_blocks_test_filtering_and_identical_paths() {
+        let root = scratch("clones-near-blocks-tests");
+        let repo_a = root.join("svc-a");
+        let repo_b = root.join("svc-b");
+        std::fs::create_dir_all(repo_a.join("src")).unwrap();
+        std::fs::create_dir_all(repo_b.join("src")).unwrap();
+        std::fs::create_dir_all(repo_a.join("tests")).unwrap();
+        std::fs::create_dir_all(repo_b.join("tests")).unwrap();
+
+        // Near-clone pair (single-statement edit) at IDENTICAL relative path `src/lib.py`.
+        let near_a = r#"
+def process_orders(orders, tax_rate, discount):
+    subtotal = 0
+    for order in orders:
+        if order.active:
+            subtotal += order.price * order.qty
+            subtotal -= discount
+        else:
+            subtotal -= order.fee
+    tax = subtotal * tax_rate
+    final_total = subtotal + tax
+    return final_total
+"#;
+        let near_b = r#"
+def process_invoices(orders, tax_rate, discount):
+    subtotal = 0
+    for order in orders:
+        if order.active:
+            subtotal += order.price * order.qty
+            subtotal -= discount
+        else:
+            subtotal -= order.fee
+    tax = subtotal * tax_rate
+    audit_log(subtotal, tax)
+    final_total = subtotal + tax
+    return final_total
+"#;
+
+        // Shared sub-function loop inside two otherwise different handlers.
+        let shared_loop = r#"    for row in rows:
+        if row.active:
+            total += row.amount * rate
+            total += row.bonus * rate
+        else:
+            total -= row.penalty * rate
+"#;
+        let block_handler_a = format!(
+            "def handle_alpha(rows, rate, cfg):\n    prefix = cfg.get('a')\n    total = 0\n{shared_loop}    return f'{{prefix}}:{{total}}'\n"
+        );
+        let block_handler_b = format!(
+            "def handle_beta(rows, rate, sink):\n    sink.start()\n    total = 0\n{shared_loop}    sink.emit(total)\n    sink.flush()\n    return total\n"
+        );
+
+        // Duplicated test helper in `tests/helper_test.py` (excluded by default).
+        let test_helper = r#"
+def assert_invoice_totals(rows, expected, tolerance):
+    total = 0
+    for row in rows:
+        if row.active:
+            total += row.amount * row.qty
+        else:
+            total -= row.penalty
+    diff = abs(total - expected)
+    assert diff <= tolerance
+    return total
+"#;
+
+        std::fs::write(
+            repo_a.join("src/lib.py"),
+            format!("{near_a}\n{block_handler_a}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            repo_b.join("src/lib.py"),
+            format!("{near_b}\n{block_handler_b}\n"),
+        )
+        .unwrap();
+        std::fs::write(repo_a.join("tests/helper_test.py"), test_helper).unwrap();
+        std::fs::write(repo_b.join("tests/helper_test.py"), test_helper).unwrap();
+
+        index_repo(&repo_a);
+        index_repo(&repo_b);
+
+        let ws_path = root.join("workspace.json");
+        std::fs::write(
+            &ws_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "repos": [
+                    {"name": "svc-a", "root": repo_a},
+                    {"name": "svc-b", "root": repo_b},
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. `--kind near --cross-repo-only` returns real Type-3 near-clone group across identical relative paths.
+        let near_report = federate_clones_with_options(
+            &ws_path,
+            FederatedCloneOptions {
+                kind: Some(devmap_analyze::CloneKind::Near),
+                cross_repo_only: true,
+                ..FederatedCloneOptions::default()
+            },
+            FederateOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(near_report.repos_queried, 2);
+        assert!(
+            near_report.groups.iter().any(|g| {
+                g.kind == devmap_analyze::CloneKind::Near
+                    && g.cross_repo
+                    && g.repo_count == 2
+                    && !g.is_block
+                    && g.similarity
+                        .is_some_and(|s| s >= devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY)
+                    && g.members
+                        .iter()
+                        .any(|m| m.repo == "svc-a" && m.symbol_name == "process_orders")
+                    && g.members
+                        .iter()
+                        .any(|m| m.repo == "svc-b" && m.symbol_name == "process_invoices")
+            }),
+            "expected cross-repo Near clone group across identical relative paths: {:?}",
+            near_report.groups
+        );
+
+        // 2. `--granularity blocks` returns cross-repo sub-function block group with block_kind.
+        let block_report = federate_clones_with_options(
+            &ws_path,
+            FederatedCloneOptions {
+                granularity: devmap_analyze::CloneGranularity::Blocks,
+                cross_repo_only: true,
+                ..FederatedCloneOptions::default()
+            },
+            FederateOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            !block_report.groups.is_empty(),
+            "expected cross-repo block clone group"
+        );
+        assert!(block_report.groups.iter().all(|g| g.is_block));
+        assert!(
+            block_report.groups.iter().any(|g| {
+                g.cross_repo
+                    && g.repo_count == 2
+                    && g.members
+                        .iter()
+                        .all(|m| m.is_block && m.block_kind.is_some())
+                    && g.members
+                        .iter()
+                        .any(|m| m.repo == "svc-a" && m.symbol_name == "handle_alpha")
+                    && g.members
+                        .iter()
+                        .any(|m| m.repo == "svc-b" && m.symbol_name == "handle_beta")
+            }),
+            "expected cross-repo block group for shared loop: {:?}",
+            block_report.groups
+        );
+
+        // 3. Test files are excluded by default and included when `include_tests: true`.
+        let default_report = federate_clones_with_options(
+            &ws_path,
+            FederatedCloneOptions::default(),
+            FederateOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            default_report.groups.iter().all(|g| {
+                g.members
+                    .iter()
+                    .all(|m| m.symbol_name != "assert_invoice_totals")
+            }),
+            "test helper must be excluded by default: {:?}",
+            default_report.groups
+        );
+
+        let with_tests = federate_clones_with_options(
+            &ws_path,
+            FederatedCloneOptions {
+                include_tests: true,
+                cross_repo_only: true,
+                ..FederatedCloneOptions::default()
+            },
+            FederateOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            with_tests.groups.iter().any(|g| {
+                g.kind == devmap_analyze::CloneKind::Exact
+                    && g.cross_repo
+                    && g.members
+                        .iter()
+                        .any(|m| m.symbol_name == "assert_invoice_totals")
+            }),
+            "test helper must appear when include_tests=true: {:?}",
+            with_tests.groups
+        );
+
+        // 4. Invalid min_similarity is rejected.
+        for bad in [0.0, -0.5, 1.1, f32::NAN] {
+            let err = federate_clones_with_options(
+                &ws_path,
+                FederatedCloneOptions {
+                    min_similarity: bad,
+                    ..FederatedCloneOptions::default()
+                },
+                FederateOptions::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("min_similarity"),
+                "expected min_similarity error for {bad}, got: {err}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

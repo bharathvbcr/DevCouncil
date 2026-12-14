@@ -313,3 +313,36 @@ async fn a_pinned_server_reads_other_repositories_only_when_opted_in() {
         assert_eq!(result["isError"], json!(false), "{tool}: {result}");
     }
 }
+
+#[tokio::test]
+async fn workspace_clones_accepts_near_granularity_similarity_and_include_tests() {
+    let ws = fixture("clones-options");
+    let app = ws.app.display().to_string();
+
+    // Valid calls with all new parameters succeed.
+    for args in [
+        json!({"repo_path": app, "kind": "near", "min_similarity": 0.85, "cross_repo_only": true}),
+        json!({"repo_path": app, "granularity": "blocks"}),
+        json!({"repo_path": app, "granularity": "all", "include_tests": true}),
+    ] {
+        let result = call("devmap_workspace_clones", args.clone()).await;
+        let body = ok(&result);
+        assert_eq!(body["complete"], json!(true), "{args}: {body}");
+        assert!(body["groups"].is_array(), "{args}: {body}");
+    }
+
+    // Invalid kind, granularity, and min_similarity are rejected cleanly.
+    for bad_args in [
+        json!({"repo_path": app, "kind": "bogus"}),
+        json!({"repo_path": app, "granularity": "lines"}),
+        json!({"repo_path": app, "min_similarity": 0.0}),
+        json!({"repo_path": app, "min_similarity": 1.5}),
+    ] {
+        let result = call("devmap_workspace_clones", bad_args.clone()).await;
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "expected invalid workspace_clones args to fail: {bad_args} -> {result}"
+        );
+    }
+}

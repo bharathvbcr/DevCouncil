@@ -882,16 +882,22 @@ pub enum IpcCommand {
         #[serde(default = "default_workspace_rows")]
         limit: u32,
     },
-    /// Cross-repository exact and structural clone grouping over the calling
-    /// repository's own workspace registry.
+    /// Cross-repository exact, structural, and near clone grouping over the
+    /// calling repository's own workspace registry.
     WorkspaceClones {
-        /// `exact`, `structural`, or absent for both.
+        /// `exact`, `structural`, `near`, or absent for all.
         #[serde(default)]
         kind: Option<String>,
         #[serde(default)]
         min_nodes: u32,
         #[serde(default)]
         cross_repo_only: bool,
+        #[serde(default)]
+        granularity: Option<String>,
+        #[serde(default)]
+        min_similarity: Option<f32>,
+        #[serde(default)]
+        include_tests: bool,
         #[serde(default = "default_workspace_rows")]
         limit: u32,
     },
@@ -1369,12 +1375,29 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             kind,
             min_nodes: _,
             cross_repo_only: _,
+            granularity,
+            min_similarity,
+            include_tests: _,
             limit,
         } => {
             if let Some(raw) = kind.as_deref() {
                 if devmap_query::parse_clone_kind(raw).is_none() {
                     return Err(format!(
-                        "unknown clone kind {raw:?}: expected `exact` or `structural`"
+                        "clone kind must be 'exact', 'structural', or 'near', got '{raw}'"
+                    ));
+                }
+            }
+            if let Some(gran) = granularity.as_deref() {
+                if devmap_query::parse_clone_granularity(gran).is_none() {
+                    return Err(format!(
+                        "clone granularity must be 'symbols', 'blocks', or 'all', got '{gran}'"
+                    ));
+                }
+            }
+            if let Some(sim) = min_similarity {
+                if !sim.is_finite() || *sim <= 0.0 || *sim > 1.0 {
+                    return Err(format!(
+                        "clone min_similarity must be a finite number in (0.0, 1.0], got '{sim}'"
                     ));
                 }
             }

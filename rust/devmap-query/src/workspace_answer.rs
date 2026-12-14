@@ -32,8 +32,9 @@ use serde_json::{json, Map, Value};
 
 use crate::workspace::workspace_path;
 use crate::{
-    federate_clones_in, federate_dead_in, federate_impact_in, link_candidates, parse_clone_kind,
-    workspace_search, Cancel, FederateOptions, Freshness, OpenedWorkspace, WorkspaceBound,
+    federate_clones_in_with_options, federate_dead_in, federate_impact_in, link_candidates,
+    parse_clone_granularity, parse_clone_kind, workspace_search, Cancel, FederateOptions,
+    FederatedCloneOptions, Freshness, OpenedWorkspace, WorkspaceBound,
 };
 
 /// One workspace question.
@@ -54,6 +55,9 @@ pub enum WorkspaceQuestion {
         kind: Option<String>,
         min_nodes: u32,
         cross_repo_only: bool,
+        granularity: Option<String>,
+        min_similarity: Option<f32>,
+        include_tests: bool,
         limit: u32,
     },
     /// `devmap_workspace_dead`.
@@ -146,12 +150,18 @@ pub fn answer_within(
             kind,
             min_nodes,
             cross_repo_only,
+            granularity,
+            min_similarity,
+            include_tests,
             limit,
         } => clones(
             &workspace,
             kind.as_deref(),
             min_nodes,
             cross_repo_only,
+            granularity.as_deref(),
+            min_similarity,
+            include_tests,
             limit,
             &roots,
         )?,
@@ -341,26 +351,43 @@ fn impact(
     Ok((body, unavailable))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn clones(
     workspace: &OpenedWorkspace,
     kind: Option<&str>,
     min_nodes: u32,
     cross_repo_only: bool,
+    granularity: Option<&str>,
+    min_similarity: Option<f32>,
+    include_tests: bool,
     limit: u32,
     roots: &BTreeMap<String, String>,
 ) -> anyhow::Result<Answer> {
     let parsed_kind = match kind {
         Some(raw) => Some(parse_clone_kind(raw).ok_or_else(|| {
-            anyhow::anyhow!("unknown clone kind {raw:?}: expected `exact` or `structural`")
+            anyhow::anyhow!("unknown clone kind {raw:?}: expected `exact`, `structural`, or `near`")
         })?),
         None => None,
     };
-    let report = federate_clones_in(
+    let parsed_granularity = match granularity {
+        Some(raw) => parse_clone_granularity(raw).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown clone granularity {raw:?}: expected `symbols`, `blocks`, or `all`"
+            )
+        })?,
+        None => devmap_analyze::CloneGranularity::Symbols,
+    };
+    let report = federate_clones_in_with_options(
         workspace,
-        parsed_kind,
-        min_nodes,
-        cross_repo_only,
-        limit as usize,
+        FederatedCloneOptions {
+            kind: parsed_kind,
+            min_nodes,
+            cross_repo_only,
+            granularity: parsed_granularity,
+            min_similarity: min_similarity.unwrap_or(devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY),
+            include_tests,
+            limit: limit as usize,
+        },
     )?;
     let unavailable = report
         .repos_degraded
