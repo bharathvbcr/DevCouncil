@@ -118,6 +118,16 @@ type SkillsReport struct {
 	Differing []string `json:"differing"`
 	Receipt   string   `json:"receipt"`
 	CheckOK   bool     `json:"check_ok"`
+	Matched   int      `json:"matched,omitempty"`
+	Notes     []string `json:"notes,omitempty"`
+}
+
+// PluginRefreshReport is what `devmap --json claude plugin-refresh` reports.
+type PluginRefreshReport struct {
+	Refreshed []string `json:"refreshed"`
+	Notes     []string `json:"notes"`
+	Errors    []string `json:"errors"`
+	CheckOK   bool     `json:"check_ok"`
 }
 
 // AgentsReport is what `devmap --json agents install` reports.
@@ -254,6 +264,44 @@ func (c *Client) InstallSkills(ctx context.Context, destinations []string, libra
 	return &report, nil
 }
 
+// RefreshDevmapSkills refreshes only DevMap skills already recorded in
+// `.devcouncil-skills.json` through `devmap skills install --refresh`.
+// When an enabled Claude plugin already ships DevMap skills, DevMap skips
+// `.claude/skills` and reports that in `Notes`.
+func (c *Client) RefreshDevmapSkills(ctx context.Context, destinations []string, mode InstallMode) (*SkillsReport, error) {
+	args := []string{"skills", "install", "--project-root", c.Root, "--refresh"}
+	for _, dest := range destinations {
+		args = append(args, "--destination", dest)
+	}
+	args, err := withMode(args, mode)
+	if err != nil {
+		return nil, err
+	}
+	var report SkillsReport
+	if err := c.install(ctx, &report, mode, nil, args...); err != nil {
+		return nil, err
+	}
+	return &report, nil
+}
+
+// RefreshClaudePlugins inspects Claude profiles through `devmap claude
+// plugin-refresh`, rewrites in-place marketplace bundles, and returns
+// structured notes for cached plugin installs.
+func (c *Client) RefreshClaudePlugins(ctx context.Context, home, binary string) (*PluginRefreshReport, error) {
+	args := []string{"claude", "plugin-refresh"}
+	if home != "" {
+		args = append(args, "--home", home)
+	}
+	if binary != "" {
+		args = append(args, "--binary", binary)
+	}
+	var report PluginRefreshReport
+	if err := c.install(ctx, &report, InstallApply, nil, args...); err != nil {
+		return nil, err
+	}
+	return &report, nil
+}
+
 // InstallAgents installs agents and rules through `devmap agents install
 // --agents-stdin`, the one writer of `.devcouncil-agents.json`. The document
 // is bounded like a skill library. An empty set is refused here: DevMap would
@@ -311,7 +359,7 @@ func absolutePathArgs(args []string) ([]string, error) {
 	out := slices.Clone(args)
 	for i := 0; i+1 < len(out); i++ {
 		switch out[i] {
-		case "--project-root", "--only-path", "--binary":
+		case "--project-root", "--only-path", "--binary", "--home":
 			abs, err := filepath.Abs(out[i+1])
 			if err != nil {
 				return nil, fmt.Errorf("cannot make %s %q absolute: %w", out[i], out[i+1], err)
@@ -394,7 +442,7 @@ func reportsDrift(report any) bool {
 // predatesFlag names the remedy when an installed devmap is older than the
 // contract: clap's refusal of an unknown flag says nothing about versions.
 func predatesFlag(err error, stderr []byte) error {
-	for _, flag := range []string{"--servers-stdin", "--library-stdin", "--agents-stdin", "--retire-duplicates"} {
+	for _, flag := range []string{"--servers-stdin", "--library-stdin", "--agents-stdin", "--retire-duplicates", "--refresh"} {
 		if bytes.Contains(stderr, []byte("unexpected argument '"+flag+"'")) {
 			return fmt.Errorf("%w; this devmap predates %s — install the devmap built from this release", err, flag)
 		}

@@ -2602,7 +2602,7 @@ struct PluginHealth {
 /// Compare embedded plugin skills and binary assets in `plugin_dir` against the
 /// digests embedded in this binary. Returns relative paths of missing or
 /// differing files.
-fn plugin_content_digest_drift(plugin_dir: &Path) -> Vec<String> {
+pub(crate) fn plugin_content_digest_drift(plugin_dir: &Path) -> Vec<String> {
     let mut drifted = Vec::new();
     let skills_root = plugin_dir.join("skills");
     if skills_root.is_dir() {

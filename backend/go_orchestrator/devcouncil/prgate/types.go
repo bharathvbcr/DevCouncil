@@ -94,6 +94,8 @@ type EvalInput struct {
 	// AccessProvenance holds optional advisory access-provenance counts from
 	// the isolated CLI adapter. Nil when not collected.
 	AccessProvenance *AccessProvenanceSummary
+	// Collisions holds optional cross-branch symbol collision results from refs/notes/waylode-claims.
+	Collisions *CollisionCheckResult
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 	// StrictUnattributed promotes `outside_every_symbol` blast signals from

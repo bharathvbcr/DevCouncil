@@ -775,3 +775,39 @@ fn a_java_or_csharp_throw_is_read_across_lines_and_not_inside_text() {
         );
     }
 }
+
+#[test]
+fn strict_coverage_converts_unmeasured_executable_files_into_gaps() {
+    let files = vec![
+        diff_of("src/covered.go", &[(10, "x := 1"), (11, "return x")]),
+        diff_of(
+            "src/missing.go",
+            &[(20, "y := 2"), (21, "z := y + 1"), (22, "return z")],
+        ),
+        diff_of("README.md", &[(1, "# docs")]),
+    ];
+    let coverage = vec![dc_verify::rigor::FileCoverage {
+        path: "src/covered.go".to_string(),
+        covered_lines: vec![10, 11],
+    }];
+
+    let non_strict = intersect_coverage(&files, &coverage);
+    assert_eq!(non_strict.unmeasured, vec!["src/missing.go".to_string()]);
+    assert!(
+        non_strict.gaps.is_empty(),
+        "non-strict mode must keep existing behavior: {non_strict:#?}"
+    );
+    assert_eq!(non_strict.skipped_by_type, vec!["README.md".to_string()]);
+
+    let strict = dc_verify::rigor::intersect_coverage_strict(&files, &coverage, true);
+    assert_eq!(strict.unmeasured, vec!["src/missing.go".to_string()]);
+    assert_eq!(strict.skipped_by_type, vec!["README.md".to_string()]);
+    assert_eq!(
+        strict.gaps,
+        vec![dc_verify::rigor::CoverageGap {
+            path: "src/missing.go".to_string(),
+            uncovered_lines: vec![20, 21, 22],
+            added_lines: 3,
+        }]
+    );
+}

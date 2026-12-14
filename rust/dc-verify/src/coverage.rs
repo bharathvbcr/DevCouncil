@@ -63,6 +63,14 @@ impl std::fmt::Display for CoverageError {
 
 impl std::error::Error for CoverageError {}
 
+/// Parsed coverage measurements along with non-fatal discovery diagnostics
+/// (for example, unreadable or malformed `go.mod` files).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParsedCoverage {
+    pub files: Vec<FileCoverage>,
+    pub warnings: Vec<String>,
+}
+
 /// Parses a coverage report, detecting the format from its content.
 pub fn parse(raw: &str) -> Result<Vec<FileCoverage>, CoverageError> {
     parse_with_root(raw, None)
@@ -75,6 +83,15 @@ pub fn parse_with_root(
     raw: &str,
     root: Option<&std::path::Path>,
 ) -> Result<Vec<FileCoverage>, CoverageError> {
+    parse_with_root_report(raw, root).map(|parsed| parsed.files)
+}
+
+/// Like [`parse_with_root`], but also returns non-fatal diagnostic warnings
+/// encountered during module discovery.
+pub fn parse_with_root_report(
+    raw: &str,
+    root: Option<&std::path::Path>,
+) -> Result<ParsedCoverage, CoverageError> {
     let trimmed = raw.trim_start();
     if trimmed.is_empty() {
         // An empty file is not an empty measurement. It means the run produced
@@ -89,7 +106,10 @@ pub fn parse_with_root(
     if trimmed.starts_with("mode:") {
         parse_go(raw, root)
     } else if trimmed.starts_with("TN:") || trimmed.starts_with("SF:") {
-        parse_lcov(raw, root)
+        parse_lcov(raw, root).map(|files| ParsedCoverage {
+            files,
+            warnings: Vec::new(),
+        })
     } else {
         Err(CoverageError {
             line_number: 1,
@@ -105,8 +125,10 @@ pub fn parse_with_root(
 /// numStmts count`. A block with a non-zero count means every line it spans
 /// executed; the intersection asks about individual lines, so the block is
 /// expanded.
-fn parse_go(raw: &str, root: Option<&std::path::Path>) -> Result<Vec<FileCoverage>, CoverageError> {
-    let modules = root.map(go_modules).unwrap_or_default();
+fn parse_go(raw: &str, root: Option<&std::path::Path>) -> Result<ParsedCoverage, CoverageError> {
+    let discovery = root.map(discover_go_modules).unwrap_or_default();
+    let modules = discovery.modules;
+    let warnings = discovery.warnings;
     let mut covered: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     let mut seen_any = false;
     let mut materialised: u64 = 0;
@@ -193,7 +215,10 @@ fn parse_go(raw: &str, root: Option<&std::path::Path>) -> Result<Vec<FileCoverag
             reason: "the profile has a header but no coverage blocks; the run measured nothing",
         });
     }
-    Ok(finish(covered))
+    Ok(ParsedCoverage {
+        files: finish(covered),
+        warnings,
+    })
 }
 
 /// A Go module found under the repository root: its import path and the
@@ -203,6 +228,14 @@ fn parse_go(raw: &str, root: Option<&std::path::Path>) -> Result<Vec<FileCoverag
 pub struct GoModule {
     pub path: String,
     pub dir: String,
+}
+
+/// Result of discovering Go modules under a repository root, including
+/// diagnostic warnings for unreadable or unparseable `go.mod` files.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GoModuleDiscovery {
+    pub modules: Vec<GoModule>,
+    pub warnings: Vec<String>,
 }
 
 /// Directories never searched for a `go.mod`: they hold other projects' modules
@@ -216,11 +249,18 @@ const MAX_GO_MOD_BYTES: u64 = 64 * 1024;
 ///
 /// Bounded in depth and in directories visited, and it never follows a
 /// symlink, so a crafted tree cannot turn reading a coverage profile into a
-/// walk of the machine. A `go.mod` it cannot read or parse is skipped: the
-/// files that module would have claimed then report unmeasured, which is the
-/// visible outcome.
+/// walk of the machine. Call [`discover_go_modules`] to also retrieve
+/// diagnostic warnings for unreadable or unparseable `go.mod` files.
 pub fn go_modules(root: &std::path::Path) -> Vec<GoModule> {
+    discover_go_modules(root).modules
+}
+
+/// Finds the Go modules under `root` and records diagnostic warnings for any
+/// `go.mod` file that could not be stat'd, was a symlink or non-regular file,
+/// could not be read, or lacked a valid `module` directive.
+pub fn discover_go_modules(root: &std::path::Path) -> GoModuleDiscovery {
     let mut found = Vec::new();
+    let mut warnings = Vec::new();
     let mut visited = 0usize;
     let mut stack: Vec<(std::path::PathBuf, Vec<String>)> = vec![(root.to_path_buf(), Vec::new())];
     while let Some((dir, rel)) = stack.pop() {
@@ -228,11 +268,20 @@ pub fn go_modules(root: &std::path::Path) -> Vec<GoModule> {
         if visited > MAX_MODULE_DIRS {
             break;
         }
-        if let Some(path) = read_module_path(&dir.join("go.mod")) {
-            found.push(GoModule {
-                path,
-                dir: rel.join("/"),
-            });
+        let rel_dir = rel.join("/");
+        let rel_go_mod = if rel_dir.is_empty() {
+            "go.mod".to_string()
+        } else {
+            format!("{rel_dir}/go.mod")
+        };
+        match read_module_path(&dir.join("go.mod")) {
+            Ok(Some(path)) => {
+                found.push(GoModule { path, dir: rel_dir });
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                warnings.push(format!("{rel_go_mod}: {reason}"));
+            }
         }
         if rel.len() >= MAX_MODULE_DEPTH {
             continue;
@@ -253,29 +302,44 @@ pub fn go_modules(root: &std::path::Path) -> Vec<GoModule> {
             stack.push((entry.path(), next));
         }
     }
-    found
+    warnings.sort();
+    GoModuleDiscovery {
+        modules: found,
+        warnings,
+    }
 }
 
-fn read_module_path(go_mod: &std::path::Path) -> Option<String> {
+fn read_module_path(go_mod: &std::path::Path) -> Result<Option<String>, String> {
     use std::io::Read;
-    let meta = std::fs::symlink_metadata(go_mod).ok()?;
+    let meta = match std::fs::symlink_metadata(go_mod) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("could not inspect go.mod: {err}")),
+    };
+    if meta.file_type().is_symlink() {
+        return Err("refusing to follow symlinked go.mod".to_string());
+    }
     if !meta.is_file() {
-        return None;
+        return Err("go.mod is not a regular file".to_string());
     }
     let mut text = String::new();
-    std::fs::File::open(go_mod)
-        .ok()?
-        .take(MAX_GO_MOD_BYTES)
+    let file =
+        std::fs::File::open(go_mod).map_err(|err| format!("could not read go.mod: {err}"))?;
+    file.take(MAX_GO_MOD_BYTES)
         .read_to_string(&mut text)
-        .ok()?;
-    text.lines().find_map(|line| {
+        .map_err(|err| format!("could not read go.mod: {err}"))?;
+    let parsed = text.lines().find_map(|line| {
         let rest = line.trim().strip_prefix("module")?;
         if !rest.starts_with(char::is_whitespace) {
             return None;
         }
         let name = rest.trim().trim_matches('"');
         (!name.is_empty()).then(|| name.to_string())
-    })
+    });
+    match parsed {
+        Some(path) => Ok(Some(path)),
+        None => Err("go.mod has no valid module directive".to_string()),
+    }
 }
 
 /// Maps a Go coverprofile path to the repo-relative path the diff uses.

@@ -1843,6 +1843,10 @@ pub struct CoverageReport {
     /// question about this file" is a real answer, and it is only a safe one
     /// while it is written down.
     pub skipped_by_type: Vec<String>,
+    /// Diagnostic warnings collected while preparing coverage data (for
+    /// example, unreadable or malformed `go.mod` files during Go module
+    /// discovery).
+    pub warnings: Vec<String>,
 }
 
 impl CoverageReport {
@@ -1864,6 +1868,17 @@ impl CoverageReport {
 /// `skipped_by_type` rather than dropped: a file that left the report with no
 /// trace at all was reported exactly like one that was measured and clean.
 pub fn intersect_coverage(files: &[FileDiff], coverage: &[FileCoverage]) -> CoverageReport {
+    intersect_coverage_strict(files, coverage, false)
+}
+
+/// Like [`intersect_coverage`], but when `strict` is `true`, every changed
+/// executable file absent from `coverage` is emitted both in `unmeasured` and
+/// as a [`CoverageGap`] with all added lines marked uncovered.
+pub fn intersect_coverage_strict(
+    files: &[FileDiff],
+    coverage: &[FileCoverage],
+    strict: bool,
+) -> CoverageReport {
     let mut report = CoverageReport::default();
     for file in files {
         if file.status == crate::ChangeStatus::Deleted {
@@ -1879,6 +1894,14 @@ pub fn intersect_coverage(files: &[FileDiff], coverage: &[FileCoverage]) -> Cove
         }
         let Some(entry) = coverage.iter().find(|c| c.path == file.path) else {
             report.unmeasured.push(file.path.clone());
+            if strict {
+                let added_lines = added.len();
+                report.gaps.push(CoverageGap {
+                    path: file.path.clone(),
+                    uncovered_lines: added,
+                    added_lines,
+                });
+            }
             continue;
         };
         // Binary search rather than a linear scan of every covered line for

@@ -39,8 +39,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether the doctor report carries any non-null `*_warning` field (or a
-/// non-null nested `git.warning`). Housekeeping notes such as
+/// Whether the doctor report carries any non-null `*_warning` field, a
+/// non-null nested `git.warning`, a stale `freshness.repo_map`, or a non-null
+/// `freshness.stacked_lane.error`. Housekeeping notes such as
 /// `plugin_cleanup_note` are excluded.
 fn has_active_warnings(report: &serde_json::Value) -> bool {
     let Some(fields) = report.as_object() else {
@@ -52,10 +53,325 @@ fn has_active_warnings(report: &serde_json::Value) -> bool {
     {
         return true;
     }
-    fields
+    if fields
         .get("git")
         .and_then(|git| git.get("warning"))
         .is_some_and(|value| !value.is_null())
+    {
+        return true;
+    }
+    if let Some(freshness) = fields.get("freshness") {
+        if freshness
+            .get("repo_map")
+            .and_then(|repo_map| repo_map.get("stale"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if freshness
+            .get("stacked_lane")
+            .and_then(|stacked_lane| stacked_lane.get("error"))
+            .is_some_and(|value| !value.is_null())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Canonical typed diagnostic entry emitted under `diagnostics` in
+/// `devmap doctor --json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DoctorDiagnostic {
+    code: String,
+    severity: &'static str,
+    category: &'static str,
+    message: String,
+    remedy: Option<&'static str>,
+}
+
+impl DoctorDiagnostic {
+    fn to_json(&self) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("code".into(), serde_json::Value::String(self.code.clone()));
+        obj.insert(
+            "severity".into(),
+            serde_json::Value::String(self.severity.into()),
+        );
+        obj.insert(
+            "category".into(),
+            serde_json::Value::String(self.category.into()),
+        );
+        obj.insert(
+            "message".into(),
+            serde_json::Value::String(self.message.clone()),
+        );
+        if let Some(remedy) = self.remedy {
+            obj.insert("remedy".into(), serde_json::Value::String(remedy.into()));
+        }
+        serde_json::Value::Object(obj)
+    }
+}
+
+struct WarningDiagnosticSpec {
+    field: &'static str,
+    code: &'static str,
+    severity: &'static str,
+    category: &'static str,
+    remedy: Option<&'static str>,
+}
+
+/// Canonical metadata for all 19 top-level `*_warning` fields emitted by
+/// `doctor_report` and `extend_agent_tools`.
+const WARNING_DIAGNOSTIC_SPECS: &[WarningDiagnosticSpec] = &[
+    WarningDiagnosticSpec {
+        field: "edge_confidence_warning",
+        code: "edge_confidence",
+        severity: "warning",
+        category: "store",
+        remedy: Some("devmap build --full"),
+    },
+    WarningDiagnosticSpec {
+        field: "store_index_warning",
+        code: "store_index",
+        severity: "error",
+        category: "store",
+        remedy: Some("devmap build"),
+    },
+    WarningDiagnosticSpec {
+        field: "search_index_warning",
+        code: "search_index",
+        severity: "error",
+        category: "store",
+        remedy: Some("devmap repair --fts"),
+    },
+    WarningDiagnosticSpec {
+        field: "binary_skew_warning",
+        code: "binary_skew",
+        severity: "warning",
+        category: "host",
+        remedy: None,
+    },
+    WarningDiagnosticSpec {
+        field: "missing_binary_warning",
+        code: "missing_binary",
+        severity: "warning",
+        category: "host",
+        remedy: Some("devmap integrate"),
+    },
+    WarningDiagnosticSpec {
+        field: "host_command_defect_warning",
+        code: "host_command_defect",
+        severity: "warning",
+        category: "host",
+        remedy: Some("devmap integrate"),
+    },
+    WarningDiagnosticSpec {
+        field: "duplicate_mcp_registration_warning",
+        code: "duplicate_mcp_registration",
+        severity: "error",
+        category: "host",
+        remedy: Some("devcouncil integrate claude --apply --retire-duplicates"),
+    },
+    WarningDiagnosticSpec {
+        field: "duplicate_skills_warning",
+        code: "duplicate_skills",
+        severity: "error",
+        category: "skills",
+        remedy: Some("devcouncil integrate claude --apply --retire-duplicates"),
+    },
+    WarningDiagnosticSpec {
+        field: "stray_state_warning",
+        code: "stray_state",
+        severity: "warning",
+        category: "store",
+        remedy: None,
+    },
+    WarningDiagnosticSpec {
+        field: "skills_receipt_warning",
+        code: "skills_receipt",
+        severity: "warning",
+        category: "skills",
+        remedy: Some("devmap skills install"),
+    },
+    WarningDiagnosticSpec {
+        field: "plugin_warning",
+        code: "plugin",
+        severity: "warning",
+        category: "host",
+        remedy: Some("devmap integrate claude"),
+    },
+    WarningDiagnosticSpec {
+        field: "codex_trust_warning",
+        code: "codex_trust",
+        severity: "warning",
+        category: "hooks",
+        remedy: Some("devmap integrate codex"),
+    },
+    WarningDiagnosticSpec {
+        field: "profile_hooks_warning",
+        code: "profile_hooks",
+        severity: "warning",
+        category: "hooks",
+        remedy: Some("devmap integrate"),
+    },
+    WarningDiagnosticSpec {
+        field: "post_tool_use_matcher_warning",
+        code: "post_tool_use_matcher",
+        severity: "warning",
+        category: "hooks",
+        remedy: Some("devmap integrate"),
+    },
+    WarningDiagnosticSpec {
+        field: "stale_server_warning",
+        code: "stale_server",
+        severity: "warning",
+        category: "host",
+        remedy: None,
+    },
+    WarningDiagnosticSpec {
+        field: "hooks_marker_dir_warning",
+        code: "hooks_marker_dir",
+        severity: "warning",
+        category: "hooks",
+        remedy: None,
+    },
+    WarningDiagnosticSpec {
+        field: "session_log_warning",
+        code: "session_log",
+        severity: "warning",
+        category: "telemetry",
+        remedy: None,
+    },
+    WarningDiagnosticSpec {
+        field: "session_telemetry_warning",
+        code: "session_telemetry",
+        severity: "warning",
+        category: "telemetry",
+        remedy: None,
+    },
+    WarningDiagnosticSpec {
+        field: "agent_tools_warning",
+        code: "agent_tools",
+        severity: "warning",
+        category: "agents",
+        remedy: None,
+    },
+];
+
+/// Build the canonical `diagnostics` array from the populated doctor report.
+/// Covers all 19 top-level `*_warning` fields (plus any future `*_warning`
+/// field), `git.warning`, `freshness.repo_map.stale`, and
+/// `freshness.stacked_lane.error`, while excluding housekeeping notes such as
+/// `plugin_cleanup_note`.
+fn collect_diagnostics(report: &serde_json::Value) -> Vec<DoctorDiagnostic> {
+    let Some(fields) = report.as_object() else {
+        return Vec::new();
+    };
+    let mut diagnostics = Vec::new();
+    let mut seen_fields = std::collections::BTreeSet::new();
+
+    for spec in WARNING_DIAGNOSTIC_SPECS {
+        seen_fields.insert(spec.field);
+        if let Some(message) = fields
+            .get(spec.field)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            diagnostics.push(DoctorDiagnostic {
+                code: spec.code.to_string(),
+                severity: spec.severity,
+                category: spec.category,
+                message: message.to_string(),
+                remedy: spec.remedy,
+            });
+        }
+    }
+
+    // Forward-compatibility safety net: if a new `*_warning` key is added to
+    // the report without updating WARNING_DIAGNOSTIC_SPECS, still emit it.
+    let mut extra_keys: Vec<&str> = fields
+        .keys()
+        .map(String::as_str)
+        .filter(|key| key.ends_with("_warning") && !seen_fields.contains(key))
+        .collect();
+    extra_keys.sort_unstable();
+    for key in extra_keys {
+        if let Some(message) = fields
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let code = key.strip_suffix("_warning").unwrap_or(key);
+            diagnostics.push(DoctorDiagnostic {
+                code: code.to_string(),
+                severity: "warning",
+                category: "general",
+                message: message.to_string(),
+                remedy: None,
+            });
+        }
+    }
+
+    if let Some(message) = fields
+        .get("git")
+        .and_then(|git| git.get("warning"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        diagnostics.push(DoctorDiagnostic {
+            code: "git_version".to_string(),
+            severity: "warning",
+            category: "git",
+            message: message.to_string(),
+            remedy: None,
+        });
+    }
+
+    if let Some(freshness) = fields.get("freshness") {
+        if let Some(repo_map) = freshness.get("repo_map") {
+            if repo_map
+                .get("stale")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                let message = repo_map
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("repo_map.json is stale");
+                diagnostics.push(DoctorDiagnostic {
+                    code: "repo_map_stale".to_string(),
+                    severity: "warning",
+                    category: "freshness",
+                    message: message.to_string(),
+                    remedy: Some("devmap build"),
+                });
+            }
+        }
+        if let Some(message) = freshness
+            .get("stacked_lane")
+            .and_then(|stacked_lane| stacked_lane.get("error"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            diagnostics.push(DoctorDiagnostic {
+                code: "stacked_lane_error".to_string(),
+                severity: "warning",
+                category: "freshness",
+                message: message.to_string(),
+                remedy: Some("devmap build"),
+            });
+        }
+    }
+
+    diagnostics
 }
 
 /// The structured answer `devmap doctor` emits.
@@ -133,6 +449,13 @@ fn doctor_report(
         ),
     });
     extend_agent_tools(&mut report, root);
+    let diagnostics: Vec<serde_json::Value> = collect_diagnostics(&report)
+        .into_iter()
+        .map(|d| d.to_json())
+        .collect();
+    if let Some(fields) = report.as_object_mut() {
+        fields.insert("diagnostics".into(), serde_json::Value::Array(diagnostics));
+    }
     Ok(report)
 }
 
@@ -517,12 +840,20 @@ fn probe_edge_confidence_mismatches(probe: &DoctorStoreProbe) -> Result<usize, S
 ///
 /// Returns `(search_index_damaged, search_index_warning)`:
 /// - Missing or wrong-schema store: `(None, None)` — nothing was checked.
-/// - Unreadable current-schema store: `(None, Some(reason))`.
+/// - Unreadable current-schema store due to missing declared B-tree indexes:
+///   `(None, None)` — reported only under `store_index_warning`, never
+///   mislabeled as search index damage.
+/// - Unreadable current-schema store for any other reason:
+///   `(None, Some(reason))`.
 /// - Opened store: runs deep FTS5 integrity verification (and honors any
 ///   damage already detected at open such as `nodes_fts_config` corruption).
 fn doctor_search_index_health(probe: &DoctorStoreProbe) -> (Option<bool>, Option<String>) {
     match probe {
         DoctorStoreProbe::Missing | DoctorStoreProbe::WrongSchema(_) => (None, None),
+        DoctorStoreProbe::Unreadable {
+            missing_indexes: Some(_),
+            ..
+        } => (None, None),
         DoctorStoreProbe::Unreadable { reason, .. } => (None, Some(reason.clone())),
         DoctorStoreProbe::Opened(store) => {
             if let Some(damage) = store.full_text_damage() {
@@ -814,6 +1145,156 @@ mod tests {
             "git": { "warning": "git too old", "error": null },
         });
         assert!(has_active_warnings(&with_git_warning));
+
+        let with_clean_freshness = serde_json::json!({
+            "edge_confidence_warning": null,
+            "plugin_cleanup_note": "leftover cache version 0.0.1; safe to delete",
+            "git": { "warning": null, "error": null },
+            "freshness": {
+                "repo_map": { "stale": false, "reason": null },
+                "stacked_lane": { "error": null },
+            },
+        });
+        assert!(!has_active_warnings(&with_clean_freshness));
+
+        let with_stale_repo_map = serde_json::json!({
+            "edge_confidence_warning": null,
+            "git": { "warning": null, "error": null },
+            "freshness": {
+                "repo_map": { "stale": true, "reason": "head changed since repo_map.json was written" },
+                "stacked_lane": { "error": null },
+            },
+        });
+        assert!(has_active_warnings(&with_stale_repo_map));
+
+        let with_stacked_lane_error = serde_json::json!({
+            "edge_confidence_warning": null,
+            "git": { "warning": null, "error": null },
+            "freshness": {
+                "repo_map": { "stale": null, "reason": "repo_map.json not found" },
+                "stacked_lane": { "error": "stacked worktree lease is corrupt" },
+            },
+        });
+        assert!(has_active_warnings(&with_stacked_lane_error));
+    }
+
+    #[test]
+    fn doctor_search_index_health_leaves_missing_declared_indexes_out_of_search_warning() {
+        let missing_idx_probe = DoctorStoreProbe::Unreadable {
+            reason: "store unreadable: missing declared indexes".to_string(),
+            missing_indexes: Some(vec!["idx_unresolved_rows_callee".to_string()]),
+            store_index_warning: Some(
+                "missing declared index idx_unresolved_rows_callee".to_string(),
+            ),
+        };
+        assert_eq!(doctor_search_index_health(&missing_idx_probe), (None, None));
+        assert_eq!(
+            doctor_store_index_health(&missing_idx_probe),
+            (
+                Some(vec!["idx_unresolved_rows_callee".to_string()]),
+                Some("missing declared index idx_unresolved_rows_callee".to_string()),
+            )
+        );
+
+        let generic_unreadable = DoctorStoreProbe::Unreadable {
+            reason: "store unreadable: disk I/O error".to_string(),
+            missing_indexes: None,
+            store_index_warning: None,
+        };
+        assert_eq!(
+            doctor_search_index_health(&generic_unreadable),
+            (None, Some("store unreadable: disk I/O error".to_string()))
+        );
+    }
+
+    #[test]
+    fn collect_diagnostics_covers_all_warning_specs_git_and_freshness() {
+        let mut obj = serde_json::Map::new();
+        for spec in WARNING_DIAGNOSTIC_SPECS {
+            obj.insert(
+                spec.field.to_string(),
+                serde_json::Value::String(format!("msg for {}", spec.code)),
+            );
+        }
+        obj.insert(
+            "plugin_cleanup_note".to_string(),
+            serde_json::Value::String("housekeeping note".to_string()),
+        );
+        obj.insert(
+            "git".to_string(),
+            serde_json::json!({ "warning": "git too old", "error": null }),
+        );
+        obj.insert(
+            "freshness".to_string(),
+            serde_json::json!({
+                "repo_map": { "stale": true, "reason": "head changed since repo_map.json was written" },
+                "stacked_lane": { "error": "lease missing base snapshot" },
+            }),
+        );
+
+        let diags = collect_diagnostics(&serde_json::Value::Object(obj));
+        assert_eq!(
+            diags.len(),
+            WARNING_DIAGNOSTIC_SPECS.len() + 3,
+            "expected all 19 warning specs + git + repo_map_stale + stacked_lane_error"
+        );
+        for spec in WARNING_DIAGNOSTIC_SPECS {
+            let found = diags
+                .iter()
+                .find(|d| d.code == spec.code)
+                .unwrap_or_else(|| panic!("missing diagnostic for {}", spec.field));
+            assert_eq!(found.severity, spec.severity);
+            assert_eq!(found.category, spec.category);
+            assert_eq!(found.message, format!("msg for {}", spec.code));
+            assert_eq!(found.remedy, spec.remedy);
+        }
+        assert!(diags
+            .iter()
+            .any(|d| d.code == "git_version" && d.message == "git too old"));
+        assert!(diags.iter().any(|d| d.code == "repo_map_stale"
+            && d.message == "head changed since repo_map.json was written"
+            && d.remedy == Some("devmap build")));
+        assert!(diags.iter().any(|d| d.code == "stacked_lane_error"
+            && d.message == "lease missing base snapshot"
+            && d.remedy == Some("devmap build")));
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.message.contains("housekeeping note")),
+            "plugin_cleanup_note must not be emitted in diagnostics"
+        );
+    }
+
+    #[test]
+    fn every_warning_key_emitted_by_doctor_report_has_a_canonical_spec() {
+        let root =
+            std::env::temp_dir().join(format!("devmap-doctor-spec-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let db = devmap_extract::paths::store_path(&root);
+        let report = doctor_report(&db, &root, true, std::time::Duration::from_millis(50))
+            .expect("doctor_report succeeds");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let fields = report.as_object().expect("report is an object");
+        assert!(
+            fields
+                .get("diagnostics")
+                .and_then(serde_json::Value::as_array)
+                .is_some(),
+            "doctor_report must emit a diagnostics array"
+        );
+        let spec_fields: std::collections::BTreeSet<&str> =
+            WARNING_DIAGNOSTIC_SPECS.iter().map(|s| s.field).collect();
+        let report_warning_fields: std::collections::BTreeSet<&str> = fields
+            .keys()
+            .map(String::as_str)
+            .filter(|k| k.ends_with("_warning"))
+            .collect();
+        assert_eq!(
+            report_warning_fields, spec_fields,
+            "every *_warning key emitted by doctor_report must have a WARNING_DIAGNOSTIC_SPECS entry"
+        );
     }
 
     #[test]
