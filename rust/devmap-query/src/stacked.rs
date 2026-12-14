@@ -3551,7 +3551,7 @@ impl StackedStore {
             let lang_ok = f.languages.is_empty()
                 || cached.languages_by_path.get(path).is_some_and(|lang| {
                     let lang = lang.to_lowercase();
-                    f.languages.iter().any(|wanted| *wanted == lang)
+                    f.languages.contains(&lang)
                 });
             path_ok && lang_ok
         };
@@ -11755,7 +11755,7 @@ mod tests {
         let root = temp_repo_dir("atk-w1-alias");
         let anchor = root.join("anchor");
         seed_indexed_git_repo(&anchor);
-        let store = Store::open(&store_path(&anchor)).unwrap();
+        let store = Store::open(store_path(&anchor)).unwrap();
         let canon = anchor.canonicalize().unwrap();
         check_store_holds_key(
             &store,
@@ -13642,7 +13642,7 @@ pub fn beta() -> i32 {
         run_git_ok(&anchor, &["commit", "-am", "edit beta"]);
         run_git_ok(&anchor, &["checkout", "main"]);
 
-        let store = Store::open(&store_path(&anchor)).unwrap();
+        let store = Store::open(store_path(&anchor)).unwrap();
         let report =
             query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
                 .unwrap();
@@ -13702,7 +13702,7 @@ pub fn alpha() -> i32 {
         run_git_ok(&anchor, &["commit", "-am", "edit alpha"]);
         run_git_ok(&anchor, &["checkout", "main"]);
 
-        let store = Store::open(&store_path(&anchor)).unwrap();
+        let store = Store::open(store_path(&anchor)).unwrap();
         let report =
             query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
                 .unwrap();
@@ -13771,7 +13771,7 @@ pub fn entry() -> i32 {
         run_git_ok(&anchor, &["commit", "-am", "edit entry"]);
         run_git_ok(&anchor, &["checkout", "main"]);
 
-        let store = Store::open(&store_path(&anchor)).unwrap();
+        let store = Store::open(store_path(&anchor)).unwrap();
         let branch_report =
             query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
                 .unwrap();
