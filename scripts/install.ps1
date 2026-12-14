@@ -34,7 +34,7 @@ if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
     # package.json, Cargo.toml and the vX.Y.Z tag to.
     $Tag = "vX.Y.Z"
     $VersionFile = Join-Path $RepoRoot "backend\go_orchestrator\devcouncil\version\version.go"
-    $Match = Select-String -LiteralPath $VersionFile -Pattern '^const Version = "([^"]+)"$' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $Match = Select-String -LiteralPath $VersionFile -Pattern '^const Version = "([^"]+)"(?:\s*//.*)?$' -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($Match) { $Tag = "v" + $Match.Matches[0].Groups[1].Value }
     [Console]::Error.WriteLine("go is required: this script builds the DevCouncil host, and the host is the installer.")
     [Console]::Error.WriteLine('Without Go, install prebuilt devmap (no toolchain): powershell -ExecutionPolicy Bypass -c "irm https://github.com/bharathvbcr/DevCouncil/releases/latest/download/devmap-cli-installer.ps1 | iex"')

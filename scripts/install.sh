@@ -29,7 +29,7 @@ if ! command -v go >/dev/null 2>&1; then
   tag=vX.Y.Z
   while IFS= read -r line; do
     case "$line" in
-      'const Version = "'*'"') tag="${line#const Version = \"}"; tag="v${tag%\"}" ;;
+      'const Version = "'*'"'*) tag="${line#const Version = \"}"; tag="v${tag%%\"*}" ;;
     esac
   done < "$script_dir/../backend/go_orchestrator/devcouncil/version/version.go" || :
   echo "go is required: this script builds the DevCouncil host, and the host is the installer." >&2
