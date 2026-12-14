@@ -241,6 +241,7 @@ mod tests {
             excluded: None,
             unresolved_namesakes: None,
             note: None,
+            completeness: Vec::new(),
             scope: None,
             recovery: None,
             access_accounting: None,
