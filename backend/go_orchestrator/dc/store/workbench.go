@@ -26,20 +26,16 @@ const maxWorkbenchReply = 2 << 20
 // this list evolves the Go store client independently of the serve wire
 // contract.
 //
-// It also deliberately excludes signals.record and store.vacuum:
-//   - signals.record records a host's CI result into task attention; its only
-//     writer is GitPulse calling the Rust dc-store in-process, and nothing on
-//     the Go side calls it.
-//   - store.vacuum rewrites the whole profile file under the write lock; the
-//     owner runs it deliberately through the dcstore CLI
-//     (`dcstore --db <profile> work --method store.vacuum --input {}`).
-//
-// Both methods remain available on the Rust dispatcher and the dcstore CLI.
+// It deliberately excludes signals.record (its only writer is Waylode calling
+// the Rust dc-store in-process) and store.vacuum (which rewrites the whole
+// profile file under the write lock and is invoked deliberately through the
+// dcstore CLI: `dcstore --db <profile> work --method store.vacuum --input {}`).
 func WorkbenchMethods() []string {
 	return []string{
 		"workspaces.list", "workspaces.get", "workspaces.put", "workspaces.delete",
 		"repositories.list", "repositories.get", "repositories.put", "repositories.relink",
 		"items.list", "items.get", "items.brief.get", "items.readiness", "items.put", "items.delete", "items.restore", "items.history",
+		"agent.propose_item", "agent.update_item",
 		"events.list",
 		"attention.list", "attention.get", "attention.update",
 		"notifications.settings.get", "notifications.settings.put", "notifications.pending.list",

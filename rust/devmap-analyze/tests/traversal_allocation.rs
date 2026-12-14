@@ -84,6 +84,7 @@ fn edge(source: &str, target: &str) -> ResolvedEdge {
         resolution: None,
         details: None,
         evidence: None,
+        access_mode: None,
     }
 }
 
