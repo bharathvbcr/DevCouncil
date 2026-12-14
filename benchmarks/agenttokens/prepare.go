@@ -180,20 +180,30 @@ func (c *config) prepareOne(t Task, arm string) error {
 
 // stampVersion changes whenever prepare's output for an unchanged task spec
 // would change, so every older snapshot is refused rather than reused.
-const stampVersion = "prepare-v3 siblings+files+work-root+cgo0"
+const stampVersion = "prepare-v4 siblings+files+work-root+cgo0+gates"
 
-// Arm P's install differs from D's, so P snapshots carry their own stamp by
-// arm (stamp includes the arm), and D's stay valid.
+// Arm P's install differs from D's, and gate arms A/G install devcouncil with
+// advisory/enforce gate configs, so each arm carries its own stamp.
 
 // stamp identifies the exact spec a snapshot was sealed from: the task, the
-// arm, the prepare version and, for a treated arm, the sha256 of the devmap
-// binary it was installed with. Without the hash, a second binary's prepare
-// skipped trees sealed with the first, whose hooks and MCP entries still
-// named the first binary while PATH and the pin check used the second.
+// arm, the prepare version and, for a treated arm, the gate mode (if any) and
+// the sha256 of every pinned binary it was installed with. Without the hashes,
+// a second binary's prepare skipped trees sealed with the first, whose hooks
+// and MCP entries still named the first binary while PATH and the pin check
+// used the second.
 func (c *config) stamp(t Task, arm string) string {
 	b, _ := json.Marshal(t)
-	h := sha256.Sum256(append(append(append(b, arm...), stampVersion...), c.shaFor(arm)...))
-	return hex.EncodeToString(h[:])
+	h := sha256.New()
+	h.Write(b)
+	h.Write([]byte(arm))
+	h.Write([]byte(stampVersion))
+	if mode := gateModeFor(arm); mode != "" {
+		h.Write([]byte("|gate=" + mode))
+	}
+	for _, pb := range c.pinnedBins(arm) {
+		h.Write([]byte("|" + pb.name + "=" + pb.sha))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // stampOK refuses a snapshot sealed from a different task spec or prepare
@@ -256,12 +266,15 @@ func stripAgentFiles(dir string) error {
 // installDevCouncil runs DevCouncil's documented install in the arm's own
 // HOME and records every receipt.
 //
-// D: docs/quickstart.md §2 and §4 — devmap build --manifest --guides, then
+// D/E: docs/quickstart.md §2 and §4 — devmap build --manifest --guides, then
 // devmap integrate claude.
-// P: the same, with the Dev Map Claude plugin installed first the way
+// P/F: the same, with the Dev Map Claude plugin installed first the way
 // docs/devmap/README.md ("Claude Code") documents it — devmap claude plugin,
 // then the plugin marketplace add and install — through Claude Code's own CLI.
 // integrate then sees the enabled plugin and withholds its duplicate MCP entry.
+// A/G: native verification-gate arms — devmap build --manifest --guides,
+// devcouncil integrate claude --apply (which registers both devmap and
+// devcouncil MCP servers), and devcouncil gate set --mode advisory|enforce.
 func (c *config) installDevCouncil(t Task, arm, repo, home, tmp string) error {
 	env, err := c.armEnv(arm, home, tmp)
 	if err != nil {
@@ -276,27 +289,44 @@ func (c *config) installDevCouncil(t Task, arm, repo, home, tmp string) error {
 		args []string
 	}
 	steps := []step{{c.binFor(arm), []string{"build", "--manifest", "--guides", "--json"}}}
-	if plugin(arm) {
+	switch {
+	case gateArm(arm):
+		mode := gateModeFor(arm)
+		steps = append(steps,
+			step{c.devcouncilBin, []string{"integrate", "claude", "--apply", "--devmap-bin", c.binFor(arm), "--json"}},
+			step{c.devcouncilBin, []string{"gate", "set", "--mode", mode}},
+			step{c.devcouncilBin, []string{"gate", "status", "--json"}},
+			step{c.binFor(arm), []string{"build", "--manifest", "--json"}},
+			step{c.binFor(arm), []string{"status", "--json"}},
+		)
+	case plugin(arm):
 		bundle := filepath.Join(repo, ".devmap", "devmap-plugin")
 		steps = append(steps,
 			step{c.binFor(arm), []string{"claude", "plugin", "--out", bundle, "--json"}},
 			step{c.claudeBin, []string{"plugin", "marketplace", "add", bundle}},
 			step{c.claudeBin, []string{"plugin", "install", "devmap@devmap-local"}},
 			step{c.claudeBin, []string{"plugin", "list"}},
+			step{c.binFor(arm), []string{"integrate", "claude", "--json"}},
+			step{c.binFor(arm), []string{"build", "--manifest", "--json"}},
+			step{c.binFor(arm), []string{"status", "--json"}},
+		)
+	default:
+		steps = append(steps,
+			step{c.binFor(arm), []string{"integrate", "claude", "--json"}},
+			step{c.binFor(arm), []string{"build", "--manifest", "--json"}},
+			step{c.binFor(arm), []string{"status", "--json"}},
 		)
 	}
-	steps = append(steps,
-		step{c.binFor(arm), []string{"integrate", "claude", "--json"}},
-		step{c.binFor(arm), []string{"build", "--manifest", "--json"}},
-		step{c.binFor(arm), []string{"status", "--json"}},
-	)
 	for i, s := range steps {
 		cmd := exec.Command(s.bin, s.args...)
 		cmd.Dir, cmd.Env = repo, env
 		out, err := cmd.CombinedOutput()
 		name := s.args[0]
-		if s.bin == c.claudeBin {
-			name = "claude-" + strings.Join(s.args[:2], "-")
+		switch s.bin {
+		case c.claudeBin:
+			name = "claude-" + strings.Join(s.args[:min(2, len(s.args))], "-")
+		case c.devcouncilBin:
+			name = "devcouncil-" + strings.Join(s.args[:min(2, len(s.args))], "-")
 		}
 		_ = os.WriteFile(filepath.Join(rec, fmt.Sprintf("%d-%s.out", i, name)), out, 0o644)
 		if err != nil {

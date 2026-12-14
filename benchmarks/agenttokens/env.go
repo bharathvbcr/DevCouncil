@@ -54,14 +54,16 @@ type binResult struct {
 	err  error
 }
 
-// armBin builds the bin directory an arm sees, once per process, so a
-// running agent never sees a tool vanish while another unit relinks it.
+// armBin builds the bin directory an arm sees, once per bench+arm per process,
+// so a running agent never sees a tool vanish while another unit relinks it.
 func (c *config) armBin(arm string) (string, error) {
-	v, _ := binOnce.LoadOrStore(arm, &binResult{})
+	v, _ := binOnce.LoadOrStore(c.bench+"\x00"+arm, &binResult{})
 	r := v.(*binResult)
 	r.once.Do(func() { r.dir, r.err = c.buildBin(arm) })
 	return r.dir, r.err
 }
+
+var devcouncilBinNames = []string{"devmap", "devcouncil", "dcverify", "dcstore"}
 
 func (c *config) buildBin(arm string) (string, error) {
 	dir := filepath.Join(c.bench, "bin", arm)
@@ -87,9 +89,19 @@ func (c *config) buildBin(arm string) (string, error) {
 			}
 		}
 	}
-	if treated(arm) {
-		if err := link("devmap", c.binFor(arm)); err != nil {
+	allowed := map[string]bool{}
+	for _, pb := range c.pinnedBins(arm) {
+		if pb.path == "" {
+			return "", fmt.Errorf("arm %s: %s binary path is empty", arm, pb.name)
+		}
+		allowed[pb.name] = true
+		if err := link(pb.name, pb.path); err != nil {
 			return "", err
+		}
+	}
+	for _, name := range devcouncilBinNames {
+		if !allowed[name] {
+			_ = os.Remove(filepath.Join(dir, name))
 		}
 	}
 	return dir, nil

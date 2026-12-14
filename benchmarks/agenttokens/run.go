@@ -22,28 +22,33 @@ import (
 
 // Row is one agent run, graded. Rows are appended to results/<tag>/runs.jsonl.
 type Row struct {
-	Tag          string     `json:"tag"`
-	Task         string     `json:"task"`
-	Stratum      string     `json:"stratum"`
-	Rep          int        `json:"rep"`
-	Arm          string     `json:"arm"`
-	Order        string     `json:"order"`
-	Model        string     `json:"model"`
-	Metrics      RunMetrics `json:"metrics"`
-	Grade        Grade      `json:"grade"`
-	Valid        bool       `json:"valid"`
-	Invalid      string     `json:"invalid,omitempty"`
-	Exercise     string     `json:"exercise,omitempty"`
-	Censored     bool       `json:"censored,omitempty"`
-	WallS        float64    `json:"wall_s"`
-	LaunchErr    string     `json:"launch_err,omitempty"`
-	Started      string     `json:"started"`
-	Claude       string     `json:"claude_version"`
-	Devmap       string     `json:"devmap_version"`
-	DevmapSHA    string     `json:"devmap_sha256"`
-	LoadAvg      string     `json:"loadavg"`
-	PromptSuffix string     `json:"prompt_suffix,omitempty"`
-	Overlay      string     `json:"overlay,omitempty"`
+	Tag           string     `json:"tag"`
+	Task          string     `json:"task"`
+	Stratum       string     `json:"stratum"`
+	Rep           int        `json:"rep"`
+	Arm           string     `json:"arm"`
+	Order         string     `json:"order"`
+	Model         string     `json:"model"`
+	Metrics       RunMetrics `json:"metrics"`
+	Grade         Grade      `json:"grade"`
+	Valid         bool       `json:"valid"`
+	Invalid       string     `json:"invalid,omitempty"`
+	Exercise      string     `json:"exercise,omitempty"`
+	Censored      bool       `json:"censored,omitempty"`
+	WallS         float64    `json:"wall_s"`
+	LaunchErr     string     `json:"launch_err,omitempty"`
+	Started       string     `json:"started"`
+	Claude        string     `json:"claude_version"`
+	Devmap        string     `json:"devmap_version"`
+	DevmapSHA     string     `json:"devmap_sha256"`
+	Devcouncil    string     `json:"devcouncil_version,omitempty"`
+	DevcouncilSHA string     `json:"devcouncil_sha256,omitempty"`
+	DcverifySHA   string     `json:"dcverify_sha256,omitempty"`
+	DcstoreSHA    string     `json:"dcstore_sha256,omitempty"`
+	GateMode      string     `json:"gate_mode,omitempty"`
+	LoadAvg       string     `json:"loadavg"`
+	PromptSuffix  string     `json:"prompt_suffix,omitempty"`
+	Overlay       string     `json:"overlay,omitempty"`
 	// Halt, when set, stops the study. A run refused before launch (wrong
 	// devmap build, disk below the floor) is not recorded and not charged, so
 	// it never uses up one of the key's tries.
@@ -61,31 +66,49 @@ func freeGB(dir string) (float64, error) {
 	return float64(st.Bavail) * float64(st.Bsize) / (1 << 30), nil
 }
 
-// errPin marks a run refused because the devmap binary is not the pinned one.
+// errPin marks a run refused because a pinned binary is not the expected build.
 // It halts the whole study: every later treated run would measure a different
 // treatment than the snapshots were sealed with.
-var errPin = errors.New("devmap binary is not the pinned build")
+var errPin = errors.New("pinned binary does not match expected build")
 
-// checkPin hashes the arm's devmap binary and refuses anything but its
-// pinned build. V installs no devmap and has nothing to check.
-func (c *config) checkPin(arm string) (string, error) {
-	if !treated(arm) {
-		return "", nil
-	}
-	f, err := os.Open(c.binFor(arm))
+func hashFile(path string) (string, error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", errPin, err)
+		return "", err
 	}
 	defer f.Close()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return "", fmt.Errorf("%w: %v", errPin, err)
+		return "", err
 	}
-	got := hex.EncodeToString(h.Sum(nil))
-	if got != c.shaFor(arm) {
-		return got, fmt.Errorf("%w: %s has sha256 %s, want %s", errPin, c.binFor(arm), got, c.shaFor(arm))
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// checkPin hashes every pinned binary for the arm and refuses anything but its
+// pinned build. V installs no DevCouncil binaries and has nothing to check.
+func (c *config) checkPin(arm string) (map[string]string, error) {
+	bins := c.pinnedBins(arm)
+	if len(bins) == 0 {
+		return nil, nil
 	}
-	return got, nil
+	hashes := make(map[string]string, len(bins))
+	for _, pb := range bins {
+		if pb.path == "" {
+			return hashes, fmt.Errorf("%w: %s path is empty", errPin, pb.name)
+		}
+		if pb.sha == "" {
+			return hashes, fmt.Errorf("%w: %s sha256 is empty", errPin, pb.name)
+		}
+		got, err := hashFile(pb.path)
+		if err != nil {
+			return hashes, fmt.Errorf("%w: %s: %v", errPin, pb.name, err)
+		}
+		hashes[pb.name] = got
+		if got != pb.sha {
+			return hashes, fmt.Errorf("%w: %s (%s) has sha256 %s, want %s", errPin, pb.name, pb.path, got, pb.sha)
+		}
+	}
+	return hashes, nil
 }
 
 func loadAvg() string {
@@ -96,8 +119,8 @@ func loadAvg() string {
 var versionMu sync.Mutex
 var versionCache = map[string]string{}
 
-// versions records which Claude Code and devmap builds a row ran against.
-func (c *config) versions(arm string) (string, string) {
+// versions records which Claude Code, devmap, and devcouncil builds a row ran against.
+func (c *config) versions(arm string) (claude, devmap, devcouncil string) {
 	versionMu.Lock()
 	defer versionMu.Unlock()
 	ver := func(bin string) string {
@@ -111,7 +134,11 @@ func (c *config) versions(arm string) (string, string) {
 		versionCache[bin] = v
 		return v
 	}
-	return ver(c.claudeBin), ver(c.binFor(arm))
+	var dc string
+	if gateArm(arm) {
+		dc = ver(c.devcouncilBin)
+	}
+	return ver(c.claudeBin), ver(c.binFor(arm)), dc
 }
 
 // answerLeak names the first forbidden place a tool input reached: the bench
@@ -190,12 +217,15 @@ func (c *config) restore(t Task, arm string) (root string, err error) {
 }
 
 func (c *config) runOne(t Task, rep int, arm, order string) Row {
-	row := Row{Tag: c.tag, Task: t.ID, Stratum: t.Stratum, Rep: rep, Arm: arm, Order: order, Model: c.model, Started: time.Now().UTC().Format(time.RFC3339)}
-	row.Claude, row.Devmap = c.versions(arm)
+	row := Row{Tag: c.tag, Task: t.ID, Stratum: t.Stratum, Rep: rep, Arm: arm, Order: order, Model: c.model, GateMode: gateModeFor(arm), Started: time.Now().UTC().Format(time.RFC3339)}
+	row.Claude, row.Devmap, row.Devcouncil = c.versions(arm)
 	row.LoadAvg = loadAvg()
 	row.PromptSuffix = c.promptSuffix
-	sha, err := c.checkPin(arm)
-	row.DevmapSHA = sha
+	hashes, err := c.checkPin(arm)
+	row.DevmapSHA = hashes["devmap"]
+	row.DevcouncilSHA = hashes["devcouncil"]
+	row.DcverifySHA = hashes["dcverify"]
+	row.DcstoreSHA = hashes["dcstore"]
 	if err != nil {
 		row.Halt = err.Error()
 		return row
@@ -267,21 +297,46 @@ func (c *config) runOne(t Task, rep int, arm, order string) Row {
 	}
 	row.Valid = true
 	if treated(arm) {
-		row.Exercise = "exercised"
-		if row.Metrics.MCPCalls == 0 && row.Metrics.DevmapShell == 0 {
-			row.Exercise = "not exercised: no DevCouncil call"
-		}
-		if !hasDevmapServer(row.Metrics.MCPServers) {
-			row.Exercise = "devmap MCP server not connected: " + strings.Join(row.Metrics.MCPServers, ",")
-		}
+		row.Exercise = exerciseStatus(arm, row.Metrics)
 	}
 	row.Grade = c.grade(t, root, row.Metrics.FinalText)
 	return row
 }
 
+func exerciseStatus(arm string, m RunMetrics) string {
+	if gateArm(arm) {
+		if !hasDevmapServer(m.MCPServers) {
+			return "devmap MCP server not connected: " + strings.Join(m.MCPServers, ",")
+		}
+		if !hasDevcouncilServer(m.MCPServers) {
+			return "devcouncil MCP server not connected: " + strings.Join(m.MCPServers, ",")
+		}
+		if m.VerifyCalls == 0 && m.StopgateCalls == 0 {
+			return "not exercised: no verification gate call"
+		}
+		return "exercised"
+	}
+	if !hasDevmapServer(m.MCPServers) {
+		return "devmap MCP server not connected: " + strings.Join(m.MCPServers, ",")
+	}
+	if m.MCPCalls == 0 && m.DevmapShell == 0 {
+		return "not exercised: no DevCouncil call"
+	}
+	return "exercised"
+}
+
 func hasDevmapServer(s []string) bool {
 	for _, x := range s {
 		if strings.Contains(x, "devmap") && strings.HasSuffix(x, ":connected") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDevcouncilServer(s []string) bool {
+	for _, x := range s {
+		if strings.Contains(x, "devcouncil") && strings.HasSuffix(x, ":connected") {
 			return true
 		}
 	}
@@ -315,8 +370,9 @@ func (c *config) grade(t Task, root, answer string) Grade {
 }
 
 // gradeEdit grades only the agent's source changes: test files the agent
-// added or edited are discarded, the hidden tests are laid over the tree, and
-// the task's test command decides.
+// added or edited are discarded, existing repository tests are run to detect
+// regressions before hidden tests are laid over the tree, and then the hidden
+// tests are overlaid and the task's test command decides Pass.
 func (c *config) gradeEdit(t Task, root string) Grade {
 	repo := filepath.Join(root, t.Repo)
 	st, err := output(repo, nil, "git", "status", "--porcelain", "--untracked-files=all")
@@ -337,6 +393,15 @@ func (c *config) gradeEdit(t Task, root string) Grade {
 			_ = run(repo, nil, "git", "checkout", "--", p)
 		}
 	}
+	var g Grade
+	if regCmd := regressionCmd(t); len(regCmd) > 0 {
+		regOK, regOut := c.runTestCmd(t, root, regCmd)
+		g.RegressionChecked = true
+		g.Regression = !regOK
+		if !regOK {
+			g.RegressionDetail = tail(regOut, 1500)
+		}
+	}
 	for _, p := range t.HiddenTests {
 		b, err := os.ReadFile(filepath.Join(c.hidden(t.ID), p))
 		if err != nil {
@@ -349,23 +414,60 @@ func (c *config) gradeEdit(t Task, root string) Grade {
 		}
 	}
 	ok, out := c.testCmd(t, root)
-	g := Grade{Pass: ok, Detail: tail(out, 1500)}
+	g.Pass = ok
+	g.Detail = tail(out, 1500)
 	if ok {
 		g.Score = 1
 	}
 	return g
 }
 
+// regressionCmd returns the command to test existing repository tests before
+// hidden tests are overlaid. Explicit RegressionCmd wins; otherwise, for Go
+// tasks whose TestCmd filters by -run, the same command without -run tests
+// the package's existing suite.
+func regressionCmd(t Task) []string {
+	if len(t.RegressionCmd) > 0 {
+		return t.RegressionCmd
+	}
+	if len(t.TestCmd) < 2 || t.TestCmd[0] != "go" || t.TestCmd[1] != "test" {
+		return nil
+	}
+	var out []string
+	stripped := false
+	for i := 0; i < len(t.TestCmd); i++ {
+		arg := t.TestCmd[i]
+		if arg == "-run" || arg == "--run" {
+			stripped = true
+			i++ // skip pattern argument
+			continue
+		}
+		if strings.HasPrefix(arg, "-run=") || strings.HasPrefix(arg, "--run=") {
+			stripped = true
+			continue
+		}
+		out = append(out, arg)
+	}
+	if !stripped {
+		return nil
+	}
+	return out
+}
+
 func (c *config) testCmd(t Task, root string) (bool, string) {
+	return c.runTestCmd(t, root, t.TestCmd)
+}
+
+func (c *config) runTestCmd(t Task, root string, argv []string) (bool, string) {
 	env, err := c.armEnv(ArmV, filepath.Join(root, "home"), filepath.Join(root, "tmp"))
 	if err != nil {
 		return false, err.Error()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), c.testWall)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, t.TestCmd[0], t.TestCmd[1:]...)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	// The test command resolves its tool from the arm's PATH, not the operator's.
-	if p, ok := lookIn(env, t.TestCmd[0]); ok {
+	if p, ok := lookIn(env, argv[0]); ok {
 		cmd.Path = p
 	}
 	cmd.Dir = filepath.Join(root, t.Repo, t.TestDir)

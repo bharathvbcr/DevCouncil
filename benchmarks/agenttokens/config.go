@@ -15,21 +15,26 @@ import (
 //   - D and E: the quickstart install (devmap build --manifest --guides;
 //     devmap integrate claude);
 //   - P and F: the quickstart plus the Dev Map Claude plugin (MCP, skills and
-//     hooks), installed through Claude Code's own plugin CLI.
+//     hooks), installed through Claude Code's own plugin CLI;
+//   - A and G: native verification-gate arms (devmap + devcouncil integrate
+//     claude + dcverify + dcstore) configured in advisory (A) or enforce (G)
+//     gate mode.
 //
-// D and P use the base build of devmap; E and F the agent build: the same
+// D and P use the base build of devmap; E, F, A and G the agent build: the same
 // commit plus the agent-surface changes. Each arm's snapshot, bin directory,
-// pin check, leak check and install steps use that arm's own binary.
+// pin check, leak check and install steps use that arm's own pinned binaries.
 const (
 	ArmV = "V"
 	ArmD = "D"
 	ArmP = "P"
 	ArmE = "E"
 	ArmF = "F"
+	ArmA = "A"
+	ArmG = "G"
 )
 
 // AllArms is every arm, in canonical order.
-const AllArms = ArmV + ArmD + ArmP + ArmE + ArmF
+const AllArms = ArmV + ArmD + ArmP + ArmE + ArmF + ArmA + ArmG
 
 // treated reports an arm with DevCouncil installed.
 func treated(arm string) bool { return arm != ArmV }
@@ -37,8 +42,47 @@ func treated(arm string) bool { return arm != ArmV }
 // plugin reports an arm that installs the Dev Map Claude plugin.
 func plugin(arm string) bool { return arm == ArmP || arm == ArmF }
 
+// gateArm reports an arm that installs DevCouncil's native verification gates.
+func gateArm(arm string) bool { return arm == ArmA || arm == ArmG }
+
+// gateModeFor returns the configured verification-gate mode for a gate arm
+// ("advisory" or "enforce"), or "" for non-gate arms.
+func gateModeFor(arm string) string {
+	switch arm {
+	case ArmA:
+		return "advisory"
+	case ArmG:
+		return "enforce"
+	default:
+		return ""
+	}
+}
+
 // agentBuild reports an arm that installs the agent build of devmap.
-func agentBuild(arm string) bool { return arm == ArmE || arm == ArmF }
+func agentBuild(arm string) bool { return arm == ArmE || arm == ArmF || gateArm(arm) }
+
+// pinnedBin identifies one pinned binary that an arm links and SHA-256 verifies.
+type pinnedBin struct {
+	name string
+	path string
+	sha  string
+}
+
+// pinnedBins returns every pinned binary an arm installs and runs (nil for V).
+func (c *config) pinnedBins(arm string) []pinnedBin {
+	if !treated(arm) {
+		return nil
+	}
+	bins := []pinnedBin{{name: "devmap", path: c.binFor(arm), sha: c.shaFor(arm)}}
+	if gateArm(arm) {
+		bins = append(bins,
+			pinnedBin{name: "devcouncil", path: c.devcouncilBin, sha: c.devcouncilSHA},
+			pinnedBin{name: "dcverify", path: c.dcverifyBin, sha: c.dcverifySHA},
+			pinnedBin{name: "dcstore", path: c.dcstoreBin, sha: c.dcstoreSHA},
+		)
+	}
+	return bins
+}
 
 // binFor is the devmap binary an arm installs and runs ("" for V).
 func (c *config) binFor(arm string) string {
@@ -65,15 +109,21 @@ func (c *config) shaFor(arm string) string {
 }
 
 type config struct {
-	bench     string // work root, outside every repository so no parent CLAUDE.md is read
-	devtools  string // where the pinned source repositories live
-	tasksFile string
-	claudeBin string
-	baseBin   string // devmap built from the base commit, for arms D and P
-	baseSHA   string // its sha256; a run refuses any other
-	agentBin  string // devmap built from the base commit plus the agent-surface changes (E, F)
-	agentSHA  string
-	minFreeGB float64 // a run refuses to start below this much free disk
+	bench         string // work root, outside every repository so no parent CLAUDE.md is read
+	devtools      string // where the pinned source repositories live
+	tasksFile     string
+	claudeBin     string
+	baseBin       string // devmap built from the base commit, for arms D and P
+	baseSHA       string // its sha256; a run refuses any other
+	agentBin      string // devmap built from the base commit plus the agent-surface changes (E, F, A, G)
+	agentSHA      string
+	devcouncilBin string  // pinned devcouncil host binary for gate arms (A, G)
+	devcouncilSHA string  // its sha256; a run refuses any other
+	dcverifyBin   string  // pinned dcverify binary for gate arms (A, G)
+	dcverifySHA   string  // its sha256; a run refuses any other
+	dcstoreBin    string  // pinned dcstore binary for gate arms (A, G)
+	dcstoreSHA    string  // its sha256; a run refuses any other
+	minFreeGB     float64 // a run refuses to start below this much free disk
 	// promptSuffix, when set, is appended to every task prompt of the tag.
 	// It exists for labelled probes (a "directed" arm) and is recorded per
 	// row; the preregistered arms run with it empty.
@@ -101,6 +151,7 @@ type config struct {
 func defaultConfig() *config {
 	home, _ := os.UserHomeDir()
 	here, _ := os.Getwd()
+	benchBin := filepath.Join(home, ".local", "share", "dc-agent-bench", "bin")
 	return &config{
 		// Not under ~/Library/Caches: on 2026-11-29, while the host's disk was
 		// critical, a cache sweep deleted that whole directory (sealed trees,
@@ -113,20 +164,23 @@ func defaultConfig() *config {
 		// (release profile with lto=false, codegen-units=16, so each arm's
 		// binary differs only by the agent-surface changes). Built 2026-11-29
 		// into the bench's own bin directory, never the operator's install.
-		baseBin:   filepath.Join(home, ".local", "share", "dc-agent-bench", "bin", "devmap-base-c6cc7c78"),
-		baseSHA:   "271d47c71180c0454517f26fb2de6745a81398ad6208ce85b62dcdbdf2c34176",
-		agentBin:  filepath.Join(home, ".local", "share", "dc-agent-bench", "bin", "devmap-agent-c6cc7c78"),
-		agentSHA:  "8d1a832cc156b431511a44c65f4207312cb0dc13d041c400e1c4a222b0b015d8",
-		minFreeGB: 20,
-		acctBin:   filepath.Join(home, ".local", "bin", "anthropic-account"),
-		model:     "claude-sonnet-5-5",
-		reps:      6,
-		capUSD:    75,
-		runCapUSD: 4,
-		jobs:      1,
-		times:     3,
-		wall:      25 * time.Minute,
-		testWall:  10 * time.Minute,
+		baseBin:       filepath.Join(benchBin, "devmap-base-c6cc7c78"),
+		baseSHA:       "271d47c71180c0454517f26fb2de6745a81398ad6208ce85b62dcdbdf2c34176",
+		agentBin:      filepath.Join(benchBin, "devmap-agent-c6cc7c78"),
+		agentSHA:      "8d1a832cc156b431511a44c65f4207312cb0dc13d041c400e1c4a222b0b015d8",
+		devcouncilBin: filepath.Join(benchBin, "devcouncil"),
+		dcverifyBin:   filepath.Join(benchBin, "dcverify"),
+		dcstoreBin:    filepath.Join(benchBin, "dcstore"),
+		minFreeGB:     20,
+		acctBin:       filepath.Join(home, ".local", "bin", "anthropic-account"),
+		model:         "claude-sonnet-5-5",
+		reps:          6,
+		capUSD:        75,
+		runCapUSD:     4,
+		jobs:          1,
+		times:         3,
+		wall:          25 * time.Minute,
+		testWall:      10 * time.Minute,
 	}
 }
 
@@ -137,8 +191,14 @@ func (c *config) bind(fs *flag.FlagSet) {
 	fs.StringVar(&c.claudeBin, "claude", c.claudeBin, "Claude Code binary")
 	fs.StringVar(&c.baseBin, "devmap-base", c.baseBin, "base devmap build, installed into arms D and P")
 	fs.StringVar(&c.baseSHA, "devmap-base-sha256", c.baseSHA, "sha256 the base build must have")
-	fs.StringVar(&c.agentBin, "devmap-agent", c.agentBin, "agent devmap build, installed into arms E and F")
+	fs.StringVar(&c.agentBin, "devmap-agent", c.agentBin, "agent devmap build, installed into arms E, F, A, and G")
 	fs.StringVar(&c.agentSHA, "devmap-agent-sha256", c.agentSHA, "sha256 the agent build must have")
+	fs.StringVar(&c.devcouncilBin, "devcouncil", c.devcouncilBin, "pinned devcouncil binary, installed into gate arms A and G")
+	fs.StringVar(&c.devcouncilSHA, "devcouncil-sha256", c.devcouncilSHA, "sha256 the devcouncil binary must have")
+	fs.StringVar(&c.dcverifyBin, "dcverify", c.dcverifyBin, "pinned dcverify binary, installed into gate arms A and G")
+	fs.StringVar(&c.dcverifySHA, "dcverify-sha256", c.dcverifySHA, "sha256 the dcverify binary must have")
+	fs.StringVar(&c.dcstoreBin, "dcstore", c.dcstoreBin, "pinned dcstore binary, installed into gate arms A and G")
+	fs.StringVar(&c.dcstoreSHA, "dcstore-sha256", c.dcstoreSHA, "sha256 the dcstore binary must have")
 	fs.Float64Var(&c.minFreeGB, "min-free-gb", c.minFreeGB, "free disk (GiB) below which no run starts and the study halts")
 	fs.StringVar(&c.promptSuffix, "prompt-suffix", "", "text appended to every prompt (labelled probes only; recorded per row)")
 	fs.StringVar(&c.overlay, "overlay", "", "directory laid over each restored tree (labelled diagnostics only; recorded per row)")
@@ -151,7 +211,7 @@ func (c *config) bind(fs *flag.FlagSet) {
 	fs.IntVar(&c.jobs, "jobs", c.jobs, "units in flight (each unit runs its two arms in sequence)")
 	fs.IntVar(&c.times, "times", c.times, "validate: repetitions of fail-before / pass-after")
 	fs.BoolVar(&c.force, "force", c.force, "prepare: rebuild sealed trees")
-	fs.StringVar(&c.arms, "arms", AllArms, "which arms to prepare, smoke or run (any of V, D, P, E, F)")
+	fs.StringVar(&c.arms, "arms", AllArms, "which arms to prepare, smoke or run (any of V, D, P, E, F, A, G)")
 	fs.DurationVar(&c.wall, "wall", c.wall, "wall-clock bound per agent run")
 	fs.DurationVar(&c.testWall, "test-wall", c.testWall, "wall-clock bound per hidden-test run")
 }

@@ -1,12 +1,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 var key = &CallersKey{MinRecall: 0.85, Key: []Caller{
@@ -391,5 +393,401 @@ func TestRegradeAnswersAppliesTheCurrentKeyToRecordedAnswers(t *testing.T) {
 	}
 	if rows[1].Grade.Pass {
 		t.Fatalf("an invalid row keeps its grade: %+v", rows[1].Grade)
+	}
+}
+
+func makeFakeBin(t *testing.T, dir, name, content string) (string, string) {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sha, err := hashFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p, sha
+}
+
+func TestBuildBinIsolatesControlAndLinksGateBinaries(t *testing.T) {
+	bins := t.TempDir()
+	baseBin, baseSHA := makeFakeBin(t, bins, "devmap-base", "#!/bin/sh\necho base\n")
+	agentBin, agentSHA := makeFakeBin(t, bins, "devmap-agent", "#!/bin/sh\necho agent\n")
+	dcBin, dcSHA := makeFakeBin(t, bins, "devcouncil", "#!/bin/sh\necho dc\n")
+	verBin, verSHA := makeFakeBin(t, bins, "dcverify", "#!/bin/sh\necho ver\n")
+	stBin, stSHA := makeFakeBin(t, bins, "dcstore", "#!/bin/sh\necho st\n")
+
+	c := &config{
+		bench:         t.TempDir(),
+		baseBin:       baseBin,
+		baseSHA:       baseSHA,
+		agentBin:      agentBin,
+		agentSHA:      agentSHA,
+		devcouncilBin: dcBin,
+		devcouncilSHA: dcSHA,
+		dcverifyBin:   verBin,
+		dcverifySHA:   verSHA,
+		dcstoreBin:    stBin,
+		dcstoreSHA:    stSHA,
+	}
+
+	// Pre-plant a stale devcouncil symlink in V's bin dir to verify removal.
+	vDir := filepath.Join(c.bench, "bin", ArmV)
+	if err := os.MkdirAll(vDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dcBin, filepath.Join(vDir, "devcouncil")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := c.buildBin(ArmV); err != nil {
+		t.Fatalf("buildBin(V): %v", err)
+	}
+	for _, name := range devcouncilBinNames {
+		if _, err := os.Lstat(filepath.Join(vDir, name)); !os.IsNotExist(err) {
+			t.Fatalf("ArmV must not contain %s, stat err=%v", name, err)
+		}
+	}
+
+	dDir, err := c.buildBin(ArmD)
+	if err != nil {
+		t.Fatalf("buildBin(D): %v", err)
+	}
+	if got, err := os.Readlink(filepath.Join(dDir, "devmap")); err != nil || got != baseBin {
+		t.Fatalf("ArmD devmap link = %q (%v), want %q", got, err, baseBin)
+	}
+	for _, name := range []string{"devcouncil", "dcverify", "dcstore"} {
+		if _, err := os.Lstat(filepath.Join(dDir, name)); !os.IsNotExist(err) {
+			t.Fatalf("ArmD must not contain %s, stat err=%v", name, err)
+		}
+	}
+
+	for _, arm := range []string{ArmA, ArmG} {
+		gDir, err := c.buildBin(arm)
+		if err != nil {
+			t.Fatalf("buildBin(%s): %v", arm, err)
+		}
+		want := map[string]string{
+			"devmap":     agentBin,
+			"devcouncil": dcBin,
+			"dcverify":   verBin,
+			"dcstore":    stBin,
+		}
+		for name, target := range want {
+			if got, err := os.Readlink(filepath.Join(gDir, name)); err != nil || got != target {
+				t.Fatalf("arm %s %s link = %q (%v), want %q", arm, name, got, err, target)
+			}
+		}
+	}
+}
+
+func TestCheckPinVerifiesAllGateBinaries(t *testing.T) {
+	bins := t.TempDir()
+	agentBin, agentSHA := makeFakeBin(t, bins, "devmap-agent", "devmap-v1")
+	dcBin, dcSHA := makeFakeBin(t, bins, "devcouncil", "dc-v1")
+	verBin, verSHA := makeFakeBin(t, bins, "dcverify", "ver-v1")
+	stBin, stSHA := makeFakeBin(t, bins, "dcstore", "st-v1")
+
+	c := &config{
+		agentBin:      agentBin,
+		agentSHA:      agentSHA,
+		devcouncilBin: dcBin,
+		devcouncilSHA: dcSHA,
+		dcverifyBin:   verBin,
+		dcverifySHA:   verSHA,
+		dcstoreBin:    stBin,
+		dcstoreSHA:    stSHA,
+	}
+
+	if hashes, err := c.checkPin(ArmV); err != nil || len(hashes) != 0 {
+		t.Fatalf("ArmV checkPin: %v, %v", hashes, err)
+	}
+	for _, arm := range []string{ArmA, ArmG} {
+		hashes, err := c.checkPin(arm)
+		if err != nil {
+			t.Fatalf("arm %s checkPin failed: %v", arm, err)
+		}
+		if hashes["devmap"] != agentSHA || hashes["devcouncil"] != dcSHA || hashes["dcverify"] != verSHA || hashes["dcstore"] != stSHA {
+			t.Fatalf("arm %s hashes = %+v", arm, hashes)
+		}
+	}
+
+	// Mutating dcverify must trip checkPin with errPin.
+	if err := os.WriteFile(verBin, []byte("ver-v2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.checkPin(ArmG); !errors.Is(err, errPin) {
+		t.Fatalf("expected errPin on mutated dcverify, got %v", err)
+	}
+	// Empty expected SHA must also refuse with errPin.
+	c.dcstoreSHA = ""
+	if _, err := c.checkPin(ArmA); !errors.Is(err, errPin) {
+		t.Fatalf("expected errPin on empty dcstoreSHA, got %v", err)
+	}
+}
+
+func TestStampInvalidatesOnGateBinaryOrModeChange(t *testing.T) {
+	task := Task{ID: "t1", Repo: "DevCouncil", Kind: "edit"}
+	c := &config{
+		baseSHA:       "sha-base",
+		agentSHA:      "sha-agent",
+		devcouncilSHA: "sha-dc-1",
+		dcverifySHA:   "sha-ver-1",
+		dcstoreSHA:    "sha-st-1",
+	}
+	stampV := c.stamp(task, ArmV)
+	stampD := c.stamp(task, ArmD)
+	stampA := c.stamp(task, ArmA)
+	stampG := c.stamp(task, ArmG)
+	if stampA == stampG {
+		t.Fatalf("advisory and enforce gate stamps must differ: %s", stampA)
+	}
+
+	c2 := *c
+	c2.dcverifySHA = "sha-ver-2"
+	if c2.stamp(task, ArmA) == stampA || c2.stamp(task, ArmG) == stampG {
+		t.Fatalf("changing dcverifySHA must invalidate gate-arm stamps")
+	}
+	if c2.stamp(task, ArmV) != stampV || c2.stamp(task, ArmD) != stampD {
+		t.Fatalf("changing dcverifySHA must not invalidate ArmV or ArmD stamps")
+	}
+
+	c3 := *c
+	c3.dcstoreSHA = "sha-st-2"
+	if c3.stamp(task, ArmG) == stampG {
+		t.Fatalf("changing dcstoreSHA must invalidate gate-arm stamp")
+	}
+	c4 := *c
+	c4.devcouncilSHA = "sha-dc-2"
+	if c4.stamp(task, ArmA) == stampA {
+		t.Fatalf("changing devcouncilSHA must invalidate gate-arm stamp")
+	}
+}
+
+func TestInstallDevCouncilGateArmConfiguresIntegrationAndMode(t *testing.T) {
+	bins := t.TempDir()
+	logFile := filepath.Join(t.TempDir(), "invocations.log")
+	stubScript := fmt.Sprintf("#!/bin/sh\necho \"$(basename \"$0\") $*\" >> %q\necho '{\"ok\":true}'\n", logFile)
+	agentBin, agentSHA := makeFakeBin(t, bins, "devmap-agent", stubScript)
+	dcBin, dcSHA := makeFakeBin(t, bins, "devcouncil", stubScript)
+	verBin, verSHA := makeFakeBin(t, bins, "dcverify", stubScript)
+	stBin, stSHA := makeFakeBin(t, bins, "dcstore", stubScript)
+
+	bench := t.TempDir()
+	repo := t.TempDir()
+	home := t.TempDir()
+	tmp := t.TempDir()
+
+	c := &config{
+		bench:         bench,
+		agentBin:      agentBin,
+		agentSHA:      agentSHA,
+		devcouncilBin: dcBin,
+		devcouncilSHA: dcSHA,
+		dcverifyBin:   verBin,
+		dcverifySHA:   verSHA,
+		dcstoreBin:    stBin,
+		dcstoreSHA:    stSHA,
+	}
+	task := Task{ID: "dc-test", Repo: "DevCouncil", Kind: "edit"}
+	if err := c.installDevCouncil(task, ArmG, repo, home, tmp); err != nil {
+		t.Fatalf("installDevCouncil(G): %v", err)
+	}
+	b, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(b)
+	for _, want := range []string{
+		"devmap-agent build --manifest --guides --json",
+		"devcouncil integrate claude --apply --devmap-bin " + agentBin + " --json",
+		"devcouncil gate set --mode enforce",
+		"devcouncil gate status --json",
+		"devmap-agent build --manifest --json",
+		"devmap-agent status --json",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing invocation %q in log:\n%s", want, got)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(bench, "receipts", task.ID, ArmG, "1-devcouncil-integrate-claude.out")); err != nil {
+		t.Fatalf("expected integrate receipt: %v", err)
+	}
+}
+
+func TestParseStreamGateTelemetryAndExerciseStatus(t *testing.T) {
+	gateStream := strings.Join([]string{
+		`{"type":"system","subtype":"init","model":"claude-sonnet-5-5","mcp_servers":[{"name":"devmap","status":"connected"},{"name":"devcouncil","status":"connected"}]}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu-read","name":"Read","input":{"file_path":"stopgate.go"}},{"type":"tool_use","id":"tu-verify","name":"mcp__devcouncil__devcouncil_verify_task","input":{"task_id":"T-1"}}]}}`,
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-read","content":"{\"stop_decision\":\"CONTINUE\",\"blocking_gap_count\":99}"},{"type":"tool_result","tool_use_id":"tu-verify","content":[{"type":"text","text":"{\"ok\":true,\"allow\":false,\"stop_decision\":\"CONTINUE\",\"status\":\"blocked\",\"blocking_gap_count\":2}"}]}]}}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu-bash","name":"Bash","input":{"command":"devcouncil verify T-1 --json"}}]}}`,
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-bash","content":"{\"ok\":true,\"tasks\":[{\"status\":\"verified\",\"blocking_gap_count\":0}]}"}]}}`,
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"fixed"}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.5,"num_turns":3,"result":"done","modelUsage":{"claude-sonnet-5-5":{"inputTokens":200,"outputTokens":50,"cacheReadInputTokens":1000,"cacheCreationInputTokens":100,"costUSD":0.5}}}`,
+	}, "\n")
+
+	m := ParseStream(strings.NewReader(gateStream))
+	if !hasDevmapServer(m.MCPServers) || !hasDevcouncilServer(m.MCPServers) {
+		t.Fatalf("expected both devmap and devcouncil connected: %v", m.MCPServers)
+	}
+	if m.DevcouncilMCPCalls != 1 || m.VerifyCalls != 2 || m.StopgateCalls != 1 {
+		t.Fatalf("gate call counts = mcp:%d verify:%d stopgate:%d, want 1/2/1", m.DevcouncilMCPCalls, m.VerifyCalls, m.StopgateCalls)
+	}
+	if m.GateBlocks != 1 || m.BlockingGaps != 2 || m.RepairTurns != 2 {
+		t.Fatalf("gate block metrics = blocks:%d gaps:%d repairTurns:%d, want 1/2/2", m.GateBlocks, m.BlockingGaps, m.RepairTurns)
+	}
+	if ex := exerciseStatus(ArmG, m); ex != "exercised" {
+		t.Fatalf("exerciseStatus(G) = %q, want exercised", ex)
+	}
+
+	// Gate arm without verification calls must be flagged as not exercised.
+	noGate := m
+	noGate.VerifyCalls, noGate.StopgateCalls = 0, 0
+	if ex := exerciseStatus(ArmA, noGate); !strings.Contains(ex, "no verification gate call") {
+		t.Fatalf("expected not exercised, got %q", ex)
+	}
+	// Gate arm without devcouncil MCP server connected must be flagged.
+	noServer := m
+	noServer.MCPServers = []string{"devmap:connected"}
+	if ex := exerciseStatus(ArmG, noServer); !strings.Contains(ex, "devcouncil MCP server not connected") {
+		t.Fatalf("expected devcouncil server error, got %q", ex)
+	}
+}
+
+func TestGradeEditDistinguishesTaskPassFromExistingTestRegression(t *testing.T) {
+	bench := t.TempDir()
+	root := t.TempDir()
+	repo := filepath.Join(root, "sample")
+	for _, d := range []string{repo, filepath.Join(root, "home"), filepath.Join(root, "tmp")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(rel, body string) {
+		t.Helper()
+		p := filepath.Join(repo, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/sample\n\ngo 1.21\n")
+	write("math.go", "package sample\n\nfunc Existing() int { return 1 }\nfunc Target() int { return 0 }\n")
+	write("math_test.go", "package sample\n\nimport \"testing\"\n\nfunc TestExisting(t *testing.T) {\n\tif Existing() != 1 { t.Fatal(\"regression\") }\n}\n")
+
+	git := func(args ...string) {
+		t.Helper()
+		if err := run(repo, nil, "git", append([]string{"-c", "user.email=t@local", "-c", "user.name=t", "-c", "commit.gpgsign=false"}, args...)...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("init", "-q", "-b", "main")
+	git("add", "-A")
+	git("commit", "-q", "-m", "base")
+
+	task := Task{
+		ID:          "sample-task",
+		Repo:        "sample",
+		Kind:        "edit",
+		HiddenTests: []string{"hidden_test.go"},
+		TestCmd:     []string{"go", "test", "-count=1", "-run", "^TestTarget$", "."},
+	}
+	c := &config{bench: bench, testWall: 2 * time.Minute}
+	hiddenDir := c.hidden(task.ID)
+	if err := os.MkdirAll(hiddenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hiddenTest := "package sample\n\nimport \"testing\"\n\nfunc TestTarget(t *testing.T) {\n\tif Target() != 42 { t.Fatal(\"wrong\") }\n}\n"
+	if err := os.WriteFile(filepath.Join(hiddenDir, "hidden_test.go"), []byte(hiddenTest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Agent fixes Target, keeps Existing intact, and tampers with math_test.go.
+	write("math.go", "package sample\n\nfunc Existing() int { return 1 }\nfunc Target() int { return 42 }\n")
+	write("math_test.go", "package sample\n// agent deleted tests\n")
+	g1 := c.gradeEdit(task, root)
+	if !g1.Pass || g1.Score != 1 || !g1.RegressionChecked || g1.Regression {
+		t.Fatalf("case 1 want Pass=true, RegressionChecked=true, Regression=false; got %+v", g1)
+	}
+
+	// Clean overlaid hidden test before Case 2.
+	_ = os.Remove(filepath.Join(repo, "hidden_test.go"))
+
+	// Case 2: Agent fixes Target (hidden test passes) but breaks Existing (regression).
+	write("math.go", "package sample\n\nfunc Existing() int { return 999 }\nfunc Target() int { return 42 }\n")
+	g2 := c.gradeEdit(task, root)
+	if !g2.Pass || !g2.RegressionChecked || !g2.Regression {
+		t.Fatalf("case 2 want Pass=true, RegressionChecked=true, Regression=true; got %+v", g2)
+	}
+}
+
+func TestSummarizeGateArmsWallTimeRegressionAndLORO(t *testing.T) {
+	var rows []Row
+	repoOf := map[string]string{}
+	tasks := []struct {
+		id, repo string
+	}{
+		{"t1", "RepoA"}, {"t2", "RepoA"}, {"t3", "RepoA"},
+		{"t4", "RepoB"}, {"t5", "RepoB"}, {"t6", "RepoB"},
+	}
+	for _, tk := range tasks {
+		repoOf[tk.id] = tk.repo
+		for rep := 0; rep < 5; rep++ {
+			vReg := rep < 2 // 40% regression rate in V
+			aReg := rep < 1 // 20% regression rate in A
+			gReg := false   // 0% regression rate in G
+			rows = append(rows,
+				Row{
+					Task: tk.id, Stratum: "edit", Arm: ArmV, Rep: rep, Valid: true, WallS: 100,
+					Grade:   Grade{Pass: rep < 3, RegressionChecked: true, Regression: vReg},
+					Metrics: RunMetrics{TotalTokens: 1000, CostUSD: 1.0},
+				},
+				Row{
+					Task: tk.id, Stratum: "edit", Arm: ArmD, Rep: rep, Valid: true, Exercise: "exercised", WallS: 90,
+					Grade:   Grade{Pass: rep < 4, RegressionChecked: true, Regression: aReg},
+					Metrics: RunMetrics{TotalTokens: 900, CostUSD: 0.9, MCPCalls: 2},
+				},
+				Row{
+					Task: tk.id, Stratum: "edit", Arm: ArmA, Rep: rep, Valid: true, Exercise: "exercised", WallS: 110, GateMode: "advisory",
+					Grade:   Grade{Pass: rep < 4, RegressionChecked: true, Regression: aReg},
+					Metrics: RunMetrics{TotalTokens: 1100, CostUSD: 1.1, VerifyCalls: 1, StopgateCalls: 1},
+				},
+				Row{
+					Task: tk.id, Stratum: "edit", Arm: ArmG, Rep: rep, Valid: true, Exercise: "exercised", WallS: 120, GateMode: "enforce",
+					Grade:   Grade{Pass: true, RegressionChecked: true, Regression: gReg},
+					Metrics: RunMetrics{TotalTokens: 1200, CostUSD: 1.2, VerifyCalls: 2, StopgateCalls: 1, GateBlocks: 1, BlockingGaps: 2, RepairTurns: 1},
+				},
+			)
+		}
+	}
+	s := summarize("gates-study", rows)
+	s.LeaveOneRepoOut = leaveOneRepoOut(s.Tasks, repoOf)
+
+	if e := s.Estimates["all G/V wall both-pass"]; e.Tasks != 6 || math.Abs(e.Ratio-1.2) > 1e-6 {
+		t.Fatalf("all G/V wall both-pass = %+v, want ratio 1.2", e)
+	}
+	if pd := s.PassDelta["all G/V"]; math.Abs(pd[0]-0.4) > 1e-6 {
+		t.Fatalf("all G/V pass delta = %+v, want +0.40", pd)
+	}
+	if rd, ok := s.RegressionDelta["all G/V"]; !ok || math.Abs(rd[0]-(-0.4)) > 1e-6 {
+		t.Fatalf("all G/V regression delta = %+v (ok=%v), want -0.40", rd, ok)
+	}
+	if rd, ok := s.RegressionDelta["all G/A"]; !ok || math.Abs(rd[0]-(-0.2)) > 1e-6 {
+		t.Fatalf("all G/A regression delta = %+v (ok=%v), want -0.20", rd, ok)
+	}
+	gs := s.GateSummary[ArmG]
+	if gs.Mode != "enforce" || gs.Exercised != 30 || gs.VerifyCalls != 60 || gs.StopgateCalls != 30 || gs.GateBlocks != 30 || gs.BlockingGaps != 60 || gs.RepairTurns != 30 || gs.Regressions != 0 {
+		t.Fatalf("GateSummary[G] = %+v", gs)
+	}
+	if e, ok := s.LeaveOneRepoOut["G/V without RepoA"]; !ok || e.Tasks != 3 || math.Abs(e.Ratio-1.2) > 1e-6 {
+		t.Fatalf("LORO G/V without RepoA = %+v (ok=%v)", e, ok)
+	}
+	md := report(s)
+	for _, want := range []string{"## Verification gate exercise", "## Existing-test regression rate difference", "all G/V wall both-pass", "| G | enforce | 30 / 30 |"} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("REPORT.md missing %q:\n%s", want, md)
+		}
 	}
 }
