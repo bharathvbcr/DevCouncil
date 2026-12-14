@@ -17,8 +17,10 @@ use std::process::Command;
 #[test]
 fn version_flag_reports_this_build() {
     let want = format!(
-        "{{\"ok\":true,\"id\":\"dcgrep\",\"component\":\"dc-grep\",\"version\":\"{}\"}}",
-        env!("CARGO_PKG_VERSION")
+        "{{\"ok\":true,\"id\":\"dcgrep\",\"component\":\"dc-grep\",\"version\":\"{}\",\"schema_version\":{},\"cache_schema\":{}}}",
+        env!("CARGO_PKG_VERSION"),
+        dc_grep::SCHEMA_VERSION,
+        dc_grep::CACHE_SCHEMA
     );
     for flag in ["--version", "-V", "-v", "version"] {
         let output = Command::new(env!("CARGO_BIN_EXE_dcgrep"))
