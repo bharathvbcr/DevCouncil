@@ -924,6 +924,12 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
             return false;
         }
     }
+    // The table form of the Protobuf declaration-name rule in
+    // `is_defining_name_fallback`: without it `message zzuniq {}` records its
+    // own name as a use once the grammar has a kind table.
+    if (direct_parent_flags & flag::DECLARED_NAME) != 0 {
+        return true;
+    }
     if table.has_enum_entry && (direct_parent_flags & flag::ENUM_ENTRY) != 0 {
         return true;
     }

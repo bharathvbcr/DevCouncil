@@ -48,6 +48,10 @@ pub(crate) mod flag {
     pub(crate) const CLOSURE_PARAMETERS: u32 = 1 << 21;
     pub(crate) const PAIR: u32 = 1 << 22;
     pub(crate) const BINDING_WRAPPER: u32 = 1 << 23;
+    /// A wrapper whose only child is the name a declaration introduces
+    /// (Protobuf `message_name`, `enum_name`, `service_name`, `rpc_name`).
+    /// Mirrors the same kinds in `is_defining_name_fallback`.
+    pub(crate) const DECLARED_NAME: u32 = 1 << 24;
 
     pub(crate) const NAME_REF_ANY: u32 = NAME_REF_TYPE | NAME_REF_NAME;
     pub(crate) const WALK_INTERESTING: u32 = EXTRACT_NODE | NAME_REF_ANY | HERITAGE;
@@ -268,6 +272,12 @@ impl KindTable {
             }
             if kind == "pair" {
                 f |= flag::PAIR;
+            }
+            if matches!(
+                kind,
+                "message_name" | "enum_name" | "service_name" | "rpc_name"
+            ) {
+                f |= flag::DECLARED_NAME;
             }
             if matches!(
                 kind,
