@@ -55,10 +55,10 @@ fn k3_future_schema_refusal_names_the_store_the_versions_and_the_remedy() {
         conn.execute("PRAGMA user_version = 99", []).unwrap();
     }
 
-    let error = Store::open(&db_path)
+    let err = Store::open(&db_path)
         .err()
-        .expect("a newer schema must be refused")
-        .to_string();
+        .expect("a newer schema must be refused");
+    let error = err.to_string();
 
     assert!(
         names(&error, &db_path),
@@ -73,9 +73,23 @@ fn k3_future_schema_refusal_names_the_store_the_versions_and_the_remedy() {
         "the refusal must state this binary's schema version: {error}"
     );
     assert!(
-        error.contains("cargo build --release -p devmap-cli") && error.contains("DEVMAP_BINARY"),
-        "the refusal must name the remedy (rebuild the binary): {error}"
+        !error.contains("cargo build"),
+        "the refusal must not include cargo build prose: {error}"
     );
+    assert!(
+        error.contains("DEVMAP_BINARY") && error.contains("Upgrade"),
+        "the refusal must name the upgrade remedy: {error}"
+    );
+    if let rusqlite::Error::ToSqlConversionFailure(boxed) = &err {
+        let typed = boxed
+            .downcast_ref::<devmap_store::UnsupportedSchema>()
+            .expect("error should downcast to UnsupportedSchema");
+        assert_eq!(typed.index_state, devmap_store::IndexState::SchemaMismatch);
+        assert_eq!(typed.recovery_action.command, "devmap doctor");
+        assert!(!typed.recovery_action.summary.contains("cargo build"));
+    } else {
+        panic!("expected ToSqlConversionFailure(UnsupportedSchema), got {err:?}");
+    }
     let _ = fs::remove_dir_all(&dir);
 }
 

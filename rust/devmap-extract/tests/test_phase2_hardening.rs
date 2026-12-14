@@ -426,6 +426,82 @@ fn python_dunder_all_requires_a_real_assignment() {
         .any(|symbol| symbol.name == "ghost" && symbol.is_exported));
 }
 
+/// Typed `__all__` declarations and comments containing brackets or apostrophes
+/// must still mark direct module symbols exported, while docstrings, nested
+/// scopes, and same-named class methods must not inherit `is_exported`.
+#[test]
+fn python_dunder_all_ast_and_parent_symbol_boundaries() {
+    let ext = extract_file(
+        "pkg/typed_api.py",
+        concat!(
+            "\"\"\"Docs example: __all__ = [\"doc_ghost\"]\"\"\"\n",
+            "__all__: list[str] = [\n",
+            "    \"run\",  # don't truncate on ] or ) or 'quote'\n",
+            "    \"after_comment\",\n",
+            "]\n",
+            "\n",
+            "def run():\n",
+            "    __all__ = [\"func_ghost\"]\n",
+            "    def after_comment():\n",
+            "        return 0\n",
+            "    return after_comment()\n",
+            "\n",
+            "def after_comment():\n",
+            "    return 1\n",
+            "\n",
+            "class Helper:\n",
+            "    __all__ = [\"class_ghost\"]\n",
+            "    def run(self):\n",
+            "        return 2\n",
+            "\n",
+            "def doc_ghost():\n",
+            "    return 3\n",
+            "\n",
+            "def func_ghost():\n",
+            "    return 4\n",
+            "\n",
+            "def class_ghost():\n",
+            "    return 5\n",
+        ),
+    );
+    let is_exported = |qname: &str| {
+        ext.symbols
+            .iter()
+            .find(|symbol| symbol.qualified_name == qname)
+            .unwrap_or_else(|| panic!("missing symbol {qname} in {:?}", ext.symbols))
+            .is_exported
+    };
+
+    assert!(
+        is_exported("pkg/typed_api.py::run"),
+        "direct module function listed in typed `__all__` must be exported"
+    );
+    assert!(
+        is_exported("pkg/typed_api.py::after_comment"),
+        "symbol listed after a comment with `]`, `)`, and `'` must be exported"
+    );
+    assert!(
+        !is_exported("pkg/typed_api.py::Helper.run"),
+        "a class method sharing a name with an exported module symbol must not be marked exported"
+    );
+    assert!(
+        !is_exported("pkg/typed_api.py::run.after_comment"),
+        "a nested function sharing a name with an exported module symbol must not be marked exported"
+    );
+    assert!(
+        !is_exported("pkg/typed_api.py::doc_ghost"),
+        "`__all__` inside a module docstring must not export"
+    );
+    assert!(
+        !is_exported("pkg/typed_api.py::func_ghost"),
+        "`__all__` inside a function body must not export"
+    );
+    assert!(
+        !is_exported("pkg/typed_api.py::class_ghost"),
+        "`__all__` inside a class body must not export"
+    );
+}
+
 /// A computed module binding is a symbol, and `__all__` decides only whether it
 /// is exported.
 ///
