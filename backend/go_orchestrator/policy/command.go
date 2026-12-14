@@ -19,7 +19,6 @@ var (
 	forcePushFlagRe        = regexp.MustCompile(`\bgit\s+push\b.*(\s--force(-with-lease)?\b|\s-f\b)`)
 	forcePushPlusRefspecRe = regexp.MustCompile(`\bgit\s+push\s+\S+\s+\+\S`)
 	remotePushRe           = regexp.MustCompile(`\bgit\s+push\b`)
-	pushDryRunFlagRe       = regexp.MustCompile(`(?:^|\s)(?:--dry-run|-n)(?:\s|$)`)
 	protectedBranchPushRe  = regexp.MustCompile(`\bgit\s+push\s+\S+\s+((head:)?(main|master)|(main|master):\S+)\b`)
 
 	uvRunDirFlagRe = regexp.MustCompile(`^(uv\s+run)((?:\s+(?:--project|--directory|-p)\s+\S+)+)(\s+.+)$`)
@@ -1082,7 +1081,7 @@ func gitSafetyVariant(lowered, taskID string) (Decision, bool) {
 	}
 	// Non-dry-run remote pushes are soft-denied so autonomous agents cannot
 	// push without an explicit human grant.
-	if remotePushRe.MatchString(lowered) && !pushDryRunFlagRe.MatchString(lowered) {
+	if remotePushRe.MatchString(lowered) && !everyGitPushIsDryRun(lowered) {
 		return deny(RuleCommandRemotePush, "Remote git pushes require explicit authorization.", lowered, taskID), true
 	}
 	if protectedBranchPushRe.MatchString(lowered) {
@@ -1090,6 +1089,90 @@ func gitSafetyVariant(lowered, taskID string) (Decision, bool) {
 			"Direct pushes to protected branches should go through verification gates.", lowered, taskID), true
 	}
 	return Decision{}, false
+}
+
+// gitPushValuedOptions are the git push long options that take their value
+// as the next word when written without '='.
+var gitPushValuedOptions = []string{"--repo", "--receive-pack", "--exec", "--push-option"}
+
+// everyGitPushIsDryRun reports whether the line holds at least one git push
+// invocation and every one of them is a dry run, read from the words git
+// itself parses: a `#` comment, the value of -o/--push-option/--repo/
+// --receive-pack/--exec, and anything after `--` do not count, and the last
+// of --dry-run/-n and --no-dry-run wins.
+func everyGitPushIsDryRun(text string) bool {
+	found := false
+	for _, segment := range commandSegments(text) {
+		words := shellWords(segment)
+		for i, w := range words {
+			if !w.quotedHead && strings.HasPrefix(w.text, "#") {
+				words = words[:i]
+				break
+			}
+		}
+		for i := 0; i < len(words); i++ {
+			if !isGitWord(strings.TrimLeft(words[i].text, "({")) {
+				continue
+			}
+			j := i + 1
+			for j < len(words) && strings.HasPrefix(words[j].text, "-") {
+				_, _, _, j = stepGitGlobalOption(words, j)
+			}
+			if j >= len(words) || words[j].text != "push" {
+				continue
+			}
+			found = true
+			if !gitPushArgsDryRun(words[j+1:]) {
+				return false
+			}
+		}
+	}
+	return found
+}
+
+// gitPushArgsDryRun reports whether git push, given these arguments, runs as
+// a dry run.
+func gitPushArgsDryRun(args []shellWord) bool {
+	dryRun := false
+	for i := 0; i < len(args); i++ {
+		tok := args[i].text
+		switch {
+		case tok == "--":
+			return dryRun
+		case tok == "--dry-run":
+			dryRun = true
+		case strings.HasPrefix("--no-dry-run", tok) && len(tok) > len("--no-"):
+			// --no-dry-run, or a prefix git may expand to it.
+			dryRun = false
+		case strings.HasPrefix(tok, "--"):
+			if strings.Contains(tok, "=") || len(tok) == 2 {
+				continue
+			}
+			// git accepts any unambiguous prefix of a long option, so
+			// `--push` is --push-option and takes the next word.
+			for _, opt := range gitPushValuedOptions {
+				if strings.HasPrefix(opt, tok) {
+					i++
+					break
+				}
+			}
+		case strings.HasPrefix(tok, "-") && len(tok) > 1:
+			// A short-option cluster: -o takes the rest of the word, or the
+			// next word when it ends the cluster.
+			for k := 1; k < len(tok); k++ {
+				if tok[k] == 'o' {
+					if k == len(tok)-1 {
+						i++
+					}
+					break
+				}
+				if tok[k] == 'n' {
+					dryRun = true
+				}
+			}
+		}
+	}
+	return dryRun
 }
 
 func (g CommandGate) noteHardRules(d Decision) Decision {
