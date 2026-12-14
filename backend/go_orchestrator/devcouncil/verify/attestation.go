@@ -476,7 +476,12 @@ func commandListsGoTests(cmd string) bool {
 // as usual, so it is not a listing run. When -list is given more than once
 // the last one decides, as it does for go test (checked against go 1.27 for
 // every spelling pair, both value forms, before and after the package and
-// after -args).
+// after -args). Flags stop where go stops reading them (goTestFlagsEndAt):
+// after a "--" word, and after -args at the test binary's first word that is
+// not a flag; a -list past that point decides nothing (checked against go
+// 1.27 for "--" before and after -args and for a plain word after -args).
+// When the stopping word may instead be the value of the flag before it, or
+// quoted text, an empty -list after it no longer undoes an earlier one.
 //
 // Each word is read once, the way sh reads it (readShellWord), and only then
 // split into flag name and value, so a quote character that survives the
@@ -495,6 +500,9 @@ func commandListsGoTests(cmd string) bool {
 // `-list=. -run -list=` the last word is the -run pattern and go lists.
 func goTestArgsList(args []string) bool {
 	listing, sawList, sawUnknown, afterArgs := false, false, false, false
+	// mayHaveStopped: an earlier word may have ended flag parsing
+	// (goTestFlagsEndAt), or may have been taken as a value instead.
+	mayHaveStopped := false
 	// prevMayTakeValue: the word before may be a flag that takes the next
 	// word as its value.
 	prevMayTakeValue := false
@@ -524,6 +532,19 @@ func goTestArgsList(args []string) bool {
 			prevMayTakeValue = false
 			continue
 		}
+		if goTestFlagsEndAt(word, afterArgs) {
+			if !prevMayTakeValue && !sawUnknown {
+				// Neither go test nor the test binary reads a flag after
+				// this word.
+				break
+			}
+			// The word may be the value of the flag before it, or quoted
+			// text, so parsing may go on: a later -list may still list, but
+			// a later empty one cannot be shown to run the tests.
+			mayHaveStopped = true
+			prevMayTakeValue = false
+			continue
+		}
 		name, value, hasValue := strings.Cut(word, "=")
 		short := goTestFlagShortForm(name)
 		if short != "-list" && short != "--list" {
@@ -546,12 +567,24 @@ func goTestArgsList(args []string) bool {
 		switch {
 		case value != "":
 			listing = true
-		case !prevMayTakeValue:
+		case !prevMayTakeValue && !mayHaveStopped:
 			listing = false
 		}
 		prevMayTakeValue = false
 	}
 	return listing || (sawList && sawUnknown)
+}
+
+// goTestFlagsEndAt reports whether word, read and not taken as a flag value,
+// ends flag parsing for what follows: go test reads no flag of its own after
+// "--" (the rest goes to the test binary after the "--", which then reads none
+// either), and after -args the test binary's flag parsing stops at "--", at
+// "-" and at the first word that is not a flag.
+func goTestFlagsEndAt(word string, afterArgs bool) bool {
+	if word == "--" {
+		return true
+	}
+	return afterArgs && (word == "-" || !strings.HasPrefix(word, "-"))
 }
 
 // goTestBoolFlags are the go test and build flags (short form, without

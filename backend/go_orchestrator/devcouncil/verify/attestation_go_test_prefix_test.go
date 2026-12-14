@@ -229,6 +229,69 @@ func TestGoTestArgsListLastOccurrenceWins(t *testing.T) {
 	}
 }
 
+// go test reads no flag of its own after a "--" word, and the test binary
+// reads none after "--" or after its first word that is not a flag (after
+// -args), unless that word is the value of the flag before it. A later -list
+// there decides nothing, so an empty one must not undo an earlier non-empty
+// one. Where it cannot be told whether parsing stopped, an empty -list still
+// decides nothing and a non-empty one is taken as listing. Rows record what go
+// 1.27 did through /bin/sh -c.
+func TestGoTestArgsListStopsWhereGoStopsReadingFlags(t *testing.T) {
+	for _, tc := range []struct {
+		cmd      string
+		wantList bool
+	}{
+		// Real go: listed. The -list= after the stop is not read as a flag.
+		{`go test -list=. ./pkg/a -- -list=`, true},
+		{`go test -v -list=. ./pkg/a -- -test.list=`, true},
+		{`go test -v -list=. ./pkg/a -- -args -test.list=`, true},
+		{`go test -v -list=. ./pkg/a -args foo -test.list=`, true},
+		{`go test -v -list=. ./pkg/a -args -- -test.list=`, true},
+		{`go test -v -list=. ./pkg/a -args -test.v=true -- -test.list=`, true},
+		// Real go: listed. The "--" is the value of -run, so the -list=. after
+		// it is a flag.
+		{`go test -v -run -- -list=. ./pkg/a`, true},
+		// Real go: ran. -test.v is boolean, so the binary reads on.
+		{`go test -v -list=. ./pkg/a -args -test.v -test.list=`, false},
+		// Real go: ran. Flags after the stop do not make a listing run.
+		{`go test -v -list= ./pkg/a -- -list=.`, false},
+		// Not bounded, so taken as listing: "--" after a flag that is not
+		// known to be boolean, which this check does not tell apart from one
+		// that may take it as its value, and "--" after a word cut inside
+		// quotes, where it may be quoted text. (Real go ran the -test.run row,
+		// matching no test: the "--" was the -test.run pattern. Listing is
+		// the safe reading, as it attests nothing.)
+		{`go test -v -list=. ./pkg/a -args -test.run -- -test.list=`, true},
+		{`go test -v -list=. -custom -- -list= ./pkg/a`, true},
+		{`go test -v -run "a -- b" -list=. ./pkg/a`, true},
+	} {
+		if got := goTestArgsList(runnerStageFields(tc.cmd)[2:]); got != tc.wantList {
+			t.Errorf("goTestArgsList(%q) = %v, want %v", tc.cmd, got, tc.wantList)
+		}
+	}
+}
+
+// go test -list=. ./pkg/a -- -list= lists: go 1.27 printed the test names and
+// "ok  \texample.com/m/pkg/a\t0.002s" and ran no test. That ok line must not
+// attest the package.
+func TestCaptureCommandAttestationListAfterDoubleDashAttestsNothing(t *testing.T) {
+	for _, cmd := range []string{
+		`go test -list=. ./pkg/a -- -list=`,
+		`go test -v -list=. ./pkg/a -- -test.list=`,
+		`go test -v -list=. ./pkg/a -args foo -test.list=`,
+	} {
+		att := captureCommandAttestation("", "", []commandExecution{{
+			Command: cmd,
+			Outcome: CommandOutcome{ExitCode: 0, Stdout: "TestAlpha\nTestBeta\nok  \texample.com/pkg/a\t0.002s\n"},
+		}})
+		for _, target := range []string{"pkg/a", "./pkg/a", "example.com/pkg/a", "TestAlpha"} {
+			if got, ok := att.TargetStatus(target); ok && got.Status == TestTargetPassed {
+				t.Fatalf("%q ran no test but recorded %s as passed: %+v", cmd, target, got)
+			}
+		}
+	}
+}
+
 // go test -v with -list= and two apostrophes, all in double quotes, passes
 // two apostrophes as the list pattern (the first row of
 // TestGoTestArgsListReadsEachWordOnceLikeTheShell): go 1.27 printed only
