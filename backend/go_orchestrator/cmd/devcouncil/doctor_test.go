@@ -56,7 +56,9 @@ cat <<'EOF'
   "missing_binary_warning": "host MCP config names a devmap path that is not a file: /missing/devmap",
   "binary_skew_warning": "multiple devmap binaries on PATH/host configs",
   "host_command_defect_warning": "warp-mcp.json: \"./devmap\" is relative",
-  "duplicate_mcp_registration_warning": "warp loads duplicate devmap"
+  "duplicate_mcp_registration_warning": "warp loads duplicate devmap",
+  "skills_receipt_warning": "1 installed DevMap skill file(s) are missing or differ; run devmap skills install",
+  "plugin_warning": "/home/user/.claude/plugins/cache/devmap-local/devmap/0.0.1: installed plugin version 0.0.1 does not match binary"
 }
 EOF
 `)
@@ -86,8 +88,14 @@ EOF
 	if !strings.Contains(rep.HostConfig.DuplicateMCPRegistrationWarning, "warp loads duplicate") {
 		t.Errorf("duplicate_mcp_registration_warning = %q", rep.HostConfig.DuplicateMCPRegistrationWarning)
 	}
-	if len(rep.HostWarnings) != 4 {
-		t.Errorf("len(host_warnings) = %d, want 4: %v", len(rep.HostWarnings), rep.HostWarnings)
+	if !strings.Contains(rep.HostConfig.SkillsReceiptWarning, "installed DevMap skill file(s)") {
+		t.Errorf("skills_receipt_warning = %q", rep.HostConfig.SkillsReceiptWarning)
+	}
+	if !strings.Contains(rep.HostConfig.PluginWarning, "installed plugin version 0.0.1") {
+		t.Errorf("plugin_warning = %q", rep.HostConfig.PluginWarning)
+	}
+	if len(rep.HostWarnings) != 6 {
+		t.Errorf("len(host_warnings) = %d, want 6: %v", len(rep.HostWarnings), rep.HostWarnings)
 	}
 
 	// Verify devmap was invoked with `--root <root> doctor --json`.
@@ -109,6 +117,8 @@ EOF
 		"host warning: binary skew:",
 		"host warning: host command defect:",
 		"host warning: duplicate MCP registration:",
+		"host warning: skills receipt:",
+		"host warning: plugin:",
 	} {
 		if !strings.Contains(textOut, want) {
 			t.Errorf("text output missing %q:\n%s", want, textOut)

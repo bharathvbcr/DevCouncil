@@ -2884,6 +2884,150 @@ pub fn claude_enabled_other_plugin_mcps_in(config_dir: &Path) -> Vec<(String, Pa
     out
 }
 
+/// Structured report returned by [`refresh_claude_plugins`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PluginRefreshReport {
+    /// Local marketplace directories rewritten (or that would be rewritten in
+    /// dry-run mode).
+    pub refreshed: Vec<PathBuf>,
+    /// Structured guidance notes (for example, cached `LoadOrigin::InstallRecord`
+    /// installs that require `claude plugin update`).
+    pub notes: Vec<String>,
+    /// Errors encountered while rewriting an in-place marketplace bundle.
+    pub errors: Vec<String>,
+    pub check_ok: bool,
+}
+
+/// Inspect every Claude Code profile under `home` through
+/// [`claude_plugin_install_in`], rewrite in-place local-directory marketplace
+/// bundles, and emit structured refresh notes for stale cached
+/// [`LoadOrigin::InstallRecord`] installs without mutating
+/// `installed_plugins.json`.
+pub fn refresh_claude_plugins(
+    home: &Path,
+    executable: &Path,
+    db: &Path,
+    version: Option<&str>,
+    subcommands: &[String],
+    dry_run: bool,
+) -> PluginRefreshReport {
+    let mut refreshed = Vec::new();
+    let mut notes = Vec::new();
+    let mut errors = Vec::new();
+    let mut seen_marketplaces = std::collections::BTreeSet::new();
+    let mut seen_cached = std::collections::BTreeSet::new();
+    let binary_version = version.unwrap_or(env!("CARGO_PKG_VERSION"));
+
+    for profile in claude_profiles(home) {
+        let prefix = if profile.is_active {
+            String::new()
+        } else {
+            format!("[{}] ", profile.host_label)
+        };
+        let install = claude_plugin_install_in(&profile.config_dir);
+        if let Some(error) = &install.record_error {
+            notes.push(format!(
+                "{prefix}cannot inspect cached Dev Map plugin installs ({error})"
+            ));
+        }
+        if let Some(error) = &install.load_error {
+            notes.push(format!(
+                "{prefix}cannot resolve in-place Dev Map marketplace ({error})"
+            ));
+        }
+        if install.enabled == Some(false) {
+            continue;
+        }
+        let plugins_dir = profile.config_dir.join("plugins");
+        let in_place_marketplace = in_place_marketplace_and_plugin_dir(&plugins_dir)
+            .ok()
+            .flatten()
+            .map(|(root, _)| root);
+
+        for plugin in &install.loaded {
+            match plugin.origin {
+                LoadOrigin::InPlace => {
+                    let Some(marketplace_root) = in_place_marketplace.as_ref() else {
+                        continue;
+                    };
+                    let key = marketplace_root
+                        .canonicalize()
+                        .unwrap_or_else(|_| marketplace_root.clone());
+                    if !seen_marketplaces.insert(key) {
+                        continue;
+                    }
+                    if dry_run {
+                        refreshed.push(marketplace_root.clone());
+                        continue;
+                    }
+                    match write_plugin_bundle(
+                        marketplace_root,
+                        executable,
+                        db,
+                        version,
+                        subcommands,
+                    ) {
+                        Ok(_) => refreshed.push(marketplace_root.clone()),
+                        Err(err) => {
+                            errors.push(format!("{prefix}{}: {err}", marketplace_root.display()))
+                        }
+                    }
+                }
+                LoadOrigin::InstallRecord => {
+                    let dir = &plugin.dir;
+                    let key = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                    if !seen_cached.insert(key) {
+                        continue;
+                    }
+                    let stale_reason = if !dir.is_dir() {
+                        Some("cached plugin directory does not exist".to_string())
+                    } else if !dir.join("hooks").join("hooks.json").is_file()
+                        || !dir.join(".mcp.json").is_file()
+                    {
+                        Some(
+                            "cached plugin directory is missing hooks/hooks.json or .mcp.json"
+                                .to_string(),
+                        )
+                    } else {
+                        match plugin.version.as_deref() {
+                            Some(ver) if ver == binary_version => {
+                                let drifted = crate::installation::plugin_content_digest_drift(dir);
+                                if drifted.is_empty() {
+                                    None
+                                } else {
+                                    Some(format!(
+                                        "cached plugin content differs from binary {binary_version} ({} drifted file(s))",
+                                        drifted.len()
+                                    ))
+                                }
+                            }
+                            Some(ver) => Some(format!(
+                                "cached plugin version {ver} differs from binary {binary_version}"
+                            )),
+                            None => Some("cached plugin version could not be read".to_string()),
+                        }
+                    };
+                    if let Some(reason) = stale_reason {
+                        notes.push(format!(
+                            "{prefix}cached Claude plugin at {} is managed by Claude Code ({reason}); \
+                             run `claude plugin update {PLUGIN_NAME}@{MARKETPLACE_NAME}` to refresh the cached copy",
+                            dir.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let check_ok = errors.is_empty();
+    PluginRefreshReport {
+        refreshed,
+        notes,
+        errors,
+        check_ok,
+    }
+}
+
 /// The in-place plugin directory, when the Dev Map marketplace is a local
 /// directory whose entry for the plugin is a relative path.
 ///
@@ -2891,7 +3035,13 @@ pub fn claude_enabled_other_plugin_mcps_in(config_dir: &Path) -> Vec<(String, Pa
 /// remote source whose plugins are copied into the cache, or its entry is not
 /// a relative path. `Err` means the question could not be answered.
 fn in_place_plugin_dir(plugins: &Path) -> Result<Option<PathBuf>, String> {
-    in_place_named_plugin_dir(plugins, MARKETPLACE_NAME, PLUGIN_NAME)
+    in_place_marketplace_and_plugin_dir(plugins).map(|opt| opt.map(|(_, plugin_dir)| plugin_dir))
+}
+
+fn in_place_marketplace_and_plugin_dir(
+    plugins: &Path,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    in_place_named_marketplace_and_plugin_dir(plugins, MARKETPLACE_NAME, PLUGIN_NAME)
 }
 
 fn in_place_named_plugin_dir(
@@ -2899,6 +3049,15 @@ fn in_place_named_plugin_dir(
     marketplace_name: &str,
     plugin_name: &str,
 ) -> Result<Option<PathBuf>, String> {
+    in_place_named_marketplace_and_plugin_dir(plugins, marketplace_name, plugin_name)
+        .map(|opt| opt.map(|(_, plugin_dir)| plugin_dir))
+}
+
+fn in_place_named_marketplace_and_plugin_dir(
+    plugins: &Path,
+    marketplace_name: &str,
+    plugin_name: &str,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
     let known = plugins.join("known_marketplaces.json");
     let text = match std::fs::read_to_string(&known) {
         Ok(text) => text,
@@ -2957,7 +3116,8 @@ fn in_place_named_plugin_dir(
         .components()
         .filter(|part| !matches!(part, std::path::Component::CurDir))
         .collect();
-    Ok(Some(root.join(relative)))
+    let plugin_dir = root.join(relative);
+    Ok(Some((root, plugin_dir)))
 }
 
 /// `version` from a plugin directory's `.claude-plugin/plugin.json`.
@@ -4405,5 +4565,90 @@ mod tests {
         assert!(command_word_defect("'$CLAUDE_PROJECT_DIR'/devmap hook x").is_some());
         assert!(command_word_defect(&format!("'{usr_bin}' hook x")).is_none());
         assert!(command_word_defect("devmap hook x").is_some());
+    }
+
+    #[test]
+    fn refresh_claude_plugins_rewrites_in_place_and_notes_stale_cached() {
+        let home = std::env::temp_dir().join(format!(
+            "devmap-plugin-refresh-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+
+        let exe = absolute_fixture("/usr/local/bin/devmap");
+        let db = home.join("devmap.sqlite");
+        let subcommands = vec!["hook".to_string(), "mcp".to_string()];
+
+        // 1. Sibling profile ~/.claude-work with an in-place local-directory marketplace.
+        let marketplace = home.join("my-devmap-marketplace");
+        write_plugin_bundle(&marketplace, &exe, &db, Some("0.0.1"), &subcommands).unwrap();
+        let work_plugins = home.join(".claude-work").join("plugins");
+        std::fs::create_dir_all(&work_plugins).unwrap();
+        let known = serde_json::json!({
+            MARKETPLACE_NAME: {
+                "source": {
+                    "source": "directory",
+                    "path": marketplace.display().to_string(),
+                },
+                "installLocation": marketplace.display().to_string(),
+            }
+        });
+        std::fs::write(
+            work_plugins.join("known_marketplaces.json"),
+            serde_json::to_string_pretty(&known).unwrap(),
+        )
+        .unwrap();
+
+        // 2. Sibling profile ~/.claude-cached with a stale cached LoadOrigin::InstallRecord install.
+        let cached_plugins = home.join(".claude-cached").join("plugins");
+        let cached_dir = cached_plugins
+            .join("cache")
+            .join(MARKETPLACE_NAME)
+            .join(PLUGIN_NAME)
+            .join("0.0.1");
+        std::fs::create_dir_all(cached_dir.join("hooks")).unwrap();
+        std::fs::write(cached_dir.join("hooks").join("hooks.json"), "{}").unwrap();
+        std::fs::write(cached_dir.join(".mcp.json"), "{}").unwrap();
+        let installed_json = serde_json::json!({
+            "plugins": {
+                format!("{PLUGIN_NAME}@{MARKETPLACE_NAME}"): [
+                    { "installPath": cached_dir.display().to_string() }
+                ]
+            }
+        });
+        let installed_path = cached_plugins.join("installed_plugins.json");
+        let installed_raw = serde_json::to_string_pretty(&installed_json).unwrap();
+        std::fs::write(&installed_path, &installed_raw).unwrap();
+
+        let report = refresh_claude_plugins(&home, &exe, &db, Some("9.9.9"), &subcommands, false);
+        assert!(report.check_ok, "errors: {:?}", report.errors);
+        assert_eq!(report.refreshed.len(), 1);
+        assert_eq!(report.refreshed[0], marketplace);
+
+        // In-place marketplace manifest should now carry version 9.9.9.
+        let updated_version = manifest_version(&marketplace.join(PLUGIN_NAME));
+        assert_eq!(updated_version.as_deref(), Some("9.9.9"));
+
+        // Cached install should emit a note with `claude plugin update` and never mutate installed_plugins.json.
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("claude plugin update") && n.contains("0.0.1")),
+            "expected stale cached plugin note, got: {:?}",
+            report.notes
+        );
+        assert_eq!(
+            std::fs::read_to_string(&installed_path).unwrap(),
+            installed_raw,
+            "installed_plugins.json must not be mutated"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
