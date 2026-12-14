@@ -242,9 +242,16 @@ func Evaluate(in EvalInput) Report {
 	}
 
 	var diffCheckQ *DiffCheckQualification
+	// reportedBreaks holds the identities of breaks the range diff-check has
+	// already reported; the preview and shape-check producers below skip a
+	// break with the same identity so each break is reported once.
+	reportedBreaks := map[string]struct{}{}
 	if in.DiffCheck != nil || in.DiffCheckErr != nil {
 		dcQ, dcFindings, dcDegraded := QualifyDiffCheck(in.DiffCheck, in.DiffCheckErr, in.HeadSHA, mode)
 		diffCheckQ = &dcQ
+		if dcQ.Available {
+			reportedBreaks = diffCheckBreakKeys(in.DiffCheck)
+		}
 		for _, item := range dcFindings {
 			findings = append(findings, item)
 			if item.Blocking {
@@ -321,6 +328,9 @@ func Evaluate(in EvalInput) Report {
 			if gapType == "" {
 				continue
 			}
+			if _, dup := reportedBreaks[breakingSymbolKey(gapType, path, sym.QualifiedName)]; dup {
+				continue
+			}
 			previewFindingSeq++
 			item := FindingItem{
 				ID:       fmt.Sprintf("%s_%d", gapType, previewFindingSeq),
@@ -367,6 +377,9 @@ func Evaluate(in EvalInput) Report {
 			key := c.RouteID
 			if key == "" {
 				key = c.Verb + " " + c.Route
+			}
+			if _, dup := reportedBreaks[apiShapeRouteKey(c.Verb, c.Route, c.RouteID)]; dup {
+				return
 			}
 			if _, dup := seenMismatch[key]; !dup {
 				seenMismatch[key] = struct{}{}

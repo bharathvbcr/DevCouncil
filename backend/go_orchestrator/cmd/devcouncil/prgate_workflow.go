@@ -185,10 +185,11 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	// Run DevMap build (if requested) + blast + diff-check on diffBase..headSHA,
 	// plus advisory multi-query structural diagnostics scoped to changed files,
 	// then optional bounded graph enrichment over a single warm devmap session.
-	// The per-file preview and API shape-check breaking-change pass runs only
-	// when the range diff-check could not answer: both report the same
-	// breaking_symbol_removed / breaking_signature_changed / api_shape_mismatch
-	// findings, and running both would report each break twice.
+	// The per-file preview and API shape-check breaking-change pass runs
+	// whenever blast succeeded, alongside the range diff-check. Both can report
+	// the same breaking_symbol_removed / breaking_signature_changed /
+	// api_shape_mismatch break; prgate.Evaluate reports such a break once (the
+	// diff-check finding wins) and keeps any break only one producer saw.
 	var blast *devmap.Blast
 	var blastErr error
 	var diffCheck *devmap.DiffCheck
@@ -224,7 +225,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 				blast, blastErr = dm.Blast(ctx, diffBaseSHA)
 				diffCheck, diffCheckErr = dm.DiffCheck(ctx, diffBaseSHA)
 			}
-			if blastErr == nil && diffCheckErr != nil {
+			if blastErr == nil {
 				gateCtx, gateCancel := context.WithTimeout(ctx, opts.Timeout)
 				previews = runPRGatePreviews(gateCtx, git, dm, diffBaseSHA, rangeRes.ChangedFiles, blast)
 				shapeCheck, shapeCheckErr = dm.ShapeCheck(gateCtx, "")

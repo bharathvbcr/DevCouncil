@@ -946,6 +946,20 @@ case "$1" in
     printf '{"symbol":"app.go::Run","writes":[{"file_path":"app.go","line":3}],"reads":[],"truncated":false,"unrecorded_sites":2}\n'
     exit 0
     ;;
+  # Precondition, not a behaviour change: pr-gate runs the #278 per-file
+  # preview and API shape-check pass alongside the #277 diff-check, and a real
+  # devmap answers both. These arms are identical to the clean ones in
+  # makeFakeDevmapForPRGate (no breaking symbol, no route mismatch), so this
+  # test still exercises only what it was written for.
+  preview)
+    cat >/dev/null
+    echo '{"file_path":"app.go","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[{"symbol_name":"Run","qualified_name":"app.go::Run","kind":"function","change":"BodyChanged"}],"broken_callers":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false}}'
+    exit 0
+    ;;
+  shape-check)
+    echo '{"checks":[],"mismatch_count":0,"mismatches":[],"scan":{"complete":true}}'
+    exit 0
+    ;;
   *) echo "unexpected devmap args: $*" >&2; exit 1 ;;
 esac
 `
@@ -1029,6 +1043,20 @@ case "$1" in
     ;;
   blast)
     printf '%s\n' '` + incompleteBlastJSON + `'
+    exit 0
+    ;;
+  # Precondition, not a behaviour change: pr-gate runs the #278 per-file
+  # preview and API shape-check pass alongside the #277 diff-check, and a real
+  # devmap answers both. These arms are identical to the clean ones in
+  # makeFakeDevmapForPRGate (no breaking symbol, no route mismatch), so this
+  # test still exercises only what it was written for.
+  preview)
+    cat >/dev/null
+    echo '{"file_path":"app.go","parse_status":"Clean","delta_available":true,"file_is_indexed":true,"compared_against":"disk","symbols":[{"symbol_name":"Run","qualified_name":"app.go::Run","kind":"function","change":"BodyChanged"}],"broken_callers":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false}}'
+    exit 0
+    ;;
+  shape-check)
+    echo '{"checks":[],"mismatch_count":0,"mismatches":[],"scan":{"complete":true}}'
     exit 0
     ;;
   *)
@@ -1501,6 +1529,17 @@ case "$1" in
     ;;
   status)
     echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'
+    exit 0
+    ;;
+  diff-check)
+    # Precondition, not a behaviour change: pr-gate runs the #277 range
+    # diff-check on every change, and a real devmap answers it. Without this
+    # arm the fake exits 1, the gate records diff_check_unavailable, and that
+    # error outranks every blocking finding. This arm is identical to the
+    # clean one in makeFakeDevmapForPRGate (complete, no findings), so the
+    # preview and shape-check bodies below remain the only source of breaks.
+    since="${2#--since=}"; h=$(git rev-parse HEAD)
+    printf '{"change":"%s..%s","base_sha":"%s","head_sha":"%s","complete":true,"findings":[],"degraded":[]}\n' "$since" "$h" "$since" "$h"
     exit 0
     ;;
   blast)

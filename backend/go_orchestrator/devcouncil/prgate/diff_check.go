@@ -126,12 +126,7 @@ func QualifyDiffCheck(dc *devmap.DiffCheck, dcErr error, headSHA, mode string) (
 
 	findings := make([]FindingItem, 0, len(dc.Findings))
 	for i, f := range dc.Findings {
-		gapType := f.Kind
-		switch gapType {
-		case "breaking_symbol_removed", "breaking_signature_changed", "api_shape_mismatch":
-		default:
-			gapType = "breaking_signature_changed"
-		}
+		gapType := diffCheckGapType(f.Kind)
 		line := 0
 		if f.Line != nil && *f.Line > 0 {
 			line = *f.Line
@@ -174,4 +169,65 @@ func QualifyDiffCheck(dc *devmap.DiffCheck, dcErr error, headSHA, mode string) (
 	}
 
 	return q, findings, sortDegradedItems(degraded)
+}
+
+// diffCheckGapType maps a DevMap diff-check finding kind onto the fixed gap
+// vocabulary; an unknown kind is treated as a signature change.
+func diffCheckGapType(kind string) string {
+	switch kind {
+	case "breaking_symbol_removed", "breaking_signature_changed", "api_shape_mismatch":
+		return kind
+	default:
+		return "breaking_signature_changed"
+	}
+}
+
+// breakingSymbolKey is the identity of a symbol-level break shared by the
+// range diff-check and the per-file preview producers: the same gap type, the
+// same changed file and the same qualified symbol name. Both producers derive
+// these from the same DevMap preview delta, so equal keys describe one break.
+func breakingSymbolKey(gapType, path, qualifiedName string) string {
+	return gapType + "\x00" + path + "\x00" + qualifiedName
+}
+
+// apiShapeRouteKey is the identity of an API shape mismatch shared by the
+// range diff-check and the shape-check producers: the route's verb and path.
+// DevMap diff-check reports a missing verb as "ANY"; a shape-check row with no
+// route path falls back to its route id, which has the same "VERB path" form.
+func apiShapeRouteKey(verb, route, routeID string) string {
+	if route == "" {
+		return "api_shape_mismatch\x00" + routeID
+	}
+	if verb == "" {
+		verb = "ANY"
+	}
+	return "api_shape_mismatch\x00" + verb + " " + route
+}
+
+// diffCheckBreakKeys returns the identities of the breaks a qualified DevMap
+// diff-check already reported, so the preview and shape-check producers can
+// skip the same break instead of reporting it twice. A finding without a
+// usable identity (no qualified name, or no route) yields no key, so a
+// preview or shape-check finding is never dropped on a guess.
+func diffCheckBreakKeys(dc *devmap.DiffCheck) map[string]struct{} {
+	keys := make(map[string]struct{})
+	if dc == nil {
+		return keys
+	}
+	for _, f := range dc.Findings {
+		gapType := diffCheckGapType(f.Kind)
+		switch gapType {
+		case "api_shape_mismatch":
+			if f.Route == "" {
+				continue
+			}
+			keys[apiShapeRouteKey(f.Verb, f.Route, "")] = struct{}{}
+		default:
+			if f.Path == "" || f.QualifiedName == "" {
+				continue
+			}
+			keys[breakingSymbolKey(gapType, f.Path, f.QualifiedName)] = struct{}{}
+		}
+	}
+	return keys
 }
