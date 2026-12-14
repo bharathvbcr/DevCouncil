@@ -47,11 +47,9 @@ fn class_of(result: &ResolutionResult, from: &str, callee: &str) -> Vec<&'static
         .collect()
 }
 
-/// Known limit. An unexported Go package variable holding a function literal
-/// is no symbol, so `handler()` names nothing the index holds (`no_namesake`)
-/// and the literal's own calls belong to the file. `helper` keeps a caller —
-/// the file — so it is not reported dead; what is lost is the path
-/// `Run → handler → helper`.
+/// An unexported Go package variable holding a function literal is a
+/// `Variable` symbol, so `Run → handler` resolves and the literal's own calls
+/// belong to the file (`file → helper`).
 #[test]
 fn a_go_package_function_variable_is_not_a_symbol() {
     let result = resolve(&[(
@@ -61,16 +59,19 @@ fn a_go_package_function_variable_is_not_a_symbol() {
     )]);
     assert_eq!(
         edges(&result, EdgeKind::Calls),
-        vec![("app/app.go".to_string(), "app/app.go::helper".to_string())]
+        vec![
+            ("app/app.go".to_string(), "app/app.go::helper".to_string()),
+            (
+                "app/app.go::Run".to_string(),
+                "app/app.go::handler".to_string()
+            ),
+        ]
     );
-    assert_eq!(
-        class_of(&result, "app/app.go::Run", "handler"),
-        vec!["no_namesake"]
-    );
+    assert!(class_of(&result, "app/app.go::Run", "handler").is_empty());
 }
 
-/// Known limit, same cause: `var hook = realImpl` keeps `realImpl` live through
-/// a file-level reference, and `hook()` binds to nothing.
+/// Same cause: `var hook = realImpl` keeps `realImpl` live through a
+/// file-level reference, and `Run → hook` now resolves to the `Variable`.
 #[test]
 fn a_go_function_variable_bound_to_a_function_references_it_from_the_file() {
     let result = resolve(&[(
@@ -82,11 +83,14 @@ fn a_go_function_variable_bound_to_a_function_references_it_from_the_file() {
         edges(&result, EdgeKind::References),
         vec![("app/app.go".to_string(), "app/app.go::realImpl".to_string())]
     );
-    assert!(edges(&result, EdgeKind::Calls).is_empty());
     assert_eq!(
-        class_of(&result, "app/app.go::Run", "hook"),
-        vec!["no_namesake"]
+        edges(&result, EdgeKind::Calls),
+        vec![(
+            "app/app.go::Run".to_string(),
+            "app/app.go::hook".to_string()
+        )]
     );
+    assert!(class_of(&result, "app/app.go::Run", "hook").is_empty());
 }
 
 /// Resolved. A module-level arrow function is a `Function` that owns its
