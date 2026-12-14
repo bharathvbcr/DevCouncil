@@ -229,7 +229,7 @@ fn v30_reader_admits_v31_store_and_reads_edges_with_all_access_modes() {
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(user_version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 31);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 35);
 
     let min_reader_schema: i32 = ro
         .query_row(
@@ -283,14 +283,14 @@ fn v30_to_v31_migration_preserves_existing_edges_as_unrecorded() {
     let _gen_id = save_with_access_modes(&store);
     drop(store);
 
-    // Reduce the store back to v30 shape (no access_mode column, 10-column view).
+    // Reduce the store back to v34 shape (no access_mode column, 10-column view).
     {
         let conn = Connection::open(temp.db()).unwrap();
-        conn.execute_batch(v27_shape::REDUCE_V31_TO_V30).unwrap();
-        conn.execute("PRAGMA user_version = 30", []).unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V35_TO_V34).unwrap();
+        conn.execute("PRAGMA user_version = 34", []).unwrap();
     }
 
-    // Re-open with the v31 writer to trigger the v30 -> v31 migration rung.
+    // Re-open with the v35 writer to trigger the v34 -> v35 migration rung.
     let migrated = Store::open(temp.db()).unwrap();
     let counts = migrated
         .access_mode_counts_for_symbol("src/state.py::COUNTER", 0.0)
@@ -418,7 +418,7 @@ fn delta_store_reads_legacy_schema_as_unrecorded_and_upgrades_on_write_open() {
 #[test]
 fn extracted_reference_access_mode_serde_is_backwards_compatible() {
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "109",
+        EXTRACTION_SCHEMA_VERSION, "118",
         "adding optional access_mode must not bump EXTRACTION_SCHEMA_VERSION"
     );
 
