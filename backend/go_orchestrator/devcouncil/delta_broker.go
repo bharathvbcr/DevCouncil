@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	slashpath "path"
@@ -21,6 +22,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gatescfg"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
 const (
@@ -629,6 +634,7 @@ type RemoteLeaseConflict struct {
 type RemoteOwnershipTracker struct {
 	mu       sync.RWMutex
 	ttl      time.Duration
+	repoRoot string
 	spaceKey []byte
 	repoHash string
 	// edits keyed by deviceID -> path -> RemoteSymbolEdit
@@ -649,6 +655,14 @@ func NewRemoteOwnershipTracker(ttl time.Duration) *RemoteOwnershipTracker {
 		opaqueDigests: make(map[string]map[string]RemoteSymbolEdit),
 		now:           time.Now,
 	}
+}
+
+// SetRepoRoot configures the repository root used by policy.ScopeJudge when
+// matching planned glob patterns against active remote edits.
+func (t *RemoteOwnershipTracker) SetRepoRoot(root string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.repoRoot = root
 }
 
 // ConfigureSpaceKey sets the local Space key and repo hash used to match opaque
@@ -751,15 +765,28 @@ func (t *RemoteOwnershipTracker) ConflictsForPaths(selfClientID string, plannedP
 	cutoff := t.now().Add(-t.ttl)
 	pathSet := make(map[string]struct{}, len(plannedPaths))
 	digestToPath := make(map[string]string, len(plannedPaths))
+	planned := make([]dc.PlannedFile, 0, len(plannedPaths))
 	for _, p := range plannedPaths {
 		norm := ownershipPathKey(p)
 		if norm == "" {
 			continue
 		}
 		pathSet[norm] = struct{}{}
+		planned = append(planned, dc.PlannedFile{Path: norm, AllowedChange: dc.ChangeModify})
 		if len(t.spaceKey) > 0 && t.repoHash != "" {
 			digestToPath[ScopedPathDigest(t.spaceKey, t.repoHash, norm)] = norm
 		}
+	}
+	judge := policy.NewScopeJudge(t.repoRoot)
+	matchesPlanned := func(candidate string) bool {
+		if _, ok := pathSet[candidate]; ok {
+			return true
+		}
+		if len(planned) == 0 {
+			return false
+		}
+		editable, readOnly := judge.Scope(candidate, planned)
+		return editable || readOnly
 	}
 
 	var conflicts []RemoteLeaseConflict
@@ -773,7 +800,7 @@ func (t *RemoteOwnershipTracker) ConflictsForPaths(selfClientID string, plannedP
 			if edit.UpdatedAt.Before(cutoff) {
 				continue
 			}
-			if _, ok := pathSet[path]; !ok {
+			if !matchesPlanned(path) {
 				continue
 			}
 			key := deviceID + "\x00" + path
@@ -865,4 +892,200 @@ func (t *RemoteOwnershipTracker) AttachDeltaStream(ctx context.Context, broker *
 			}
 		}
 	}()
+}
+
+// DeltaBrokerStreamURL resolves a configured DeltaBroker base URL or explicit
+// SSE stream URL into the SSE endpoint URL for spaceID.
+func DeltaBrokerStreamURL(baseOrStreamURL, spaceID string) string {
+	trimmed := strings.TrimSpace(baseOrStreamURL)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "/deltas/stream") {
+		return trimmed
+	}
+	if !validBrokerID(spaceID) {
+		return ""
+	}
+	return strings.TrimRight(trimmed, "/") + "/v1/spaces/" + spaceID + "/deltas/stream"
+}
+
+// AttachRemoteSSEStream subscribes to a remote DeltaBroker SSE endpoint and
+// ingests opaque DeltaFrames into the tracker until ctx is cancelled.
+// Plaintext paths and symbols never cross the wire; only DeltaFrames with
+// encrypted envelopes and HMAC scope digests are consumed.
+func (t *RemoteOwnershipTracker) AttachRemoteSSEStream(ctx context.Context, streamURL string, client *http.Client) {
+	if t == nil || strings.TrimSpace(streamURL) == "" {
+		return
+	}
+	if client == nil {
+		client = &http.Client{}
+	}
+	go func() {
+		var lastSeq uint64
+		backoff := 100 * time.Millisecond
+		for {
+			if ctx.Err() != nil {
+				return
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, streamURL, nil)
+			if err != nil {
+				return
+			}
+			req.Header.Set("Accept", "text/event-stream")
+			if lastSeq > 0 {
+				req.Header.Set("Last-Event-ID", strconv.FormatUint(lastSeq, 10))
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(backoff):
+					if backoff < 2*time.Second {
+						backoff *= 2
+					}
+				}
+				continue
+			}
+			backoff = 100 * time.Millisecond
+			if resp.StatusCode == http.StatusOK {
+				reader := bufio.NewReader(resp.Body)
+				for {
+					line, readErr := reader.ReadString('\n')
+					if len(line) > 0 {
+						trimmed := strings.TrimSpace(line)
+						if strings.HasPrefix(trimmed, "data:") {
+							raw := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+							var frame DeltaFrame
+							if json.Unmarshal([]byte(raw), &frame) == nil {
+								if frame.Seq > lastSeq {
+									lastSeq = frame.Seq
+								}
+								t.ObserveDeltaFrame(frame)
+							}
+						}
+					}
+					if readErr != nil {
+						break
+					}
+				}
+			}
+			_ = resp.Body.Close()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+		}
+	}()
+}
+
+// RealtimeBrokerAttachment holds the live DeltaBroker, optional HTTP server,
+// and background stream cancellation for a Registry.
+type RealtimeBrokerAttachment struct {
+	Broker     *DeltaBroker
+	ListenAddr string
+	cancel     context.CancelFunc
+	server     *http.Server
+	ledger     *DeltaLedger
+}
+
+// Close shuts down any background SSE consumer, embedded HTTP server, and
+// durable ledger owned by this attachment.
+func (a *RealtimeBrokerAttachment) Close() {
+	if a == nil {
+		return
+	}
+	if a.cancel != nil {
+		a.cancel()
+	}
+	if a.server != nil {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_ = a.server.Shutdown(shutdownCtx)
+		cancel()
+	}
+	if a.ledger != nil {
+		_ = a.ledger.Close()
+	}
+}
+
+// AttachRealtimeBroker wires tracker to an embedded DeltaBroker (via
+// ConnectToBroker and AttachDeltaStream when a space is configured) and, when
+// configured via `.devcouncil/config.yaml` or environment variables, to a
+// remote SSE stream and/or embedded HTTP listener.
+func AttachRealtimeBroker(ctx context.Context, root string, tracker *RemoteOwnershipTracker) *RealtimeBrokerAttachment {
+	if tracker == nil {
+		return nil
+	}
+	if root != "" {
+		tracker.SetRepoRoot(root)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	subCtx, cancel := context.WithCancel(ctx)
+
+	var brokerURL, spaceID string
+	if root != "" {
+		snap := gatescfg.Resolve(root)
+		if snap.VerificationOrigin != gatescfg.OriginInvalid {
+			brokerURL = snap.DeltaBrokerURL
+			spaceID = snap.DeltaBrokerSpace
+		}
+	}
+	if envURL := strings.TrimSpace(os.Getenv("DEVCOUNCIL_DELTA_BROKER_URL")); envURL != "" {
+		brokerURL = envURL
+	}
+	if envSpace := strings.TrimSpace(os.Getenv("DEVCOUNCIL_DELTA_BROKER_SPACE")); envSpace != "" {
+		spaceID = envSpace
+	}
+
+	if rawKey := strings.TrimSpace(os.Getenv("DEVCOUNCIL_DELTA_SPACE_KEY")); rawKey != "" {
+		repoHash := strings.TrimSpace(os.Getenv("DEVCOUNCIL_DELTA_REPO_HASH"))
+		var keyBytes []byte
+		if decoded, err := hex.DecodeString(rawKey); err == nil && len(decoded) > 0 {
+			keyBytes = decoded
+		} else {
+			keyBytes = []byte(rawKey)
+		}
+		if repoHash != "" {
+			tracker.ConfigureSpaceKey(keyBytes, repoHash)
+		}
+	}
+
+	var ledger *DeltaLedger
+	if ledgerPath := strings.TrimSpace(os.Getenv("DEVCOUNCIL_DELTA_LEDGER_PATH")); ledgerPath != "" {
+		if opened, err := OpenDeltaLedger(ledgerPath); err == nil {
+			ledger = opened
+		}
+	}
+	broker := NewDeltaBroker(ledger)
+	tracker.ConnectToBroker(broker)
+	if validBrokerID(spaceID) {
+		tracker.AttachDeltaStream(subCtx, broker, spaceID)
+	}
+
+	att := &RealtimeBrokerAttachment{
+		Broker: broker,
+		cancel: cancel,
+		ledger: ledger,
+	}
+
+	if listenAddr := strings.TrimSpace(os.Getenv("DEVCOUNCIL_DELTA_BROKER_LISTEN")); listenAddr != "" {
+		if ln, err := net.Listen("tcp", listenAddr); err == nil {
+			srv := &http.Server{Handler: broker.Handler()}
+			att.server = srv
+			att.ListenAddr = ln.Addr().String()
+			go func() {
+				_ = srv.Serve(ln)
+			}()
+		}
+	}
+
+	if streamURL := DeltaBrokerStreamURL(brokerURL, spaceID); streamURL != "" {
+		tracker.AttachRemoteSSEStream(subCtx, streamURL, nil)
+	}
+
+	return att
 }

@@ -48,7 +48,7 @@ var canonicalSharedTools = []SharedToolSpec{
 	{
 		Name:        "devcouncil_checkout_task",
 		Description: "Acquire a lease on a task and return its scope, lease token, and allowed next tools.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"task_id":{"type":"string"},"client_id":{"type":"string"},"agent":{"type":"string"},"force":{"type":"boolean","description":"Take the task even if another client holds its lease, revoking that lease. The reply names the revoked owner as revoked_lease_owner. Reserved for human intervention."},` + repoPathSchemaProps + `},"required":["task_id","client_id"],"additionalProperties":false}`),
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"task_id":{"type":"string"},"client_id":{"type":"string"},"agent":{"type":"string"},"force":{"type":"boolean","description":"Take the task even if another client holds its lease, revoking that lease. The reply names the revoked owner as revoked_lease_owner. Does not override remote symbol collisions or degraded collision checks without an explicit waiver. Reserved for human intervention."},"collision_waiver_reason":{"type":"string","description":"Explicit justification for waiving a blocking remote collision or degraded collision check. Requires collision_waiver_approver and is persisted to dcstore evidence."},"collision_waiver_approver":{"type":"string","description":"Human approver handle or identifier authorizing the remote collision waiver. Requires collision_waiver_reason."},` + repoPathSchemaProps + `},"required":["task_id","client_id"],"additionalProperties":false}`),
 		Behaviour:   SharedToolBehaviour{ReadOnly: false, Destructive: false, Idempotent: false, OpenWorld: false},
 	},
 	{

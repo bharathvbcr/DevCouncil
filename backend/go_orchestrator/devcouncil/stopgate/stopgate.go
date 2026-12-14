@@ -6,6 +6,8 @@ package stopgate
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
@@ -48,6 +50,32 @@ type Input struct {
 	// SkipVerify forces a skipped result (e.g. gate mode off, no lease).
 	SkipVerify bool
 	SkipReason string
+	// RemoteCollisionCheck, when set, runs a remote symbol collision check
+	// during verification. Unwaived blocking collisions or checker failures
+	// emit blocking `remote_symbol_collision` or `remote_collision_degraded`
+	// gaps in `enforce` mode.
+	RemoteCollisionCheck func(ctx context.Context) (*RemoteCollisionResult, error)
+}
+
+// RemoteCollisionFinding describes one active remote collision or blast overlap.
+type RemoteCollisionFinding struct {
+	Path           string
+	CollisionKind  string
+	MatchedSymbols []string
+	SourceSymbol   string
+	TargetSymbol   string
+	TeammateHandle string
+	DeviceID       string
+	IsBlast        bool
+}
+
+// RemoteCollisionResult is the outcome of a remote collision check during verify.
+type RemoteCollisionResult struct {
+	BlockingCollisions []RemoteCollisionFinding
+	DegradedCode       string
+	DegradedReason     string
+	Waived             bool
+	WaiverID           int64
 }
 
 // Outcome is the host payload: the stop decision plus the MCP verify body
@@ -113,6 +141,110 @@ func Run(ctx context.Context, in Input) Outcome {
 			SkipReason: "verify could not run: " + err.Error(),
 			TaskID:     in.TaskID, Reason: err.Error(), VerifiedAt: now,
 		}}
+	}
+	if in.RemoteCollisionCheck != nil && gateMode != "off" {
+		rcRes, rcErr := in.RemoteCollisionCheck(ctx)
+		if rcErr != nil {
+			if rcRes == nil {
+				rcRes = &RemoteCollisionResult{}
+			}
+			if rcRes.DegradedCode == "" {
+				rcRes.DegradedCode = "remote_collision_degraded"
+			}
+			if rcRes.DegradedReason == "" {
+				rcRes.DegradedReason = rcErr.Error()
+			}
+		}
+		if rcRes != nil && !rcRes.Waived {
+			var added []verify.Gap
+			blockingMode := gateMode == "enforce"
+			hasCollisionGap := false
+			hasDegradedGap := false
+			if rcRes.DegradedCode != "" || rcRes.DegradedReason != "" {
+				code := rcRes.DegradedCode
+				if code == "" {
+					code = "remote_collision_degraded"
+				}
+				reason := rcRes.DegradedReason
+				if reason == "" {
+					reason = "remote collision checker degraded"
+				}
+				added = append(added, verify.Gap{
+					ID:             verify.StableGapID(in.TaskID, "remote_collision_degraded", code),
+					Severity:       "high",
+					GapType:        "remote_collision_degraded",
+					TaskID:         in.TaskID,
+					Description:    fmt.Sprintf("Remote collision check degraded (%s): %s", code, reason),
+					Evidence:       []string{code, reason},
+					RecommendedFix: "Restore waylode-mcp collision checker health, configure explicit offline opt-out in .devcouncil/config.yaml under gates.remote_collision, or record an explicit collision waiver.",
+					Blocking:       blockingMode,
+				})
+				hasDegradedGap = true
+				if blockingMode {
+					mcp.DegradedReasons = append(mcp.DegradedReasons, code+": "+reason)
+				}
+			}
+			for _, f := range rcRes.BlockingCollisions {
+				ident := strings.Join([]string{f.Path, f.DeviceID, f.TeammateHandle, f.CollisionKind}, "|")
+				var filePtr *string
+				if strings.TrimSpace(f.Path) != "" {
+					p := f.Path
+					filePtr = &p
+				}
+				kind := strings.TrimSpace(f.CollisionKind)
+				if kind == "" {
+					if f.IsBlast {
+						kind = "remote_blast"
+					} else {
+						kind = "shared_symbol"
+					}
+				}
+				desc := fmt.Sprintf("Unwaived remote collision (%s) on %s", kind, f.Path)
+				if f.TeammateHandle != "" {
+					desc += fmt.Sprintf(" with teammate %s", f.TeammateHandle)
+				} else if f.DeviceID != "" {
+					desc += fmt.Sprintf(" with remote device %s", f.DeviceID)
+				}
+				ev := []string{f.Path, "collision_kind:" + kind}
+				if len(f.MatchedSymbols) > 0 {
+					ev = append(ev, "symbols:"+strings.Join(f.MatchedSymbols, ","))
+				}
+				if f.SourceSymbol != "" || f.TargetSymbol != "" {
+					ev = append(ev, fmt.Sprintf("blast:%s->%s", f.SourceSymbol, f.TargetSymbol))
+				}
+				added = append(added, verify.Gap{
+					ID:             verify.StableGapID(in.TaskID, "remote_symbol_collision", ident),
+					Severity:       "high",
+					GapType:        "remote_symbol_collision",
+					TaskID:         in.TaskID,
+					Description:    desc,
+					Evidence:       ev,
+					RecommendedFix: "Coordinate with the remote teammate or record an explicit collision waiver before verifying.",
+					Blocking:       blockingMode,
+					File:           filePtr,
+				})
+				hasCollisionGap = true
+			}
+			if len(added) > 0 {
+				gaps = verify.NormalizeGaps(append(gaps, added...))
+				blockingGaps := make([]verify.Gap, 0, len(gaps))
+				for _, g := range gaps {
+					if g.Blocking {
+						blockingGaps = append(blockingGaps, g)
+					}
+				}
+				mcp.BlockingGaps = blockingGaps
+				mcp.NextActions, mcp.AdvisoryActions = verify.SplitNextActions(gaps)
+				if blockingMode {
+					mcp.Passed = false
+					if hasCollisionGap {
+						mcp.Status = "blocked"
+					} else if hasDegradedGap && (mcp.Status == "verified" || mcp.Status == "") {
+						mcp.Status = "degraded"
+					}
+				}
+			}
+		}
 	}
 	actions := make([]string, 0, len(mcp.NextActions))
 	for _, a := range mcp.NextActions {

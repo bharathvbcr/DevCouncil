@@ -117,14 +117,26 @@ func TestCheckoutBlocksSharedSymbolCollisionInEnforceModeUnlessForced(t *testing
 		t.Fatalf("expected enforce mode to block shared_symbol collision, got %v", blocked)
 	}
 
-	forced := svc.Checkout(context.Background(), "T-SYM", "agent-1", "claude", true)
-	if forced["ok"] != true {
-		t.Fatalf("expected force=true to override remote_symbol_collision, got %v", forced)
+	// Plain force=true must NOT bypass remote symbol collisions without an explicit waiver.
+	forcedNoWaiver := svc.Checkout(context.Background(), "T-SYM", "agent-1", "claude", true)
+	if forcedNoWaiver["ok"] != false || forcedNoWaiver["code"] != "remote_symbol_collision" {
+		t.Fatalf("expected plain force=true without waiver to be rejected, got %v", forcedNoWaiver)
 	}
-	collisions, ok := forced["remote_collisions"].([]devcouncil.RemoteCollision)
+
+	waived := svc.CheckoutWithWaiver(context.Background(), "T-SYM", "agent-1", "claude", true, &devcouncil.CollisionWaiver{
+		Reason:   "Coordinated with bob on handle_login",
+		Approver: "alice",
+	})
+	if waived["ok"] != true {
+		t.Fatalf("expected explicit waiver to override remote_symbol_collision, got %v", waived)
+	}
+	if id, ok := waived["collision_waiver_id"].(int64); !ok || id <= 0 {
+		t.Fatalf("expected persisted collision_waiver_id, got %#v", waived["collision_waiver_id"])
+	}
+	collisions, ok := waived["remote_collisions"].([]devcouncil.RemoteCollision)
 	if !ok || len(collisions) != 1 || collisions[0].Path != "src/auth.rs" ||
 		len(collisions[0].MatchedSymbols) != 1 || collisions[0].MatchedSymbols[0] != "handle_login" {
-		t.Fatalf("forced checkout should preserve remote_collisions details, got %#v", forced["remote_collisions"])
+		t.Fatalf("waived checkout should preserve remote_collisions details, got %#v", waived["remote_collisions"])
 	}
 }
 
@@ -168,9 +180,21 @@ func TestCheckoutFailsClosedWhenCheckerErrorsInEnforceMode(t *testing.T) {
 		t.Fatalf("expected enforce mode to fail closed on checker error, got %v", blocked)
 	}
 
-	forced := svc.Checkout(context.Background(), "T-SYM", "agent-1", "claude", true)
-	if forced["ok"] != true {
-		t.Fatalf("expected force=true to override checker error, got %v", forced)
+	// Plain force=true must NOT bypass a failed collision checker without an explicit waiver.
+	forcedNoWaiver := svc.Checkout(context.Background(), "T-SYM", "agent-1", "claude", true)
+	if forcedNoWaiver["ok"] != false || forcedNoWaiver["code"] != "remote_collision_check_failed" {
+		t.Fatalf("expected plain force=true without waiver to be rejected, got %v", forcedNoWaiver)
+	}
+
+	waived := svc.CheckoutWithWaiver(context.Background(), "T-SYM", "agent-1", "claude", true, &devcouncil.CollisionWaiver{
+		Reason:   "Waylode daemon maintenance window verified with team",
+		Approver: "alice",
+	})
+	if waived["ok"] != true {
+		t.Fatalf("expected explicit waiver to override checker error, got %v", waived)
+	}
+	if id, ok := waived["collision_waiver_id"].(int64); !ok || id <= 0 {
+		t.Fatalf("expected persisted collision_waiver_id, got %#v", waived["collision_waiver_id"])
 	}
 }
 

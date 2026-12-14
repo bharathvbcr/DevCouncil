@@ -25,10 +25,13 @@ type ToolSpec = dc.SharedToolSpec
 
 // Registry is the Phase-4 MCP tool surface. It does not import Manvi packages.
 type Registry struct {
-	Root  string
-	Store *store.Client
-	Gate  *gate.Gate
-	Lease *LeaseService
+	Root        string
+	Store       *store.Client
+	Gate        *gate.Gate
+	Lease       *LeaseService
+	DeltaBroker *DeltaBroker
+
+	realtimeBroker *RealtimeBrokerAttachment
 
 	// OpenGate, when set, rebuilds the write gate whenever the repository's
 	// config.yaml changes (gatescfg.ConfigKey, the key gates.mode is already
@@ -62,12 +65,39 @@ type Registry struct {
 // NewRegistry builds the MCP registry. Store/Gate may be nil when the project
 // is not initialized; tools then fail closed with not_initialized.
 func NewRegistry(root string, storeClient *store.Client, g *gate.Gate) *Registry {
-	lease := &LeaseService{Store: storeClient, Root: root}
+	tracker := NewRemoteOwnershipTracker(DefaultOwnershipTTL)
+	att := AttachRealtimeBroker(context.Background(), root, tracker)
+	lease := &LeaseService{
+		Store:           storeClient,
+		Root:            root,
+		RemoteOwnership: tracker,
+	}
+	var broker *DeltaBroker
+	if att != nil {
+		broker = att.Broker
+	}
 	return &Registry{
-		Root:  root,
-		Store: storeClient,
-		Gate:  g,
-		Lease: lease,
+		Root:           root,
+		Store:          storeClient,
+		Gate:           g,
+		Lease:          lease,
+		DeltaBroker:    broker,
+		realtimeBroker: att,
+	}
+}
+
+// Close releases background realtime broker resources (SSE streams, embedded
+// HTTP listener, durable ledger) owned by this registry.
+func (r *Registry) Close() {
+	if r == nil {
+		return
+	}
+	r.storeMu.Lock()
+	att := r.realtimeBroker
+	r.realtimeBroker = nil
+	r.storeMu.Unlock()
+	if att != nil {
+		att.Close()
 	}
 }
 
@@ -156,9 +186,24 @@ func (r *Registry) ensureStore() {
 	if st := r.OpenStore(); st != nil {
 		r.Store = st
 		if r.Lease == nil {
-			r.Lease = &LeaseService{Store: st, Root: r.Root}
+			tracker := NewRemoteOwnershipTracker(DefaultOwnershipTTL)
+			att := AttachRealtimeBroker(context.Background(), r.Root, tracker)
+			r.realtimeBroker = att
+			if att != nil {
+				r.DeltaBroker = att.Broker
+			}
+			r.Lease = &LeaseService{Store: st, Root: r.Root, RemoteOwnership: tracker}
 		} else {
 			r.Lease.Store = st
+			if r.Lease.RemoteOwnership == nil {
+				tracker := NewRemoteOwnershipTracker(DefaultOwnershipTTL)
+				att := AttachRealtimeBroker(context.Background(), r.Root, tracker)
+				r.realtimeBroker = att
+				if att != nil {
+					r.DeltaBroker = att.Broker
+				}
+				r.Lease.RemoteOwnership = tracker
+			}
 		}
 	}
 }
@@ -270,10 +315,19 @@ func (r *Registry) callCheckout(ctx context.Context, args map[string]any) any {
 	clientID, _ := args["client_id"].(string)
 	agent, _ := args["agent"].(string)
 	force, _ := args["force"].(bool)
+	waiverReason, _ := args["collision_waiver_reason"].(string)
+	waiverApprover, _ := args["collision_waiver_approver"].(string)
 	if taskID == "" || clientID == "" {
 		return ErrorPayload{OK: false, Code: "missing_argument", Error: "task_id and client_id are required"}
 	}
-	return r.Lease.Checkout(ctx, taskID, clientID, agent, force)
+	var waiver *CollisionWaiver
+	if strings.TrimSpace(waiverReason) != "" || strings.TrimSpace(waiverApprover) != "" {
+		waiver = &CollisionWaiver{
+			Reason:   waiverReason,
+			Approver: waiverApprover,
+		}
+	}
+	return r.Lease.CheckoutWithWaiver(ctx, taskID, clientID, agent, force, waiver)
 }
 
 func (r *Registry) callRenew(ctx context.Context, args map[string]any) any {
@@ -347,6 +401,9 @@ func (r *Registry) callVerify(ctx context.Context, args map[string]any) any {
 	out := stopgate.Run(ctx, stopgate.Input{
 		Root: r.Root, Store: r.Store, TaskID: taskID, GateMode: gate.Mode, Sandbox: verify.SandboxLocal,
 		GateOrigin: gate.Origin, GateConfigPath: gate.ConfigPath, GateConfigError: gate.Error,
+		RemoteCollisionCheck: func(checkCtx context.Context) (*stopgate.RemoteCollisionResult, error) {
+			return r.Lease.CheckRemoteCollisionsForVerify(checkCtx, taskID)
+		},
 	})
 	if out.Decision.Skipped {
 		return ErrorPayload{OK: false, Code: "verify_error", Error: out.Decision.Reason}

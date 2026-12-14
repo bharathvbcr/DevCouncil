@@ -377,3 +377,44 @@ func TestSetVerificationModeNeverShowsReadersAMissingConfig(t *testing.T) {
 	default:
 	}
 }
+
+func TestLoadRemoteCollisionOptOutAndDeltaBrokerKeys(t *testing.T) {
+	for _, opt := range []string{"off", "offline", "single_developer", "false"} {
+		t.Run("optout_"+opt, func(t *testing.T) {
+			root := t.TempDir()
+			writeCfg(t, root, "gates:\n  mode: enforce\n  remote_collision: "+opt+"\n  delta_broker_url: https://broker.example.test\n  delta_broker_space: sp_team_1\n")
+			snap := Load(root)
+			if snap.VerificationOrigin != OriginConfig || snap.VerificationMode != ModeEnforce {
+				t.Fatalf("unexpected verification state: %+v", snap)
+			}
+			if !snap.RemoteCollisionOptOut || snap.RemoteCollisionMode != ModeOff {
+				t.Fatalf("expected RemoteCollisionOptOut=true, got %+v", snap)
+			}
+			if snap.DeltaBrokerURL != "https://broker.example.test" || snap.DeltaBrokerSpace != "sp_team_1" {
+				t.Fatalf("unexpected broker config: %+v", snap)
+			}
+		})
+	}
+}
+
+func TestLoadInvalidRemoteCollisionAndBrokerKeysFailClosed(t *testing.T) {
+	cases := map[string]string{
+		"bad_remote_collision":  "gates:\n  mode: off\n  remote_collision: maybe\n",
+		"bad_broker_url":        "gates:\n  mode: off\n  remote_collision: off\n  delta_broker_url: ftp://bad.example\n",
+		"bad_broker_space":      "gates:\n  mode: off\n  remote_collision: off\n  delta_broker_space: bad/space\n",
+		"list_remote_collision": "gates:\n  remote_collision:\n    - off\n",
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			writeCfg(t, root, body)
+			snap := Load(root)
+			if snap.VerificationMode != ModeEnforce || snap.VerificationOrigin != OriginInvalid || snap.Error == "" {
+				t.Fatalf("%s must fail closed: %+v", name, snap)
+			}
+			if snap.RemoteCollisionOptOut {
+				t.Fatalf("%s invalid config must never opt out of remote collisions: %+v", name, snap)
+			}
+		})
+	}
+}

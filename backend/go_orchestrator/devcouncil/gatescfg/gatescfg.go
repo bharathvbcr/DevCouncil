@@ -35,6 +35,18 @@ type Snapshot struct {
 	ConfigPresent      bool   `json:"config_present"`
 	// Error says why the origin is invalid; empty otherwise.
 	Error string `json:"error,omitempty"`
+	// RemoteCollisionMode is the explicit `gates.remote_collision` setting when
+	// present (`off`, `advisory`, or `enforce`). Empty when unset.
+	RemoteCollisionMode string `json:"remote_collision_mode,omitempty"`
+	// RemoteCollisionOptOut is true only when `.devcouncil/config.yaml`
+	// explicitly opts out of remote collision checks (offline / single-developer
+	// mode) in a valid config. An invalid config always resets this to false.
+	RemoteCollisionOptOut bool `json:"remote_collision_opt_out,omitempty"`
+	// DeltaBrokerURL is the optional remote DeltaBroker base or SSE stream URL
+	// from `gates.delta_broker_url`.
+	DeltaBrokerURL string `json:"delta_broker_url,omitempty"`
+	// DeltaBrokerSpace is the optional space ID from `gates.delta_broker_space`.
+	DeltaBrokerSpace string `json:"delta_broker_space,omitempty"`
 }
 
 // Normalize maps config spellings onto off|advisory|enforce.
@@ -76,8 +88,34 @@ func ParseMode(raw string) (string, error) {
 func failClosed(snap Snapshot, reason string) Snapshot {
 	snap.VerificationMode = ModeEnforce
 	snap.VerificationOrigin = OriginInvalid
+	snap.RemoteCollisionOptOut = false
 	snap.Error = reason
 	return snap
+}
+
+var allowedGatesKeys = map[string]struct{}{
+	"gates.mode":               {},
+	"gates.remote_collision":   {},
+	"gates.delta_broker_url":   {},
+	"gates.delta_broker_space": {},
+}
+
+func isAllowedGatesKey(k string) bool {
+	_, ok := allowedGatesKeys[k]
+	return ok
+}
+
+func validSpaceID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 // Load reads `.devcouncil/config.yaml` under root, uncached. A path that
@@ -119,10 +157,12 @@ func Load(root string) Snapshot {
 	if line, listed := layer.Lists["gates"]; listed {
 		return failClosed(snap, fmt.Sprintf("%s:%d: gates must be a mapping with a mode key, not a block list", path, line))
 	}
-	if line, listed := layer.Lists["gates.mode"]; listed {
-		// ParseConfig's flat map cannot represent a list, so a missing
-		// gates.mode used to fall through to the empty-string default.
-		return failClosed(snap, fmt.Sprintf("%s:%d: gates.mode must be a mode, not a block list", path, line))
+	for _, key := range []string{"gates.mode", "gates.remote_collision", "gates.delta_broker_url", "gates.delta_broker_space"} {
+		if line, listed := layer.Lists[key]; listed {
+			// ParseConfig's flat map cannot represent a list, so a missing
+			// scalar key used to fall through to the empty-string default.
+			return failClosed(snap, fmt.Sprintf("%s:%d: %s must be a scalar value, not a block list", path, line, key))
+		}
 	}
 	var unknown []string
 	seenUnknown := map[string]struct{}{}
@@ -138,23 +178,23 @@ func Load(root string) Snapshot {
 		}
 	}
 	for k := range layer.Values {
-		if strings.HasPrefix(k, "gates.") && k != "gates.mode" {
+		if strings.HasPrefix(k, "gates.") && !isAllowedGatesKey(k) {
 			recordUnknown(k, layer.Lines[k])
 		}
 	}
 	for k, line := range layer.Lines {
-		if strings.HasPrefix(k, "gates.") && k != "gates.mode" {
+		if strings.HasPrefix(k, "gates.") && !isAllowedGatesKey(k) {
 			recordUnknown(k, line)
 		}
 	}
 	for k, line := range layer.Lists {
-		if strings.HasPrefix(k, "gates.") && k != "gates.mode" {
+		if strings.HasPrefix(k, "gates.") && !isAllowedGatesKey(k) {
 			recordUnknown(k, line)
 		}
 	}
 	if len(unknown) > 0 {
 		sort.Strings(unknown)
-		return failClosed(snap, fmt.Sprintf("%s: unknown gates config key(s): %s (allowed: gates.mode)", path, strings.Join(unknown, ", ")))
+		return failClosed(snap, fmt.Sprintf("%s: unknown gates config key(s): %s (allowed: gates.mode, gates.remote_collision, gates.delta_broker_url, gates.delta_broker_space)", path, strings.Join(unknown, ", ")))
 	}
 	raw, hasVal := layer.Values["gates.mode"]
 	line, hasLine := layer.Lines["gates.mode"]
@@ -172,7 +212,51 @@ func Load(root string) Snapshot {
 			} else {
 				snap.Error = fmt.Sprintf("%s: unknown gate mode %q (want off, advisory, or enforce)", path, raw)
 			}
+			snap.RemoteCollisionOptOut = false
+			return snap
 		}
+	}
+	if rawRC, hasRCVal := layer.Values["gates.remote_collision"]; hasRCVal || layer.Lines["gates.remote_collision"] > 0 {
+		rcLine := layer.Lines["gates.remote_collision"]
+		normRC := strings.TrimSpace(strings.ToLower(rawRC))
+		switch normRC {
+		case "off", "offline", "single_developer", "single-developer", "false", "0", "no", "none":
+			snap.RemoteCollisionMode = ModeOff
+			snap.RemoteCollisionOptOut = true
+		case "advisory", "warn":
+			snap.RemoteCollisionMode = ModeAdvisory
+			snap.RemoteCollisionOptOut = false
+		case "enforce", "on", "true", "1", "yes":
+			snap.RemoteCollisionMode = ModeEnforce
+			snap.RemoteCollisionOptOut = false
+		default:
+			if rcLine > 0 {
+				return failClosed(snap, fmt.Sprintf("%s:%d: unknown gates.remote_collision %q (want enforce, advisory, off, offline, or single_developer)", path, rcLine, rawRC))
+			}
+			return failClosed(snap, fmt.Sprintf("%s: unknown gates.remote_collision %q (want enforce, advisory, off, offline, or single_developer)", path, rawRC))
+		}
+	}
+	if rawURL, hasURLVal := layer.Values["gates.delta_broker_url"]; hasURLVal || layer.Lines["gates.delta_broker_url"] > 0 {
+		urlLine := layer.Lines["gates.delta_broker_url"]
+		trimmed := strings.TrimSpace(rawURL)
+		if trimmed == "" || (!strings.HasPrefix(trimmed, "http://") && !strings.HasPrefix(trimmed, "https://")) {
+			if urlLine > 0 {
+				return failClosed(snap, fmt.Sprintf("%s:%d: gates.delta_broker_url must be an http:// or https:// URL", path, urlLine))
+			}
+			return failClosed(snap, path+": gates.delta_broker_url must be an http:// or https:// URL")
+		}
+		snap.DeltaBrokerURL = trimmed
+	}
+	if rawSpace, hasSpaceVal := layer.Values["gates.delta_broker_space"]; hasSpaceVal || layer.Lines["gates.delta_broker_space"] > 0 {
+		spaceLine := layer.Lines["gates.delta_broker_space"]
+		trimmed := strings.TrimSpace(rawSpace)
+		if !validSpaceID(trimmed) {
+			if spaceLine > 0 {
+				return failClosed(snap, fmt.Sprintf("%s:%d: gates.delta_broker_space %q is invalid", path, spaceLine, rawSpace))
+			}
+			return failClosed(snap, fmt.Sprintf("%s: gates.delta_broker_space %q is invalid", path, rawSpace))
+		}
+		snap.DeltaBrokerSpace = trimmed
 	}
 	// Neither `execution.hook_gate.mode` nor `integrations.<host>.write_gate`
 	// is read. Both named pre-tool-use containment that only DevCouncil's

@@ -350,6 +350,7 @@ func runMCPServe(args []string, lg *durablelog.Logger) int {
 		defer st.Close()
 	}
 	reg := newMCPRegistry(root, st, console.Stderr())
+	defer reg.Close()
 	reg.OpenStore = func() *store.Client { return openStore(root) }
 	pool := newMCPRegistryPool(console.Stderr(), "devcouncil mcp")
 	defer pool.Close()

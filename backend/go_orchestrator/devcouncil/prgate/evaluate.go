@@ -37,6 +37,8 @@ func FixedGapMessage(gapType string) string {
 		return "Added lines were not exercised by supplied coverage profile."
 	case "rigor_check_unavailable":
 		return "Required verification gate could not run."
+	case "remote_symbol_collision":
+		return "Remote teammate is actively editing overlapping symbols or impacted files."
 	default:
 		return "Verification finding detected."
 	}
@@ -58,6 +60,14 @@ func FixedDegradedMessage(code string) string {
 		return "Stub AST parser degraded on one or more files; weaker line checks used."
 	case verify.DegradedBinarySecretScanSkipped:
 		return "Secret scan could not read one or more binary files."
+	case "remote_collision_checker_unavailable":
+		return "Remote collision checker (waylode-mcp) is unavailable."
+	case "remote_collision_check_failed":
+		return "Remote collision check failed to complete."
+	case "remote_collision_blast_error":
+		return "Remote collision blast analysis returned an error or partial result."
+	case "remote_collision_degraded":
+		return "Remote collision check degraded and could not run completely."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -169,6 +179,46 @@ func Evaluate(in EvalInput) Report {
 			Message: d.Message,
 		})
 	}
+
+	gatesRun := append([]string(nil), in.Range.RigorApplied...)
+	if in.RemoteCollision != nil && in.RemoteCollision.Checked {
+		gatesRun = append(gatesRun, "remote_collision")
+		if !in.RemoteCollision.Waived {
+			if code := strings.TrimSpace(in.RemoteCollision.DegradedCode); code != "" {
+				degraded = append(degraded, DegradedItem{
+					Code:    code,
+					Message: FixedDegradedMessage(code),
+				})
+			}
+			if len(in.RemoteCollision.BlockingPaths) > 0 {
+				sortedPaths := redactPaths(in.RemoteCollision.BlockingPaths)
+				seenPath := make(map[string]struct{}, len(sortedPaths))
+				blocking := mode == "enforce"
+				for _, p := range sortedPaths {
+					if p == "" {
+						continue
+					}
+					if _, dup := seenPath[p]; dup {
+						continue
+					}
+					seenPath[p] = struct{}{}
+					findings = append(findings, FindingItem{
+						ID:       verify.StableGapID("pr-gate", "remote_symbol_collision", p),
+						GapType:  "remote_symbol_collision",
+						Severity: "high",
+						Blocking: blocking,
+						Path:     p,
+						Message:  FixedGapMessage("remote_symbol_collision"),
+					})
+					if blocking {
+						blockingCount++
+					} else {
+						advisoryCount++
+					}
+				}
+			}
+		}
+	}
 	degraded = sortDegradedItems(degraded)
 
 	var notices []NoticeItem
@@ -194,7 +244,6 @@ func Evaluate(in EvalInput) Report {
 	}
 	notices = sortNoticeItems(notices)
 
-	gatesRun := append([]string(nil), in.Range.RigorApplied...)
 	if gatesRun == nil {
 		gatesRun = []string{}
 	}

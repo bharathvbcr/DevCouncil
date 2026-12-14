@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
@@ -46,22 +47,24 @@ Exit codes:
 	}
 
 	var (
-		baseFlag        string
-		headFlag        string
-		repoFlag        string
-		projectRootFlag string
-		modeFlag        string
-		devmapFlag      string
-		dcverifyFlag    string
-		dcredactFlag    string
-		formatFlag      string
-		jsonOut         string
-		markdownOut     string
-		sarifOut        string
-		emitAnnotations bool
-		buildIndex      bool
-		coveragePath    string
-		timeout         time.Duration
+		baseFlag            string
+		headFlag            string
+		repoFlag            string
+		projectRootFlag     string
+		modeFlag            string
+		devmapFlag          string
+		dcverifyFlag        string
+		dcredactFlag        string
+		waylodeFlag         string
+		remoteCollisionFlag string
+		formatFlag          string
+		jsonOut             string
+		markdownOut         string
+		sarifOut            string
+		emitAnnotations     bool
+		buildIndex          bool
+		coveragePath        string
+		timeout             time.Duration
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "head commit SHA (40-hex; defaults to checked-out HEAD)")
@@ -71,6 +74,8 @@ Exit codes:
 	fs.StringVar(&devmapFlag, "devmap", "", "devmap binary path (must be outside repository)")
 	fs.StringVar(&dcverifyFlag, "dcverify", "", "dcverify binary path (must be outside repository)")
 	fs.StringVar(&dcredactFlag, "dcredact", "", "optional dcredact binary path for egress scrubbing (must be outside repository)")
+	fs.StringVar(&waylodeFlag, "waylode-mcp", "", "optional waylode-mcp binary path for remote collision checks (must be outside repository)")
+	fs.StringVar(&remoteCollisionFlag, "remote-collision", "auto", "remote collision gate mode: auto, enforce, or off")
 	fs.StringVar(&formatFlag, "format", "json", "stdout format: json, markdown, sarif, or annotations")
 	fs.StringVar(&jsonOut, "json-out", "", "write devcouncil.pr_gate/v1 JSON report to PATH")
 	fs.StringVar(&markdownOut, "markdown-out", "", "write privacy-safe Markdown summary to PATH")
@@ -102,6 +107,14 @@ Exit codes:
 	case "json", "markdown", "sarif", "annotations":
 	default:
 		console.Errorf("pr-gate: invalid --format %q (expected json, markdown, sarif, or annotations)\n", formatFlag)
+		return prgate.ExitUsage
+	}
+
+	remoteCollisionMode := strings.ToLower(strings.TrimSpace(remoteCollisionFlag))
+	switch remoteCollisionMode {
+	case "auto", "enforce", "off":
+	default:
+		console.Errorf("pr-gate: invalid --remote-collision %q (expected auto, enforce, or off)\n", remoteCollisionFlag)
 		return prgate.ExitUsage
 	}
 
@@ -286,14 +299,46 @@ Exit codes:
 		}
 	}
 
+	// Evaluate remote collisions via waylode-mcp when enabled/present.
+	var remoteCollisionInput *prgate.RemoteCollisionInput
+	if remoteCollisionMode != "off" && rangeGitErr == nil && len(rangeRes.ChangedFiles) > 0 {
+		wlBin, wlExplicit, wlErr := resolvePRGateWaylodeMCP(root, waylodeFlag)
+		shouldCheck := remoteCollisionMode == "enforce" || wlExplicit || wlBin != "" || (wlErr != nil && !errors.Is(wlErr, exec.ErrNotFound))
+		if shouldCheck {
+			remoteCollisionInput = &prgate.RemoteCollisionInput{Checked: true}
+			if wlErr != nil {
+				if errors.Is(wlErr, exec.ErrNotFound) {
+					remoteCollisionInput.DegradedCode = "remote_collision_checker_unavailable"
+				} else {
+					remoteCollisionInput.DegradedCode = "remote_collision_check_failed"
+				}
+			} else {
+				report, rcErr := devcouncil.WaylodeMCPCollisionCheckerWithBinary(ctx, wlBin, root, rangeRes.ChangedFiles)
+				if rcErr != nil {
+					if errors.Is(rcErr, devcouncil.ErrRemoteCollisionCheckerUnavailable) {
+						remoteCollisionInput.DegradedCode = "remote_collision_checker_unavailable"
+					} else {
+						remoteCollisionInput.DegradedCode = "remote_collision_check_failed"
+					}
+				} else if report != nil {
+					if strings.TrimSpace(report.RemoteBlastError) != "" {
+						remoteCollisionInput.DegradedCode = "remote_collision_blast_error"
+					}
+					remoteCollisionInput.BlockingPaths = devcouncil.BlockingRemoteCollisionPaths(report)
+				}
+			}
+		}
+	}
+
 	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:         mode,
-		BaseSHA:      baseFlag,
-		HeadSHA:      headSHA,
-		MergeBaseSHA: mergeBaseSHA,
-		Range:        rangeRes,
-		Blast:        blast,
-		BlastErr:     blastErr,
+		Mode:            mode,
+		BaseSHA:         baseFlag,
+		HeadSHA:         headSHA,
+		MergeBaseSHA:    mergeBaseSHA,
+		Range:           rangeRes,
+		Blast:           blast,
+		BlastErr:        blastErr,
+		RemoteCollision: remoteCollisionInput,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, format, emitAnnotations, jsonOut, markdownOut, sarifOut, os.Stdout, os.Stderr); err != nil {
@@ -301,6 +346,39 @@ Exit codes:
 		return prgate.ExitError
 	}
 	return rep.ExitCode
+}
+
+func resolvePRGateWaylodeMCP(root, flagPath string) (bin string, explicit bool, err error) {
+	if strings.TrimSpace(flagPath) != "" {
+		explicit = true
+		bin, err = proc.ResolveComponent("waylode-mcp", root, proc.Override{Path: flagPath, Source: "--waylode-mcp"})
+		if err != nil {
+			return "", true, err
+		}
+		if err := ensureOutsideRepo(root, bin, "waylode-mcp"); err != nil {
+			return "", true, err
+		}
+		return bin, true, nil
+	}
+	if env := proc.EnvOverride("WAYLODE_MCP_BIN"); env.Path != "" {
+		explicit = true
+		bin, err = proc.ResolveComponent("waylode-mcp", root, env)
+		if err != nil {
+			return "", true, err
+		}
+		if err := ensureOutsideRepo(root, bin, "waylode-mcp"); err != nil {
+			return "", true, err
+		}
+		return bin, true, nil
+	}
+	bin, err = exec.LookPath("waylode-mcp")
+	if err != nil {
+		return "", false, err
+	}
+	if err := ensureOutsideRepo(root, bin, "waylode-mcp"); err != nil {
+		return "", false, err
+	}
+	return bin, false, nil
 }
 
 func resolvePRGateDCRedact(root, flagPath string) (*redact.Scrubber, error) {

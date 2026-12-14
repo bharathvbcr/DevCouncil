@@ -153,6 +153,10 @@ func actionText(g Gap, file *string) string {
 		return "Ensure the verification test command executes at least one attested test and emits its runner summary."
 	case "oracle_tampering":
 		return "Revert unauthorized edits to held-out oracle or test-closure files in " + target + ", then re-verify."
+	case "remote_symbol_collision":
+		return "Coordinate with the remote teammate editing overlapping symbols in " + target + ", or record an explicit collision waiver via devcouncil_checkout_task, then re-verify."
+	case "remote_collision_degraded":
+		return "Restore waylode-mcp collision checker health (or configure explicit offline opt-out in .devcouncil/config.yaml under gates.remote_collision), or record an explicit collision waiver, then re-verify."
 	default:
 		return g.RecommendedFix
 	}

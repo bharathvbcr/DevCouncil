@@ -47,6 +47,16 @@ const (
 	MaxMarkdownRows      = 100
 )
 
+// RemoteCollisionInput carries privacy-safe remote collision evaluation results
+// for `devcouncil pr-gate`. Only repository-relative paths and fixed degraded
+// codes are accepted here — never symbol names, teammate handles, or raw stderr.
+type RemoteCollisionInput struct {
+	Checked       bool
+	BlockingPaths []string
+	DegradedCode  string
+	Waived        bool
+}
+
 // EvalInput holds the pre-collected verification and blast inputs for Evaluate.
 type EvalInput struct {
 	Mode         string
@@ -56,6 +66,9 @@ type EvalInput struct {
 	Range        verify.RangeResult
 	Blast        *devmap.Blast
 	BlastErr     error
+	// RemoteCollision holds optional remote symbol collision and checker-health
+	// signals evaluated against the PR's changed files.
+	RemoteCollision *RemoteCollisionInput
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 }

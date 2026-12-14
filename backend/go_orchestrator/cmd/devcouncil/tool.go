@@ -187,6 +187,7 @@ func callToolInProcess(root, name string, toolArgs map[string]any) devcouncil.To
 		defer client.Close()
 	}
 	reg := devcouncil.NewRegistry(root, client, g)
+	defer reg.Close()
 	pool := newMCPRegistryPool(console.Stderr(), "devcouncil tool")
 	defer pool.Close()
 	reg.ResolveRepo = pool.Get

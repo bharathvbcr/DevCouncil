@@ -68,6 +68,7 @@ func (p *RegistryPool) Get(root string) (*Registry, error) {
 		if reg.Store != nil && reg.Store != existing.Store {
 			p.retired = append(p.retired, reg.Store)
 		}
+		reg.Close()
 		p.touchLocked(key)
 		return existing, nil
 	}
@@ -76,8 +77,11 @@ func (p *RegistryPool) Get(root string) (*Registry, error) {
 		p.order = p.order[1:]
 		if evicted, ok := p.entries[oldest]; ok {
 			delete(p.entries, oldest)
-			if evicted != nil && evicted.Store != nil {
-				p.retired = append(p.retired, evicted.Store)
+			if evicted != nil {
+				evicted.Close()
+				if evicted.Store != nil {
+					p.retired = append(p.retired, evicted.Store)
+				}
 			}
 		}
 	}
@@ -105,8 +109,10 @@ func (p *RegistryPool) Close() {
 		seen[c] = struct{}{}
 		clients = append(clients, c)
 	}
+	regs := make([]*Registry, 0, len(p.entries))
 	for _, reg := range p.entries {
 		if reg != nil {
+			regs = append(regs, reg)
 			add(reg.currentStore())
 		}
 	}
@@ -118,6 +124,9 @@ func (p *RegistryPool) Close() {
 	p.retired = nil
 	p.mu.Unlock()
 
+	for _, reg := range regs {
+		reg.Close()
+	}
 	for _, c := range clients {
 		c.Close()
 	}
