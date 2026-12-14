@@ -1269,21 +1269,66 @@ pub struct CppCallTypeArg {
     pub type_args: Vec<String>,
 }
 
-/// Whether a dotted receiver chain represents a value/field traversal
-/// (`ctx.engine`) or a package/namespace type qualifier
-/// (`java.util.Collections`, `System.Console`).
+/// Whether a dotted receiver chain represents a value/field/call traversal
+/// (`ctx.engine`, `new ServiceBuilder().client.getStore()`) or a
+/// package/namespace type qualifier (`java.util.Collections`, `System.Console`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReceiverChainKind {
     ValueChain,
     TypeQualifier,
 }
 
-/// Structured segments of a dotted receiver expression, separating nested
-/// field chains from package or namespace qualifiers.
+/// The syntactic kind of one step in a structured [`ReceiverChain`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReceiverChainStepKind {
+    /// Root binding or self/this reference (`ctx`, `this`, `$this`, `@client`, `self`, `Type`).
+    Root,
+    /// Member or property access on the preceding step (`.engine`, `->client`).
+    Field,
+    /// Method or function invocation (`.getStore()`, `->query()`, `getStore()`).
+    MethodCall,
+    /// Constructor expression producing a nominal type directly (`new ServiceBuilder()`, `ServiceBuilder.new`).
+    Constructor,
+}
+
+/// One typed hop of a [`ReceiverChain`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiverChainStep {
+    pub kind: ReceiverChainStepKind,
+    pub name: String,
+}
+
+/// Structured segments of a receiver expression, separating nested value
+/// traversals (fields, method calls, constructors) from package or namespace
+/// qualifiers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiverChain {
     pub kind: ReceiverChainKind,
     pub segments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<ReceiverChainStep>,
+}
+
+impl ReceiverChain {
+    /// Build a `ValueChain` from root-to-leaf typed steps, mirroring step names
+    /// into `segments`.
+    pub fn value_chain(steps: Vec<ReceiverChainStep>) -> Self {
+        let segments = steps.iter().map(|step| step.name.clone()).collect();
+        Self {
+            kind: ReceiverChainKind::ValueChain,
+            segments,
+            steps,
+        }
+    }
+
+    /// Build a `TypeQualifier` chain (package or namespace prefix ending in a type).
+    pub fn type_qualifier(segments: Vec<String>) -> Self {
+        Self {
+            kind: ReceiverChainKind::TypeQualifier,
+            segments,
+            steps: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

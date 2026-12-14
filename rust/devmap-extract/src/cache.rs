@@ -1079,7 +1079,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// initializers (`Service s(1)`, `Service s{1}`). A v123 row carries empty C++
 /// template facts and no RAII/brace constructor edges. (Its branch stamped
 /// 119; the merge takes 124.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "124";
+///
+/// v125 extends `ReceiverChain` with typed `steps` (`Root`, `Field`,
+/// `MethodCall`, `Constructor`) and populates structured receiver chains for
+/// chained field, method, and constructor receivers across Java, C#, Kotlin,
+/// Dart, PHP, and Ruby. A v124 row carries no typed `steps` and no structured
+/// receiver chains for method calls, constructors, Kotlin, Dart, PHP, or Ruby.
+/// (Its branch stamped 119; the merge takes 125.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "125";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

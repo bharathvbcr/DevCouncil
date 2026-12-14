@@ -1199,9 +1199,13 @@ impl Resolver {
     }
 
     /// Walks a structured `ReceiverChainKind::ValueChain` (`ctx.engine`,
-    /// `this.engine.clock`) through [`Self::field_type_through`]. Returns
-    /// `None` for `TypeQualifier` chains so package/namespace-qualified static
-    /// calls resolve directly against their target type.
+    /// `this.engine.clock`, `new ServiceBuilder().client.getStore()`) through
+    /// typed steps: [`Self::field_type_through`] for fields,
+    /// [`Self::method_return_nominal_type`] for method calls, and direct
+    /// nominal typing for constructors. Falls back to `segments` field walking
+    /// for legacy chains whose `steps` are empty. Returns `None` for
+    /// `TypeQualifier` chains so package/namespace-qualified static calls
+    /// resolve directly against their target type.
     pub(super) fn resolve_structured_receiver_chain(
         &self,
         file: &str,
@@ -1209,9 +1213,91 @@ impl Resolver {
         chain: &devmap_extract::model::ReceiverChain,
         binding: Option<&devmap_extract::model::LocalBinding>,
     ) -> Option<String> {
-        if chain.kind != devmap_extract::model::ReceiverChainKind::ValueChain
-            || chain.segments.len() < 2
-        {
+        use devmap_extract::model::{ReceiverChainKind, ReceiverChainStepKind};
+
+        if chain.kind != ReceiverChainKind::ValueChain {
+            return None;
+        }
+        if !chain.steps.is_empty() {
+            let family = self.family_of_file(file)?;
+            let (first, rest) = chain.steps.split_first()?;
+            let mut current = match first.kind {
+                ReceiverChainStepKind::Constructor => {
+                    Self::admissible_nominal_type_for(Some(family), &first.name)?
+                }
+                ReceiverChainStepKind::Root => {
+                    if Self::receiver_is_self(&first.name)
+                        || (family == LangFamily::Php && first.name == "static")
+                    {
+                        scope
+                            .and_then(|s| self.declaring_type_of(file, s))?
+                            .to_string()
+                    } else if let Some(ty) = self.receiver_type_for(
+                        file,
+                        scope,
+                        &first.name,
+                        binding.filter(|b| b.name == first.name),
+                    ) {
+                        ty
+                    } else if !rest.is_empty()
+                        && first.name.starts_with(|c: char| c.is_ascii_uppercase())
+                    {
+                        // Static type root for chains like `ServiceBuilder.create().save()`
+                        // or `ServiceBuilder::create()->save()`.
+                        Self::admissible_nominal_type_for(Some(family), &first.name)?
+                    } else {
+                        return None;
+                    }
+                }
+                ReceiverChainStepKind::MethodCall => {
+                    let from_owner = scope
+                        .and_then(|s| self.declaring_type_of(file, s))
+                        .and_then(|owner| {
+                            self.method_return_nominal_type(family, file, scope, owner, &first.name)
+                        });
+                    if let Some(ty) = from_owner {
+                        ty
+                    } else {
+                        let (callee_file, callee) =
+                            self.resolve_factory_callee(family, file, scope, &first.name)?;
+                        let written = self.return_types.get(&(callee_file, callee))?.trim();
+                        Self::admissible_nominal_type_for(Some(family), written)?
+                    }
+                }
+                ReceiverChainStepKind::Field => return None,
+            };
+
+            for step in rest {
+                current = match step.kind {
+                    ReceiverChainStepKind::Field => {
+                        let field_ty = self.field_type_through(file, scope, &current, &step.name);
+                        if field_ty.is_some() {
+                            field_ty?
+                        } else if family == LangFamily::Ruby {
+                            // Ruby zero-arg method calls share syntax with property
+                            // accesses (`obj.get_store.save`). When both a field and a
+                            // method share a name, `field_type_through` above wins for
+                            // `Field` hops while `MethodCall` hops only consult methods.
+                            self.method_return_nominal_type(
+                                family, file, scope, &current, &step.name,
+                            )?
+                        } else {
+                            return None;
+                        }
+                    }
+                    ReceiverChainStepKind::MethodCall => {
+                        self.method_return_nominal_type(family, file, scope, &current, &step.name)?
+                    }
+                    ReceiverChainStepKind::Constructor => {
+                        Self::admissible_nominal_type_for(Some(family), &step.name)?
+                    }
+                    ReceiverChainStepKind::Root => return None,
+                };
+            }
+            return Some(current);
+        }
+
+        if chain.segments.len() < 2 {
             return None;
         }
         let (root, fields) = chain.segments.split_first()?;
