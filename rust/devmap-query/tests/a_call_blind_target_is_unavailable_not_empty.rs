@@ -2,10 +2,10 @@
 //! file with `CALL_BLIND_REASON`; `impact` and `trace` did not.
 //!
 //! A call-blind file is one a grammar read cleanly in a language this build has
-//! no call extractor for — HCL, CFML. Every symbol in it has no inbound and no
-//! outbound `Calls` edge *by construction*, and the corpus-level coverage
-//! marker does not fire for it, because a `.tf` beside Python cannot hide a
-//! Python caller (`language_can_reference`). Measured on the fixture below
+//! no call extractor for. Every symbol in it has no inbound and no outbound
+//! `Calls` edge *by construction*, and the corpus-level coverage marker does not
+//! fire for it, because a call-blind file beside Python cannot hide a Python
+//! caller (`language_can_reference`). Measured on the original HCL fixture
 //! before this test existed:
 //!
 //! ```text
@@ -13,17 +13,69 @@
 //! trace(main.tf::variable.region)   Unavailable { "… has no indexed traversal start" }
 //! ```
 //!
+//! HCL is no longer the fixture: pull request #192 gave it a call extractor, so
+//! a `.tf` file is not call-blind any more. CFML is the remaining linked grammar
+//! whose capability row declares no call extraction, and it declares no symbols
+//! either, so the fixture is a real CFML parse with two declarations added — see
+//! [`call_blind_cfml`].
+//!
 //! The first is the answer an agent reads as "nothing depends on this, safe to
 //! change": a check that never ran, reported as one that ran and found nothing.
 //! The second refuses, but for a reason that sends the reader looking for a
 //! typo rather than telling them the extractor never looked.
 
 use devmap_extract::extract_file;
+use devmap_extract::model::{Extraction, ParseOutcome, SymbolKind};
 use devmap_query::{Request, ResolutionAvailability, StoreQueryEngine};
 use devmap_resolve::Resolver;
 use devmap_store::{GenerationWriteOpts, Store};
 
 const CALL_BLIND_MARKER: &str = "no call extractor";
+
+/// A clean parse in a language this build extracts no calls for, holding two
+/// declarations.
+///
+/// Synthesised, and it has to be, the way `call_blind_file` in
+/// `devmap-analyze/tests/coverage_cap_at_repository_scale.rs` is: `cfml` is the
+/// remaining linked call-blind grammar (`hcl` gained a call extractor in #192;
+/// `cobol` and `vb` are unlinked), and it produces no declarations at all. So
+/// the file is what `extract_file` genuinely produces — `language: "cfml"`, a
+/// tree-sitter engine, `ParseOutcome::Clean`, no calls — with the two function
+/// symbols a CFML declaration extractor would add. The assumptions are checked,
+/// so the day CFML gains a call extractor this fixture fails loudly instead of
+/// silently testing a file that is no longer call-blind.
+fn call_blind_cfml(path: &str) -> Extraction {
+    let mut ext = extract_file(
+        path,
+        "<cfcomponent>\n  <cffunction name=\"region\">\n  </cffunction>\n\
+         <cffunction name=\"regionOut\">\n  </cffunction>\n</cfcomponent>\n",
+    );
+    assert_eq!(
+        ext.language, "cfml",
+        "fixture assumption: {path} parses as CFML"
+    );
+    assert!(
+        matches!(ext.parse_outcome, ParseOutcome::Clean),
+        "fixture assumption: CFML parses cleanly — {:?}",
+        ext.parse_outcome
+    );
+    assert!(
+        ext.calls.is_empty(),
+        "fixture assumption: this build extracts no CFML calls"
+    );
+    assert!(
+        ext.is_call_blind(),
+        "fixture assumption: CFML is still call-blind"
+    );
+    for name in ["region", "regionOut"] {
+        let mut declared = ext.symbols[0].clone();
+        declared.name = name.to_string();
+        declared.qualified_name = format!("{path}::{name}");
+        declared.kind = SymbolKind::Function;
+        ext.symbols.push(declared);
+    }
+    ext
+}
 
 fn corpus() -> Store {
     let extractions = vec![
@@ -31,11 +83,7 @@ fn corpus() -> Store {
             "lib.py",
             "def helper():\n    return 1\n\n\ndef main():\n    return helper()\n",
         ),
-        extract_file(
-            "main.tf",
-            "variable \"region\" {\n  default = \"us-east-1\"\n}\n\n\
-             output \"region_out\" {\n  value = var.region\n}\n",
-        ),
+        call_blind_cfml("util.cfc"),
     ];
     let mut resolver = Resolver::new();
     resolver.index_extractions(&extractions);
@@ -79,16 +127,14 @@ fn an_impact_on_a_call_blind_symbol_is_unavailable_rather_than_empty() {
     let store = corpus();
     let engine = StoreQueryEngine::new(&store);
 
-    let answer = engine
-        .impact(request("main.tf::variable.region"))
-        .expect("impact");
+    let answer = engine.impact(request("util.cfc::region")).expect("impact");
     if answer.total == 0 {
         assert!(
             matches!(
                 &answer.resolution,
                 ResolutionAvailability::Unavailable { reason } if reason.contains(CALL_BLIND_MARKER)
             ),
-            "impact on an HCL symbol answered an empty blast radius as {:?} with \
+            "impact on a CFML symbol answered an empty blast radius as {:?} with \
              walk_incomplete {:?} — the shape of a check that ran and found no \
              callers, for a language whose callers are never extracted",
             answer.resolution,
@@ -111,12 +157,10 @@ fn a_trace_on_a_call_blind_symbol_names_the_blindness() {
     let store = corpus();
     let engine = StoreQueryEngine::new(&store);
 
-    let answer = engine
-        .trace(request("main.tf::variable.region"))
-        .expect("trace");
+    let answer = engine.trace(request("util.cfc::region")).expect("trace");
     assert!(
         names_the_blindness(&answer.resolution, answer.walk_incomplete.as_deref()),
-        "trace on an HCL symbol answered {:?} with walk_incomplete {:?}",
+        "trace on a CFML symbol answered {:?} with walk_incomplete {:?}",
         answer.resolution,
         answer.walk_incomplete
     );
@@ -133,7 +177,7 @@ fn a_scoped_trace_from_a_call_blind_symbol_does_not_claim_no_path() {
     let answer = engine
         .trace_between(Request {
             query: (
-                "main.tf::output.region_out".to_string(),
+                "util.cfc::regionOut".to_string(),
                 "lib.py::helper".to_string(),
             ),
             token_budget: 2_000,
@@ -143,7 +187,7 @@ fn a_scoped_trace_from_a_call_blind_symbol_does_not_claim_no_path() {
         .expect("scoped trace");
     assert!(
         names_the_blindness(&answer.resolution, answer.walk_incomplete.as_deref()),
-        "scoped trace from an HCL symbol answered {:?} / {:?}",
+        "scoped trace from a CFML symbol answered {:?} / {:?}",
         answer.resolution,
         answer.walk_incomplete
     );
@@ -157,7 +201,7 @@ fn the_layered_impact_and_neighbors_carry_it_too() {
     let engine = StoreQueryEngine::new(&store);
 
     let layered = engine
-        .impact_layered(request("main.tf::variable.region"))
+        .impact_layered(request("util.cfc::region"))
         .expect("impact --layers");
     assert!(
         names_the_blindness(
@@ -170,7 +214,7 @@ fn the_layered_impact_and_neighbors_carry_it_too() {
     );
 
     let neighbors = engine
-        .neighbors(&["main.tf::variable.region".to_string()], 2_000, 0.0, 3)
+        .neighbors(&["util.cfc::region".to_string()], 2_000, 0.0, 3)
         .expect("neighbors");
     let callers = &neighbors[0].callers;
     assert!(

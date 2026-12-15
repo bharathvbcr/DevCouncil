@@ -25,7 +25,15 @@
 //!
 //! Beside the binding, the truth labels are asserted directly: `truly_dead`
 //! symbols are reported, `live` ones never above 0.4, `exempt` ones never
-//! reported, and `exported_unreferenced` ones at 0.4 with that token. And the
+//! reported, `exported_unreferenced` ones at 0.4 with that token, and
+//! `transitively_dead` ones reported but never in the confident branch.
+//!
+//! `transitively_dead` is the label for a symbol whose every caller is itself
+//! dead. Iterative dead peeling (#300) reports those, capped below the confident
+//! tier (`TRANSITIVE_DEAD_CONFIDENCE`, or lower when the language or a namesake
+//! caps it), so they can never be `truly_dead` markers, which a listed language
+//! must publish at 0.9; and they are not `live`, because nothing that runs
+//! reaches them. And the
 //! `excluded` disclosure is checked against the exempt rows the store holds.
 //!
 //! Every reported row must be labelled, so the unconfirmed tier is scored too:
@@ -61,6 +69,7 @@ enum Verdict {
     Live,
     ExportedUnreferenced,
     Exempt,
+    TransitivelyDead,
 }
 
 fn load_truth(fixture: &Path) -> BTreeMap<String, Verdict> {
@@ -77,6 +86,7 @@ fn load_truth(fixture: &Path) -> BTreeMap<String, Verdict> {
             Some("live") => Verdict::Live,
             Some("exported_unreferenced") => Verdict::ExportedUnreferenced,
             Some("exempt") => Verdict::Exempt,
+            Some("transitively_dead") => Verdict::TransitivelyDead,
             other => panic!(
                 "{}: unknown verdict {other:?} in {line:?}",
                 fixture.display()
@@ -503,6 +513,18 @@ fn the_confident_tier_is_listed_exactly_for_the_languages_their_fixtures_prove()
                         "{name}: {id} must be listed as {EXPORTED_UNREFERENCED}"
                     )),
                 },
+                Verdict::TransitivelyDead => match row {
+                    None => violations.push(format!(
+                        "{name}: transitively dead {id} is not reported — every caller of it is dead"
+                    )),
+                    Some(row) if row_in_confident_branch(row) => violations.push(format!(
+                        "{name}: transitively dead {id} reached the confident branch ({:.2}, {}) — \
+                         a symbol dead only through its dead callers is capped below it",
+                        confidence(row),
+                        reason(row)
+                    )),
+                    Some(_) => {}
+                },
                 Verdict::Exempt => {
                     if let Some(row) = row {
                         violations.push(format!(
@@ -899,4 +921,126 @@ fn attack_a_null_unverifiable_stamp_is_not_a_stamp() {
         "attack",
     );
     assert_eq!(corpus_proof(&rates["lang"]).0, 40);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PromotionReadiness {
+    language: &'static str,
+    has_dead_fixture: bool,
+    corpus_rows: u64,
+    corpus_clean: bool,
+    eligible: bool,
+    blockers: Vec<&'static str>,
+}
+
+/// Deterministic promotion-readiness summary across every call-capable language
+/// declared in `devmap_extract::languages`: binds fixture presence, corpus
+/// measurement, 5% FP ceiling, and `CONFIDENT_TIER_ELIGIBLE` into one gate.
+#[test]
+fn promotion_readiness_summary_evaluates_every_call_capable_language() {
+    let call_capable: Vec<&'static str> = devmap_extract::languages::declared_language_ids()
+        .into_iter()
+        .filter(|lang| {
+            devmap_extract::languages::capabilities_for_language(lang)
+                .contains(devmap_extract::languages::Capability::Calls)
+        })
+        .collect();
+    assert!(
+        call_capable.len() >= 31,
+        "expected at least 31 call-capable languages, found {}: {call_capable:?}",
+        call_capable.len()
+    );
+
+    let mut fixture_languages: BTreeSet<&'static str> = BTreeSet::new();
+    for entry in std::fs::read_dir(accuracy_root()).expect("testdata/accuracy is readable") {
+        let path = entry.expect("accuracy entry").path();
+        if !path.join("dead.tsv").is_file() {
+            continue;
+        }
+        for id in load_truth(&path).keys() {
+            fixture_languages.insert(language_of(id.split("::").next().unwrap_or("")));
+        }
+    }
+
+    for expected in [
+        "c",
+        "cpp",
+        "csharp",
+        "go",
+        "java",
+        "javascript",
+        "kotlin",
+        "python",
+        "rust",
+        "swift",
+        "tsx",
+        "typescript",
+    ] {
+        assert!(
+            call_capable.contains(&expected),
+            "{expected} must be a call-capable language"
+        );
+        assert!(
+            fixture_languages.contains(expected),
+            "{expected} must have a committed dead.tsv fixture under testdata/accuracy"
+        );
+    }
+
+    let unconfirmed = unconfirmed_record();
+    for lang in unconfirmed.keys() {
+        assert!(
+            fixture_languages.contains(lang.as_str()),
+            "dead_unconfirmed_record.tsv lists {lang} without a committed dead.tsv fixture"
+        );
+    }
+
+    let record = corpus_record();
+    let mut summary: Vec<PromotionReadiness> = Vec::with_capacity(call_capable.len());
+    for &lang in &call_capable {
+        let has_dead_fixture = fixture_languages.contains(lang);
+        let corpora = record.get(lang).map(Vec::as_slice).unwrap_or_default();
+        let (corpus_rows, corpus_clean) = corpus_proof(corpora);
+        let eligible = CONFIDENT_TIER_ELIGIBLE.contains(&lang);
+        let mut blockers = Vec::new();
+        if !has_dead_fixture {
+            blockers.push("missing_dead_fixture");
+        }
+        if corpus_rows == 0 {
+            blockers.push("unmeasured_in_corpus_record");
+        }
+        if !corpus_clean {
+            blockers.push("corpus_fp_above_5pct");
+        }
+        summary.push(PromotionReadiness {
+            language: lang,
+            has_dead_fixture,
+            corpus_rows,
+            corpus_clean,
+            eligible,
+            blockers,
+        });
+    }
+
+    for entry in &summary {
+        if entry.eligible {
+            assert!(
+                entry.blockers.is_empty(),
+                "CONFIDENT_TIER_ELIGIBLE language {} has promotion blockers: {entry:?}",
+                entry.language
+            );
+        } else {
+            assert!(
+                !entry.blockers.is_empty(),
+                "call-capable language {} has zero promotion blockers ({entry:?}) — promote it in CONFIDENT_TIER_ELIGIBLE",
+                entry.language
+            );
+        }
+    }
+
+    for &eligible in CONFIDENT_TIER_ELIGIBLE {
+        assert!(
+            summary.iter().any(|entry| entry.language == eligible),
+            "CONFIDENT_TIER_ELIGIBLE language {eligible} is not in the call-capable language table"
+        );
+    }
 }
