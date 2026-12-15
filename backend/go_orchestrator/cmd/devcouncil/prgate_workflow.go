@@ -34,6 +34,7 @@ type prGateEvalOptions struct {
 	JSONOut         string
 	MarkdownOut     string
 	SARIFOut        string
+	SARIFInputs     []string
 	EmitAnnotations bool
 	BuildIndex      bool
 	CoveragePath    string
@@ -237,6 +238,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	}
 
 	repoMap, _ := repomap.LoadForRoot(opts.Root)
+	sarifInputs := prgate.LoadSARIFInputs(opts.SARIFInputs)
 
 	rep := prgate.Evaluate(prgate.EvalInput{
 		Mode:                 opts.Mode,
@@ -261,6 +263,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		AccessProvenance:     accessSummary,
 		StrictUnattributed:   opts.StrictUnattributed,
 		FullSuiteVerifiedSHA: opts.FullSuiteVerifiedSHA,
+		SARIFInputs:          sarifInputs,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {

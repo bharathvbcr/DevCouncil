@@ -104,6 +104,9 @@ type EvalInput struct {
 	// completeness gaps (`impact_incomplete`, `affected_tests_incomplete`,
 	// `no_post_image_lines`).
 	FullSuiteVerifiedSHA string
+	// SARIFInputs holds pre-parsed external SARIF 2.1.0 tool reports (Semgrep,
+	// Ruff, ESLint, golangci-lint, CodeQL) and any per-file read/parse errors.
+	SARIFInputs []SARIFInputResult
 }
 
 // BreakingQualification summarizes structured breaking-change results from
@@ -186,6 +189,8 @@ type BlastQualification struct {
 type FindingItem struct {
 	ID               string `json:"id"`
 	GapType          string `json:"gap_type"`
+	Tool             string `json:"tool,omitempty"`
+	RuleID           string `json:"rule_id,omitempty"`
 	Severity         string `json:"severity"`
 	Blocking         bool   `json:"blocking"`
 	HardSafety       bool   `json:"hard_safety"`

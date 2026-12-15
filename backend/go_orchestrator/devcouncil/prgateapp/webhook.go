@@ -24,6 +24,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"sync"
 	"time"
@@ -96,13 +97,14 @@ func (e PullRequestEvent) IsCrossRepository() bool {
 
 // RepositoryBody identifies the target repository and its visibility.
 type RepositoryBody struct {
-	ID         int64        `json:"id"`
-	Name       string       `json:"name"`
-	FullName   string       `json:"full_name"`
-	Private    bool         `json:"private"`
-	Visibility string       `json:"visibility"`
-	CloneURL   string       `json:"clone_url"`
-	Owner      AccountOwner `json:"owner"`
+	ID            int64        `json:"id"`
+	Name          string       `json:"name"`
+	FullName      string       `json:"full_name"`
+	Private       bool         `json:"private"`
+	Visibility    string       `json:"visibility"`
+	DefaultBranch string       `json:"default_branch,omitempty"`
+	CloneURL      string       `json:"clone_url"`
+	Owner         AccountOwner `json:"owner"`
 }
 
 // AccountOwner identifies the repository owner (user or organization).
@@ -115,6 +117,78 @@ type AccountOwner struct {
 // InstallationRef carries the GitHub App installation ID.
 type InstallationRef struct {
 	ID int64 `json:"id"`
+}
+
+// FeedbackUser identifies the author of a PR review, review comment, or issue comment.
+type FeedbackUser struct {
+	ID    int64  `json:"id"`
+	Login string `json:"login"`
+	Type  string `json:"type"`
+}
+
+// FeedbackComment carries the text, path, and author association of a GitHub comment.
+type FeedbackComment struct {
+	ID                int64        `json:"id"`
+	Body              string       `json:"body"`
+	Path              string       `json:"path,omitempty"`
+	AuthorAssociation string       `json:"author_association"`
+	User              FeedbackUser `json:"user"`
+}
+
+// FeedbackReview carries the text, state, and author association of a PR review.
+type FeedbackReview struct {
+	ID                int64        `json:"id"`
+	Body              string       `json:"body"`
+	State             string       `json:"state"`
+	AuthorAssociation string       `json:"author_association"`
+	User              FeedbackUser `json:"user"`
+}
+
+// FeedbackIssue carries the subset of GitHub's issue object needed to confirm an
+// `issue_comment` event targets a pull request.
+type FeedbackIssue struct {
+	Number      int              `json:"number"`
+	PullRequest *json.RawMessage `json:"pull_request,omitempty"`
+}
+
+// PullRequestReviewCommentEvent is GitHub's `pull_request_review_comment` webhook payload.
+type PullRequestReviewCommentEvent struct {
+	Action       string          `json:"action"`
+	Comment      FeedbackComment `json:"comment"`
+	PullRequest  PullRequestBody `json:"pull_request"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+	Sender       FeedbackUser    `json:"sender"`
+}
+
+// IsCrossRepository reports whether the commented PR originates from a fork.
+func (e PullRequestReviewCommentEvent) IsCrossRepository() bool {
+	return PullRequestEvent{PullRequest: e.PullRequest, Repository: e.Repository}.IsCrossRepository()
+}
+
+// PullRequestReviewEvent is GitHub's `pull_request_review` webhook payload.
+type PullRequestReviewEvent struct {
+	Action       string          `json:"action"`
+	Review       FeedbackReview  `json:"review"`
+	PullRequest  PullRequestBody `json:"pull_request"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+	Sender       FeedbackUser    `json:"sender"`
+}
+
+// IsCrossRepository reports whether the reviewed PR originates from a fork.
+func (e PullRequestReviewEvent) IsCrossRepository() bool {
+	return PullRequestEvent{PullRequest: e.PullRequest, Repository: e.Repository}.IsCrossRepository()
+}
+
+// IssueCommentEvent is GitHub's `issue_comment` webhook payload.
+type IssueCommentEvent struct {
+	Action       string          `json:"action"`
+	Issue        FeedbackIssue   `json:"issue"`
+	Comment      FeedbackComment `json:"comment"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+	Sender       FeedbackUser    `json:"sender"`
 }
 
 // IsPublic reports whether the repository is unambiguously public.

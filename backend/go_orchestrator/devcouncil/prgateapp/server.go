@@ -35,6 +35,7 @@ type ServerConfig struct {
 	Runner             Runner
 	Notifier           RelayNotifier
 	Scrubber           *redact.Scrubber
+	LearningsProposer  LearningsProposer
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
 	WorkerCount        int
@@ -273,6 +274,86 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		headSHA = ev.MergeGroup.HeadSHA
 		repository = ev.Repository
 		installation = ev.Installation
+
+	case "pull_request_review_comment":
+		var ev PullRequestReviewCommentEvent
+		if err := json.Unmarshal(body, &ev); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		if ev.Action != "created" {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+			return
+		}
+		s.handleFeedbackWebhook(w, r, feedbackWebhookInput{
+			deliveryID:      deliveryID,
+			eventType:       eventType,
+			action:          ev.Action,
+			body:            ev.Comment.Body,
+			filePath:        ev.Comment.Path,
+			authorAssoc:     ev.Comment.AuthorAssociation,
+			author:          ev.Comment.User,
+			sender:          ev.Sender,
+			pullNumber:      ev.PullRequest.Number,
+			crossRepository: ev.IsCrossRepository(),
+			baseBranch:      normalizeBranchRef(ev.PullRequest.Base.Ref),
+			repository:      ev.Repository,
+			installation:    ev.Installation,
+		})
+		return
+
+	case "pull_request_review":
+		var ev PullRequestReviewEvent
+		if err := json.Unmarshal(body, &ev); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		switch ev.Action {
+		case "submitted", "dismissed":
+		default:
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+			return
+		}
+		s.handleFeedbackWebhook(w, r, feedbackWebhookInput{
+			deliveryID:      deliveryID,
+			eventType:       eventType,
+			action:          ev.Action,
+			body:            ev.Review.Body,
+			authorAssoc:     ev.Review.AuthorAssociation,
+			author:          ev.Review.User,
+			sender:          ev.Sender,
+			pullNumber:      ev.PullRequest.Number,
+			crossRepository: ev.IsCrossRepository(),
+			baseBranch:      normalizeBranchRef(ev.PullRequest.Base.Ref),
+			repository:      ev.Repository,
+			installation:    ev.Installation,
+		})
+		return
+
+	case "issue_comment":
+		var ev IssueCommentEvent
+		if err := json.Unmarshal(body, &ev); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
+			return
+		}
+		if ev.Action != "created" || ev.Issue.PullRequest == nil {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_action"})
+			return
+		}
+		s.handleFeedbackWebhook(w, r, feedbackWebhookInput{
+			deliveryID:   deliveryID,
+			eventType:    eventType,
+			action:       ev.Action,
+			body:         ev.Comment.Body,
+			authorAssoc:  ev.Comment.AuthorAssociation,
+			author:       ev.Comment.User,
+			sender:       ev.Sender,
+			pullNumber:   ev.Issue.Number,
+			baseBranch:   ev.Repository.DefaultBranch,
+			repository:   ev.Repository,
+			installation: ev.Installation,
+		})
+		return
 
 	default:
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored_event"})

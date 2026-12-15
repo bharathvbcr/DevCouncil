@@ -1,0 +1,315 @@
+{
+  "schema": "devcouncil.pr_review_precision_corpus/v1",
+  "description": "Fixed labeled PR-review diff corpus for deterministic precision, recall, F1, and false-positive evaluation across security, correctness, breaking_change, and clean_noise categories.",
+  "cases": [
+    {
+      "id": "sec-001-sqli",
+      "title": "Interpolated SQL query in user lookup",
+      "primary_category": "security",
+      "language": "go",
+      "diff": "@@ -38,6 +38,9 @@ func FindUser(db *sql.DB, email string) (*User, error) {\n+  q := fmt.Sprintf(\"SELECT id, role FROM users WHERE email = '%s'\", email)\n+  row := db.QueryRow(q)\n   return scanUser(row)\n }",
+      "ground_truth": [
+        {
+          "id": "gt-sec-001",
+          "category": "security",
+          "file": "backend/users/store.go",
+          "line": 39,
+          "severity": "blocker",
+          "description": "SQL injection via fmt.Sprintf query interpolation"
+        }
+      ],
+      "sarif_alerts": [
+        {
+          "tool": "semgrep",
+          "rule_id": "go.lang.security.audit.sqli.formatted-sql",
+          "file": "backend/users/store.go",
+          "line": 39,
+          "category": "security",
+          "severity": "blocker"
+        }
+      ],
+      "repo_learnings": [],
+      "baseline_predictions": [
+        {
+          "file": "backend/users/store.go",
+          "line": 39,
+          "category": "security",
+          "severity": "blocker",
+          "summary": "SQL query built with fmt.Sprintf allows SQL injection"
+        }
+      ]
+    },
+    {
+      "id": "sec-002-cmd-injection",
+      "title": "Shell command constructed from branch name",
+      "primary_category": "security",
+      "language": "python",
+      "diff": "@@ -14,4 +14,6 @@ def fetch_ref(branch: str) -> None:\n-    subprocess.run([\"git\", \"fetch\", \"origin\", branch], check=True)\n+    subprocess.run(f\"git fetch origin {branch}\", shell=True, check=True)",
+      "ground_truth": [
+        {
+          "id": "gt-sec-002",
+          "category": "security",
+          "file": "scripts/sync_repo.py",
+          "line": 15,
+          "severity": "blocker",
+          "description": "OS command injection via shell=True with untrusted branch string"
+        }
+      ],
+      "sarif_alerts": [
+        {
+          "tool": "ruff",
+          "rule_id": "S602",
+          "file": "scripts/sync_repo.py",
+          "line": 15,
+          "category": "security",
+          "severity": "blocker"
+        }
+      ],
+      "repo_learnings": [],
+      "baseline_predictions": []
+    },
+    {
+      "id": "sec-003-eval-xss",
+      "title": "Dynamic eval on query parameter in frontend formatter",
+      "primary_category": "security",
+      "language": "typescript",
+      "diff": "@@ -22,3 +22,5 @@ export function renderExpr(expr: string): string {\n+  const evaluated = eval(expr);\n+  return String(evaluated);\n }",
+      "ground_truth": [
+        {
+          "id": "gt-sec-003",
+          "category": "security",
+          "file": "web/src/expr.ts",
+          "line": 23,
+          "severity": "blocker",
+          "description": "Arbitrary code execution via eval on untrusted expression"
+        }
+      ],
+      "sarif_alerts": [
+        {
+          "tool": "eslint",
+          "rule_id": "security/detect-eval-with-expression",
+          "file": "web/src/expr.ts",
+          "line": 23,
+          "category": "security",
+          "severity": "blocker"
+        }
+      ],
+      "repo_learnings": [],
+      "baseline_predictions": []
+    },
+    {
+      "id": "sec-004-path-traversal",
+      "title": "Unvalidated filepath join serving user archive",
+      "primary_category": "security",
+      "language": "go",
+      "diff": "@@ -51,4 +51,6 @@ func DownloadArtifact(root, name string) ([]byte, error) {\n+  target := filepath.Join(root, name)\n+  return os.ReadFile(target)\n }",
+      "ground_truth": [
+        {
+          "id": "gt-sec-004",
+          "category": "security",
+          "file": "backend/http/artifacts.go",
+          "line": 52,
+          "severity": "blocker",
+          "description": "Path traversal allows reading files outside root"
+        }
+      ],
+      "sarif_alerts": [
+        {
+          "tool": "codeql",
+          "rule_id": "go/path-injection",
+          "file": "backend/http/artifacts.go",
+          "line": 52,
+          "category": "security",
+          "severity": "blocker"
+        }
+      ],
+      "repo_learnings": [],
+      "baseline_predictions": [
+        {
+          "file": "backend/http/artifacts.go",
+          "line": 52,
+          "category": "security",
+          "severity": "blocker",
+          "summary": "Unchecked filepath.Join enables directory traversal"
+        }
+      ]
+    },
+    {
+      "id": "cor-001-nil-deref",
+      "title": "Nil pointer dereference when session cache misses",
+      "primary_category": "correctness",
+      "language": "go",
+      "diff": "@@ -72,4 +72,6 @@ func SessionUserID(cache *Cache, key string) string {\n+  sess, _ := cache.Get(key)\n+  return sess.UserID\n }",
+      "ground_truth": [
+        {
+          "id": "gt-cor-001",
+          "category": "correctness",
+          "file": "backend/auth/session.go",
+          "line": 73,
+          "severity": "major",
+          "description": "Dereferences sess without checking cache lookup ok/nil"
+        }
+      ],
+      "sarif_alerts": [],
+      "repo_learnings": [],
+      "baseline_predictions": [
+        {
+          "file": "backend/auth/session.go",
+          "line": 73,
+          "category": "correctness",
+          "severity": "major",
+          "summary": "Potential nil pointer dereference when cache.Get misses"
+        }
+      ]
+    },
+    {
+      "id": "cor-002-unchecked-err",
+      "title": "Ignored Close error on writable file",
+      "primary_category": "correctness",
+      "language": "go",
+      "diff": "@@ -90,4 +90,6 @@ func WriteSnapshot(path string, data []byte) error {\n+  f, _ := os.Create(path)\n+  _, _ = f.Write(data)\n+  _ = f.Close()\n+  return nil\n }",
+      "ground_truth": [
+        {
+          "id": "gt-cor-002",
+          "category": "correctness",
+          "file": "backend/storage/snapshot.go",
+          "line": 91,
+          "severity": "major",
+          "description": "Swallowed os.Create and Write errors silently corrupt snapshots"
+        }
+      ],
+      "sarif_alerts": [
+        {
+          "tool": "golangci-lint",
+          "rule_id": "errcheck",
+          "file": "backend/storage/snapshot.go",
+          "line": 91,
+          "category": "correctness",
+          "severity": "major"
+        }
+      ],
+      "repo_learnings": [],
+      "baseline_predictions": [
+        {
+          "file": "backend/storage/snapshot.go",
+          "line": 91,
+          "category": "correctness",
+          "severity": "major",
+          "summary": "os.Create error ignored before Write"
+        }
+      ]
+    },
+    {
+      "id": "brk-001-removed-symbol",
+      "title": "Removed exported TokenSigner method with active callers",
+      "primary_category": "breaking_change",
+      "language": "go",
+      "diff": "@@ -18,6 +18,2 @@ package auth\n-func (s *TokenSigner) VerifyLegacy(tok string) error {\n-  return s.verify(tok, true)\n-}",
+      "ground_truth": [
+        {
+          "id": "gt-brk-001",
+          "category": "breaking_change",
+          "file": "backend/auth/signer.go",
+          "line": 18,
+          "severity": "blocker",
+          "description": "Removed exported VerifyLegacy still referenced by gateway middleware"
+        }
+      ],
+      "sarif_alerts": [],
+      "repo_learnings": [],
+      "baseline_predictions": [
+        {
+          "file": "backend/auth/signer.go",
+          "line": 18,
+          "category": "breaking_change",
+          "severity": "blocker",
+          "summary": "Removed exported VerifyLegacy breaks downstream callers"
+        }
+      ]
+    },
+    {
+      "id": "noise-001-test-helper-docs",
+      "title": "Unexported test helper without doc comment",
+      "primary_category": "clean_noise",
+      "language": "go",
+      "diff": "@@ -10,2 +10,5 @@ func newTestStore(t *testing.T) *Store {\n+  t.Helper()\n+  return &Store{dir: t.TempDir()}\n }",
+      "ground_truth": [],
+      "sarif_alerts": [],
+      "repo_learnings": [
+        {
+          "id": "lrn-test-docs",
+          "scope": "**/*_test.go",
+          "category": "style",
+          "action": "suppress",
+          "rule": "Ignore missing doc comments on unexported test helpers"
+        }
+      ],
+      "baseline_predictions": [
+        {
+          "file": "backend/storage/store_test.go",
+          "line": 10,
+          "category": "style",
+          "severity": "nit",
+          "summary": "Missing doc comment on helper function",
+          "learning_id": "lrn-test-docs"
+        }
+      ]
+    },
+    {
+      "id": "noise-002-dev-console-warn",
+      "title": "Diagnostic console.warn in dev tooling helper",
+      "primary_category": "clean_noise",
+      "language": "typescript",
+      "diff": "@@ -4,2 +4,4 @@ export function logDevMismatch(msg: string) {\n+  if (process.env.NODE_ENV !== 'production') console.warn(msg);\n }",
+      "ground_truth": [],
+      "sarif_alerts": [],
+      "repo_learnings": [
+        {
+          "id": "lrn-dev-warn",
+          "scope": "web/dev/**",
+          "category": "style",
+          "action": "suppress",
+          "rule": "Allow console.warn in dev-only diagnostic helpers"
+        }
+      ],
+      "baseline_predictions": [
+        {
+          "file": "web/dev/diagnostics.ts",
+          "line": 5,
+          "category": "style",
+          "severity": "nit",
+          "summary": "Avoid console.warn in frontend source",
+          "learning_id": "lrn-dev-warn"
+        }
+      ]
+    },
+    {
+      "id": "noise-003-benchmark-short-vars",
+      "title": "Short loop variable names in benchmark fixture",
+      "primary_category": "clean_noise",
+      "language": "go",
+      "diff": "@@ -20,3 +20,5 @@ func BenchmarkHash(b *testing.B) {\n+  for i := 0; i < b.N; i++ { _ = hashBytes(in) }\n }",
+      "ground_truth": [],
+      "sarif_alerts": [],
+      "repo_learnings": [
+        {
+          "id": "lrn-bench-vars",
+          "scope": "benchmarks/**",
+          "category": "style",
+          "action": "suppress",
+          "rule": "Allow short variable names in benchmark loops"
+        }
+      ],
+      "baseline_predictions": [
+        {
+          "file": "benchmarks/hash_bench_test.go",
+          "line": 21,
+          "category": "style",
+          "severity": "nit",
+          "summary": "Use descriptive loop variable instead of i",
+          "learning_id": "lrn-bench-vars"
+        }
+      ]
+    }
+  ]
+}

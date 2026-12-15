@@ -62,6 +62,8 @@ func FixedGapMessage(gapType string) string {
 		return "Duplicated symbol body detected in changed files."
 	case "structural_bloat":
 		return "Structural complexity, hotspot, or import cycle detected in changed files."
+	case "external_sast":
+		return "External static analysis or linter finding detected."
 	default:
 		return "Verification finding detected."
 	}
@@ -115,6 +117,14 @@ func FixedDegradedMessage(code string) string {
 		return "DevMap duplicate-code analysis was incomplete or truncated."
 	case verify.DegradedDiagnosticsGraphIntelIncomplete:
 		return "DevMap graph intelligence analysis was incomplete or truncated."
+	case DegradedSARIFUnreadable:
+		return "External SARIF input file could not be read."
+	case DegradedSARIFTooLarge:
+		return "External SARIF input file exceeded the maximum allowed size."
+	case DegradedSARIFParseFailed:
+		return "External SARIF input file could not be parsed as valid SARIF 2.1.0."
+	case DegradedSARIFUnsupportedVersion:
+		return "External SARIF input file uses an unsupported SARIF schema version."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -500,6 +510,58 @@ func Evaluate(in EvalInput) Report {
 		}
 	}
 
+	// Evaluate ingested external SARIF 2.1.0 tool findings and fail-closed errors.
+	sarifDegraded := false
+	if len(in.SARIFInputs) > 0 {
+		var sarifResults []SARIFResultItem
+		for _, si := range in.SARIFInputs {
+			if si.Err != nil || si.Report == nil {
+				code := sarifErrorCode(si.Err)
+				sarifDegraded = true
+				degraded = append(degraded, DegradedItem{
+					Code:    code,
+					Path:    redactSecretPath(normalizeSARIFPath(si.Path)),
+					Message: FixedDegradedMessage(code),
+				})
+				continue
+			}
+			sarifResults = append(sarifResults, si.Report.Results...)
+		}
+		sortSARIFResults(sarifResults)
+		seenSARIF := make(map[string]struct{}, len(sarifResults))
+		sarifSeq := 0
+		for _, sr := range sarifResults {
+			redactedPath := redactSecretPath(sr.Path)
+			tool := sanitizeSARIFTool(sr.Tool)
+			ruleID := sanitizeSARIFRuleID(sr.RuleID)
+			dedupKey := fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s", tool, ruleID, redactedPath, sr.Line, sr.Severity)
+			if _, dup := seenSARIF[dedupKey]; dup {
+				continue
+			}
+			seenSARIF[dedupKey] = struct{}{}
+			sarifSeq++
+			blocking := sr.Severity == "high" && mode == "enforce"
+			item := FindingItem{
+				ID:         fmt.Sprintf("external_sast_%s_%d", tool, sarifSeq),
+				GapType:    "external_sast",
+				Tool:       tool,
+				RuleID:     ruleID,
+				Severity:   sr.Severity,
+				Blocking:   blocking,
+				HardSafety: false,
+				Path:       redactedPath,
+				Line:       sr.Line,
+				Message:    FixedGapMessage("external_sast"),
+			}
+			findings = append(findings, item)
+			if item.Blocking {
+				blockingCount++
+			} else {
+				advisoryCount++
+			}
+		}
+	}
+
 	degraded = sortDegradedItems(degraded)
 
 	var notices []NoticeItem
@@ -577,6 +639,9 @@ func Evaluate(in EvalInput) Report {
 	}
 	if diffCheckQ != nil {
 		gatesRun = append(gatesRun, "devmap_diff_check")
+	}
+	if len(in.SARIFInputs) > 0 {
+		gatesRun = append(gatesRun, "external_sast")
 	}
 	sort.Strings(gatesRun)
 
@@ -685,6 +750,12 @@ func Evaluate(in EvalInput) Report {
 		rep.StatusState = "error"
 		rep.ErrorCode = "blast_changed_files_mismatch"
 		rep.StatusDescription = clampDescription("devcouncil pr-gate: blast changed files disagree with git range")
+	case sarifDegraded:
+		rep.Outcome = OutcomeError
+		rep.ExitCode = ExitError
+		rep.StatusState = "error"
+		rep.ErrorCode = "degraded"
+		rep.StatusDescription = clampDescription(fmt.Sprintf("devcouncil pr-gate: external SARIF input degraded (%d incomplete check(s))", len(degraded)))
 	case blockingCount > 0:
 		rep.Outcome = OutcomeFailure
 		rep.ExitCode = ExitFail

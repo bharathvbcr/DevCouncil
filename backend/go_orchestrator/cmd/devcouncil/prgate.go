@@ -25,6 +25,22 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
+type stringSliceFlag []string
+
+func (f *stringSliceFlag) String() string {
+	return strings.Join(*f, ",")
+}
+
+func (f *stringSliceFlag) Set(val string) error {
+	for _, part := range strings.Split(val, ",") {
+		trimmed := strings.TrimSpace(part)
+		if trimmed != "" {
+			*f = append(*f, trimmed)
+		}
+	}
+	return nil
+}
+
 func runPRGate(args []string) int {
 	if len(args) > 0 {
 		switch args[0] {
@@ -46,6 +62,7 @@ func runPRGate(args []string) int {
                      [--devmap BIN] [--dcverify BIN] [--dcredact BIN]
                      [--format json|markdown|sarif|annotations]
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
+                     [--sarif-input PATH ...]
                      [--annotations] [--build-index=true|false]
                      [--access-provenance=true|false]
                      [--strict-unattributed] [--full-suite-verified SHA]
@@ -75,6 +92,7 @@ Exit codes:
 		jsonOut               string
 		markdownOut           string
 		sarifOut              string
+		sarifInputs           stringSliceFlag
 		emitAnnotations       bool
 		buildIndex            bool
 		accessProvenance      bool
@@ -95,6 +113,7 @@ Exit codes:
 	fs.StringVar(&jsonOut, "json-out", "", "write devcouncil.pr_gate/v1 JSON report to PATH")
 	fs.StringVar(&markdownOut, "markdown-out", "", "write privacy-safe Markdown summary to PATH")
 	fs.StringVar(&sarifOut, "sarif-out", "", "write SARIF 2.1.0 report to PATH")
+	fs.Var(&sarifInputs, "sarif-input", "ingest external SARIF 2.1.0 report file PATH (repeatable)")
 	fs.BoolVar(&emitAnnotations, "annotations", false, "also print GitHub workflow annotations")
 	fs.BoolVar(&buildIndex, "build-index", true, "run devmap build before blast")
 	fs.BoolVar(&accessProvenance, "access-provenance", true, "run advisory DevMap access-provenance adapter for blast seeds")
@@ -190,6 +209,7 @@ Exit codes:
 		JSONOut:              jsonOut,
 		MarkdownOut:          markdownOut,
 		SARIFOut:             sarifOut,
+		SARIFInputs:          []string(sarifInputs),
 		EmitAnnotations:      emitAnnotations,
 		BuildIndex:           buildIndex,
 		CoveragePath:         coveragePath,
