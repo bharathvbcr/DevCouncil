@@ -803,6 +803,7 @@ pub enum IpcCommand {
         since: Option<u32>,
         #[serde(default)]
         granularity: Option<String>,
+        limit: Option<usize>,
     },
     /// Test files reachable through the inbound blast radius of some targets.
     Affected {
@@ -1668,6 +1669,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             config,
             min_confidence,
             granularity,
+            limit,
             ..
         } => {
             if let Some(path) = config {
@@ -1691,6 +1693,9 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                         "arch_check granularity must be one of package, directory, layer; got {raw:?}"
                     ));
                 }
+            }
+            if *limit == Some(0) {
+                return Err("arch_check limit must be at least 1, got 0".to_string());
             }
             ("", 1, 1, None)
         }
@@ -2962,6 +2967,7 @@ pub(crate) fn dispatch_with_stacked(
             min_confidence,
             since,
             granularity,
+            limit,
         } => {
             let parsed_granularity = granularity
                 .as_deref()
@@ -2976,6 +2982,7 @@ pub(crate) fn dispatch_with_stacked(
                     min_confidence,
                     since_generation: since,
                     granularity: parsed_granularity,
+                    limit,
                 },
             )?)?)
         }

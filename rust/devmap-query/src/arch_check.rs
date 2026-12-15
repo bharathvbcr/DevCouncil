@@ -40,6 +40,9 @@ pub struct ArchCheckOptions {
     /// Optional subsystem grouping granularity (`package`, `directory`, or
     /// `layer`). Defaults to config's `defaults.granularity` or `package`.
     pub granularity: Option<SubsystemGranularity>,
+    /// Optional maximum number of `subsystem_cycles` and `boundary_violations`
+    /// returned in each list. Exact totals and `passed` verdicts are preserved.
+    pub limit: Option<usize>,
 }
 
 /// Generation-over-generation architectural diff section of [`ArchCheckReport`].
@@ -104,6 +107,9 @@ pub(crate) fn arch_check_report_on_view(
             anyhow::bail!("min_confidence must be a finite number in 0.0..=1.0, got {conf}");
         }
     }
+    if opts.limit == Some(0) {
+        anyhow::bail!("limit must be at least 1, got 0");
+    }
 
     let Some(gen_id) = view.latest_generation_id()? else {
         let min_conf = opts
@@ -166,7 +172,7 @@ pub(crate) fn arch_check_report_on_view(
         &current_edges,
         config.as_ref(),
         min_confidence,
-        usize::MAX,
+        opts.limit.unwrap_or(usize::MAX),
         &current_ctx,
     );
 

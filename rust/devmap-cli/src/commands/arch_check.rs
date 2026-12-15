@@ -22,6 +22,10 @@ pub(crate) struct Args {
     /// Baseline generation ID to diff against using `edge_rows` validity ranges.
     #[arg(long, value_name = "GEN")]
     pub(crate) since: Option<u32>,
+    /// Maximum number of subsystem cycles and boundary violations to return
+    /// in each list. Exact totals and `--strict` pass/fail verdicts are preserved.
+    #[arg(long)]
+    pub(crate) limit: Option<usize>,
     /// Exit non-zero if any boundary violation is found or a configured cycle
     /// budget (`max_cycles`) is exceeded.
     #[arg(long)]
@@ -35,6 +39,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         min_confidence: args.min_confidence,
         since_generation: args.since,
         granularity: args.granularity,
+        limit: args.limit,
     })?;
 
     if cli.json {
