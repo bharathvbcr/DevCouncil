@@ -3182,6 +3182,7 @@ impl Store {
         // transaction so cold CLI reads decode one blob/row without scanning
         // `generation_edges` or `generation_nodes`.
         {
+            let edge_snapshot_charge = charge(&mut spent.edges);
             let mut snapshot_builder =
                 crate::edge_index::GenerationEdgesBuilder::with_capacity(edge_ord as usize);
             for (index, edge) in resolution.edges.iter().enumerate() {
@@ -3223,6 +3224,9 @@ impl Store {
                     snapshot_blob,
                 ],
             )?;
+            drop(edge_snapshot_charge);
+
+            let _summary_charge = charge(&mut spent.history);
             let unconverted_payloads: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM file_payloads
                   WHERE typeof(extraction_json) <> 'blob' OR entry_wiring_json IS NULL",
