@@ -129,6 +129,33 @@ func TestBlastRefusesAnythingThatIsNotAnIdentifiedRepositoryPath(t *testing.T) {
 	if _, err := DecodeBlast([]byte(blastDoc(limitIncomplete, `[{"path": "a.rs", "start_line": 1, "end_line": 1}]`))); err == nil {
 		t.Error("an unattributed range with no reason decoded")
 	}
+	if _, err := DecodeBlast([]byte(blastDoc(limitIncomplete, `[{"path": "a.rs", "start_line": 0, "end_line": 0, "reason": {"kind": "file_renamed", "from": "../escape.rs"}}]`))); err == nil {
+		t.Error("a file_renamed entry with traversal from path decoded")
+	}
+}
+
+func TestBlastDecodesNoPostImageLinesStatusAndFileRenamedFrom(t *testing.T) {
+	unattrib := `[
+		{"path": "rust/ca/src/gone.rs", "start_line": 0, "end_line": 0, "reason": {"kind": "no_post_image_lines", "status": "deleted"}},
+		{"path": "assets/logo.png", "start_line": 0, "end_line": 0, "reason": {"kind": "no_post_image_lines", "status": "binary"}},
+		{"path": "rust/ca/src/new.rs", "start_line": 0, "end_line": 0, "reason": {"kind": "file_renamed", "from": "rust/ca/src/old.rs"}}
+	]`
+	b, err := DecodeBlast([]byte(blastDoc(`[{"kind": "change_unattributed", "lines": 3, "ranges": 3}]`, unattrib)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Unattributed) != 3 {
+		t.Fatalf("unattributed = %+v", b.Unattributed)
+	}
+	if got := b.Unattributed[0]; got.Reason != "no_post_image_lines" || got.Status != "deleted" {
+		t.Errorf("deleted entry = %+v", got)
+	}
+	if got := b.Unattributed[1]; got.Reason != "no_post_image_lines" || got.Status != "binary" {
+		t.Errorf("binary entry = %+v", got)
+	}
+	if got := b.Unattributed[2]; got.Reason != "file_renamed" || got.From != "rust/ca/src/old.rs" {
+		t.Errorf("renamed entry = %+v", got)
+	}
 }
 
 func TestAnUnknownLimitKindDecodesAndIsKeptVerbatim(t *testing.T) {
