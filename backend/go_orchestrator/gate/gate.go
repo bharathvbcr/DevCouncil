@@ -268,8 +268,9 @@ func (g *Gate) EvaluateRead(path string, task *dc.Task) (policy.Decision, error)
 // the ladder never looked at. Each target is therefore evaluated as the write
 // it actually is, through exactly the path a WriteFile call faces — but only
 // once the command's own decision has settled, because settling is where a
-// grant and a mode demotion turn a denial into an allow. See EvaluateRedirects
-// for the invariant and for what the earlier ordering let through.
+// grant and a mode demotion turn a denial into an allow. See
+// EvaluateRedirectsOpsInRoot for the invariant and for what the earlier
+// ordering let through.
 func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, error) {
 	mode, modeOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyCommandMode)
 	if err != nil {
@@ -290,6 +291,27 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 		// venv CLI without restoring the launderer.
 		Root: g.Root,
 	}.EvaluateCommand(command, task)
+
+	// settleCmd settles a command decision via the grant ledger and command
+	// mode, recording it once. Attended escalation issues human grants keyed
+	// to the exact raw command line shown to the operator rather than the
+	// redirect-stripped normalized string, so if the normalized target has no
+	// matching grant we also check the ledger against the raw command line.
+	settleCmd := func(d policy.Decision) policy.Decision {
+		if d.Blocked() {
+			if cleared, used := g.Ledger.Apply(d); used {
+				return g.record(cleared)
+			}
+			if command != "" && command != d.Target {
+				raw := d
+				raw.Target = command
+				if cleared, used := g.Ledger.Apply(raw); used {
+					return g.record(cleared)
+				}
+			}
+		}
+		return g.settle(d, mode, modeOrigin, flags.PolicyCommandMode)
+	}
 
 	// A hard denial for what the line does needs nothing further. It is
 	// undemotable and ungrantable by construction, so the command cannot run and
@@ -312,7 +334,7 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 	// they did not: `exec > .env`, `false || echo x > .env` and `(echo x > .env)`
 	// all wrote .env, while the same redirect alone was refused as path.secret.
 	if decision.Blocked() && decision.Severity == policy.Hard && !policy.IsUnreadableRule(decision.Rule) {
-		return g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode), nil
+		return settleCmd(decision), nil
 	}
 
 	refusal, err := EvaluateRedirectsOpsInRoot(command, g.Root, taskIDOf(task), task != nil, func(target string, op dc.Operation) (policy.Decision, error) {
@@ -329,16 +351,11 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 		if err != nil {
 			return policy.Decision{}, err
 		}
-		d := policy.FileGate{
-			Root:       siblingRoot,
-			Subsystems: g.Subsystems,
-			HardRules:  hardRules,
-			Matcher:    g.Matcher,
-		}.EvaluateFileChange(target, nil, op, false)
+		d := EvaluateSiblingHardRules(siblingRoot, target, op, hardRules, g.Subsystems, g.Matcher)
 		if d.Blocked() && d.Severity == policy.Hard {
 			return g.settle(d, fileMode, fileOrigin, flags.PolicyFileMode), nil
 		}
-		return policy.Decision{Action: policy.Allow, Reason: "Sibling worktree write passed hard rules.", Target: target}, nil
+		return d, nil
 	})
 	if err != nil {
 		return policy.Decision{}, err
@@ -377,8 +394,9 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 		// command.not_allowed) is surfaced before the soft file refusal. If
 		// the command decision was allowed, granted, or demoted, return the
 		// soft target refusal so a command grant or demotion never clears a
-		// file-side refusal.
-		settled := g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode)
+		// file-side refusal. settleCmd matches the grant ledger against both
+		// the normalized clause and the raw command line.
+		settled := settleCmd(decision)
 		if settled.Blocked() {
 			return settled, nil
 		}
@@ -395,7 +413,7 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 		!policy.NamesCmdProgram(command) {
 		decision = policy.WithUnreadableOnly(decision)
 	}
-	return g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode), nil
+	return settleCmd(decision), nil
 }
 
 // EvaluateMCP runs the structured MCP policy gate through the same three seams
@@ -422,31 +440,75 @@ func (g *Gate) EvaluateMCP(req policy.MCPRequest, task *dc.Task) (policy.Decisio
 	return g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode), nil
 }
 
-// WriteEvaluator judges one file the command would write — a redirection
-// target or a file a command writes through its arguments — as the write it
-// actually is. Every such file is judged as a write (dc.OpWrite in the gate's
-// own evaluator), including the source mv removes and the file rm deletes; a
-// WriteEvaluator is not told which operation the command performs. A host
-// whose evaluator can tell the two apart takes an OperationEvaluator through
-// EvaluateRedirectsOps and judges removals as dc.OpDelete.
+// EvaluateCapability runs the unified capability policy engine for structured
+// external capability operations (MCP tools, MCP resources, Open Plugins)
+// without shell command-chain parsing.
+//
+// It composes the same three seams as EvaluateWrite and EvaluateCommand:
+// policy ladder, grant ledger, and gate mode posture, recording every verdict
+// in the run report.
+func (g *Gate) EvaluateCapability(req policy.CapabilityRequest, task *dc.Task) (policy.Decision, error) {
+	mode, modeOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyCommandMode)
+	if err != nil {
+		return policy.Decision{}, err
+	}
+	hardRules, _, err := flags.EffectiveHardRules(g.Flags)
+	if err != nil {
+		return policy.Decision{}, err
+	}
+	decision := policy.CapabilityGate{
+		GlobalAllowedCapabilities: g.GlobalAllowedCommands,
+		HardRules:                 hardRules,
+		Matcher:                   g.Matcher,
+	}.EvaluateCapability(req, task)
+	return g.settle(decision, mode, modeOrigin, flags.PolicyCommandMode), nil
+}
+
+// OperationEvaluator judges one file a command would write — a redirection
+// target or a file a command writes through its arguments — as the operation it
+// actually is: dc.OpDelete for a file a command only removes (rm, rmdir,
+// unlink, shred -u, git rm, git clean), dc.OpWrite for everything else.
 //
 // It is injected rather than fixed so the rung below has exactly one
 // implementation across every plane that runs commands: the DevCouncil gate
 // passes its own EvaluateWrite, flags and grant ledger and all, and the serve
-// plane passes the taskless host evaluation it already answers
-// policy.check.file with. What must not vary — which components a command line
-// has, what an unresolvable one means, and that a refused component refuses the
-// command — is decided in one place.
-type WriteEvaluator func(target string) (policy.Decision, error)
-
-// OperationEvaluator is a WriteEvaluator that is told the operation: dc.OpDelete
-// for a file a command only removes (rm, rmdir, unlink, shred -u, git rm,
-// git clean), dc.OpWrite for everything else.
+// plane passes the host evaluation it already answers policy.check.file with.
+// What must not vary — which components a command line has, what an
+// unresolvable one means, and that a refused component refuses the command — is
+// decided in one place.
 type OperationEvaluator func(target string, op dc.Operation) (policy.Decision, error)
 
 // SiblingOperationEvaluator judges one write performed against a registered
 // sibling Git worktree (`git -C <sibling>`) in that sibling's canonical root.
 type SiblingOperationEvaluator func(siblingRoot, target string, op dc.Operation) (policy.Decision, error)
+
+// EvaluateSiblingHardRules judges one write performed against a registered
+// sibling Git worktree (`git -C <sibling>`) using only hard rules in
+// siblingRoot (never caller planned_files or RuleNoTask). Shared by
+// Gate.EvaluateCommand and external command planes (such as Manvi's
+// Server.checkCommand) so both enforce identical hard rules on sibling roots.
+func EvaluateSiblingHardRules(
+	siblingRoot, target string,
+	op dc.Operation,
+	hardRules bool,
+	subsystems policy.SubsystemMap,
+	matcher policy.Matcher,
+) policy.Decision {
+	d := policy.FileGate{
+		Root:       siblingRoot,
+		Subsystems: subsystems,
+		HardRules:  hardRules,
+		Matcher:    matcher,
+	}.EvaluateFileChange(target, nil, op, false)
+	if d.Blocked() && d.Severity == policy.Hard {
+		return d
+	}
+	return policy.Decision{
+		Action: policy.Allow,
+		Reason: "Sibling worktree write passed hard rules.",
+		Target: target,
+	}
+}
 
 // RedirectRefusal is the redirect rung's outcome.
 type RedirectRefusal struct {
@@ -469,31 +531,18 @@ type RedirectRefusal struct {
 	FromTarget bool
 }
 
-// EvaluateRedirects is the harness's one redirect rung — the rung for every
-// file a command line writes, named for the redirections it was first written
-// for.
+// EvaluateRedirectsOpsInRoot is the harness's single redirect rung — the rung
+// for every file a command line writes, with caller working tree attribution
+// and per-operation semantics, routing writes performed via
+// `git -C <registered sibling>` to evalSibling rather than evalWrite.
 //
 // INVARIANT: no command reaches execution with any component left unevaluated.
 // A command line is not one subject but several — the command itself, and every
 // file it would write: each output redirection's target, and each file a
-// command writes through its arguments (sed -i, tee, cp, mv; see
-// policy.RedirectTargets). Allowlist matching deliberately
-// normalises the redirections away so entries stay single-clause, so the string
-// that matched is never the string that runs, and the targets are judged here
-// or by nobody.
-//
-// The invariant is about *ordering* as much as coverage, and that is the half
-// that was missing. This rung must run on every command a caller is about to
-// permit, no matter how the command came to be permitted: cleanly, by a grant
-// that cleared a soft denial, by a gate-mode demotion, or by a posture that
-// demotes soft denials wholesale. Placed behind a test of the policy ladder's
-// own Deny — which is what gate.EvaluateCommand used to do, before it called
-// settle — the rung silently skips exactly the commands that grants and
-// demotions let through. `cat src/calc.go > .env.local` was denied by the
-// allowlist rung, so its target was never looked at; a grant then cleared the
-// allowlist rung and the write went with it, .devcouncil grant ledger included.
-// Callers therefore run this after settling and before returning an allow, and
-// never behind a test of the command decision's own action.
+// command writes through its arguments (sed -i, tee, cp, mv, rm; see
+// policy.RedirectWritesInRoot). Allowlist matching deliberately normalises the
+// redirections away so entries stay single-clause, so the string that matched
+// is never the string that runs, and the targets are judged here or by nobody.
 //
 // A refusal is returned as-is, not folded back through the caller's command-mode
 // demotion: a target that survived the file gate's own mode has been judged as
@@ -508,28 +557,6 @@ type RedirectRefusal struct {
 // scope bound there is no fence, and such a command is left to the rest of the
 // ladder as before. The refusal reuses command.substitution, the rung's word
 // for a write it cannot judge, so no new rule enters the contract.
-//
-// Deprecated: Use EvaluateRedirectsOpsInRoot, which preserves the caller root,
-// file operation (dc.OpDelete vs dc.OpWrite), and sibling worktree evaluation.
-func EvaluateRedirects(command, taskID string, scopeBound bool, evalWrite WriteEvaluator) (RedirectRefusal, error) {
-	return EvaluateRedirectsOps(command, taskID, scopeBound, func(target string, _ dc.Operation) (policy.Decision, error) {
-		return evalWrite(target)
-	})
-}
-
-// EvaluateRedirectsOps is EvaluateRedirects for an evaluator that judges
-// removals as the deletes they are. A file planned for modification is not a
-// file the task may delete, and `rm` of it was judged as a write and allowed.
-//
-// Deprecated: Use EvaluateRedirectsOpsInRoot, which preserves the caller root
-// and sibling worktree evaluation.
-func EvaluateRedirectsOps(command, taskID string, scopeBound bool, evalWrite OperationEvaluator) (RedirectRefusal, error) {
-	return EvaluateRedirectsOpsInRoot(command, "", taskID, scopeBound, evalWrite, nil)
-}
-
-// EvaluateRedirectsOpsInRoot is EvaluateRedirectsOps with caller working tree
-// attribution, routing writes performed via `git -C <registered sibling>` to
-// evalSibling rather than evalWrite.
 func EvaluateRedirectsOpsInRoot(command, root, taskID string, scopeBound bool, evalWrite OperationEvaluator, evalSibling SiblingOperationEvaluator) (RedirectRefusal, error) {
 	set, err := policy.RedirectWritesInRoot(command, root)
 	targets, opaque := set.Targets, set.Opaque
@@ -622,7 +649,21 @@ func EvaluateRedirectsOpsInRoot(command, root, taskID string, scopeBound bool, e
 	}
 	// The first sibling whose command writes files its text does not name.
 	var siblingUnjudged *policy.SiblingWrite
-	if !stopped && evalSibling != nil {
+	if !stopped && len(set.SiblingWrites) > 0 {
+		if evalSibling == nil {
+			return RedirectRefusal{
+				Decision: policy.Decision{
+					Action:   policy.Deny,
+					Rule:     policy.RuleCommandSubstitution,
+					Severity: policy.SeverityOf(policy.RuleCommandSubstitution),
+					Reason: fmt.Sprintf("This command writes to registered sibling worktree %s, "+
+						"but no sibling evaluator was provided to judge it.", set.SiblingWrites[0].Root),
+					Target: command,
+					TaskID: taskID,
+				},
+				Refused: true,
+			}, nil
+		}
 		for _, sib := range set.SiblingWrites {
 			sibRoot := sib.Root
 			stopped, err = judgeSet(sib.Targets, sib.Deletes, func(target string, op dc.Operation) (policy.Decision, error) {
@@ -1023,7 +1064,10 @@ func grantPolicyFrom(reg *flags.Registry) (grants.Policy, error) {
 		return p, err
 	}
 	if allowCommands {
-		p.AgentGrantableExtra = map[policy.RuleID]bool{policy.RuleCommandNotAllowed: true}
+		p.AgentGrantableExtra = map[policy.RuleID]bool{
+			policy.RuleCommandNotAllowed:    true,
+			policy.RuleCapabilityNotAllowed: true,
+		}
 	}
 	return p, nil
 }
