@@ -7,10 +7,20 @@ availability; it does not certify every platform, editor session or release.
 
 ## Current surfaces
 
+<!-- BEGIN GENERATED: project-status-surfaces -->
+| Surface | Live Registry Count / Version | Source of Truth |
+|---|---|---|
+| DevMap CLI subcommands | 62 subcommands | `rust/devmap-cli/src/cli.rs` (`Cli::command()`) |
+| DevMap MCP server | 32 tools (11 core) | `rust/devmap-serve/src/mcp.rs` (`TOOLS`, `CORE_TOOL_NAMES`) |
+| DevMap SQLite store | Schema 39 (reader floor 30), extraction schema 123 | `rust/devmap-store/src/schema.rs` (`CURRENT_SCHEMA_VERSION`) |
+| Go host CLI | 29 subcommands | `backend/go_orchestrator/cmd/devcouncil/main.go` (`commands`) |
+| Go host MCP server | 9 tools | `backend/go_orchestrator/dc/toolspecs.go` (`SharedToolSpecs()`) |
+<!-- END GENERATED: project-status-surfaces -->
+
 | Surface | Implementation | Practical boundary |
 |---|---|---|
-| Code intelligence | Rust `devc-map` (`dc-map` / `devmap`) pipeline, CLI, 21-tool MCP, watcher, `doc-drift`, `lean-tcb`, `cache` (relay pack/unpack/push/pull), `seed --stacked` (`stack_lease.json`), 11-tier resolution ladder (`rung`), Blake3 CAS AST store (`cas`), per-worktree delta overlay (`overlay`), and `devmap-store::csr` zero-copy `mmap` CSR storage | Static evidence (extraction schema 123; source identity folds byte length); store schema 30 (reader floor 30); resolution budgets; damaged store refusal; FIFO-safe matcher config read & Codex plugin preflight; queries can be capped |
-| Go host | `devc` / `devcouncil` / `dev` CLI (`spec`, `workflow`, `search`, `task`, `verify`, `review`, `integrate`, `skills`) and eight-tool task MCP | Task tooling, 7-layer specification lifecycle, resumable DAG workflows, unified search routing, integration, skills and verification; no autonomous model loop |
+| Code intelligence | Rust `devc-map` (`dc-map` / `devmap`) pipeline, CLI, 32-tool MCP, watcher, `doc-drift`, `lean-tcb`, `cache` (relay pack/unpack/push/pull), `seed --stacked` (`stack_lease.json`), 11-tier resolution ladder (`rung`), Blake3 CAS AST store (`cas`), per-worktree delta overlay (`overlay`), and `devmap-store::csr` zero-copy `mmap` CSR storage | Static evidence (extraction schema 123; source identity folds byte length); store schema 39 (reader floor 30); resolution budgets; damaged store refusal; FIFO-safe matcher config read & Codex plugin preflight; queries can be capped |
+| Go host | `devc` / `devcouncil` / `dev` CLI (`spec`, `workflow`, `search`, `task`, `verify`, `review`, `integrate`, `skills`) and nine-tool task MCP | Task tooling, 7-layer specification lifecycle, resumable DAG workflows, unified search routing, integration, skills and verification; no autonomous model loop |
 | Task state | Rust `devc-store` (`dc-store` / `dcstore`) | Cooperating-client leases (schema 11, partial unique index `ux_task_leases_active`), workbench tasks & cross-repo queue/sync/outbox (`workbench_schema` 17), constitution gates (`constitution_gates`), and durable records |
 | Verification | Go task checks, secondary judge model verification (`verify/secondary_model.go`), plus Rust `devc-verify` (`dc-verify` / `dcverify`, `dcjsoncheck`) rigor and `dc-evidence` acceptance evaluator | Deep scans (untracked, submodules), opaque stubs, anti-reward-hacking gates (`runner_hijack`, `lean_tcb`, `unattested_test_run`, `oracle_tampering`), prompt-input write protection, CDATA prompt-injection sanitization, no diff/panic secret echo |
 | Search | Go `devcouncil search` router + Rust `devc-grep` (`dc-grep` / `dcgrep`) & `devc-map` (`devmap`) | Unified routing across symbol/structural (`devmap`) and literal/regex (`dcgrep`); ignore-aware search and optional trigram index; decoupled ceilings, 64 MiB lexical bound, completeness contract |
@@ -38,7 +48,7 @@ Old Python 0.4.x release notes belong to a different runtime lineage.
 | Wiki / OKF / dashboard / corpus commands | Retired; managed guides and code navigation cover related needs, not full feature parity |
 | Provider routing, advisor setup, debate roles | Configure in the consuming harness |
 | DevCouncil lifecycle write/stop hooks | Retired no-op compatibility and cleanup controls |
-| Old MCP file-write, shell, scope-update and rollback tools | Absent from the eight-tool Go host |
+| Old MCP file-write, shell, scope-update and rollback tools | Absent from the nine-tool Go host |
 | Python SCA and GitHub Checks writers (`GAP-P7-SCA-LOST`, `GAP-P7-GITHUB-LOST`) | DevCouncil builds neither in Go. Waylode Insights Health (formerly GitPulse Insights, `src-tauri/src/analyzer/deps.rs`) runs local dependency audits on open, and Waylode (`src-tauri/src/workbench/verify_status.rs`, `src/lib/components/TaskVerification.svelte`) posts Manvi's task verdict as the `devcouncil/verify` commit status and optional PR comment via `gh api` (opt-in per repository, desktop action only; no Checks API run without a GitHub App) |
 
 ## Evidence and open work

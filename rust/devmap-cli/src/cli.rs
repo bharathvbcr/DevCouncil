@@ -1649,4 +1649,31 @@ mod tests {
             _ => panic!("expected Commands::Neighbors"),
         }
     }
+
+    #[test]
+    fn generated_cli_reference_covers_every_clap_subcommand() {
+        use clap::CommandFactory;
+        let doc_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli-reference.md");
+        let doc = std::fs::read_to_string(&doc_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", doc_path.display()));
+        let cmd = Cli::command();
+        let mut count = 0usize;
+        for sub in cmd.get_subcommands() {
+            let name = sub.get_name();
+            if name == "help" {
+                continue;
+            }
+            count += 1;
+            let needle = format!("`devmap {name}`");
+            assert!(
+                doc.contains(&needle),
+                "docs/cli-reference.md missing live clap subcommand {needle} (run `npm run gen:docs`)"
+            );
+        }
+        assert!(
+            count >= 62,
+            "expected at least 62 devmap subcommands, got {count}"
+        );
+    }
 }

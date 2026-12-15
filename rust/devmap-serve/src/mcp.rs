@@ -1504,7 +1504,7 @@ one of the codes it defines"
 pub fn tool_for_command(tag: &str) -> Option<&'static str> {
     TOOLS
         .iter()
-        .find_map(|(name, command)| (*command == tag).then_some(*name))
+        .find_map(|def| (def.ipc_cmd == tag).then_some(def.name))
 }
 
 /// The `devmap` CLI command corresponding to a declared MCP tool name.
@@ -1516,46 +1516,244 @@ fn cli_command_for_tool(name: &str) -> Option<String> {
     manifest_tool(name).map(|entry| entry.cli.clone())
 }
 
-/// The declared tool surface, as `(mcp tool name, ipc cmd tag)`.
+/// Logical grouping of a [`ToolDef`] in the connect-time prompt assembled by
+/// [`instructions_all`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolCategory {
+    /// Index readiness check referenced in the closing fallback instruction.
+    Status,
+    Navigation,
+    Impact,
+    DiffAudit,
+    Routes,
+    Workspace,
+}
+
+impl ToolCategory {
+    const PROMPT_ORDER: &'static [(Self, &'static str)] = &[
+        (Self::Navigation, "Navigation"),
+        (Self::Impact, "Impact"),
+        (Self::DiffAudit, "Diff/audit"),
+        (Self::Routes, "Routes"),
+        (Self::Workspace, "Workspace"),
+    ];
+}
+
+/// One declared DevMap MCP tool entry.
 ///
-/// A single array so the two lists cannot fall out of step: `tool_specs` builds
-/// its entries from it and `to_ipc_command` resolves through it, so a tool that
-/// is declared is by construction a tool that can be called. Ordered, not a
+/// Carries the MCP wire name, the socket IPC command tag, and the compact
+/// connect-time prompt metadata (`category`, `blurb`) so `tools/list`,
+/// `to_ipc_command`, `INSTRUCTIONS_ALL`, `INSTRUCTIONS_CORE`, and generated
+/// reference docs all derive from one authoritative table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ToolDef {
+    name: &'static str,
+    ipc_cmd: &'static str,
+    category: ToolCategory,
+    blurb: &'static str,
+}
+
+/// The declared tool surface, in published order.
+///
+/// A single array so the wire catalog, IPC dispatch, and connect-time prompt
+/// cannot fall out of step: `tool_specs` builds its entries from it,
+/// `to_ipc_command` resolves through it, and `instructions_for` assembles
+/// `INSTRUCTIONS_ALL` / `INSTRUCTIONS_CORE` directly from it. Ordered, not a
 /// hash map — `tools/list` output is a wire artifact and R4 forbids hash
 /// iteration reaching one.
-const TOOLS: &[(&str, &str)] = &[
-    ("devmap_status", "status"),
-    ("devmap_search", "search"),
-    ("devmap_ask", "ask"),
-    ("devmap_ask_evidence", "ask_evidence"),
-    ("devmap_dependencies", "deps"),
-    ("devmap_impact", "impact"),
-    ("devmap_trace", "trace"),
-    ("devmap_neighbors", "neighbors"),
-    ("devmap_dead_symbols", "dead"),
-    ("devmap_skeleton", "skeleton"),
-    ("devmap_clones", "clones"),
-    ("devmap_bloat", "bloat"),
-    ("devmap_intel", "intel"),
-    ("devmap_diagnostics", "diagnostics"),
-    ("devmap_preview", "preview"),
-    ("devmap_explore", "explore"),
-    ("devmap_literals", "literals"),
-    ("devmap_doc_drift", "doc_drift"),
-    ("devmap_arch_check", "arch_check"),
-    ("devmap_affected_tests", "affected"),
-    ("devmap_suspects", "suspects"),
-    ("devmap_blast", "blast"),
-    ("devmap_routes", "routes"),
-    ("devmap_api_impact", "api_impact"),
-    ("devmap_cypher", "cypher"),
-    ("devmap_workspace_search", "workspace_search"),
-    ("devmap_workspace_links", "workspace_links"),
-    ("devmap_federate_impact", "federate_impact"),
-    ("devmap_architecture", "architecture"),
-    ("devmap_semantic_conflicts", "semantic_conflicts"),
-    ("devmap_workspace_clones", "workspace_clones"),
-    ("devmap_workspace_dead", "workspace_dead"),
+const TOOLS: &[ToolDef] = &[
+    ToolDef {
+        name: "devmap_status",
+        ipc_cmd: "status",
+        category: ToolCategory::Status,
+        blurb: "",
+    },
+    ToolDef {
+        name: "devmap_search",
+        ipc_cmd: "search",
+        category: ToolCategory::Navigation,
+        blurb: "name",
+    },
+    ToolDef {
+        name: "devmap_ask",
+        ipc_cmd: "ask",
+        category: ToolCategory::Navigation,
+        blurb: "behavior hits",
+    },
+    ToolDef {
+        name: "devmap_ask_evidence",
+        ipc_cmd: "ask_evidence",
+        category: ToolCategory::Navigation,
+        blurb: "hits+source+tests",
+    },
+    ToolDef {
+        name: "devmap_dependencies",
+        ipc_cmd: "deps",
+        category: ToolCategory::Navigation,
+        blurb: "outbound",
+    },
+    ToolDef {
+        name: "devmap_impact",
+        ipc_cmd: "impact",
+        category: ToolCategory::Impact,
+        blurb: "callers",
+    },
+    ToolDef {
+        name: "devmap_trace",
+        ipc_cmd: "trace",
+        category: ToolCategory::Navigation,
+        blurb: "call paths",
+    },
+    ToolDef {
+        name: "devmap_neighbors",
+        ipc_cmd: "neighbors",
+        category: ToolCategory::Impact,
+        blurb: "batch callers+callees",
+    },
+    ToolDef {
+        name: "devmap_dead_symbols",
+        ipc_cmd: "dead",
+        category: ToolCategory::DiffAudit,
+        blurb: "unused code",
+    },
+    ToolDef {
+        name: "devmap_skeleton",
+        ipc_cmd: "skeleton",
+        category: ToolCategory::Navigation,
+        blurb: "outline",
+    },
+    ToolDef {
+        name: "devmap_clones",
+        ipc_cmd: "clones",
+        category: ToolCategory::DiffAudit,
+        blurb: "duplicate bodies",
+    },
+    ToolDef {
+        name: "devmap_bloat",
+        ipc_cmd: "bloat",
+        category: ToolCategory::DiffAudit,
+        blurb: "",
+    },
+    ToolDef {
+        name: "devmap_intel",
+        ipc_cmd: "intel",
+        category: ToolCategory::DiffAudit,
+        blurb: "",
+    },
+    ToolDef {
+        name: "devmap_diagnostics",
+        ipc_cmd: "diagnostics",
+        category: ToolCategory::DiffAudit,
+        blurb: "graph health",
+    },
+    ToolDef {
+        name: "devmap_preview",
+        ipc_cmd: "preview",
+        category: ToolCategory::Impact,
+        blurb: "unsaved edit",
+    },
+    ToolDef {
+        name: "devmap_explore",
+        ipc_cmd: "explore",
+        category: ToolCategory::Navigation,
+        blurb: "neighborhood",
+    },
+    ToolDef {
+        name: "devmap_literals",
+        ipc_cmd: "literals",
+        category: ToolCategory::Navigation,
+        blurb: "strings",
+    },
+    ToolDef {
+        name: "devmap_doc_drift",
+        ipc_cmd: "doc_drift",
+        category: ToolCategory::DiffAudit,
+        blurb: "",
+    },
+    ToolDef {
+        name: "devmap_arch_check",
+        ipc_cmd: "arch_check",
+        category: ToolCategory::DiffAudit,
+        blurb: "arch rules",
+    },
+    ToolDef {
+        name: "devmap_affected_tests",
+        ipc_cmd: "affected",
+        category: ToolCategory::Impact,
+        blurb: "tests",
+    },
+    ToolDef {
+        name: "devmap_suspects",
+        ipc_cmd: "suspects",
+        category: ToolCategory::DiffAudit,
+        blurb: "regression commits",
+    },
+    ToolDef {
+        name: "devmap_blast",
+        ipc_cmd: "blast",
+        category: ToolCategory::DiffAudit,
+        blurb: "diff/line impact",
+    },
+    ToolDef {
+        name: "devmap_routes",
+        ipc_cmd: "routes",
+        category: ToolCategory::Routes,
+        blurb: "",
+    },
+    ToolDef {
+        name: "devmap_api_impact",
+        ipc_cmd: "api_impact",
+        category: ToolCategory::Routes,
+        blurb: "",
+    },
+    ToolDef {
+        name: "devmap_cypher",
+        ipc_cmd: "cypher",
+        category: ToolCategory::DiffAudit,
+        blurb: "",
+    },
+    ToolDef {
+        name: "devmap_workspace_search",
+        ipc_cmd: "workspace_search",
+        category: ToolCategory::Workspace,
+        blurb: "",
+    },
+    ToolDef {
+        name: "devmap_workspace_links",
+        ipc_cmd: "workspace_links",
+        category: ToolCategory::Workspace,
+        blurb: "",
+    },
+    ToolDef {
+        name: "devmap_federate_impact",
+        ipc_cmd: "federate_impact",
+        category: ToolCategory::Workspace,
+        blurb: "",
+    },
+    ToolDef {
+        name: "devmap_architecture",
+        ipc_cmd: "architecture",
+        category: ToolCategory::Navigation,
+        blurb: "layers, subsystems",
+    },
+    ToolDef {
+        name: "devmap_semantic_conflicts",
+        ipc_cmd: "semantic_conflicts",
+        category: ToolCategory::DiffAudit,
+        blurb: "branch/worktree overlap",
+    },
+    ToolDef {
+        name: "devmap_workspace_clones",
+        ipc_cmd: "workspace_clones",
+        category: ToolCategory::Workspace,
+        blurb: "",
+    },
+    ToolDef {
+        name: "devmap_workspace_dead",
+        ipc_cmd: "workspace_dead",
+        category: ToolCategory::Workspace,
+        blurb: "",
+    },
 ];
 
 /// The declared tool names, in published order.
@@ -1568,7 +1766,7 @@ pub const TOOL_NAMES: &[&str] = &{
     let mut names = [""; TOOLS.len()];
     let mut index = 0;
     while index < TOOLS.len() {
-        names[index] = TOOLS[index].0;
+        names[index] = TOOLS[index].name;
         index += 1;
     }
     names
@@ -3575,13 +3773,13 @@ fn with_repository_output(schema: Value) -> Value {
 /// Why `value` does not satisfy the `outputSchema` `tool` published, if it does
 /// not.
 pub fn structured_content_violation(tool: &str, value: &Value) -> Option<String> {
-    let Some((_, cmd)) = TOOLS.iter().find(|(name, _)| *name == tool) else {
+    let Some(def) = TOOLS.iter().find(|t| t.name == tool) else {
         return Some(format!(
             "'{tool}' is not a tool this server declares, so there is no outputSchema to check \
 this against; a result cannot be reported as conforming to a schema that does not exist"
         ));
     };
-    let schema = describe_output(cmd);
+    let schema = describe_output(def.ipc_cmd);
     devmap_query::contract::validate_output_against_schema(tool, &schema, value)
 }
 
@@ -3598,10 +3796,10 @@ pub fn tool_specs() -> Vec<Value> {
 pub fn mcp_contract_json() -> Value {
     let tools: Vec<Value> = TOOLS
         .iter()
-        .map(|(name, cmd)| {
-            let (_description, schema) = describe(cmd);
+        .map(|def| {
+            let (_description, schema) = describe(def.ipc_cmd);
             json!({
-                "name": name,
+                "name": def.name,
                 "inputSchema": schema,
             })
         })
@@ -3683,11 +3881,11 @@ pub fn mcp_contract_json() -> Value {
 pub fn tool_specs_in(tool_set: ToolSet) -> Vec<Value> {
     TOOLS
         .iter()
-        .filter(|(name, _)| tool_set.serves(name))
-        .map(|(name, cmd)| {
-            let (description, schema) = describe(cmd);
+        .filter(|def| tool_set.serves(def.name))
+        .map(|def| {
+            let (description, schema) = describe(def.ipc_cmd);
             json!({
-                "name": name,
+                "name": def.name,
                 "description": with_repo_path_guidance(description),
                 "inputSchema": schema,
                 // Declared because this server emits `structuredContent` on
@@ -3696,7 +3894,7 @@ pub fn tool_specs_in(tool_set: ToolSet) -> Vec<Value> {
                 // obligation this creates — "Servers MUST provide structured
                 // results that conform to this schema" — is enforced in
                 // `tool_success` rather than trusted.
-                "outputSchema": describe_output(cmd),
+                "outputSchema": describe_output(def.ipc_cmd),
                 "annotations": {
                     // Every tool here reads the index and returns an answer.
                     // `preview` takes file content as an argument but writes
@@ -3735,8 +3933,8 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
     // the list can.
     let cmd = TOOLS
         .iter()
-        .find(|(tool, _)| *tool == name)
-        .map(|(_, cmd)| *cmd)
+        .find(|def| def.name == name)
+        .map(|def| def.ipc_cmd)
         .ok_or_else(|| RpcError::new(codes::INVALID_PARAMS, format!("unknown tool '{name}'")))?;
 
     // `arguments` absent and `arguments: {}` are the same request: the tools
@@ -3904,10 +4102,10 @@ fn take_repo_scope_args(object: &mut Map<String, Value>) -> Result<Option<String
 /// and the disagreement would be silent in the direction that matters: a
 /// property declared but not accepted, or accepted but not declared.
 fn schema_properties(tool: &str) -> Vec<String> {
-    let Some((_, cmd)) = TOOLS.iter().find(|(name, _)| *name == tool) else {
+    let Some(def) = TOOLS.iter().find(|t| t.name == tool) else {
         return Vec::new();
     };
-    let (_, schema) = describe(cmd);
+    let (_, schema) = describe(def.ipc_cmd);
     schema
         .get("properties")
         .and_then(Value::as_object)
@@ -4164,44 +4362,78 @@ fn discover_result(tool_set: ToolSet) -> Value {
     })
 }
 
-/// Guidance handed to the model on connect. One copy per [`ToolSet`], used by
-/// both eras (`initialize` and `server/discover`).
-///
-/// Kept compact (under 250 tokens for the full 24-tool set) because hosts
-/// inject `instructions` into every session prompt whether or not a tool is
-/// called.
-const INSTRUCTIONS_ALL: &str = "DevMap queries a local code index. Pass absolute repo_path on \
-every call and check repository.root (Cursor shares one process across tabs).\n\
-Tools:\n\
-- Navigation: devmap_search (name), devmap_literals (strings), devmap_skeleton (outline), \
-devmap_ask (behavior hits) vs devmap_ask_evidence (hits+source+tests), devmap_explore \
-(neighborhood), devmap_dependencies (outbound), devmap_trace (call paths), \
-devmap_architecture (layers, subsystems).\n\
-- Impact: devmap_impact (callers), devmap_neighbors (batch callers+callees), \
-devmap_affected_tests (tests), devmap_preview (unsaved edit).\n\
-- Diff/audit: devmap_blast (diff/line impact), devmap_suspects (regression commits), \
-devmap_dead_symbols, devmap_clones, devmap_diagnostics, devmap_bloat, devmap_intel, \
-devmap_semantic_conflicts (branch/worktree overlap), devmap_doc_drift, devmap_cypher.\n\
-- Routes: devmap_routes, devmap_api_impact.\n\
-- Workspace: devmap_workspace_search, devmap_workspace_links, devmap_federate_impact.\n\
-Check truncated and walk_incomplete before reading empty results as absence; if empty or \
-missing, inspect devmap_status and read source files directly.";
+fn format_prompt_tool(def: &ToolDef) -> String {
+    if def.blurb.is_empty() {
+        def.name.to_string()
+    } else {
+        format!("{} ({})", def.name, def.blurb)
+    }
+}
 
-/// Shorter connect-time guidance for `DEVMAP_MCP_TOOLS=core`.
-const INSTRUCTIONS_CORE: &str = "DevMap answers code-structure questions from a local index. Pass \
+/// Guidance handed to the model on connect. Assembled programmatically from
+/// [`TOOLS`] so every served tool appears automatically without manual lists,
+/// and bounded by a unit-tested token budget because hosts inject
+/// `instructions` into every session prompt whether or not a tool is called.
+fn instructions_all() -> &'static str {
+    static INSTRUCTIONS_ALL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTRUCTIONS_ALL
+        .get_or_init(|| {
+            let mut out = String::from(
+                "DevMap queries a local code index. Pass absolute repo_path on \
+every call and check repository.root (Cursor shares one process across tabs).\n\
+Tools:\n",
+            );
+            for (category, label) in ToolCategory::PROMPT_ORDER {
+                let items: Vec<String> = TOOLS
+                    .iter()
+                    .filter(|t| t.category == *category)
+                    .map(format_prompt_tool)
+                    .collect();
+                if !items.is_empty() {
+                    out.push_str("- ");
+                    out.push_str(label);
+                    out.push_str(": ");
+                    out.push_str(&items.join(", "));
+                    out.push_str(".\n");
+                }
+            }
+            out.push_str(
+                "Check truncated and walk_incomplete before reading empty results as absence; \
+if empty or missing, inspect devmap_status and read source files directly.",
+            );
+            out
+        })
+        .as_str()
+}
+
+/// Shorter connect-time guidance for `DEVMAP_MCP_TOOLS=core`, assembled
+/// programmatically from [`TOOLS`] filtered by [`CORE_TOOL_NAMES`].
+fn instructions_core() -> &'static str {
+    static INSTRUCTIONS_CORE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTRUCTIONS_CORE
+        .get_or_init(|| {
+            let items: Vec<String> = TOOLS
+                .iter()
+                .filter(|t| t.category != ToolCategory::Status && ToolSet::Core.serves(t.name))
+                .map(format_prompt_tool)
+                .collect();
+            format!(
+                "DevMap answers code-structure questions from a local index. Pass \
 absolute repo_path on every call and verify repository.root (Cursor shares one process across \
 tabs).\n\
-Core tools: devmap_search (name), devmap_ask_evidence (behavior+source+tests), devmap_explore \
-(symbol+neighborhood), devmap_impact (callers), devmap_trace (call paths), devmap_affected_tests \
-(tests), devmap_architecture (layers, subsystems), devmap_dead_symbols (unused code), \
-devmap_clones (duplicate bodies), devmap_diagnostics (dead code, clones, graph health).\n\
+Core tools: {}.\n\
 Check truncated and walk_incomplete before treating empty results as absence; if answers are \
-empty or missing, inspect devmap_status and read source files directly.";
+empty or missing, inspect devmap_status and read source files directly.",
+                items.join(", ")
+            )
+        })
+        .as_str()
+}
 
 fn instructions_for(tool_set: ToolSet) -> &'static str {
     match tool_set {
-        ToolSet::All => INSTRUCTIONS_ALL,
-        ToolSet::Core => INSTRUCTIONS_CORE,
+        ToolSet::All => instructions_all(),
+        ToolSet::Core => instructions_core(),
     }
 }
 
@@ -7928,7 +8160,7 @@ mod cache_open_stat_and_poison_tests {
     async fn devmap_architecture_is_core_tool_and_returns_budgeted_architecture() {
         assert!(super::TOOLS
             .iter()
-            .any(|(name, _)| *name == "devmap_architecture"));
+            .any(|def| def.name == "devmap_architecture"));
         assert!(super::CORE_TOOL_NAMES.contains(&"devmap_architecture"));
 
         let root = std::env::temp_dir().join(format!(
@@ -8248,8 +8480,12 @@ pub fn entry() -> i32 {
             .iter()
             .map(|t| (t.name.as_str(), t.ipc_cmd.as_str()))
             .collect();
+        let actual_pairs: Vec<(&str, &str)> = super::TOOLS
+            .iter()
+            .map(|def| (def.name, def.ipc_cmd))
+            .collect();
         assert_eq!(
-            super::TOOLS,
+            actual_pairs.as_slice(),
             manifest_pairs.as_slice(),
             "devmap-serve TOOLS must match protocols/devmap/tools.v1.json"
         );
@@ -8387,6 +8623,60 @@ pub fn entry() -> i32 {
         assert!(
             budget_desc.contains("per target") || budget_desc.contains("each target"),
             "devmap_neighbors budget must document per-target per-direction spend: {budget_desc}"
+        );
+    }
+
+    #[test]
+    fn instructions_cover_all_tools_and_respect_token_budget() {
+        let all = super::instructions_for(super::ToolSet::All);
+        let core = super::instructions_for(super::ToolSet::Core);
+
+        // Every served tool in TOOLS must appear in INSTRUCTIONS_ALL.
+        for name in super::TOOL_NAMES {
+            assert!(
+                all.contains(name),
+                "INSTRUCTIONS_ALL must include served tool '{name}':\n{all}"
+            );
+        }
+        for previously_omitted in [
+            "devmap_arch_check",
+            "devmap_workspace_clones",
+            "devmap_workspace_dead",
+        ] {
+            assert!(
+                all.contains(previously_omitted),
+                "INSTRUCTIONS_ALL must include '{previously_omitted}'"
+            );
+        }
+
+        // Every core tool in CORE_TOOL_NAMES must appear in INSTRUCTIONS_CORE.
+        for name in super::CORE_TOOL_NAMES {
+            assert!(
+                core.contains(name),
+                "INSTRUCTIONS_CORE must include core tool '{name}':\n{core}"
+            );
+        }
+
+        // Enforce a strict connect-time prompt budget so tool additions cannot
+        // silently bloat every session prompt.
+        const MAX_ALL_BYTES: usize = 1400;
+        const MAX_ALL_EST_TOKENS: usize = 350;
+        const MAX_CORE_BYTES: usize = 750;
+
+        let est_all_tokens = all.len().div_ceil(4);
+        assert!(
+            all.len() <= MAX_ALL_BYTES,
+            "INSTRUCTIONS_ALL exceeded byte budget: {} > {MAX_ALL_BYTES}\n{all}",
+            all.len()
+        );
+        assert!(
+            est_all_tokens <= MAX_ALL_EST_TOKENS,
+            "INSTRUCTIONS_ALL exceeded estimated token budget: {est_all_tokens} > {MAX_ALL_EST_TOKENS}\n{all}"
+        );
+        assert!(
+            core.len() <= MAX_CORE_BYTES,
+            "INSTRUCTIONS_CORE exceeded byte budget: {} > {MAX_CORE_BYTES}\n{core}",
+            core.len()
         );
     }
 }
