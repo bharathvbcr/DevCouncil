@@ -341,18 +341,28 @@ const maxHarnessDepth = 4
 // escape and an unquoted Windows path (`C:\bin\devcouncil.exe`) would lose
 // the separators that make it a path to the host.
 func harnessOnlyViolation(clause string) string {
-	if reason := harnessOnlyIn(clause, 0); reason != "" {
+	return harnessOnlyViolationOf(newClauseSegments(clause))
+}
+
+// harnessOnlyViolationOf is harnessOnlyViolation over a clause whose words
+// another rule may already have read (clauseSegments).
+func harnessOnlyViolationOf(c *clauseSegments) string {
+	if reason := harnessOnlyInSegments(c.words(), 0); reason != "" {
 		return reason
 	}
-	if strings.Contains(clause, `\`) {
-		return harnessOnlyIn(strings.ReplaceAll(clause, `\`, "/"), 0)
+	if c.hasBackslash() {
+		return harnessOnlyInSegments(c.slashedWords(), 0)
 	}
 	return ""
 }
 
 func harnessOnlyIn(text string, depth int) string {
-	for _, segment := range commandSegmentReadings(text) {
-		if reason := harnessOnlyInCommand(shellWords(segment), depth); reason != "" {
+	return harnessOnlyInSegments(commandSegmentWords(text), depth)
+}
+
+func harnessOnlyInSegments(segments [][]shellWord, depth int) string {
+	for _, words := range segments {
+		if reason := harnessOnlyInCommand(words, depth); reason != "" {
 			return reason
 		}
 	}

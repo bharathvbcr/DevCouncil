@@ -434,6 +434,49 @@ func commandSegmentReadings(text string) []string {
 	return out
 }
 
+// commandSegmentWords is commandSegmentReadings(text) with each reading split
+// into words (shellWords).
+func commandSegmentWords(text string) [][]shellWord {
+	readings := commandSegmentReadings(text)
+	out := make([][]shellWord, len(readings))
+	for i, reading := range readings {
+		out[i] = shellWords(reading)
+	}
+	return out
+}
+
+// clauseSegments holds the words of one clause's commandSegmentReadings, and
+// of the clause with every backslash read as a path separator, for the
+// harness-only and remote pull-request rules: both read exactly those words of
+// the same clause, so each is split once, when first asked for. The words are
+// shared and only read, never modified.
+type clauseSegments struct {
+	clause         string
+	plain, slashed [][]shellWord
+	havePlain      bool
+	haveSlashed    bool
+}
+
+func newClauseSegments(clause string) *clauseSegments {
+	return &clauseSegments{clause: clause}
+}
+
+func (c *clauseSegments) hasBackslash() bool { return strings.Contains(c.clause, `\`) }
+
+func (c *clauseSegments) words() [][]shellWord {
+	if !c.havePlain {
+		c.plain, c.havePlain = commandSegmentWords(c.clause), true
+	}
+	return c.plain
+}
+
+func (c *clauseSegments) slashedWords() [][]shellWord {
+	if !c.haveSlashed {
+		c.slashed, c.haveSlashed = commandSegmentWords(strings.ReplaceAll(c.clause, `\`, "/")), true
+	}
+	return c.slashed
+}
+
 // wholeLineRefusal reads a line SplitCommandChain cut into several clauses
 // once more as one line, with the rules that find a guarded command by
 // position: git safety's refusals, the harness-only rule and the remote
@@ -447,13 +490,15 @@ func (g CommandGate) wholeLineRefusal(command, taskID string) (Decision, bool) {
 		return Decision{}, false
 	}
 	line := collapseSpaces(command)
-	if d, fired := gitSafety(line, taskID); fired && d.Action == Deny {
+	// The three rules read the segment words of the line once between them.
+	clause := newClauseSegments(command)
+	if d, fired := gitSafetyAt(line, taskID, 0, clause); fired && d.Action == Deny {
 		return g.noteHardRules(d), true
 	}
-	if reason := harnessOnlyViolation(command); reason != "" {
+	if reason := harnessOnlyViolationOf(clause); reason != "" {
 		return g.noteHardRules(deny(RuleCommandHarnessOnly, reason, line, taskID)), true
 	}
-	if reason := remotePrMutationViolation(command); reason != "" {
+	if reason := remotePrMutationViolation(clause); reason != "" {
 		return g.noteHardRules(deny(RuleCommandRemotePrMutation, reason, line, taskID)), true
 	}
 	return Decision{}, false

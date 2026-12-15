@@ -336,13 +336,16 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 		}
 		// A write of evidence about the agent's own work. See
 		// RuleCommandHarnessOnly.
-		if reason := harnessOnlyViolation(command); reason != "" {
+		// It and the remote PR rule below read the same words of the clause,
+		// which are split once.
+		clause := newClauseSegments(command)
+		if reason := harnessOnlyViolationOf(clause); reason != "" {
 			return g.noteHardRules(deny(RuleCommandHarnessOnly, reason, normalized, taskID))
 		}
 		// Remote PR mutations (gh pr merge/close/reopen, mutating gh api PR
 		// calls) require a verified single-use signed approval ticket. See
 		// RuleCommandRemotePrMutation.
-		if reason := remotePrMutationViolation(command); reason != "" {
+		if reason := remotePrMutationViolation(clause); reason != "" {
 			return g.noteHardRules(deny(RuleCommandRemotePrMutation, reason, normalized, taskID))
 		}
 	}
@@ -961,7 +964,7 @@ func GitSafety(command string) Decision {
 // false positive on a command that merely prints forbidden text, which is the
 // safe direction for this rung.
 func gitSafety(normalized, taskID string) (Decision, bool) {
-	return gitSafetyAt(normalized, taskID, 0)
+	return gitSafetyAt(normalized, taskID, 0, nil)
 }
 
 // gitSafetyAt is gitSafety for a line nested depth command strings deep. A
@@ -971,11 +974,21 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 // position in a command, and inside the quotes of the outer line it is not in
 // one, so `sh -c 'git 2>&1 push'` and `sh -c 'git $(echo push)'` were read as
 // an `sh` command with one quoted argument.
-func gitSafetyAt(normalized, taskID string, depth int) (Decision, bool) {
+//
+// clause, when it is not nil and holds exactly this line, supplies the line's
+// segment words already split for the harness-only and remote pull-request
+// rules, which are the words shellCommandStrings reads.
+func gitSafetyAt(normalized, taskID string, depth int, clause *clauseSegments) (Decision, bool) {
 	if d, fired := gitSafetyLine(normalized, taskID); fired {
 		return d, true
 	}
-	for _, body := range shellCommandStrings(normalized) {
+	var bodies []string
+	if clause != nil && clause.clause == normalized {
+		bodies = shellCommandStringsIn(clause.words())
+	} else {
+		bodies = shellCommandStrings(normalized)
+	}
+	for _, body := range bodies {
 		if depth >= maxHarnessDepth {
 			if strings.Contains(strings.ToLower(body), "git") {
 				return deny(RuleCommandRemotePush,
@@ -984,7 +997,7 @@ func gitSafetyAt(normalized, taskID string, depth int) (Decision, bool) {
 			}
 			continue
 		}
-		if d, fired := gitSafetyAt(collapseSpaces(body), taskID, depth+1); fired {
+		if d, fired := gitSafetyAt(collapseSpaces(body), taskID, depth+1, nil); fired {
 			return d, true
 		}
 	}
@@ -998,10 +1011,15 @@ func gitSafetyAt(normalized, taskID string, depth int) (Decision, bool) {
 // (`sh`, `bash`, `sudo`, `env`, …), after a code flag (`-c`, `-lc`, `-xc`), or
 // after an expanded command word.
 func shellCommandStrings(text string) []string {
+	return shellCommandStringsIn(commandSegmentWords(text))
+}
+
+// shellCommandStringsIn is shellCommandStrings over the words of a line's
+// segment readings (commandSegmentWords).
+func shellCommandStringsIn(segments [][]shellWord) []string {
 	var out []string
 	seen := map[string]bool{}
-	for _, segment := range commandSegmentReadings(text) {
-		words := shellWords(segment)
+	for _, words := range segments {
 		runner := false
 		for i, word := range words {
 			if i > 0 && (words[0].expands || codeFlag(words[i-1].text)) {
@@ -1081,18 +1099,20 @@ func gitSafetyLine(normalized, taskID string) (Decision, bool) {
 	// from the raw line. They read each word through shellWords, which already
 	// removes its quotes, so they are not asked of the dequoted readings: those
 	// split a quoted message (`git commit -m 'fix -n'`) into words git never
-	// sees. Each reading can only add a refusal.
+	// sees. Each reading can only add a refusal. A reading is split into
+	// words once and the four readings below share them.
 	for _, variant := range readings {
-		if gitCommitShortNoVerify(variant) {
+		words := shellWords(variant)
+		if gitCommitShortNoVerify(words) {
 			return deny(RuleCommandBypassFlag, "Skipping verification hooks (`git commit -n`) is not allowed.", normalized, taskID), true
 		}
-		if gitConfigWrite(variant) {
+		if gitConfigWrite(words) {
 			return deny(RuleCommandBypassFlag, "Modifying git configuration (`git config`) is not allowed.", normalized, taskID), true
 		}
-		if envClearsGitHooks(variant) {
+		if envClearsGitHooks(words) {
 			return deny(RuleCommandBypassFlag, "Clearing the environment before running git (`env -i`) bypasses managed hooks and is not allowed.", normalized, taskID), true
 		}
-		if sub, blocked := gitPlumbingBypass(variant); blocked {
+		if sub, blocked := gitPlumbingBypass(words); blocked {
 			return deny(RuleCommandBypassFlag, fmt.Sprintf("Raw git plumbing (`git %s`) bypasses verification hooks and is not allowed.", sub), normalized, taskID), true
 		}
 	}
@@ -1533,10 +1553,10 @@ func scanExpansionSpan(runes []rune, start, depth int) (int, bool) {
 	return 0, false
 }
 
-// eachGitInvocation finds each git invocation in command and calls fn with the
-// lowercased subcommand name and the arguments following it.
-func eachGitInvocation(command string, fn func(sub string, args []shellWord) bool) bool {
-	words := shellWords(command)
+// eachGitInvocation finds each git invocation in a command's words
+// (shellWords) and calls fn with the lowercased subcommand name and the
+// arguments following it.
+func eachGitInvocation(words []shellWord, fn func(sub string, args []shellWord) bool) bool {
 	for i := 0; i < len(words); i++ {
 		if !isGitWord(words[i].text) {
 			continue
@@ -1555,18 +1575,21 @@ func eachGitInvocation(command string, fn func(sub string, args []shellWord) boo
 	return false
 }
 
+// gitCommitOptionsWithValue are the git commit long options that take their
+// value as the next word.
+var gitCommitOptionsWithValue = map[string]bool{
+	"--message": true, "--file": true, "--reuse-message": true, "--reedit-message": true,
+	"--author": true, "--date": true, "--cleanup": true, "--fixup": true, "--squash": true,
+	"--untracked-files": true, "--pathspec-from-file": true, "--trailer": true,
+	"--template": true, "--gpg-sign": true,
+}
+
 // gitCommitShortNoVerify reports whether a `git commit` invocation carries `-n`
 // (short form of `--no-verify`), standalone or clustered with other short flags
 // (e.g. `-anm`), without false-positiving on `-m` message text or non-commit
 // subcommands like `git log -n 5`.
-func gitCommitShortNoVerify(command string) bool {
-	commitOptionsWithValue := map[string]bool{
-		"--message": true, "--file": true, "--reuse-message": true, "--reedit-message": true,
-		"--author": true, "--date": true, "--cleanup": true, "--fixup": true, "--squash": true,
-		"--untracked-files": true, "--pathspec-from-file": true, "--trailer": true,
-		"--template": true, "--gpg-sign": true,
-	}
-	return eachGitInvocation(command, func(sub string, args []shellWord) bool {
+func gitCommitShortNoVerify(words []shellWord) bool {
+	return eachGitInvocation(words, func(sub string, args []shellWord) bool {
 		if sub != "commit" {
 			return false
 		}
@@ -1581,7 +1604,7 @@ func gitCommitShortNoVerify(command string) bool {
 				break
 			}
 			if strings.HasPrefix(arg, "--") {
-				if commitOptionsWithValue[arg] {
+				if gitCommitOptionsWithValue[arg] {
 					skipNext = true
 				}
 				continue
@@ -1604,28 +1627,32 @@ func gitCommitShortNoVerify(command string) bool {
 	})
 }
 
-// gitConfigWrite reports whether a `git config` invocation modifies git
-// configuration (including `.git/config`) rather than strictly reading it.
-func gitConfigWrite(command string) bool {
-	writeFlags := map[string]bool{
+// The words gitConfigWrite reads a `git config` invocation by.
+var (
+	gitConfigWriteFlags = map[string]bool{
 		"-e": true, "--edit": true, "--unset": true, "--unset-all": true,
 		"--add": true, "--replace-all": true, "--remove-section": true, "--rename-section": true,
 	}
-	writeSubcommands := map[string]bool{
+	gitConfigWriteSubcommands = map[string]bool{
 		"set": true, "unset": true, "edit": true, "remove-section": true, "rename-section": true,
 	}
-	readFlags := map[string]bool{
+	gitConfigReadFlags = map[string]bool{
 		"-l": true, "--list": true, "--get": true, "--get-all": true,
 		"--get-regexp": true, "--get-urlmatch": true, "--get-color": true, "--get-colorbool": true,
 	}
-	readSubcommands := map[string]bool{
+	gitConfigReadSubcommands = map[string]bool{
 		"list": true, "get": true,
 	}
-	optionsWithValue := map[string]bool{
+	gitConfigOptionsWithValue = map[string]bool{
 		"-f": true, "--file": true, "--blob": true, "--type": true,
 		"--default": true, "--expiry-date": true, "--value": true,
 	}
-	return eachGitInvocation(command, func(sub string, args []shellWord) bool {
+)
+
+// gitConfigWrite reports whether a `git config` invocation modifies git
+// configuration (including `.git/config`) rather than strictly reading it.
+func gitConfigWrite(words []shellWord) bool {
+	return eachGitInvocation(words, func(sub string, args []shellWord) bool {
 		if sub != "config" {
 			return false
 		}
@@ -1645,21 +1672,21 @@ func gitConfigWrite(command string) bool {
 					continue
 				}
 				lower := strings.ToLower(arg)
-				if idx == 0 && writeSubcommands[lower] {
+				if idx == 0 && gitConfigWriteSubcommands[lower] {
 					return true
 				}
-				if idx == 0 && readSubcommands[lower] {
+				if idx == 0 && gitConfigReadSubcommands[lower] {
 					readOnly = true
 					continue
 				}
-				if writeFlags[lower] {
+				if gitConfigWriteFlags[lower] {
 					return true
 				}
-				if readFlags[lower] {
+				if gitConfigReadFlags[lower] {
 					readOnly = true
 					continue
 				}
-				if optionsWithValue[lower] {
+				if gitConfigOptionsWithValue[lower] {
 					skipNext = true
 					continue
 				}
@@ -1675,8 +1702,7 @@ func gitConfigWrite(command string) bool {
 
 // envClearsGitHooks reports whether `env -i` / `env --ignore-environment` is
 // used to invoke git, which would strip the managed GIT_CONFIG_PARAMETERS.
-func envClearsGitHooks(command string) bool {
-	words := shellWords(command)
+func envClearsGitHooks(words []shellWord) bool {
 	for i := 0; i < len(words); i++ {
 		base := words[i].text
 		if slash := strings.LastIndexAny(base, `/\`); slash >= 0 {
@@ -1722,9 +1748,9 @@ func envClearsGitHooks(command string) bool {
 
 // gitPlumbingBypass reports raw git plumbing subcommands that bypass
 // pre-commit / pre-push verification hooks.
-func gitPlumbingBypass(command string) (string, bool) {
+func gitPlumbingBypass(words []shellWord) (string, bool) {
 	var hit string
-	blocked := eachGitInvocation(command, func(sub string, _ []shellWord) bool {
+	blocked := eachGitInvocation(words, func(sub string, _ []shellWord) bool {
 		switch sub {
 		case "update-ref", "send-pack", "commit-tree", "fast-import":
 			hit = sub

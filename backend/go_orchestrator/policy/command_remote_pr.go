@@ -37,11 +37,17 @@ type RemotePrMutation struct {
 // clause invokes a mutating GitHub PR command (`gh pr merge`, `gh pr close`,
 // `gh pr reopen`, or a mutating `gh api` call against pull requests).
 func ParseRemotePrMutation(command string) (RemotePrMutation, bool) {
-	if m, ok := remotePrMutationIn(command, 0); ok {
+	return parseRemotePrMutationOf(newClauseSegments(command))
+}
+
+// parseRemotePrMutationOf is ParseRemotePrMutation over a clause whose words
+// another rule may already have read (clauseSegments).
+func parseRemotePrMutationOf(c *clauseSegments) (RemotePrMutation, bool) {
+	if m, ok := remotePrMutationInSegments(c.words(), 0); ok {
 		return m, true
 	}
-	if strings.Contains(command, `\`) {
-		if m, ok := remotePrMutationIn(strings.ReplaceAll(command, `\`, "/"), 0); ok {
+	if c.hasBackslash() {
+		if m, ok := remotePrMutationInSegments(c.slashedWords(), 0); ok {
 			return m, true
 		}
 	}
@@ -50,16 +56,20 @@ func ParseRemotePrMutation(command string) (RemotePrMutation, bool) {
 
 // remotePrMutationViolation reports why a clause mutates a remote pull request
 // without a signed approval ticket, or "" when it does not.
-func remotePrMutationViolation(clause string) string {
-	if m, ok := ParseRemotePrMutation(clause); ok {
+func remotePrMutationViolation(c *clauseSegments) string {
+	if m, ok := parseRemotePrMutationOf(c); ok {
 		return m.Reason
 	}
 	return ""
 }
 
 func remotePrMutationIn(text string, depth int) (RemotePrMutation, bool) {
-	for _, segment := range commandSegmentReadings(text) {
-		if m, ok := remotePrMutationInCommand(shellWords(segment), depth); ok {
+	return remotePrMutationInSegments(commandSegmentWords(text), depth)
+}
+
+func remotePrMutationInSegments(segments [][]shellWord, depth int) (RemotePrMutation, bool) {
+	for _, words := range segments {
+		if m, ok := remotePrMutationInCommand(words, depth); ok {
 			return m, true
 		}
 	}
