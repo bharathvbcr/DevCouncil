@@ -54,6 +54,25 @@ var RequiredInstallers = []string{
 	"devmap-cli-installer.ps1",
 }
 
+// StandaloneTargets is every os_arch pair built by build-standalone-bundles in
+// release.yml. Each target ships a tarball and a matching .sha256 file.
+var StandaloneTargets = []string{
+	"linux_amd64",
+	"darwin_arm64",
+	"darwin_amd64",
+}
+
+// RequiredStandaloneBundles returns every standalone tarball and .sha256 file
+// a release for tag must carry.
+func RequiredStandaloneBundles(tag string) []string {
+	assets := make([]string, 0, len(StandaloneTargets)*2)
+	for _, target := range StandaloneTargets {
+		tarball := fmt.Sprintf("devcouncil_%s_%s.tar.gz", tag, target)
+		assets = append(assets, tarball, tarball+".sha256")
+	}
+	return assets
+}
+
 // installerAssets maps a dist-workspace.toml installer kind to the asset
 // cargo-dist publishes for it. The formula is named by
 // [package.metadata.dist] formula in rust/devmap-cli/Cargo.toml.
@@ -1070,6 +1089,13 @@ func Inspect(src Sources, opts Options) Result {
 		}
 		if missing := MissingArchives(opts.ArtifactsDir, required); len(missing) > 0 {
 			errs = append(errs, "required release installers missing: "+strings.Join(missing, ", "))
+		}
+		if opts.Tag != "" {
+			if _, reason := ParseTag(opts.Tag); reason == "" {
+				if missing := MissingArchives(opts.ArtifactsDir, RequiredStandaloneBundles(opts.Tag)); len(missing) > 0 {
+					errs = append(errs, "required standalone bundles missing: "+strings.Join(missing, ", "))
+				}
+			}
 		}
 	}
 

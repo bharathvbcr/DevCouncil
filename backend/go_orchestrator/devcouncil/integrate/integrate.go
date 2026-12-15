@@ -75,13 +75,14 @@ type Options struct {
 
 // Receipt records what was written or would be written.
 type Receipt struct {
-	HookEntries map[string]int    `json:"hook_entries,omitempty"` // managed entries found before cleanup
-	Backups     map[string]string `json:"backups,omitempty"`      // original relative path -> recoverable backup
-	Host        string            `json:"host"`
-	Mode        string            `json:"mode"`
-	Files       map[string]string `json:"files"` // path -> wrote|unchanged|would_write|drift|not_ours|linked|needs_attention|unknown:<disposition>
-	Spawned     []string          `json:"spawned,omitempty"`
-	Notes       []string          `json:"notes,omitempty"`
+	HookEntries    map[string]int    `json:"hook_entries,omitempty"` // managed entries found before cleanup
+	Backups        map[string]string `json:"backups,omitempty"`      // original relative path -> recoverable backup
+	Host           string            `json:"host"`
+	Mode           string            `json:"mode"`
+	Files          map[string]string `json:"files"` // path -> wrote|unchanged|would_write|drift|not_ours|linked|needs_attention|unknown:<disposition>
+	SkillsWithheld string            `json:"skills_withheld,omitempty"`
+	Spawned        []string          `json:"spawned,omitempty"`
+	Notes          []string          `json:"notes,omitempty"`
 }
 
 // Drifted lists, sorted, the files a check found missing or different. A file
@@ -167,6 +168,9 @@ func Run(opts Options) (*Receipt, error) {
 		if selfBin, err = os.Executable(); err != nil {
 			return nil, fmt.Errorf("cannot name this devcouncil binary for the MCP entry: %w", err)
 		}
+	}
+	if err := validateSelfBin(selfBin); err != nil {
+		return nil, err
 	}
 	if opts.DevmapCommand != "" && !filepath.IsAbs(opts.DevmapCommand) {
 		return nil, fmt.Errorf("the devmap command %q is relative; a host launches it from "+
@@ -264,6 +268,23 @@ func devcouncilServer(selfBin string) devmap.Server {
 	}
 }
 
+// validateSelfBin ensures the binary registered for `devcouncil mcp` is an
+// absolute path and never the temporary `dcinstall` bootstrap executable.
+func validateSelfBin(selfBin string) error {
+	if !filepath.IsAbs(selfBin) {
+		return fmt.Errorf("the devcouncil command %q is relative; a host launches it from "+
+			"its own directory, so it must be an absolute path", selfBin)
+	}
+	base := selfBin
+	if i := strings.LastIndexAny(base, `/\`); i >= 0 {
+		base = base[i+1:]
+	}
+	if strings.TrimSuffix(strings.ToLower(base), ".exe") == "dcinstall" {
+		return fmt.Errorf("cannot register %q as the devcouncil MCP server: dcinstall is a bootstrap installer and cannot serve `devcouncil mcp`", selfBin)
+	}
+	return nil
+}
+
 const codexConfigRel = ".codex/config.toml"
 
 // CheckCodexRegistration inspects `.devcouncil-integrate-codex.json` and
@@ -295,7 +316,9 @@ func CheckCodexRegistration(root, selfBin, devmapBin string) []string {
 
 	hasReceipt := receipt != nil || receiptErr != nil
 	hasConfig := configErr == nil
-	if !hasReceipt && !hasConfig {
+	// Without an apply receipt, a missing or user-owned `.codex/config.toml`
+	// that does not mention `devcouncil` is not integrated with DevCouncil.
+	if !hasReceipt && (!hasConfig || !bytes.Contains(configBytes, []byte("devcouncil"))) {
 		return nil
 	}
 
@@ -319,12 +342,6 @@ func CheckCodexRegistration(root, selfBin, devmapBin string) []string {
 	)
 	if err != nil {
 		problems = append(problems, "codex integration: "+err.Error())
-		return problems
-	}
-
-	// Without an apply receipt, a valid user-owned `.codex/config.toml` that
-	// does not mention `devcouncil` is not drift.
-	if !hasReceipt && !bytes.Contains(configBytes, []byte("devcouncil")) {
 		return problems
 	}
 
@@ -400,6 +417,9 @@ func foldReport(receipt *Receipt, root string, mode Mode, report *devmap.Integra
 	}
 	for _, dup := range report.SkillsDuplicate {
 		receipt.Files[rel(dup)] = "needs_attention"
+	}
+	if report.SkillsWithheld != "" {
+		receipt.SkillsWithheld = rel(report.SkillsWithheld)
 	}
 	for _, group := range [][]devmap.Asset{report.GlobalMCP, report.ProjectMCP, report.Hooks, report.Servers} {
 		for _, asset := range group {
