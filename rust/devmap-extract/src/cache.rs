@@ -1099,7 +1099,16 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// extraction for Rust handlers. A v126 cached payload retains test-fixture
 /// routes and lacks `hyper` endpoints.
 /// (Its branch stamped 124; the merge takes 127.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "127";
+///
+/// v128 makes bare assignment targets language-aware so explicit-declaration
+/// languages (Go, Rust, TypeScript, etc.) and Python `global`/`nonlocal`
+/// scopes emit write, read-write, and subsequent read references for mutated
+/// module variables instead of treating them as shadowing locals, and fixes
+/// `classify_access_mode` for Swift `target` writes and Go/C-family compound
+/// assignment operators (`+=`, `-=`, etc.). A v127 payload omits those
+/// references and misclassifies Swift writes and Go compound assignments.
+/// (Its branch stamped 124; the merge takes 128.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "128";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

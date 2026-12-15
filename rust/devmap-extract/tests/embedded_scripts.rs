@@ -1174,8 +1174,11 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // v127 filters test paths, comments, strings and Rust `#[cfg(test)]` /
     // `#[test]` items from route extraction and adds `hyper` routes (stamped
     // 124 on its branch).
+    // v128 makes bare assignment targets language-aware (write, read-write and
+    // read references for mutated module globals) and fixes Swift `target`
+    // writes and Go/C-family compound operators (stamped 124 on its branch).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "127",
+        EXTRACTION_SCHEMA_VERSION, "128",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );
