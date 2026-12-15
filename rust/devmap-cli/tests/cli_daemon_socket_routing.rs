@@ -245,6 +245,101 @@ fn daemon_routed_commands_match_no_daemon_output_for_all_seven_read_commands() {
     }
 }
 
+#[test]
+fn impact_access_mode_routed_matches_no_daemon_json_and_text() {
+    let repo = build_fixture_repo("impact-access-mode");
+    let root = repo.path();
+    let (_daemon, _sock) = spawn_daemon(root);
+
+    // JSON parity: routed `impact --access-mode write` must match DEVMAP_NO_DAEMON=1,
+    // carry `access_accounting`, and exclude non-write callers.
+    let json_args = &[
+        "impact",
+        "compute_total",
+        "--access-mode",
+        "write",
+        "--json",
+    ];
+    let routed_json_out = run_cli(root, json_args, &[]);
+    let direct_json_out = run_cli(root, json_args, &[("DEVMAP_NO_DAEMON", "1")]);
+    assert!(
+        routed_json_out.status.success(),
+        "routed {:?} failed: stderr={}",
+        json_args,
+        String::from_utf8_lossy(&routed_json_out.stderr)
+    );
+    assert!(
+        direct_json_out.status.success(),
+        "direct {:?} failed: stderr={}",
+        json_args,
+        String::from_utf8_lossy(&direct_json_out.stderr)
+    );
+
+    let routed_json: serde_json::Value =
+        serde_json::from_slice(&routed_json_out.stdout).expect("routed stdout json");
+    let direct_json: serde_json::Value =
+        serde_json::from_slice(&direct_json_out.stdout).expect("direct stdout json");
+    assert_eq!(
+        normalize_volatile_json(routed_json.clone()),
+        normalize_volatile_json(direct_json),
+        "JSON parity mismatch for {:?}",
+        json_args
+    );
+    let accounting = routed_json
+        .get("access_accounting")
+        .and_then(serde_json::Value::as_object)
+        .expect("routed impact --access-mode must include access_accounting");
+    assert!(
+        accounting
+            .get("filtered_out")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            > 0,
+        "expected non-write callers to be filtered out, got accounting={accounting:?}"
+    );
+    let items = routed_json
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .expect("items array");
+    assert!(
+        items.is_empty(),
+        "expected non-write callers to be excluded from items, got {items:?}"
+    );
+
+    // Text parity: byte-for-byte match with DEVMAP_NO_DAEMON=1, showing
+    // access-mode accounting and excluding non-write callers.
+    let text_args = &["impact", "compute_total", "--access-mode", "write"];
+    let routed_text_out = run_cli(root, text_args, &[]);
+    let direct_text_out = run_cli(root, text_args, &[("DEVMAP_NO_DAEMON", "1")]);
+    assert!(
+        routed_text_out.status.success(),
+        "routed {:?} failed: stderr={}",
+        text_args,
+        String::from_utf8_lossy(&routed_text_out.stderr)
+    );
+    assert!(
+        direct_text_out.status.success(),
+        "direct {:?} failed: stderr={}",
+        text_args,
+        String::from_utf8_lossy(&direct_text_out.stderr)
+    );
+    let routed_text = String::from_utf8_lossy(&routed_text_out.stdout);
+    let direct_text = String::from_utf8_lossy(&direct_text_out.stdout);
+    assert_eq!(
+        routed_text, direct_text,
+        "text parity mismatch for {:?}",
+        text_args
+    );
+    assert!(
+        routed_text.contains("--access-mode accounting"),
+        "expected access-mode accounting note in text output, got:\n{routed_text}"
+    );
+    assert!(
+        !routed_text.contains("helper_scale") && !routed_text.contains("run_pipeline"),
+        "expected non-write callers to be excluded from text output, got:\n{routed_text}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn routed_cli_does_not_open_sqlite_when_daemon_serves_the_query() {
