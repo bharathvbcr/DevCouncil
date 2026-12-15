@@ -66,7 +66,7 @@ use crate::repo_scope::{
     RepositoryRef, StoreFileIdentity, StoreLease, StoreLru, StoreOrigin, DAMAGE_MEMORY_TTL,
     POOLED_READER_MEMORY, STORE_IDLE_SWEEP,
 };
-use crate::root_resolve::{file_uri_to_path, roots_with_stores, RootResolveInput, MAX_ROOTS};
+use crate::root_resolve::{file_uri_to_path, RootResolveInput, MAX_ROOTS};
 
 /// How this slot decides which store file to open.
 #[derive(Debug)]
@@ -247,6 +247,10 @@ untracked registry lists, or call through an unpinned server.",
         );
         let mut aliases = HashMap::new();
         aliases.insert(db_path.clone(), db_path.clone());
+        let canon = canonicalize_path(&db_path);
+        if canon != db_path {
+            aliases.insert(canon, db_path.clone());
+        }
         Self {
             mode: SlotMode::Pinned {
                 db_path: db_path.clone(),
@@ -418,9 +422,13 @@ untracked registry lists, or call through an unpinned server.",
         *crate::lock_recover(&self.unusable_mcp_roots)
     }
 
-    fn resolve_path(&self) -> Result<PathBuf, String> {
+    fn resolve_path(&self) -> Result<RepositoryRef, String> {
         match &self.mode {
-            SlotMode::Pinned { db_path } => Ok(db_path.clone()),
+            SlotMode::Pinned { db_path } => Ok(RepositoryRef {
+                root: infer_root_from_store(db_path),
+                store: canonicalize_path(db_path),
+                resolved_from: "db",
+            }),
             SlotMode::Resolving {
                 explicit_db,
                 client_cwd,
@@ -433,7 +441,11 @@ untracked registry lists, or call through an unpinned server.",
                         let store = devmap_extract::safe_fs::resolve_file_alias(&effective)
                             .map_err(|error| format!("unsafe store path: {error}"))?;
                         if store.is_file() {
-                            return Ok(store);
+                            return Ok(RepositoryRef {
+                                root: root.clone(),
+                                store,
+                                resolved_from: "root",
+                            });
                         }
                     }
                     let expected = devmap_extract::paths::store_path(root);
@@ -468,72 +480,6 @@ with an absolute repository path."
                     explicit_db: explicit_db.clone(),
                 };
                 input.resolve_with_db_override()
-            }
-        }
-    }
-
-    fn attribution_for_resolved(&self, store_path: &Path) -> RepositoryRef {
-        let store = canonicalize_path(store_path);
-        let root_matches_store = |root: &Path| -> bool {
-            crate::root_resolve::effective_store_for_root(root)
-                .ok()
-                .flatten()
-                .map(|p| canonicalize_path(&p) == store)
-                .unwrap_or(false)
-        };
-        match &self.mode {
-            SlotMode::Pinned { db_path } => RepositoryRef {
-                root: infer_root_from_store(db_path),
-                store: store.clone(),
-                resolved_from: "db",
-            },
-            SlotMode::Resolving {
-                explicit_db,
-                client_cwd,
-                explicit_root,
-                mcp_roots,
-                ..
-            } => {
-                if let Some(root) = explicit_root {
-                    if root_matches_store(root) {
-                        return RepositoryRef {
-                            root: root.clone(),
-                            store,
-                            resolved_from: "root",
-                        };
-                    }
-                }
-                let roots = crate::lock_recover(mcp_roots).clone().unwrap_or_default();
-                for root in roots_with_stores(roots.iter()) {
-                    if root_matches_store(&root) {
-                        return RepositoryRef {
-                            root,
-                            store,
-                            resolved_from: "mcp_roots",
-                        };
-                    }
-                }
-                if root_matches_store(client_cwd) {
-                    return RepositoryRef {
-                        root: canonicalize_path(client_cwd),
-                        store,
-                        resolved_from: "cwd",
-                    };
-                }
-                if let Some(db) = explicit_db {
-                    if canonicalize_path(db) == store {
-                        return RepositoryRef {
-                            root: infer_root_from_store(&store),
-                            store,
-                            resolved_from: "db",
-                        };
-                    }
-                }
-                RepositoryRef {
-                    root: infer_root_from_store(&store),
-                    store,
-                    resolved_from: "cwd",
-                }
             }
         }
     }
@@ -973,9 +919,8 @@ and select with repo_path.",
             let lease = self.cache_checkout(&attr.store, budget, cancel).await?;
             return Ok((lease, attr));
         }
-        let resolved = self.resolve_path()?;
-        let attr = self.attribution_for_resolved(&resolved);
-        let lease = self.cache_checkout(&resolved, budget, cancel).await?;
+        let attr = self.resolve_path()?;
+        let lease = self.cache_checkout(&attr.store, budget, cancel).await?;
         Ok((lease, attr))
     }
 
@@ -1165,9 +1110,8 @@ and select with repo_path.",
             let store = self.cache_open(&attr.store)?;
             return Ok((store, attr));
         }
-        let resolved = self.resolve_path()?;
-        let attr = self.attribution_for_resolved(&resolved);
-        let store = self.cache_open(&resolved)?;
+        let attr = self.resolve_path()?;
+        let store = self.cache_open(&attr.store)?;
         Ok((store, attr))
     }
 
@@ -4343,6 +4287,7 @@ async fn call_tool(
         engine,
         store.lanes.clone(),
         attr_root.clone(),
+        db_path.clone(),
         request,
         &cancel,
         CALL_TIMEOUT.saturating_sub(started.elapsed()),
@@ -4593,6 +4538,7 @@ async fn recover_from_damage(
         engine,
         slot.lanes.clone(),
         attr_root,
+        db_path.to_path_buf(),
         IpcRequest {
             version: PROTOCOL_VERSION,
             command,
@@ -4667,6 +4613,7 @@ async fn recover_from_poison(
         engine,
         slot.lanes.clone(),
         attr_root,
+        db_path.to_path_buf(),
         IpcRequest {
             version: PROTOCOL_VERSION,
             command,
@@ -4747,6 +4694,7 @@ async fn recover_from_full_text_damage(
         StoreLease::detached(Arc::clone(&candidate.store)),
         slot.lanes.clone(),
         attr_root,
+        db_path.to_path_buf(),
         IpcRequest {
             version: PROTOCOL_VERSION,
             command,
@@ -4827,6 +4775,7 @@ async fn run_dispatch(
     engine: StoreLease,
     lanes: LaneCache,
     attr_root: PathBuf,
+    store_path: PathBuf,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     budget: Duration,
@@ -4842,6 +4791,7 @@ async fn run_dispatch(
             &engine,
             &lanes,
             &attr_root,
+            &store_path,
             request,
             &worker_cancel,
             &unapplied,
@@ -4863,6 +4813,7 @@ fn dispatch_with_stacked_overlay(
     engine: &Store,
     lanes: &LaneCache,
     attr_root: &Path,
+    store_path: &Path,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     unapplied: &crate::protocol::UnappliedEdits,
@@ -4877,7 +4828,21 @@ fn dispatch_with_stacked_overlay(
     }
     let stacked = match lanes.open_for_call(attr_root) {
         Ok(Some(stacked)) => stacked,
-        Ok(None) => return dispatch(engine, request, cancel, unapplied),
+        Ok(None) => {
+            if store_path.file_name().and_then(|name| name.to_str()) == Some("base.sqlite") {
+                anyhow::bail!(
+                    "resolved stacked base snapshot {} for repository {}, but no stacked worktree \
+                     lease was found under {}; refusing to serve base.sqlite without the worktree \
+                     delta overlay. Run `devmap seed --stacked` or `devmap build --manifest` in {} \
+                     to repair it.",
+                    store_path.display(),
+                    attr_root.display(),
+                    attr_root.display(),
+                    attr_root.display(),
+                );
+            }
+            return dispatch(engine, request, cancel, unapplied);
+        }
         Err(error) => {
             if is_lane_evictable_error(&error) {
                 lanes.evict(attr_root);
@@ -8388,5 +8353,71 @@ pub fn entry() -> i32 {
             budget_desc.contains("per target") || budget_desc.contains("each target"),
             "devmap_neighbors budget must document per-target per-direction spend: {budget_desc}"
         );
+    }
+
+    #[test]
+    fn dispatch_with_stacked_overlay_fails_closed_for_stacked_base_without_lease_but_allows_devmap_sqlite(
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-stacked-fail-closed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Store::open_in_memory().unwrap();
+        let lanes = super::LaneCache::new();
+        let cancel = devmap_query::Cancel::new();
+        let unapplied = crate::protocol::UnappliedEdits::default();
+
+        // Stacked base.sqlite with no stack_lease.json under attr_root must fail closed.
+        let stacked_base = dir.join(".devmap/codeintel/stack/base.sqlite");
+        let err = super::dispatch_with_stacked_overlay(
+            &engine,
+            &lanes,
+            &dir,
+            &stacked_base,
+            super::IpcRequest {
+                version: super::PROTOCOL_VERSION,
+                command: super::IpcCommand::Status { summary: false },
+            },
+            &cancel,
+            &unapplied,
+        )
+        .expect_err("stacked base.sqlite without a lane lease must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&stacked_base.display().to_string()),
+            "error must name the stacked store path: {msg}"
+        );
+        assert!(
+            msg.contains(&dir.display().to_string()),
+            "error must name the repository root: {msg}"
+        );
+        assert!(
+            msg.contains("devmap seed --stacked"),
+            "error must include actionable recovery guidance: {msg}"
+        );
+
+        // Non-stacked devmap.sqlite with no lane lease must still dispatch directly.
+        let regular_store = dir.join(".devmap/codeintel/devmap.sqlite");
+        let ok = super::dispatch_with_stacked_overlay(
+            &engine,
+            &lanes,
+            &dir,
+            &regular_store,
+            super::IpcRequest {
+                version: super::PROTOCOL_VERSION,
+                command: super::IpcCommand::Status { summary: false },
+            },
+            &cancel,
+            &unapplied,
+        )
+        .expect("non-stacked devmap.sqlite must dispatch normally when no lane lease exists");
+        assert!(ok.is_object(), "expected status JSON object: {ok}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
