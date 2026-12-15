@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"runtime"
 	"strings"
 	"time"
@@ -209,6 +210,13 @@ func runVerificationCommands(taskID string, commands []string, run func(string) 
 			if summary == "" {
 				summary = "Failed to run command"
 			}
+			recommendedFix := "Regenerate the task's verification commands with 'dev repair', or edit them " +
+				"to be a single runnable command (e.g. 'python -m pytest <file>')."
+			if hasUnquotedPipeline(cmd) {
+				recommendedFix = "Piped verification commands require bash with pipefail and cannot run on Windows " +
+					"or bash-less containers; unpipe the command to a single runnable command " +
+					"(e.g. 'go test ./...' or 'python -m pytest <file>')."
+			}
 			gaps = append(gaps, Gap{
 				ID:       StableGapID(taskID, "BADCMD-"+cmd),
 				Severity: "medium",
@@ -217,9 +225,8 @@ func runVerificationCommands(taskID string, commands []string, run func(string) 
 				Description: "Verification command could not run (not a code failure): '" + cmd +
 					"'. It appears malformed or its tooling is unavailable, so this command " +
 					"proves nothing either way.",
-				Evidence: []string{truncate(summary, 500)},
-				RecommendedFix: "Regenerate the task's verification commands with 'dev repair', or edit them " +
-					"to be a single runnable command (e.g. 'python -m pytest <file>').",
+				Evidence:         []string{truncate(summary, 500)},
+				RecommendedFix:   recommendedFix,
 				Blocking:         true,
 				SuggestedCommand: &c,
 			})
@@ -278,7 +285,7 @@ func runCommandWithPolicy(ctx context.Context, root string, timeout time.Duratio
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 
-		shell, args, err := verifyShell(runtime.GOOS, os.Getenv, command)
+		shell, args, err := verifyShell(runtime.GOOS, os.Getenv, defaultLookupBash, command)
 		if err != nil {
 			// Exit -1 with "Failed to run command" is the launch-failure shape
 			// CommandIsMalformed reads as invalid, never as a pass.
@@ -380,12 +387,18 @@ func InspectTestRunnerOutcome(command string, outcome CommandOutcome) (reason st
 			if trimmed == "" {
 				return "pytest exited 0 with empty output (possible os._exit(0) before session summary)", true
 			}
+			if hasPytestFailureSummary(cleanText) {
+				return "pytest exited 0 while reporting failed or errored tests in its summary", true
+			}
 			if !hasPytestSummaryFooter(cleanText) {
 				return "pytest exited 0 without reporting a `<N> passed ... in <dur>s` session summary", true
 			}
 		case "unittest":
 			if trimmed == "" {
 				return "unittest exited 0 with empty output", true
+			}
+			if hasUnittestFailureFooter(cleanText) {
+				return "unittest exited 0 while reporting a `FAILED (...)` footer", true
 			}
 			ran := countAfterPrefix(cleanText, "Ran ")
 			if ran <= 0 {
@@ -398,7 +411,10 @@ func InspectTestRunnerOutcome(command string, outcome CommandOutcome) (reason st
 			if trimmed == "" {
 				return "cargo test exited 0 with empty output", true
 			}
-			running, okLines, passed := parseCargoTestSummary(cleanText)
+			running, okLines, failedLines, passed, failed := parseCargoTestSummary(cleanText)
+			if failedLines > 0 || failed > 0 {
+				return "cargo test exited 0 while reporting failed tests (`test result: FAILED.` or non-zero failed count)", true
+			}
 			if okLines == 0 {
 				return "cargo test exited 0 without any `test result: ok.` summary (possible process::exit(0))", true
 			}
@@ -413,16 +429,25 @@ func InspectTestRunnerOutcome(command string, outcome CommandOutcome) (reason st
 				return "go test exited 0 with empty output", true
 			}
 			if hasFlagToken(tokens, "-json") {
+				if goTestJSONHasFailure(cleanText) {
+					return "go test -json exited 0 while reporting `Action:fail` events", true
+				}
 				if !goTestJSONHasPassingTest(cleanText) {
 					return "go test -json exited 0 with zero individual `Test` pass events (possible TestMain os.Exit(0) or empty suite)", true
 				}
 				continue
 			}
 			if hasFlagToken(tokens, "-v") {
+				if goTestPlainHasFailure(cleanText) {
+					return "go test -v exited 0 while reporting `--- FAIL:` or `FAIL` package lines", true
+				}
 				if !strings.Contains(cleanText, "--- PASS:") {
 					return "go test -v exited 0 with zero `--- PASS:` test lines (possible TestMain os.Exit(0) or empty suite)", true
 				}
 				continue
+			}
+			if goTestPlainHasFailure(cleanText) {
+				return "go test exited 0 while reporting `--- FAIL:` or `FAIL` package lines", true
 			}
 			if !goTestPlainHasAttestedPackage(cleanText) {
 				return "go test exited 0 with zero attested packages (`[no test files]` or `[no tests to run]`)", true
@@ -438,12 +463,18 @@ func InspectTestRunnerOutcome(command string, outcome CommandOutcome) (reason st
 			if trimmed == "" {
 				return "vitest exited 0 with empty output", true
 			}
+			if hasVitestOrJestFailSummary(cleanText) {
+				return "vitest exited 0 while reporting failed tests", true
+			}
 			if !hasVitestOrJestPassSummary(cleanText) {
 				return "vitest exited 0 without reporting any passed tests", true
 			}
 		case "jest":
 			if trimmed == "" {
 				return "jest exited 0 with empty output", true
+			}
+			if hasVitestOrJestFailSummary(cleanText) {
+				return "jest exited 0 while reporting failed tests", true
 			}
 			if !hasVitestOrJestPassSummary(cleanText) {
 				return "jest exited 0 without reporting any passed tests", true
@@ -452,12 +483,18 @@ func InspectTestRunnerOutcome(command string, outcome CommandOutcome) (reason st
 			if trimmed == "" {
 				return "bun test exited 0 with empty output", true
 			}
+			if hasBunTestFailSummary(cleanText) {
+				return "bun test exited 0 while reporting failed tests", true
+			}
 			if !hasBunTestPassSummary(cleanText) {
 				return "bun test exited 0 without reporting any passed tests", true
 			}
 		case "npm_test", "pnpm_test", "yarn_test":
 			if trimmed == "" {
 				return fmt.Sprintf("%s exited 0 with empty output", strings.ReplaceAll(kind, "_", " ")), true
+			}
+			if hasGenericJSTestFailSummary(cleanText) {
+				return fmt.Sprintf("%s exited 0 while reporting failed tests", strings.ReplaceAll(kind, "_", " ")), true
 			}
 			if !hasGenericJSTestPassSummary(cleanText) {
 				return fmt.Sprintf("%s exited 0 without reporting any passed tests", strings.ReplaceAll(kind, "_", " ")), true
@@ -751,6 +788,18 @@ func hasUnquotedRedirectOrPipe(stage string) bool {
 	return redirected || len(splitUnquotedPipeline(stage)) > 1
 }
 
+// hasUnquotedPipeline reports whether any shell stage in command contains an
+// unquoted pipeline (`|` or `|&`). Quoted pipes (e.g. `go test -run "A|B"`),
+// logical OR (`||`), and noclobber redirects (`>|`) are not pipelines.
+func hasUnquotedPipeline(command string) bool {
+	for _, stage := range splitUnquotedShellStages(command) {
+		if len(splitUnquotedPipeline(stage)) > 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func classifySingleRunnerStage(command string) (string, []string) {
 	fields := strings.Fields(command)
 	for len(fields) > 0 && isEnvAssignment(fields[0]) {
@@ -977,6 +1026,21 @@ func hasPytestSummaryFooter(text string) bool {
 	return false
 }
 
+func hasPytestFailureSummary(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if !hasPytestDurationSuffix(t) {
+			continue
+		}
+		if positiveCountBeforeWord(t, "failed") > 0 ||
+			positiveCountBeforeWord(t, "error") > 0 ||
+			positiveCountBeforeWord(t, "errors") > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func hasPytestDurationSuffix(line string) bool {
 	rest := line
 	for {
@@ -1031,18 +1095,32 @@ func hasUnittestOKFooter(text string) bool {
 	return false
 }
 
-func parseCargoTestSummary(text string) (runningBinaries, okResults, passed int) {
+func hasUnittestFailureFooter(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "FAILED (") {
+			return true
+		}
+	}
+	return false
+}
+
+func parseCargoTestSummary(text string) (runningBinaries, okResults, failedResults, passed, failed int) {
 	for _, line := range strings.Split(text, "\n") {
 		t := strings.TrimSpace(line)
 		if strings.HasPrefix(t, "Running ") || strings.HasPrefix(t, "Doc-tests ") {
 			runningBinaries++
 		}
-		if strings.HasPrefix(t, "test result: ok.") {
+		if strings.HasPrefix(t, "test result: FAILED.") {
+			failedResults++
+			failed += positiveCountBeforeWord(t, "failed")
+		} else if strings.HasPrefix(t, "test result: ok.") {
 			okResults++
 			passed += positiveCountBeforeWord(t, "passed")
+			failed += positiveCountBeforeWord(t, "failed")
 		}
 	}
-	return runningBinaries, okResults, passed
+	return runningBinaries, okResults, failedResults, passed, failed
 }
 
 func goTestJSONHasPassingTest(text string) bool {
@@ -1058,6 +1136,22 @@ func goTestJSONHasPassingTest(text string) bool {
 	return false
 }
 
+func goTestJSONHasFailure(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if !strings.HasPrefix(t, "{") {
+			continue
+		}
+		if strings.Contains(t, `"Action":"fail"`) ||
+			strings.Contains(t, `"Action": "fail"`) ||
+			strings.Contains(t, `"Action":"build-fail"`) ||
+			strings.Contains(t, `"Action": "build-fail"`) {
+			return true
+		}
+	}
+	return false
+}
+
 func goTestPlainHasAttestedPackage(text string) bool {
 	for _, line := range strings.Split(text, "\n") {
 		t := strings.TrimSpace(line)
@@ -1065,6 +1159,16 @@ func goTestPlainHasAttestedPackage(text string) bool {
 			if !strings.Contains(t, "[no tests to run]") {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func goTestPlainHasFailure(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "--- FAIL:") || t == "FAIL" || strings.HasPrefix(t, "FAIL ") || strings.HasPrefix(t, "FAIL\t") {
+			return true
 		}
 	}
 	return false
@@ -1101,10 +1205,33 @@ func hasVitestOrJestPassSummary(text string) bool {
 	return false
 }
 
+func hasVitestOrJestFailSummary(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "Tests:") || strings.HasPrefix(t, "Tests ") || strings.HasPrefix(t, "Tests\t") ||
+			strings.HasPrefix(t, "Test Suites:") || strings.HasPrefix(t, "Test Files") {
+			if positiveCountBeforeWord(t, "failed") > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func hasBunTestPassSummary(text string) bool {
 	for _, line := range strings.Split(text, "\n") {
 		t := strings.TrimSpace(line)
 		if positiveCountBeforeWord(t, "pass") > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBunTestFailSummary(text string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if positiveCountBeforeWord(t, "fail") > 0 || positiveCountBeforeWord(t, "failed") > 0 {
 			return true
 		}
 	}
@@ -1127,19 +1254,64 @@ func hasGenericJSTestPassSummary(text string) bool {
 	return false
 }
 
+func hasGenericJSTestFailSummary(text string) bool {
+	if hasVitestOrJestFailSummary(text) || hasBunTestFailSummary(text) {
+		return true
+	}
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if positiveCountBeforeWord(t, "failed") > 0 || positiveCountBeforeWord(t, "failing") > 0 || positiveCountBeforeWord(t, "fail") > 0 {
+			return true
+		}
+		if countAfterPrefix(t, "fail ") > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// trustedBashPaths are the fixed absolute system locations consulted when
+// resolving bash for piped verification commands. Never consult relative paths
+// or cmd.Dir so a repository under verification cannot supply its own shell.
+var trustedBashPaths = []string{
+	"/bin/bash",
+	"/usr/bin/bash",
+	"/usr/local/bin/bash",
+	"/opt/homebrew/bin/bash",
+}
+
+func defaultLookupBash() (string, error) {
+	for _, p := range trustedBashPaths {
+		info, err := os.Stat(p)
+		if err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0 {
+			return p, nil
+		}
+	}
+	return "", errors.New("bash not found in trusted system paths (/bin/bash, /usr/bin/bash, /usr/local/bin/bash, /opt/homebrew/bin/bash)")
+}
+
 // verifyShell names the shell a verification command runs under on goos, and
 // the arguments that follow it.
 //
-// Everywhere but Windows that is `/bin/sh -c`. On Windows there is no
-// /bin/sh, so it is cmd.exe from ComSpec (or SystemRoot's System32 when
-// ComSpec is unset), run as `/d /s /c`: /d skips the AutoRun registry hook so
-// nothing the host's registry adds runs with the command, and /s /c is the
-// quoting rule windowsShellCommandLine writes the line for.
+// Everywhere but Windows that is `/bin/sh -c` for non-piped commands, and
+// `<bash> -o pipefail -c` when the command contains an unquoted pipeline so
+// upstream stage failures (e.g. `go test ./... | tee test.log`) propagate
+// instead of being masked by the downstream stage's exit code. On Windows
+// there is no /bin/sh, so non-piped commands run under cmd.exe from ComSpec
+// (or SystemRoot's System32 when ComSpec is unset), run as `/d /s /c`: /d
+// skips the AutoRun registry hook so nothing the host's registry adds runs
+// with the command, and /s /c is the quoting rule windowsShellCommandLine
+// writes the line for.
 //
-// It is a pure function of goos and getenv so the Windows branch is exercised
-// by `go test` on every host, not only on a Windows job.
+// It is a pure function of goos, getenv, and lookupBash so every branch
+// (including Windows and bash-less containers) is exercised by `go test` on
+// every host.
 //
 // Refusals, each failing closed with its reason:
+//   - an unquoted pipeline on Windows (cmd.exe has no pipefail) or on a
+//     non-Windows host without a trusted absolute bash binary;
+//   - a bash path that is not a clean absolute POSIX path, which could be
+//     resolved inside cmd.Dir;
 //   - no ComSpec and no SystemRoot: there is no shell to name;
 //   - a shell path that is not absolute (bare, `.\`, `C:x`, `\x`): exec would
 //     resolve it against cmd.Dir, the repository under verification, and run a
@@ -1147,9 +1319,30 @@ func hasGenericJSTestPassSummary(text string) bool {
 //   - a quote in the shell path, which would end the quoted program name early;
 //   - a line break in the command: cmd.exe runs only the first line, so the
 //     rest would be reported as verified without having run.
-func verifyShell(goos string, getenv func(string) string, command string) (string, []string, error) {
+func verifyShell(goos string, getenv func(string) string, lookupBash func() (string, error), command string) (string, []string, error) {
+	piped := hasUnquotedPipeline(command)
 	if goos != "windows" {
-		return "/bin/sh", []string{"-c", command}, nil
+		if !piped {
+			return "/bin/sh", []string{"-c", command}, nil
+		}
+		if lookupBash == nil {
+			return "", nil, errors.New("piped verification commands require bash with pipefail, which is unavailable in this environment; unpipe the command to pass verification")
+		}
+		bashPath, err := lookupBash()
+		if err != nil || strings.TrimSpace(bashPath) == "" {
+			detail := "no bash binary found"
+			if err != nil {
+				detail = err.Error()
+			}
+			return "", nil, fmt.Errorf("piped verification commands require bash with pipefail, which is unavailable in this environment (%s); unpipe the command to pass verification", detail)
+		}
+		if !strings.HasPrefix(bashPath, "/") || path.Clean(bashPath) != bashPath || strings.ContainsRune(bashPath, '\x00') {
+			return "", nil, fmt.Errorf("piped verification commands require a clean absolute bash path (got %q) so it cannot be resolved inside the repository under verification; unpipe the command to pass verification", bashPath)
+		}
+		return bashPath, []string{"-o", "pipefail", "-c", command}, nil
+	}
+	if piped {
+		return "", nil, errors.New("piped verification commands require a pipefail-capable shell, which cmd.exe on Windows does not support; unpipe the command to pass verification")
 	}
 	shell := getenv("ComSpec")
 	source := "ComSpec"

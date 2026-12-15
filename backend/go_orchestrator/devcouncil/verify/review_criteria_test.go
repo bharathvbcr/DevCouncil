@@ -78,6 +78,7 @@ func goodReview() dc.ReviewRecord {
 			{ID: "a", Persona: "critic", Status: dc.ReviewerCompleted},
 			{ID: "b", Persona: "critic", Status: dc.ReviewerCompleted},
 		},
+		Verdict: dc.VerdictPassed,
 	}
 }
 
@@ -166,11 +167,24 @@ func TestAReviewThatCannotVouchForThisContentBlocks(t *testing.T) {
 			r.Reviewers[1].Status = dc.ReviewerFailed
 			return reviewInput(t, true, stored(1, r))
 		}, "1 of 2 reviewers completed"},
+		"failed verdict with zero findings": {func(t *testing.T) verify.Input {
+			r := goodReview()
+			r.Verdict = dc.VerdictFailed
+			r.Findings = nil
+			return reviewInput(t, true, stored(1, r))
+		}, `recorded verdict "failed"`},
 		"open blocker": {func(t *testing.T) verify.Input {
 			r := goodReview()
+			r.Verdict = dc.VerdictFailed
 			r.Findings = []dc.ReviewFinding{{ID: "F1", Severity: dc.SeverityBlocker, Summary: "no retry bound", Resolution: dc.ResolutionOpen}}
 			return reviewInput(t, true, stored(1, r))
 		}, "F1 (no retry bound)"},
+		"passed verdict with open blocker": {func(t *testing.T) verify.Input {
+			r := goodReview()
+			r.Verdict = dc.VerdictPassed
+			r.Findings = []dc.ReviewFinding{{ID: "F1", Severity: dc.SeverityBlocker, Summary: "no retry bound", Resolution: dc.ResolutionOpen}}
+			return reviewInput(t, true, stored(1, r))
+		}, "not a valid record"},
 		"rubric changed": {func(t *testing.T) verify.Input {
 			r := goodReview()
 			r.Rubric.SHA256 = rubricSum("an easier rubric")

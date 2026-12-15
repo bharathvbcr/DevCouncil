@@ -1,0 +1,232 @@
+{"id":"c0001","query":"cancel the response body when the destination fails (#5750)","relevant":["adapters/aws-lambda/src/handler.ts"],"source":"commit:60b63c794efe"}
+{"id":"c0002","query":"add jwtPayload to ContextVariableMap (#5747)","relevant":["build/declaration-emit.test.ts","src/middleware/jwk/index.ts"],"source":"commit:292f7462a2e2"}
+{"id":"c0003","query":"compare the Content-Type media type without regard to case (#5740)","relevant":["src/middleware/method-override/index.test.ts","src/middleware/method-override/index.ts"],"source":"commit:ee089794347e"}
+{"id":"c0004","query":"escape the parameter name in replaceUrlParam (#5739)","relevant":["src/client/utils.test.ts","src/client/utils.ts"],"source":"commit:528c479b63ad"}
+{"id":"c0005","query":"reject a literal suffix after a regex parameter (#5736)","relevant":["src/router/linear-router/router.test.ts","src/router/linear-router/router.ts"],"source":"commit:e04b4f2fd72b"}
+{"id":"c0006","query":"match a regex parameter that matches zero characters (#5735)","relevant":["src/router/linear-router/router.test.ts","src/router/linear-router/router.ts"],"source":"commit:397574c1a383"}
+{"id":"c0007","query":"resolve the module augmentation of middleware under NodeNext (#5734)","relevant":["build/declaration-emit.test.ts","build/dts-plugins.ts","vite.config.ts"],"source":"commit:26084dbd0522"}
+{"id":"c0008","query":"match a regex parameter with a lazy quantifier (#5733)","relevant":["src/router/linear-router/router.test.ts","src/router/linear-router/router.ts"],"source":"commit:79bd2775db21"}
+{"id":"c0009","query":"take only a function returned by a ref callback as its cleanup (#5709)","relevant":["src/jsx/dom/index.test.tsx","src/jsx/dom/render.ts"],"source":"commit:1821a1c1624d"}
+{"id":"c0010","query":"do not throw on an optional regex parameter in the middle (#5732)","relevant":["src/router/linear-router/router.test.ts","src/router/linear-router/router.ts"],"source":"commit:ef4f663760e3"}
+{"id":"c0011","query":"end a recursive type of `JSONParsed` with a strict JSON value (#5705)","relevant":["src/utils/types.test.ts","src/utils/types.ts"],"source":"commit:78e7667fc4d1"}
+{"id":"c0012","query":"skip keys with `constructor.prototype` in `parseBody()` (#5681)","relevant":["src/utils/body.test.ts","src/utils/body.ts"],"source":"commit:a325a4916068"}
+{"id":"c0013","query":"reject line breaks in `retry` (#5679)","relevant":["src/helper/streaming/sse.test.tsx","src/helper/streaming/sse.ts"],"source":"commit:79f23af6080a"}
+{"id":"c0014","query":"do not treat a plain object child as an array (#5678)","relevant":["src/jsx/base.ts","src/jsx/index.test.tsx"],"source":"commit:a4b4e9344f54"}
+{"id":"c0015","query":"return undefined for an extension that is an inherited property name (#5677)","relevant":["src/utils/mime.test.ts","src/utils/mime.ts"],"source":"commit:979ebdfd7a62"}
+{"id":"c0016","query":"throw an error if the username or the password is not a string (#5676)","relevant":["src/middleware/basic-auth/index.test.ts","src/middleware/basic-auth/index.ts"],"source":"commit:dd30c11ee00d"}
+{"id":"c0017","query":"keep the malformed path guard in the built output (#5675)","relevant":["src/utils/mount.ts"],"source":"commit:5704c751370e"}
+{"id":"c0018","query":"accept only the canonical encoding of a signature (#5673)","relevant":["src/utils/jwt/jwt.test.ts","src/utils/jwt/jwt.ts"],"source":"commit:c59d3ddad4dc"}
+{"id":"c0019","query":"remove trailing slashes of the base URL without a regular expression (#5672)","relevant":["src/client/utils.test.ts","src/client/utils.ts"],"source":"commit:7d3fc31045e9"}
+{"id":"c0020","query":"do not change the host with a path param (#5669)","relevant":["src/client/utils.test.ts","src/client/utils.ts"],"source":"commit:accfec97bc7e"}
+{"id":"c0021","query":"keep an optional property optional in JSONParsed (#5664)","relevant":["build/json-parsed-exact.test.ts","src/utils/types.ts"],"source":"commit:01b43fbb1b61"}
+{"id":"c0022","query":"isolate the value of each async Provider (#5660)","relevant":["src/jsx/context.ts","src/jsx/index.test.tsx"],"source":"commit:24f5adac3a47"}
+{"id":"c0023","query":"restore the useActionState changes removed by #5636 (#5656)","relevant":["src/jsx/dom/hooks/index.test.tsx","src/jsx/dom/hooks/index.ts"],"source":"commit:e86bdaf4c980"}
+{"id":"c0024","query":"keep JSONParsed cheap for non-recursive types (#5658)","relevant":["src/utils/types.test.ts","src/utils/types.ts"],"source":"commit:75ff8e3ea184"}
+{"id":"c0025","query":"do not depend on DOM-only types (#5653)","relevant":["src/helper/websocket/index.test.ts","src/helper/websocket/index.ts"],"source":"commit:a8ae5b1d6e85"}
+{"id":"c0026","query":"do not accept a lone double quote as a cookie value (#5652)","relevant":["src/utils/cookie.test.ts","src/utils/cookie.ts"],"source":"commit:fd7a3305afcc"}
+{"id":"c0027","query":"send the compressed response headers for HEAD requests (#5651)","relevant":["src/middleware/compress/index.test.ts","src/middleware/compress/index.ts"],"source":"commit:95431d13f868"}
+{"id":"c0028","query":"keep class instances in the init options as they are (#5650)","relevant":["src/client/client.test.ts","src/client/utils.test.ts","src/client/utils.ts"],"source":"commit:a46d6025e4f5"}
+{"id":"c0029","query":"add a typ option to verify the token header (#5639)","relevant":["src/middleware/jwt/index.test.ts","src/utils/jwt/jwt.test.ts","src/utils/jwt/jwt.ts"],"source":"commit:9995a384d90b"}
+{"id":"c0030","query":"add an overwrite option (#5634)","relevant":["src/middleware/secure-headers/index.test.ts","src/middleware/secure-headers/secure-headers.ts"],"source":"commit:0e24cf650659"}
+{"id":"c0031","query":"stop JSONParsed at a recursive JSON type (#5645)","relevant":["src/utils/types.test.ts","src/utils/types.ts"],"source":"commit:ab74a8dd94e3"}
+{"id":"c0032","query":"keep a falsy Suspense fallback (#5644)","relevant":["src/jsx/dom/components.test.tsx","src/jsx/dom/components.ts"],"source":"commit:dea44c8880b9"}
+{"id":"c0033","query":"continue the chain when a Condition returns true in every() (#5392)","relevant":["src/middleware/combine/index.test.ts","src/middleware/combine/index.ts"],"source":"commit:265f36be6293"}
+{"id":"c0034","query":"restore attributes and effects when Suspense children suspend again (#5642)","relevant":["src/jsx/dom/components.test.tsx","src/jsx/dom/render.ts"],"source":"commit:6dc11ed09e25"}
+{"id":"c0035","query":"drop the body when overriding to GET or HEAD (#5641)","relevant":["src/middleware/method-override/index.test.ts","src/middleware/method-override/index.ts"],"source":"commit:64a1d5a9e53b"}
+{"id":"c0036","query":"drop Transfer-Encoding and Keep-Alive from the headers option (#5640)","relevant":["src/helper/proxy/index.test.ts","src/helper/proxy/index.ts"],"source":"commit:69b898ebb717"}
+{"id":"c0037","query":"keep keyed components in order when they update with a reorder (#5637)","relevant":["src/jsx/dom/index.test.tsx","src/jsx/dom/render.ts"],"source":"commit:bfdc9723c347"}
+{"id":"c0038","query":"keep an ErrorBoundary in sync when its parent re-renders (#5638)","relevant":["src/jsx/dom/components.test.tsx","src/jsx/dom/render.ts"],"source":"commit:c49a32dd97bd"}
+{"id":"c0039","query":"reset a form's pending state when its action rejects (#5636)","relevant":["src/jsx/dom/hooks/index.test.tsx","src/jsx/dom/hooks/index.ts","src/jsx/dom/intrinsic-element/components.ts"],"source":"commit:354836132e32"}
+{"id":"c0040","query":"align useActionState with React 19 (#5635)","relevant":["src/jsx/dom/hooks/index.test.tsx","src/jsx/dom/hooks/index.ts"],"source":"commit:0d43a7472ae4"}
+{"id":"c0041","query":"keep independent return types for nine handlers (#5618)","relevant":["src/helper/factory/index.test.ts","src/helper/factory/index.ts"],"source":"commit:1534ffa3e9c5"}
+{"id":"c0042","query":"do not render ref objects as attributes (#5615)","relevant":["src/jsx/base.ts","src/jsx/index.test.tsx","src/jsx/jsx-runtime.test.tsx"],"source":"commit:eb754bd5ef22"}
+{"id":"c0043","query":"do not reuse created directories across toSSG runs (#5381)","relevant":["src/helper/ssg/ssg.test.tsx","src/helper/ssg/ssg.ts"],"source":"commit:7852e0a1e07f"}
+{"id":"c0044","query":"add the CSP nonce to all scripts generated by ErrorBoundary (#5430)","relevant":["src/jsx/components.test.tsx","src/jsx/components.ts"],"source":"commit:bcfd02bb50fb"}
+{"id":"c0045","query":"match the __Secure- and __Host- prefixes case-insensitively in CookieConstraint (#5611)","relevant":["src/utils/cookie.test.ts","src/utils/cookie.ts"],"source":"commit:456fe46354ca"}
+{"id":"c0046","query":"preserve exact media type quality over subtype wildcards (#5427)","relevant":["src/helper/accepts/accepts.test.ts","src/helper/accepts/accepts.ts"],"source":"commit:98b35afc0e8d"}
+{"id":"c0047","query":"preserve commas within quoted entity tags (#5353)","relevant":["src/middleware/etag/index.test.ts","src/middleware/etag/index.ts"],"source":"commit:b3f127207b49"}
+{"id":"c0048","query":"escape double quotes and backslashes in Server-Timing descriptions (#5478)","relevant":["src/middleware/timing/index.test.ts","src/middleware/timing/timing.ts"],"source":"commit:28e7498e88cc"}
+{"id":"c0049","query":"honor an explicit precision of 0 in setMetric (#5363)","relevant":["src/middleware/timing/index.test.ts","src/middleware/timing/timing.ts"],"source":"commit:edae2bf701e3"}
+{"id":"c0050","query":"detect the JSON media type with whitespace before a parameter (#5609)","relevant":["src/client/fetch-result-please.ts","src/client/utils.test.ts"],"source":"commit:c0fd46eb6f9f"}
+{"id":"c0051","query":"do not match a query key across separators (#5607)","relevant":["src/utils/url.test.ts","src/utils/url.ts"],"source":"commit:846e95259bd4"}
+{"id":"c0052","query":"match the __Secure- and __Host- prefixes case-insensitively (#5608)","relevant":["src/utils/cookie.test.ts","src/utils/cookie.ts"],"source":"commit:f98dcc9cc613"}
+{"id":"c0053","query":"reject a signature segment outside the base64url alphabet and a header with crit (#5597)","relevant":["src/utils/jwt/jwt.test.ts","src/utils/jwt/jwt.ts"],"source":"commit:e1dd58856eea"}
+{"id":"c0054","query":"allow `c.header()` after the response body is consumed (#5587)","relevant":["src/context.test.ts","src/context.ts"],"source":"commit:17ad0e21f5a9"}
+{"id":"c0055","query":"preserve encoded duplicate query order (#5495)","relevant":["src/request.test.ts","src/utils/url.test.ts","src/utils/url.ts"],"source":"commit:eb78ecaabe26"}
+{"id":"c0056","query":"allow MessageFunction to return a Response (#5269)","relevant":["src/middleware/bearer-auth/index.test.ts","src/middleware/bearer-auth/index.ts"],"source":"commit:06a45bc3a639"}
+{"id":"c0057","query":"resolve dynamic path prefixes (#5553)","relevant":["src/middleware/mount/index.test.ts","src/middleware/mount/index.ts"],"source":"commit:0ce87717779e"}
+{"id":"c0058","query":"Fix multiline CSS handling in style replacement (#5405)","relevant":["src/helper/css/index.test.tsx","src/helper/css/index.ts"],"source":"commit:5ca49b072075"}
+{"id":"c0059","query":"disallow `getPath` when `strict` is `false` (#5563)","relevant":["src/helper/factory/index.ts","src/hono-base.ts","src/hono.test.ts"],"source":"commit:e9c01079a932"}
+{"id":"c0060","query":"match regex params in basePath() the same way as the router (#5498)","relevant":["src/helper/route/index.test.ts","src/helper/route/index.ts"],"source":"commit:e77c7c8eb9fe"}
+{"id":"c0061","query":"respect q-values in Accept-Encoding for precompressed files (#5436)","relevant":["src/middleware/serve-static/index.test.ts","src/middleware/serve-static/index.ts"],"source":"commit:d54720da8013"}
+{"id":"c0062","query":"keep the descendant combinator before a pseudo-class when minifying (#5451)","relevant":["src/helper/css/common.ts","src/helper/css/index.test.tsx"],"source":"commit:ae401f080004"}
+{"id":"c0063","query":"keep \"//\" inside an unquoted url() when minifying (#5450)","relevant":["src/helper/css/common.ts","src/helper/css/index.test.tsx"],"source":"commit:2013fed5b217"}
+{"id":"c0064","query":"preserve self-closing void elements in cloneElement (#5314)","relevant":["src/jsx/base.test.tsx","src/jsx/base.ts"],"source":"commit:43379d93e23a"}
+{"id":"c0065","query":"only serve GET and HEAD requests (#5514)","relevant":["src/middleware/serve-static/index.test.ts","src/middleware/serve-static/index.ts"],"source":"commit:588ec13fa68e"}
+{"id":"c0066","query":"add Cloudflare Access context (#5233)","relevant":["src/context.test.ts","src/context.ts"],"source":"commit:e78466ef722b"}
+{"id":"c0067","query":"throw on a value that is not JSON serializable in `c.json()` (#5534)","relevant":["src/context.test.ts","src/context.ts"],"source":"commit:2772c28f7a83"}
+{"id":"c0068","query":"`json()` returns unknown (#5533)","relevant":["src/request.test.ts","src/request.ts"],"source":"commit:371b2877e3a5"}
+{"id":"c0069","query":"defer method binding in Context to reduce init cost (#4755)","relevant":["src/context.ts"],"source":"commit:2fa7732e1b1b"}
+{"id":"c0070","query":"preserve `c.req.routeIndex` after `next()` (#4424)","relevant":["src/compose.test.ts","src/compose.ts"],"source":"commit:8d1f39f76c81"}
+{"id":"c0071","query":"match a pattern node once when the path is its token (#5318)","relevant":["src/router/common.case.test.ts","src/router/linear-router/router.test.ts","src/router/trie-router/node.ts"],"source":"commit:9194fcc29c2a"}
+{"id":"c0072","query":"introduce Mount Middleware and deprecate `app.mount` (#5221)","relevant":["src/hono-base.ts","src/middleware/mount/index.test.ts","src/middleware/mount/index.ts"],"source":"commit:ae595de8ae05"}
+{"id":"c0073","query":"reject param patterns that can match an empty string (#5488)","relevant":["src/hono.test.ts","src/router/reg-exp-router/node.ts","src/router/reg-exp-router/router.test.ts"],"source":"commit:3531a00c1ae1"}
+{"id":"c0074","query":"allow JSXNode function component results (#5476)","relevant":["src/jsx/base.test.tsx","src/jsx/base.ts"],"source":"commit:f23b146afcec"}
+{"id":"c0075","query":"return a Response from a short-circuiting middleware in some() (#5391)","relevant":["src/middleware/combine/index.test.ts","src/middleware/combine/index.ts"],"source":"commit:afb2068c1c53"}
+{"id":"c0076","query":"add px to numeric gridGap, gridRowGap and gridColumnGap (#5487)","relevant":["src/jsx/utils.test.ts","src/jsx/utils.ts"],"source":"commit:e5bb2062a3dd"}
+{"id":"c0077","query":"correctly match mixed-case header name in retainedHeader option (#5475)","relevant":["src/middleware/etag/index.test.ts","src/middleware/etag/index.ts"],"source":"commit:c3053ccf14f1"}
+{"id":"c0078","query":"publish to JSR (#5465)","relevant":["adapters/deno/src/conninfo.test.ts","adapters/deno/src/index.ts","adapters/deno/src/websocket.test.ts"],"source":"commit:1c6e060d1309"}
+{"id":"c0079","query":"allow returning a Blob as a response body (#5446)","relevant":["src/context.test.ts","src/context.ts","src/middleware/serve-static/index.test.ts"],"source":"commit:90d02fb1645c"}
+{"id":"c0080","query":"throw JwtTokenInvalid when the signature is not valid base64url (#5379)","relevant":["src/utils/jwt/jwt.test.ts","src/utils/jwt/jwt.ts"],"source":"commit:52febbcc30bc"}
+{"id":"c0081","query":"don't break responses with unparseable JSON bodies (#5377)","relevant":["src/middleware/pretty-json/index.test.ts","src/middleware/pretty-json/index.ts"],"source":"commit:f950277cd3d9"}
+{"id":"c0082","query":"don't match an empty path segment as a param (#5373)","relevant":["src/router/common.case.test.ts","src/router/linear-router/router.ts"],"source":"commit:00ee875728e2"}
+{"id":"c0083","query":"match media types and language tags case-insensitively (#5376)","relevant":["src/helper/accepts/accepts.test.ts","src/helper/accepts/accepts.ts"],"source":"commit:f5a53463ad2f"}
+{"id":"c0084","query":"replace Suspense and ErrorBoundary content across newlines (#5380)","relevant":["src/helper/streaming/sse.test.tsx","src/jsx/components.ts","src/jsx/streaming.ts"],"source":"commit:cb5bea3614e6"}
+{"id":"c0085","query":"optimize matching-head child lookup during reconciliation (#5329)","relevant":["src/jsx/dom/index.test.tsx","src/jsx/dom/render.ts"],"source":"commit:e8c8c21244f8"}
+{"id":"c0086","query":"keep the request media type when reusing a cached body (#5366)","relevant":["src/request.test.ts","src/request.ts"],"source":"commit:edd138ee3049"}
+{"id":"c0087","query":"clamp a negative q to 0, not 1 (#5357)","relevant":["src/utils/accept.test.ts","src/utils/accept.ts"],"source":"commit:9b4e9c2864c3"}
+{"id":"c0088","query":"treat the q parameter name as case-insensitive (#5349)","relevant":["src/utils/accept.test.ts","src/utils/accept.ts"],"source":"commit:65cff90e152d"}
+{"id":"c0089","query":"reduce lookup work for large keyed updates (#5340)","relevant":["benchmarks/jsx-dom/benchmark.ts","src/jsx/dom/index.test.tsx","src/jsx/dom/render.ts"],"source":"commit:7792f5dc14ac"}
+{"id":"c0090","query":"use forEach for consistent handler iteration (#5326)","relevant":["src/hono-base.ts"],"source":"commit:dac5d5794c61"}
+{"id":"c0091","query":"allow symbol keys in Context<any> get and set fallbacks (#5300)","relevant":["src/context.test.ts","src/context.ts"],"source":"commit:e2740d5a1bd0"}
+{"id":"c0092","query":"normalize root WebSocket URLs (#5291)","relevant":["src/client/client.test.ts","src/client/client.ts"],"source":"commit:499c35ebda35"}
+{"id":"c0093","query":"keep a param value of \"index\" in $url() and $path() (#5297)","relevant":["src/client/client.test.ts","src/client/client.ts"],"source":"commit:50b8788cf54c"}
+{"id":"c0094","query":"do not let abort listeners crash abort() (#5274)","relevant":["src/utils/stream.test.ts","src/utils/stream.ts"],"source":"commit:5e5b83d6ed96"}
+{"id":"c0095","query":"allow parsing signed cookies with empty string values (#5246)","relevant":["src/helper/cookie/index.test.ts","src/utils/cookie.test.ts","src/utils/cookie.ts"],"source":"commit:241ae4c72b7a"}
+{"id":"c0096","query":"serialize cached JSON body in cloneRawRequest (#5288)","relevant":["src/request.test.ts","src/request.ts"],"source":"commit:c409d855d91d"}
+{"id":"c0097","query":"drop stale content length for cloned FormData (#5282)","relevant":["src/request.test.ts","src/request.ts"],"source":"commit:612b59c0227b"}
+{"id":"c0098","query":"omit empty query delimiter (#5283)","relevant":["src/client/client.test.ts","src/client/client.ts"],"source":"commit:73794bdabead"}
+{"id":"c0099","query":"support wildcard media types and specificity ordering in defaultMatch (#5255)","relevant":["src/helper/accepts/accepts.test.ts","src/helper/accepts/accepts.ts"],"source":"commit:28a9c128912d"}
+{"id":"c0100","query":"support custom buildSearchParams and filter undefined query in $ws() (#5256)","relevant":["src/client/client.test.ts","src/client/client.ts"],"source":"commit:1096d66e03a3"}
+{"id":"c0101","query":"skip an undefined entry inside a form array (#5280)","relevant":["src/client/client.test.ts","src/client/client.ts"],"source":"commit:c4a44071eee6"}
+{"id":"c0102","query":"skip an undefined entry inside a query array (#5272)","relevant":["src/client/client.test.ts","src/client/utils.test.ts","src/client/utils.ts"],"source":"commit:2059584f8418"}
+{"id":"c0103","query":"skip undefined header and cookie values (#5244)","relevant":["src/client/client.test.ts","src/client/client.ts"],"source":"commit:d6c0b0de163a"}
+{"id":"c0104","query":"match If-None-Match tags with optional whitespace before the comma (#5222)","relevant":["src/middleware/etag/index.test.ts","src/middleware/etag/index.ts"],"source":"commit:f8b7847d755d"}
+{"id":"c0105","query":"execute previous ref cleanup when ref prop changes on re-render (#5264)","relevant":["src/jsx/dom/index.test.tsx","src/jsx/dom/render.ts"],"source":"commit:48e360fcaa10"}
+{"id":"c0106","query":"handle params on unmatched requests (#5268)","relevant":["src/request.test.ts","src/request.ts"],"source":"commit:796776074850"}
+{"id":"c0107","query":"support structured JSON content-types (+json) (#5226)","relevant":["src/middleware/pretty-json/index.test.ts","src/middleware/pretty-json/index.ts"],"source":"commit:5ad469a888f3"}
+{"id":"c0108","query":"avoid truncation on embedded IPv4 addresses in expandIPv6 (#5247)","relevant":["src/utils/ipaddr.test.ts","src/utils/ipaddr.ts"],"source":"commit:c91ec9b60df1"}
+{"id":"c0109","query":"exempt OPTIONS request from CSRF validation (#5250)","relevant":["src/middleware/csrf/index.test.ts","src/middleware/csrf/index.ts"],"source":"commit:eea9735fe308"}
+{"id":"c0110","query":"prevent prefix overmatch on wildcard routes (#5252)","relevant":["src/router/common.case.test.ts","src/router/linear-router/router.ts","src/router/pattern-router/router.ts"],"source":"commit:a19462879716"}
+{"id":"c0111","query":"append Origin to Vary header on OPTIONS preflight (#5235)","relevant":["src/middleware/cors/index.test.ts","src/middleware/cors/index.ts"],"source":"commit:8bf03c377a39"}
+{"id":"c0112","query":"avoid skipping headers when filtering 304 response headers (#5234)","relevant":["src/middleware/etag/index.test.ts","src/middleware/etag/index.ts"],"source":"commit:546eca0c402a"}
+{"id":"c0113","query":"copy pending stream bytes (#5239)","relevant":["src/middleware/etag/digest.test.ts","src/middleware/etag/digest.ts","src/middleware/etag/index.test.ts"],"source":"commit:7195c2486037"}
+{"id":"c0114","query":"prevent URL corruption when replaceUrlParam contains $ replacement tokens (#5227)","relevant":["src/client/utils.test.ts","src/client/utils.ts"],"source":"commit:4eb022de6869"}
+{"id":"c0115","query":"add missing W3C Permissions-Policy directives (#5214)","relevant":["src/middleware/secure-headers/index.test.ts","src/middleware/secure-headers/permissions-policy.ts"],"source":"commit:6ea514d6ff09"}
+{"id":"c0116","query":"send falsy JSON bodies (#5215)","relevant":["src/client/client.test.ts","src/client/client.ts"],"source":"commit:329b6f46865a"}
+{"id":"c0117","query":"pre-join static array header options during initialization (#5210)","relevant":["src/middleware/cors/index.test.ts","src/middleware/cors/index.ts"],"source":"commit:a1e4ac7d46a3"}
+{"id":"c0118","query":"strip trailing question mark correctly for optional params with regex quantifiers (#5209)","relevant":["src/utils/url.test.ts","src/utils/url.ts"],"source":"commit:d982f637ebab"}
+{"id":"c0119","query":"stabilize digest across stream chunks (#5205)","relevant":["src/middleware/etag/digest.ts","src/middleware/etag/index.test.ts"],"source":"commit:26de73133b85"}
+{"id":"c0120","query":"serialize multiple cookies correctly (#5202)","relevant":["src/client/client.test.ts","src/client/client.ts"],"source":"commit:f2a72d333aed"}
+{"id":"c0121","query":"resolve incorrect incremental hashing for chunked responses (#5199)","relevant":["src/middleware/etag/digest.ts","src/middleware/etag/index.test.ts"],"source":"commit:8a5852d4c1d0"}
+{"id":"c0122","query":"render async children of document metadata tags instead of [object Promise] (#5204)","relevant":["src/jsx/intrinsic-element/components.test.tsx","src/jsx/intrinsic-element/components.ts"],"source":"commit:765d13b00913"}
+{"id":"c0123","query":"output standard empty parentheses () instead of none for disabled Permissions-Policy directives (#5197)","relevant":["src/middleware/secure-headers/index.test.ts","src/middleware/secure-headers/secure-headers.ts"],"source":"commit:13a9481ee181"}
+{"id":"c0124","query":"skip unsafe methods or error responses on non-* case (#5196)","relevant":["src/middleware/etag/index.test.ts","src/middleware/etag/index.ts"],"source":"commit:f6aa913c3f89"}
+{"id":"c0125","query":"re-acquire writer lock when pipe() throws (#4988)","relevant":["src/utils/stream.test.ts","src/utils/stream.ts"],"source":"commit:cd31bc196eb2"}
+{"id":"c0126","query":"count every slash a pattern consumes (#5189)","relevant":["src/router/common.case.test.ts","src/router/trie-router/node.test.ts","src/router/trie-router/node.ts"],"source":"commit:569b4191a291"}
+{"id":"c0127","query":"set Vary: Accept-Encoding on negotiated responses (#5137)","relevant":["src/middleware/compress/index.test.ts","src/middleware/compress/index.ts"],"source":"commit:8f0702827002"}
+{"id":"c0128","query":"add HTTP fields newly registered with IANA (#5153)","relevant":["src/utils/headers.ts"],"source":"commit:5d911d2ab7bc"}
+{"id":"c0129","query":"add method-not-allowed middleware (#5132)","relevant":["src/middleware/method-not-allowed/index.test.ts","src/middleware/method-not-allowed/index.ts"],"source":"commit:1f707c56378a"}
+{"id":"c0130","query":"add React-compatible overloads to useRef (#5063)","relevant":["src/jsx/dom/index.test.tsx","src/jsx/dom/intrinsic-element/components.ts","src/jsx/hooks/index.ts"],"source":"commit:2df0b4765916"}
+{"id":"c0131","query":"add first-class support for QUERY requests (#5119)","relevant":["src/middleware/cache/index.test.ts","src/middleware/cache/index.ts"],"source":"commit:3bc96ba915bf"}
+{"id":"c0132","query":"allow QUERY by default as a first-class method (#5115)","relevant":["src/middleware/cors/index.test.ts","src/middleware/cors/index.ts"],"source":"commit:75b8a4932a24"}
+{"id":"c0133","query":"support conditional requests for the QUERY method (#5111)","relevant":["src/middleware/etag/index.test.ts","src/middleware/etag/index.ts"],"source":"commit:2159deb4bdd0"}
+{"id":"c0134","query":"restore the `env` field initializer (#5186)","relevant":["src/context.ts"],"source":"commit:5fc8aadf7ac9"}
+{"id":"c0135","query":"restore the rest parameter in `fetch` (#5184)","relevant":["src/hono-base.ts"],"source":"commit:3b3ee4b7667d"}
+{"id":"c0136","query":"probe the body cache without allocating (#5176)","relevant":["src/request.ts"],"source":"commit:fc8bd834dd2e"}
+{"id":"c0137","query":"allocate `#validatedData` lazily (#5175)","relevant":["src/request.ts"],"source":"commit:b2070d0ddd86"}
+{"id":"c0138","query":"drop the throwaway `env` field initializer (#5174)","relevant":["src/context.ts"],"source":"commit:3fbbd96ace3d"}
+{"id":"c0139","query":"refactor `tryDecodeURIComponent` (#5158)","relevant":["src/request.ts","src/utils/cookie.ts","src/utils/url.ts"],"source":"commit:3098a3ab239e"}
+{"id":"c0140","query":"skip Headers creation when there are no headers to merge (#5122)","relevant":["src/context.ts"],"source":"commit:2739eb5c52a7"}
+{"id":"c0141","query":"replace regex tests with indexOf (#5121)","relevant":["src/request.ts","src/utils/url.ts"],"source":"commit:62edfe2cb9cc"}
+{"id":"c0142","query":"iterate the header record with for..in (#5118)","relevant":["src/context.ts"],"source":"commit:600a8ccdb85f"}
+{"id":"c0143","query":"avoid rest parameter in `fetch` (#5113)","relevant":["src/hono-base.ts"],"source":"commit:640b756ffa94"}
+{"id":"c0144","query":"handle useSyncExternalStore subscription and snapshot changes (#5166)","relevant":["src/jsx/hooks/dom.test.tsx","src/jsx/hooks/index.ts"],"source":"commit:224d2f5cbf2b"}
+{"id":"c0145","query":"relax name validation when parsing Cookie header (#5164)","relevant":["src/utils/cookie.test.ts","src/utils/cookie.ts"],"source":"commit:09cf01c0a85d"}
+{"id":"c0146","query":"keep CSP callbacks scoped to their header (#5147)","relevant":["src/middleware/secure-headers/index.test.ts","src/middleware/secure-headers/secure-headers.ts"],"source":"commit:402eb3abe561"}
+{"id":"c0147","query":"emit empty id field to reset Last-Event-ID (#5138)","relevant":["src/helper/streaming/sse.test.tsx","src/helper/streaming/sse.ts"],"source":"commit:44f884321a1d"}
+{"id":"c0148","query":"emit retry feild when retry is `0` (#5135)","relevant":["src/helper/streaming/sse.test.tsx","src/helper/streaming/sse.ts"],"source":"commit:aeba9ece778f"}
+{"id":"c0149","query":"fix multipart boundary mismatch in `cloneRawRequest` (#5133)","relevant":["src/request.test.ts","src/request.ts"],"source":"commit:d7964503c956"}
+{"id":"c0150","query":"reuse cached formData in `parseBody()` (#5131)","relevant":["src/request.test.ts","src/utils/body.ts"],"source":"commit:80959d47d56a"}
+{"id":"c0151","query":"set duplex when forwarding a stream body in query mode (#5110)","relevant":["src/middleware/method-override/index.test.ts","src/middleware/method-override/index.ts"],"source":"commit:e0cdeb0a89e7"}
+{"id":"c0152","query":"replaceUrlParam should not match a param that prefixes another (#5096)","relevant":["src/client/utils.test.ts","src/client/utils.ts"],"source":"commit:653025e5c3a5"}
+{"id":"c0153","query":"do not compress 206 Partial Content responses (#5020)","relevant":["src/middleware/compress/index.test.ts","src/middleware/compress/index.ts"],"source":"commit:67efb27f7bcb"}
+{"id":"c0154","query":"deduplicate Cache-Control directives case-insensitively (#5025)","relevant":["src/middleware/cache/index.test.ts","src/middleware/cache/index.ts"],"source":"commit:a48c8bf248ee"}
+{"id":"c0155","query":"treat If-None-Match: `*` as a match (#5084)","relevant":["src/middleware/etag/index.test.ts","src/middleware/etag/index.ts"],"source":"commit:2126289c15b0"}
+{"id":"c0156","query":"strip extra properties from array types in JSONParsed (#5103)","relevant":["src/utils/types.test.ts","src/utils/types.ts"],"source":"commit:ab590e4ec8be"}
+{"id":"c0157","query":"merge function headers with per-request headers (#5092)","relevant":["src/client/client.test.ts","src/client/client.ts"],"source":"commit:f9992096de71"}
+{"id":"c0158","query":"avoid circular dependency between body.ts and request.ts (#5071)","relevant":["src/utils/body.ts"],"source":"commit:82b321b5b0e7"}
+{"id":"c0159","query":"treat empty string content as found (#5062)","relevant":["src/middleware/serve-static/index.test.ts","src/middleware/serve-static/index.ts"],"source":"commit:03a9416a13a6"}
+{"id":"c0160","query":"make merged context-isolation tests pass tsc type check (#5037)","relevant":["src/jsx/components.test.tsx","src/jsx/context-isolation.test.ts","src/jsx/index.test.tsx"],"source":"commit:d4853a8f2794"}
+{"id":"c0161","query":"cast awaitedFallback through unknown to fix Deno type check (#5036)","relevant":["src/jsx/components.ts"],"source":"commit:6735fea78db8"}
+{"id":"c0162","query":"render the unspecified address binary as \"::\" (#4998)","relevant":["src/utils/ipaddr.test.ts","src/utils/ipaddr.ts"],"source":"commit:c78932d745cd"}
+{"id":"c0163","query":"Test/add test for middleware timing (#4991)","relevant":["src/middleware/timing/index.test.ts","src/middleware/timing/timing.ts"],"source":"commit:5ef800ee4500"}
+{"id":"c0164","query":"expand \"::\" to eight zero groups (#4973)","relevant":["src/utils/ipaddr.test.ts","src/utils/ipaddr.ts"],"source":"commit:d22ff9c6fec1"}
+{"id":"c0165","query":"Test/improve tests on languages middleware (#4980)","relevant":["src/middleware/language/index.test.ts","src/middleware/language/language.ts"],"source":"commit:8e2cccc2fb38"}
+{"id":"c0166","query":"mention verifyToken in missing-options error message (#4987)","relevant":["src/middleware/bearer-auth/index.test.ts","src/middleware/bearer-auth/index.ts"],"source":"commit:413d3cbd0e36"}
+{"id":"c0167","query":"do not compress a single 0 group to `::` (#4971)","relevant":["src/utils/ipaddr.test.ts","src/utils/ipaddr.ts"],"source":"commit:bcd290a64c0b"}
+{"id":"c0168","query":"add contentTypeFilter option and `COMPRESSIBLE_CONTENT_TYPE_REGEX` re-export (#4961)","relevant":["src/middleware/compress/index.test.ts","src/middleware/compress/index.ts"],"source":"commit:c968177d9c11"}
+{"id":"c0169","query":"export the Context class publicly (#4543)","relevant":["src/index.ts"],"source":"commit:c84c5d2d46ca"}
+{"id":"c0170","query":"normalize all backslashes in file paths, not just the first (#4962)","relevant":["src/utils/filepath.test.ts","src/utils/filepath.ts"],"source":"commit:82dad6297c90"}
+{"id":"c0171","query":"add msgpack as a compressible content type (#4957)","relevant":["src/utils/compress.ts"],"source":"commit:6bc0dff27768"}
+{"id":"c0172","query":"respect Accept-Encoding when encoding option is set (#4951)","relevant":["src/middleware/compress/index.test.ts","src/middleware/compress/index.ts"],"source":"commit:f0ed2465913f"}
+{"id":"c0173","query":"specify charset parameter per MIME type instead of mechanical detection (#4912)","relevant":["src/utils/mime.test.ts","src/utils/mime.ts"],"source":"commit:a192df084472"}
+{"id":"c0174","query":"widen jsx and jsxFn children to Child[] (#4947)","relevant":["src/jsx/base.test.tsx","src/jsx/base.ts"],"source":"commit:eb2d0c238adb"}
+{"id":"c0175","query":"preserve the base path of the mounted route() app (#4942)","relevant":["src/helper/route/index.test.ts","src/hono-base.ts","src/hono.test.ts"],"source":"commit:dcabbece3478"}
+{"id":"c0176","query":"upgrade `@hono/node-server` to v2 and fix abort handling (#4940)","relevant":["runtime-tests/node/index.test.ts","src/utils/stream.ts"],"source":"commit:e2f252a8745e"}
+{"id":"c0177","query":"add `bytes()` (#4921)","relevant":["src/request.test.ts","src/request.ts"],"source":"commit:54f2f0cfdae6"}
+{"id":"c0178","query":"key cache entries by configured vary headers (#4915)","relevant":["src/middleware/cache/index.test.ts","src/middleware/cache/index.ts"],"source":"commit:e59db594fbd2"}
+{"id":"c0179","query":"make bearerAuth generic for typed context in verifyToken (#4913)","relevant":["src/middleware/bearer-auth/index.test.ts","src/middleware/bearer-auth/index.ts"],"source":"commit:48a7ccbc0eca"}
+{"id":"c0180","query":"return the first cookie when there are multiple cookies with the same name (#4922)","relevant":["src/utils/cookie.test.ts","src/utils/cookie.ts"],"source":"commit:ff7522fdccef"}
+{"id":"c0181","query":"propagate middleware response types to app.on overloads (#4906)","relevant":["src/types.test.ts","src/types.ts"],"source":"commit:52aaaf9714b0"}
+{"id":"c0182","query":"make origin optional in CORSOptions (#4905)","relevant":["src/middleware/cors/index.test.ts","src/middleware/cors/index.ts"],"source":"commit:76d5589e9b05"}
+{"id":"c0183","query":"add `atom+xml` and `rss+xml` to `defaultExtensionMap` (#4899)","relevant":["src/helper/ssg/ssg.test.tsx","src/helper/ssg/ssg.ts"],"source":"commit:8f027e5574e9"}
+{"id":"c0184","query":"normalize SVG attributes on the <svg> root element (#4893)","relevant":["src/jsx/base.test.tsx","src/jsx/base.ts","src/jsx/index.test.tsx"],"source":"commit:bfba97ca7ea3"}
+{"id":"c0185","query":"handle Content-Type with charset parameter (#4894)","relevant":["src/middleware/method-override/index.test.ts","src/middleware/method-override/index.ts"],"source":"commit:027e3dfca9d5"}
+{"id":"c0186","query":"support single-line PEM keys (#4889)","relevant":["src/utils/jwt/jws.ts","src/utils/jwt/jwt.test.ts"],"source":"commit:18fe604c8cef"}
+{"id":"c0187","query":"add `onCacheNotAvailable` option (#4876)","relevant":["src/middleware/cache/index.test.ts","src/middleware/cache/index.ts"],"source":"commit:faa6c46a1aa3"}
+{"id":"c0188","query":"add `skip` option (#4862)","relevant":["src/middleware/trailing-slash/index.test.ts","src/middleware/trailing-slash/index.ts"],"source":"commit:f23e97b7f300"}
+{"id":"c0189","query":"infer response type from last handler in app.on 9- and 10-handler overloads (#4865)","relevant":["src/types.test.ts","src/types.ts"],"source":"commit:1aa32fb91e7b"}
+{"id":"c0190","query":"convert strong ETag to weak ETag when compressing (#4848)","relevant":["src/middleware/compress/index.test.ts","src/middleware/compress/index.ts"],"source":"commit:0bce36bf368c"}
+{"id":"c0191","query":"apply select value after children are rendered (#4847)","relevant":["src/jsx/dom/index.test.tsx","src/jsx/dom/render.ts"],"source":"commit:75b4308496d6"}
+{"id":"c0192","query":"reflect request origin when credentials is true with wildcard (#4813)","relevant":["src/middleware/cors/index.test.ts","src/middleware/cors/index.ts"],"source":"commit:66fe9feec2bf"}
+{"id":"c0193","query":"pass SSG_CONTEXT to forGetInfoURLRequest (#4810)","relevant":["src/helper/ssg/ssg.test.tsx","src/helper/ssg/ssg.ts"],"source":"commit:be85106d45e7"}
+{"id":"c0194","query":"add `PickResponseByStatusCode` type (#4791)","relevant":["src/client/client.test.ts","src/client/index.ts","src/client/types.ts"],"source":"commit:d1722e3e56a9"}
+{"id":"c0195","query":"remove `parseBody` from bodyCache to prevent TypeError (#4807)","relevant":["src/request.test.ts","src/request.ts"],"source":"commit:8bd9dddce20e"}
+{"id":"c0196","query":"escape regex metacharacters in bearer auth prefix option (#4750)","relevant":["src/middleware/bearer-auth/index.test.ts","src/middleware/bearer-auth/index.ts"],"source":"commit:0c0bf8d78994"}
+{"id":"c0197","query":"Normalize input extension to lowercase before MIME check (#4800)","relevant":["src/utils/mime.test.ts","src/utils/mime.ts"],"source":"commit:488ea6ab3e60"}
+{"id":"c0198","query":"support function-based options (#4780)","relevant":["src/middleware/jsx-renderer/index.test.tsx","src/middleware/jsx-renderer/index.ts"],"source":"commit:58825a72f7cc"}
+{"id":"c0199","query":"replace regex split to mitigate ReDoS (#4758)","relevant":["src/utils/accept.test.ts","src/utils/accept.ts"],"source":"commit:508695629806"}
+{"id":"c0200","query":"Fix \"Invalid state: Controller is already closed\" (#4770)","relevant":["src/jsx/streaming.test.tsx","src/jsx/streaming.ts"],"source":"commit:b8cff189051d"}
+{"id":"c0201","query":"validate token format in decode and decodeHeader functions (#4752)","relevant":["src/utils/jwt/jwt.test.ts","src/utils/jwt/jwt.ts"],"source":"commit:8c4d7f3d2fee"}
+{"id":"c0202","query":"return `string | undefined` from param() when path type is any (#4723)","relevant":["src/request.test.ts","src/request.ts","src/types.test.ts"],"source":"commit:0f499152ee20"}
+{"id":"c0203","query":"specify the return type of `tryDecodeURI` (#4779)","relevant":["src/utils/url.ts"],"source":"commit:80a9837904c3"}
+{"id":"c0204","query":"preserve route schema in ApplyGlobalResponse (#4777)","relevant":["src/client/client.test.ts","src/client/types.ts"],"source":"commit:076823220335"}
+{"id":"c0205","query":"prevent memory leak by avoiding mutation of options object (#4759)","relevant":["src/utils/jwt/jwt.test.ts","src/utils/jwt/jwt.ts"],"source":"commit:bda46ac1147e"}
+{"id":"c0206","query":"correct middleware types (#4774)","relevant":["src/types.test.ts","src/types.ts"],"source":"commit:0f505f4d0f73"}
+{"id":"c0207","query":"remove DOM type dependencies from ClientResponse and request method (#4768)","relevant":["src/client/types.ts","src/hono-base.ts"],"source":"commit:eb9c11261423"}
+{"id":"c0208","query":"fix `JwtVariables` for `ContextVariableMap` (#4764)","relevant":["src/middleware/jwt/index.test.ts","src/middleware/jwt/index.ts"],"source":"commit:b1df30439afc"}
+{"id":"c0209","query":"use `Math.floor` instead of bitwise OR for safe timestamp (#4754)","relevant":["src/utils/jwt/jwt.test.ts","src/utils/jwt/jwt.ts"],"source":"commit:e4602ad11a28"}
+{"id":"c0210","query":"prevent type diff bug in form data parsing (#4753)","relevant":["src/validator/validator.test.ts","src/validator/validator.ts"],"source":"commit:4bb70fafbc48"}
+{"id":"c0211","query":"revert PR #4707 (#4757)","relevant":["src/context.ts"],"source":"commit:212c64f2c262"}
+{"id":"c0212","query":"export `ApplyGlobalResponse` from `hono/client` (#4743)","relevant":["src/client/index.ts"],"source":"commit:91ef235f9fd3"}
+{"id":"c0213","query":"use `createResponseInstance` for new Response (#4733)","relevant":["src/context.ts"],"source":"commit:a340a25fc606"}
+{"id":"c0214","query":"improve performance (1.5x ~ 2.0x) (#4724)","relevant":["src/router/trie-router/node.test.ts","src/router/trie-router/node.ts"],"source":"commit:bd26c3129f8e"}
+{"id":"c0215","query":"Add exports field to ExecutionContext (#4719)","relevant":["src/context.ts"],"source":"commit:b85c1e032864"}
+{"id":"c0216","query":"add progressive locale code truncation to normalizeLanguage (#4717)","relevant":["src/middleware/language/index.test.ts","src/middleware/language/language.ts"],"source":"commit:02346c6d945a"}
+{"id":"c0217","query":"add fast path to c.json() matching c.text() optimization (#4707)","relevant":["src/context.ts"],"source":"commit:7438ab93553c"}
+{"id":"c0218","query":"add `alwaysRedirect` option to support wildcard routes (#4658)","relevant":["src/middleware/trailing-slash/index.test.ts","src/middleware/trailing-slash/index.ts"],"source":"commit:034223f1bf8d"}
+{"id":"c0219","query":"add context key and callback options (#4645)","relevant":["src/middleware/basic-auth/index.test.ts","src/middleware/basic-auth/index.ts"],"source":"commit:bf37828d6df5"}
+{"id":"c0220","query":"Add  `ApplyGlobalResponse` type helper for RPC Client (#4556)","relevant":["src/client/client.test.ts","src/client/types.ts"],"source":"commit:69f303e0c3a4"}
+{"id":"c0221","query":"skip undefined values in form data serialization (#4732)","relevant":["src/client/client.test.ts","src/client/client.ts"],"source":"commit:67ac19a99ff2"}
+{"id":"c0222","query":"flatten children once at the start to avoid repeated flattening (#4730)","relevant":["src/jsx/dom/index.test.tsx","src/jsx/dom/render.ts"],"source":"commit:11a19424497a"}
+{"id":"c0223","query":"handle empty arrays in render children loop (#4729)","relevant":["src/jsx/dom/index.test.tsx","src/jsx/dom/render.ts"],"source":"commit:11c7828fa7c4"}
+{"id":"c0224","query":"determine if rendered or not by `node.vC[0]` instead of referring to `node.pP` (#4663)","relevant":["src/jsx/dom/index.test.tsx","src/jsx/dom/render.ts"],"source":"commit:3d536ff38d5c"}
+{"id":"c0225","query":"ignore fragment identifiers in getPath() (#4627)","relevant":["src/utils/url.test.ts","src/utils/url.ts"],"source":"commit:0c1d4c76cf6b"}
+{"id":"c0226","query":"make auth-scheme case-insensitive (#4659)","relevant":["src/middleware/bearer-auth/index.test.ts","src/middleware/bearer-auth/index.ts"],"source":"commit:3aa2f9ae0957"}
+{"id":"c0227","query":"preserve context when using await before html helper (#4662)","relevant":["src/jsx/context.ts","src/jsx/index.test.tsx"],"source":"commit:cea7b7b993af"}
+{"id":"c0228","query":"handle `\\r` and `\\r\\n` line endings in writeSSE (#4644)","relevant":["src/helper/streaming/sse.test.tsx","src/helper/streaming/sse.ts"],"source":"commit:2a9cd953b6e9"}
+{"id":"c0229","query":"use `unique symbol` for more accurate typing. (#4651)","relevant":["src/request/constants.ts"],"source":"commit:a5be555b3163"}
+{"id":"c0230","query":"export `AlgorithmTypes` (#4642)","relevant":["src/middleware/jwt/index.ts"],"source":"commit:61498bb163b7"}
+{"id":"c0231","query":"mark allowedAlgorithms, so the user can pass a `const` array (#4641)","relevant":["src/utils/jwt/jwt.ts","src/utils/jwt/types.ts"],"source":"commit:d130f76cb105"}
+{"id":"c0232","query":"exclude $all from ClientRequest type (#4611)","relevant":["src/client/types.test.ts","src/client/types.ts"],"source":"commit:5d4e6aa897f0"}

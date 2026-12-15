@@ -737,6 +737,183 @@ impl Resolver {
         Some(self.jvm_decl_rows[owner_row].kind)
     }
 
+    /// Package-aware Java `super.m()`, `super::m`, and qualified
+    /// `Interface.super.m()` / `Outer.super.m()` dispatch over `jvm_heritage`.
+    ///
+    /// Excludes `private` methods and `interface static` methods recorded in
+    /// `JavaFacts`, and fails closed (`None`) whenever an external/opaque
+    /// supertype may supply the method, when multiple declarations tie, or when
+    /// `jvm_heritage` rows are absent (e.g. pre-`JavaFacts` cached payloads).
+    pub(super) fn java_super_method_target(
+        &self,
+        site: &NameSite<'_>,
+        method: &str,
+        qualifier: Option<&str>,
+    ) -> Option<DeclId> {
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
+        let owner = self.scope_at(site.file, site.byte_offset)?;
+        if let Some(qual) = qualifier {
+            let NameVerdict::Decl(qual_id) = self.resolve_name(site, qual, Namespace::Type) else {
+                return None;
+            };
+            let qual_row = self.jvm_row_of(&qual_id)?;
+            let qual_kind = self.jvm_decl_rows[qual_row].kind;
+            if qual_kind == SymbolKind::Interface {
+                let in_heritage = self
+                    .type_chain(owner)
+                    .into_iter()
+                    .any(|ty| self.java_type_has_direct_heritage(ty, qual_row));
+                if !in_heritage {
+                    return None;
+                }
+                return match self.java_super_own_method(site.file, qual_row, method) {
+                    Some(NameVerdict::Decl(id)) => Some(id),
+                    Some(_) => None,
+                    None => self.java_super_walk(site.file, qual_row, method),
+                };
+            }
+            if self.type_chain(owner).contains(&qual_row) {
+                return self.java_super_walk(site.file, qual_row, method);
+            }
+            return None;
+        }
+        self.java_super_walk(site.file, owner, method)
+    }
+
+    /// Own non-private, non-interface-static methods named `method` declared on
+    /// `super_row`.
+    fn java_super_own_method(
+        &self,
+        file: &str,
+        super_row: usize,
+        method: &str,
+    ) -> Option<NameVerdict> {
+        let super_kind = self.jvm_decl_rows[super_row].kind;
+        let own: Vec<&JvmDecl> = self
+            .own_members(file, super_row, method, Namespace::Method)
+            .into_iter()
+            .filter(|row| {
+                !row.private_member
+                    && !(super_kind == SymbolKind::Interface && row.interface_static_method)
+            })
+            .collect();
+        self.verdict_from_rows(file, &own, Namespace::Method)
+    }
+
+    /// Resolves one `jvm_heritage` spelling on `owner` in `owner`'s declaring
+    /// file, package, and enclosing scope.
+    fn java_resolve_heritage_row(&self, owner: usize, spelling: &str) -> Option<usize> {
+        if spelling == devmap_extract::model::OPAQUE_BASE {
+            return None;
+        }
+        let decl = &self.jvm_decl_rows[owner];
+        let declaring_scope = self.parent_type(owner);
+        let language = if decl.id.file.ends_with(".java") {
+            "java"
+        } else {
+            "kotlin"
+        };
+        let verdict = if spelling.contains('.') {
+            self.resolve_chain_qualified(
+                &decl.id.file,
+                language,
+                decl.package.as_str(),
+                declaring_scope,
+                spelling,
+                Namespace::Type,
+            )
+        } else {
+            self.resolve_lexical(
+                &decl.id.file,
+                language,
+                decl.package.as_str(),
+                declaring_scope,
+                spelling,
+                Namespace::Type,
+                false,
+                false,
+            )
+        };
+        match verdict {
+            NameVerdict::Decl(id) => self.jvm_row_of(&id),
+            _ => None,
+        }
+    }
+
+    /// Whether `target_row` is a direct `jvm_heritage` supertype of `owner`.
+    fn java_type_has_direct_heritage(&self, owner: usize, target_row: usize) -> bool {
+        let Some(heritage) = self.jvm_heritage.get(&owner) else {
+            return false;
+        };
+        heritage.iter().any(|(spelling, _)| {
+            self.java_resolve_heritage_row(owner, spelling) == Some(target_row)
+        })
+    }
+
+    /// Bounded BFS walk over `jvm_heritage` starting from `start_owner`'s
+    /// direct supertypes (never inspecting `start_owner` itself).
+    fn java_super_walk(&self, file: &str, start_owner: usize, method: &str) -> Option<DeclId> {
+        self.jvm_heritage.get(&start_owner)?;
+        let mut visited: HashSet<usize> = HashSet::from([start_owner]);
+        let mut parents: Vec<usize> = vec![start_owner];
+        let mut iface_hits: Vec<DeclId> = Vec::new();
+        let mut unresolved = false;
+
+        for _ in 0..INHERITANCE_DEPTH_MAX {
+            if parents.is_empty() {
+                break;
+            }
+            let mut class_hits: Vec<DeclId> = Vec::new();
+            let mut next_parents: Vec<usize> = Vec::new();
+
+            for parent in parents {
+                let Some(heritage) = self.jvm_heritage.get(&parent) else {
+                    continue;
+                };
+                for (spelling, _offset) in heritage {
+                    let Some(super_row) = self.java_resolve_heritage_row(parent, spelling) else {
+                        unresolved = true;
+                        continue;
+                    };
+                    if !visited.insert(super_row) {
+                        continue;
+                    }
+                    let super_kind = self.jvm_decl_rows[super_row].kind;
+                    match self.java_super_own_method(file, super_row, method) {
+                        Some(NameVerdict::Decl(id)) => {
+                            if super_kind == SymbolKind::Interface {
+                                iface_hits.push(id);
+                            } else {
+                                class_hits.push(id);
+                            }
+                        }
+                        Some(_) => return None,
+                        None => next_parents.push(super_row),
+                    }
+                }
+            }
+
+            class_hits.sort();
+            class_hits.dedup();
+            if class_hits.len() == 1 {
+                return class_hits.into_iter().next();
+            }
+            if class_hits.len() > 1 {
+                return None;
+            }
+            parents = next_parents;
+        }
+
+        if unresolved {
+            return None;
+        }
+        iface_hits.sort();
+        iface_hits.dedup();
+        (iface_hits.len() == 1)
+            .then(|| iface_hits.into_iter().next())
+            .flatten()
+    }
+
     // ------------------------------------------------------------ rank 4
 
     fn explicit_import_rank(
