@@ -154,6 +154,7 @@ func TestARecordedReviewDischargesLLMReviewUntilTheContentMoves(t *testing.T) {
 			{ID: "a", Persona: "design_critic", Status: dc.ReviewerCompleted},
 			{ID: "b", Persona: "design_critic", Status: dc.ReviewerCompleted},
 		},
+		Verdict: dc.VerdictPassed,
 	}
 	if err := record.Sign("harness", priv); err != nil {
 		t.Fatal(err)

@@ -87,6 +87,7 @@ type wireResult struct {
 	CoverageUnmeasured    []string                  `json:"coverage_unmeasured"`
 	CoverageGaps          []CoverageGap             `json:"coverage_gaps"`
 	CoverageSkippedByType []string                  `json:"coverage_skipped_by_type"`
+	CoverageWarnings      []string                  `json:"coverage_warnings"`
 	Substance             *Substance                `json:"substance"`
 	StubASTDegraded       []string                  `json:"stub_ast_degraded"`
 	BinaryScanDegraded    []BinaryScanDegradedEntry `json:"binary_scan_degraded"`
