@@ -83,6 +83,7 @@ type Summary struct {
 	LeaveOneRepoOut map[string]Estimate `json:"leave_one_repo_out"`
 	Verdicts        map[string]string   `json:"verdicts"`
 	SpentUSD        float64             `json:"spent_usd"`
+	Ergonomics      *ErgonomicsReport   `json:"ergonomics,omitempty"`
 }
 
 func jsonIndent() json.Options { return jsontext.WithIndent("  ") }
@@ -113,6 +114,11 @@ func cmdAnalyze(c *config) error {
 	s := summarizeTuned(c.tag, rows, tuned)
 	s.SpentUSD, _, _ = c.spent()
 	s.LeaveOneRepoOut = leaveOneRepoOut(s.Tasks, repoOf)
+	erg, err := loadOrRunErgonomics(c)
+	if err != nil {
+		return err
+	}
+	s.Ergonomics = erg
 	b, err := json.Marshal(s, jsonIndent())
 	if err != nil {
 		return err
@@ -472,6 +478,9 @@ func report(s Summary) string {
 			fmt.Fprintf(&b, "| %s | %s | %s | %d | %.2f | %.0f | %.0f | $%.3f | %.2f | %d | %d | %d | %.0f / %.0f / %.0f / %.0f |\n",
 				t.Task, t.Stratum, arm, a.Runs, a.Pass, a.Tokens, a.Uncached, a.Cost, a.CV, a.Exercised, a.Censored, a.Invalid, a.Class[0], a.Class[1], a.Class[2], a.Class[3])
 		}
+	}
+	if s.Ergonomics != nil {
+		b.WriteString(renderErgonomicsMarkdown(s.Ergonomics))
 	}
 	return b.String()
 }
