@@ -76,6 +76,8 @@ jobs:
 
       - name: Parity matrix
         run: npm run check:parity-matrix
+      - name: Generated docs
+        run: npm run check:gen-docs
 
       - name: Release identity
         run: |
