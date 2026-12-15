@@ -199,13 +199,120 @@ func winComponent(part string) string {
 	return part
 }
 
+// stripWindowsExtendedPrefix strips Windows extended-length and device prefixes
+// (`\\?\`, `//?/`, `\\.\`, `//./`, and their `UNC` forms) cross-platform and
+// reports whether a prefix was removed.
+func stripWindowsExtendedPrefix(p string) (string, bool) {
+	slashed := normalizeSlashes(cleanInput(p))
+	var rest string
+	switch {
+	case strings.HasPrefix(slashed, "//?/"):
+		rest = slashed[len("//?/"):]
+	case strings.HasPrefix(slashed, "//./"):
+		rest = slashed[len("//./"):]
+	default:
+		return p, false
+	}
+	if len(rest) >= 4 && strings.EqualFold(rest[:4], "UNC/") {
+		return "//" + rest[4:], true
+	}
+	return rest, true
+}
+
+// splitWindowsDrive inspects a slash-normalized path for a Windows drive prefix.
+// For `C:/...` it returns (lowercased drive letter, "/...", abs=true, rel=false).
+// For `C:` or `C:foo` it returns (lowercased drive letter, rest, abs=false, rel=true).
+func splitWindowsDrive(slashed string) (drive byte, rest string, abs, rel bool) {
+	if len(slashed) < 2 || !isWindowsDriveComponent(slashed[:2]) {
+		return 0, "", false, false
+	}
+	d := slashed[0]
+	if d >= 'A' && d <= 'Z' {
+		d += 'a' - 'A'
+	}
+	if len(slashed) >= 3 && slashed[2] == '/' {
+		return d, slashed[2:], true, false
+	}
+	return d, slashed[2:], false, true
+}
+
+// relCleanedSlash returns target relative to base for two cleaned slash-rooted
+// paths ("/..."), or ("", false) when target is outside base.
+func relCleanedSlash(base, target string) (string, bool) {
+	if base == "/" {
+		rel := strings.TrimPrefix(target, "/")
+		if rel == "" {
+			return ".", true
+		}
+		return rel, true
+	}
+	if target == base {
+		return ".", true
+	}
+	if strings.HasPrefix(target, base+"/") {
+		return target[len(base)+1:], true
+	}
+	return "", false
+}
+
+// lexicalWindowsDriveRel computes the relative path for a Windows drive-absolute
+// target against root (also Windows drive-absolute), comparing drive letters
+// case-insensitively so resolution is identical on every OS.
+func lexicalWindowsDriveRel(root, rootStripped string, rawDrive byte, rawRest string) (string, bool) {
+	rawCleaned, settled := settlePath(rawRest)
+	if !settled {
+		return "", false
+	}
+	rootSlashed := normalizeSlashes(cleanInput(rootStripped))
+	if rootDrive, rootRest, rootAbs, _ := splitWindowsDrive(rootSlashed); rootAbs && rootDrive == rawDrive {
+		if rootCleaned, ok := settlePath(rootRest); ok {
+			if rel, inside := relCleanedSlash(rootCleaned, rawCleaned); inside {
+				return rel, true
+			}
+		}
+	}
+	if root != "" {
+		if resolved, err := safefile.ResolvePath(root); err == nil {
+			resolvedStripped, _ := stripWindowsExtendedPrefix(resolved)
+			resSlashed := normalizeSlashes(cleanInput(resolvedStripped))
+			if resDrive, resRest, resAbs, _ := splitWindowsDrive(resSlashed); resAbs && resDrive == rawDrive {
+				if resCleaned, ok := settlePath(resRest); ok {
+					if rel, inside := relCleanedSlash(resCleaned, rawCleaned); inside {
+						return rel, true
+					}
+				}
+			}
+		}
+	}
+	return "", false
+}
+
 // lexicalRepoRel is raw's repository-relative spelling before any symbolic link
 // is followed, and whether it names a place inside the root at all. NormalizeRepoPath
 // answers for the file the kernel would open; a prompt input is also whatever is
 // *called* AGENTS.md, because a repository may keep its instruction file elsewhere
 // and link it in, and the clients load it by that name.
 func lexicalRepoRel(root, raw string) (string, bool) {
-	cleaned, settled := settlePath(normalizeSlashes(raw))
+	rootStripped, _ := stripWindowsExtendedPrefix(root)
+	rawStripped, _ := stripWindowsExtendedPrefix(raw)
+
+	rawSlashed := normalizeSlashes(cleanInput(rawStripped))
+	if rawDrive, rawRest, driveAbs, driveRel := splitWindowsDrive(rawSlashed); driveAbs || driveRel {
+		if driveRel {
+			return "", false
+		}
+		rel, ok := lexicalWindowsDriveRel(root, rootStripped, rawDrive, rawRest)
+		if !ok {
+			return "", false
+		}
+		rel = strings.TrimPrefix(rel, "./")
+		if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+			return "", false
+		}
+		return rel, true
+	}
+
+	cleaned, settled := settlePath(normalizeSlashes(rawStripped))
 	if !settled {
 		return "", false
 	}
@@ -213,7 +320,11 @@ func lexicalRepoRel(root, raw string) (string, bool) {
 		return "", false
 	}
 	if filepath.IsAbs(cleaned) {
-		rel, err := filepath.Rel(filepath.Clean(root), cleaned)
+		rootCleaned, rootSettled := settlePath(normalizeSlashes(rootStripped))
+		if !rootSettled {
+			return "", false
+		}
+		rel, err := filepath.Rel(rootCleaned, cleaned)
 		// Slash form, as below: Windows answers `..\x`, which skipped the
 		// resolved-root retry and refused a path that was inside it.
 		if err != nil || rel == ".." || strings.HasPrefix(filepath.ToSlash(rel), "../") {
@@ -221,7 +332,12 @@ func lexicalRepoRel(root, raw string) (string, bool) {
 			if rerr != nil {
 				return "", false
 			}
-			if rel, err = filepath.Rel(resolved, cleaned); err != nil {
+			resolvedStripped, _ := stripWindowsExtendedPrefix(resolved)
+			resolvedCleaned, ok := settlePath(normalizeSlashes(resolvedStripped))
+			if !ok {
+				return "", false
+			}
+			if rel, err = filepath.Rel(resolvedCleaned, cleaned); err != nil {
 				return "", false
 			}
 		}
@@ -252,7 +368,20 @@ func (g FileGate) promptInputReason(path, normalized string, outside bool, disk 
 		return direct
 	}
 	if outside {
-		return ""
+		if stripped, hadPrefix := stripWindowsExtendedPrefix(path); hadPrefix && g.Root != "" {
+			if _, _, driveAbs, driveRel := splitWindowsDrive(stripped); (!driveAbs && !driveRel) || filepath.IsAbs(stripped) {
+				normalized, outside = NormalizeRepoPath(g.Root, stripped)
+				if !outside {
+					resolvedNorm := normalized
+					disk = func() (string, bool, string) {
+						return onDiskSpelling(g.Root, resolvedNorm)
+					}
+				}
+			}
+		}
+		if outside {
+			return ""
+		}
 	}
 	if IsPromptInput(normalized) {
 		return direct

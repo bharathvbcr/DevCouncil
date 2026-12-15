@@ -247,9 +247,14 @@ type Map struct {
 	// for freshness digests, so Degraded can catch a stamp that claims both
 	// computed and unavailable at once.
 	stampUnavailable map[string]string
-	// declaredSubsystems holds authoritative subsystem area prefixes from
-	// repo_map.json sorted longest-first for deterministic prefix resolution.
+	// declaredSubsystems holds authoritative production subsystem area prefixes
+	// from repo_map.json sorted longest-first for deterministic prefix resolution.
 	declaredSubsystems []string
+	// declaredAuxiliary holds non-production auxiliary area prefixes from
+	// repo_map.json sorted longest-first, kept separate from declaredSubsystems.
+	declaredAuxiliary []string
+	// auxiliaryCategoryOf maps each declared auxiliary area to its category label.
+	auxiliaryCategoryOf map[string]string
 	// layerOf maps each known area to its architectural layer.
 	layerOf map[string]string
 	// manifestDegraded records any degradation noticed while overlaying
@@ -258,13 +263,20 @@ type Map struct {
 }
 
 type repoMapManifest struct {
-	Subsystems []repoMapSubsystem `json:"subsystems"`
-	Files      []repoMapFile      `json:"files"`
+	Subsystems     []repoMapSubsystem     `json:"subsystems"`
+	AuxiliaryAreas []repoMapAuxiliaryArea `json:"auxiliary_areas,omitempty"`
+	Files          []repoMapFile          `json:"files"`
 }
 
 type repoMapSubsystem struct {
 	Area  string `json:"area"`
 	Layer string `json:"layer"`
+}
+
+type repoMapAuxiliaryArea struct {
+	Area     string `json:"area"`
+	Category string `json:"category"`
+	Layer    string `json:"layer"`
 }
 
 type repoMapFile struct {
@@ -618,6 +630,32 @@ func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 			}
 			return m.declaredSubsystems[i] < m.declaredSubsystems[j]
 		})
+		if len(manifest.AuxiliaryAreas) > 0 {
+			m.auxiliaryCategoryOf = make(map[string]string, len(manifest.AuxiliaryAreas))
+			seenAux := make(map[string]bool, len(manifest.AuxiliaryAreas))
+			for _, aux := range manifest.AuxiliaryAreas {
+				a := normalize(aux.Area)
+				if a == "" || a == "." || seenSub[a] || seenAux[a] {
+					continue
+				}
+				seenAux[a] = true
+				m.declaredAuxiliary = append(m.declaredAuxiliary, a)
+				if cat := strings.TrimSpace(aux.Category); cat != "" {
+					m.auxiliaryCategoryOf[a] = cat
+				}
+				if layer := strings.TrimSpace(aux.Layer); layer != "" {
+					m.layerOf[a] = layer
+				} else {
+					m.layerOf[a] = InferLayer(a)
+				}
+			}
+			sort.Slice(m.declaredAuxiliary, func(i, j int) bool {
+				if len(m.declaredAuxiliary[i]) != len(m.declaredAuxiliary[j]) {
+					return len(m.declaredAuxiliary[i]) > len(m.declaredAuxiliary[j])
+				}
+				return m.declaredAuxiliary[i] < m.declaredAuxiliary[j]
+			})
+		}
 		if len(manifest.Files) > 0 {
 			manifestFileArea = make(map[string]string, len(manifest.Files))
 			for _, f := range manifest.Files {
@@ -635,6 +673,13 @@ func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 			for _, sub := range m.declaredSubsystems {
 				if p == sub || strings.HasPrefix(p, sub+"/") {
 					return sub
+				}
+			}
+		}
+		if p != "" && len(m.declaredAuxiliary) > 0 {
+			for _, aux := range m.declaredAuxiliary {
+				if p == aux || strings.HasPrefix(p, aux+"/") {
+					return aux
 				}
 			}
 		}
@@ -698,6 +743,9 @@ func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 	}
 	for _, sub := range m.declaredSubsystems {
 		m.areas[sub] = true
+	}
+	for _, aux := range m.declaredAuxiliary {
+		m.areas[aux] = true
 	}
 
 	for _, e := range g.Edges {
@@ -779,6 +827,11 @@ func (m *Map) AreaForPath(p string) (string, bool) {
 			return sub, true
 		}
 	}
+	for _, aux := range m.declaredAuxiliary {
+		if p == aux || strings.HasPrefix(p, aux+"/") {
+			return aux, true
+		}
+	}
 	for dir := path.Dir(p); dir != "." && dir != "/" && dir != ""; dir = path.Dir(dir) {
 		if _, known := m.adjacent[dir]; known {
 			return dir, true
@@ -802,6 +855,36 @@ func (m *Map) AreaForPath(p string) (string, bool) {
 // status`, which meant the condition was visible to an operator who thought to
 // run a diagnostic and invisible in the decision it actually affects.
 func (m *Map) NeighborsArePermissive() bool { return m.stats.Permissive() }
+
+// AuxiliaryAreas returns the declared non-production auxiliary area prefixes
+// from repo_map.json, kept separate from production subsystems.
+func (m *Map) AuxiliaryAreas() []string {
+	if len(m.declaredAuxiliary) == 0 {
+		return nil
+	}
+	out := make([]string, len(m.declaredAuxiliary))
+	copy(out, m.declaredAuxiliary)
+	return out
+}
+
+// AuxiliaryCategory returns the category label for a declared auxiliary area
+// (e.g. "benchmark", "hidden_config", "probe", "vendored", "fuzz", "test").
+func (m *Map) AuxiliaryCategory(area string) (string, bool) {
+	area = normalize(area)
+	cat, ok := m.auxiliaryCategoryOf[area]
+	return cat, ok
+}
+
+// IsAuxiliaryArea reports whether area is a declared non-production auxiliary area.
+func (m *Map) IsAuxiliaryArea(area string) bool {
+	area = normalize(area)
+	for _, aux := range m.declaredAuxiliary {
+		if aux == area {
+			return true
+		}
+	}
+	return false
+}
 
 func (m *Map) AreNeighbors(a, b string) bool {
 	if a == "" || b == "" {

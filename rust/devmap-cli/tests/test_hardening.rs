@@ -1105,6 +1105,12 @@ fn test_incremental_store() -> anyhow::Result<()> {
         discovery_refusals: None,
         over_limit: None,
         package_manifests: None,
+        architecture: Some(devmap_store::derive_generation_architecture(
+            0,
+            &exts2,
+            &resolution2,
+            &analysis2,
+        )),
         verify_every_row: false,
     };
 

@@ -145,6 +145,7 @@ pub(super) fn unavailable_response<T>(resolution: ResolutionAvailability) -> Res
         scope: None,
         recovery: None,
         access_accounting: None,
+        delta_basis: None,
     }
 }
 
@@ -183,6 +184,7 @@ pub(super) fn unbuilt_response<T>(recovery: RecoveryAction) -> Response<T> {
         scope: None,
         recovery: None,
         access_accounting: None,
+        delta_basis: None,
     }
 }
 
@@ -369,6 +371,7 @@ where
         scope: None,
         recovery: None,
         access_accounting: None,
+        delta_basis: None,
     }
 }
 
@@ -410,6 +413,7 @@ where
             scope: None,
             recovery: None,
             access_accounting: None,
+            delta_basis: None,
         };
     }
     Response {
@@ -441,6 +445,7 @@ where
         scope: None,
         recovery: None,
         access_accounting: None,
+        delta_basis: None,
     }
 }
 

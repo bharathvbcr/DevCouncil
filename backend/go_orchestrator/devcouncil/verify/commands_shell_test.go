@@ -1,28 +1,197 @@
 package verify
 
 import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The verification shell is chosen per GOOS. These run on every host because
-// the choice is a pure function of the GOOS and the environment it is handed:
-// a Windows-only test would be read by a CI that never runs it as a pass.
+// the choice is a pure function of the GOOS, the environment, and the bash
+// lookup it is handed: a Windows-only or bash-less test would be read by a CI
+// that never runs it as a pass.
 
 func shellEnvOf(vars map[string]string) func(string) string {
 	return func(name string) string { return vars[name] }
 }
 
+func bashLookupOf(path string, err error) func() (string, error) {
+	return func() (string, error) { return path, err }
+}
+
+func TestHasUnquotedPipeline(t *testing.T) {
+	cases := []struct {
+		command string
+		want    bool
+	}{
+		{"go test ./...", false},
+		{`go test -run "TestA|TestB" ./...`, false},
+		{`go test -run 'TestA|TestB' ./...`, false},
+		{"go test ./... || true", false},
+		{"echo a >| out.txt", false},
+		{`echo a \| b`, false},
+		{"go test ./... | tee test.log", true},
+		{"cd backend && go test ./... | tee test.log", true},
+		{"go test ./... |& tee test.log", true},
+		{"(go test ./... | tee test.log)", true},
+	}
+	for _, tc := range cases {
+		if got := hasUnquotedPipeline(tc.command); got != tc.want {
+			t.Errorf("hasUnquotedPipeline(%q) = %v, want %v", tc.command, got, tc.want)
+		}
+	}
+}
+
 func TestVerifyShellIsPOSIXShOffWindows(t *testing.T) {
+	noBash := bashLookupOf("", errors.New("no bash"))
 	for _, goos := range []string{"linux", "darwin", "freebsd", "openbsd"} {
-		shell, args, err := verifyShell(goos, shellEnvOf(nil), "go test ./...")
+		for _, cmd := range []string{
+			"go test ./...",
+			`go test -run "TestA|TestB" ./...`,
+		} {
+			shell, args, err := verifyShell(goos, shellEnvOf(nil), noBash, cmd)
+			if err != nil {
+				t.Fatalf("%s (%q): verifyShell refused an ordinary command: %v", goos, cmd, err)
+			}
+			if shell != "/bin/sh" || !slices.Equal(args, []string{"-c", cmd}) {
+				t.Fatalf("%s (%q): got %q %q, want /bin/sh -c <command>", goos, cmd, shell, args)
+			}
+		}
+	}
+}
+
+func TestVerifyShellUsesBashPipefailForPipedCommandsOffWindows(t *testing.T) {
+	cmd := "go test ./... | tee test.log"
+	for _, goos := range []string{"linux", "darwin", "freebsd", "openbsd"} {
+		shell, args, err := verifyShell(goos, shellEnvOf(nil), bashLookupOf("/bin/bash", nil), cmd)
 		if err != nil {
-			t.Fatalf("%s: verifyShell refused an ordinary command: %v", goos, err)
+			t.Fatalf("%s: verifyShell refused piped command when bash is available: %v", goos, err)
 		}
-		if shell != "/bin/sh" || !slices.Equal(args, []string{"-c", "go test ./..."}) {
-			t.Fatalf("%s: got %q %q, want /bin/sh -c <command>", goos, shell, args)
+		if shell != "/bin/bash" || !slices.Equal(args, []string{"-o", "pipefail", "-c", cmd}) {
+			t.Fatalf("%s: got %q %q, want /bin/bash -o pipefail -c <command>", goos, shell, args)
 		}
+	}
+}
+
+func TestVerifyShellFailsClosedForPipedCommandsWithoutPipefailShell(t *testing.T) {
+	cmd := "go test ./... | tee test.log"
+	winEnv := shellEnvOf(map[string]string{"ComSpec": `C:\Windows\system32\cmd.exe`})
+
+	cases := []struct {
+		name       string
+		goos       string
+		env        func(string) string
+		lookupBash func() (string, error)
+		want       string
+	}{
+		{
+			name:       "linux missing bash",
+			goos:       "linux",
+			env:        shellEnvOf(nil),
+			lookupBash: bashLookupOf("", errors.New("bash not found")),
+			want:       "pipefail",
+		},
+		{
+			name:       "darwin nil bash lookup",
+			goos:       "darwin",
+			env:        shellEnvOf(nil),
+			lookupBash: nil,
+			want:       "pipefail",
+		},
+		{
+			name:       "linux empty bash path",
+			goos:       "linux",
+			env:        shellEnvOf(nil),
+			lookupBash: bashLookupOf("", nil),
+			want:       "pipefail",
+		},
+		{
+			name:       "linux bare relative bash",
+			goos:       "linux",
+			env:        shellEnvOf(nil),
+			lookupBash: bashLookupOf("bash", nil),
+			want:       "absolute bash path",
+		},
+		{
+			name:       "linux dot-relative bash",
+			goos:       "linux",
+			env:        shellEnvOf(nil),
+			lookupBash: bashLookupOf("./bash", nil),
+			want:       "absolute bash path",
+		},
+		{
+			name:       "linux uncleaned traversal bash",
+			goos:       "linux",
+			env:        shellEnvOf(nil),
+			lookupBash: bashLookupOf("/bin/../tmp/bash", nil),
+			want:       "absolute bash path",
+		},
+		{
+			name:       "windows cmd.exe lacks pipefail",
+			goos:       "windows",
+			env:        winEnv,
+			lookupBash: bashLookupOf("/bin/bash", nil),
+			want:       "Windows",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := verifyShell(tc.goos, tc.env, tc.lookupBash, cmd)
+			if err == nil {
+				t.Fatalf("verifyShell accepted piped command, want fail-closed error")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %q, want it to mention %q", err, tc.want)
+			}
+			if !strings.Contains(err.Error(), "unpipe") {
+				t.Fatalf("got %q, want it to instruct the user to unpipe the command", err)
+			}
+		})
+	}
+}
+
+func TestRunCommandWithPolicyPropagatesPipedFailureWithBashPipefail(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bash pipefail execution test is Unix-only")
+	}
+	if _, err := defaultLookupBash(); err != nil {
+		t.Skipf("bash unavailable on host: %v", err)
+	}
+
+	dir := t.TempDir()
+	cmd := `(echo "failing stage"; exit 7) | tee pipe.log`
+	run := runCommandWithPolicy(context.Background(), dir, 10*time.Second, commandOutputLimit, EnvPolicy{})
+	gaps := RunVerificationCommands("TASK-PIPEFAIL", []string{cmd}, run)
+	if len(gaps) != 1 || gaps[0].GapType != "test_failed" || !gaps[0].Blocking {
+		t.Fatalf("expected blocking test_failed gap for failing piped command, got %+v", gaps)
+	}
+	logged, err := os.ReadFile(filepath.Join(dir, "pipe.log"))
+	if err != nil || !strings.Contains(string(logged), "failing stage") {
+		t.Fatalf("expected tee to write pipe.log, got content=%q err=%v", string(logged), err)
+	}
+}
+
+func TestRunVerificationCommandsDocumentsUnpipeFixOnPipedShellRefusal(t *testing.T) {
+	cmd := "go test ./... | tee test.log"
+	gaps := RunVerificationCommands("TASK-NO-BASH", []string{cmd}, func(string) CommandOutcome {
+		return CommandOutcome{
+			ExitCode: -1,
+			Summary:  "Failed to run command: piped verification commands require bash with pipefail",
+			Stderr:   "piped verification commands require bash with pipefail",
+		}
+	})
+	if len(gaps) != 1 || gaps[0].GapType != "invalid_verification_command" || !gaps[0].Blocking {
+		t.Fatalf("expected blocking invalid_verification_command gap, got %+v", gaps)
+	}
+	if !strings.Contains(gaps[0].RecommendedFix, "unpipe") {
+		t.Fatalf("expected RecommendedFix to mention unpiping, got %q", gaps[0].RecommendedFix)
 	}
 }
 
@@ -36,7 +205,7 @@ func TestVerifyShellOnWindowsIsCmdFromComSpec(t *testing.T) {
 		shell, args, err := verifyShell("windows", shellEnvOf(map[string]string{
 			"ComSpec":    comspec,
 			"SystemRoot": `D:\Elsewhere`,
-		}), "go test ./...")
+		}), nil, "go test ./...")
 		if err != nil {
 			t.Fatalf("ComSpec %q: refused: %v", comspec, err)
 		}
@@ -55,7 +224,7 @@ func TestVerifyShellOnWindowsIsCmdFromComSpec(t *testing.T) {
 func TestVerifyShellOnWindowsFallsBackToSystemRoot(t *testing.T) {
 	shell, _, err := verifyShell("windows", shellEnvOf(map[string]string{
 		"SystemRoot": `C:\Windows`,
-	}), "echo ok")
+	}), nil, "echo ok")
 	if err != nil {
 		t.Fatalf("refused with SystemRoot set: %v", err)
 	}
@@ -86,7 +255,7 @@ func TestVerifyShellOnWindowsRefusesWhatItCannotRunSafely(t *testing.T) {
 		{"carriage return in command", map[string]string{"ComSpec": `C:\Windows\system32\cmd.exe`}, "echo a\recho b", "line break"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := verifyShell("windows", shellEnvOf(tc.env), tc.command)
+			_, _, err := verifyShell("windows", shellEnvOf(tc.env), nil, tc.command)
 			if err == nil {
 				t.Fatalf("verifyShell accepted %v / %q, want a refusal", tc.env, tc.command)
 			}

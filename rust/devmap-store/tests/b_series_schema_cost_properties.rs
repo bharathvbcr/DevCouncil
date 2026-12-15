@@ -46,22 +46,27 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 /// range. v33 added two more, each keyed by `generation_id` as its primary key:
 /// the persisted edge snapshot and the status summary. v36 (#295) added the four
 /// normalized architecture tables, each with `generation_id` leading its
-/// primary key.
-const PRUNED_PER_GENERATION: [&str; 8] = [
+/// primary key, v39 the three package boundary tables, keyed the same way,
+/// and v41 (#417) the per-generation summary snapshot.
+const PRUNED_PER_GENERATION: [&str; 12] = [
     "generation_coverage_gaps",
     "generation_dead_symbols",
     "generation_edge_snapshots",
+    "generation_summary_snapshots",
     "generation_status_summary",
     "generation_layers",
     "generation_subsystems",
     "generation_file_subsystems",
     "generation_subsystem_edges",
+    "generation_package_deps",
+    "generation_package_members",
+    "generation_packages",
 ];
 
 /// What a generation *reads*, through the compatibility views and the
 /// per-generation tables: the rows a prune must leave whole for a retained
 /// generation and take from a pruned one.
-const READ_BY_GENERATION: [&str; 9] = [
+const READ_BY_GENERATION: [&str; 10] = [
     "nodes_fts_map",
     "generation_nodes",
     "generation_file_rows",
@@ -70,6 +75,7 @@ const READ_BY_GENERATION: [&str; 9] = [
     "generation_dead_symbols",
     "generation_literals",
     "generation_edge_snapshots",
+    "generation_summary_snapshots",
     "generation_status_summary",
 ];
 
@@ -125,12 +131,13 @@ fn b6_every_prune_delete_is_an_index_search_not_a_table_scan() {
 
 /// The deletes `prune_generations_except_latest` really issues, read from its
 /// source, so the plan checks above cannot drift from the code they claim to
-/// describe.
+/// describe. Since #504 the deletes live in `prune_generations_keeping`, which
+/// `prune_generations_except_latest` calls with no pinned baselines.
 #[test]
 fn b6_the_checked_deletes_are_the_ones_prune_issues() {
     let source = include_str!("../src/db/maintenance.rs");
     let start = source
-        .find("pub fn prune_generations_except_latest")
+        .find("pub fn prune_generations_keeping")
         .expect("prune is defined in maintenance.rs");
     let body = &source[start..];
     let body = &body[..body[1..]

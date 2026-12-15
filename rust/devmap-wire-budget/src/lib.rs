@@ -65,17 +65,35 @@ pub enum CountOwner {
     Sum(Vec<String>),
 }
 
-/// Declarative narrowing-parameter and count-ownership specification for one
-/// MCP tool or CLI command.
+/// Declarative narrowing-parameter specification for one MCP tool or CLI
+/// command.
 ///
-/// MCP entries are loaded at compile time from `protocols/devmap/tools.v1.json`
-/// so `result_truncation.retry_guidance`, hard oversized-result refusals, and
-/// multi-array count updates stay in sync with the canonical MCP catalog.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Owned by the transport surface (`devmap-serve` MCP tool definitions or
+/// `devmap-cli` command definitions) and passed directly into
+/// `devmap-wire-budget` helpers so no surface can cite a parameter (such as
+/// `budget` on `devmap_cypher` or `devmap_blast`) that the tool does not
+/// accept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToolBudgetSpec {
     /// Canonical tool or CLI command name.
-    pub name: String,
+    pub name: &'static str,
     /// Narrowing parameters or CLI flags accepted by this tool/command.
+    pub narrowing_params: &'static [&'static str],
+    /// Optional extra explanation for fan-out or special sizing behavior.
+    pub note: Option<&'static str>,
+}
+
+/// Manifest-backed narrowing-parameter and count-ownership metadata loaded
+/// once from `protocols/devmap/tools.v1.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestToolSpec {
+    /// Canonical MCP tool name (e.g. `"devmap_dead_symbols"`).
+    pub name: String,
+    /// IPC command tag (e.g. `"dead"`).
+    pub ipc_cmd: String,
+    /// CLI command summary from the manifest (e.g. `"devmap federate dead"`).
+    pub cli: String,
+    /// Narrowing parameters declared in `protocols/devmap/tools.v1.json`.
     pub narrowing_params: Vec<String>,
     /// Optional extra explanation for fan-out or special sizing behavior.
     pub note: Option<String>,
@@ -92,6 +110,10 @@ struct ToolManifest {
 struct ToolManifestEntry {
     name: String,
     #[serde(default)]
+    ipc_cmd: String,
+    #[serde(default)]
+    cli: String,
+    #[serde(default)]
     narrowing_params: Vec<String>,
     #[serde(default)]
     budget_note: Option<String>,
@@ -99,220 +121,32 @@ struct ToolManifestEntry {
     count_owner: Option<CountOwner>,
 }
 
-struct CliToolSpec {
-    name: &'static str,
-    narrowing_params: &'static [&'static str],
-    note: Option<&'static str>,
-}
-
-/// Declarative registry of DevMap CLI commands and their narrowing flags.
-///
-/// MCP tools are loaded directly from `protocols/devmap/tools.v1.json` and
-/// combined with these CLI entries in [`tool_specs`].
-const CLI_TOOL_SPECS: &[CliToolSpec] = &[
-    CliToolSpec {
-        name: "status",
-        narrowing_params: &["--summary", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "routes",
-        narrowing_params: &["--filter", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "workspace links",
-        narrowing_params: &["--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "blast",
-        narrowing_params: &["--depth", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "suspects",
-        narrowing_params: &["--depth", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "search",
-        narrowing_params: &[
-            "--budget",
-            "--path",
-            "--language",
-            "--kind",
-            "--max-json-bytes",
-        ],
-        note: None,
-    },
-    CliToolSpec {
-        name: "explore",
-        narrowing_params: &[
-            "--budget",
-            "--limit",
-            "--depth",
-            "--path",
-            "--language",
-            "--kind",
-            "--max-json-bytes",
-        ],
-        note: None,
-    },
-    CliToolSpec {
-        name: "cypher",
-        narrowing_params: &["--limit", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "impact",
-        narrowing_params: &[
-            "--budget",
-            "--depth",
-            "--min-confidence",
-            "--max-json-bytes",
-        ],
-        note: None,
-    },
-    CliToolSpec {
-        name: "dependencies",
-        narrowing_params: &["--budget", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "trace",
-        narrowing_params: &["--budget", "--depth", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "neighbors",
-        narrowing_params: &[
-            "--budget",
-            "--depth",
-            "--min-confidence",
-            "--max-json-bytes",
-        ],
-        note: None,
-    },
-    CliToolSpec {
-        name: "dead",
-        narrowing_params: &[
-            "--budget",
-            "--path",
-            "--exclude",
-            "--min-confidence",
-            "--max-json-bytes",
-        ],
-        note: None,
-    },
-    CliToolSpec {
-        name: "clones",
-        narrowing_params: &["--budget", "--path", "--exclude", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "preview",
-        narrowing_params: &["--budget", "--min-confidence", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "literals",
-        narrowing_params: &["--budget", "--exact", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "doc-drift",
-        narrowing_params: &["--budget", "--path", "--exclude", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "affected-tests",
-        narrowing_params: &[
-            "--budget",
-            "--depth",
-            "--min-confidence",
-            "--max-json-bytes",
-        ],
-        note: None,
-    },
-    CliToolSpec {
-        name: "ask",
-        narrowing_params: &["--budget", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "skeleton",
-        narrowing_params: &["--budget", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "api-impact",
-        narrowing_params: &["--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "workspace search",
-        narrowing_params: &["--budget", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "federate impact",
-        narrowing_params: &["--limit", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "access",
-        narrowing_params: &["--depth", "--budget", "--limit", "--max-json-bytes"],
-        note: None,
-    },
-    CliToolSpec {
-        name: "writers",
-        narrowing_params: &["--depth", "--budget", "--limit", "--max-json-bytes"],
-        note: None,
-    },
-];
-
-/// Return all registered tool and CLI budget specs (MCP tools parsed once from
-/// `protocols/devmap/tools.v1.json`, followed by [`CLI_TOOL_SPECS`]).
-pub fn tool_specs() -> &'static [ToolBudgetSpec] {
-    static SPECS: OnceLock<Vec<ToolBudgetSpec>> = OnceLock::new();
+/// Return all MCP tool specs parsed once from `protocols/devmap/tools.v1.json`.
+pub fn manifest_tool_specs() -> &'static [ManifestToolSpec] {
+    static SPECS: OnceLock<Vec<ManifestToolSpec>> = OnceLock::new();
     SPECS.get_or_init(|| {
         let manifest: ToolManifest =
             serde_json::from_str(include_str!("../../../protocols/devmap/tools.v1.json"))
                 .expect("protocols/devmap/tools.v1.json must be valid JSON");
-        let mut specs: Vec<ToolBudgetSpec> = manifest
+        manifest
             .tools
             .into_iter()
-            .map(|entry| ToolBudgetSpec {
+            .map(|entry| ManifestToolSpec {
                 name: entry.name,
+                ipc_cmd: entry.ipc_cmd,
+                cli: entry.cli,
                 narrowing_params: entry.narrowing_params,
                 note: entry.budget_note,
                 count_owner: entry.count_owner,
             })
-            .collect();
-        specs.extend(CLI_TOOL_SPECS.iter().map(|cli| {
-            ToolBudgetSpec {
-                name: cli.name.to_string(),
-                narrowing_params: cli
-                    .narrowing_params
-                    .iter()
-                    .map(|p| (*p).to_string())
-                    .collect(),
-                note: cli.note.map(str::to_string),
-                count_owner: None,
-            }
-        }));
-        specs
+            .collect()
     })
 }
 
-/// Look up a tool or CLI command in [`tool_specs`].
-///
-/// Recognizes `waylode_codeintel_*` aliases by normalizing them to their
-/// `devmap_*` counterparts, and strips a leading `"devmap "` prefix for CLI
-/// command names.
-pub fn lookup_tool(name: &str) -> Option<&'static ToolBudgetSpec> {
-    let specs = tool_specs();
+/// Look up a tool in [`manifest_tool_specs`] by canonical MCP name,
+/// `waylode_codeintel_*` alias, IPC command tag, or CLI subcommand name.
+pub fn lookup_tool(name: &str) -> Option<&'static ManifestToolSpec> {
+    let specs = manifest_tool_specs();
     if let Some(spec) = specs.iter().find(|spec| spec.name == name) {
         return Some(spec);
     }
@@ -322,24 +156,39 @@ pub fn lookup_tool(name: &str) -> Option<&'static ToolBudgetSpec> {
             return Some(spec);
         }
     }
-    if let Some(rest) = name.strip_prefix("devmap ") {
-        if let Some(spec) = specs.iter().find(|spec| spec.name == rest) {
-            return Some(spec);
-        }
+    let normalized = name.strip_prefix("devmap ").unwrap_or(name);
+    if let Some(spec) = specs
+        .iter()
+        .find(|spec| !spec.ipc_cmd.is_empty() && spec.ipc_cmd == normalized)
+    {
+        return Some(spec);
     }
-    None
+    let cli_prefix = format!("devmap {normalized}");
+    specs.iter().find(|spec| {
+        spec.cli == cli_prefix
+            || spec
+                .cli
+                .strip_prefix(&cli_prefix)
+                .is_some_and(|rest| rest.starts_with(' '))
+    })
 }
 
-/// Human-readable retry guidance derived from [`tool_specs`] for `tool`.
-pub fn retry_guidance(tool: Option<&str>) -> String {
-    if let Some(spec) = tool.and_then(lookup_tool) {
+/// Look up the declared [`CountOwner`] for a tool or CLI command from
+/// `protocols/devmap/tools.v1.json`.
+pub fn lookup_count_owner(name: &str) -> Option<&'static CountOwner> {
+    lookup_tool(name).and_then(|spec| spec.count_owner.as_ref())
+}
+
+/// Human-readable retry guidance derived directly from `spec`.
+pub fn retry_guidance(spec: Option<&ToolBudgetSpec>) -> String {
+    if let Some(spec) = spec {
         let params = spec
             .narrowing_params
             .iter()
             .map(|p| format!("`{p}`"))
             .collect::<Vec<_>>()
             .join(", ");
-        match (params.is_empty(), spec.note.as_deref()) {
+        match (params.is_empty(), spec.note) {
             (false, Some(note)) => format!("{note} Narrow the request using {params}."),
             (false, None) => format!("Narrow the request using {params}."),
             (true, Some(note)) => note.to_string(),
@@ -351,10 +200,16 @@ pub fn retry_guidance(tool: Option<&str>) -> String {
 }
 
 /// Format a hard refusal for a response that exceeds `limit` bytes and cannot
-/// be shortened, citing the tool's real narrowing parameters from
-/// [`tool_specs`].
-pub fn format_oversized_refusal(tool: &str, measured: usize, limit: usize) -> String {
-    let guidance = retry_guidance(Some(tool));
+/// be shortened, citing the tool's real narrowing parameters from `spec` while
+/// preserving `tool` (such as a `waylode_codeintel_*` alias) as the reported
+/// tool name.
+pub fn format_oversized_refusal(
+    tool: &str,
+    spec: Option<&ToolBudgetSpec>,
+    measured: usize,
+    limit: usize,
+) -> String {
+    let guidance = retry_guidance(spec);
     format!(
         "{tool} produced {measured} bytes, over the {limit}-byte limit on a single result. \
          Nothing is being sent: this server refuses to write a frame larger than it would agree \
@@ -443,7 +298,7 @@ pub fn fit(modern: bool, payload: Value, budget: usize) -> Result<Fitted, String
 /// holds no list left to cut, or what is left is a page (a list beside a
 /// `next_cursor`) whose cursor cannot follow a cut.
 pub fn fit_for_tool(
-    tool: Option<&str>,
+    spec: Option<&ToolBudgetSpec>,
     modern: bool,
     payload: Value,
     budget: usize,
@@ -459,8 +314,8 @@ pub fn fit_for_tool(
         }
         let original = compact.len();
         drop(compact);
-        let cut = truncate(tool, payload, original, budget, escaped_compact_len)
-            .map_err(|refusal| refusal_message(tool, &refusal, original, budget))?;
+        let cut = truncate(spec, payload, original, budget, escaped_compact_len)
+            .map_err(|refusal| refusal_message(spec, &refusal, original, budget))?;
         return Ok(Fitted {
             text: to_compact(&cut)?,
             structured: None,
@@ -475,7 +330,7 @@ pub fn fit_for_tool(
         compact
     } else {
         drop(compact);
-        match truncate(tool, payload.clone(), original, mirror, escaped_compact_len) {
+        match truncate(spec, payload.clone(), original, mirror, escaped_compact_len) {
             Ok(cut) => to_compact(&cut)?,
             // Whatever stops the mirror (a page that cannot be cut honestly, or
             // a payload of long text with no list to cut) is the mirror's
@@ -489,7 +344,7 @@ pub fn fit_for_tool(
                     "original_bytes": original,
                     "arrays": [],
                     "arrays_total": 0,
-                    "retry_guidance": retry_guidance(tool),
+                    "retry_guidance": retry_guidance(spec),
                     "note": "this result is too large to mirror as text; read structuredContent",
                 }
             }))?,
@@ -499,8 +354,8 @@ pub fn fit_for_tool(
     let structured = if original <= room {
         payload
     } else {
-        truncate(tool, payload, original, room, compact_len)
-            .map_err(|refusal| refusal_message(tool, &refusal, original, budget))?
+        truncate(spec, payload, original, room, compact_len)
+            .map_err(|refusal| refusal_message(spec, &refusal, original, budget))?
     };
     Ok(Fitted {
         text,
@@ -515,13 +370,17 @@ pub fn fit_for_tool(
 /// `payload` untouched. Otherwise trims eligible arrays, updates sibling
 /// counts/flags (`shown`, `returned`, `hidden`, `truncated`), and attaches
 /// `result_truncation` with `retry_guidance`.
-pub fn fit_json(tool: Option<&str>, payload: Value, max_bytes: usize) -> Result<Value, String> {
+pub fn fit_json(
+    spec: Option<&ToolBudgetSpec>,
+    payload: Value,
+    max_bytes: usize,
+) -> Result<Value, String> {
     let original = compact_len(&payload);
     if original <= max_bytes {
         return Ok(payload);
     }
-    truncate(tool, payload, original, max_bytes, compact_len)
-        .map_err(|refusal| refusal_message(tool, &refusal, original, max_bytes))
+    truncate(spec, payload, original, max_bytes, compact_len)
+        .map_err(|refusal| refusal_message(spec, &refusal, original, max_bytes))
 }
 
 fn to_compact(value: &Value) -> Result<String, String> {
@@ -602,15 +461,13 @@ impl Cuts {
 
 /// `payload` with lists cut until `measure(payload) <= limit`.
 fn truncate(
-    tool: Option<&str>,
+    spec: Option<&ToolBudgetSpec>,
     mut payload: Value,
     original: usize,
     limit: usize,
     measure: fn(&Value) -> usize,
 ) -> Result<Value, Refusal> {
-    let count_owner = tool
-        .and_then(lookup_tool)
-        .and_then(|spec| spec.count_owner.as_ref());
+    let count_owner = spec.and_then(|spec| lookup_count_owner(spec.name));
     let mut cuts = Cuts::default();
     let mut paged_left_alone = false;
     for _ in 0..MAX_ROUNDS {
@@ -641,7 +498,7 @@ fn truncate(
         if !cut_any {
             break;
         }
-        describe_cuts(tool, &mut payload, limit, original, &cuts.list);
+        describe_cuts(spec, &mut payload, limit, original, &cuts.list);
     }
     if measure(&payload) <= limit {
         return Ok(payload);
@@ -664,18 +521,18 @@ enum Refusal {
 /// The message of the tool execution error for a payload that cannot be cut
 /// down: what it weighs, what it may, and what the caller can do.
 fn refusal_message(
-    tool: Option<&str>,
+    spec: Option<&ToolBudgetSpec>,
     refusal: &Refusal,
     original: usize,
     budget: usize,
 ) -> String {
-    let prefix = match tool {
-        Some(name) => format!("{name} result"),
+    let prefix = match spec {
+        Some(spec) => format!("{} result", spec.name),
         None => "tool result".to_string(),
     };
     match refusal {
         Refusal::NothingToCut => {
-            let guidance = retry_guidance(tool);
+            let guidance = retry_guidance(spec);
             format!(
                 "{prefix} is {original} bytes and cannot be shortened to its {budget} byte \
                  budget: it holds no list left to cut. {guidance}"
@@ -915,7 +772,7 @@ fn cut_list(
 /// `arrays` lists the first [`MARKER_ENTRIES`] cut lists; `arrays_total` is how
 /// many were cut, so a long list of cuts is a counted sample, not a silent one.
 fn describe_cuts(
-    tool: Option<&str>,
+    spec: Option<&ToolBudgetSpec>,
     payload: &mut Value,
     limit: usize,
     original: usize,
@@ -936,7 +793,7 @@ fn describe_cuts(
             "original_bytes": original,
             "arrays": arrays,
             "arrays_total": cuts.len(),
-            "retry_guidance": retry_guidance(tool),
+            "retry_guidance": retry_guidance(spec),
         }),
     );
     set_truncated(root);
@@ -962,6 +819,46 @@ mod tests {
         escaped_len(&fitted.text) + fitted.structured.as_ref().map_or(0, compact_len)
     }
 
+    const SEARCH_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+        name: "devmap_search",
+        narrowing_params: &["budget", "paths", "languages", "kinds"],
+        note: None,
+    };
+
+    const CYPHER_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+        name: "devmap_cypher",
+        narrowing_params: &["limit"],
+        note: None,
+    };
+
+    const BLAST_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+        name: "devmap_blast",
+        narrowing_params: &["depth"],
+        note: None,
+    };
+
+    const STATUS_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+        name: "devmap_status",
+        narrowing_params: &["summary"],
+        note: None,
+    };
+
+    const NEIGHBORS_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+        name: "devmap_neighbors",
+        narrowing_params: &["budget", "targets", "depth", "min_confidence", "min_rung"],
+        note: Some(
+            "devmap_neighbors spends its budget once per target and once per direction, so the \
+             number you passed was multiplied by up to 32; lower `budget`, or ask about fewer \
+             targets.",
+        ),
+    };
+
+    const ROUTES_CLI_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+        name: "routes",
+        narrowing_params: &["--filter", "--max-json-bytes"],
+        note: None,
+    };
+
     #[test]
     fn shown_plus_hidden_equals_total_after_trimming() {
         let payload = json!({
@@ -971,7 +868,7 @@ mod tests {
             "total": 100,
             "truncated": true,
         });
-        let fitted = fit_for_tool(Some("devmap_search"), true, payload, 25_000).unwrap();
+        let fitted = fit_for_tool(Some(&SEARCH_SPEC), true, payload, 25_000).unwrap();
         let structured = fitted.structured.unwrap();
         let kept = structured["items"].as_array().unwrap().len() as u64;
         assert!(kept < 60, "expected items to be trimmed");
@@ -993,7 +890,7 @@ mod tests {
             "hidden": 5,
             "truncated": false,
         });
-        let fitted = fit_json(Some("devmap_search"), payload, 12_000).unwrap();
+        let fitted = fit_json(Some(&SEARCH_SPEC), payload, 12_000).unwrap();
         let kept = fitted["items"].as_array().unwrap().len() as u64;
         assert!(kept < 40);
         assert_eq!(fitted["shown"].as_u64().unwrap(), kept);
@@ -1057,7 +954,7 @@ mod tests {
     #[test]
     fn tool_retry_guidance_cites_real_parameters() {
         let cypher = json!({ "rows": rows(50, 1000), "shown": 50, "total": 50 });
-        let trimmed = fit_for_tool(Some("devmap_cypher"), true, cypher, 15_000)
+        let trimmed = fit_for_tool(Some(&CYPHER_SPEC), true, cypher, 15_000)
             .unwrap()
             .structured
             .unwrap();
@@ -1065,14 +962,21 @@ mod tests {
         assert!(guidance.contains("`limit`"), "{guidance}");
         assert!(!guidance.contains("`budget`"), "{guidance}");
 
-        let blast_refusal = format_oversized_refusal("devmap_blast", 9_000_000, 8_388_608);
+        let blast_refusal =
+            format_oversized_refusal("devmap_blast", Some(&BLAST_SPEC), 9_000_000, 8_388_608);
         assert!(blast_refusal.contains("`depth`"), "{blast_refusal}");
         assert!(!blast_refusal.contains("`budget`"), "{blast_refusal}");
 
-        let status_refusal = format_oversized_refusal("devmap_status", 9_000_000, 8_388_608);
+        let status_refusal =
+            format_oversized_refusal("devmap_status", Some(&STATUS_SPEC), 9_000_000, 8_388_608);
         assert!(status_refusal.contains("`summary`"), "{status_refusal}");
 
-        let neighbors_refusal = format_oversized_refusal("devmap_neighbors", 9_000_000, 8_388_608);
+        let neighbors_refusal = format_oversized_refusal(
+            "devmap_neighbors",
+            Some(&NEIGHBORS_SPEC),
+            9_000_000,
+            8_388_608,
+        );
         assert!(
             neighbors_refusal.contains("per target"),
             "{neighbors_refusal}"
@@ -1082,10 +986,24 @@ mod tests {
             "{neighbors_refusal}"
         );
 
-        // Waylode codeintel aliases resolve to their DevMap counterparts.
-        let alias_guidance = retry_guidance(Some("waylode_codeintel_explore"));
-        assert!(alias_guidance.contains("`budget`"), "{alias_guidance}");
-        assert!(alias_guidance.contains("`limit`"), "{alias_guidance}");
+        // Alias tool names are preserved in the refusal text while using the
+        // canonical descriptor's guidance.
+        let alias_refusal = format_oversized_refusal(
+            "waylode_codeintel_neighbors",
+            Some(&NEIGHBORS_SPEC),
+            9_000_000,
+            8_388_608,
+        );
+        assert!(
+            alias_refusal.starts_with("waylode_codeintel_neighbors produced"),
+            "{alias_refusal}"
+        );
+        assert!(alias_refusal.contains("per target"), "{alias_refusal}");
+        assert!(alias_refusal.contains("`budget`"), "{alias_refusal}");
+
+        // Generic fallback when no spec is supplied.
+        let generic = retry_guidance(None);
+        assert!(generic.contains("Ask for less"), "{generic}");
     }
 
     #[test]
@@ -1097,7 +1015,7 @@ mod tests {
             "total": 80,
             "truncated": false,
         });
-        let fitted = fit_json(Some("routes"), payload, 8_000).unwrap();
+        let fitted = fit_json(Some(&ROUTES_CLI_SPEC), payload, 8_000).unwrap();
         assert!(compact_len(&fitted) <= 8_000);
         let kept = fitted["routes"].as_array().unwrap().len() as u64;
         assert_eq!(fitted["shown"].as_u64().unwrap(), kept);
@@ -1119,7 +1037,7 @@ mod tests {
                     "total": count,
                     "truncated": false,
                 });
-                match fit_for_tool(Some("devmap_search"), true, payload, budget) {
+                match fit_for_tool(Some(&SEARCH_SPEC), true, payload, budget) {
                     Ok(fitted) => {
                         assert!(wire(&fitted) <= budget, "{count} rows, {budget}");
                         let structured = fitted.structured.unwrap();
@@ -1133,6 +1051,30 @@ mod tests {
         }
     }
 
+    const DEAD_SYMBOLS_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+        name: "devmap_dead_symbols",
+        narrowing_params: &["budget", "paths", "languages", "kinds", "min_confidence"],
+        note: None,
+    };
+
+    const WORKSPACE_DEAD_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+        name: "devmap_workspace_dead",
+        narrowing_params: &["limit", "source_repo"],
+        note: None,
+    };
+
+    const ARCHITECTURE_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+        name: "devmap_architecture",
+        narrowing_params: &["budget", "subsystem", "layer", "depth"],
+        note: None,
+    };
+
+    const DIAGNOSTICS_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+        name: "devmap_diagnostics",
+        narrowing_params: &["budget", "check", "kind", "min_nodes", "path"],
+        note: None,
+    };
+
     #[test]
     fn dead_symbols_trimming_secondary_array_preserves_primary_counts() {
         let payload = json!({
@@ -1144,7 +1086,7 @@ mod tests {
             "dead_clusters": rows(40, 1000),
             "dead_clusters_truncated": 2,
         });
-        let fitted = fit_for_tool(Some("devmap_dead_symbols"), true, payload, 15_000)
+        let fitted = fit_for_tool(Some(&DEAD_SYMBOLS_SPEC), true, payload, 15_000)
             .unwrap()
             .structured
             .unwrap();
@@ -1171,7 +1113,7 @@ mod tests {
             "truncated": false,
             "unavailable": [],
         });
-        let fitted = fit_for_tool(Some("devmap_workspace_dead"), true, payload, 15_000)
+        let fitted = fit_for_tool(Some(&WORKSPACE_DEAD_SPEC), true, payload, 15_000)
             .unwrap()
             .structured
             .unwrap();
@@ -1202,7 +1144,7 @@ mod tests {
             "edges_total": 50,
             "edges_truncated": false,
         });
-        let fitted = fit_for_tool(Some("devmap_architecture"), true, payload, 15_000)
+        let fitted = fit_for_tool(Some(&ARCHITECTURE_SPEC), true, payload, 15_000)
             .unwrap()
             .structured
             .unwrap();
@@ -1234,7 +1176,7 @@ mod tests {
             "circular_imports_total": 3,
             "circular_imports_truncated": false,
         });
-        let fitted = fit_for_tool(Some("devmap_diagnostics"), true, payload, 15_000)
+        let fitted = fit_for_tool(Some(&DIAGNOSTICS_SPEC), true, payload, 15_000)
             .unwrap()
             .structured
             .unwrap();
@@ -1258,7 +1200,7 @@ mod tests {
                 "truncated": true,
             },
         });
-        let fitted = fit_for_tool(Some("devmap_diagnostics"), true, payload, 15_000)
+        let fitted = fit_for_tool(Some(&DIAGNOSTICS_SPEC), true, payload, 15_000)
             .unwrap()
             .structured
             .unwrap();
@@ -1278,7 +1220,7 @@ mod tests {
             "truncated": false,
             "unavailable": rows(40, 1000),
         });
-        let fitted = fit_for_tool(Some("devmap_workspace_dead"), true, payload, 15_000)
+        let fitted = fit_for_tool(Some(&WORKSPACE_DEAD_SPEC), true, payload, 15_000)
             .unwrap()
             .structured
             .unwrap();
@@ -1317,21 +1259,34 @@ mod tests {
     #[test]
     fn manifest_resolves_all_previously_missing_mcp_tools_and_aliases() {
         for (tool, expected_param) in [
-            ("devmap_bloat", "`min_nodes`"),
-            ("devmap_intel", "`kind`"),
-            ("devmap_diagnostics", "`check`"),
-            ("devmap_arch_check", "`since`"),
-            ("devmap_architecture", "`subsystem`"),
-            ("devmap_semantic_conflicts", "`limit`"),
-            ("waylode_codeintel_architecture", "`subsystem`"),
-            ("waylode_codeintel_diagnostics", "`check`"),
+            ("devmap_bloat", "min_nodes"),
+            ("devmap_intel", "kind"),
+            ("devmap_diagnostics", "check"),
+            ("devmap_arch_check", "limit"),
+            ("devmap_architecture", "subsystem"),
+            ("devmap_semantic_conflicts", "limit"),
+            ("devmap_access", "limit"),
+            ("devmap_writers", "limit"),
+            ("waylode_codeintel_architecture", "subsystem"),
+            ("waylode_codeintel_diagnostics", "check"),
         ] {
-            assert!(lookup_tool(tool).is_some(), "missing tool {tool}");
-            let guidance = retry_guidance(Some(tool));
+            let spec = lookup_tool(tool).unwrap_or_else(|| panic!("missing tool {tool}"));
             assert!(
-                guidance.contains(expected_param),
-                "expected {expected_param} in guidance for {tool}: {guidance}"
+                spec.narrowing_params.iter().any(|p| p == expected_param),
+                "expected `{expected_param}` in narrowing_params for {tool}: {:?}",
+                spec.narrowing_params
             );
         }
+        assert_eq!(
+            lookup_count_owner("dead"),
+            Some(&CountOwner::Primary("items".to_string()))
+        );
+        assert_eq!(
+            lookup_count_owner("federate dead"),
+            Some(&CountOwner::Sum(vec![
+                "unused_exports".to_string(),
+                "active_exports".to_string()
+            ]))
+        );
     }
 }

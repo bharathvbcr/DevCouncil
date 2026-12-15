@@ -40,6 +40,21 @@ fn main() -> ExitCode {
 
 const COMPONENT_ID: &str = "dcgrep";
 
+const HELP_TEXT: &str = "\
+dcgrep — repository search over a JSON-on-stdio boundary
+
+Usage:
+  dcgrep [COMMAND]
+
+Commands:
+  search     Search repository files (reads one JSON Request on stdin; default)
+  files      List searchable files (reads one JSON ListRequest on stdin)
+  index      Build or refresh the search index (reads one JSON IndexRequest on stdin)
+  rank       Rank files by query relevance (reads one JSON RankedRequest on stdin)
+  health     Report binary identity, schema version, limits, and capabilities
+  version    Print build version JSON (--version, -V, -v, version)
+  help       Print this help message (--help, -h, help)";
+
 fn run() -> Result<String, String> {
     let args = collect_args()?;
     if args.iter().any(|arg| is_version_arg(arg)) {
@@ -56,6 +71,7 @@ fn run() -> Result<String, String> {
         ));
     }
     match args.first().map(String::as_str) {
+        Some("--help" | "-h" | "help") => Ok(HELP_TEXT.to_string()),
         // The ranked fields are what this build *can* read, taken from the one
         // list next to the enum rather than written out here. They were single
         // literals saying "bm25" and "code-v1", which stopped being true the
@@ -99,7 +115,7 @@ fn run() -> Result<String, String> {
         Some("index") => index(),
         Some("rank") => rank(),
         Some(other) => Err(format!(
-            "unknown command {other:?} (search, files, index, rank, health, --version, -V, -v, version)"
+            "unknown command {other:?} (search, files, index, rank, health, --help, -h, help, --version, -V, -v, version)"
         )),
     }
 }

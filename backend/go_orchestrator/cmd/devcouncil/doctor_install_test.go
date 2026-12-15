@@ -167,6 +167,220 @@ func TestInspectDomainSkillsDriftIsReadOnlyAndDetectsDrift(t *testing.T) {
 	}
 }
 
+func TestInspectDomainSkillsDriftScopedToReceipt(t *testing.T) {
+	embedded, err := skills.Embedded.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(embedded) < 2 {
+		t.Fatalf("expected at least 2 embedded domain skills, got %d", len(embedded))
+	}
+
+	writeSkill := func(t *testing.T, root, rel string, content []byte) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeReceipt := func(t *testing.T, root string, files map[string]string) {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{"schema": 1, "files": files})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, ".devcouncil-skills.json"), raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("devmap-only receipt is ok without false drift", func(t *testing.T) {
+		root := t.TempDir()
+		devmapRel := ".claude/skills/devmap/SKILL.md"
+		writeSkill(t, root, devmapRel, []byte("# devmap skill\n"))
+		writeReceipt(t, root, map[string]string{
+			devmapRel: "sha256-devmap",
+		})
+
+		got := inspectDomainSkillsDrift(root)
+		if got.Status != "ok" || len(got.Missing) != 0 || len(got.Drifted) != 0 {
+			t.Fatalf("devmap-only receipt = %+v, want status ok with no missing/drifted", got)
+		}
+	})
+
+	t.Run("partial --skill subset receipt clean and drifted", func(t *testing.T) {
+		root := t.TempDir()
+		sk0 := embedded[0]
+		sk1 := embedded[1]
+		rel0 := ".claude/skills/" + sk0.Name + "/SKILL.md"
+		rel1 := ".claude/skills/" + sk1.Name + "/SKILL.md"
+		devmapRel := ".claude/skills/devmap/SKILL.md"
+
+		writeSkill(t, root, rel0, sk0.Content)
+		writeSkill(t, root, rel1, sk1.Content)
+		writeSkill(t, root, devmapRel, []byte("# devmap skill\n"))
+		writeReceipt(t, root, map[string]string{
+			rel0:      "sha256-0",
+			rel1:      "sha256-1",
+			devmapRel: "sha256-devmap",
+		})
+
+		got := inspectDomainSkillsDrift(root)
+		if got.Status != "ok" || len(got.Missing) != 0 || len(got.Drifted) != 0 {
+			t.Fatalf("clean partial subset = %+v, want ok", got)
+		}
+
+		// Modify sk0 and delete sk1 -> only those two recorded domain skills report drift.
+		writeSkill(t, root, rel0, []byte("modified subset skill"))
+		if err := os.Remove(filepath.Join(root, filepath.FromSlash(rel1))); err != nil {
+			t.Fatal(err)
+		}
+
+		got = inspectDomainSkillsDrift(root)
+		if got.Status != "drift" {
+			t.Fatalf("drifted partial subset status = %q, want drift (%+v)", got.Status, got)
+		}
+		if len(got.Drifted) != 1 || got.Drifted[0] != rel0 {
+			t.Fatalf("drifted partial subset drifted = %v, want [%s]", got.Drifted, rel0)
+		}
+		if len(got.Missing) != 1 || got.Missing[0] != rel1 {
+			t.Fatalf("drifted partial subset missing = %v, want [%s]", got.Missing, rel1)
+		}
+	})
+
+	t.Run("escaping receipt paths are rejected as drifted without reading outside root", func(t *testing.T) {
+		parent := t.TempDir()
+		root := filepath.Join(parent, "workspace")
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		sk := embedded[0]
+		// Place an exact matching skill file outside root to prove it is never read.
+		outsidePath := filepath.Join(parent, sk.Name, "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(outsidePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outsidePath, sk.Content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		traversalRel := "../" + sk.Name + "/SKILL.md"
+		absRel := filepath.ToSlash(outsidePath)
+		nestedTraversalRel := ".claude/skills/../../../" + sk.Name + "/SKILL.md"
+		writeReceipt(t, root, map[string]string{
+			traversalRel:       "sha256-traversal",
+			absRel:             "sha256-abs",
+			nestedTraversalRel: "sha256-nested",
+		})
+
+		got := inspectDomainSkillsDrift(root)
+		if got.Status != "drift" {
+			t.Fatalf("escaping receipt status = %q, want drift (%+v)", got.Status, got)
+		}
+		if len(got.Missing) != 0 {
+			t.Fatalf("escaping receipt missing = %v, want empty", got.Missing)
+		}
+		if len(got.Drifted) != 3 {
+			t.Fatalf("escaping receipt drifted = %v, want 3 entries", got.Drifted)
+		}
+	})
+}
+
+func TestAttachInstallDiagnosticsDriftWarningRemedies(t *testing.T) {
+	embedded, err := skills.Embedded.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib, err := agents.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(embedded) < 2 || len(lib.Agents) == 0 || len(lib.Rules) == 0 {
+		t.Fatal("expected embedded skills, agents, and rules")
+	}
+
+	root := t.TempDir()
+	place := func(rel string, content []byte) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Set up a 2-skill receipt where 1 is modified and 1 is missing.
+	skillModRel := ".claude/skills/" + embedded[0].Name + "/SKILL.md"
+	skillMissRel := ".claude/skills/" + embedded[1].Name + "/SKILL.md"
+	place(skillModRel, []byte("drifted skill"))
+	skillsReceipt, err := json.Marshal(map[string]any{
+		"schema": 1,
+		"files": map[string]string{
+			skillModRel:  "sha256-mod",
+			skillMissRel: "sha256-miss",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".devcouncil-skills.json"), skillsReceipt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Set up agents with 1 modified agent and 1 missing rule.
+	agentFiles := map[string]string{}
+	for i, a := range lib.Agents {
+		rel := ".agents/agents/" + a.Name + "/agent.md"
+		content := a.Content
+		if i == 0 {
+			content = []byte("drifted agent")
+		}
+		place(rel, content)
+		agentFiles[rel] = "sha256-agent"
+	}
+	for i, r := range lib.Rules {
+		rel := ".agents/rules/" + r.Name + ".md"
+		if i > 0 {
+			place(rel, r.Content)
+		}
+		agentFiles[rel] = "sha256-rule"
+	}
+	agentsReceipt, err := json.Marshal(map[string]any{"schema": 1, "files": agentFiles})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".devcouncil-agents.json"), agentsReceipt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var report doctorReport
+	attachInstallDiagnostics(&report, root, t.TempDir(), "")
+
+	wantSkillsWarn := "domain skills drift: 1 missing, 1 modified (run `devcouncil skills scaffold`)"
+	wantAgentsWarn := "agents drift: 1 missing, 1 modified (run `devcouncil integrate antigravity --apply`)"
+
+	hasWarning := func(want string) bool {
+		for _, w := range report.Warnings {
+			if w == want {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasWarning(wantSkillsWarn) {
+		t.Errorf("warnings %q do not contain %q", report.Warnings, wantSkillsWarn)
+	}
+	if !hasWarning(wantAgentsWarn) {
+		t.Errorf("warnings %q do not contain %q", report.Warnings, wantAgentsWarn)
+	}
+}
+
 func TestInspectAgentsDriftIsReadOnlyAndDetectsDrift(t *testing.T) {
 	root := t.TempDir()
 

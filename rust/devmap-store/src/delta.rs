@@ -1184,15 +1184,7 @@ fn insert_file_architecture(
     for edge in edges {
         if edge.edge_kind == "Imports" {
             let target_file =
-                crate::architecture::resolve_relative_import_path(rel_path, &edge.target_symbol)
-                    .or_else(|| {
-                        let cleaned = edge
-                            .target_symbol
-                            .replace('\\', "/")
-                            .trim_start_matches('/')
-                            .to_string();
-                        cleaned.contains('/').then_some(cleaned)
-                    });
+                crate::architecture::resolve_relative_import_path(rel_path, &edge.target_symbol);
             if let Some(target_file) = target_file {
                 let target_subsystem = crate::architecture::subsystem_id_for_path(&target_file);
                 if target_subsystem != subsystem_id
