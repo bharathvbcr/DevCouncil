@@ -1916,109 +1916,147 @@ impl World {
             ));
         }
 
-        if !stacked.has_delta_changes() {
-            if s_dead_set != c_dead_set {
-                return StepOutcome::CheckFailed(CheckFailure::new(
-                    "dead_clean_parity",
-                    ACT_QUERY_PARITY,
-                    format!(
-                        "clean dead_symbols mismatch:\nstacked={s_dead_set:?}\ncold={c_dead_set:?}"
-                    ),
-                ));
-            }
-            if s_dead.dead_clusters_incomplete.is_some() {
-                return StepOutcome::CheckFailed(CheckFailure::new(
-                    "dead_clean_clusters_incomplete",
-                    ACT_QUERY_PARITY,
-                    format!(
-                        "clean stacked dead_symbols set dead_clusters_incomplete: {:?}",
-                        s_dead.dead_clusters_incomplete
-                    ),
-                ));
-            }
-        } else {
-            // Dirty stacked lane: base dead_clusters are filtered incrementally
-            // (retaining valid untouched clusters while disclosing that newly
-            // formed cycles require a rebuild); dead_symbols merges local
-            // liveness deltas, never leaks tombstoned files, never falsely
-            // claims a live symbol is dead, and discloses partial coverage when
-            // any cold dead symbol could not be evaluated locally.
-            if s_dead.dead_clusters_incomplete.is_none() {
-                return StepOutcome::CheckFailed(CheckFailure::new(
-                    "dead_dirty_clusters_missing_incomplete",
-                    ACT_QUERY_PARITY,
-                    "dirty stacked dead_symbols must disclose partial cluster coverage".to_string(),
-                ));
-            }
-            if let Some(ref clusters) = s_dead.dead_clusters {
-                let cold_cluster_members: BTreeSet<Vec<String>> = c_dead
-                    .dead_clusters
+        if s_dead_set != c_dead_set {
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                if stacked.has_delta_changes() {
+                    "dead_dirty_parity"
+                } else {
+                    "dead_clean_parity"
+                },
+                ACT_QUERY_PARITY,
+                format!(
+                    "dead_symbols mismatch (dirty={}):\nstacked={s_dead_set:?}\ncold={c_dead_set:?}",
+                    stacked.has_delta_changes()
+                ),
+            ));
+        }
+        if s_dead.total != c_dead.total {
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                "dead_total_parity",
+                ACT_QUERY_PARITY,
+                format!(
+                    "dead_symbols total mismatch (dirty={}): stacked={}, cold={}",
+                    stacked.has_delta_changes(),
+                    s_dead.total,
+                    c_dead.total
+                ),
+            ));
+        }
+        if s_dead.excluded != c_dead.excluded {
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                "dead_excluded_parity",
+                ACT_QUERY_PARITY,
+                format!(
+                    "dead_symbols excluded mismatch (dirty={}):\nstacked={:?}\ncold={:?}",
+                    stacked.has_delta_changes(),
+                    s_dead.excluded,
+                    c_dead.excluded
+                ),
+            ));
+        }
+        if s_dead.dead_clusters_incomplete != c_dead.dead_clusters_incomplete {
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                "dead_clusters_incomplete_parity",
+                ACT_QUERY_PARITY,
+                format!(
+                    "dead_clusters_incomplete mismatch (dirty={}): stacked={:?}, cold={:?}",
+                    stacked.has_delta_changes(),
+                    s_dead.dead_clusters_incomplete,
+                    c_dead.dead_clusters_incomplete
+                ),
+            ));
+        }
+        let canonical_clusters =
+            |clusters: &Option<Vec<devmap_analyze::DeadClusterReport>>| -> BTreeSet<Vec<String>> {
+                clusters
                     .as_deref()
                     .unwrap_or(&[])
                     .iter()
-                    .map(|c| c.members.clone())
-                    .collect();
-                for cluster in clusters {
-                    for member in &cluster.members {
-                        let file = member.split_once("::").map_or(member.as_str(), |(f, _)| f);
-                        if !lane.working_files.contains_key(file) {
-                            return StepOutcome::CheckFailed(CheckFailure::new(
-                                "dead_cluster_tombstone_leak",
-                                ACT_QUERY_PARITY,
-                                format!("dead_clusters leaked deleted file member {member}"),
-                            ));
-                        }
-                        if lane.synced_delta.contains_key(file) {
-                            return StepOutcome::CheckFailed(CheckFailure::new(
-                                "dead_cluster_modified_file_leak",
-                                ACT_QUERY_PARITY,
-                                format!("dead_clusters leaked modified file member {member}"),
-                            ));
-                        }
-                    }
-                    if !cold_cluster_members.contains(&cluster.members) {
-                        return StepOutcome::CheckFailed(CheckFailure::new(
-                            "dead_cluster_false_positive",
-                            ACT_QUERY_PARITY,
-                            format!(
-                                "stacked dead_clusters reported {:?}, which is not a cold dead cluster (cold={cold_cluster_members:?})",
-                                cluster.members
-                            ),
-                        ));
-                    }
-                }
-            }
-            for (file, sym) in &s_dead_set {
-                if !lane.working_files.contains_key(file) {
-                    return StepOutcome::CheckFailed(CheckFailure::new(
-                        "dead_tombstone_leak",
-                        ACT_QUERY_PARITY,
-                        format!("dead_symbols leaked deleted file symbol {file}::{sym}"),
-                    ));
-                }
-                if !c_dead_set.contains(&(file.clone(), sym.clone())) {
-                    return StepOutcome::CheckFailed(CheckFailure::new(
-                        "dead_false_positive_resurrected",
-                        ACT_QUERY_PARITY,
-                        format!(
-                            "stacked dead_symbols reported {file}::{sym} dead, but cold flat store says it is live!\nstacked={s_dead_set:?}\ncold={c_dead_set:?}"
-                        ),
-                    ));
-                }
-            }
-            if s_dead_set != c_dead_set && s_dead.walk_incomplete.is_none() {
+                    .map(|c| {
+                        let mut members = c.members.clone();
+                        members.sort();
+                        members
+                    })
+                    .collect()
+            };
+        let s_clusters = canonical_clusters(&s_dead.dead_clusters);
+        let c_clusters = canonical_clusters(&c_dead.dead_clusters);
+        if s_clusters != c_clusters {
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                "dead_clusters_parity",
+                ACT_QUERY_PARITY,
+                format!(
+                    "dead_clusters mismatch (dirty={}):\nstacked={s_clusters:?}\ncold={c_clusters:?}",
+                    stacked.has_delta_changes()
+                ),
+            ));
+        }
+        if s_dead
+            .walk_incomplete
+            .as_deref()
+            .is_some_and(|w| w.contains("lower bound"))
+        {
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                "dead_unexpected_lower_bound",
+                ACT_QUERY_PARITY,
+                format!(
+                    "stacked dead_symbols unexpectedly reported lower-bound warning: {:?}",
+                    s_dead.walk_incomplete
+                ),
+            ));
+        }
+        // File-level liveness. Unreachable files come from the same component
+        // scan as the clusters, so they reach parity on a dirty lane too. The
+        // unwired scan is not recomputed over the merged graph: a clean lane
+        // must match the cold store, and a dirty lane must drop it and say why.
+        let sorted_files = |files: &Option<Vec<String>>| -> Option<BTreeSet<String>> {
+            files.as_ref().map(|f| f.iter().cloned().collect())
+        };
+        if sorted_files(&s_dead.unreachable_files) != sorted_files(&c_dead.unreachable_files) {
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                "dead_unreachable_files_parity",
+                ACT_QUERY_PARITY,
+                format!(
+                    "unreachable_files mismatch (dirty={}):\nstacked={:?}\ncold={:?}",
+                    stacked.has_delta_changes(),
+                    s_dead.unreachable_files,
+                    c_dead.unreachable_files
+                ),
+            ));
+        }
+        if !stacked.has_delta_changes() {
+            if s_dead.unwired_incomplete.is_some()
+                || s_dead.unwired_candidates != c_dead.unwired_candidates
+            {
                 return StepOutcome::CheckFailed(CheckFailure::new(
-                    "dead_dirty_undisclosed_gap",
+                    "dead_clean_unwired_parity",
                     ACT_QUERY_PARITY,
                     format!(
-                        "dirty stacked dead_symbols omitted cold dead symbols without walk_incomplete disclosure!\nstacked={s_dead_set:?}\ncold={c_dead_set:?}"
+                        "clean stacked unwired mismatch: incomplete={:?}\nstacked={:?}\ncold={:?}",
+                        s_dead.unwired_incomplete,
+                        s_dead.unwired_candidates,
+                        c_dead.unwired_candidates
                     ),
                 ));
             }
+        } else if s_dead.unwired_candidates.is_some()
+            || s_dead.unwired_excluded.is_some()
+            || s_dead.unwired_incomplete.is_none()
+        {
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                "dead_dirty_unwired_not_dropped",
+                ACT_QUERY_PARITY,
+                format!(
+                    "dirty stacked dead_symbols must drop unwired_candidates/unwired_excluded and explain why: unwired={:?}, excluded={:?}, incomplete={:?}",
+                    s_dead.unwired_candidates.is_some(),
+                    s_dead.unwired_excluded.is_some(),
+                    s_dead.unwired_incomplete
+                ),
+            ));
         }
 
-        // 6. Clones parity: exact signed_symbols and unsigned_symbols matching cold flat store.
-        let s_clones = match stacked_eng.clones(4000, None, 0, None) {
+        // 6. Clones parity (candidate groups + signed/unsigned counts).
+        let s_clones = match stacked_eng.clones(Budget::DEAD * 10, None, 0, None) {
             Ok(r) => r,
             Err(e) => {
                 return StepOutcome::CheckFailed(CheckFailure::new(
@@ -2028,7 +2066,7 @@ impl World {
                 ));
             }
         };
-        let c_clones = match cold_eng.clones(4000, None, 0, None) {
+        let c_clones = match cold_eng.clones(Budget::DEAD * 10, None, 0, None) {
             Ok(r) => r,
             Err(e) => {
                 return StepOutcome::CheckFailed(CheckFailure::new(
@@ -2038,18 +2076,47 @@ impl World {
                 ));
             }
         };
-        if s_clones.unsigned_symbols != c_clones.unsigned_symbols
-            || s_clones.signed_symbols != c_clones.signed_symbols
+        if s_clones.signed_symbols != c_clones.signed_symbols
+            || s_clones.unsigned_symbols != c_clones.unsigned_symbols
         {
             return StepOutcome::CheckFailed(CheckFailure::new(
-                "clones_symbol_count_parity",
+                "clones_counts_parity",
                 ACT_QUERY_PARITY,
                 format!(
-                    "clones symbol count mismatch: stacked=(signed={}, unsigned={}) vs cold=(signed={}, unsigned={})",
+                    "clones counts mismatch (dirty={}): stacked=(signed={}, unsigned={}), cold=(signed={}, unsigned={})",
+                    stacked.has_delta_changes(),
                     s_clones.signed_symbols,
                     s_clones.unsigned_symbols,
                     c_clones.signed_symbols,
-                    c_clones.unsigned_symbols
+                    c_clones.unsigned_symbols,
+                ),
+            ));
+        }
+        type CanonicalCloneGroup = (u64, u32, Vec<(String, String)>);
+        let canonical_clone_groups =
+            |groups: &[devmap_analyze::CloneGroup]| -> BTreeSet<CanonicalCloneGroup> {
+                groups
+                    .iter()
+                    .map(|g| {
+                        let mut members: Vec<(String, String)> = g
+                            .members
+                            .iter()
+                            .map(|m| (m.file_path.clone(), m.qualified_name.clone()))
+                            .collect();
+                        members.sort();
+                        (g.signature, g.min_nodes, members)
+                    })
+                    .collect()
+            };
+        let s_clone_groups = canonical_clone_groups(&s_clones.groups.items);
+        let c_clone_groups = canonical_clone_groups(&c_clones.groups.items);
+        if s_clone_groups != c_clone_groups {
+            return StepOutcome::CheckFailed(CheckFailure::new(
+                "clones_groups_parity",
+                ACT_QUERY_PARITY,
+                format!(
+                    "clones groups mismatch (dirty={}):\nstacked={s_clone_groups:?}\ncold={c_clone_groups:?}",
+                    stacked.has_delta_changes()
                 ),
             ));
         }
