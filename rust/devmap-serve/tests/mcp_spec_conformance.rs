@@ -580,6 +580,10 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
         ("devmap_dead_symbols", json!({})),
         ("devmap_skeleton", json!({"file": "core.py"})),
         ("devmap_clones", json!({})),
+        ("devmap_bloat", json!({})),
+        ("devmap_intel", json!({})),
+        ("devmap_diagnostics", json!({"check": "dead_symbols"})),
+        ("devmap_architecture", json!({})),
         (
             "devmap_preview",
             json!({"file": "core.py", "content": "def helper(rows):\n    return 0\n"}),
@@ -587,6 +591,7 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
         ("devmap_explore", json!({"query": "helper"})),
         ("devmap_literals", json!({"query": "session."})),
         ("devmap_doc_drift", json!({})),
+        ("devmap_arch_check", json!({})),
         ("devmap_affected_tests", json!({"targets": ["helper"]})),
         (
             "devmap_cypher",
@@ -601,6 +606,8 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
             "devmap_federate_impact",
             json!({"repo_path": app, "symbol": "shared_helper"}),
         ),
+        ("devmap_workspace_clones", json!({"repo_path": app})),
+        ("devmap_workspace_dead", json!({"repo_path": app})),
     ];
 
     // The two git-joined tools need a checkout, and the two route views need
@@ -615,6 +622,10 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
             ("devmap_blast", json!({"since": base})),
             ("devmap_routes", json!({})),
             ("devmap_api_impact", json!({"route": "/api/items"})),
+            (
+                "devmap_semantic_conflicts",
+                json!({"target_a": base, "target_b": "HEAD"}),
+            ),
         ],
         None => Vec::new(),
     };
@@ -639,7 +650,11 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
             Some(git_store)
                 if matches!(
                     *tool,
-                    "devmap_suspects" | "devmap_blast" | "devmap_routes" | "devmap_api_impact"
+                    "devmap_suspects"
+                        | "devmap_blast"
+                        | "devmap_routes"
+                        | "devmap_api_impact"
+                        | "devmap_semantic_conflicts"
                 ) =>
             {
                 git_store
@@ -765,15 +780,17 @@ async fn the_route_views_and_cypher_answer_over_mcp() {
     );
 }
 
-/// A store whose analysis is the given one, over a corpus holding a private
-/// pair that call only each other — a component nothing outside reaches, which
-/// a one-hop inbound join cannot see because each member has an inbound edge.
+/// A store whose analysis is the given one, over a corpus holding a pair that
+/// call only each other — a component nothing outside reaches, which a one-hop
+/// inbound join cannot see because each member has an inbound edge. The names
+/// carry no `_` prefix: since #300 the shared liveness guards skip
+/// `_`-prefixed symbols, so a `_ping`/`_pong` pair is never a candidate.
 fn dead_cluster_corpus(shape: impl FnOnce(&mut devmap_analyze::AnalysisSummary)) -> Arc<StoreSlot> {
     let files = [
         ("core.py", "def helper(rows):\n    return sum(rows)\n"),
         (
             "orphans.py",
-            "def _ping(n):\n    return _pong(n - 1)\n\n\ndef _pong(n):\n    return _ping(n - 1)\n",
+            "def ping(n):\n    return pong(n - 1)\n\n\ndef pong(n):\n    return ping(n - 1)\n",
         ),
     ];
     let extractions: Vec<_> = files
@@ -823,8 +840,8 @@ async fn the_dead_tool_carries_and_declares_dead_clusters() {
         .filter_map(Value::as_str)
         .collect();
     assert!(
-        members.iter().any(|m| m.ends_with("_ping"))
-            && members.iter().any(|m| m.ends_with("_pong")),
+        members.iter().any(|m| m.ends_with("::ping"))
+            && members.iter().any(|m| m.ends_with("::pong")),
         "the mutually-recursive pair is one dead cluster: {structured}"
     );
     assert!(
