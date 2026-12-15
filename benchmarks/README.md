@@ -381,13 +381,28 @@ Pass a JSON configuration containing absolute executable paths under `devmap`,
 underscores or hyphens. The output directory must not already exist.
 
 ```bash
-python3 benchmarks/competition_bench.py --config comparison.json --out results/comparison --repeat 3
+# 1. Generate an out-of-tree compiler-derived SCIP caller-truth manifest
+python3 benchmarks/scip_oracle.py --config oracle.json --out /tmp/scip-truth.json
+
+# 2. Score DevMap, CodeGraph, and CBM over CLI and persistent MCP against the SCIP manifest
+python3 benchmarks/competition_bench.py --mode accuracy --config comparison.json \
+    --manifest /tmp/scip-truth.json --out results/scip-accuracy
+
+# 3. Run decoupled noise-gated latency with A/A calibration, host-load gate, and 95% CIs
+python3 benchmarks/competition_bench.py --mode latency --config comparison.json \
+    --out results/latency --repeat 6 --aa-rounds 4 --max-load 4.0 --collect-instructions
+
 python3 -m unittest discover -s benchmarks -p 'test_*bench.py'
 ```
 
-The default campaign runs each tool's whole campaign before starting the next tool's,
+`accuracy` and `latency` can also be invoked as positional subcommands
+(`competition_bench.py accuracy ...` / `competition_bench.py latency ...`).
+End-to-end coding-agent outcomes (task pass rate, token spend, and cost) remain
+strictly isolated in [`benchmarks/agenttokens/`](agenttokens/README.md).
+
+The legacy `--mode campaign` runs each tool's whole campaign before starting the next tool's,
 so its timings are neither interleaved nor counterbalanced. For a per-edit
-comparison use `--mode edit-latency`:
+comparison without A/A noise-floor calibration, `--mode edit-latency` remains available:
 
 ```bash
 python3 benchmarks/competition_bench.py --mode edit-latency --config comparison.json \

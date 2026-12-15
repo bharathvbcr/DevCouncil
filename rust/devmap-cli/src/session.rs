@@ -767,10 +767,16 @@ pub(crate) fn zero_query_sessions_warning(db: &Path) -> Option<String> {
         }
     }
     (zero_query > 0).then(|| {
+        let attribution_note = if !session_log::attribution_seen(db) {
+            "; session attribution has not been seen on this store (`attribution_seen` is false, \
+             so `UserPromptSubmit` nudges are suppressed — check `session_attribution_warning`)"
+        } else {
+            ""
+        };
         format!(
             "{zero_query} of the {inspected} most recent DevMap session report(s) recorded zero \
              DevMap queries; verify Claude hooks (`profile_hooks_warning`) and ensure agents use \
-             `devmap_*` MCP tools or `devmap` CLI queries"
+             `devmap_*` MCP tools or `devmap` CLI queries{attribution_note}"
         )
     })
 }
@@ -788,6 +794,13 @@ fn report_is_zero_query(report: &Value) -> bool {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     if unreadable > 0 {
+        return false;
+    }
+    let unattributed = report
+        .get("unattributed_query_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if unattributed > 0 {
         return false;
     }
     if let Some(session_queries) = report.get("session_query_count").and_then(Value::as_u64) {
@@ -1393,6 +1406,80 @@ mod tests {
         let warning = zero_query_sessions_warning(&db).expect("expected telemetry warning");
         assert!(warning.contains("1 of the 2"), "{warning}");
         assert!(warning.contains("zero DevMap queries"), "{warning}");
+        assert!(
+            warning.contains("attribution_seen"),
+            "expected attribution gap note when attribution_seen is false: {warning}"
+        );
+
+        // Once attribution capability is recorded, the attribution gap note disappears.
+        fs::write(&db, b"").unwrap();
+        assert!(session_log::record_attribution_capability(&db).unwrap());
+        let after_cap = zero_query_sessions_warning(&db).expect("expected telemetry warning");
+        assert!(after_cap.contains("1 of the 2"), "{after_cap}");
+        assert!(
+            !after_cap.contains("attribution_seen"),
+            "unexpected attribution gap note after attribution_seen became true: {after_cap}"
+        );
+        let _ = fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    #[test]
+    fn report_is_zero_query_treats_unattributed_queries_as_activity() {
+        let db = scratch_db("doctor-telemetry-unattributed");
+        let dir = session_log::sessions_dir(&db);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Unattributed queries (e.g. Cursor, Codex, or CLI-first without CLAUDE_CODE_SESSION_ID)
+        // count as session activity even when session_query_count is 0.
+        let unattributed_report = json!({
+            "query_count": 2,
+            "session_query_count": 0,
+            "unattributed_query_count": 2,
+            "session_queried_before_rotation": false,
+            "unreadable_lines": 0
+        });
+        assert!(!report_is_zero_query(&unattributed_report));
+        fs::write(
+            dir.join("session-unattributed.json"),
+            unattributed_report.to_string(),
+        )
+        .unwrap();
+        assert!(zero_query_sessions_warning(&db).is_none());
+
+        // A session with 0 attributed and 0 unattributed queries is still a zero-query session,
+        // even when another attributed session logged queries in the same window.
+        let zero_with_explicit_unattributed = json!({
+            "query_count": 3,
+            "session_query_count": 0,
+            "unattributed_query_count": 0,
+            "session_queried_before_rotation": false,
+            "unreadable_lines": 0
+        });
+        assert!(report_is_zero_query(&zero_with_explicit_unattributed));
+
+        // Older reports omitting unattributed_query_count default to 0 and still trigger.
+        let zero_without_unattributed_field = json!({
+            "query_count": 3,
+            "session_query_count": 0,
+            "session_queried_before_rotation": false,
+            "unreadable_lines": 0
+        });
+        assert!(report_is_zero_query(&zero_without_unattributed_field));
+
+        fs::write(
+            dir.join("session-zero-explicit.json"),
+            zero_with_explicit_unattributed.to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("session-zero-legacy.json"),
+            zero_without_unattributed_field.to_string(),
+        )
+        .unwrap();
+        let warning = zero_query_sessions_warning(&db).expect("expected telemetry warning");
+        assert!(warning.contains("2 of the 3"), "{warning}");
+        assert!(warning.contains("zero DevMap queries"), "{warning}");
+
         let _ = fs::remove_dir_all(db.parent().unwrap());
     }
 }

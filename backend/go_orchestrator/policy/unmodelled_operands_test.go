@@ -53,6 +53,14 @@ func TestUnmodelledProgramOperandsAreMatchedAgainstTheHardRules(t *testing.T) {
 		"mytool $HOME/x",
 		"mytool --out=~/x",
 		"D=../x; mytool $D",
+		"mytool 'CLAUDE.md '",
+		"mytool '.git/hooks/pre-commit '",
+		"mytool '.claude/settings.json '",
+		"mytool '.git /hooks/pre-commit'",
+		"mytool '.claude /settings.json'",
+		"mytool '../sibling repo/target.txt'",
+		"mytool --out='../sibling repo/target.txt'",
+		"mytool '/etc/my hosts'",
 	}
 	for _, command := range refused {
 		d := gate.EvaluateCommand(command, nil)
@@ -71,6 +79,9 @@ func TestUnmodelledProgramOperandsAreMatchedAgainstTheHardRules(t *testing.T) {
 		"mytool -o out.txt",
 		"mytool https://example.com/a/../b",
 		"mytool 'a note about ../x'",
+		"mytool 'drop table x'",
+		"mytool 'Q: what is this'",
+		"mytool './my dir/file.txt'",
 		// An unbound variable is judged by its spelling, which names no
 		// protected path; $HOME resolves, so it is in the refused list.
 		"mytool $OUT/x",
@@ -139,6 +150,9 @@ func TestUnmodelledProgramJSONOperandsAreOpened(t *testing.T) {
 		`mytool '{"/etc/x":1}'`,
 		`mytool '{"config":"{\"command\":\"/etc/x\"}"}'`,
 		`mytool ' {"p":"/etc/x"} '`,
+		`mytool '{"p":"../sibling repo/target.txt"}'`,
+		`mytool '{"p":"CLAUDE.md "}'`,
+		`mytool '{"p":".git/hooks/pre-commit "}'`,
 		"mytool '" + strings.Repeat("[", 66) + strings.Repeat("]", 66) + "'",
 		"mytool '[" + strings.Join(strs, ",") + "]'",
 	}

@@ -126,3 +126,100 @@ pub fn dcgrep_rank(
         })
         .unwrap_or_default())
 }
+
+/// Extract ranked, deduplicated repo-relative file paths from `devmap ask --evidence --json` stdout.
+pub fn parse_devmap_ask_evidence(stdout: &[u8]) -> Result<Vec<String>, String> {
+    let v: Value = serde_json::from_slice(stdout)
+        .map_err(|e| format!("invalid devmap ask --evidence --json output: {e}"))?;
+    let files = v["files"]
+        .as_array()
+        .ok_or_else(|| "devmap ask --evidence --json output missing \"files\" array".to_string())?;
+    let mut out = Vec::with_capacity(files.len());
+    let mut seen = std::collections::HashSet::new();
+    for entry in files {
+        if let Some(raw) = entry["file_path"].as_str() {
+            let path = raw.strip_prefix("./").unwrap_or(raw).to_string();
+            if seen.insert(path.clone()) {
+                out.push(path);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Run `devmap ask --evidence --json` for one query and return the ranked file paths.
+pub fn devmap_ask(
+    bin: &Path,
+    root: &Path,
+    query: &str,
+    budget: Option<u32>,
+    min_confidence: Option<f32>,
+) -> Result<Vec<String>, String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--root")
+        .arg(root)
+        .arg("--no-daemon")
+        .arg("--no-freshness-walk")
+        .arg("--progress")
+        .arg("never")
+        .arg("ask")
+        .arg("--evidence")
+        .arg("--json");
+    if let Some(b) = budget {
+        cmd.arg("--budget").arg(b.to_string());
+    }
+    if let Some(mc) = min_confidence {
+        cmd.arg("--min-confidence").arg(mc.to_string());
+    }
+    cmd.arg("--").arg(query);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("{}: {e}", bin.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "devmap ask --evidence failed for {query:?} (status {}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    parse_devmap_ask_evidence(&out.stdout)
+        .map_err(|e| format!("devmap ask output for {query:?}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_devmap_ask_evidence_extracts_ranked_files_and_deduplicates() {
+        let payload = br#"{
+            "files": [
+                {"file_path": "rust/dc-grep/src/lexical.rs", "role": "implementation", "score": 9.5, "units": []},
+                {"file_path": "./rust/dc-grep/src/index.rs", "role": "implementation", "score": 4.2, "units": []},
+                {"file_path": "rust/dc-grep/src/lexical.rs", "role": "implementation", "score": 3.0, "units": []}
+            ],
+            "shown": 2,
+            "hidden": 0,
+            "total": 2,
+            "truncated": false
+        }"#;
+        let ranked = parse_devmap_ask_evidence(payload).expect("valid payload");
+        assert_eq!(
+            ranked,
+            vec!["rust/dc-grep/src/lexical.rs", "rust/dc-grep/src/index.rs"]
+        );
+    }
+
+    #[test]
+    fn parse_devmap_ask_evidence_handles_empty_files() {
+        let payload = br#"{"files": [], "shown": 0, "hidden": 0, "total": 0, "truncated": false}"#;
+        let ranked = parse_devmap_ask_evidence(payload).expect("empty files ok");
+        assert!(ranked.is_empty());
+    }
+
+    #[test]
+    fn parse_devmap_ask_evidence_rejects_missing_files_field() {
+        let err = parse_devmap_ask_evidence(br#"{"ok": true}"#).unwrap_err();
+        assert!(err.contains("missing \"files\" array"));
+    }
+}

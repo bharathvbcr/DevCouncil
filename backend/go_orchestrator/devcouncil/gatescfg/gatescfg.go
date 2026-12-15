@@ -85,9 +85,9 @@ func failClosed(snap Snapshot, reason string) Snapshot {
 // reach the default. A live symlink, a named pipe, a directory, a socket, or
 // any other non-regular file is refused before it is opened. A symlink whose
 // target is gone is opened and that open error is kept: it does not unwrap
-// to a missing path. A file that cannot be parsed, or that holds a scalar
-// `gates`, a block list under `gates` or `gates.mode`, or an unknown mode, is
-// enforce with origin invalid and the reason in Error.
+// to a missing path. A file that cannot be parsed, or that holds invalid
+// `gates.*`, `verification.*`, `execution.*` (including retired keys), or
+// `verify.*` entries, is enforce with origin invalid and the reason in Error.
 func Load(root string) Snapshot {
 	path := filepath.Join(root, ".devcouncil", "config.yaml")
 	snap := Snapshot{
@@ -172,7 +172,14 @@ func Load(root string) Snapshot {
 			} else {
 				snap.Error = fmt.Sprintf("%s: unknown gate mode %q (want off, advisory, or enforce)", path, raw)
 			}
+			return snap
 		}
+	}
+	if err := ValidateVerifyLayer(path, layer); err != nil {
+		return failClosed(snap, err.Error())
+	}
+	if _, err := ParseVerificationLayer(path, layer); err != nil {
+		return failClosed(snap, err.Error())
 	}
 	// Neither `execution.hook_gate.mode` nor `integrations.<host>.write_gate`
 	// is read. Both named pre-tool-use containment that only DevCouncil's

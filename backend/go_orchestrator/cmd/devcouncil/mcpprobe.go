@@ -24,10 +24,6 @@ import (
 // handshake is a finding to time, not a hang to wait out.
 const mcpProbeBudget = 30 * time.Second
 
-// hostInventoryBudget bounds querying `devmap doctor --json` for host-configured
-// MCP binary paths.
-const hostInventoryBudget = 15 * time.Second
-
 // mcpProbeMaxLine bounds one reply line. DevMap's tools/list is about 80 KiB.
 const mcpProbeMaxLine = 8 * 1024 * 1024
 
@@ -83,34 +79,6 @@ type devmapDoctorInventory struct {
 		Devcouncil []hostInventoryEntry `json:"devcouncil"`
 	} `json:"host_mcp_binaries"`
 	Binaries []hostInventoryEntry `json:"binaries"`
-}
-
-// queryHostMCPInventory runs `<devmap> doctor --json` to read host-configured
-// MCP binary paths from devmap's host inventory without duplicating host
-// config parsing in Go.
-func queryHostMCPInventory(ctx context.Context, devmapBin, root string) (*devmapDoctorInventory, error) {
-	qctx, cancel := context.WithTimeout(ctx, hostInventoryBudget)
-	defer cancel()
-	cmd := exec.CommandContext(qctx, devmapBin, "--root", root, "doctor", "--json")
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = 2 * time.Second
-	stdout := &proc.CappedBuffer{Limit: devmapDoctorMaxStdout}
-	cmd.Stdout = stdout
-	runErr, timedOut := proc.RunBounded(qctx, cmd.Run)
-	if timedOut || errors.Is(qctx.Err(), context.DeadlineExceeded) {
-		return nil, fmt.Errorf("devmap doctor timed out after %s", hostInventoryBudget)
-	}
-	if runErr != nil {
-		return nil, runErr
-	}
-	if stdout.Overflowed() {
-		return nil, fmt.Errorf("devmap doctor output exceeded %d bytes", devmapDoctorMaxStdout)
-	}
-	var inv devmapDoctorInventory
-	if err := json.Unmarshal(stdout.Bytes(), &inv); err != nil {
-		return nil, err
-	}
-	return &inv, nil
 }
 
 // buildMCPServerSpecs constructs the unique server specs to probe from devmap's
@@ -225,20 +193,14 @@ func buildMCPServerSpecs(root, selfBin string, selfErr error, devmapBin string, 
 // mcpServers discovers host-configured MCP binary paths from devmap's host
 // inventory, falling back to os.Executable() and resolveDevmap(root) when no
 // host config exists.
-func mcpServers(ctx context.Context, root string) []mcpServerSpec {
+func mcpServers(root string, inv *devmapDoctorInventory) []mcpServerSpec {
 	selfBin, selfErr := os.Executable()
 	devmapBin, devmapErr := resolveDevmap(root)
-	var inv *devmapDoctorInventory
-	if devmapErr == nil && devmapBin != "" {
-		if parsed, err := queryHostMCPInventory(ctx, devmapBin, root); err == nil {
-			inv = parsed
-		}
-	}
 	return buildMCPServerSpecs(root, selfBin, selfErr, devmapBin, devmapErr, inv)
 }
 
-func probeMCPServers(ctx context.Context, root string) []mcpProbe {
-	specs := mcpServers(ctx, root)
+func probeMCPServers(ctx context.Context, root string, inv *devmapDoctorInventory) []mcpProbe {
+	specs := mcpServers(root, inv)
 	out := make([]mcpProbe, 0, len(specs))
 	for _, spec := range specs {
 		out = append(out, probeMCPServer(ctx, spec, mcpProbeBudget))

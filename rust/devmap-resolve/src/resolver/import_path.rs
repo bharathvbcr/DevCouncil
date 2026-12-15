@@ -1,5 +1,48 @@
 use super::*;
 
+/// How an import specifier was matched to an indexed file path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ImportMatchKind {
+    /// Matched via language-specific path rules, manifests, package headers, or
+    /// configured source/include roots.
+    Exact,
+    /// Matched only by probing the unique basename across the indexed
+    /// repository (allowed only for C-family headers and Erlang includes).
+    BasenameFallback,
+}
+
+/// An indexed target path produced by import resolution together with its match
+/// provenance.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ResolvedImportTarget {
+    pub(super) path: String,
+    pub(super) kind: ImportMatchKind,
+}
+
+impl ResolvedImportTarget {
+    pub(super) fn exact(path: String) -> Self {
+        Self {
+            path,
+            kind: ImportMatchKind::Exact,
+        }
+    }
+
+    pub(super) fn basename_fallback(path: String) -> Self {
+        Self {
+            path,
+            kind: ImportMatchKind::BasenameFallback,
+        }
+    }
+
+    pub(super) fn is_exact(&self) -> bool {
+        self.kind == ImportMatchKind::Exact
+    }
+
+    pub(super) fn into_path(self) -> String {
+        self.path
+    }
+}
+
 impl Resolver {
     /// Every indexed file an absolute Python module path may name, in the order
     /// [`Self::resolve_import_path`] tries them: the manifest or package source
@@ -32,7 +75,7 @@ impl Resolver {
         current_file: &str,
         lang: &str,
         specifier: &str,
-    ) -> Option<String> {
+    ) -> Option<ResolvedImportTarget> {
         let clean_spec = specifier.trim_matches(|c| c == '\'' || c == '"');
         let dir = Self::parent_dir(current_file);
 
@@ -55,17 +98,17 @@ impl Resolver {
             let from_ts = matches!(lang, "typescript" | "tsx");
             if from_ts {
                 if let Some(found) = source_sibling(self) {
-                    return Some(found);
+                    return Some(ResolvedImportTarget::exact(found));
                 }
             }
             for cand in Self::js_module_candidates(&base) {
                 if self.file_symbols.contains_key(&cand) {
-                    return Some(cand);
+                    return Some(ResolvedImportTarget::exact(cand));
                 }
             }
             if !from_ts {
                 if let Some(found) = source_sibling(self) {
-                    return Some(found);
+                    return Some(ResolvedImportTarget::exact(found));
                 }
             }
         }
@@ -73,10 +116,10 @@ impl Resolver {
         // config that governs the importer: `paths`, then `baseUrl`.
         if LangFamily::from_lang(lang) == LangFamily::JsTs && !clean_spec.starts_with('.') {
             if let Some(mapped) = self.resolve_ts_mapped(current_file, clean_spec) {
-                return Some(mapped);
+                return Some(ResolvedImportTarget::exact(mapped));
             }
             if let Some(package) = self.resolve_workspace_package(clean_spec) {
-                return Some(package);
+                return Some(ResolvedImportTarget::exact(package));
             }
         }
 
@@ -115,7 +158,7 @@ impl Resolver {
             loop {
                 if let Some(candidate) = Self::normalize_rel(&probe, clean_spec) {
                     if self.file_symbols.contains_key(&candidate) {
-                        return Some(candidate);
+                        return Some(ResolvedImportTarget::exact(candidate));
                     }
                 }
                 match probe.rsplit_once('/') {
@@ -151,14 +194,15 @@ impl Resolver {
                 };
                 return candidates
                     .into_iter()
-                    .find(|cand| self.file_symbols.contains_key(cand));
+                    .find(|cand| self.file_symbols.contains_key(cand))
+                    .map(ResolvedImportTarget::exact);
             }
             if let Some(found) = self
                 .python_absolute_module_files(current_file, clean_spec)
                 .into_iter()
                 .next()
             {
-                return Some(found);
+                return Some(ResolvedImportTarget::exact(found));
             }
         }
 
@@ -171,26 +215,26 @@ impl Resolver {
                 return self
                     .file_symbols
                     .contains_key(current_file)
-                    .then(|| current_file.to_string());
+                    .then(|| ResolvedImportTarget::exact(current_file.to_string()));
             }
             if clean_spec == "crate" {
                 let roots = self.rust_module_graph.crate_roots_of(current_file);
                 if let Some(first) = roots.into_iter().next() {
                     if self.file_symbols.contains_key(&first) {
-                        return Some(first);
+                        return Some(ResolvedImportTarget::exact(first));
                     }
                 }
                 let mut roots = Vec::new();
                 self.consider_crate_root_files(&mut roots, current_file);
                 if let Some(first) = roots.into_iter().next() {
-                    return Some(first);
+                    return Some(ResolvedImportTarget::exact(first));
                 }
             }
             if clean_spec == "super" {
                 let parents = self.rust_module_graph.parent_files_of(current_file);
                 if parents.len() == 1 {
                     if self.file_symbols.contains_key(&parents[0]) {
-                        return Some(parents[0].clone());
+                        return Some(ResolvedImportTarget::exact(parents[0].clone()));
                     }
                 } else if parents.is_empty() {
                     for module_dir in self
@@ -205,7 +249,7 @@ impl Resolver {
                             format!("{module_dir}/main.rs"),
                         ] {
                             if self.file_symbols.contains_key(&candidate) {
-                                return Some(candidate);
+                                return Some(ResolvedImportTarget::exact(candidate));
                             }
                         }
                     }
@@ -230,7 +274,7 @@ impl Resolver {
                 graph_files.sort();
                 graph_files.dedup();
                 if graph_files.len() == 1 {
-                    return Some(graph_files.remove(0));
+                    return Some(ResolvedImportTarget::exact(graph_files.remove(0)));
                 }
                 let rust_path = parts.join("/");
                 for root in self.rust_module_graph.crate_src_dirs_of(current_file) {
@@ -244,7 +288,7 @@ impl Resolver {
                                 .rust_module_graph
                                 .is_owned_by_disjoint_crate(current_file, cand)
                         {
-                            return Some(cand.clone());
+                            return Some(ResolvedImportTarget::exact(cand.clone()));
                         }
                     }
                 }
@@ -288,7 +332,7 @@ impl Resolver {
                     graph_files.sort();
                     graph_files.dedup();
                     if graph_files.len() == 1 {
-                        return Some(graph_files.remove(0));
+                        return Some(ResolvedImportTarget::exact(graph_files.remove(0)));
                     }
                     probe.pop();
                 }
@@ -313,7 +357,7 @@ impl Resolver {
                     for candidate in [base.clone(), format!("{base}.rs"), format!("{base}/mod.rs")]
                     {
                         if self.file_symbols.contains_key(&candidate) {
-                            return Some(candidate);
+                            return Some(ResolvedImportTarget::exact(candidate));
                         }
                     }
                 }
@@ -340,7 +384,7 @@ impl Resolver {
                             inline.is_empty() && self.file_symbols.contains_key(file)
                         })
                     {
-                        return Some(file);
+                        return Some(ResolvedImportTarget::exact(file));
                     }
                     let module_path = parts.join("/");
                     for candidate in [
@@ -348,14 +392,14 @@ impl Resolver {
                         Self::rel_join(&root, &format!("{module_path}/mod.rs")),
                     ] {
                         if self.file_symbols.contains_key(&candidate) {
-                            return Some(candidate);
+                            return Some(ResolvedImportTarget::exact(candidate));
                         }
                     }
                     parts.pop();
                 }
                 for candidate in [lib_file, Self::rel_join(&root, "main.rs")] {
                     if self.file_symbols.contains_key(&candidate) {
-                        return Some(candidate);
+                        return Some(ResolvedImportTarget::exact(candidate));
                     }
                 }
             }
@@ -382,7 +426,9 @@ impl Resolver {
                 && !spec.contains('/');
             if php_is_use_spec {
                 match self.resolve_php_use_file(spec) {
-                    php_namespace::PhpUseFileLookup::Unique(file) => return Some(file),
+                    php_namespace::PhpUseFileLookup::Unique(file) => {
+                        return Some(ResolvedImportTarget::exact(file));
+                    }
                     // Duplicate FQN declarations: never picked by input
                     // order. Composer's autoload rules are what PHP itself
                     // loads, so the first governing PSR-4/PSR-0 candidate
@@ -392,7 +438,8 @@ impl Resolver {
                         return self
                             .php_composer_candidates(current_file, spec)
                             .into_iter()
-                            .find(|candidate| declaring.contains(candidate));
+                            .find(|candidate| declaring.contains(candidate))
+                            .map(ResolvedImportTarget::exact);
                     }
                     php_namespace::PhpUseFileLookup::NotFound => {}
                 }
@@ -432,7 +479,7 @@ impl Resolver {
             }
             for candidate in &candidates {
                 if self.file_symbols.contains_key(candidate) {
-                    return Some(candidate.clone());
+                    return Some(ResolvedImportTarget::exact(candidate.clone()));
                 }
             }
             // Last rung: a candidate's *basename* naming exactly one indexed
@@ -451,7 +498,7 @@ impl Resolver {
                 for candidate in &candidates {
                     let basename = candidate.rsplit('/').next().unwrap_or(candidate);
                     if let Some(Some(unique)) = self.unique_basename.get(basename) {
-                        return Some(unique.clone());
+                        return Some(ResolvedImportTarget::basename_fallback(unique.clone()));
                     }
                 }
             }

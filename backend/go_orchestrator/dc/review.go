@@ -48,6 +48,10 @@ type ReviewRecord struct {
 	Isolation ReviewIsolation `json:"isolation"`
 	Reviewers []ReviewerRun   `json:"reviewers"`
 	Findings  []ReviewFinding `json:"findings"`
+	// Verdict is the review's explicit overall outcome ("passed" or "failed").
+	// A review with zero structured findings still fails closed unless the
+	// harness explicitly records VerdictPassed.
+	Verdict ReviewVerdict `json:"verdict"`
 	// KeyID names the signing key, and Signature is its ed25519 signature
 	// over the rest of the record. They are what makes a record the harness's
 	// word rather than anyone's: verify discharges only a record whose
@@ -142,8 +146,16 @@ const (
 	ResolutionContested FindingResolution = "contested"
 )
 
+// ReviewVerdict is the review's explicit overall outcome.
+type ReviewVerdict string
+
+const (
+	VerdictPassed ReviewVerdict = "passed"
+	VerdictFailed ReviewVerdict = "failed"
+)
+
 // ReviewRecordSchema is the record layout this code reads and writes.
-const ReviewRecordSchema = 1
+const ReviewRecordSchema = 2
 
 // MinIndependentReviewers is how many reviewers must complete for a review to
 // discharge a criterion. Two is the Elephant-Goldfish Model's A/B sampling:
@@ -249,6 +261,11 @@ func (r ReviewRecord) Validate() error {
 			return fmt.Errorf("review record reviewer %q has status %q (want completed, failed or cancelled)", run.ID, run.Status)
 		}
 	}
+	switch r.Verdict {
+	case VerdictPassed, VerdictFailed:
+	default:
+		return fmt.Errorf("review record verdict %q is not passed or failed", r.Verdict)
+	}
 	if len(r.Findings) > maxFindings {
 		return fmt.Errorf("review record lists %d findings (at most %d)", len(r.Findings), maxFindings)
 	}
@@ -274,6 +291,9 @@ func (r ReviewRecord) Validate() error {
 			}
 		default:
 			return fmt.Errorf("review record finding %q has resolution %q (want open, fixed or contested)", f.ID, f.Resolution)
+		}
+		if r.Verdict == VerdictPassed && f.Severity == SeverityBlocker && f.Resolution == ResolutionOpen {
+			return fmt.Errorf("review record verdict is passed but finding %q is an open blocker", f.ID)
 		}
 		if strings.TrimSpace(f.Summary) == "" {
 			return fmt.Errorf("review record finding %q has no summary", f.ID)
