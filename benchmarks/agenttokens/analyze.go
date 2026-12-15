@@ -19,7 +19,7 @@ import (
 // two ways (E: quickstart, F: with the plugin) against vanilla. Then the base
 // build's plugin install (the "before"), the improvement F/P, and the base
 // quickstart. A comparison whose arms have no data is skipped.
-var comparisons = [][2]string{{ArmE, ArmV}, {ArmF, ArmV}, {ArmP, ArmV}, {ArmF, ArmP}, {ArmD, ArmV}, {ArmE, ArmD}}
+var comparisons = [][2]string{{ArmE, ArmV}, {ArmF, ArmV}, {ArmG, ArmV}, {ArmG, ArmF}, {ArmP, ArmV}, {ArmF, ArmP}, {ArmD, ArmV}, {ArmE, ArmD}}
 
 const primaryAlpha = 0.05 / 2
 

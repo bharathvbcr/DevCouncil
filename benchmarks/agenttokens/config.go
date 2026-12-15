@@ -17,28 +17,36 @@ import (
 //   - P and F: the quickstart plus the Dev Map Claude plugin (MCP, skills and
 //     hooks), installed through Claude Code's own plugin CLI.
 //
-// D and P use the base build of devmap; E and F the agent build: the same
-// commit plus the agent-surface changes. Each arm's snapshot, bin directory,
-// pin check, leak check and install steps use that arm's own binary.
+// D and P use the base build of devmap; E, F and G the agent build: the same
+// commit plus the agent-surface changes. G additionally enables the
+// experimental graph-guided context packer (`DEVMAP_EXP_CONTEXT_PACK=1`) on
+// top of F's plugin setup for paired comparison against F (`devmap ask`) and
+// V (vanilla). Each arm's snapshot, bin directory, pin check, leak check and
+// install steps use that arm's own binary.
 const (
 	ArmV = "V"
 	ArmD = "D"
 	ArmP = "P"
 	ArmE = "E"
 	ArmF = "F"
+	ArmG = "G"
 )
 
 // AllArms is every arm, in canonical order.
-const AllArms = ArmV + ArmD + ArmP + ArmE + ArmF
+const AllArms = ArmV + ArmD + ArmP + ArmE + ArmF + ArmG
 
 // treated reports an arm with DevCouncil installed.
 func treated(arm string) bool { return arm != ArmV }
 
 // plugin reports an arm that installs the Dev Map Claude plugin.
-func plugin(arm string) bool { return arm == ArmP || arm == ArmF }
+func plugin(arm string) bool { return arm == ArmP || arm == ArmF || arm == ArmG }
 
 // agentBuild reports an arm that installs the agent build of devmap.
-func agentBuild(arm string) bool { return arm == ArmE || arm == ArmF }
+func agentBuild(arm string) bool { return arm == ArmE || arm == ArmF || arm == ArmG }
+
+// contextPackEnabled reports an arm that opts into the experimental
+// `devmap_context_pack` MCP tool and `devmap context-pack` CLI command.
+func contextPackEnabled(arm string) bool { return arm == ArmG }
 
 // binFor is the devmap binary an arm installs and runs ("" for V).
 func (c *config) binFor(arm string) string {
@@ -151,7 +159,7 @@ func (c *config) bind(fs *flag.FlagSet) {
 	fs.IntVar(&c.jobs, "jobs", c.jobs, "units in flight (each unit runs its two arms in sequence)")
 	fs.IntVar(&c.times, "times", c.times, "validate: repetitions of fail-before / pass-after")
 	fs.BoolVar(&c.force, "force", c.force, "prepare: rebuild sealed trees")
-	fs.StringVar(&c.arms, "arms", AllArms, "which arms to prepare, smoke or run (any of V, D, P, E, F)")
+	fs.StringVar(&c.arms, "arms", AllArms, "which arms to prepare, smoke or run (any of V, D, P, E, F, G)")
 	fs.DurationVar(&c.wall, "wall", c.wall, "wall-clock bound per agent run")
 	fs.DurationVar(&c.testWall, "test-wall", c.testWall, "wall-clock bound per hidden-test run")
 }

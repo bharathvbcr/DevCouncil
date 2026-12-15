@@ -393,3 +393,53 @@ func TestRegradeAnswersAppliesTheCurrentKeyToRecordedAnswers(t *testing.T) {
 		t.Fatalf("an invalid row keeps its grade: %+v", rows[1].Grade)
 	}
 }
+
+func TestArmGEnablesContextPackAndComparesAgainstVAndF(t *testing.T) {
+	if !treated(ArmG) || !plugin(ArmG) || !agentBuild(ArmG) || !contextPackEnabled(ArmG) {
+		t.Fatalf("ArmG must be treated+plugin+agentBuild+contextPackEnabled")
+	}
+	if contextPackEnabled(ArmV) || contextPackEnabled(ArmF) {
+		t.Fatalf("only ArmG should enable DEVMAP_EXP_CONTEXT_PACK")
+	}
+	cfg := defaultConfig()
+	cfg.bench = t.TempDir()
+	cfg.agentBin = filepath.Join(cfg.bench, "fake-devmap")
+	if err := os.WriteFile(cfg.agentBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hasExp := func(env []string) bool {
+		for _, kv := range env {
+			if kv == "DEVMAP_EXP_CONTEXT_PACK=1" {
+				return true
+			}
+		}
+		return false
+	}
+	envG, err := cfg.armEnv(ArmG, t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasExp(envG) {
+		t.Fatalf("ArmG env missing DEVMAP_EXP_CONTEXT_PACK=1: %v", envG)
+	}
+	envF, err := cfg.armEnv(ArmF, t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasExp(envF) {
+		t.Fatalf("ArmF env must not set DEVMAP_EXP_CONTEXT_PACK=1: %v", envF)
+	}
+
+	rows := []Row{
+		row("t1", ArmV, 1, true, 1000, 0.10),
+		row("t1", ArmF, 1, true, 800, 0.08),
+		row("t1", ArmG, 1, true, 600, 0.06),
+	}
+	s := summarize("exp-cp", rows)
+	if _, ok := s.Estimates["G/V:all:tokens"]; !ok {
+		t.Fatalf("expected G/V:all:tokens estimate in %+v", s.Estimates)
+	}
+	if _, ok := s.Estimates["G/F:all:tokens"]; !ok {
+		t.Fatalf("expected G/F:all:tokens estimate in %+v", s.Estimates)
+	}
+}
