@@ -1,6 +1,7 @@
 package components
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/agents"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/integrate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/skills"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 // ConvergeHelpText documents `devcouncil converge`.
@@ -534,9 +536,7 @@ func convergeWorkspaceAgents(workspaceRoot, devmapBin string, dryRun bool) (bool
 	if dryRun {
 		args = append(args, "--check")
 	}
-	cmd := exec.Command(devmapBin, args...)
-	cmd.Stdin = strings.NewReader(string(doc))
-	out, err := cmd.CombinedOutput()
+	out, err := runConvergeCommand(devmapBin, args, string(doc), nil)
 	if err != nil && !dryRun {
 		return false, fmt.Errorf("devmap agents install: %w: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -641,9 +641,12 @@ func convergeClaudeProfiles(m *Manifest, home, devmapBin string, dryRun bool, re
 						})
 						continue
 					}
-					cmd := exec.Command(devmapBin, "claude", "plugin", "--out", pluginDir)
-					cmd.Env = append(os.Environ(), "CLAUDE_CONFIG_DIR="+prof.configDir)
-					if out, err := cmd.CombinedOutput(); err != nil {
+					if out, err := runConvergeCommand(
+						devmapBin,
+						[]string{"claude", "plugin", "--out", pluginDir},
+						"",
+						[]string{"CLAUDE_CONFIG_DIR=" + prof.configDir},
+					); err != nil {
 						report.Actions = append(report.Actions, ConvergeAction{
 							Kind:    "plugin",
 							Target:  pluginDir,
@@ -766,4 +769,35 @@ func RunConverge(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+const convergeCommandOutputLimit = 1 << 20 // 1 MiB
+
+// runConvergeCommand executes a helper binary (such as devmap) with a bounded
+// deadline, process-group isolation, and capped combined stdout/stderr output.
+func runConvergeCommand(bin string, args []string, stdin string, extraEnv []string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(console.Context(), time.Minute)
+	defer cancel()
+	// #nosec G204 -- bin is a resolved devmap component path from manifest/PATH.
+	cmd := exec.CommandContext(ctx, bin, args...) // nosemgrep: go.lang.security.audit.dangerous-exec-command
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	cmd.WaitDelay = 2 * time.Second
+	proc.EnforceSubprocessInvariants(cmd)
+	var out proc.CappedBuffer
+	out.Limit = convergeCommandOutputLimit
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	runErr, timedOut := proc.RunBoundedWithCleanup(ctx, func() error { return cmd.Run() })
+	if timedOut {
+		return nil, fmt.Errorf("timed out after 1m")
+	}
+	if runErr == nil && out.Overflowed() {
+		return out.Bytes(), fmt.Errorf("printed more than %d bytes", out.Limit)
+	}
+	return out.Bytes(), runErr
 }
