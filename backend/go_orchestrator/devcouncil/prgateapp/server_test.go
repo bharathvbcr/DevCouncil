@@ -42,6 +42,8 @@ type fakeGitHub struct {
 	openPRsErr    error
 	prFiles       map[int][]PullRequestFile
 	prFilesErr    error
+	compareFiles  []PullRequestFile
+	compareErr    error
 }
 
 func (f *fakeGitHub) ListOpenPullRequests(_ context.Context, _, _, _, _ string, limit int) ([]OpenPullRequest, error) {
@@ -67,6 +69,20 @@ func (f *fakeGitHub) ListPullRequestFiles(_ context.Context, _, _, _ string, pul
 	files := f.prFiles[pullNumber]
 	out := make([]PullRequestFile, len(files))
 	copy(out, files)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (f *fakeGitHub) CompareCommitFiles(_ context.Context, _, _, _, _, _ string, limit int) ([]PullRequestFile, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.compareErr != nil {
+		return nil, f.compareErr
+	}
+	out := make([]PullRequestFile, len(f.compareFiles))
+	copy(out, f.compareFiles)
 	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
@@ -343,7 +359,7 @@ func TestWebhookAsync202AcceptedAndDuplicateDeliveryReplayIgnored(t *testing.T) 
 		t.Fatalf("expected final conclusion success, got %q", gh.finalCheckRuns()[0].Conclusion)
 	}
 	completed := gh.allCompletedCheckRuns()
-	for _, wantName := range []string{CheckRunName, VerifyCheckRunName, DedupCheckRunName} {
+	for _, wantName := range []string{CheckRunName, VerifyCheckRunName} {
 		cr, ok := completed[wantName]
 		if !ok {
 			t.Fatalf("expected completed check run %q, got keys %+v", wantName, completed)
@@ -351,6 +367,13 @@ func TestWebhookAsync202AcceptedAndDuplicateDeliveryReplayIgnored(t *testing.T) 
 		if cr.Conclusion != "success" {
 			t.Fatalf("expected %q conclusion success, got %q", wantName, cr.Conclusion)
 		}
+	}
+	dedupCR, ok := completed[DedupCheckRunName]
+	if !ok {
+		t.Fatalf("expected completed check run %q, got keys %+v", DedupCheckRunName, completed)
+	}
+	if dedupCR.Conclusion != "failure" {
+		t.Fatalf("legacy Runner fallbackDedup MUST fail closed, got %q", dedupCR.Conclusion)
 	}
 }
 

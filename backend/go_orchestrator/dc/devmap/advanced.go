@@ -26,6 +26,8 @@ const (
 	QueryAskEvidence QueryKind = "ask_evidence"
 	// QuerySlicePR is the host-contract capability name for `devmap slice-pr`.
 	QuerySlicePR QueryKind = "slice_pr"
+	// QuerySemanticConflicts is the host-contract capability name for `devmap semantic-conflicts`.
+	QuerySemanticConflicts QueryKind = "semantic_conflicts"
 
 	// Extended DevMap query kinds routed through Client.Advanced and the warm
 	// MCP session (with bounded CLI fallback).

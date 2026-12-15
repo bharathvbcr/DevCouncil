@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -35,16 +36,21 @@ type SiblingPR struct {
 	OverlappingPaths []string `json:"overlapping_paths,omitempty"`
 }
 
-// SiblingOverlap records the deduplication and 3-way merge collision findings
-// for one sibling pull request relative to the target PR or merge_group.
+// SiblingOverlap records the deduplication, 3-way merge collision, and DevMap
+// semantic conflict findings for one sibling pull request relative to the
+// target PR or merge_group.
 type SiblingOverlap struct {
-	Number           int      `json:"number"`
-	HeadSHA          string   `json:"head_sha"`
-	DuplicatePatch   bool     `json:"duplicate_patch"`
-	PatchID          string   `json:"patch_id,omitempty"`
-	OverlappingPaths []string `json:"overlapping_paths,omitempty"`
-	HasConflict      bool     `json:"has_conflict"`
-	ConflictPaths    []string `json:"conflict_paths,omitempty"`
+	Number              int                         `json:"number"`
+	HeadSHA             string                      `json:"head_sha"`
+	DuplicatePatch      bool                        `json:"duplicate_patch"`
+	PatchID             string                      `json:"patch_id,omitempty"`
+	OverlappingPaths    []string                    `json:"overlapping_paths,omitempty"`
+	HasConflict         bool                        `json:"has_conflict"`
+	ConflictPaths       []string                    `json:"conflict_paths,omitempty"`
+	HasSemanticConflict bool                        `json:"has_semantic_conflict,omitempty"`
+	SemanticRelation    string                      `json:"semantic_relation,omitempty"`
+	DirectSymbols       []devmap.SemanticSymbolRef  `json:"direct_symbols,omitempty"`
+	CallerCalleeLinks   []devmap.SemanticSymbolLink `json:"caller_callee_links,omitempty"`
 }
 
 // DedupReport summarizes pre-CI deduplication and merge collision checks.
@@ -60,14 +66,21 @@ type DedupReport struct {
 }
 
 // HasBlockingCollision reports whether the dedup report detected a duplicate
-// patch or a 3-way merge conflict with any open sibling pull request.
+// patch, a 3-way merge conflict, or a DevMap semantic conflict with any open
+// sibling pull request.
 func (r DedupReport) HasBlockingCollision() bool {
 	for _, ov := range r.Overlaps {
-		if ov.DuplicatePatch || ov.HasConflict {
+		if ov.DuplicatePatch || ov.HasConflict || ov.HasSemanticConflict {
 			return true
 		}
 	}
 	return false
+}
+
+type dedupSemanticOptions struct {
+	Enabled       bool
+	Client        *devmap.Client
+	IndexBuildErr error
 }
 
 // runLocalDedup computes canonical `git patch-id --stable` duplicates and
@@ -82,6 +95,22 @@ func runLocalDedup(
 	inspectedCount int,
 	initialDegraded []string,
 ) DedupReport {
+	return runLocalDedupWithSemantic(
+		ctx, repoDir, noAuthGitEnv, baseSHA, headSHA, baseRef,
+		fetchedSiblings, inspectedCount, initialDegraded, dedupSemanticOptions{},
+	)
+}
+
+func runLocalDedupWithSemantic(
+	ctx context.Context,
+	repoDir string,
+	noAuthGitEnv []string,
+	baseSHA, headSHA, baseRef string,
+	fetchedSiblings []SiblingPR,
+	inspectedCount int,
+	initialDegraded []string,
+	semanticOpts dedupSemanticOptions,
+) DedupReport {
 	report := DedupReport{
 		BaseRef:           baseRef,
 		BaseSHA:           baseSHA,
@@ -94,7 +123,20 @@ func runLocalDedup(
 	}
 
 	if len(fetchedSiblings) == 0 {
+		report.Degraded = dedupSortedStrings(report.Degraded)
 		return report
+	}
+
+	canRunSemantic := false
+	if semanticOpts.Enabled {
+		switch {
+		case semanticOpts.Client == nil:
+			report.Degraded = append(report.Degraded, "semantic_conflicts_devmap_unconfigured")
+		case semanticOpts.IndexBuildErr != nil:
+			report.Degraded = append(report.Degraded, "semantic_conflicts_index_build_failed")
+		default:
+			canRunSemantic = true
+		}
 	}
 
 	targetPatchID, err := computeGitPatchID(ctx, repoDir, noAuthGitEnv, baseSHA, headSHA)
@@ -168,13 +210,54 @@ func runLocalDedup(
 			ov.ConflictPaths = conflictPaths
 		}
 
-		if ov.DuplicatePatch || ov.HasConflict || len(ov.OverlappingPaths) > 0 {
+		// DevMap 1-hop cross-file semantic conflict check against the shared base CSR graph.
+		if canRunSemantic {
+			semRep, semErr := semanticOpts.Client.SemanticConflicts(ctx, devmap.SemanticConflictsOptions{
+				TargetA: headSHA,
+				TargetB: sib.HeadSHA,
+				BaseRef: baseSHA,
+			})
+			if semErr != nil {
+				report.Degraded = append(report.Degraded, fmt.Sprintf("semantic_conflicts_failed_pr_%d", sib.Number))
+			} else {
+				if !semRep.CSRGraphAvailable || strings.TrimSpace(semRep.DegradedReason) != "" {
+					report.Degraded = append(report.Degraded, fmt.Sprintf("semantic_conflicts_csr_degraded_pr_%d", sib.Number))
+				}
+				if semRep.Truncated {
+					report.Degraded = append(report.Degraded, fmt.Sprintf("semantic_conflicts_truncated_pr_%d", sib.Number))
+				}
+				if semRep.HasConflicts {
+					ov.HasSemanticConflict = true
+					ov.SemanticRelation = semRep.Relation
+					ov.DirectSymbols = semRep.DirectSymbols
+					ov.CallerCalleeLinks = semRep.CallerCalleeLinks
+				}
+			}
+		}
+
+		if ov.DuplicatePatch || ov.HasConflict || ov.HasSemanticConflict || len(ov.OverlappingPaths) > 0 {
 			report.Overlaps = append(report.Overlaps, ov)
 		}
 	}
 
-	sort.Strings(report.Degraded)
+	report.Degraded = dedupSortedStrings(report.Degraded)
 	return report
+}
+
+func dedupSortedStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := append([]string(nil), in...)
+	sort.Strings(out)
+	w := 0
+	for _, s := range out {
+		if w == 0 || out[w-1] != s {
+			out[w] = s
+			w++
+		}
+	}
+	return out[:w]
 }
 
 func computeGitPatchID(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) (string, error) {
@@ -312,8 +395,10 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 	isDegraded := len(report.Degraded) > 0
 	hasDuplicate := false
 	hasConflict := false
+	hasSemantic := false
 	duplicateCount := 0
 	conflictCount := 0
+	semanticCount := 0
 	for _, ov := range report.Overlaps {
 		if ov.DuplicatePatch {
 			hasDuplicate = true
@@ -323,10 +408,14 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 			hasConflict = true
 			conflictCount++
 		}
+		if ov.HasSemanticConflict {
+			hasSemantic = true
+			semanticCount++
+		}
 	}
 
 	conclusion := "success"
-	if isDegraded || hasDuplicate || hasConflict {
+	if isDegraded || hasDuplicate || hasConflict || hasSemantic {
 		conclusion = "failure"
 	}
 
@@ -334,12 +423,16 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 	switch {
 	case isDegraded:
 		title = fmt.Sprintf("DevCouncil PR Dedup: degraded (%d incomplete check(s); failing closed)", len(report.Degraded))
-	case hasDuplicate && hasConflict:
-		title = fmt.Sprintf("DevCouncil PR Dedup: %d duplicate patch(es) and %d merge conflict(s) detected", duplicateCount, conflictCount)
+	case hasDuplicate && (hasConflict || hasSemantic):
+		title = fmt.Sprintf("DevCouncil PR Dedup: %d duplicate patch(es) and %d conflict(s) detected", duplicateCount, conflictCount+semanticCount)
 	case hasDuplicate:
 		title = fmt.Sprintf("DevCouncil PR Dedup: duplicate patch detected (%d sibling PR(s))", duplicateCount)
+	case hasConflict && hasSemantic:
+		title = fmt.Sprintf("DevCouncil PR Dedup: %d merge conflict(s) and %d semantic conflict(s) detected", conflictCount, semanticCount)
 	case hasConflict:
 		title = fmt.Sprintf("DevCouncil PR Dedup: 3-way merge conflict detected (%d sibling PR(s))", conflictCount)
+	case hasSemantic:
+		title = fmt.Sprintf("DevCouncil PR Dedup: semantic conflict detected (%d sibling PR(s))", semanticCount)
 	case len(report.Overlaps) > 0:
 		title = fmt.Sprintf("DevCouncil PR Dedup: clean merge (%d sibling PR(s) edit overlapping paths)", len(report.Overlaps))
 	default:
@@ -362,7 +455,7 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 
 	if len(report.Overlaps) > 0 {
 		b.WriteString("\n#### Overlapping / Conflicting Sibling Pull Requests\n\n")
-		b.WriteString("| Sibling PR | Duplicate Patch | 3-Way Conflict | Paths |\n| --- | --- | --- | --- |\n")
+		b.WriteString("| Sibling PR | Duplicate Patch | 3-Way Conflict | Semantic Conflict | Paths |\n| --- | --- | --- | --- | --- |\n")
 		for _, ov := range report.Overlaps {
 			dupStr := "no"
 			if ov.DuplicatePatch {
@@ -371,6 +464,13 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 			confStr := "no"
 			if ov.HasConflict {
 				confStr = "yes"
+			}
+			semStr := "no"
+			if ov.HasSemanticConflict {
+				semStr = "yes"
+				if ov.SemanticRelation != "" {
+					semStr = fmt.Sprintf("yes (`%s`)", sanitizeCode(ov.SemanticRelation))
+				}
 			}
 			pathsToShow := ov.ConflictPaths
 			if len(pathsToShow) == 0 {
@@ -388,7 +488,32 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 			if len(escaped) > 0 {
 				pathCell = strings.Join(escaped, ", ")
 			}
-			fmt.Fprintf(&b, "| #%d | %s | %s | %s |\n", ov.Number, dupStr, confStr, pathCell)
+			fmt.Fprintf(&b, "| #%d | %s | %s | %s | %s |\n", ov.Number, dupStr, confStr, semStr, pathCell)
+		}
+	}
+
+	if hasSemantic {
+		b.WriteString("\n#### Semantic Conflicts (DevMap CSR Graph)\n\n")
+		for _, ov := range report.Overlaps {
+			if !ov.HasSemanticConflict {
+				continue
+			}
+			for _, sym := range ov.DirectSymbols {
+				fmt.Fprintf(&b, "- PR #%d direct symbol overlap: %s (`%s`)\n",
+					ov.Number,
+					formatFileLineCitation(sym.FilePath, sym.Line),
+					sanitizeAnnotationText(sym.QualifiedName),
+				)
+			}
+			for _, link := range ov.CallerCalleeLinks {
+				fmt.Fprintf(&b, "- PR #%d 1-hop caller/callee link: %s (`%s`) -> %s (`%s`)\n",
+					ov.Number,
+					formatFileLineCitation(link.CallerFile, link.CallerLine),
+					sanitizeAnnotationText(link.CallerSymbol),
+					formatFileLineCitation(link.CalleeFile, link.CalleeLine),
+					sanitizeAnnotationText(link.CalleeSymbol),
+				)
+			}
 		}
 	}
 
@@ -473,6 +598,58 @@ func buildDedupAnnotations(report DedupReport) []CheckRunAnnotation {
 			}
 			continue
 		}
+		if ov.HasSemanticConflict {
+			for _, sym := range ov.DirectSymbols {
+				if len(out) >= MaxCheckRunAnnotations {
+					break
+				}
+				if gitrev.CheckRepoPath(sym.FilePath) != nil {
+					continue
+				}
+				line := sym.Line
+				if line <= 0 {
+					line = 1
+				}
+				out = append(out, CheckRunAnnotation{
+					Path:            sym.FilePath,
+					StartLine:       line,
+					EndLine:         line,
+					AnnotationLevel: "failure",
+					Title:           "devcouncil/pr-dedup/semantic-conflict",
+					Message: fmt.Sprintf("Direct semantic conflict on %s (%s:%d) with open sibling PR #%d.",
+						sanitizeAnnotationText(sym.QualifiedName), sym.FilePath, line, ov.Number),
+				})
+			}
+			for _, link := range ov.CallerCalleeLinks {
+				if len(out) >= MaxCheckRunAnnotations {
+					break
+				}
+				path := link.CalleeFile
+				line := link.CalleeLine
+				if gitrev.CheckRepoPath(path) != nil {
+					path = link.CallerFile
+					line = link.CallerLine
+				}
+				if gitrev.CheckRepoPath(path) != nil {
+					continue
+				}
+				if line <= 0 {
+					line = 1
+				}
+				out = append(out, CheckRunAnnotation{
+					Path:            path,
+					StartLine:       line,
+					EndLine:         line,
+					AnnotationLevel: "failure",
+					Title:           "devcouncil/pr-dedup/semantic-conflict",
+					Message: fmt.Sprintf("1-hop caller/callee semantic conflict with open sibling PR #%d: %s (%s) -> %s (%s).",
+						ov.Number,
+						sanitizeAnnotationText(link.CallerSymbol), formatPlainFileLine(link.CallerFile, link.CallerLine),
+						sanitizeAnnotationText(link.CalleeSymbol), formatPlainFileLine(link.CalleeFile, link.CalleeLine)),
+				})
+			}
+			continue
+		}
 		for _, p := range ov.OverlappingPaths {
 			if len(out) >= MaxCheckRunAnnotations {
 				break
@@ -491,6 +668,29 @@ func buildDedupAnnotations(report DedupReport) []CheckRunAnnotation {
 		}
 	}
 	return out
+}
+
+func formatPlainFileLine(path string, line int) string {
+	if path == "" {
+		return "<unknown>"
+	}
+	if line > 0 {
+		return fmt.Sprintf("%s:%d", path, line)
+	}
+	return path
+}
+
+func formatFileLineCitation(path string, line int) string {
+	if path == "" {
+		return "`<unknown>`"
+	}
+	escaped := prgate.EscapeMarkdownPath(path)
+	if line > 0 {
+		// EscapeMarkdownPath wraps in backticks when safe; format as `path:line`.
+		trimmed := strings.Trim(escaped, "`")
+		return fmt.Sprintf("`%s:%d`", trimmed, line)
+	}
+	return escaped
 }
 
 func buildDegradedDedupCheckRun(headSHA, summary string) CheckRunRequest {

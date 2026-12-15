@@ -263,6 +263,7 @@ func (r *CLIRunner) prepareCheckout(runCtx context.Context, req RunRequest) (*ep
 	var fetchedSiblings []SiblingPR
 	for _, sib := range req.Siblings {
 		if len(fetchedSiblings) >= MaxSiblingFetches {
+			dedupDegraded = append(dedupDegraded, "max_sibling_fetches_truncated")
 			break
 		}
 		if !gitrev.IsSHA40(sib.HeadSHA) {
@@ -390,12 +391,36 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		}
 	}
 
-	// Stage 1: Local pre-CI PR deduplication & 3-way merge-tree collision check.
+	// Stage 1: Local pre-CI PR deduplication, 3-way merge-tree collision check,
+	// and DevMap 1-hop semantic conflict check (strictly after credentials have
+	// been purged).
 	inspectedCount := req.InspectedSiblings
 	if inspectedCount < len(req.Siblings) {
 		inspectedCount = len(req.Siblings)
 	}
-	dedupReport := runLocalDedup(
+	semanticOpts := dedupSemanticOptions{
+		Enabled: len(checkout.fetchedSiblings) > 0,
+	}
+	restoredHead := true
+	if semanticOpts.Enabled && strings.TrimSpace(r.DevMapBin) != "" {
+		// Checkout BaseSHA so the CSR graph and symbol spans match base_source
+		// when `devmap semantic-conflicts --base-ref <BaseSHA>` diffs target
+		// and sibling commits against BaseSHA.
+		if _, coErr := runHardenedGitBytes(runCtx, checkout.repoDir, checkout.noAuthGitEnv, nil, "checkout", "--detach", "--force", req.BaseSHA); coErr != nil {
+			semanticOpts.IndexBuildErr = fmt.Errorf("checkout base SHA for semantic index: %w", coErr)
+		} else {
+			restoredHead = false
+			dmClient := devmap.New(r.DevMapBin, checkout.repoDir)
+			dmClient.Timeout = timeout
+			dmClient.Env = append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
+			if _, buildErr := dmClient.Build(runCtx, timeout); buildErr != nil {
+				semanticOpts.IndexBuildErr = fmt.Errorf("build base devmap index: %w", buildErr)
+			}
+			semanticOpts.Client = dmClient
+		}
+	}
+
+	dedupReport := runLocalDedupWithSemantic(
 		runCtx,
 		checkout.repoDir,
 		checkout.noAuthGitEnv,
@@ -405,7 +430,14 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		checkout.fetchedSiblings,
 		inspectedCount,
 		checkout.dedupDegraded,
+		semanticOpts,
 	)
+
+	if !restoredHead {
+		if _, coErr := runHardenedGitBytes(runCtx, checkout.repoDir, checkout.noAuthGitEnv, nil, "checkout", "--detach", "--force", req.HeadSHA); coErr != nil {
+			return SuiteResult{}, fmt.Errorf("restore head SHA after semantic dedup: %w", coErr)
+		}
+	}
 
 	// Stage 2: Deterministic Manvi verification (`dcverify` + range/policy gates).
 	verifyReport := runManviVerifyStage(runCtx, checkout.repoDir, req.BaseSHA, req.HeadSHA, r.DCVerifyBin)

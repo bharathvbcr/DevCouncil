@@ -6354,6 +6354,7 @@ fn insert_file_wide_nodes(
             } else {
                 row.qualified_name.clone()
             },
+            line: None,
         };
         for nid in lookup.matching_nodes(rel_path, &candidates) {
             node_symbols.entry(nid).or_insert_with(|| sym_ref.clone());
@@ -6367,6 +6368,7 @@ fn insert_file_wide_nodes(
             .or_insert_with(|| crate::overlay::SemanticSymbolRef {
                 file_path: rel_path.to_string(),
                 qualified_name: rel_path.to_string(),
+                line: None,
             });
     }
 }
@@ -6505,6 +6507,11 @@ fn collect_target_dirty_nodes(
 
         for row in touched {
             let candidates = candidate_names_for_stored_symbol(&rel_path, row);
+            let span = devmap_extract::model::Span {
+                start_byte: row.span_start,
+                end_byte: row.span_end,
+            };
+            let (start_line, _) = span.line_range(base_source);
             let sym_ref = crate::overlay::SemanticSymbolRef {
                 file_path: rel_path.clone(),
                 qualified_name: if row.qualified_name.is_empty() {
@@ -6512,6 +6519,7 @@ fn collect_target_dirty_nodes(
                 } else {
                     row.qualified_name.clone()
                 },
+                line: (start_line > 0).then_some(start_line),
             };
             for nid in lookup.matching_nodes(&rel_path, &candidates) {
                 dirty.insert(nid);

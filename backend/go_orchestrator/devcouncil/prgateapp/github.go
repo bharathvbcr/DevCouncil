@@ -98,6 +98,12 @@ type GitHubClient interface {
 	ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, error)
 }
 
+// CommitComparer optionally resolves changed files between two commit SHAs
+// (used by `merge_group` webhook deliveries which have no pull request number).
+type CommitComparer interface {
+	CompareCommitFiles(ctx context.Context, token, owner, repo, baseSHA, headSHA string, limit int) ([]PullRequestFile, error)
+}
+
 // ParseRSAPrivateKeyPEM decodes a PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8
 // (`PRIVATE KEY`) PEM-encoded RSA private key.
 func ParseRSAPrivateKeyPEM(pemBytes []byte) (*rsa.PrivateKey, error) {
@@ -358,6 +364,39 @@ func (c *HTTPGitHubClient) ListPullRequestFiles(ctx context.Context, token, owne
 	if err := c.doGetJSON(ctx, endpoint, token, &out); err != nil {
 		return nil, fmt.Errorf("list pull request #%d files: %w", pullNumber, err)
 	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// CompareCommitFiles returns up to `limit` changed files between `baseSHA` and
+// `headSHA` in `owner/repo` via `GET /repos/{owner}/{repo}/compare/{base}...{head}`.
+func (c *HTTPGitHubClient) CompareCommitFiles(ctx context.Context, token, owner, repo, baseSHA, headSHA string, limit int) ([]PullRequestFile, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if strings.TrimSpace(baseSHA) == "" || strings.TrimSpace(headSHA) == "" {
+		return nil, errors.New("baseSHA and headSHA are required")
+	}
+	if limit <= 0 {
+		limit = MaxPRFilesPerPR
+	}
+	if limit > 300 {
+		limit = 300
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/compare/%s...%s",
+		c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(baseSHA), url.PathEscape(headSHA))
+	var resp struct {
+		Files []PullRequestFile `json:"files"`
+	}
+	if err := c.doGetJSON(ctx, endpoint, token, &resp); err != nil {
+		return nil, fmt.Errorf("compare commits %s...%s: %w", baseSHA, headSHA, err)
+	}
+	out := resp.Files
 	if len(out) > limit {
 		out = out[:limit]
 	}

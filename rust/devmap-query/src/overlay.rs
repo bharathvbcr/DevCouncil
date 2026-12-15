@@ -22,6 +22,8 @@ pub const MAX_SEMANTIC_CONFLICTS_LIMIT: usize = 128;
 pub struct SemanticSymbolRef {
     pub file_path: String,
     pub qualified_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
 }
 
 /// 1-hop caller/callee symbol pair linking two dirty targets (schema-aligned with GitPulse).
@@ -29,8 +31,12 @@ pub struct SemanticSymbolRef {
 pub struct SemanticSymbolLink {
     pub caller_file: String,
     pub caller_symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_line: Option<u32>,
     pub callee_file: String,
     pub callee_symbol: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callee_line: Option<u32>,
 }
 
 /// Cross-branch / multi-worktree semantic conflict report aligned with GitPulse's
@@ -352,6 +358,7 @@ pub fn compare_dirty_bitmaps_with_csr(
             .unwrap_or_else(|| SemanticSymbolRef {
                 file_path: String::new(),
                 qualified_name: format!("node#{nid}"),
+                line: None,
             })
     };
 
@@ -377,8 +384,10 @@ pub fn compare_dirty_bitmaps_with_csr(
                     link_set.insert(SemanticSymbolLink {
                         caller_file: caller.file_path,
                         caller_symbol: caller.qualified_name,
+                        caller_line: caller.line,
                         callee_file: callee.file_path,
                         callee_symbol: callee.qualified_name,
+                        callee_line: callee.line,
                     });
                 }
             }
@@ -392,8 +401,10 @@ pub fn compare_dirty_bitmaps_with_csr(
                     link_set.insert(SemanticSymbolLink {
                         caller_file: caller.file_path,
                         caller_symbol: caller.qualified_name,
+                        caller_line: caller.line,
                         callee_file: callee.file_path,
                         callee_symbol: callee.qualified_name,
+                        callee_line: callee.line,
                     });
                 }
             }

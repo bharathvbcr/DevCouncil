@@ -594,6 +594,9 @@ pub(crate) enum Commands {
     /// Budgeted pull-request context slice: diff hunks, touched symbol bodies,
     /// and distance-ranked callers and callees packed within a token cap.
     SlicePr(commands::slice_pr::Args),
+    /// Cross-branch / cross-worktree direct and 1-hop caller/callee semantic
+    /// conflict analysis against the shared base CSR graph.
+    SemanticConflicts(commands::semantic_conflicts::Args),
     /// Definitions matching a query, with source, callers, callees and a
     /// layered blast radius — the whole neighbourhood in one invocation.
     ///
@@ -1096,6 +1099,26 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             }
             Ok(())
         }
+        Commands::SemanticConflicts(commands::semantic_conflicts::Args {
+            target_a,
+            target_b,
+            limit,
+            ..
+        }) => {
+            if target_a.trim().is_empty() || target_b.trim().is_empty() {
+                return Err(
+                    "--target-a and --target-b must both name a revision or worktree path"
+                        .to_string(),
+                );
+            }
+            if *limit == 0 || *limit > devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT {
+                return Err(format!(
+                    "--limit must be between 1 and {}, got {limit}",
+                    devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT
+                ));
+            }
+            Ok(())
+        }
         Commands::Deps(commands::deps::Args {
             budget,
             min_confidence,
@@ -1367,6 +1390,7 @@ impl Commands {
             Commands::Blast(_) => "blast",
             Commands::DiffCheck(_) => "diff_check",
             Commands::SlicePr(_) => "slice_pr",
+            Commands::SemanticConflicts(_) => "semantic_conflicts",
             Commands::Explore(_) => "explore",
             Commands::Literals(_) => "literals",
             Commands::DocDrift(_) => "doc_drift",

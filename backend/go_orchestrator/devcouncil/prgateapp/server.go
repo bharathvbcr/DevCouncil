@@ -495,12 +495,16 @@ func (s *Server) processJob(job prGateJob) {
 				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, deriveVerifyReportFromPRGate(job.baseSHA, job.headSHA, report))
 			}
 			// Fallback API-level dedup report when legacy Runner is injected.
+			// Local patch-id, merge-tree, and semantic-conflicts checks did not run;
+			// ALWAYS fail closed by recording a degraded marker.
+			fallbackDegraded := append([]string(nil), dedupDegraded...)
+			fallbackDegraded = append(fallbackDegraded, "legacy_runner_local_dedup_skipped")
 			fallbackDedup := DedupReport{
 				BaseRef:           job.baseRef,
 				BaseSHA:           job.baseSHA,
 				HeadSHA:           job.headSHA,
 				InspectedSiblings: inspectedCount,
-				Degraded:          dedupDegraded,
+				Degraded:          dedupSortedStrings(fallbackDegraded),
 			}
 			for _, sib := range siblings {
 				if len(sib.OverlappingPaths) > 0 {
@@ -543,6 +547,11 @@ func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGat
 		return nil, 0, []string{"list_open_prs_failed"}
 	}
 
+	var degraded []string
+	if len(openPRs) >= MaxSiblingPRs {
+		degraded = append(degraded, "max_sibling_prs_truncated")
+	}
+
 	// Exclude self (by PR number or identical head SHA).
 	var candidates []OpenPullRequest
 	for _, pr := range openPRs {
@@ -552,13 +561,14 @@ func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGat
 		if pr.Head.SHA == "" || pr.Head.SHA == job.headSHA {
 			continue
 		}
-		candidates = append(candidates, pr)
 		if len(candidates) >= MaxSiblingPRs {
+			degraded = append(degraded, "max_sibling_prs_truncated")
 			break
 		}
+		candidates = append(candidates, pr)
 	}
 	if len(candidates) == 0 {
-		return nil, 0, nil
+		return nil, 0, dedupSortedStrings(degraded)
 	}
 
 	// Deterministic ordering by PR number ascending.
@@ -566,42 +576,32 @@ func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGat
 		return candidates[i].Number < candidates[j].Number
 	})
 
-	// For merge_group events (pullNumber == 0), select up to MaxSiblingFetches
-	// open sibling PRs on the same base branch so CLIRunner can diff target
-	// files locally and run patch-id + merge-tree checks.
-	if job.pullNumber <= 0 {
-		limit := len(candidates)
-		if limit > MaxSiblingFetches {
-			limit = MaxSiblingFetches
+	// Determine target changed files for both pull_request and merge_group events.
+	var targetFiles []PullRequestFile
+	if job.pullNumber > 0 {
+		targetFiles, err = s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, job.pullNumber, MaxPRFilesPerPR)
+		if err != nil {
+			degraded = append(degraded, "list_target_pr_files_failed")
+			return nil, len(candidates), dedupSortedStrings(degraded)
 		}
-		out := make([]SiblingPR, 0, limit)
-		for _, pr := range candidates[:limit] {
-			out = append(out, SiblingPR{
-				Number:  pr.Number,
-				HeadSHA: pr.Head.SHA,
-				BaseSHA: pr.Base.SHA,
-			})
+	} else if comparer, ok := s.cfg.GitHub.(CommitComparer); ok {
+		targetFiles, err = comparer.CompareCommitFiles(ctx, token, job.owner, job.repoName, job.baseSHA, job.headSHA, MaxPRFilesPerPR)
+		if err != nil {
+			degraded = append(degraded, "compare_merge_group_files_failed")
+			return nil, len(candidates), dedupSortedStrings(degraded)
 		}
-		return out, len(candidates), nil
 	}
 
-	targetFiles, err := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, job.pullNumber, MaxPRFilesPerPR)
-	if err != nil {
-		return nil, len(candidates), []string{"list_target_pr_files_failed"}
-	}
 	targetSet := make(map[string]struct{}, len(targetFiles))
 	for _, f := range targetFiles {
 		if f.Filename != "" && gitrev.CheckRepoPath(f.Filename) == nil {
 			targetSet[f.Filename] = struct{}{}
 		}
 	}
-	if len(targetSet) == 0 {
-		return nil, len(candidates), nil
-	}
 
 	var (
-		overlapping []SiblingPR
-		degraded    []string
+		overlapping    []SiblingPR
+		nonOverlapping []SiblingPR
 	)
 	for _, pr := range candidates {
 		sibFiles, fileErr := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, pr.Number, MaxPRFilesPerPR)
@@ -615,21 +615,45 @@ func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGat
 				shared = append(shared, f.Filename)
 			}
 		}
-		if len(shared) == 0 {
-			continue
-		}
-		sort.Strings(shared)
-		overlapping = append(overlapping, SiblingPR{
-			Number:           pr.Number,
-			HeadSHA:          pr.Head.SHA,
-			BaseSHA:          pr.Base.SHA,
-			OverlappingPaths: shared,
-		})
-		if len(overlapping) >= MaxSiblingFetches {
-			break
+		if len(shared) > 0 {
+			sort.Strings(shared)
+			overlapping = append(overlapping, SiblingPR{
+				Number:           pr.Number,
+				HeadSHA:          pr.Head.SHA,
+				BaseSHA:          pr.Base.SHA,
+				OverlappingPaths: shared,
+			})
+		} else {
+			nonOverlapping = append(nonOverlapping, SiblingPR{
+				Number:  pr.Number,
+				HeadSHA: pr.Head.SHA,
+				BaseSHA: pr.Base.SHA,
+			})
 		}
 	}
-	return overlapping, len(candidates), degraded
+
+	// Prioritize file-overlapping siblings first, then fill remaining slots up to
+	// MaxSiblingFetches with non-overlapping siblings for 1-hop cross-file
+	// semantic conflict analysis. Fail closed if any candidate is truncated.
+	totalAvailable := len(overlapping) + len(nonOverlapping)
+	selected := make([]SiblingPR, 0, min(totalAvailable, MaxSiblingFetches))
+	for _, sib := range overlapping {
+		if len(selected) >= MaxSiblingFetches {
+			break
+		}
+		selected = append(selected, sib)
+	}
+	for _, sib := range nonOverlapping {
+		if len(selected) >= MaxSiblingFetches {
+			break
+		}
+		selected = append(selected, sib)
+	}
+	if totalAvailable > MaxSiblingFetches {
+		degraded = append(degraded, "max_sibling_fetches_truncated")
+	}
+
+	return selected, len(candidates), dedupSortedStrings(degraded)
 }
 
 func (s *Server) checkPrivateEntitlement(ctx context.Context, job prGateJob) *CheckRunRequest {
