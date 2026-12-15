@@ -938,6 +938,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     declaration_hash: None,
                     return_type: None,
                     php_namespace: None,
+                    is_test_scoped: false,
                 });
 
                 // File-level wiring first, so a file-scoped exemption always
@@ -1339,11 +1340,17 @@ pub(super) fn extract_treesitter_before_deadline(
                 // failure cannot retroactively turn a successful grammar
                 // parse into a failed parse outcome, but it must remain
                 // visible to downstream diagnostics.
-                let (routes, mut diagnostics) =
-                    match extract_framework_routes(effective_lang, source) {
+                //
+                // Test files (e.g. `*_test.go`, `tests/**`) are skipped here so
+                // inline route fixtures never enter `payload_routes`.
+                let (routes, mut diagnostics) = if crate::languages::is_test_path(path) {
+                    (Vec::new(), Vec::new())
+                } else {
+                    match extract_framework_routes_in_tree(effective_lang, source, root) {
                         Ok(routes) => (routes, Vec::new()),
                         Err(reason) => (Vec::new(), vec![reason]),
-                    };
+                    }
+                };
                 diagnostics.extend(header_reparse_note);
                 diagnostics.extend(semi_note);
                 diagnostics.extend(cpp_using_extraction.diagnostics);
@@ -1693,6 +1700,26 @@ pub(super) fn extract_treesitter_before_deadline(
                         over_budget("splitting cfg copies"),
                     );
                 }
+                let (rust_cfg_test_spans, rust_file_is_cfg_test) = if effective_lang == "rust" {
+                    match super::rust_use::collect_rust_cfg_test_spans(root, source) {
+                        Some(result) => result,
+                        None => {
+                            return refused_extraction(
+                                path,
+                                lang,
+                                source,
+                                over_budget("tagging Rust #[cfg(test)] scopes"),
+                            );
+                        }
+                    }
+                } else {
+                    (Vec::new(), false)
+                };
+                super::rust_use::stamp_test_scopes(
+                    &mut extraction,
+                    &rust_cfg_test_spans,
+                    rust_file_is_cfg_test,
+                );
                 if !tu_private_static_spans.is_empty() {
                     let mut statics: Vec<String> = tu_private_static_spans
                         .into_iter()

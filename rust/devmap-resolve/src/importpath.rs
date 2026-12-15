@@ -237,6 +237,42 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         roots: &["", "views", "src", "components", "includes"],
         allow_basename_fallback: false,
     },
+    // Protocol Buffers. `import "api/v1/user.proto";` is resolved against
+    // `-I` proto roots (`proto/`, `api/`, etc.) or relative to the importing
+    // `.proto` file. External well-known types like
+    // `google/protobuf/timestamp.proto` abstain (and are excluded from the
+    // unique-basename rung).
+    ImportPathRule {
+        langs: &["protobuf"],
+        separator: '/',
+        extensions: &["", ".proto"],
+        index_files: &[],
+        roots: &[
+            "",
+            "proto",
+            "protos",
+            "api",
+            "apis",
+            "idl",
+            "src",
+            "src/main/proto",
+            "include",
+        ],
+        allow_basename_fallback: false,
+    },
+    // PowerShell. Dot-sources (`. ./helper.ps1`, `. .\lib\util.ps1`) and
+    // `Import-Module` resolve against script/module roots; module-directory
+    // entry files (`<Name>/<Name>.psm1`, `<Name>/<Name>.psd1`) and ancestor
+    // directories for non-relative dot-sources are handled in
+    // `resolve_import_path`.
+    ImportPathRule {
+        langs: &["powershell"],
+        separator: '/',
+        extensions: &["", ".ps1", ".psm1", ".psd1"],
+        index_files: &[],
+        roots: &["", "scripts", "modules", "Modules", "src", "lib"],
+        allow_basename_fallback: false,
+    },
 ];
 
 /// The rule serving `lang`, if any.

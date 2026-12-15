@@ -179,6 +179,12 @@ fn the_split_accounts_for_the_write_without_exceeding_it() {
     let (extractions, resolution, analysis) = pipeline(&as_refs(&second));
     let opts = GenerationWriteOpts {
         affected_paths: vec!["hub.py".to_string()],
+        architecture: Some(devmap_store::derive_generation_architecture(
+            0,
+            &extractions,
+            &resolution,
+            &analysis,
+        )),
         ..Default::default()
     };
     let started = Instant::now();
@@ -295,6 +301,12 @@ fn a_one_file_edit_writes_one_files_worth_of_rows_to_every_relation() {
         .expect("the edited file is extracted");
     let opts = GenerationWriteOpts {
         affected_paths: vec!["hub.py".to_string()],
+        architecture: Some(devmap_store::derive_generation_architecture(
+            0,
+            &extractions,
+            &resolution,
+            &analysis,
+        )),
         ..Default::default()
     };
     store
@@ -426,6 +438,12 @@ fn the_regions_that_hid_in_other_are_named_and_other_is_a_remainder() {
         let (extractions, resolution, analysis) = pipeline(&as_refs(&second));
         let opts = GenerationWriteOpts {
             affected_paths: vec!["lit_0.py".to_string()],
+            architecture: Some(devmap_store::derive_generation_architecture(
+                0,
+                &extractions,
+                &resolution,
+                &analysis,
+            )),
             ..Default::default()
         };
         let (_gen, incremental) = store
@@ -572,6 +590,12 @@ fn cold_write_rebuilds_literal_index_and_incremental_write_keeps_it() {
     let (extractions, resolution, analysis) = pipeline(&as_refs(&second));
     let opts = GenerationWriteOpts {
         affected_paths: vec!["lit_0.py".to_string()],
+        architecture: Some(devmap_store::derive_generation_architecture(
+            0,
+            &extractions,
+            &resolution,
+            &analysis,
+        )),
         ..Default::default()
     };
     store
