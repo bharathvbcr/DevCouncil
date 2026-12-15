@@ -538,6 +538,7 @@ fn run_build(
     let manifests = progress.timed("discovering project manifests", || {
         collect_project_manifests(path)
     })?;
+    let package_manifests = devmap_extract::PackageManifestSet::from_project_manifests(&manifests);
     let manifest_refused: Vec<&(String, devmap_extract::model::DiscoverySkipReason)> = manifests
         .refusals
         .iter()
@@ -638,7 +639,8 @@ fn run_build(
         let unchanged = file_delta.is_unchanged()
             && discovery_inventory == store.latest_discovery_inventory()?
             && excluded_by_policy == store.latest_excluded_by_policy()?
-            && store.latest_policy_rule_set()?.as_deref() == Some(policy_rule_set.as_str());
+            && store.latest_policy_rule_set()?.as_deref() == Some(policy_rule_set.as_str())
+            && store.latest_package_manifests()?.fingerprint == package_manifests.fingerprint;
         if unchanged {
             let file_count = scanned.sources.len();
             progress.stage(
@@ -1085,10 +1087,11 @@ fn run_build(
     // a later `devmap manifest` reading the store inherits it rather
     // than recomputing a clean answer. The inventory is the one taken
     // beside the scan, manifests included.
-    let mut analysis = devmap_analyze::analyze_with_discovery(
+    let mut analysis = devmap_analyze::analyze_with_packages(
         &extractions,
         &resolution,
         discovery_inventory.coverage(),
+        Some(&package_manifests),
     );
     // What the resolver knows about its own run and the analysis cannot see: a
     // rung switched off (`DEVMAP_DISABLE_RUNG`) makes a measurement, not a map,
@@ -1133,6 +1136,7 @@ fn run_build(
         build_started: Some(build_started),
         discovery_refusals: Some(discovery_inventory.refusals),
         over_limit: Some(discovery_inventory.over_limit),
+        package_manifests: Some(package_manifests),
         verify_every_row: *verify_rows,
     };
     let head_sha =

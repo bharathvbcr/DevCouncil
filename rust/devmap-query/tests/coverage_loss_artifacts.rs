@@ -44,7 +44,7 @@ fn fixture() -> Vec<Extraction> {
         extract_file("lib.py", "def helper():\n    return 1\n"),
         extract_file(
             "app.py",
-            "from lib import helper\n\n\ndef main():\n    return helper()\n",
+            "from lib import helper\n\n\ndef main():\n    return helper()\n\n\nif __name__ == \"__main__\":\n    main()\n",
         ),
     ]
 }
@@ -211,12 +211,13 @@ fn a_lost_caller_never_renders_at_the_top_confidence_tier() {
 #[test]
 fn unwired_excludes_files_whose_imports_were_never_read_and_says_how_many() {
     // OFF: nothing excluded, and an unimported module is still reported.
-    let clean = fixture();
+    let mut clean = fixture();
+    clean.push(extract_file("orphan.py", "def unused():\n    return 0\n"));
     let (graph, map) = artifacts(&clean);
     assert_eq!(
         strings(&graph["unwired_candidates"]),
-        ["app.py"],
-        "app.py imports lib.py, so only app.py is unimported"
+        ["orphan.py"],
+        "app.py is an entry root importing lib.py, so only orphan.py is unimported"
     );
     assert_eq!(map["liveness_meta"]["unwired"]["excluded_coverage_loss"], 0);
     assert_eq!(
@@ -227,6 +228,7 @@ fn unwired_excludes_files_whose_imports_were_never_read_and_says_how_many() {
 
     // ON: the refused file drops out of the population and is counted.
     let mut lost = fixture();
+    lost.push(extract_file("orphan.py", "def unused():\n    return 0\n"));
     refuse(&mut lost[1]);
     let (graph, map) = artifacts(&lost);
     let unwired = strings(&graph["unwired_candidates"]);
@@ -237,7 +239,7 @@ fn unwired_excludes_files_whose_imports_were_never_read_and_says_how_many() {
     );
     assert_eq!(
         unwired,
-        ["lib.py"],
+        ["lib.py", "orphan.py"],
         "lib.py now looks unimported because app.py's import was never read — \
          that is what `graph_degraded` and the excluded count are for: \
          {unwired:?}"
@@ -251,7 +253,7 @@ fn unwired_excludes_files_whose_imports_were_never_read_and_says_how_many() {
         graph["meta"]["devmap_rust"]["unwired_excluded_coverage_loss"],
         1
     );
-    assert_eq!(strings(&map["unwired_candidates"]), ["lib.py"]);
+    assert_eq!(strings(&map["unwired_candidates"]), ["lib.py", "orphan.py"]);
 }
 
 /// Q-5: rank, then truncate.

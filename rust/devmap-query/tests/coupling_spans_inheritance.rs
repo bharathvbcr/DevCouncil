@@ -60,6 +60,7 @@ fn manifest() -> serde_json::Value {
             name: format!("community-{index}"),
             members: vec![(*path).to_string()],
             cohesion_score: 1.0,
+            ..Default::default()
         })
         .collect();
     let analysis = AnalysisSummary {

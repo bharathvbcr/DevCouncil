@@ -64,6 +64,7 @@ fn deletion_reconciliation_removes_live_nodes() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -1492,6 +1493,7 @@ fn body_signatures_survive_an_incremental_carry_forward() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
@@ -1718,6 +1720,7 @@ fn s2_build_history_counts_the_whole_generation_not_the_written_slice() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+                package_manifests: None,
                 verify_every_row: false,
             },
             "warm-head",
@@ -2046,6 +2049,7 @@ fn the_stored_parse_failure_rule_matches_the_canonical_classifier() {
                 repo_root: None,
                 discovery_refusals: None,
                 over_limit: None,
+                package_manifests: None,
                 verify_every_row: false,
             },
         )
