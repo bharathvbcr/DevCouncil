@@ -343,11 +343,29 @@ pub fn dead_symbol_item_schema() -> Value {
     })
 }
 
+/// JSON Schema for the [`crate::model::DeltaBasis`] provenance object.
+pub fn delta_basis_schema() -> Value {
+    json!({
+        "type": ["object", "null"],
+        "description": "Baseline comparison provenance for `--since` / `--delta` queries. When `delta_incomplete` is non-null, fail closed and never treat an empty list as clean.",
+        "properties": {
+            "since": {"type": "string"},
+            "mode": {"type": "string", "enum": ["touched", "delta"]},
+            "base_sha": {"type": ["string", "null"]},
+            "base_generation_id": {"type": ["integer", "null"]},
+            "head_generation_id": {"type": ["integer", "null"]},
+            "delta_incomplete": {"type": ["string", "null"]}
+        },
+        "required": ["since", "mode"]
+    })
+}
+
 /// Attach canonical dead-symbol diagnostic properties (`dead_clusters`,
-/// `dead_clusters_truncated`, `dead_clusters_incomplete`, `excluded`) to an
-/// envelope schema.
+/// `dead_clusters_truncated`, `dead_clusters_incomplete`, `excluded`,
+/// `delta_basis`) to an envelope schema.
 pub fn with_dead_symbol_envelope_fields(mut schema: Value) -> Value {
     if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert("delta_basis".into(), delta_basis_schema());
         properties.insert(
             "dead_clusters".into(),
             json!({

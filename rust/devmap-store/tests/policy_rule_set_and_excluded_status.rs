@@ -104,6 +104,12 @@ fn excluded_by_policy_and_rule_set_stamp_persist_and_surface_in_status() {
             GenerationWriteOpts {
                 affected_paths: vec!["src/app.py".to_string()],
                 repo_root: Some(repo.to_string_lossy().into_owned()),
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &extractions,
+                    &resolution,
+                    &analysis,
+                )),
                 ..Default::default()
             },
             UNAVAILABLE_HEAD,

@@ -88,3 +88,68 @@ func TestLoadUnifiesRepoMapHierarchyAndRetainsUncappedAdjacency(t *testing.T) {
 		t.Fatalf("expected inferred layer for backend/storage, got empty")
 	}
 }
+
+func TestLoadAcceptsOptionalAuxiliaryAreasSeparatelyFromSubsystems(t *testing.T) {
+	dir := t.TempDir()
+	graphPath := filepath.Join(dir, "code_graph.json")
+	repoMapPath := filepath.Join(dir, "repo_map.json")
+
+	graphJSON := `{
+		"schema_version": 2,
+		"meta": {"devmap_rust": {"generation_id": 8, "analysis_status": "ok"}},
+		"nodes": [
+			{"id": "f1", "kind": "file", "path": "backend/contracts/schema.go", "area": "backend/contracts"},
+			{"id": "f2", "kind": "file", "path": "benchmarks/agenttokens/run.py", "area": "benchmarks/agenttokens"}
+		],
+		"edges": [
+			{"source": "f1", "target": "f2", "kind": "calls", "confidence": "extracted"}
+		]
+	}`
+	repoMapJSON := `{
+		"subsystems": [
+			{"area": "backend/contracts", "layer": "contracts", "neighbors": []}
+		],
+		"auxiliary_areas": [
+			{"area": "benchmarks/agenttokens", "category": "benchmark", "layer": "tooling"},
+			{"area": ".github/actions/setup", "category": "hidden_config", "layer": "config"}
+		],
+		"files": [
+			{"path": "backend/contracts/schema.go", "area": "backend/contracts"},
+			{"path": "benchmarks/agenttokens/run.py", "area": "benchmarks/agenttokens"}
+		]
+	}`
+	if err := os.WriteFile(graphPath, []byte(graphJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(repoMapPath, []byte(repoMapJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := Load(graphPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+
+	if m.IsAuxiliaryArea("backend/contracts") {
+		t.Fatalf("production subsystem backend/contracts must not be marked auxiliary")
+	}
+	if !m.IsAuxiliaryArea("benchmarks/agenttokens") {
+		t.Fatalf("expected benchmarks/agenttokens to be marked auxiliary")
+	}
+	cat, ok := m.AuxiliaryCategory("benchmarks/agenttokens")
+	if !ok || cat != "benchmark" {
+		t.Fatalf("AuxiliaryCategory(benchmarks/agenttokens) = (%q, %v), want (benchmark, true)", cat, ok)
+	}
+	catCI, ok := m.AuxiliaryCategory(".github/actions/setup")
+	if !ok || catCI != "hidden_config" {
+		t.Fatalf("AuxiliaryCategory(.github/actions/setup) = (%q, %v), want (hidden_config, true)", catCI, ok)
+	}
+	if got := len(m.AuxiliaryAreas()); got != 2 {
+		t.Fatalf("len(AuxiliaryAreas()) = %d, want 2", got)
+	}
+	// Paths under declared auxiliary areas still resolve cleanly via AreaForPath.
+	areaAux, ok := m.AreaForPath(".github/actions/setup/new_step.js")
+	if !ok || areaAux != ".github/actions/setup" {
+		t.Fatalf("AreaForPath(new_step.js) = (%q, %v), want (.github/actions/setup, true)", areaAux, ok)
+	}
+}

@@ -187,16 +187,23 @@ export function parseDevmapMcpTools(src) {
   };
 
   const tools = [];
-  const defRe =
-    /ToolDef\s*\{\s*name:\s*"([^"]+)",\s*ipc_cmd:\s*"([^"]+)",\s*category:\s*ToolCategory::([A-Za-z]+),\s*blurb:\s*"([^"]*)",?\s*\}/g;
+  const defRe = /ToolDef\s*\{([\s\S]*?)\}/g;
   let m;
   while ((m = defRe.exec(toolsMatch[1])) !== null) {
+    const body = m[1];
+    const nameMatch = body.match(/\bname:\s*"([^"]+)"/);
+    const cmdMatch = body.match(/\b(?:cmd|ipc_cmd):\s*"([^"]+)"/);
+    const catMatch = body.match(/\bcategory:\s*ToolCategory::([A-Za-z]+)/);
+    const blurbMatch = body.match(/\bblurb:\s*"([^"]*)"/);
+    if (!nameMatch || !cmdMatch || !catMatch || !blurbMatch) {
+      continue;
+    }
     tools.push({
-      name: m[1],
-      ipcCmd: m[2],
-      category: categoryLabels[m[3]] ?? m[3],
-      blurb: m[4],
-      core: coreSet.has(m[1]),
+      name: nameMatch[1],
+      ipcCmd: cmdMatch[1],
+      category: categoryLabels[catMatch[1]] ?? catMatch[1],
+      blurb: blurbMatch[1],
+      core: coreSet.has(nameMatch[1]),
     });
   }
   if (tools.length === 0) {

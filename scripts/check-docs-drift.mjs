@@ -51,20 +51,19 @@ export function readSchemaVersions(repoRoot = DEFAULT_REPO_ROOT) {
 }
 
 /**
- * Counts declared MCP tools in `rust/devmap-serve/src/mcp.rs` `const TOOLS`.
+ * Counts declared MCP tools in `rust/devmap-serve/src/mcp.rs` `const TOOLS`,
+ * whether it is the `ToolDef` struct table or the older `(name, cmd)` tuples.
  */
 export function countMcpTools(repoRoot = DEFAULT_REPO_ROOT) {
   const mcpPath = path.join(repoRoot, "rust", "devmap-serve", "src", "mcp.rs");
   const source = readFileSync(mcpPath, "utf8");
-  const block = /const\s+TOOLS\s*:\s*&\[(?:ToolDef|\(&str,\s*&str\))\]\s*=\s*&\[([\s\S]*?)\];/.exec(
-    source,
-  );
+  const block = /const\s+TOOLS\s*:\s*&\[(?:ToolDef|\(&str,\s*&str\))\]\s*=\s*&\[([\s\S]*?)\n\];/.exec(source);
   if (!block) {
     throw new Error("Could not find `const TOOLS` array in rust/devmap-serve/src/mcp.rs");
   }
-  const structEntries = [...block[1].matchAll(/name\s*:\s*"(devmap_[^"]+)"/g)];
-  const tupleEntries = [...block[1].matchAll(/\(\s*"(devmap_[^"]+)"\s*,\s*"[^"]+"\s*\)/g)];
-  const entries = structEntries.length > 0 ? structEntries : tupleEntries;
+  const entries = [
+    ...block[1].matchAll(/\(\s*"(devmap_[^"]+)"\s*,\s*"[^"]+"\s*\)|\bname:\s*"(devmap_[^"]+)"/g),
+  ];
   if (entries.length === 0) {
     throw new Error("`const TOOLS` in rust/devmap-serve/src/mcp.rs matched 0 tool entries");
   }

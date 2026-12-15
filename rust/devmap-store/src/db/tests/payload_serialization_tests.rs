@@ -117,7 +117,18 @@ fn scenario(modules: usize) -> Vec<Step> {
 
 fn write_step(store: &Store, step: &Step) -> Result<u32> {
     let (resolution, analysis) = resolve_and_analyze(&step.extractions);
-    store.save_generation_with_opts(&step.extractions, &resolution, &analysis, step.opts.clone())
+    let mut opts = step.opts.clone();
+    if opts.architecture.is_none()
+        && (!opts.affected_paths.is_empty() || !opts.deleted_paths.is_empty())
+    {
+        opts.architecture = Some(crate::architecture::derive_generation_architecture(
+            0,
+            &step.extractions,
+            &resolution,
+            &analysis,
+        ));
+    }
+    store.save_generation_with_opts(&step.extractions, &resolution, &analysis, opts)
 }
 
 /// Every row of every table the write path fills, as one sorted list of
@@ -354,12 +365,23 @@ fn pool(threads: usize) -> rayon::ThreadPool {
 
 fn write_step_tuned(store: &Store, step: &Step, tuning: &PayloadTuning) -> Result<u32> {
     let (resolution, analysis) = resolve_and_analyze(&step.extractions);
+    let mut opts = step.opts.clone();
+    if opts.architecture.is_none()
+        && (!opts.affected_paths.is_empty() || !opts.deleted_paths.is_empty())
+    {
+        opts.architecture = Some(crate::architecture::derive_generation_architecture(
+            0,
+            &step.extractions,
+            &resolution,
+            &analysis,
+        ));
+    }
     store
         .save_generation_tuned(
             &step.extractions,
             &resolution,
             &analysis,
-            step.opts.clone(),
+            opts,
             "unknown",
             tuning,
         )

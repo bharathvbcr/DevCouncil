@@ -161,15 +161,9 @@ func QualifyBlastWithPolicyAndMap(blast *devmap.Blast, blastErr error, headSHA s
 		}
 	}
 
-	// Check change_unattributed consistency against the unattributed list.
-	hasChangeUnattrib := false
-	for _, u := range blast.Unavailable {
-		if u.Kind == "change_unattributed" {
-			hasChangeUnattrib = true
-			break
-		}
-	}
-	if hasChangeUnattrib != (len(blast.Unattributed) > 0) {
+	// Classify blast completeness signals using the shared fail-closed policy.
+	cls := blast.ClassifyCompleteness()
+	if cls.UnattributedMismatch {
 		q.Error = true
 		q.ErrorCode = BlastErrUnattributedMismatch
 		return q
@@ -193,13 +187,13 @@ func QualifyBlastWithPolicyAndMap(blast *devmap.Blast, blastErr error, headSHA s
 	}
 	sort.Strings(q.AffectedTests)
 
-	for _, u := range blast.Unavailable {
-		switch u.Kind {
-		case "impact_incomplete":
+	for _, sig := range cls.Signals {
+		switch sig.Kind {
+		case devmap.BlastSignalKindImpactIncomplete:
 			if fullSuiteValid {
 				msg := "Impact walk stopped at depth limit; resolved by full-suite fallback verification."
-				if u.Depth != nil && u.Reached != nil {
-					msg = fmt.Sprintf("Impact walk stopped at depth %d (%d symbols reached); resolved by full-suite fallback verification.", *u.Depth, *u.Reached)
+				if sig.Depth != nil && sig.Reached != nil {
+					msg = fmt.Sprintf("Impact walk stopped at depth %d (%d symbols reached); resolved by full-suite fallback verification.", *sig.Depth, *sig.Reached)
 				}
 				q.Notices = append(q.Notices, NoticeItem{
 					Code:    BlastNoticeImpactIncomplete,
@@ -208,15 +202,15 @@ func QualifyBlastWithPolicyAndMap(blast *devmap.Blast, blastErr error, headSHA s
 				q.FallbackResolved++
 			} else {
 				msg := "Impact walk stopped at depth limit; full-suite verification is required."
-				if u.Depth != nil && u.Reached != nil {
-					msg = fmt.Sprintf("Impact walk stopped at depth %d (%d symbols reached); full-suite verification is required.", *u.Depth, *u.Reached)
+				if sig.Depth != nil && sig.Reached != nil {
+					msg = fmt.Sprintf("Impact walk stopped at depth %d (%d symbols reached); full-suite verification is required.", *sig.Depth, *sig.Reached)
 				}
 				q.Degraded = append(q.Degraded, DegradedItem{
 					Code:    BlastDegImpactIncomplete,
 					Message: msg,
 				})
 			}
-		case "affected_tests_incomplete":
+		case devmap.BlastSignalKindTestsIncomplete:
 			if fullSuiteValid {
 				q.Notices = append(q.Notices, NoticeItem{
 					Code:    BlastNoticeTestsIncomplete,
@@ -229,115 +223,104 @@ func QualifyBlastWithPolicyAndMap(blast *devmap.Blast, blastErr error, headSHA s
 					Message: "Affected-test walk stopped at limit; full-suite verification is required.",
 				})
 			}
-		case "owners_unavailable":
+		case devmap.BlastSignalKindOwnersUnavailable:
 			q.Notices = append(q.Notices, NoticeItem{
 				Code:    BlastNoticeOwnersUnavailable,
 				Message: "Code ownership data unavailable; not required for PR gate.",
 			})
-		case "change_unattributed":
-			// Resolved per-entry via blast.Unattributed below.
-		case "partial_coverage":
+		case devmap.BlastSignalKindPartialCoverage:
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegPartialCoverage,
 				Message: "DevMap blast analyzed a prioritized subset of changed files; impact is a lower bound.",
 			})
-		default:
+		case devmap.BlastSignalKindUnknownUnavailable:
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegUnknownUnavailable,
 				Message: "DevMap blast reported an unrecognized completeness limitation.",
 			})
-		}
-	}
-
-	for _, u := range blast.Unattributed {
-		switch u.Reason {
-		case "outside_every_symbol":
+		case devmap.BlastSignalKindOutsideEverySymbol:
 			if policy.StrictUnattributed {
 				q.Degraded = append(q.Degraded, DegradedItem{
 					Code:    BlastDegOutsideEverySymbol,
-					Path:    u.Path,
+					Path:    sig.Path,
 					Message: "Changed lines lie outside any indexed symbol; strict unattributed policy requires symbol attribution.",
 				})
 			} else {
 				q.Notices = append(q.Notices, NoticeItem{
 					Code:    BlastNoticeOutsideEverySymbol,
-					Path:    u.Path,
+					Path:    sig.Path,
 					Message: "Changed lines lie outside any indexed symbol; impact is a lower bound.",
 				})
 			}
-		case "no_post_image_lines":
-			switch {
-			case u.Status == "deleted":
-				q.Degraded = append(q.Degraded, DegradedItem{
-					Code:    BlastDegFileDeleted,
-					Path:    u.Path,
-					Message: "Deleted file has no post-image lines; pre-image importers cannot be fully verified.",
-				})
-			case u.Status == "binary":
+		case devmap.BlastSignalKindFileDeleted:
+			q.Degraded = append(q.Degraded, DegradedItem{
+				Code:    BlastDegFileDeleted,
+				Path:    sig.Path,
+				Message: "Deleted file has no post-image lines; pre-image importers cannot be fully verified.",
+			})
+		case devmap.BlastSignalKindNoPostImageBinary:
+			q.Notices = append(q.Notices, NoticeItem{
+				Code:    BlastNoticeNoPostImageLines,
+				Path:    sig.Path,
+				Message: "Changed binary file has no post-image lines to map to a symbol.",
+			})
+		case devmap.BlastSignalKindNoPostImageLines:
+			if fullSuiteValid {
 				q.Notices = append(q.Notices, NoticeItem{
 					Code:    BlastNoticeNoPostImageLines,
-					Path:    u.Path,
-					Message: "Changed binary file has no post-image lines to map to a symbol.",
-				})
-			case fullSuiteValid:
-				q.Notices = append(q.Notices, NoticeItem{
-					Code:    BlastNoticeNoPostImageLines,
-					Path:    u.Path,
+					Path:    sig.Path,
 					Message: "Changed hunk has no post-image lines to map to a symbol; resolved by full-suite fallback verification.",
 				})
 				q.FallbackResolved++
-			default:
+			} else {
 				q.Degraded = append(q.Degraded, DegradedItem{
 					Code:    BlastDegNoPostImageLines,
-					Path:    u.Path,
+					Path:    sig.Path,
 					Message: "Changed hunk has no post-image lines to map to a symbol; full-suite verification is required.",
 				})
 			}
-		case "file_renamed":
+		case devmap.BlastSignalKindFileRenamed:
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegFileRenamed,
-				Path:    u.Path,
+				Path:    sig.Path,
 				Message: "File was renamed without content edits; pre-image importers cannot be verified.",
 			})
-		case "file_not_indexed":
+		case devmap.BlastSignalKindFileNotIndexed:
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegFileNotIndexed,
-				Path:    u.Path,
+				Path:    sig.Path,
 				Message: "Changed file is not indexed by DevMap.",
 			})
-		case "basis_mismatch":
+		case devmap.BlastSignalKindBasisMismatch:
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegBasisMismatch,
-				Path:    u.Path,
+				Path:    sig.Path,
 				Message: "DevMap index basis does not match file revision.",
 			})
-		case "content_unavailable":
+		case devmap.BlastSignalKindContentUnavailable:
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegContentUnavailable,
-				Path:    u.Path,
+				Path:    sig.Path,
 				Message: "DevMap could not read file content for blast analysis.",
 			})
-		case "beyond_end_of_file":
+		case devmap.BlastSignalKindBeyondEndOfFile:
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegBeyondEndOfFile,
-				Path:    u.Path,
+				Path:    sig.Path,
 				Message: "Changed range falls beyond indexed file length.",
+			})
+		case devmap.BlastSignalKindIncompleteUnexplained:
+			q.Degraded = append(q.Degraded, DegradedItem{
+				Code:    BlastDegIncompleteUnexplained,
+				Message: "DevMap blast reported incomplete without an explained cause.",
 			})
 		default:
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegUnknownUnattrib,
-				Path:    u.Path,
+				Path:    sig.Path,
 				Message: "Changed range has an unrecognized DevMap unattributed reason.",
 			})
 		}
-	}
-
-	// Fail closed if DevMap reported Complete=false without any explained cause.
-	if !blast.Complete && len(blast.Unavailable) == 0 && len(blast.Unattributed) == 0 {
-		q.Degraded = append(q.Degraded, DegradedItem{
-			Code:    BlastDegIncompleteUnexplained,
-			Message: "DevMap blast reported incomplete without an explained cause.",
-		})
 	}
 
 	if q.FallbackResolved > 0 {

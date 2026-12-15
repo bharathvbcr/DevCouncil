@@ -484,7 +484,7 @@ devmap logs [--tail N] [--path] [--hook]   # Durable log of mcp/serve/hook, kept
 ### Complete `devmap` Subcommand Reference
 
 <!-- BEGIN GENERATED: devmap-commands -->
-Live `devmap` CLI subcommands (62 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
+Live `devmap` CLI subcommands (63 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
 
 | Subcommand | Aliases | Summary |
 |---|---|---|
@@ -541,6 +541,7 @@ Live `devmap` CLI subcommands (62 commands from `Cli::command()` in `rust/devmap
 | `devmap shape-check` | — | Compare what a handler returns against what its callers read. |
 | `devmap api-impact` | — | What changing one route reaches: callers, shape, and a risk band. |
 | `devmap breaking-check` | — | Evaluate breaking changes (symbol deltas, transitive callers, route contracts) over a git range. |
+| `devmap semantic-conflicts` | — | Compare two git branches/revisions or worktrees for semantic conflicts. |
 | `devmap lean-tcb` | — | Audit Lean 4 (`.lean`) Trusted Computing Base (TCB) boundaries and soundness holes. |
 | `devmap html` | — | Render the graph as one self-contained HTML file. |
 | `devmap hook` | — | Host-neutral hook entry point for Claude Code, Cursor, and Codex. |
@@ -555,7 +556,7 @@ Live `devmap` CLI subcommands (62 commands from `Cli::command()` in `rust/devmap
 ### Complete DevMap MCP Tool Reference
 
 <!-- BEGIN GENERATED: devmap-mcp-tools -->
-Live `devmap mcp` read-only tool catalog (**32** tools total; **11** in `DEVMAP_MCP_TOOLS=core`, from `TOOLS` in `rust/devmap-serve/src/mcp.rs`):
+Live `devmap mcp` read-only tool catalog (**34** tools total; **11** in `DEVMAP_MCP_TOOLS=core`, from `TOOLS` in `rust/devmap-serve/src/mcp.rs`):
 
 | MCP Tool | IPC Tag | Category | Profile | Summary |
 |---|---|---|---|---|
@@ -587,10 +588,12 @@ Live `devmap mcp` read-only tool catalog (**32** tools total; **11** in `DEVMAP_
 | `devmap_workspace_search` | `workspace_search` | Workspace | `all` | — |
 | `devmap_workspace_links` | `workspace_links` | Workspace | `all` | — |
 | `devmap_federate_impact` | `federate_impact` | Workspace | `all` | — |
-| `devmap_workspace_clones` | `workspace_clones` | Workspace | `all` | — |
-| `devmap_workspace_dead` | `workspace_dead` | Workspace | `all` | — |
 | `devmap_architecture` | `architecture` | Navigation | `all`, `core` | layers, subsystems |
 | `devmap_semantic_conflicts` | `semantic_conflicts` | Diff/audit | `all` | branch/worktree overlap |
+| `devmap_workspace_clones` | `workspace_clones` | Workspace | `all` | — |
+| `devmap_workspace_dead` | `workspace_dead` | Workspace | `all` | — |
+| `devmap_access` | `access` | Impact | `all` | reads/writes |
+| `devmap_writers` | `writers` | Impact | `all` | writers |
 <!-- END GENERATED: devmap-mcp-tools -->
 
 Unknown: `query`, `view`, `demo`, `graph-html`, `doctor --fix`, `build --watch`, `build --if-stale`.

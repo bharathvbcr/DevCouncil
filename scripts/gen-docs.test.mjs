@@ -53,11 +53,14 @@ test("committed DevCouncil docs match live code registries deterministically", (
   const schemaManifest = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, "protocols/schema-versions/v1.json"), "utf8"),
   );
+  const toolsManifest = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "protocols/devmap/tools.v1.json"), "utf8"),
+  );
   const reg = loadRegistry(REPO_ROOT);
   assert.equal(reg.goSubcommands.length, 29);
   assert.equal(reg.goToolSpecs.length, 9);
-  assert.equal(reg.devmapCommands.length, 62);
-  assert.equal(reg.devmapMcpTools.length, 32);
+  assert.equal(reg.devmapCommands.length, 63);
+  assert.equal(reg.devmapMcpTools.length, toolsManifest.tools.length);
   assert.equal(reg.schemas.storeSchema, schemaManifest.devmap_store.current_schema_version);
 
   const cliRef = first.results.find((r) => r.relPath === "docs/cli-reference.md").updated;
@@ -71,7 +74,10 @@ test("committed DevCouncil docs match live code registries deterministically", (
 
   const devmapReadme = first.results.find((r) => r.relPath === "docs/devmap/README.md").updated;
   assert.match(devmapReadme, new RegExp(`Schema ${reg.schemas.storeSchema}:`));
-  assert.match(devmapReadme, /32-Tool Repository-Aware Stdio MCP/);
+  assert.match(
+    devmapReadme,
+    new RegExp(`${reg.devmapMcpTools.length}-Tool Repository-Aware Stdio MCP`),
+  );
 });
 
 test("adding a dummy tool to TOOLS surfaces in generator diff", () => {
@@ -82,7 +88,7 @@ test("adding a dummy tool to TOOLS surfaces in generator diff", () => {
     const mcpSrc = fs.readFileSync(mcpPath, "utf8");
     const mutated = mcpSrc.replace(
       '    ToolDef {\n        name: "devmap_workspace_dead",',
-      '    ToolDef {\n        name: "devmap_dummy_probe",\n        ipc_cmd: "dummy_probe",\n        category: ToolCategory::Workspace,\n        blurb: "dummy",\n    },\n    ToolDef {\n        name: "devmap_workspace_dead",',
+      '    ToolDef {\n        name: "devmap_dummy_probe",\n        cmd: "dummy_probe",\n        narrowing_params: &["limit"],\n        budget_note: None,\n        category: ToolCategory::Workspace,\n        blurb: "dummy",\n    },\n    ToolDef {\n        name: "devmap_workspace_dead",',
     );
     assert.notEqual(mutated, mcpSrc, "expected TOOLS anchor to match");
     fs.writeFileSync(mcpPath, mutated, "utf8");

@@ -101,14 +101,26 @@ fn kind_of(map: &serde_json::Value, path: &str) -> String {
         .to_string()
 }
 
-fn roles_of(map: &serde_json::Value, area: &str) -> serde_json::Value {
-    map["subsystems"]
-        .as_array()
-        .expect("subsystems is an array")
+/// The entry for `area`, from `subsystems` or, since #519 moved test,
+/// benchmark, probe, vendored, hidden-config and fuzz areas out of the
+/// production tier, from `auxiliary_areas`. Both tiers are built by the same
+/// entry builder, so the role buckets read the same in either.
+fn area_entry<'a>(map: &'a serde_json::Value, area: &str) -> &'a serde_json::Value {
+    ["subsystems", "auxiliary_areas"]
         .iter()
+        .filter_map(|tier| map[*tier].as_array())
+        .flatten()
         .find(|entry| entry["area"] == area)
-        .unwrap_or_else(|| panic!("no subsystem for {area}: {}", map["subsystems"]))["role_files"]
-        .clone()
+        .unwrap_or_else(|| {
+            panic!(
+                "no subsystem or auxiliary area for {area}: {} / {}",
+                map["subsystems"], map["auxiliary_areas"]
+            )
+        })
+}
+
+fn roles_of(map: &serde_json::Value, area: &str) -> serde_json::Value {
+    area_entry(map, area)["role_files"].clone()
 }
 
 /// The assertion the strict-`xfail` Python test has been carrying:
@@ -240,12 +252,7 @@ fn the_real_per_role_total_travels_with_the_capped_sample() {
         .map(|path| extract_file(path, "def test_x():\n    assert True\n"))
         .collect();
     let map = manifest_for(many);
-    let entry = map["subsystems"]
-        .as_array()
-        .expect("subsystems")
-        .iter()
-        .find(|entry| entry["area"] == "pkg/tests")
-        .unwrap_or_else(|| panic!("no pkg/tests subsystem: {}", map["subsystems"]));
+    let entry = area_entry(&map, "pkg/tests");
     let shown = entry["role_files"]["tests"]
         .as_array()
         .expect("tests bucket")
