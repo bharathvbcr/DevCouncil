@@ -1,0 +1,91 @@
+# Canonical DevCouncil gap registry.
+# Validate and render docs/gaps.md with: node scripts/render-gaps.mjs
+schema_version: 1
+repository: bharathvbcr/DevCouncil
+freshness_days: 90
+gaps:
+  - id: DC-GAP-001
+    title: "Verifier fail-open: --sandbox ignored, verification methods undispatched, substring-only stub detection"
+    status: verified_closed
+    owning_loop: verifier-plane
+    evidence:
+      - backend/go_orchestrator/devcouncil/verify/orchestrate.go
+      - backend/go_orchestrator/dc/requirement.go
+      - rust/dc-verify/src/stub_ast.rs
+      - rust/dc-verify/src/rigor.rs
+    last_verified: "2026-12-15"
+    github_issue: 15
+    notes: "Fixed on main: ParseSandbox refuses non-local sandboxes with exit 2, VerificationMethod dispatches or fails closed, and dc-verify uses tree-sitter AST stub/assert-free/skipped-test detection with allow-stub reason recording."
+
+  - id: DC-GAP-002
+    title: "Go host policy, gate, and config wiring drift (allowlist/skills, repo map, retired hook_gate key, unexpanded project root)"
+    status: verified_closed
+    owning_loop: go-host
+    evidence:
+      - backend/go_orchestrator/policy/command.go
+      - backend/go_orchestrator/cmd/devcouncil/main.go
+      - backend/go_orchestrator/devcouncil/gatescfg/gatescfg.go
+      - backend/go_orchestrator/repomap/repomap.go
+    last_verified: "2026-12-15"
+    github_issue: 16
+    notes: "Fixed on main: policy allowlist and skills match live commands/tools, projectRoot and --project-root refuse unexpanded ${...} placeholders, gatescfg writes only live keys, and repo map loading is wired."
+
+  - id: DC-GAP-003
+    title: "DevMap store and server reliability (stale MCP binaries, FTS corruption diagnostics, query-only freshness, unresolved callee index)"
+    status: verified_closed
+    owning_loop: devmap-store
+    evidence:
+      - rust/devmap-serve/src/binary_identity.rs
+      - rust/devmap-cli/tests/a_damaged_store_is_reported_and_refused.rs
+      - rust/devmap-store/src/schema.rs
+      - rust/devmap-query/examples/unresolved_callee_index_ab.rs
+    last_verified: "2026-12-15"
+    github_issue: 17
+    notes: "Fixed on main: MCP stdio shares should_retire_for_new_binary, corrupt FTS directs operators to devmap repair --fts, analyzer identity compiles without parse feature, and idx_unresolved_rows_callee is restored and benchmarked."
+
+  - id: DC-GAP-004
+    title: "DevMap resolver precision: cross-crate Rust calls, typed-receiver method attribution, and real-corpus precision baseline"
+    status: open
+    owning_loop: devmap-resolve
+    evidence:
+      - rust/devmap-resolve/src/resolver.rs
+      - rust/devmap-analyze/src/liveness.rs
+      - rust/devmap-resolve/tests/real_corpus_resolution.rs
+      - rust/devmap-resolve/tests/rust_qualified_path_calls.rs
+    last_verified: "2026-12-15"
+    github_issue: 18
+    notes: "Cross-crate Rust resolution, typed-receiver dead-code false positives, and broader real-corpus precision benchmarks remain open under issue #18."
+
+  - id: DC-GAP-005
+    title: "DevMap host hooks: false-positive SessionStart/doctor warnings and UserPromptSubmit adoption nudge"
+    status: verified_closed
+    owning_loop: devmap-hooks
+    evidence:
+      - rust/devmap-cli/src/installation.rs
+      - rust/devmap-cli/src/hook.rs
+      - rust/devmap-cli/src/claude.rs
+      - rust/devmap-cli/src/commands/doctor.rs
+    last_verified: "2026-12-15"
+    github_issue: 19
+    notes: "Fixed on main: plugin check reads active installPath from installed_plugins.json, duplicate MCP warnings are grouped per host, and UserPromptSubmit hook nudges zero-query sessions."
+
+  - id: DC-GAP-006
+    title: "devcouncil integrate codex --apply overwrites existing .codex/config.toml instead of merging"
+    status: verified_closed
+    owning_loop: host-adapters
+    evidence:
+      - backend/go_orchestrator/devcouncil/integrate/integrate.go
+      - backend/go_orchestrator/devcouncil/integrate/owned_write_test.go
+    last_verified: "2026-12-15"
+    github_issue: 20
+    notes: "Fixed on main: planWrite refuses nil-merge overwrites of existing unowned files and Codex integration merges [mcp_servers.devcouncil] while preserving foreign TOML tables."
+
+  - id: DC-GAP-007
+    title: "Container/Nix verification sandbox isolation (--sandbox docker|nix)"
+    status: parked
+    owning_loop: verifier-plane
+    evidence:
+      - docs/verify-sandbox-security-impact.md
+      - backend/go_orchestrator/devcouncil/verify/orchestrate.go
+    last_verified: "2026-12-15"
+    notes: "Design approved in docs/verify-sandbox-security-impact.md; parked until CI provides a Docker runner for live container tests. Non-local sandboxes fail closed with exit 2."

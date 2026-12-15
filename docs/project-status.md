@@ -9,9 +9,9 @@ availability; it does not certify every platform, editor session or release.
 
 | Surface | Implementation | Practical boundary |
 |---|---|---|
-| Code intelligence | Rust `devc-map` (`dc-map` / `devmap`) pipeline, CLI, 21-tool MCP, watcher, `doc-drift`, `lean-tcb`, `cache` (relay pack/unpack/push/pull), `seed --stacked` (`stack_lease.json`), 11-tier resolution ladder (`rung`), Blake3 CAS AST store (`cas`), per-worktree delta overlay (`overlay`), and `devmap-store::csr` zero-copy `mmap` CSR storage | Static evidence (extraction schema 123; source identity folds byte length); store schema 30 (reader floor 30); resolution budgets; damaged store refusal; FIFO-safe matcher config read & Codex plugin preflight; queries can be capped |
-| Go host | `devc` / `devcouncil` / `dev` CLI (`spec`, `workflow`, `search`, `task`, `verify`, `review`, `integrate`, `skills`) and eight-tool task MCP | Task tooling, 7-layer specification lifecycle, resumable DAG workflows, unified search routing, integration, skills and verification; no autonomous model loop |
-| Task state | Rust `devc-store` (`dc-store` / `dcstore`) | Cooperating-client leases (schema 11, partial unique index `ux_task_leases_active`), workbench tasks & cross-repo queue/sync/outbox (`workbench_schema` 17), constitution gates (`constitution_gates`), and durable records |
+| Code intelligence | Rust `devc-map` (`dc-map` / `devmap`) pipeline, CLI, 32-tool MCP, watcher, `doc-drift`, `lean-tcb`, `cache` (relay pack/unpack/push/pull), `seed --stacked` (`stack_lease.json`), 11-tier resolution ladder (`rung`), Blake3 CAS AST store (`cas`), per-worktree delta overlay (`overlay`), and `devmap-store::csr` zero-copy `mmap` CSR storage | Static evidence (extraction schema 123; source identity folds byte length); store schema 39 (reader floor 30); resolution budgets; damaged store refusal; FIFO-safe matcher config read & Codex plugin preflight; queries can be capped |
+| Go host | `devc` / `devcouncil` / `dev` CLI (`spec`, `workflow`, `search`, `task`, `verify`, `review`, `integrate`, `skills`) and nine-tool task MCP | Task tooling, 7-layer specification lifecycle, resumable DAG workflows, unified search routing, integration, skills and verification; no autonomous model loop |
+| Task state | Rust `devc-store` (`dc-store` / `dcstore`) | Cooperating-client leases (schema 11, partial unique index `ux_task_leases_active`), workbench tasks & cross-repo queue/sync/outbox (`workbench_schema` 19), constitution gates (`constitution_gates`), and durable records |
 | Verification | Go task checks, secondary judge model verification (`verify/secondary_model.go`), plus Rust `devc-verify` (`dc-verify` / `dcverify`, `dcjsoncheck`) rigor and `dc-evidence` acceptance evaluator | Deep scans (untracked, submodules), opaque stubs, anti-reward-hacking gates (`runner_hijack`, `lean_tcb`, `unattested_test_run`, `oracle_tampering`), prompt-input write protection, CDATA prompt-injection sanitization, no diff/panic secret echo |
 | Search | Go `devcouncil search` router + Rust `devc-grep` (`dc-grep` / `dcgrep`) & `devc-map` (`devmap`) | Unified routing across symbol/structural (`devmap`) and literal/regex (`dcgrep`); ignore-aware search and optional trigram index; decoupled ceilings, 64 MiB lexical bound, completeness contract |
 | Subprocess & load control | Rust `dc-proc`, Go `proc`, and Go `devcouncil/scheduler` | 5 s default deadline, `/dev/null` stdin, process-group `SIGTERM`/`SIGKILL` escalation and daemon reaping; load-aware non-blocking FIFO job scheduler for heavy builds/benchmarks |
@@ -38,15 +38,19 @@ Old Python 0.4.x release notes belong to a different runtime lineage.
 | Wiki / OKF / dashboard / corpus commands | Retired; managed guides and code navigation cover related needs, not full feature parity |
 | Provider routing, advisor setup, debate roles | Configure in the consuming harness |
 | DevCouncil lifecycle write/stop hooks | Retired no-op compatibility and cleanup controls |
-| Old MCP file-write, shell, scope-update and rollback tools | Absent from the eight-tool Go host |
+| Old MCP file-write, shell, scope-update and rollback tools | Absent from the nine-tool Go host |
 | Python SCA and GitHub Checks writers (`GAP-P7-SCA-LOST`, `GAP-P7-GITHUB-LOST`) | DevCouncil builds neither in Go. Waylode Insights Health (formerly GitPulse Insights, `src-tauri/src/analyzer/deps.rs`) runs local dependency audits on open, and Waylode (`src-tauri/src/workbench/verify_status.rs`, `src/lib/components/TaskVerification.svelte`) posts Manvi's task verdict as the `devcouncil/verify` commit status and optional PR comment via `gh api` (opt-in per repository, desktop action only; no Checks API run without a GitHub App) |
 
 ## Evidence and open work
 
-The [native migration ledger](https://github.com/bharathvbcr/DevCouncil/blob/b18cea3f23d2df9b3ba9d995a8d7b183aafa923e/docs/PHASE7_LONG_TAIL.md), [task ledger](https://github.com/bharathvbcr/DevCouncil/blob/b18cea3f23d2df9b3ba9d995a8d7b183aafa923e/docs/TODO.md),
-[Rust status](../rust/STATUS.md), and dated audit reports retain detailed
-qualification history. Old fixture counts and “certified” Python workflows
-must not be reused as certification of the current task MCP loop.
+Live open, parked, and recently closed gaps are tracked in the
+[known gaps registry](gaps.md) (generated from [`docs/gaps.yaml`](gaps.yaml)
+and reconciled daily against GitHub issues). Historical qualification records
+remain in [Rust status](../rust/STATUS.md) and the frozen
+[native migration ledger](https://github.com/bharathvbcr/DevCouncil/blob/b18cea3f23d2df9b3ba9d995a8d7b183aafa923e/docs/PHASE7_LONG_TAIL.md)
+and [task ledger](https://github.com/bharathvbcr/DevCouncil/blob/b18cea3f23d2df9b3ba9d995a8d7b183aafa923e/docs/TODO.md).
+Old fixture counts and “certified” Python workflows must not be reused as
+certification of the current task MCP loop.
 
 [Benchmark reports](devmap/comparison.md) are frozen measurements of named
 executables, corpora and interfaces. A historical benchmark is not a current

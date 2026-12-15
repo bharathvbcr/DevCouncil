@@ -71,6 +71,9 @@ jobs:
       - name: Script tests
         run: npm run test:scripts
 
+      - name: Gap registry
+        run: node scripts/render-gaps.mjs --check
+
       - name: dcverify wire bindings
         run: npm run check:dcverify-wire
 
@@ -172,3 +175,26 @@ jobs:
           "${RUNNER_TEMP}/mcp-conformance" \
             --transcript protocols/mcp/negotiation.v1.json \
             -- rust/target/debug/devmap mcp
+
+      - name: Check docs/gaps.md symbol drift with devmap doc-drift
+        shell: bash
+        run: |
+          set -euo pipefail
+          db="${RUNNER_TEMP}/doc-drift-devmap.sqlite"
+          rust/target/debug/devmap --db "$db" --root . build --json >/dev/null
+          report="$(rust/target/debug/devmap --db "$db" --root . doc-drift docs/gaps.md --json)"
+          printf '%s\n' "$report" | node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync(0, "utf8"));
+            if (!data.available) {
+              console.error("devmap doc-drift unavailable:", data.walk_incomplete || "unknown");
+              process.exit(1);
+            }
+            if ((data.total || 0) > 0) {
+              for (const f of data.findings || []) {
+                console.error(`${f.doc}:${f.line} ${f.kind} ${f.reference} — ${f.detail}`);
+              }
+              process.exit(1);
+            }
+            console.log(`devmap doc-drift clean: ${data.docs_scanned} doc(s), ${data.references} reference(s)`);
+          '

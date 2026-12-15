@@ -22,8 +22,8 @@ CLI. [Project overview](../README.md) · [Website](https://devcouncil.vbcr.dev/)
 
 ## Evidence and operations
 
+- [Known gaps registry](gaps.md) ([`gaps.yaml`](gaps.yaml), [`gaps.schema.json`](gaps.schema.json)): live machine-readable gap inventory, verified in CI against source evidence and reconciled daily against GitHub issues.
 - [DevMap comparison](devmap/comparison.md): recorded competitor measurements and limits.
-- [Adoption gaps and launch plan](https://github.com/bharathvbcr/DevCouncil/blob/fa7d62420af6685fe5f59c35b2d3b1665a3e6ca3/docs/launch/adoption-gaps.md): the 2026-11-22 audits, the wedge, and the installer release checklist.
 - [Benchmark plots](../benchmarks/README.md#plots-of-every-recorded-run): every recorded benchmark run as a chart, regenerated from the result JSON.
 - [Repository input and verification boundaries](SECURITY_BOUNDARIES.md): executable selection, filesystem handling and unavailable evidence.
 - [Repository hygiene](repository-hygiene.md): generated state, caches and cleanup ownership.
@@ -32,7 +32,7 @@ CLI. [Project overview](../README.md) · [Website](https://devcouncil.vbcr.dev/)
 - [Analysis reads security impact](git-analysis-security-impact.md): what a repository under analysis can no longer make DevCouncil run, and the owner decisions behind it (ft-ff2153d9).
 - [Model routing boundary](model-routing.md): configure models in the consuming harness.
 - [Rust workspace](../rust/README.md): native engine development and verification.
-- [Native migration decisions](https://github.com/bharathvbcr/DevCouncil/blob/b18cea3f23d2df9b3ba9d995a8d7b183aafa923e/docs/PHASE7_LONG_TAIL.md) and [task ledger](https://github.com/bharathvbcr/DevCouncil/blob/b18cea3f23d2df9b3ba9d995a8d7b183aafa923e/docs/TODO.md), frozen at their last tracked commit; open rows live in the task store.
+- Historical frozen ledgers (superseded by [Known gaps registry](gaps.md)): [adoption gaps](https://github.com/bharathvbcr/DevCouncil/blob/fa7d62420af6685fe5f59c35b2d3b1665a3e6ca3/docs/launch/adoption-gaps.md), [native migration decisions](https://github.com/bharathvbcr/DevCouncil/blob/b18cea3f23d2df9b3ba9d995a8d7b183aafa923e/docs/PHASE7_LONG_TAIL.md), and [task ledger](https://github.com/bharathvbcr/DevCouncil/blob/b18cea3f23d2df9b3ba9d995a8d7b183aafa923e/docs/TODO.md).
 
 ## Reading status correctly
 

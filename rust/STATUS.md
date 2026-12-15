@@ -1,10 +1,10 @@
 # Analysis Plane (Rust) — Port Status Ledger
 
 > **This is not the kernel ledger.** The kernel crates (`devmap-*`) now live
-> in this same workspace. Open work for both planes is indexed in
-> [`docs/archive/devmap/AGENT_PLAN.md` → Consolidated open-work register](https://github.com/bharathvbcr/DevCouncil/blob/b18cea3f23d2df9b3ba9d995a8d7b183aafa923e/docs/archive/devmap/AGENT_PLAN.md#consolidated-open-work-register-2026-09-02)
-> (section E covers this plane). This file stays authoritative for the analysis-plane
-> detail; the kernel port ledger is archived at [`docs/archive/devmap/STATUS.md`](https://github.com/bharathvbcr/DevCouncil/blob/b18cea3f23d2df9b3ba9d995a8d7b183aafa923e/docs/archive/devmap/STATUS.md). Follow-up ledger (frozen at its last tracked commit): [`docs/TODO.md`](https://github.com/bharathvbcr/DevCouncil/blob/b18cea3f23d2df9b3ba9d995a8d7b183aafa923e/docs/TODO.md).
+> in this same workspace. Live open and parked gaps are tracked in
+> [`docs/gaps.md`](../docs/gaps.md) (generated from [`docs/gaps.yaml`](../docs/gaps.yaml)).
+> This file stays as historical analysis-plane context; the archived kernel port
+> ledger is at [`docs/archive/devmap/STATUS.md`](https://github.com/bharathvbcr/DevCouncil/blob/b18cea3f23d2df9b3ba9d995a8d7b183aafa923e/docs/archive/devmap/STATUS.md).
 
 **What this is:** the six `dc-*` crates MANVI also carries (`dc-evidence`,
 `dc-glob`, `dc-grep`, `dc-proc`, `dc-store`, `dc-verify`) and their Go clients,
@@ -64,9 +64,11 @@ exclude `rust/target/`, which holds generated sources from build scripts.
 | `backend/go_orchestrator/repomap` | 584 / 946 | Code-graph artifact loader (client-side schema check) |
 | **Go total** | **3,930 / 10,128** | |
 
-The Go module is `github.com/bharathvbcr/DevCouncil/backend/go_orchestrator` and has
-**zero third-party dependencies** (verified: `go.mod` has no `require` block; `go build ./...`
-and `go vet ./...` both exit 0).
+The Go module is `github.com/bharathvbcr/DevCouncil/backend/go_orchestrator`.
+It depends only on the Go standard library and the first-party sibling module
+`github.com/bharathvbcr/gusset` (via `replace => ../../../gusset` in
+`backend/go_orchestrator/go.mod`, with no external third-party registry
+dependencies).
 
 The Rust workspace pins `rusqlite` (bundled, `0.41.1`) so `dc-store` and
 `devmap-store` do not carry two SQLite builds, plus ripgrep's `grep-regex` /
