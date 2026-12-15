@@ -1546,7 +1546,25 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             return Ok(());
         }
-        IpcCommand::Search { query, budget, .. } => (query.as_str(), *budget, 1, None),
+        IpcCommand::Search {
+            query,
+            budget,
+            semantic,
+            paths,
+            languages,
+            kinds,
+        } => {
+            let has_filter = !paths.is_empty() || !languages.is_empty() || !kinds.is_empty();
+            if query.trim().is_empty() && (*semantic || !has_filter) {
+                return Err(
+                    "search requires a non-empty query (or at least one path, language, or kind \
+filter for non-semantic search); pass a symbol name or prefix in `query`, or narrow with \
+`path`/`paths`, `language`/`languages`, or `kind`/`kinds`"
+                        .to_string(),
+                );
+            }
+            (query.as_str(), *budget, 1, None)
+        }
         IpcCommand::Ask {
             query,
             budget,
@@ -1580,11 +1598,24 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             min_confidence,
             ..
         } => {
-            if to
-                .as_ref()
-                .is_some_and(|value| value.len() > MAX_QUERY_BYTES)
-            {
-                return Err(format!("trace destination exceeds {MAX_QUERY_BYTES} bytes"));
+            if from.trim().is_empty() {
+                return Err(
+                    "trace requires a non-empty `from` endpoint; pass a symbol name, file path, \
+or `file::symbol`"
+                        .to_string(),
+                );
+            }
+            if let Some(value) = to.as_deref() {
+                if value.trim().is_empty() {
+                    return Err(
+                        "trace `to` endpoint must not be empty; omit `to` for an open forward \
+trace or pass a symbol name, file path, or `file::symbol`"
+                            .to_string(),
+                    );
+                }
+                if value.len() > MAX_QUERY_BYTES {
+                    return Err(format!("trace destination exceeds {MAX_QUERY_BYTES} bytes"));
+                }
             }
             (from.as_str(), *budget, *depth, Some(*min_confidence))
         }
@@ -1645,6 +1676,12 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             min_confidence,
             ..
         } => {
+            if query.trim().is_empty() {
+                return Err(
+                    "explore requires a non-empty query; pass a symbol name or fragment in `query`"
+                        .to_string(),
+                );
+            }
             // Refused, not clamped: a caller that asked for 500 definitions and
             // silently received 100 cannot tell a capped list from the whole
             // match set, which is the one thing every count here exists to
@@ -7496,6 +7533,38 @@ mod workspace_socket_tests {
             json!({"version": 1, "cmd": "deps", "target": "hub", "access_modes": ["read", "write"]}),
             json!({"version": 1, "cmd": "impact", "target": "hub", "access_modes": ["write", "read_write"]}),
             json!({"version": 1, "cmd": "neighbors", "targets": ["hub"], "access_modes": ["unrecorded"]}),
+        ] {
+            let req: IpcRequest = serde_json::from_value(good.clone()).expect("deserialize");
+            validate_request(&req).unwrap_or_else(|e| panic!("unexpected refusal for {good}: {e}"));
+        }
+    }
+
+    #[test]
+    fn validate_request_rejects_blank_unfiltered_search_explore_and_trace() {
+        for bad in [
+            json!({"version": 1, "cmd": "search", "query": ""}),
+            json!({"version": 1, "cmd": "search", "query": "   \t"}),
+            json!({"version": 1, "cmd": "search", "query": "  ", "semantic": true, "paths": ["src/"]}),
+            json!({"version": 1, "cmd": "explore", "query": ""}),
+            json!({"version": 1, "cmd": "explore", "query": " \n "}),
+            json!({"version": 1, "cmd": "trace", "from": ""}),
+            json!({"version": 1, "cmd": "trace", "from": "   "}),
+            json!({"version": 1, "cmd": "trace", "from": "alpha", "to": ""}),
+            json!({"version": 1, "cmd": "trace", "from": "alpha", "to": "   "}),
+        ] {
+            let req: IpcRequest = serde_json::from_value(bad.clone()).expect("deserialize");
+            let err = validate_request(&req).expect_err(&format!("expected refusal for {bad}"));
+            assert!(
+                err.contains("pass "),
+                "refusal for {bad} should include a recovery hint: {err}"
+            );
+        }
+
+        // Filtered non-semantic search with an empty query remains allowed.
+        for good in [
+            json!({"version": 1, "cmd": "search", "query": "", "paths": ["src/"]}),
+            json!({"version": 1, "cmd": "search", "query": "   ", "kinds": ["function"]}),
+            json!({"version": 1, "cmd": "search", "query": "", "languages": ["rust"]}),
         ] {
             let req: IpcRequest = serde_json::from_value(good.clone()).expect("deserialize");
             validate_request(&req).unwrap_or_else(|e| panic!("unexpected refusal for {good}: {e}"));
