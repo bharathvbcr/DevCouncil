@@ -1914,7 +1914,182 @@ CREATE TABLE IF NOT EXISTS payload_routes (
 ) WITHOUT ROWID;
 "#;
 
-/// v35: persisted, deduplicated trigram lookup index for sub-millisecond fuzzy
+/// v35: generation-keyed SQLite cache tables for shared breaking-change checks
+/// (`dc-breaking-check`).
+///
+/// Both tables are purely additive caches:
+/// - `breaking_file_decl_cache` caches per-file declaration hash snapshots
+///   keyed by `(file_path, content_sha256, extractor_mode)` so unchanged files
+///   across stacked or rebased PRs skip re-parsing.
+/// - `breaking_range_verdict_cache` caches evaluated commit-range verdicts
+///   keyed by `(base_sha, head_sha, generation_id, extractor_mode)` so
+///   overlapping PR checks reuse deterministic verdicts in O(1).
+pub const MIGRATION_V34_TO_V35: &str = r#"
+CREATE TABLE IF NOT EXISTS breaking_file_decl_cache (
+    file_path       TEXT NOT NULL,
+    content_sha256  TEXT NOT NULL,
+    extractor_mode  TEXT NOT NULL,
+    symbols_json    TEXT NOT NULL,
+    PRIMARY KEY (file_path, content_sha256, extractor_mode)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS breaking_range_verdict_cache (
+    base_sha        TEXT NOT NULL,
+    head_sha        TEXT NOT NULL,
+    generation_id   INTEGER NOT NULL,
+    extractor_mode  TEXT NOT NULL,
+    verdict_json    TEXT NOT NULL,
+    PRIMARY KEY (base_sha, head_sha, generation_id, extractor_mode)
+) WITHOUT ROWID;
+"#;
+
+/// v36: normalized architectural layers, subsystems, file-to-subsystem
+/// membership, and cross-subsystem edges per generation so live queries never
+/// scan `generations.analysis_json`.
+pub const MIGRATION_V35_TO_V36: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_layers (
+    generation_id   INTEGER NOT NULL,
+    layer_name      TEXT NOT NULL,
+    rank            INTEGER NOT NULL,
+    subsystem_count INTEGER NOT NULL,
+    file_count      INTEGER NOT NULL,
+    PRIMARY KEY (generation_id, layer_name)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_subsystems (
+    generation_id     INTEGER NOT NULL,
+    subsystem_id      TEXT NOT NULL,
+    name              TEXT NOT NULL,
+    layer_name        TEXT NOT NULL,
+    parent_id         TEXT,
+    depth             INTEGER NOT NULL,
+    summary           TEXT NOT NULL,
+    cohesion_score    REAL NOT NULL,
+    file_count        INTEGER NOT NULL,
+    symbol_count      INTEGER NOT NULL,
+    entry_points_json TEXT NOT NULL,
+    PRIMARY KEY (generation_id, subsystem_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_subsystems_layer
+    ON generation_subsystems(generation_id, layer_name);
+
+CREATE TABLE IF NOT EXISTS generation_file_subsystems (
+    generation_id  INTEGER NOT NULL,
+    file_id        INTEGER NOT NULL REFERENCES paths(id),
+    subsystem_id   TEXT NOT NULL,
+    layer_name     TEXT NOT NULL,
+    is_entry_point INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (generation_id, file_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_file_subsystems_sub
+    ON generation_file_subsystems(generation_id, subsystem_id);
+
+CREATE TABLE IF NOT EXISTS generation_subsystem_edges (
+    generation_id    INTEGER NOT NULL,
+    source_subsystem TEXT NOT NULL,
+    target_subsystem TEXT NOT NULL,
+    edge_count       INTEGER NOT NULL,
+    sample_edges_json TEXT NOT NULL,
+    PRIMARY KEY (generation_id, source_subsystem, target_subsystem)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_subsystem_edges_target
+    ON generation_subsystem_edges(generation_id, target_subsystem);
+"#;
+
+/// v37: add AST shingle MinHash sketches (`payload_nodes.body_sketch`) and a
+/// payload-scoped `payload_clone_blocks` table for compound sub-function AST
+/// blocks (`for`/`if`/`match`/`block` >= `MIN_SIGNATURE_NODES`).
+///
+/// Additive only (one nullable column on `payload_nodes` and one new table
+/// older readers never select), so `MIN_READER_SCHEMA_VERSION` remains 30.
+pub const MIGRATION_V36_TO_V37_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS payload_clone_blocks (
+    payload_id           INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file          INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    owner_name           TEXT NOT NULL,
+    owner_qualified_name TEXT NOT NULL,
+    block_kind           TEXT NOT NULL,
+    span_start           INTEGER NOT NULL,
+    span_end             INTEGER NOT NULL,
+    body_exact           INTEGER NOT NULL,
+    body_structural      INTEGER NOT NULL,
+    body_nodes           INTEGER NOT NULL,
+    body_sketch          BLOB,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+"#;
+
+pub const MIGRATION_V36_TO_V37: &str = r#"
+ALTER TABLE payload_nodes ADD COLUMN body_sketch BLOB;
+CREATE TABLE IF NOT EXISTS payload_clone_blocks (
+    payload_id           INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file          INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    owner_name           TEXT NOT NULL,
+    owner_qualified_name TEXT NOT NULL,
+    block_kind           TEXT NOT NULL,
+    span_start           INTEGER NOT NULL,
+    span_end             INTEGER NOT NULL,
+    body_exact           INTEGER NOT NULL,
+    body_structural      INTEGER NOT NULL,
+    body_nodes           INTEGER NOT NULL,
+    body_sketch          BLOB,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+"#;
+
+/// v38: additive structural summary columns on `build_history` so longitudinal
+/// history tracks subsystem cycles, boundary violations, and cross-subsystem
+/// couplings across generations. Existing rows keep NULL (unrecorded); v30
+/// readers never select these columns so `MIN_READER_SCHEMA_VERSION` stays 30.
+pub const MIGRATION_V37_TO_V38: &str = r#"
+ALTER TABLE build_history ADD COLUMN subsystem_cycles INTEGER;
+ALTER TABLE build_history ADD COLUMN boundary_violations INTEGER;
+ALTER TABLE build_history ADD COLUMN cross_subsystem_edges INTEGER;
+"#;
+
+/// v39: persist normalized package boundaries, member path prefixes, and
+/// declared inter-package dependencies per generation. Additive tables only,
+/// and v30 readers never select them, so `MIN_READER_SCHEMA_VERSION` stays 30.
+pub const MIGRATION_V38_TO_V39: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_packages (
+    generation_id INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    package_id    TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    ecosystem     TEXT NOT NULL,
+    root_dir      TEXT NOT NULL,
+    manifest_path TEXT NOT NULL,
+    is_root       INTEGER NOT NULL CHECK (is_root IN (0, 1)),
+    PRIMARY KEY (generation_id, package_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_package_members (
+    generation_id INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    package_id    TEXT NOT NULL,
+    member_prefix TEXT NOT NULL,
+    PRIMARY KEY (generation_id, package_id, member_prefix)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_package_deps (
+    generation_id     INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    package_id        TEXT NOT NULL,
+    target_name       TEXT NOT NULL,
+    target_package_id TEXT,
+    dep_kind          TEXT NOT NULL,
+    PRIMARY KEY (generation_id, package_id, target_name, dep_kind)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_packages_root
+    ON generation_packages(generation_id, root_dir);
+CREATE INDEX IF NOT EXISTS idx_generation_package_members_prefix
+    ON generation_package_members(generation_id, member_prefix);
+CREATE INDEX IF NOT EXISTS idx_generation_package_deps_target
+    ON generation_package_deps(generation_id, target_package_id);
+"#;
+
+/// v40: persisted, deduplicated trigram lookup index for sub-millisecond fuzzy
 /// recovery across symbol names, file paths, and non-secret string literals.
 ///
 /// Keyed through `payload_trigram_terms(payload_id, term_id)` so incremental
@@ -1924,7 +2099,7 @@ CREATE TABLE IF NOT EXISTS payload_routes (
 ///
 /// Purely additive: older schema-30 readers never select these tables, so
 /// [`MIN_READER_SCHEMA_VERSION`] stays at 30.
-pub const MIGRATION_V34_TO_V35: &str = r#"
+pub const MIGRATION_V39_TO_V40: &str = r#"
 CREATE TABLE IF NOT EXISTS trigram_terms (
     term_id    INTEGER PRIMARY KEY,
     kind       INTEGER NOT NULL CHECK (kind IN (1, 2, 3)),
@@ -1953,7 +2128,7 @@ CREATE INDEX IF NOT EXISTS idx_payload_trigram_terms_term
     ON payload_trigram_terms (term_id);
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 35;
+pub const CURRENT_SCHEMA_VERSION: i32 = 40;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1970,7 +2145,7 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 35;
 ///
 /// * **keep the previous floor** when the bump only adds tables, indexes or
 ///   nullable columns that older readers never select (v26:
-///   `generation_literals`; v27: the dead-row evidence columns; v35: the
+///   `generation_literals`; v27: the dead-row evidence columns; v40: the
 ///   trigram lookup tables);
 /// * **raise it to the new version** when the bump changes what an existing
 ///   column means, writes a value an older binary would misdecode, or removes
@@ -2003,6 +2178,11 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (33, 30),
     (34, 30),
     (35, 30),
+    (36, 30),
+    (37, 30),
+    (38, 30),
+    (39, 30),
+    (40, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2091,9 +2271,19 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V32_TO_V33,
     // v34 adds `payload_routes` for direct indexed route queries.
     MIGRATION_V33_TO_V34,
-    // v35 adds the trigram lookup tables (`trigram_terms`, `trigram_postings`,
-    // `payload_trigram_terms`).
+    // v35 adds breaking-change declaration and range verdict cache tables.
     MIGRATION_V34_TO_V35,
+    // v36 adds normalized generation architecture tables.
+    MIGRATION_V35_TO_V36,
+    // v37 adds `payload_nodes.body_sketch` and `payload_clone_blocks`.
+    MIGRATION_V36_TO_V37,
+    // v38 adds structural summary columns on `build_history`.
+    MIGRATION_V37_TO_V38,
+    // v39 adds generation-scoped package boundary tables.
+    MIGRATION_V38_TO_V39,
+    // v40 adds the trigram lookup tables (`trigram_terms`, `trigram_postings`,
+    // `payload_trigram_terms`).
+    MIGRATION_V39_TO_V40,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

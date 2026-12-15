@@ -560,7 +560,7 @@ mod tests {
 
     #[cfg(feature = "parse")]
     #[test]
-    fn older_db_without_trigram_tables_degrades_gracefully_and_v35_migration_backfills() {
+    fn older_db_without_trigram_tables_degrades_gracefully_and_v40_migration_backfills() {
         let store = crate::Store::open_in_memory().unwrap();
         let ext = make_extraction(
             "src/payments/invoice_builder.rs",
@@ -576,7 +576,7 @@ mod tests {
         let analysis = devmap_analyze::analyze(&exts, &res);
         store.save_generation(&exts, &res, &analysis).unwrap();
 
-        // Simulate a pre-v35 DB by dropping the trigram tables.
+        // Simulate a pre-v40 DB by dropping the trigram tables.
         {
             let conn = store.conn_for_test();
             conn.execute_batch(
@@ -587,16 +587,16 @@ mod tests {
             .unwrap();
         }
 
-        // Lookup on a pre-v35 DB must return Ok(vec![]) rather than failing.
+        // Lookup on a pre-v40 DB must return Ok(vec![]) rather than failing.
         let degraded = store
             .fuzzy_candidates(TrigramKind::Symbol, "build_invoce_pdf", 5)
             .unwrap();
         assert!(degraded.is_empty());
 
-        // Running v35 migration backfills existing payloads and skips secret-path literals.
+        // Running v40 migration backfills existing payloads and skips secret-path literals.
         {
             let conn = store.conn_for_test();
-            crate::Store::migrate_to_v35(&conn).unwrap();
+            crate::Store::migrate_to_v40(&conn).unwrap();
         }
         let sym_hits = store
             .fuzzy_candidates(TrigramKind::Symbol, "build_invoce_pdf", 5)
