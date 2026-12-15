@@ -14,7 +14,10 @@ and Graphify used less memory than DevMap on the largest repository.
 Every figure here is measured, from a reproducible run whose raw output is
 committed in this repository. Read the
 [full benchmark report](../../benchmarks/results/competition/20260914-v0.2.2/REPORT.md)
-for the method, the failures, and the limits before quoting any of it.
+for the method, the failures, and the limits before quoting any of it. For the
+broader, versioned, source-cited capability comparison of DevCouncil (DevMap)
+and Manvi against 10 leading competitors across 11 dimensions, see the
+[parity matrix](../parity-matrix.md).
 
 ## Indexing, across four repositories
 
