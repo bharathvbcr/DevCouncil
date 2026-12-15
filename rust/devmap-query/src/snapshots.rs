@@ -157,6 +157,7 @@ pub fn semantic_snapshots(
         scope: None,
         recovery: None,
         access_accounting: None,
+        delta_basis: None,
     }
 }
 
@@ -182,6 +183,7 @@ mod tests {
             declaration_hash: None,
             return_type: None,
             php_namespace: None,
+            is_test_scoped: false,
         }
     }
 

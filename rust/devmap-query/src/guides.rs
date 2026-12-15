@@ -334,6 +334,27 @@ fn subsystems(map: &Value) -> impl Iterator<Item = &Value> {
         .iter()
 }
 
+fn auxiliary_areas(map: &Value) -> impl Iterator<Item = &Value> {
+    map.get("auxiliary_areas")
+        .and_then(Value::as_array)
+        .map(|items| items.as_slice())
+        .unwrap_or(&[])
+        .iter()
+}
+
+/// Whether this map carries evidence that non-production `auxiliary_areas` were
+/// partitioned and computed separately from production `subsystems`.
+pub fn auxiliary_areas_established(map: &Value) -> bool {
+    if map
+        .pointer("/meta/devmap_rust/auxiliary_areas_computed")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    auxiliary_areas(map).next().is_some()
+}
+
 /// Step 5, told against what this map actually holds.
 fn role_buckets_step(map: &Value) -> String {
     if role_files_established(map) {
@@ -495,6 +516,49 @@ fn important_surfaces(map: &Value, map_rel: &str) -> Vec<String> {
 
     if lines.is_empty() {
         lines.push(format!("1. See `{map_rel}` for the file index."));
+    }
+    lines
+}
+
+/// Separate category-grouped listing of non-production `auxiliary_areas`
+/// (benchmarks, hidden configs, probes, vendored trees, fuzzers, tests).
+fn auxiliary_surfaces(map: &Value) -> Vec<String> {
+    let mut by_category: std::collections::BTreeMap<String, Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+    for aux in auxiliary_areas(map) {
+        let Some(raw_area) = aux.get("area").and_then(Value::as_str) else {
+            continue;
+        };
+        let area = inline_text(raw_area);
+        if area.is_empty() {
+            continue;
+        }
+        let category = aux
+            .get("category")
+            .and_then(Value::as_str)
+            .map(inline_text)
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| "other".to_string());
+        let summary = inline_text_capped(
+            aux.get("summary").and_then(Value::as_str).unwrap_or(""),
+            MAX_SUMMARY_INLINE_CHARS,
+        );
+        by_category
+            .entry(category)
+            .or_default()
+            .push((area, summary));
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    for (category, entries) in by_category {
+        lines.push(format!("### Category: {category}"));
+        for (index, (area, summary)) in entries.into_iter().enumerate() {
+            if summary.is_empty() {
+                lines.push(format!("{}. `{area}/`", index + 1));
+            } else {
+                lines.push(format!("{}. `{area}/` — {summary}", index + 1));
+            }
+        }
     }
     lines
 }
@@ -752,6 +816,12 @@ break before it is written."
         "Important surfaces:".to_string(),
     ];
     lines.extend(important_surfaces(map, map_rel));
+    let aux_lines = auxiliary_surfaces(map);
+    if !aux_lines.is_empty() {
+        lines.push(String::new());
+        lines.push("Auxiliary areas (non-production supporting directories):".to_string());
+        lines.extend(aux_lines);
+    }
     lines.push(String::new());
     lines.push(crate::hygiene::AGENT_RULES.to_owned());
     lines.push(String::new());
@@ -2836,8 +2906,8 @@ mod tests {
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(
             manifest.tools.len(),
-            32,
-            "manifest must declare all 32 tools"
+            34,
+            "manifest must declare all 34 tools"
         );
 
         let core_count = manifest
@@ -2972,5 +3042,36 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_reference_surfaces_auxiliary_areas_separately_by_category() {
+        let map = json!({
+            "subsystems": [
+                {"area": "backend/contracts", "layer": "contracts", "summary": "wire contracts"}
+            ],
+            "auxiliary_areas": [
+                {"area": "benchmarks/agenttokens", "category": "benchmark", "summary": "token benchmark"},
+                {"area": ".github/actions/setup", "category": "hidden_config", "summary": "CI setup"}
+            ],
+            "meta": {"devmap_rust": {"auxiliary_areas_computed": true}}
+        });
+        assert!(auxiliary_areas_established(&map));
+        let text = agent_reference_text(&map, "m.json", "g.json", "s.sqlite");
+        let important_idx = text
+            .find("Important surfaces:")
+            .expect("Important surfaces");
+        let aux_idx = text
+            .find("Auxiliary areas (non-production supporting directories):")
+            .expect("Auxiliary areas section");
+        assert!(aux_idx > important_idx);
+        let important_section = &text[important_idx..aux_idx];
+        let aux_section = &text[aux_idx..];
+        assert!(important_section.contains("`backend/contracts/`"));
+        assert!(!important_section.contains("benchmarks/agenttokens"));
+        assert!(aux_section.contains("### Category: benchmark"));
+        assert!(aux_section.contains("`benchmarks/agenttokens/`"));
+        assert!(aux_section.contains("### Category: hidden_config"));
+        assert!(aux_section.contains("`.github/actions/setup/`"));
     }
 }
