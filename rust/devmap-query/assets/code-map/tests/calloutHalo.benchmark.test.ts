@@ -262,6 +262,7 @@ function createFastBenchmarkContext() {
     beginPath() {},
     moveTo() {},
     lineTo() {},
+    bezierCurveTo() {},
     arc() {},
     fill() {},
     stroke() {},
