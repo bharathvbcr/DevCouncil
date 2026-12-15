@@ -257,6 +257,9 @@ fn incremental_partial_slice_commit_updates_summary_snapshot() {
         ("src/b.py", "def gamma():\n    return 3\n"),
     ];
     let (ext2_full, res2, ana2) = run_pipeline(&files2_full);
+    // #497: a differential write that carries files forward must bring the
+    // whole-tree architecture, derived over the full merged extractions.
+    let architecture = devmap_store::derive_generation_architecture(0, &ext2_full, &res2, &ana2);
     let fresh_only: Vec<_> = ext2_full
         .into_iter()
         .filter(|e| e.file_path == "src/b.py")
@@ -268,6 +271,7 @@ fn incremental_partial_slice_commit_updates_summary_snapshot() {
             &ana2,
             GenerationWriteOpts {
                 affected_paths: vec!["src/b.py".to_string()],
+                architecture: Some(architecture),
                 ..Default::default()
             },
         )
