@@ -85,6 +85,7 @@ fn manifest() -> serde_json::Value {
             name: format!("community-{index}"),
             members: vec![(*path).to_string()],
             cohesion_score: 1.0,
+            ..Default::default()
         })
         .collect();
     let analysis = AnalysisSummary {
@@ -184,6 +185,7 @@ fn a_repository_with_no_routes_still_reports_frameworks_as_computed() {
             name: "community-0".into(),
             members: vec!["core/model.py".into()],
             cohesion_score: 1.0,
+            ..Default::default()
         }],
         status: AnalysisStatus::Ok,
         ..Default::default()

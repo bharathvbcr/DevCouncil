@@ -96,6 +96,7 @@ func RunCLIWithOptions(ctx context.Context, root string, client *store.Client, t
 			// the pair exists to make impossible, reintroduced one surface
 			// down from where it was fixed.
 			RigorSkippedReason: mcp.RigorSkippedReason,
+			Structural:         mcp.Structural,
 		}
 		entry := ToCLITask(id, gaps, meta)
 		// The verdict VerifyTask earned, which knows the run-level degraded
