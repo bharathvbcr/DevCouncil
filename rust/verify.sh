@@ -201,6 +201,7 @@ L_TESTS="3/8 tests"
 L_PROBE="release worker panic recovery (executable, not test profile)"
 L_DET="4/8 determinism — two clean builds must produce identical graph digests"
 L_SELF="5/8 self-build gates — DevCouncil repo, release"
+L_LATENCY="5/8 latency gates — edit, refresh, and query"
 L_GROWTH="6/8 growth gate — repeated builds must plateau"
 L_SOAK="7/8 incremental-vs-cold equivalence — a rebuild must not drift"
 L_MUT="8/8 mutation testing (optional)"
@@ -442,6 +443,147 @@ step_self_build() {
     echo "GATE FAIL: peak RSS $((RSS/1024/1024)) MiB >= scale-invariant budget $((RSS_BUDGET/1024/1024)) MiB for ${FILE_COUNT} files"; exit 1; }
 }
 
+step_latency() {
+  [ -x "$DEVMAP_BIN" ] || {
+    echo "GATE FAIL: no release binary at $DEVMAP_BIN — step 4 builds it with \`cargo run --release\`, so this means cargo wrote it somewhere else (check CARGO_TARGET_DIR)"; exit 1; }
+
+  local lat_db="$TMP1/latency.sqlite"
+  local lat_src="$TMP1/latency-src"
+  local touch_file="$lat_src/pkg/mod.py"
+  local touch_backup="$TMP1/latency-mod.py.orig"
+  local query_out="$TMP1/latency-query.json"
+  local report_path="${VERIFY_LATENCY_REPORT:-${CARGO_TARGET_DIR:-$(pwd)/target}/verify-latency.json}"
+
+  local budget_warm_ms="${LATENCY_BUDGET_WARM_MS:-500}"
+  local budget_touch_ms="${LATENCY_BUDGET_TOUCH_MS:-5000}"
+  local budget_query_ms="${LATENCY_BUDGET_QUERY_MS:-250}"
+
+  rm -rf "$lat_src" "$lat_db"
+  mkdir -p "$lat_src"
+  cp -R testdata/. "$lat_src/"
+  [ -f "$touch_file" ] || { echo "GATE FAIL: latency fixture missing $touch_file"; exit 1; }
+  cp "$touch_file" "$touch_backup"
+
+  # Initial cold build to populate the store before measuring warm/touch/queries.
+  "$DEVMAP_BIN" --db "$lat_db" --progress never build "$lat_src" >/dev/null
+
+  local warm_samples="" touch_samples="" search_samples="" impact_samples="" neighbors_samples=""
+  local round start end ms
+
+  # 5 interleaved repeats of unchanged refresh (warm) and single-file edit + revert (touch).
+  for round in 1 2 3 4 5; do
+    start=$(now_ns)
+    "$DEVMAP_BIN" --db "$lat_db" --progress never build "$lat_src" >/dev/null
+    end=$(now_ns)
+    ms=$(( (end - start) / 1000000 ))
+    warm_samples="${warm_samples}${warm_samples:+,}${ms}"
+
+    printf '\n# latency touch probe %s\n' "$round" >> "$touch_file"
+    start=$(now_ns)
+    "$DEVMAP_BIN" --db "$lat_db" --progress never build "$lat_src" >/dev/null
+    end=$(now_ns)
+    ms=$(( (end - start) / 1000000 ))
+    touch_samples="${touch_samples}${touch_samples:+,}${ms}"
+
+    # Restore touched file and re-sync store so the next warm refresh is truly unchanged.
+    cp "$touch_backup" "$touch_file"
+    "$DEVMAP_BIN" --db "$lat_db" --progress never build "$lat_src" >/dev/null
+  done
+
+  # 5 repeats each of direct CLI queries on fixed fixture symbol `pkg/mod.py::helper`.
+  for round in 1 2 3 4 5; do
+    start=$(now_ns)
+    "$DEVMAP_BIN" --db "$lat_db" --no-daemon --no-freshness-walk --json search helper > "$query_out"
+    end=$(now_ns)
+    ms=$(( (end - start) / 1000000 ))
+    perl -MJSON::PP -e '
+      open my $fh, "<", $ARGV[0] or die "open query output: $!\n";
+      my $raw = do { local $/; <$fh> };
+      my $doc = decode_json($raw);
+      die "search query returned error\n" if ref($doc) eq "HASH" && exists $doc->{error};
+    ' "$query_out" || { echo "GATE FAIL: search query returned invalid or error JSON"; exit 1; }
+    search_samples="${search_samples}${search_samples:+,}${ms}"
+
+    start=$(now_ns)
+    "$DEVMAP_BIN" --db "$lat_db" --no-daemon --no-freshness-walk --json impact pkg/mod.py::helper > "$query_out"
+    end=$(now_ns)
+    ms=$(( (end - start) / 1000000 ))
+    perl -MJSON::PP -e '
+      open my $fh, "<", $ARGV[0] or die "open query output: $!\n";
+      my $raw = do { local $/; <$fh> };
+      my $doc = decode_json($raw);
+      die "impact query returned error\n" if ref($doc) eq "HASH" && exists $doc->{error};
+    ' "$query_out" || { echo "GATE FAIL: impact query returned invalid or error JSON"; exit 1; }
+    impact_samples="${impact_samples}${impact_samples:+,}${ms}"
+
+    start=$(now_ns)
+    "$DEVMAP_BIN" --db "$lat_db" --no-daemon --no-freshness-walk --json neighbors pkg/mod.py::helper > "$query_out"
+    end=$(now_ns)
+    ms=$(( (end - start) / 1000000 ))
+    perl -MJSON::PP -e '
+      open my $fh, "<", $ARGV[0] or die "open query output: $!\n";
+      my $raw = do { local $/; <$fh> };
+      my $doc = decode_json($raw);
+      die "neighbors query returned error\n" if ref($doc) eq "HASH" && exists $doc->{error};
+    ' "$query_out" || { echo "GATE FAIL: neighbors query returned invalid or error JSON"; exit 1; }
+    neighbors_samples="${neighbors_samples}${neighbors_samples:+,}${ms}"
+  done
+
+  mkdir -p "$(dirname "$report_path")"
+  perl -MJSON::PP -e '
+    use strict;
+    use warnings;
+    my ($out_path, $bw, $bt, $bq, $sw, $st, $ss, $si, $sn) = @ARGV;
+    my @specs = (
+      ["warm",      $bw + 0, $sw],
+      ["touch",     $bt + 0, $st],
+      ["search",    $bq + 0, $ss],
+      ["impact",    $bq + 0, $si],
+      ["neighbors", $bq + 0, $sn],
+    );
+    my %metrics;
+    my @failures;
+    for my $spec (@specs) {
+      my ($name, $budget, $csv) = @$spec;
+      my @vals = map { $_ + 0 } split /,/, $csv;
+      die "no samples for $name\n" unless @vals == 5;
+      my @sorted = sort { $a <=> $b } @vals;
+      my $min = $sorted[0];
+      my $med = $sorted[2];
+      my $max = $sorted[$#sorted];
+      my $passed = ($min <= $budget) ? JSON::PP::true : JSON::PP::false;
+      $metrics{$name} = {
+        samples_ms => \@vals,
+        min_ms     => $min,
+        median_ms  => $med,
+        max_ms     => $max,
+        budget_ms  => $budget,
+        passed     => $passed,
+      };
+      printf "latency %-10s min=%dms median=%dms max=%dms budget=%dms (%s)\n",
+        $name, $min, $med, $max, $budget, ($min <= $budget ? "PASS" : "FAIL");
+      if ($min > $budget) {
+        push @failures, sprintf("%s min=%dms > budget=%dms", $name, $min, $budget);
+      }
+    }
+    my $report = {
+      schema   => "verify-latency/v1",
+      repeats  => 5,
+      gate     => "min_of_5",
+      passed   => (@failures == 0) ? JSON::PP::true : JSON::PP::false,
+      metrics  => \%metrics,
+    };
+    open my $fh, ">", $out_path or die "write $out_path: $!\n";
+    print $fh JSON::PP->new->canonical->pretty->encode($report);
+    close $fh or die "close $out_path: $!\n";
+    if (@failures) {
+      die "GATE FAIL: latency budget exceeded: " . join("; ", @failures) . "\n";
+    }
+  ' "$report_path" "$budget_warm_ms" "$budget_touch_ms" "$budget_query_ms" \
+    "$warm_samples" "$touch_samples" "$search_samples" "$impact_samples" "$neighbors_samples" || exit 1
+  echo "latency report written to $report_path"
+}
+
 step_growth() {
   # SC1/SC7: generations and the extraction cache were both retained forever, so
   # the database grew by O(repository size) on every build. Nothing here caught
@@ -530,9 +672,9 @@ run_step "$L_HOST" step_host_fixture
 run_step "$L_TESTS" step_tests "$L_HOST"
 
 if [ "$QUICK" -eq 1 ]; then
-  echo "NOT RUN (quick mode): determinism, memory ceiling, growth plateau, incremental equivalence, mutation testing"
+  echo "NOT RUN (quick mode): determinism, memory ceiling, latency gates, growth plateau, incremental equivalence, mutation testing"
   if [ "$CONTINUE" -eq 1 ]; then
-    for label in "$L_PROBE" "$L_DET" "$L_SELF" "$L_GROWTH" "$L_SOAK" "$L_MUT"; do
+    for label in "$L_PROBE" "$L_DET" "$L_SELF" "$L_LATENCY" "$L_GROWTH" "$L_SOAK" "$L_MUT"; do
       record_row "$label" "N/A" "" "not applicable: quick mode"
     done
     finish
@@ -558,6 +700,7 @@ export DEVMAP_BIN
 # Steps 5-7 run the release binary step 4 builds (the soak reads DEVMAP_BIN).
 run_step "$L_DET" step_determinism
 run_step "$L_SELF" step_self_build "$L_DET"
+run_step "$L_LATENCY" step_latency "$L_DET"
 run_step "$L_GROWTH" step_growth "$L_DET"
 run_step "$L_SOAK" step_soak "$L_DET"
 run_step "$L_MUT" step_mutants
