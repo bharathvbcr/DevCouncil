@@ -40,39 +40,42 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         min_rung,
         access_modes,
     } = args;
+    // An older daemon ignores fields it does not know and would answer an
+    // access-mode request unfiltered, so a filtered request reads the store.
+    if access_modes.is_empty() {
+        match try_query(
+            cli,
+            serde_json::json!({
+                "version": devmap_serve::PROTOCOL_VERSION,
+                "cmd": "deps",
+                "target": file,
+                "budget": *budget,
+                "min_confidence": *min_confidence,
+                "min_rung": min_rung,
+            }),
+        ) {
+            DaemonQueryOutcome::Answered(value) => {
+                if cli.json {
+                    emit_daemon_answer(cli, &cli.db(), value)?;
+                    return Ok(());
+                }
+                if let Ok(resp) = serde_json::from_value::<
+                    devmap_query::Response<devmap_resolve::ResolvedEdge>,
+                >(value)
+                {
+                    emit_edges(&resp, cli.verbose);
+                    return Ok(());
+                }
+            }
+            DaemonQueryOutcome::Rejected(err) => return Err(err),
+            DaemonQueryOutcome::Fallback => {}
+        }
+    }
     let parsed_modes = if access_modes.is_empty() {
         None
     } else {
         Some(devmap_query::parse_access_modes(access_modes).map_err(anyhow::Error::msg)?)
     };
-    match try_query(
-        cli,
-        serde_json::json!({
-            "version": devmap_serve::PROTOCOL_VERSION,
-            "cmd": "deps",
-            "target": file,
-            "budget": *budget,
-            "min_confidence": *min_confidence,
-            "min_rung": min_rung,
-            "access_modes": (!access_modes.is_empty()).then_some(access_modes),
-        }),
-    ) {
-        DaemonQueryOutcome::Answered(value) => {
-            if cli.json {
-                emit_daemon_answer(cli, &cli.db(), value)?;
-                return Ok(());
-            }
-            if let Ok(resp) = serde_json::from_value::<
-                devmap_query::Response<devmap_resolve::ResolvedEdge>,
-            >(value)
-            {
-                emit_edges(&resp, cli.verbose);
-                return Ok(());
-            }
-        }
-        DaemonQueryOutcome::Rejected(err) => return Err(err),
-        DaemonQueryOutcome::Fallback => {}
-    }
     let store = open_for_read(cli)?;
     let engine = store.engine();
     // Both floors apply, at different places: `min_confidence` goes to

@@ -1104,6 +1104,7 @@ fn test_incremental_store() -> anyhow::Result<()> {
         repo_root: None,
         discovery_refusals: None,
         over_limit: None,
+        package_manifests: None,
         verify_every_row: false,
     };
 

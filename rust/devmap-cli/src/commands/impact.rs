@@ -182,7 +182,6 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 "budget": *budget,
                 "depth": *depth,
                 "min_rung": min_rung,
-                "access_modes": (!access_modes.is_empty()).then_some(access_modes),
                 "layers": *layers,
             }),
         ) {
