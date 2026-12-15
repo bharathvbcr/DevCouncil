@@ -24,6 +24,7 @@
     "devcouncil_get_diff",
     "devcouncil_get_gaps",
     "devcouncil_next_task",
+    "devcouncil_policy_check_command",
     "devcouncil_policy_check_write",
     "devcouncil_release_task",
     "devcouncil_renew_lease",
