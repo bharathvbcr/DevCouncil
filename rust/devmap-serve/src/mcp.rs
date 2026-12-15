@@ -2553,16 +2553,26 @@ as a change that affects nothing.",
             }),
         ),
         "workspace_dead" => (
-            "Evaluate exported symbols that single-repo liveness exempted (`EXPORTED_NOT_EXAMINED_REASON`) across every repository this repository's own workspace registry declares, checking direct cross-repo imports and bounded transitive re-export chains. Separates `unused_exports` from `active_exports` (with consumer evidence). Never marks an exported symbol `confirmed_dead` when any repository is degraded, unexamined, or has unresolved dynamic imports or depth-capped/cyclic re-export chains — read `coverage_complete`, `unavailable`, and `walk_incomplete_reasons`.",
+            "Unified cross-repo dead-code analysis over a merged workspace call and import supergraph across every repository this repository's own workspace registry declares. Evaluates exported symbols (`unused_exports`, `active_exports`), internal dead symbols (`internal_dead_symbols`), single-repo and cross-repo abandoned call cycles (`dead_clusters`, `unreachable_files`), unwired production files (`unwired_candidates`, `unwired_excluded`), and excluded populations (`excluded`). Enforces graph node and time bounds (`dead_clusters_incomplete`, `unwired_incomplete`) and never marks an exported symbol `confirmed_dead` when coverage is incomplete — read `coverage_complete`, `unavailable`, and `walk_incomplete_reasons`. Pass `path`, `language`, `kind` (or `paths`, `languages`, `kinds`) and `min_confidence` to filter results.",
             json!({
                 "type": "object",
                 "properties": {
                     "source_repo": {"type": "string", "maxLength": 4096,
-                        "description": "Optional registered repository to restrict candidate exported symbols to; every declared repository is still scanned as a consumer."},
+                        "description": "Optional registered repository to restrict candidate symbols and files to; every declared repository is still scanned as a consumer."},
+                    "path": singular_filter_prop(
+                        "One path prefix (repo-relative or `<repo>::<path>`). Same as a single entry of paths."),
+                    "paths": scope_paths_prop("the workspace dead-code query"),
+                    "language": singular_filter_prop(
+                        "One language, as the index labels it. Same as a single entry of languages."),
+                    "languages": scope_languages_prop("the workspace dead-code query"),
+                    "kind": singular_filter_prop(
+                        "One symbol kind, ignoring case. Same as a single entry of kinds."),
+                    "kinds": scope_kinds_prop(),
+                    "min_confidence": confidence_prop(),
                     "limit": {"type": "integer", "minimum": 1,
                         "maximum": crate::workspace_tools::MAX_WORKSPACE_ROWS,
                         "default": crate::workspace_tools::DEFAULT_WORKSPACE_ROWS,
-                        "description": "Exported symbols to return across `unused_exports` and `active_exports`; `total` still counts all examined exports."}
+                        "description": "Symbols to return across `unused_exports` and `active_exports` (and cap for `internal_dead_symbols`); `total` still counts all examined exports."}
                 },
                 "additionalProperties": false
             }),
@@ -3416,6 +3426,22 @@ Candidate list to verify, not a delete list.",
                     "description": "Exported symbols with zero workspace consumers (`confirmed_dead` only when `coverage_complete` is true, else `unverified_unused`)."},
                 "active_exports": {"type": "array",
                     "description": "Exported symbols consumed directly or through transitive re-exports, with `consumers` evidence."},
+                "internal_dead_symbols": {"type": "array",
+                    "description": "Non-exempt internal dead symbols collected across queried repositories."},
+                "dead_clusters": {"type": "array",
+                    "description": "Strongly connected dead call clusters across the unified workspace supergraph (absent when refused)."},
+                "dead_clusters_truncated": {"type": "integer"},
+                "dead_clusters_incomplete": {"type": "string",
+                    "description": "Explanation when the supergraph component pass was refused due to node cap or time budget."},
+                "unreachable_files": {"type": "array",
+                    "description": "Namespaced `<repo>::<file_path>` files wholly inside abandoned cycles or peeled dead chains."},
+                "unwired_candidates": {"type": "array",
+                    "description": "Namespaced `<repo>::<file_path>` production files with no inbound wiring in the merged supergraph."},
+                "unwired_excluded": {"type": "object"},
+                "unwired_incomplete": {"type": "string",
+                    "description": "Explanation when the supergraph unwired pass was refused due to node cap or time budget."},
+                "excluded": {"type": "object",
+                    "description": "Aggregated population of uncalled symbols spared by visibility or exemption reasons."},
                 "examined_exports": {"type": "integer"},
                 "confirmed_dead_count": {"type": "integer"},
                 "unverified_unused_count": {"type": "integer"},
@@ -3844,7 +3870,7 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
 
     // Singular aliases fold after the schema check, which has to see them as
     // declared properties, and before serde, which only knows the plural lists.
-    if matches!(cmd, "search" | "explore" | "dead") {
+    if matches!(cmd, "search" | "explore" | "dead" | "workspace_dead") {
         if let Err(reason) = fold_name_query_aliases(&mut object) {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }

@@ -313,3 +313,43 @@ async fn a_pinned_server_reads_other_repositories_only_when_opted_in() {
         assert_eq!(result["isError"], json!(false), "{tool}: {result}");
     }
 }
+
+#[tokio::test]
+async fn workspace_dead_returns_unified_supergraph_fields_and_applies_filters() {
+    let ws = fixture("dead-filters");
+    let app = ws.app.display().to_string();
+
+    let full_resp = call("devmap_workspace_dead", json!({"repo_path": app})).await;
+    let full = ok(&full_resp);
+    assert!(full["internal_dead_symbols"].is_array(), "{full}");
+    assert!(full["dead_clusters"].is_array(), "{full}");
+    assert!(full["unreachable_files"].is_array(), "{full}");
+    assert!(full["unwired_candidates"].is_array(), "{full}");
+    assert!(full["unwired_excluded"].is_object(), "{full}");
+    assert!(full["excluded"].is_object(), "{full}");
+
+    let filtered_resp = call(
+        "devmap_workspace_dead",
+        json!({
+            "repo_path": app,
+            "path": "src",
+            "language": "python",
+            "kind": "function",
+            "min_confidence": 0.4
+        }),
+    )
+    .await;
+    let filtered = ok(&filtered_resp);
+    assert_eq!(filtered["complete"], json!(true), "{filtered}");
+    assert!(filtered["internal_dead_symbols"].is_array(), "{filtered}");
+    assert!(filtered["dead_clusters"].is_array(), "{filtered}");
+    assert!(filtered["unwired_candidates"].is_array(), "{filtered}");
+
+    // Invalid kind is rejected rather than silently returning unfiltered results.
+    let bad = call(
+        "devmap_workspace_dead",
+        json!({"repo_path": app, "kind": "not_a_kind"}),
+    )
+    .await;
+    assert_eq!(bad["isError"], json!(true), "{bad}");
+}

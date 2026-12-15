@@ -23,7 +23,7 @@
 //!   repository the bound stopped is named in `unavailable` with the reason;
 //!   it is never silently left out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -32,8 +32,9 @@ use serde_json::{json, Map, Value};
 
 use crate::workspace::workspace_path;
 use crate::{
-    federate_clones_in, federate_dead_in, federate_impact_in, link_candidates, parse_clone_kind,
-    workspace_search, Cancel, FederateOptions, Freshness, OpenedWorkspace, WorkspaceBound,
+    federate_clones_in, federate_dead_in_filtered, federate_impact_in, link_candidates,
+    parse_clone_kind, workspace_search, Cancel, FederateOptions, FederatedDeadFilter, Freshness,
+    OpenedWorkspace, WorkspaceBound,
 };
 
 /// One workspace question.
@@ -60,6 +61,10 @@ pub enum WorkspaceQuestion {
     Dead {
         source_repo: Option<String>,
         limit: u32,
+        paths: Vec<String>,
+        languages: Vec<String>,
+        kinds: Vec<String>,
+        min_confidence: f32,
     },
 }
 
@@ -155,8 +160,21 @@ pub fn answer_within(
             limit,
             &roots,
         )?,
-        WorkspaceQuestion::Dead { source_repo, limit } => {
-            dead(&workspace, source_repo.as_deref(), limit, &roots)?
+        WorkspaceQuestion::Dead {
+            source_repo,
+            limit,
+            paths,
+            languages,
+            kinds,
+            min_confidence,
+        } => {
+            let filter = FederatedDeadFilter {
+                paths,
+                languages,
+                kinds,
+                min_confidence,
+            };
+            dead(&workspace, source_repo.as_deref(), limit, &filter, &roots)?
         }
     };
     let complete = unavailable.is_empty();
@@ -386,9 +404,11 @@ fn dead(
     workspace: &OpenedWorkspace,
     source_repo: Option<&str>,
     limit: u32,
+    filter: &FederatedDeadFilter,
     roots: &BTreeMap<String, String>,
 ) -> anyhow::Result<Answer> {
-    let report = federate_dead_in(workspace, source_repo, limit as usize)?;
+    let active_filter = (!filter.is_empty()).then_some(filter);
+    let report = federate_dead_in_filtered(workspace, source_repo, limit as usize, active_filter)?;
     let unavailable = report
         .repos_degraded
         .iter()
@@ -396,7 +416,7 @@ fn dead(
         .map(|row| unavailable_row(&row.repo, &row.degraded_reason, roots))
         .collect();
     let mut body = object(serde_json::to_value(&report)?)?;
-    for key in ["unused_exports", "active_exports"] {
+    for key in ["unused_exports", "active_exports", "internal_dead_symbols"] {
         if let Some(Value::Array(items)) = body.get_mut(key) {
             for item in items.iter_mut() {
                 let name = item["repo"].as_str().unwrap_or_default().to_string();
@@ -408,6 +428,26 @@ fn dead(
                     }
                 }
             }
+        }
+    }
+    if let Some(Value::Array(clusters)) = body.get_mut("dead_clusters") {
+        for cluster in clusters.iter_mut() {
+            let mut repos = BTreeSet::new();
+            if let Some(members) = cluster["members"].as_array() {
+                for member in members {
+                    if let Some((repo, _)) = member.as_str().and_then(|s| s.split_once("::")) {
+                        if !repo.is_empty() {
+                            repos.insert(repo.to_string());
+                        }
+                    }
+                }
+            }
+            cluster["repositories"] = Value::Array(
+                repos
+                    .into_iter()
+                    .map(|name| repository(&name, roots))
+                    .collect(),
+            );
         }
     }
     Ok((body, unavailable))

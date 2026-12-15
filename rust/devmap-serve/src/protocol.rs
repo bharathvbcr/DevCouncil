@@ -895,13 +895,21 @@ pub enum IpcCommand {
         #[serde(default = "default_workspace_rows")]
         limit: u32,
     },
-    /// Cross-repository exported dead-symbol analysis over the calling
+    /// Cross-repository unified dead-code analysis over the calling
     /// repository's own workspace registry.
     WorkspaceDead {
         #[serde(default)]
         source_repo: Option<String>,
         #[serde(default = "default_workspace_rows")]
         limit: u32,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        languages: Vec<String>,
+        #[serde(default)]
+        kinds: Vec<String>,
+        #[serde(default)]
+        min_confidence: f32,
     },
     Preview {
         /// Repository-relative path the buffer would be written to.
@@ -1381,7 +1389,14 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             check_workspace_rows(*limit)?;
             return Ok(());
         }
-        IpcCommand::WorkspaceDead { source_repo, limit } => {
+        IpcCommand::WorkspaceDead {
+            source_repo,
+            limit,
+            paths,
+            languages,
+            kinds,
+            min_confidence,
+        } => {
             if source_repo
                 .as_ref()
                 .is_some_and(|repo| repo.len() > MAX_QUERY_BYTES)
@@ -1389,6 +1404,9 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 return Err(format!("source_repo exceeds {MAX_QUERY_BYTES} bytes"));
             }
             check_workspace_rows(*limit)?;
+            devmap_store::checked_min_confidence(*min_confidence).map_err(|err| err.to_string())?;
+            devmap_query::NameQueryFilter::new(paths, languages, kinds)
+                .map_err(|err| err.to_string())?;
             return Ok(());
         }
         IpcCommand::CacheSyncConfig {

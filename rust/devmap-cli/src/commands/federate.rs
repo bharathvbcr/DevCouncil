@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use devmap_query::{
-    federate_clones_with_opts, federate_dead_with_opts, federate_impact_in, federate_status_in,
-    parse_clone_kind, workspace::workspace_path, FederateOptions, Freshness, OpenedWorkspace,
-    DEFAULT_FEDERATE_LIMIT,
+    federate_clones_with_opts, federate_dead_with_opts_filtered, federate_impact_in,
+    federate_status_in, parse_clone_kind, workspace::workspace_path, FederateOptions,
+    FederatedDeadFilter, Freshness, OpenedWorkspace, DEFAULT_FEDERATE_LIMIT,
 };
 
 use crate::cli::{root_parser, Cli};
@@ -77,15 +77,27 @@ pub(crate) enum FederateAction {
         #[arg(long, default_value_t = false)]
         allow_external_roots: bool,
     },
-    /// Evaluate exported symbols for cross-repo consumers (direct imports and transitive re-exports).
+    /// Evaluate exported symbols, internal dead symbols, abandoned call cycles, and unwired modules across the workspace.
     Dead {
         /// Path to multi-repo workspace.json (defaults to this repository's workspace.json).
         #[arg(long, value_parser = root_parser())]
         workspace: Option<PathBuf>,
-        /// Optional repository name to restrict candidate exported symbols to (all repos are still scanned as consumers).
+        /// Optional repository name to restrict candidate symbols and files to (all repos are still scanned as consumers).
         #[arg(long)]
         source_repo: Option<String>,
-        /// Maximum exported symbols to return (bounded completeness envelope; default 200, max 1000).
+        /// Dead-code results under this path prefix (repeatable; repo-relative or `<repo>::<path>`).
+        #[arg(long = "path", value_name = "PREFIX")]
+        paths: Vec<String>,
+        /// Dead-code results in this language, as the index labels it (repeatable).
+        #[arg(long = "language", value_name = "LANGUAGE")]
+        languages: Vec<String>,
+        /// Dead symbols of this kind (repeatable). Case is ignored.
+        #[arg(long = "kind", value_name = "KIND")]
+        kinds: Vec<String>,
+        /// Minimum confidence in [0, 1] for dead-symbol and cluster rows.
+        #[arg(long, default_value_t = 0.0)]
+        min_confidence: f32,
+        /// Maximum symbols to return per category (bounded completeness envelope; default 200, max 1000).
         #[arg(long, default_value_t = DEFAULT_FEDERATE_LIMIT)]
         limit: usize,
         /// Allow repository roots outside the workspace manifest's parent directory.
@@ -308,6 +320,10 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         FederateAction::Dead {
             workspace,
             source_repo,
+            paths,
+            languages,
+            kinds,
+            min_confidence,
             limit,
             allow_external_roots,
         } => {
@@ -316,12 +332,25 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 allow_external_roots: *allow_external_roots,
                 registry_owner,
             };
-            let report = federate_dead_with_opts(&ws_path, source_repo.as_deref(), *limit, opts)?;
+            let filter = FederatedDeadFilter {
+                paths: paths.clone(),
+                languages: languages.clone(),
+                kinds: kinds.clone(),
+                min_confidence: *min_confidence,
+            };
+            let active_filter = (!filter.is_empty()).then_some(&filter);
+            let report = federate_dead_with_opts_filtered(
+                &ws_path,
+                source_repo.as_deref(),
+                *limit,
+                opts,
+                active_filter,
+            )?;
             if cli.json {
                 emit_json(cli, &serde_json::to_value(&report)?)?;
             } else {
                 outln!(
-                    "workspace={} repos_queried={}/{} degraded={} examined={} confirmed_dead={} unverified_unused={} active={} coverage_complete={} walk_incomplete={}",
+                    "workspace={} repos_queried={}/{} degraded={} examined={} confirmed_dead={} unverified_unused={} active={} internal_dead={} coverage_complete={} walk_incomplete={}",
                     report.workspace_path,
                     report.repos_queried,
                     report.repos_total,
@@ -330,6 +359,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     report.confirmed_dead_count,
                     report.unverified_unused_count,
                     report.active_count,
+                    report.internal_dead_symbols.len(),
                     report.coverage_complete,
                     report.walk_incomplete
                 );
@@ -360,6 +390,119 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                             consumer.reexport_hops,
                             consumer.evidence
                         );
+                    }
+                }
+                if !report.internal_dead_symbols.is_empty() {
+                    outln!(
+                        "\ninternal dead symbols ({}):",
+                        report.internal_dead_symbols.len()
+                    );
+                    for row in &report.internal_dead_symbols {
+                        match row.exemption_reason.as_deref() {
+                            Some(reason) if !reason.is_empty() => outln!(
+                                "  {:.2}  [{}] {}::{}  ({reason})",
+                                row.confidence,
+                                row.repo,
+                                row.file_path,
+                                row.symbol_name
+                            ),
+                            _ => outln!(
+                                "  {:.2}  [{}] {}::{}",
+                                row.confidence,
+                                row.repo,
+                                row.file_path,
+                                row.symbol_name
+                            ),
+                        }
+                    }
+                }
+                if let Some(excluded) = report.excluded.as_ref() {
+                    if excluded.languages.is_empty() {
+                        outln!("\nnot examined: none — every uncalled symbol was examined");
+                    } else {
+                        outln!(
+                            "\nnot examined ({} uncalled symbol(s) spared by visibility, {} by a recorded reason):",
+                            excluded.not_examined,
+                            excluded.exempt
+                        );
+                        for language in &excluded.languages {
+                            let name = if language.language.is_empty() {
+                                "unknown-language"
+                            } else {
+                                language.language.as_str()
+                            };
+                            outln!(
+                                "  {}: {} exported; {} exempt",
+                                name,
+                                language.not_examined,
+                                language.exempt
+                            );
+                        }
+                    }
+                }
+                if let Some(reason) = report.dead_clusters_incomplete.as_ref() {
+                    outln!("\nabandoned cycles: not computed — {reason}");
+                } else if let Some(clusters) = report.dead_clusters.as_ref() {
+                    if clusters.is_empty() {
+                        outln!("\nabandoned cycles: none");
+                    } else {
+                        outln!(
+                            "\nabandoned cycles: {} component(s) nothing outside reaches",
+                            clusters.len()
+                        );
+                        for cluster in clusters {
+                            let sample: Vec<&str> =
+                                cluster.members.iter().take(4).map(String::as_str).collect();
+                            let more = cluster.size.saturating_sub(sample.len());
+                            let tail = if more > 0 {
+                                format!(", +{more} more")
+                            } else {
+                                String::new()
+                            };
+                            outln!(
+                                "  {:.2}  {} symbols: {}{}",
+                                cluster.confidence,
+                                cluster.size,
+                                sample.join(", "),
+                                tail
+                            );
+                        }
+                        if report.dead_clusters_truncated > 0 {
+                            outln!(
+                                "  … {} further component(s) were found and not listed",
+                                report.dead_clusters_truncated
+                            );
+                        }
+                    }
+                }
+                if let Some(reason) = report.dead_clusters_incomplete.as_ref() {
+                    outln!("\nunreachable files: not computed — {reason}");
+                } else if let Some(files) = report.unreachable_files.as_ref() {
+                    if files.is_empty() {
+                        outln!("\nunreachable files: none");
+                    } else {
+                        outln!(
+                            "\nunreachable files: {} file(s) wholly inside abandoned cycles",
+                            files.len()
+                        );
+                        for path in files {
+                            outln!("  {path}");
+                        }
+                    }
+                }
+                if let Some(reason) = report.unwired_incomplete.as_ref() {
+                    outln!("\nunwired candidates: not computed — {reason}");
+                } else if let Some(paths) = report.unwired_candidates.as_ref() {
+                    if paths.is_empty() {
+                        outln!("\nunwired candidates: none");
+                    } else {
+                        outln!(
+                            "\nunwired candidates: {} production file(s) with no inbound wiring",
+                            paths.len()
+                        );
+                        for path in paths {
+                            outln!("  {path}");
+                        }
                     }
                 }
                 for deg in &report.repos_degraded {

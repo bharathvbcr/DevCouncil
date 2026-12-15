@@ -114,14 +114,16 @@ pub use escape::{html_escape, render_symbol_label};
 pub use evidence::{EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit};
 pub use federate::{
     federate_clones, federate_clones_in, federate_clones_with_opts, federate_dead,
-    federate_dead_in, federate_dead_with_opts, federate_impact, federate_impact_in,
+    federate_dead_filtered, federate_dead_in, federate_dead_in_filtered, federate_dead_with_opts,
+    federate_dead_with_opts_filtered, federate_impact, federate_impact_in,
     federate_impact_with_opts, federate_status, federate_status_in, federate_status_with_opts,
     FederateOptions, FederatedCloneGroup, FederatedCloneMember, FederatedCloneReport,
-    FederatedConsumerKind, FederatedDeadConsumer, FederatedDeadReport, FederatedDefinition,
-    FederatedDegradedRepo, FederatedExportLiveness, FederatedExportedSymbol, FederatedHitKind,
-    FederatedImpactHit, FederatedImpactReport, FederatedRepoSpec, FederatedRepoStatus,
-    FederatedStatusReport, FederatedWorkspaceManifest, Freshness, OpenedWorkspace, RootConfinement,
-    WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT, MAX_REEXPORT_HOPS,
+    FederatedConsumerKind, FederatedDeadConsumer, FederatedDeadFilter, FederatedDeadReport,
+    FederatedDefinition, FederatedDegradedRepo, FederatedExportLiveness, FederatedExportedSymbol,
+    FederatedHitKind, FederatedImpactHit, FederatedImpactReport, FederatedInternalDeadSymbol,
+    FederatedRepoSpec, FederatedRepoStatus, FederatedStatusReport, FederatedWorkspaceManifest,
+    Freshness, OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT,
+    MAX_FEDERATE_LIMIT, MAX_REEXPORT_HOPS,
 };
 pub use honesty::{HonestyCategory, HonestyCaveat, HonestySeverity, HonestySummary};
 pub use lean_tcb::{
