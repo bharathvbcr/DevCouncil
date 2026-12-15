@@ -156,8 +156,8 @@ pub use gomod::{
 };
 pub use languages::{
     declared_language_ids, detect_language, is_default_index_excluded, is_ignored_path,
-    is_indexable_source, is_test_path, PathPolicy, PathVerdict, DEFAULT_INDEX_EXCLUDE_PREFIXES,
-    INDEX_EXCLUDES_ENV,
+    is_indexable_source, is_test_path, AreaClass, PathPolicy, PathVerdict,
+    DEFAULT_INDEX_EXCLUDE_PREFIXES, INDEX_EXCLUDES_ENV,
 };
 pub use model::*;
 pub use packages::{PackageBoundary, PackageDependency, PackageManifestSet};
