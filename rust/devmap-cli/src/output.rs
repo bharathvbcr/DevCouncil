@@ -215,12 +215,9 @@ fn emit_json_value(cli: &Cli, payload: serde_json::Value) -> anyhow::Result<serd
         if cli.max_json_bytes == 0 {
             anyhow::bail!("--max-json-bytes must be at least 1");
         }
-        let fitted = devmap_wire_budget::fit_json(
-            Some(cli.command_budget_name()),
-            payload,
-            cli.max_json_bytes,
-        )
-        .map_err(anyhow::Error::msg)?;
+        let budget_spec = cli.command_budget_spec();
+        let fitted = devmap_wire_budget::fit_json(Some(&budget_spec), payload, cli.max_json_bytes)
+            .map_err(anyhow::Error::msg)?;
         outln!("{}", serde_json::to_string(&fitted)?);
         Ok(fitted)
     } else {

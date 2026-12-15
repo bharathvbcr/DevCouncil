@@ -18,13 +18,67 @@ pub(crate) struct Args {
     /// Skip git-log churn computation (hotspots_computed will be false).
     #[arg(long, default_value_t = false)]
     pub(crate) no_churn: bool,
+    /// Scope dead/clone diagnostics to changes since this git revision (e.g. origin/main, HEAD~1).
+    #[arg(long, value_name = "REV")]
+    pub(crate) since: Option<String>,
+    /// Diff HEAD dead symbols and clone groups against the persisted generation for `--since`.
+    #[arg(long, default_value_t = false)]
+    pub(crate) delta: bool,
+    /// Dead-code results in this language, as the index labels it (repeatable).
+    #[arg(long = "language", value_name = "LANGUAGE")]
+    pub(crate) languages: Vec<String>,
+    /// Dead symbols of this kind (repeatable). Case is ignored.
+    #[arg(long = "kind", value_name = "KIND")]
+    pub(crate) kinds: Vec<String>,
+    /// Minimum confidence in [0, 1] for dead-symbol rows.
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) min_confidence: f32,
+    /// Report only one clone kind. All kinds are reported by default.
+    #[arg(long, value_parser = ["exact", "structural", "near"])]
+    pub(crate) clone_kind: Option<String>,
+    /// Drop clone groups whose smallest body is under this many parse nodes.
+    #[arg(long, default_value_t = 0)]
+    pub(crate) min_nodes: u32,
+    /// Include test files and test fixtures in clone detection.
+    #[arg(long, default_value_t = false)]
+    pub(crate) include_tests: bool,
+    /// Keep only clone groups whose members span at least two distinct files.
+    #[arg(long, default_value_t = false)]
+    pub(crate) cross_file_only: bool,
+    /// Minimum AST shingle Jaccard similarity in (0.0, 1.0] for `near` clones.
+    #[arg(long, default_value_t = devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY)]
+    pub(crate) min_similarity: f32,
+    /// Clone granularity: whole symbols, sub-function AST blocks, or both.
+    #[arg(long, value_parser = ["symbols", "blocks", "all"], default_value = "symbols")]
+    pub(crate) granularity: String,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let store = open_for_read(cli)?;
+    let clone_kind = args
+        .clone_kind
+        .as_deref()
+        .and_then(devmap_query::parse_clone_kind);
+    let granularity = devmap_query::parse_clone_granularity(&args.granularity)
+        .unwrap_or(devmap_analyze::CloneGranularity::Symbols);
+    let options = devmap_query::DiagnosticsOptions {
+        paths: &args.paths,
+        include_churn: !args.no_churn,
+        since: args.since.as_deref(),
+        delta: args.delta,
+        languages: &args.languages,
+        kinds: &args.kinds,
+        min_confidence: args.min_confidence,
+        clone_kind,
+        min_nodes: args.min_nodes,
+        include_tests: args.include_tests,
+        cross_file_only: args.cross_file_only,
+        min_similarity: args.min_similarity,
+        granularity,
+    };
     let report = store
         .engine()
-        .diagnostics(args.budget, &args.paths, !args.no_churn)?;
+        .diagnostics_with_options(args.budget, &options)?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
@@ -53,6 +107,24 @@ fn emit_diagnostics(
     if !report.scoped_paths.is_empty() {
         outln!("scope: {}", report.scoped_paths.join(", "));
     }
+    if let Some(basis) = report.delta_basis.as_ref() {
+        let mode = match basis.mode {
+            devmap_query::DeltaMode::Touched => "touched",
+            devmap_query::DeltaMode::Delta => "delta",
+        };
+        let base_sha = basis.base_sha.as_deref().unwrap_or("unresolved");
+        outln!(
+            "delta basis: since={} mode={} base_sha={} base_gen={:?} head_gen={:?}",
+            basis.since,
+            mode,
+            base_sha,
+            basis.base_generation_id,
+            basis.head_generation_id
+        );
+        if let Some(reason) = basis.delta_incomplete.as_deref() {
+            outln!("delta incomplete: {reason}");
+        }
+    }
 
     // Dead symbols + clusters
     outln!(
@@ -62,8 +134,13 @@ fn emit_diagnostics(
         report.dead.hidden
     );
     for row in &report.dead.items {
+        let tag = match row.delta_status {
+            Some(devmap_analyze::DeltaStatus::New) => "[new] ",
+            Some(devmap_analyze::DeltaStatus::Expanded) => "[expanded] ",
+            None => "",
+        };
         outln!(
-            "  {:.2}  {}::{}",
+            "  {tag}{:.2}  {}::{}",
             row.confidence,
             row.file_path,
             row.symbol_name
@@ -119,8 +196,13 @@ fn emit_diagnostics(
             devmap_analyze::CloneKind::Structural => "structural",
             devmap_analyze::CloneKind::Near => "near",
         };
+        let tag = match group.delta_status {
+            Some(devmap_analyze::DeltaStatus::New) => "[new] ",
+            Some(devmap_analyze::DeltaStatus::Expanded) => "[expanded] ",
+            None => "",
+        };
         outln!(
-            "  {kind}  {} members  {} nodes  #{:016x}",
+            "  {tag}{kind}  {} members  {} nodes  #{:016x}",
             group.members.len(),
             group.min_nodes,
             group.signature

@@ -20,6 +20,9 @@ pub(crate) struct Args {
     /// Narrow the report to a repository-relative file or directory.
     #[arg(long)]
     pub(crate) path: Option<String>,
+    /// Include test files and symbols in the bloat report.
+    #[arg(long, default_value_t = false)]
+    pub(crate) include_tests: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -28,11 +31,16 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         min_nodes,
         min_bytes,
         path,
+        include_tests,
     } = args;
     let store = open_for_read(cli)?;
-    let report = store
-        .engine()
-        .bloat(*budget, *min_nodes, *min_bytes, path.as_deref())?;
+    let report = store.engine().bloat(
+        *budget,
+        *min_nodes,
+        *min_bytes,
+        path.as_deref(),
+        *include_tests,
+    )?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
@@ -58,13 +66,20 @@ fn emit_bloat(
                 Some(n) => format!("{n} nodes"),
                 None => "unmeasured nodes".to_string(),
             };
+            let churn_label = match sym.churn {
+                Some(c) => format!(", churn={c}"),
+                None => String::new(),
+            };
             outln!(
-                "  {}:{}..{}  {}  ({nodes_label}, {} bytes)  [{}]",
+                "  {}:{}..{}  {}  score={:.2} ({nodes_label}, {} bytes, fan_in={}, fan_out={}{churn_label})  [{}]",
                 sym.file_path,
                 sym.span_start,
                 sym.span_end,
                 sym.symbol_name,
+                sym.bloat_score,
                 sym.byte_span,
+                sym.fan_in,
+                sym.fan_out,
                 sym.reasons.join(", ")
             );
         }
@@ -79,13 +94,20 @@ fn emit_bloat(
     if !report.god_files.items.is_empty() {
         outln!("god files:");
         for file in &report.god_files.items {
+            let churn_label = match file.churn {
+                Some(c) => format!(", churn={c}"),
+                None => String::new(),
+            };
             outln!(
-                "  {}  {} symbols ({} exported, {} body_nodes, {} bytes)  [{}]",
+                "  {}  score={:.2}  {} symbols ({} exported, {} body_nodes, {} bytes, fan_in={}, fan_out={}{churn_label})  [{}]",
                 file.file_path,
+                file.bloat_score,
                 file.symbol_count,
                 file.exported_symbol_count,
                 file.total_body_nodes,
                 file.total_symbol_bytes,
+                file.fan_in,
+                file.fan_out,
                 file.reasons.join(", ")
             );
         }
@@ -96,6 +118,14 @@ fn emit_bloat(
             report.god_files.truncated,
             Some(WIDEN_BUDGET),
         );
+    }
+    if !report.churn_computed {
+        outln!(
+            "churn: unavailable ({}) — scored by size and coupling only",
+            report.churn_unavailable_reason
+        );
+    } else if report.churn_truncated {
+        outln!("churn: truncated history window (counts are a lower bound)");
     }
     outln!(
         "coverage: {} symbols measured, {} unmeasured ({} total across {} files, {} unmeasured files)",

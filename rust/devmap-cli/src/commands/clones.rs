@@ -19,11 +19,11 @@ pub(crate) struct Args {
     /// one signatures were computed with.
     #[arg(long, default_value_t = 0)]
     pub(crate) min_nodes: u32,
-    /// Report only the groups holding a symbol from this repository-relative
-    /// file or directory. Each group still lists every member, so the copy
-    /// elsewhere is shown.
-    #[arg(long)]
-    pub(crate) path: Option<String>,
+    /// Report only the groups holding a symbol from one of these
+    /// repository-relative files or directories (repeatable). Each group still
+    /// lists every member, so the copy elsewhere is shown.
+    #[arg(long = "path", value_name = "PREFIX")]
+    pub(crate) paths: Vec<String>,
     /// Include test files and test fixtures (excluded by default).
     #[arg(long, default_value_t = false)]
     pub(crate) include_tests: bool,
@@ -36,6 +36,12 @@ pub(crate) struct Args {
     /// Clone granularity: whole symbols, sub-function AST blocks, or both.
     #[arg(long, value_parser = ["symbols", "blocks", "all"], default_value = "symbols")]
     pub(crate) granularity: String,
+    /// Scope clone findings to changes since this git revision (e.g. origin/main, HEAD~1).
+    #[arg(long, value_name = "REV")]
+    pub(crate) since: Option<String>,
+    /// Diff HEAD clone groups against the persisted generation for `--since`.
+    #[arg(long, default_value_t = false)]
+    pub(crate) delta: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -43,11 +49,13 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         budget,
         kind,
         min_nodes,
-        path,
+        paths,
         include_tests,
         cross_file_only,
         min_similarity,
         granularity,
+        since,
+        delta,
     } = args;
     // `--path` is checked by the engine (`devmap_query::clone_path_scope`),
     // which also knows the indexed root an absolute path must lie under.
@@ -59,11 +67,14 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let options = devmap_query::CloneQueryOptions {
         kind: wanted,
         min_nodes: *min_nodes,
-        under: path.as_deref(),
+        under: None,
+        paths: paths.as_slice(),
         include_tests: *include_tests,
         cross_file_only: *cross_file_only,
         min_similarity: *min_similarity,
         granularity: gran,
+        since: since.as_deref(),
+        delta: *delta,
     };
     let report = store.engine().clones_with_options(*budget, &options)?;
     if cli.json {
@@ -84,16 +95,39 @@ fn emit_clones(
         store.warn_incomplete()?;
         return Ok(());
     }
+    if let Some(basis) = report.delta_basis.as_ref() {
+        let mode = match basis.mode {
+            devmap_query::DeltaMode::Touched => "touched",
+            devmap_query::DeltaMode::Delta => "delta",
+        };
+        let base_sha = basis.base_sha.as_deref().unwrap_or("unresolved");
+        outln!(
+            "delta basis: since={} mode={} base_sha={} base_gen={:?} head_gen={:?}",
+            basis.since,
+            mode,
+            base_sha,
+            basis.base_generation_id,
+            basis.head_generation_id
+        );
+        if let Some(reason) = basis.delta_incomplete.as_deref() {
+            outln!("delta incomplete: {reason}");
+        }
+    }
     for group in &report.groups.items {
         let kind = match group.kind {
             devmap_analyze::CloneKind::Exact => "exact",
             devmap_analyze::CloneKind::Structural => "structural",
             devmap_analyze::CloneKind::Near => "near",
         };
+        let tag = match group.delta_status {
+            Some(devmap_analyze::DeltaStatus::New) => "[new] ",
+            Some(devmap_analyze::DeltaStatus::Expanded) => "[expanded] ",
+            None => "",
+        };
         let scope = if group.is_block { " [block]" } else { "" };
         if let Some(sim) = group.similarity {
             outln!(
-                "{kind}{scope}  {} members  {} nodes  {:.0}% sim  #{:016x}",
+                "{tag}{kind}{scope}  {} members  {} nodes  {:.0}% sim  #{:016x}",
                 group.members.len(),
                 group.min_nodes,
                 sim * 100.0,
@@ -101,7 +135,7 @@ fn emit_clones(
             );
         } else {
             outln!(
-                "{kind}{scope}  {} members  {} nodes  #{:016x}",
+                "{tag}{kind}{scope}  {} members  {} nodes  #{:016x}",
                 group.members.len(),
                 group.min_nodes,
                 group.signature

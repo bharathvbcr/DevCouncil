@@ -9,6 +9,7 @@ members = [
     "dc-grep",
     "dc-store",
     "dc-verify",
+    "dc-parse-repair",
     "dc-evidence",
     "dc-parity",
     "dc-regress",
