@@ -1890,10 +1890,15 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 if *cross_file_only {
                     rejected.push("cross_file_only");
                 }
-                if min_similarity.is_some() {
+                // A clone-only value equal to its published default is the
+                // same request as omitting it, exactly as `include_tests: false`
+                // is; only a value that would change the clones panel is refused.
+                if min_similarity
+                    .is_some_and(|sim| sim != devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY)
+                {
                     rejected.push("min_similarity");
                 }
-                if granularity.is_some() {
+                if granularity.as_deref().is_some_and(|gran| gran != "symbols") {
                     rejected.push("granularity");
                 }
                 if !rejected.is_empty() {
@@ -1947,10 +1952,15 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 if *cross_file_only {
                     rejected.push("cross_file_only");
                 }
-                if min_similarity.is_some() {
+                // A clone-only value equal to its published default is the
+                // same request as omitting it, exactly as `include_tests: false`
+                // is; only a value that would change the clones panel is refused.
+                if min_similarity
+                    .is_some_and(|sim| sim != devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY)
+                {
                     rejected.push("min_similarity");
                 }
-                if granularity.is_some() {
+                if granularity.as_deref().is_some_and(|gran| gran != "symbols") {
                     rejected.push("granularity");
                 }
                 if since.is_some() {

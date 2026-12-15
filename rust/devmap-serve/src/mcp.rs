@@ -1764,18 +1764,6 @@ const TOOLS: &[ToolDef] = &[
         budget_note: None,
     },
     ToolDef {
-        name: "devmap_workspace_clones",
-        cmd: "workspace_clones",
-        narrowing_params: &["limit", "min_nodes", "kind", "cross_repo_only"],
-        budget_note: None,
-    },
-    ToolDef {
-        name: "devmap_workspace_dead",
-        cmd: "workspace_dead",
-        narrowing_params: &["limit", "source_repo"],
-        budget_note: None,
-    },
-    ToolDef {
         name: "devmap_architecture",
         cmd: "architecture",
         narrowing_params: &["budget", "subsystem", "layer", "depth"],
@@ -1785,6 +1773,18 @@ const TOOLS: &[ToolDef] = &[
         name: "devmap_semantic_conflicts",
         cmd: "semantic_conflicts",
         narrowing_params: &["limit"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_workspace_clones",
+        cmd: "workspace_clones",
+        narrowing_params: &["limit", "min_nodes", "kind", "cross_repo_only"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_workspace_dead",
+        cmd: "workspace_dead",
+        narrowing_params: &["limit", "source_repo"],
         budget_note: None,
     },
     ToolDef {

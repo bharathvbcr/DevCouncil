@@ -1883,6 +1883,93 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "depth": {
+            "description": "Maximum directory hierarchy depth to include (0 = top-level areas).",
+            "maximum": 64,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "layer": {
+            "description": "Restrict to one architectural layer (e.g. 'ui', 'cli', 'api', 'service', 'core', 'data', 'infra', 'tests').",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "subsystem": {
+            "description": "Restrict to one subsystem id or directory prefix (e.g. 'rust/devmap-store').",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_architecture"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "base_ref": {
+            "description": "Optional base commit or ref to diff against (defaults to the indexed generation's HEAD SHA).",
+            "maxLength": 4096,
+            "type": "string"
+          },
+          "limit": {
+            "default": 16,
+            "description": "Maximum symbol diagnostic entries returned per category.",
+            "maximum": 128,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "target_a": {
+            "description": "First branch/revision name or worktree directory path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "target_b": {
+            "description": "Second branch/revision name or worktree directory path.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "target_a",
+          "target_b",
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_semantic_conflicts"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
           "cross_repo_only": {
             "default": false,
             "description": "When true, only return clone groups with members in two or more distinct repositories.",
@@ -1975,93 +2062,6 @@
         "type": "object"
       },
       "name": "devmap_workspace_dead"
-    },
-    {
-      "inputSchema": {
-        "additionalProperties": false,
-        "properties": {
-          "budget": {
-            "default": 2000,
-            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
-            "maximum": 100000,
-            "minimum": 1,
-            "type": "integer"
-          },
-          "depth": {
-            "description": "Maximum directory hierarchy depth to include (0 = top-level areas).",
-            "maximum": 64,
-            "minimum": 0,
-            "type": "integer"
-          },
-          "layer": {
-            "description": "Restrict to one architectural layer (e.g. 'ui', 'cli', 'api', 'service', 'core', 'data', 'infra', 'tests').",
-            "maxLength": 128,
-            "minLength": 1,
-            "type": "string"
-          },
-          "repo_path": {
-            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
-          "subsystem": {
-            "description": "Restrict to one subsystem id or directory prefix (e.g. 'rust/devmap-store').",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          }
-        },
-        "required": [
-          "repo_path"
-        ],
-        "type": "object"
-      },
-      "name": "devmap_architecture"
-    },
-    {
-      "inputSchema": {
-        "additionalProperties": false,
-        "properties": {
-          "base_ref": {
-            "description": "Optional base commit or ref to diff against (defaults to the indexed generation's HEAD SHA).",
-            "maxLength": 4096,
-            "type": "string"
-          },
-          "limit": {
-            "default": 16,
-            "description": "Maximum symbol diagnostic entries returned per category.",
-            "maximum": 128,
-            "minimum": 1,
-            "type": "integer"
-          },
-          "repo_path": {
-            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
-          "target_a": {
-            "description": "First branch/revision name or worktree directory path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
-          "target_b": {
-            "description": "Second branch/revision name or worktree directory path.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          }
-        },
-        "required": [
-          "target_a",
-          "target_b",
-          "repo_path"
-        ],
-        "type": "object"
-      },
-      "name": "devmap_semantic_conflicts"
     },
     {
       "inputSchema": {
