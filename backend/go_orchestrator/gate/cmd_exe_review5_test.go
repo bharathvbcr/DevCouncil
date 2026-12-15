@@ -22,13 +22,16 @@ func markedBothWays(t *testing.T, line string, allowed []string) (gated, served 
 	if !d.Blocked() {
 		t.Fatalf("gate: %q = %+v; want a refusal", line, d)
 	}
+	root := t.TempDir()
 	scope := &dc.Task{ID: "host", AllowedCommands: allowed}
-	s := policy.CommandGate{HardRules: true, Root: t.TempDir()}.EvaluateCommand(line, scope)
+	s := policy.CommandGate{HardRules: true, Root: root}.EvaluateCommand(line, scope)
 	if !s.Blocked() {
 		t.Fatalf("serve: %q = %+v; want a refusal", line, s)
 	}
-	refusal, err := EvaluateRedirects(line, "host", false, func(target string) (policy.Decision, error) {
+	refusal, err := EvaluateRedirectsOpsInRoot(line, root, "host", false, func(target string, _ dc.Operation) (policy.Decision, error) {
 		return policy.Decision{Action: policy.Allow, Target: target}, nil
+	}, func(siblingRoot, target string, op dc.Operation) (policy.Decision, error) {
+		return EvaluateSiblingHardRules(siblingRoot, target, op, true, nil, nil), nil
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -3,6 +3,7 @@ package gatescfg
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -171,4 +172,184 @@ func TestResolveWorkbenchDBAcceptsValidAndMissingConfig(t *testing.T) {
 		t.Errorf("got (%q, %q), want (%q, %q)", loc.Path, loc.Origin, want, OriginConfig)
 	}
 	_ = os.RemoveAll(root)
+}
+
+func TestResolveWorkbenchDBSymlinkContainment(t *testing.T) {
+	t.Run("symlinked ancestor with missing child subdir outside repo", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		dir := filepath.Join(root, ".devcouncil")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(dir, "out")); err != nil {
+			t.Fatal(err)
+		}
+		writeCfg(t, root, "workbench:\n  db: .devcouncil/out/sub/state.sqlite\n")
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected error for symlinked ancestor with missing child subdir, got nil")
+		}
+	})
+
+	t.Run("symlinked ancestor pointing inside .devcouncil", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, ".devcouncil")
+		realSub := filepath.Join(dir, "real", "sub")
+		if err := os.MkdirAll(realSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(dir, "real"), filepath.Join(dir, "alias")); err != nil {
+			t.Fatal(err)
+		}
+		writeCfg(t, root, "workbench:\n  db: .devcouncil/alias/sub/state.sqlite\n")
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected error for internal symlinked ancestor, got nil")
+		}
+	})
+
+	t.Run("dangling symlink ancestor", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, ".devcouncil")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		missingTarget := filepath.Join(t.TempDir(), "does-not-exist")
+		if err := os.Symlink(missingTarget, filepath.Join(dir, "dangling")); err != nil {
+			t.Fatal(err)
+		}
+		writeCfg(t, root, "workbench:\n  db: .devcouncil/dangling/sub/state.sqlite\n")
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected error for dangling symlink ancestor, got nil")
+		}
+	})
+
+	t.Run("symlinked .devcouncil directory", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		if err := os.Symlink(outside, filepath.Join(root, ".devcouncil")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected error for symlinked .devcouncil directory without config, got nil")
+		}
+		if err := os.WriteFile(filepath.Join(outside, "config.yaml"), []byte("workbench:\n  db: .devcouncil/state.sqlite\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected error for symlinked .devcouncil directory with config, got nil")
+		}
+	})
+
+	t.Run("dangling symlinked .devcouncil directory", func(t *testing.T) {
+		root := t.TempDir()
+		missingTarget := filepath.Join(t.TempDir(), "missing-devcouncil")
+		if err := os.Symlink(missingTarget, filepath.Join(root, ".devcouncil")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected error for dangling symlinked .devcouncil directory, got nil")
+		}
+	})
+
+	t.Run("symlinked config.yaml", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		dir := filepath.Join(root, ".devcouncil")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(outside, "real.yaml")
+		if err := os.WriteFile(target, []byte("workbench:\n  db: .devcouncil/custom.sqlite\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, "config.yaml")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected error for symlinked config.yaml, got nil")
+		}
+	})
+
+	t.Run("dangling symlinked config.yaml", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, ".devcouncil")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(dir, "missing.yaml"), filepath.Join(dir, "config.yaml")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected error for dangling symlinked config.yaml, got nil")
+		}
+	})
+
+	t.Run("valid nested missing subdirectory inside .devcouncil", func(t *testing.T) {
+		root := t.TempDir()
+		writeCfg(t, root, "workbench:\n  db: .devcouncil/nested/deeper/state.sqlite\n")
+		loc, err := ResolveWorkbenchDB(root)
+		if err != nil {
+			t.Fatalf("valid nested missing subdir errored: %v", err)
+		}
+		want := filepath.Join(root, ".devcouncil", "nested", "deeper", "state.sqlite")
+		if loc.Path != want || loc.Origin != OriginConfig {
+			t.Errorf("got (%q, %q), want (%q, %q)", loc.Path, loc.Origin, want, OriginConfig)
+		}
+	})
+
+	t.Run("symlinked repo root with valid nested missing subdir", func(t *testing.T) {
+		realRoot := t.TempDir()
+		writeCfg(t, realRoot, "workbench:\n  db: .devcouncil/nested/deeper/state.sqlite\n")
+		linkParent := t.TempDir()
+		linkRoot := filepath.Join(linkParent, "repo-link")
+		if err := os.Symlink(realRoot, linkRoot); err != nil {
+			t.Fatal(err)
+		}
+		loc, err := ResolveWorkbenchDB(linkRoot)
+		if err != nil {
+			t.Fatalf("symlinked repo root errored: %v", err)
+		}
+		want := filepath.Join(linkRoot, ".devcouncil", "nested", "deeper", "state.sqlite")
+		if loc.Path != want || loc.Origin != OriginConfig {
+			t.Errorf("got (%q, %q), want (%q, %q)", loc.Path, loc.Origin, want, OriginConfig)
+		}
+	})
+
+	t.Run("symlink loop ancestor fails closed", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, ".devcouncil")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		loop := filepath.Join(dir, "loop")
+		if err := os.Symlink(loop, loop); err != nil {
+			t.Fatal(err)
+		}
+		writeCfg(t, root, "workbench:\n  db: .devcouncil/loop/sub/state.sqlite\n")
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected error for symlink loop ancestor, got nil")
+		}
+	})
+
+	t.Run("unsearchable ancestor directory fails closed", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses chmod 0000")
+		}
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows chmod 0000 does not deny owner traversal")
+		}
+		root := t.TempDir()
+		locked := filepath.Join(root, ".devcouncil", "locked")
+		if err := os.MkdirAll(locked, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeCfg(t, root, "workbench:\n  db: .devcouncil/locked/sub/state.sqlite\n")
+		if err := os.Chmod(locked, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected error for unsearchable ancestor directory, got nil")
+		}
+	})
 }

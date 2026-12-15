@@ -1513,20 +1513,46 @@ pub use devmap_mcp_contract::{
 
 /// The `devmap` CLI command corresponding to a declared MCP tool name.
 ///
-/// Built from [`TOOLS`] so every tool in the full surface has a CLI fallback
-/// name without maintaining a second list that can drift.
+/// Read from the shared tool manifest (`protocols/devmap/tools.v1.json`), the
+/// one owner of each tool's CLI fallback; a test holds the manifest and
+/// [`TOOLS`] to the same list, so every declared tool has an entry.
 fn cli_command_for_tool(name: &str) -> Option<String> {
-    let (_, tag) = TOOLS.iter().find(|(tool_name, _)| *tool_name == name)?;
-    let command = match *tag {
-        "ask_evidence" => "devmap ask --evidence".to_string(),
-        "doc_drift" => "devmap doc-drift".to_string(),
-        "api_impact" => "devmap api-impact".to_string(),
-        "workspace_search" => "devmap workspace search".to_string(),
-        "workspace_links" => "devmap workspace links".to_string(),
-        "federate_impact" => "devmap federate impact".to_string(),
-        other => format!("devmap {other}"),
-    };
-    Some(command)
+    manifest_tool(name).map(|entry| entry.cli.clone())
+}
+
+/// Shared DevMap tool catalog manifest (`protocols/devmap/tools.v1.json`).
+#[derive(Debug, serde::Deserialize)]
+struct ToolManifest {
+    #[allow(dead_code)]
+    schema_version: u32,
+    tools: Vec<ToolManifestEntry>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ToolManifestEntry {
+    name: String,
+    #[allow(dead_code)]
+    ipc_cmd: String,
+    cli: String,
+    #[allow(dead_code)]
+    profiles: Vec<String>,
+    #[allow(dead_code)]
+    key_params: Vec<String>,
+}
+
+fn tool_manifest() -> &'static ToolManifest {
+    static MANIFEST: std::sync::OnceLock<ToolManifest> = std::sync::OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../protocols/devmap/tools.v1.json"))
+            .expect("protocols/devmap/tools.v1.json must be valid JSON")
+    })
+}
+
+fn manifest_tool(name: &str) -> Option<&'static ToolManifestEntry> {
+    tool_manifest()
+        .tools
+        .iter()
+        .find(|entry| entry.name == name)
 }
 
 fn describe(cmd: &str) -> (&'static str, Value) {
@@ -1611,6 +1637,9 @@ fn budgeted_envelope(items: &str) -> Value {
         "description": "Structured recovery command (`command`, `summary`) when \
     `index_state` is not `ready`; omitted on healthy `ready` answers."});
     schema["properties"]["recovery"] = recovery_schema();
+    schema["properties"]["access_accounting"] = json!({"type": ["object", "null"],
+        "description": "Present when `access_modes` was supplied: pre-filter counts for \
+    `read`, `write`, `read_write`, `unrecorded`, `filtered_out`, and `truncated`."});
     if let Some(required) = schema["required"].as_array_mut() {
         required.insert(0, json!("index_state"));
     }
@@ -1669,6 +1698,11 @@ fn describe_output(cmd: &str) -> Value {
                     "description": "The same per-language attribution rate `devmap build` \
             prints, persisted on the generation. Includes `by_language`. Null when no generation \
             exists or the summary predates the field — unexplained is not zero."},
+                "artifacts": {"type": "object",
+                    "description": "Currency of on-disk architectural artifacts (`repo_map.json`, \
+            `code_graph.json`) relative to `generation_id`, read from `<db>.artifacts.json`. Includes \
+            `current`, `written_from_generation`, `store_generation`, `lag_generations`, `reason`, \
+            `outputs`, and `output_generations`."},
                 "candidate_roots": {"type": "array",
                     "description": "MCP roots that currently hold a DevMap store. Present so a \
             shared process can name every repository it could have answered from."},
@@ -1788,6 +1822,120 @@ Candidate list to verify, not a delete list.",
         with this large means 'we could not look', not 'there is no duplication'."}
             },
             "required": ["groups", "signed_symbols", "unsigned_symbols"],
+            "additionalProperties": true
+        }),
+        "architecture" => json!({
+            "type": "object",
+            "properties": {
+                "generation_id": {"type": "integer"},
+                "layers": {"type": "array",
+                    "description": "Architectural layers ordered by rank with subsystem and file counts."},
+                "subsystems": {"type": "array",
+                    "description": "Budgeted list of subsystems with layer, hierarchy depth, entry points, and edge counts."},
+                "edges": {"type": "array",
+                    "description": "Cross-subsystem dependency edges with edge counts and sample file handoffs."},
+                "shown": {"type": "integer"},
+                "hidden": {"type": "integer"},
+                "total": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "total_layers": {"type": "integer"},
+                "edges_shown": {"type": "integer"},
+                "edges_hidden": {"type": "integer"},
+                "edges_total": {"type": "integer"},
+                "edges_truncated": {"type": "boolean"},
+                "resolution": {"type": ["string", "object"]},
+                "source_freshness": {"type": "object"}
+            },
+            "required": ["layers", "subsystems", "edges", "shown", "hidden", "total", "truncated", "source_freshness"],
+            "additionalProperties": true
+        }),
+        "diagnostics" => json!({
+            "type": "object",
+            "properties": {
+                "check": {"type": "string",
+                    "description": "Which diagnostic check ran: `dead_symbols`, `clones`, or `graph_health`."},
+                "items": {"type": "array",
+                    "description": "Dead-symbol rows when `check` is `dead_symbols`."},
+                "dead_clusters": {"type": "array",
+                    "description": "Strongly connected dead clusters when `check` is `dead_symbols`."},
+                "dead_clusters_truncated": {"type": "integer"},
+                "dead_clusters_incomplete": {"type": "string"},
+                "excluded": {"type": "object"},
+                "groups": {"type": "object",
+                    "description": "Budgeted clone-group envelope when `check` is `clones`."},
+                "signed_symbols": {"type": "integer"},
+                "unsigned_symbols": {"type": "integer"},
+                "available": {"type": "boolean",
+                    "description": "Whether `code_graph.json` health panels were loaded when `check` is `graph_health`."},
+                "reason": {"type": ["string", "null"]},
+                "path": {"type": ["string", "null"]},
+                "god_nodes": {"type": "array"},
+                "god_nodes_computed": {"type": "boolean"},
+                "god_nodes_shown": {"type": "integer"},
+                "god_nodes_total": {"type": "integer"},
+                "god_nodes_truncated": {"type": "boolean"},
+                "circular_imports": {"type": "array"},
+                "circular_imports_computed": {"type": "boolean"},
+                "circular_imports_shown": {"type": "integer"},
+                "circular_imports_total": {"type": "integer"},
+                "circular_imports_truncated": {"type": "boolean"},
+                "hotspots": {"type": "array"},
+                "hotspots_computed": {"type": "boolean"},
+                "hotspots_unavailable_reason": {"type": "string"},
+                "hotspots_shown": {"type": "integer"},
+                "hotspots_total": {"type": "integer"},
+                "hotspots_truncated": {"type": "boolean"},
+                "hotspots_churn_truncated": {"type": "boolean"}
+            },
+            "required": ["check"],
+            "additionalProperties": true
+        }),
+        "bloat" => json!({
+            "type": "object",
+            "properties": {
+                "oversized_symbols": {"type": "object",
+                    "description": "A budgeted envelope of oversized symbols."},
+                "god_files": {"type": "object",
+                    "description": "A budgeted envelope of god files."},
+                "total_symbols": {"type": "integer"},
+                "measured_symbols": {"type": "integer"},
+                "unmeasured_symbols": {"type": "integer",
+                    "description": "Symbols with NULL body_nodes or unrecognized kind."},
+                "total_files": {"type": "integer"},
+                "unmeasured_files": {"type": "integer"}
+            },
+            "required": [
+                "oversized_symbols",
+                "god_files",
+                "total_symbols",
+                "measured_symbols",
+                "unmeasured_symbols",
+                "total_files",
+                "unmeasured_files"
+            ],
+            "additionalProperties": true
+        }),
+        "intel" => json!({
+            "type": "object",
+            "properties": {
+                "god_nodes": {"type": "object",
+                    "description": "A budgeted envelope of heavily coupled symbols with size context."},
+                "circular_imports": {"type": "object",
+                    "description": "A budgeted envelope of confidence-filtered import cycles excluding barrel files."},
+                "hotspots": {"type": "object",
+                    "description": "A budgeted envelope of churn x coupling hotspots."},
+                "hotspots_computed": {"type": "boolean"},
+                "hotspots_unavailable_reason": {"type": "string"},
+                "hotspots_churn_truncated": {"type": "boolean"}
+            },
+            "required": [
+                "god_nodes",
+                "circular_imports",
+                "hotspots",
+                "hotspots_computed",
+                "hotspots_unavailable_reason",
+                "hotspots_churn_truncated"
+            ],
             "additionalProperties": true
         }),
         "preview" => devmap_query::contract::preview_output_schema(false),
@@ -2055,6 +2203,31 @@ Candidate list to verify, not a delete list.",
                          "root_confinement", "unavailable", "complete"],
             "additionalProperties": true
         }),
+        "semantic_conflicts" => json!({
+            "type": "object",
+            "properties": {
+                "target_a": {"type": "string"},
+                "target_b": {"type": "string"},
+                "base_head_sha": {"type": ["string", "null"]},
+                "csr_graph_available": {"type": "boolean"},
+                "csr_generation": {"type": ["integer", "null"]},
+                "degraded_reason": {"type": ["string", "null"]},
+                "has_conflicts": {"type": "boolean"},
+                "relation": {"type": ["string", "null"]},
+                "direct_dirty_node_overlap": {"type": "integer"},
+                "caller_callee_linked_nodes": {"type": "integer"},
+                "direct_symbols": {"type": "array"},
+                "caller_callee_links": {"type": "array"},
+                "diagnostics_truncated": {"type": "boolean"},
+                "truncated": {"type": "boolean"}
+            },
+            "required": [
+                "target_a", "target_b", "csr_graph_available", "has_conflicts",
+                "direct_dirty_node_overlap", "caller_callee_linked_nodes",
+                "direct_symbols", "caller_callee_links", "diagnostics_truncated", "truncated"
+            ],
+            "additionalProperties": true
+        }),
         "federate_impact" => json!({
             "type": "object",
             "properties": {
@@ -2095,6 +2268,70 @@ Candidate list to verify, not a delete list.",
             },
             "required": ["hits", "shown", "total", "truncated",
                          "registry_root", "root_confinement", "unavailable", "complete"],
+            "additionalProperties": true
+        }),
+        "workspace_clones" => json!({
+            "type": "object",
+            "properties": {
+                "groups": {"type": "array",
+                    "description": "Clone groups, each with `kind`, `signature`, `min_nodes`, `repo_count`, `cross_repo`, and `members` carrying `repo` and `repository` (`name`, `root`)."},
+                "signed_symbols": {"type": "integer"},
+                "unsigned_symbols": {"type": "integer"},
+                "repos_queried": {"type": "integer"},
+                "repos_degraded": {"type": "array"},
+                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete_reasons": {"type": "array"},
+                "shown": {"type": "integer"},
+                "total": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "registry_root": {"type": "string"},
+                "registry": {"type": "string"},
+                "root_confinement": {"type": "object"},
+                "repos_total": {"type": "integer"},
+                "unavailable": {"type": "array"},
+                "complete": {"type": "boolean"},
+                "source_freshness": {"type": "object"},
+                "queued_ms": {"type": "integer"}
+            },
+            "required": ["groups", "signed_symbols", "unsigned_symbols", "shown", "total",
+                         "truncated", "walk_incomplete", "walk_incomplete_reasons",
+                         "registry_root", "root_confinement", "repos_total", "unavailable",
+                         "complete", "queued_ms"],
+            "additionalProperties": true
+        }),
+        "workspace_dead" => json!({
+            "type": "object",
+            "properties": {
+                "unused_exports": {"type": "array",
+                    "description": "Exported symbols with zero workspace consumers (`confirmed_dead` only when `coverage_complete` is true, else `unverified_unused`)."},
+                "active_exports": {"type": "array",
+                    "description": "Exported symbols consumed directly or through transitive re-exports, with `consumers` evidence."},
+                "examined_exports": {"type": "integer"},
+                "confirmed_dead_count": {"type": "integer"},
+                "unverified_unused_count": {"type": "integer"},
+                "active_count": {"type": "integer"},
+                "coverage_complete": {"type": "boolean"},
+                "repos_queried": {"type": "integer"},
+                "repos_degraded": {"type": "array"},
+                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete_reasons": {"type": "array"},
+                "shown": {"type": "integer"},
+                "total": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "registry_root": {"type": "string"},
+                "registry": {"type": "string"},
+                "root_confinement": {"type": "object"},
+                "repos_total": {"type": "integer"},
+                "unavailable": {"type": "array"},
+                "complete": {"type": "boolean"},
+                "source_freshness": {"type": "object"},
+                "queued_ms": {"type": "integer"}
+            },
+            "required": ["unused_exports", "active_exports", "examined_exports",
+                         "confirmed_dead_count", "unverified_unused_count", "active_count",
+                         "coverage_complete", "shown", "total", "truncated", "walk_incomplete",
+                         "walk_incomplete_reasons", "registry_root", "root_confinement",
+                         "repos_total", "unavailable", "complete", "queued_ms"],
             "additionalProperties": true
         }),
         "literals" => json!({
@@ -2160,6 +2397,37 @@ Candidate list to verify, not a delete list.",
             },
             "required": ["available", "docs_scanned", "docs_total", "references", "checked",
                 "skipped", "findings", "shown", "hidden", "total", "truncated", "tokens_used"],
+            "additionalProperties": true
+        }),
+        "arch_check" => json!({
+            "type": "object",
+            "properties": {
+                "available": {"type": "boolean",
+                    "description": "False when no generation is persisted: nothing was checked."},
+                "generation_id": {"type": "integer"},
+                "min_confidence": {"type": "number"},
+                "config_path": {"type": "string"},
+                "subsystems_analyzed": {"type": "integer"},
+                "cross_subsystem_edges_total": {"type": "integer"},
+                "cross_subsystem_pairs": {"type": "integer"},
+                "subsystem_cycles": {"type": "array",
+                    "description": "Deterministic strongly connected components of two or more subsystems with offending cross-subsystem edges."},
+                "subsystem_cycles_total": {"type": "integer"},
+                "boundary_violations": {"type": "array",
+                    "description": "High-confidence cross-subsystem edges violating allow/deny rules in the boundary config."},
+                "boundary_violations_total": {"type": "integer"},
+                "max_cycles": {"type": "integer"},
+                "budget_exceeded": {"type": "boolean"},
+                "passed": {"type": "boolean"},
+                "diff": {"type": "object",
+                    "description": "Present when `since` was passed: new/resolved cycles, violations, and added/removed cross-subsystem edges."},
+                "note": {"type": "string"}
+            },
+            "required": ["available", "min_confidence", "subsystems_analyzed",
+                "cross_subsystem_edges_total", "cross_subsystem_pairs",
+                "subsystem_cycles", "subsystem_cycles_total",
+                "boundary_violations", "boundary_violations_total",
+                "budget_exceeded", "passed"],
             "additionalProperties": true
         }),
         other => unreachable!("command tag {other} has no output schema"),
@@ -2263,7 +2531,8 @@ pub fn mcp_contract_json() -> Value {
                 "budget_refused",
                 "edge_resolution_source",
                 "edge_confidence_mismatches",
-                "resolution_rate"
+                "resolution_rate",
+                "artifacts"
             ],
             "properties": {
                 "generation_id": {"type": ["integer", "null"]},
@@ -2293,7 +2562,8 @@ pub fn mcp_contract_json() -> Value {
                 "budget_refused": {"type": ["object", "null"]},
                 "edge_resolution_source": {"type": ["string", "null"]},
                 "edge_confidence_mismatches": {"type": ["integer", "null"]},
-                "resolution_rate": {"type": ["object", "null"]}
+                "resolution_rate": {"type": ["object", "null"]},
+                "artifacts": {"type": "object"}
             }
         }
     })
@@ -2391,8 +2661,9 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
     // so the promise and the enforcement cannot disagree.
     let (_, schema) = describe(cmd);
     let known = schema_properties(name);
-    // `root` is omitted from published schemas in favour of `repo_path`, but
-    // kept as a silent runtime fallback in `devmap-serve` for legacy callers.
+    // `root` is omitted from published schemas in favour of `repo_path` for
+    // parity with `waylode-mcp` (`additionalProperties: false`), but kept as a
+    // silent runtime fallback in `devmap-serve` for legacy callers.
     let mut unknown: Vec<&str> = object
         .keys()
         .map(String::as_str)
@@ -2464,7 +2735,7 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
 
     // Singular aliases fold after the schema check, which has to see them as
     // declared properties, and before serde, which only knows the plural lists.
-    if matches!(cmd, "search" | "explore") {
+    if matches!(cmd, "search" | "explore" | "dead") {
         if let Err(reason) = fold_name_query_aliases(&mut object) {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }
@@ -6481,7 +6752,7 @@ mod cache_open_stat_and_poison_tests {
             .copied()
             .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
             .collect();
-        assert_eq!(non_core.len(), 17, "expected 17 non-core tools");
+        assert_eq!(non_core.len(), 21, "expected 21 non-core tools");
 
         for tool_name in non_core {
             let expected_cli = super::cli_command_for_tool(tool_name)
@@ -6598,6 +6869,472 @@ mod cache_open_stat_and_poison_tests {
             live_keys, contract_keys,
             "IpcCommand::Status keys must match devmap.mcp.schema.json status_output.required 1-to-1"
         );
-        assert_eq!(contract_keys.len(), 28);
+        assert_eq!(contract_keys.len(), 29);
+    }
+
+    #[tokio::test]
+    async fn devmap_architecture_is_core_tool_and_returns_budgeted_architecture() {
+        assert!(super::TOOLS
+            .iter()
+            .any(|(name, _)| *name == "devmap_architecture"));
+        assert!(super::CORE_TOOL_NAMES.contains(&"devmap_architecture"));
+
+        let root = std::env::temp_dir().join(format!(
+            "devmap-mcp-arch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("api")).unwrap();
+        std::fs::create_dir_all(root.join("store")).unwrap();
+        std::fs::write(
+            root.join("store/db.ts"),
+            "export function fetchRow() { return 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("api/handler.ts"),
+            "import { fetchRow } from '../store/db';\nexport function handle() { return fetchRow(); }\n",
+        )
+        .unwrap();
+
+        let db = root.join(".devmap/codeintel/devmap.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let extractions = vec![
+            devmap_extract::extract_file(
+                "store/db.ts",
+                "export function fetchRow() { return 1; }\n",
+            ),
+            devmap_extract::extract_file(
+                "api/handler.ts",
+                "import { fetchRow } from '../store/db';\nexport function handle() { return fetchRow(); }\n",
+            ),
+        ];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        let store = Store::open(&db).expect("create store");
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .expect("save generation");
+        drop(store);
+
+        let slot = Arc::new(StoreSlot::new(&db));
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_architecture",
+                "arguments": {
+                    "repo_path": root.to_string_lossy(),
+                    "budget": 2000
+                }
+            }
+        });
+        let reply = super::handle_line(&slot, &request.to_string())
+            .await
+            .expect("architecture reply");
+        assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+        let sc = &reply["result"]["structuredContent"];
+        assert!(sc["layers"].is_array(), "{sc}");
+        assert!(sc["subsystems"].is_array(), "{sc}");
+        assert_eq!(sc["edges"].as_array().map(|a| a.len()), Some(1), "{sc}");
+        assert_eq!(sc["total"], json!(2), "{sc}");
+        assert_eq!(sc["truncated"], json!(false), "{sc}");
+        assert!(sc["source_freshness"].is_object(), "{sc}");
+
+        // Verify layer filter works over MCP.
+        let filtered_req = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_architecture",
+                "arguments": {
+                    "repo_path": root.to_string_lossy(),
+                    "layer": "api",
+                    "depth": 0,
+                    "budget": 2000
+                }
+            }
+        });
+        let filtered_reply = super::handle_line(&slot, &filtered_req.to_string())
+            .await
+            .expect("filtered architecture reply");
+        assert_eq!(
+            filtered_reply["result"]["isError"],
+            json!(false),
+            "{filtered_reply}"
+        );
+        let fsc = &filtered_reply["result"]["structuredContent"];
+        assert_eq!(fsc["total"], json!(1), "{fsc}");
+        assert_eq!(fsc["subsystems"][0]["subsystem_id"], json!("api"), "{fsc}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn devmap_semantic_conflicts_tool_advertised_and_detects_branch_and_worktree_conflicts() {
+        let scratch_dir = scratch("mcp-semantic-conflicts");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        let callee_src = "\
+pub fn helper() -> i32 {
+    1
+}
+
+pub fn unrelated() -> i32 {
+    99
+}
+";
+        let caller_src = "\
+use crate::callee::helper;
+
+pub fn entry() -> i32 {
+    helper() + 1
+}
+";
+        std::fs::write(repo.join("src/callee.rs"), callee_src).unwrap();
+        std::fs::write(repo.join("src/caller.rs"), caller_src).unwrap();
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        let head = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        let db_path = repo.join(".devcouncil/devmap/index.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let store = Store::open(&db_path).unwrap();
+            store.bind_repo_root(&repo).unwrap();
+            let exts = vec![
+                devmap_extract::extract_file("src/callee.rs", callee_src),
+                devmap_extract::extract_file("src/caller.rs", caller_src),
+            ];
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&exts);
+            let res = resolver.resolve_all(&exts).unwrap();
+            let analysis = devmap_analyze::analyze(&exts, &res);
+            store
+                .save_generation_with_metadata(
+                    &exts,
+                    &res,
+                    &analysis,
+                    devmap_store::GenerationWriteOpts::default(),
+                    &head,
+                )
+                .unwrap();
+            let _ = store.write_latest_csr_sidecar().unwrap();
+        }
+
+        // Branch pair
+        run_git(&repo, &["checkout", "-b", "branch-a"]);
+        std::fs::write(
+            repo.join("src/callee.rs"),
+            callee_src.replace("1\n}", "10\n}"),
+        )
+        .unwrap();
+        run_git(&repo, &["commit", "-am", "edit helper"]);
+
+        run_git(&repo, &["checkout", "main"]);
+        run_git(&repo, &["checkout", "-b", "branch-b"]);
+        std::fs::write(
+            repo.join("src/caller.rs"),
+            caller_src.replace("helper() + 1", "helper() + 2"),
+        )
+        .unwrap();
+        run_git(&repo, &["commit", "-am", "edit entry"]);
+        run_git(&repo, &["checkout", "main"]);
+
+        // Worktree pair
+        let wt_a = root.join("wt-a");
+        let wt_b = root.join("wt-b");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-a-br",
+                wt_a.to_str().unwrap(),
+                "main",
+            ],
+        );
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-b-br",
+                wt_b.to_str().unwrap(),
+                "main",
+            ],
+        );
+        std::fs::write(
+            wt_a.join("src/callee.rs"),
+            callee_src.replace("1\n}", "11\n}"),
+        )
+        .unwrap();
+        std::fs::write(
+            wt_b.join("src/caller.rs"),
+            caller_src.replace("helper() + 1", "helper() + 3"),
+        )
+        .unwrap();
+
+        let slot = Arc::new(StoreSlot::new(&db_path));
+
+        // 1. tools/list advertises devmap_semantic_conflicts
+        let list_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        })
+        .to_string();
+        let list_reply = handle_line(&slot, &list_frame).await.expect("list reply");
+        let tools = list_reply["result"]["tools"]
+            .as_array()
+            .expect("tools array");
+        assert!(
+            tools
+                .iter()
+                .any(|t| t["name"] == json!("devmap_semantic_conflicts")),
+            "devmap_semantic_conflicts must be listed in tools/list"
+        );
+
+        // 2. tools/call for branch pair
+        let branch_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_semantic_conflicts",
+                "arguments": {
+                    "target_a": "branch-a",
+                    "target_b": "branch-b",
+                    "base_ref": "main"
+                }
+            }
+        })
+        .to_string();
+        let branch_reply = handle_line(&slot, &branch_frame)
+            .await
+            .expect("branch reply");
+        assert_eq!(
+            branch_reply["result"]["isError"],
+            json!(false),
+            "branch call failed: {branch_reply}"
+        );
+        let sc = &branch_reply["result"]["structuredContent"];
+        assert_eq!(sc["csr_graph_available"], json!(true));
+        assert!(
+            sc["caller_callee_linked_nodes"].as_u64().unwrap_or(0) >= 1,
+            "expected caller/callee conflict for branch pair: {sc}"
+        );
+
+        // 3. tools/call for worktree pair
+        let wt_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_semantic_conflicts",
+                "arguments": {
+                    "target_a": wt_a.to_str().unwrap(),
+                    "target_b": wt_b.to_str().unwrap()
+                }
+            }
+        })
+        .to_string();
+        let wt_reply = handle_line(&slot, &wt_frame).await.expect("wt reply");
+        assert_eq!(
+            wt_reply["result"]["isError"],
+            json!(false),
+            "worktree call failed: {wt_reply}"
+        );
+        let wt_sc = &wt_reply["result"]["structuredContent"];
+        assert_eq!(wt_sc["csr_graph_available"], json!(true));
+        assert!(
+            wt_sc["caller_callee_linked_nodes"].as_u64().unwrap_or(0) >= 1,
+            "expected caller/callee conflict for worktree pair: {wt_sc}"
+        );
+    }
+
+    #[test]
+    fn devmap_serve_catalog_and_schemas_match_shared_tool_manifest() {
+        let manifest = super::tool_manifest();
+        assert_eq!(manifest.schema_version, 1);
+
+        let manifest_pairs: Vec<(&str, &str)> = manifest
+            .tools
+            .iter()
+            .map(|t| (t.name.as_str(), t.ipc_cmd.as_str()))
+            .collect();
+        assert_eq!(
+            super::TOOLS,
+            manifest_pairs.as_slice(),
+            "devmap-serve TOOLS must match protocols/devmap/tools.v1.json"
+        );
+
+        let manifest_core: Vec<&str> = manifest
+            .tools
+            .iter()
+            .filter(|t| t.profiles.iter().any(|p| p == "core"))
+            .map(|t| t.name.as_str())
+            .collect();
+        let mut expected_core = manifest_core.clone();
+        expected_core.sort_unstable();
+        let mut actual_core = super::CORE_TOOL_NAMES.to_vec();
+        actual_core.sort_unstable();
+        assert_eq!(
+            actual_core, expected_core,
+            "CORE_TOOL_NAMES must match the manifest core profile"
+        );
+        assert_eq!(
+            super::CORE_TOOL_NAMES.len(),
+            11,
+            "ToolSet::Core must stay at 11 tools"
+        );
+
+        let specs = super::tool_specs();
+        for entry in &manifest.tools {
+            assert!(
+                entry.profiles.iter().any(|p| p == "all"),
+                "every manifest tool must belong to the 'all' profile: {}",
+                entry.name
+            );
+            assert!(
+                !entry.cli.trim().is_empty(),
+                "manifest tool {} must declare a CLI fallback",
+                entry.name
+            );
+            let spec = specs
+                .iter()
+                .find(|s| s["name"] == entry.name)
+                .unwrap_or_else(|| panic!("missing tool_specs entry for {}", entry.name));
+            let props = spec["inputSchema"]["properties"]
+                .as_object()
+                .expect("inputSchema.properties must be an object");
+            for param in &entry.key_params {
+                assert!(
+                    props.contains_key(param),
+                    "tool {} inputSchema missing manifest key_param '{param}'",
+                    entry.name
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn core_profile_returns_in_band_cli_fallback_for_manifest_tools_and_32602_for_unknown() {
+        let scratch_dir = scratch("core-manifest-fallback");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+        let slot = Arc::new(StoreSlot::new(&db).with_tool_set(super::ToolSet::Core));
+
+        // Known manifest tool outside core profile -> in-band isError: true with CLI fallback.
+        let unlisted_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "devmap_cypher", "arguments": {"query": "MATCH (n) RETURN n"}}
+        })
+        .to_string();
+        let reply = handle_line(&slot, &unlisted_frame)
+            .await
+            .expect("unlisted manifest tool reply");
+        assert!(
+            reply.get("error").is_none(),
+            "expected in-band error: {reply}"
+        );
+        assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text content");
+        assert!(
+            text.contains("devmap cypher"),
+            "fallback must include manifest CLI command: {text}"
+        );
+
+        // Truly unknown tool not in manifest -> JSON-RPC -32602.
+        let unknown_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "devmap_nonexistent", "arguments": {}}
+        })
+        .to_string();
+        let reply = handle_line(&slot, &unknown_frame)
+            .await
+            .expect("unknown tool reply");
+        assert_eq!(reply["error"]["code"], json!(-32602), "{reply}");
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unknown tool"),
+            "{reply}"
+        );
+    }
+
+    #[test]
+    fn mcp_schemas_expose_access_modes_and_validate_items() {
+        let tools = super::tool_specs();
+        for name in ["devmap_dependencies", "devmap_impact", "devmap_neighbors"] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            let prop = &tool["inputSchema"]["properties"]["access_modes"];
+            assert_eq!(prop["type"], "array", "{name} access_modes must be array");
+            assert_eq!(
+                prop["items"]["enum"],
+                json!(["read", "write", "read_write", "unrecorded"]),
+                "{name} access_modes enum mismatch"
+            );
+        }
+        let impact = tools.iter().find(|t| t["name"] == "devmap_impact").unwrap();
+        let desc = impact["description"].as_str().unwrap_or("");
+        assert!(
+            desc.contains("layers") && desc.contains("access_modes"),
+            "devmap_impact description must document layers + access_modes refusal: {desc}"
+        );
+        let neighbors = tools
+            .iter()
+            .find(|t| t["name"] == "devmap_neighbors")
+            .unwrap();
+        let budget_desc = neighbors["inputSchema"]["properties"]["budget"]["description"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            budget_desc.contains("per target") || budget_desc.contains("each target"),
+            "devmap_neighbors budget must document per-target per-direction spend: {budget_desc}"
+        );
     }
 }

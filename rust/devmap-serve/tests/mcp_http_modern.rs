@@ -1812,8 +1812,9 @@ async fn contradictory_body_framing_is_resolved_below_this_server_and_never_spli
 // ---------------------------------------------------------------------------
 
 /// A repository on disk (store, repo map, code graph) served by a pinned slot.
-/// `artifacts` false leaves the store but not the two artifacts.
-async fn start_pages(artifacts: bool) -> (String, Scratch) {
+/// `populate_store` controls whether a SQLite generation is committed;
+/// `artifacts` controls whether static disk JSON artifacts are written.
+async fn start_pages_with(populate_store: bool, artifacts: bool) -> (String, Arc<Store>, Scratch) {
     let root = std::env::temp_dir().join(format!(
         "devmap-http-pages-{}-{}",
         std::process::id(),
@@ -1824,8 +1825,10 @@ async fn start_pages(artifacts: bool) -> (String, Scratch) {
     ));
     let db = devmap_extract::paths::store_path(&root);
     std::fs::create_dir_all(db.parent().expect("state dir")).expect("state dir");
-    let store = Store::open(&db).expect("file store");
-    populate(&store);
+    let store = Arc::new(Store::open(&db).expect("file store"));
+    if populate_store {
+        populate(&store);
+    }
     if artifacts {
         let map = devmap_extract::paths::repo_map_path(&root);
         std::fs::create_dir_all(map.parent().expect("map dir")).expect("map dir");
@@ -1837,10 +1840,16 @@ async fn start_pages(artifacts: bool) -> (String, Scratch) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("addr").to_string();
     tokio::spawn(devmap_serve::mcp_http::serve_http_on(
-        Arc::new(StoreSlot::ready(db, Arc::new(store))),
+        Arc::new(StoreSlot::ready(db, Arc::clone(&store))),
         listener,
     ));
-    (address, Scratch { dir: root })
+    (address, store, Scratch { dir: root })
+}
+
+/// `artifacts` false leaves the store populated without static disk JSON.
+async fn start_pages(artifacts: bool) -> (String, Scratch) {
+    let (address, _store, scratch) = start_pages_with(true, artifacts).await;
+    (address, scratch)
 }
 
 fn get(path: &str, extra: &str) -> String {
@@ -1880,7 +1889,7 @@ async fn the_two_pages_are_served_as_html_with_the_hardening_headers() {
 
 #[tokio::test]
 async fn a_missing_artifact_is_an_explicit_404_not_an_empty_page() {
-    let (address, _scratch) = start_pages(false).await;
+    let (address, _store, _scratch) = start_pages_with(false, false).await;
     for path in ["/map_preview.html", "/code_graph.html"] {
         let (status, head, body) = exchange(&address, &get(path, "")).await;
         assert_eq!(status, 404, "{path}");
@@ -1888,6 +1897,52 @@ async fn a_missing_artifact_is_an_explicit_404_not_an_empty_page() {
         assert!(
             body.contains("devmap build"),
             "the message names the fix: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_pages_render_from_sqlite_without_disk_artifacts_and_refresh_on_new_generation() {
+    let (address, store, scratch) = start_pages_with(true, false).await;
+    assert!(!devmap_extract::paths::repo_map_path(&scratch.dir).exists());
+    assert!(!devmap_extract::paths::code_graph_path(&scratch.dir).exists());
+
+    for path in ["/map_preview.html", "/code_graph.html"] {
+        let (status, head, body) = exchange(&address, &get(path, "")).await;
+        assert_eq!(status, 200, "{path}: {head}\n{body}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("content-type: text/html; charset=utf-8"),
+            "{head}"
+        );
+        assert!(
+            !body.contains("subsys_gen2"),
+            "{path} unexpectedly contained gen 2 subsystem before gen 2 was committed"
+        );
+    }
+
+    // Commit a second generation with a new subsystem file; live previews must
+    // reflect generation 2 immediately without writing any static disk JSON.
+    let ext1 = devmap_extract::extract_file("core.py", "def helper(rows):\n    return sum(rows)\n");
+    let ext2 = devmap_extract::extract_file(
+        "subsys_gen2/live_preview_gen2.py",
+        "def gamma_live_gen2():\n    return 2\n",
+    );
+    let extractions = vec![ext1, ext2];
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).expect("resolve");
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .expect("save gen2");
+
+    for path in ["/map_preview.html", "/code_graph.html"] {
+        let (status, _, body) = exchange(&address, &get(path, "")).await;
+        assert_eq!(status, 200, "{path}");
+        assert!(
+            body.contains("subsys_gen2"),
+            "{path} served stale cached HTML instead of live generation 2"
         );
     }
 }
