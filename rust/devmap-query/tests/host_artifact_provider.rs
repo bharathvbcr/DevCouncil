@@ -463,3 +463,47 @@ fn replacement_providers_cannot_bypass_validation_through_public_helpers() {
         .to_string()
         .contains("`subsystems` must be an array"));
 }
+
+#[test]
+fn tiered_repo_map_auxiliary_areas_are_validated_when_present() {
+    let mut tiered = repo_map();
+    tiered["auxiliary_areas"] = json!([
+        {
+            "area": "benchmarks/agenttokens",
+            "category": "benchmark",
+            "role_files": {},
+            "role_file_counts": {}
+        }
+    ]);
+    tiered["liveness_meta"]["auxiliary_areas"] = json!({
+        "shown": 1,
+        "total": 2,
+        "truncated": true,
+        "role_files_shown": 0,
+        "role_files_total": 0,
+        "role_files_truncated": false
+    });
+    devmap_query::host::validate_artifact(ArtifactKind::RepoMap, &tiered)
+        .expect("valid tiered repo map must pass validation");
+
+    let mut missing_cat = tiered.clone();
+    missing_cat["auxiliary_areas"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("category");
+    assert!(
+        devmap_query::host::validate_artifact(ArtifactKind::RepoMap, &missing_cat)
+            .unwrap_err()
+            .to_string()
+            .contains("category")
+    );
+
+    let mut dishonest_aux = tiered.clone();
+    dishonest_aux["liveness_meta"]["auxiliary_areas"]["total"] = json!(0);
+    assert!(
+        devmap_query::host::validate_artifact(ArtifactKind::RepoMap, &dishonest_aux)
+            .unwrap_err()
+            .to_string()
+            .contains("liveness_meta.auxiliary_areas")
+    );
+}

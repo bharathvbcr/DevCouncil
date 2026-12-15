@@ -432,6 +432,44 @@ func TestNoDevmapIsARefusalNotASuccess(t *testing.T) {
 	}
 }
 
+func TestRunRejectsRelativeSelfBinAndDcinstall(t *testing.T) {
+	for _, rel := range []string{"devcouncil", "./devcouncil", filepath.Join("bin", "devcouncil")} {
+		t.Run("relative/"+rel, func(t *testing.T) {
+			root := t.TempDir()
+			receipt, err := Run(Options{Root: root, Host: "cursor", Mode: ModeApply, SelfBin: rel})
+			if err == nil {
+				t.Fatalf("Run(SelfBin=%q) succeeded (receipt %+v), want relative path error", rel, receipt)
+			}
+			if !strings.Contains(err.Error(), "relative") || !strings.Contains(err.Error(), "absolute") {
+				t.Fatalf("Run(SelfBin=%q) err = %q, want relative/absolute explanation", rel, err.Error())
+			}
+			if entries, _ := os.ReadDir(root); len(entries) != 0 {
+				t.Fatalf("Run wrote into repository on rejected SelfBin: %v", entries)
+			}
+		})
+	}
+
+	for _, bad := range []string{
+		testsupport.AbsoluteFixturePath("/tmp/devcouncil-bootstrap/dcinstall"),
+		testsupport.AbsoluteFixturePath("/tmp/devcouncil-bootstrap/dcinstall.exe"),
+		testsupport.AbsoluteFixturePath("/tmp/devcouncil-bootstrap/DCINSTALL.EXE"),
+	} {
+		t.Run("dcinstall/"+filepath.Base(bad), func(t *testing.T) {
+			root := t.TempDir()
+			receipt, err := Run(Options{Root: root, Host: "cursor", Mode: ModeApply, SelfBin: bad})
+			if err == nil {
+				t.Fatalf("Run(SelfBin=%q) succeeded (receipt %+v), want dcinstall refusal", bad, receipt)
+			}
+			if !strings.Contains(err.Error(), "dcinstall") || !strings.Contains(err.Error(), "devcouncil mcp") {
+				t.Fatalf("Run(SelfBin=%q) err = %q, want mention of dcinstall and devcouncil mcp", bad, err.Error())
+			}
+			if entries, _ := os.ReadDir(root); len(entries) != 0 {
+				t.Fatalf("Run wrote into repository on rejected dcinstall SelfBin: %v", entries)
+			}
+		})
+	}
+}
+
 func mustJSON(v any) []byte {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {

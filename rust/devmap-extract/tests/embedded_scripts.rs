@@ -1164,8 +1164,24 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // v123 extends manifest-based `ModulePrivateScope` wiring annotations to
     // Python (`pyproject.toml`), C/C++ (`CMakeLists.txt`), and C# (`.csproj`;
     // stamped 119 on its branch).
+    // v124 adds optional C++ template facts (`cpp_template_fn_facts`,
+    // `cpp_call_type_args`) and C++ RAII/brace constructor extraction
+    // (stamped 119 on its branch).
+    // v125 adds typed `ReceiverChain` steps across Java, C#, Kotlin, Dart,
+    // PHP and Ruby (stamped 119 on its branch).
+    // v126 extracts Java method references and `super` calls (unbumped on
+    // its branch).
+    // v127 filters test paths, comments, strings and Rust `#[cfg(test)]` /
+    // `#[test]` items from route extraction and adds `hyper` routes (stamped
+    // 124 on its branch).
+    // v128 makes bare assignment targets language-aware (write, read-write and
+    // read references for mutated module globals) and fixes Swift `target`
+    // writes and Go/C-family compound operators (stamped 124 on its branch).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "123",
+        // v129 adds AST-level `is_test_scoped` tagging for test files, Rust
+        // `#[cfg(test)]` items and test-harness entry points (stamped 124 on its branch).
+        EXTRACTION_SCHEMA_VERSION,
+        "129",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

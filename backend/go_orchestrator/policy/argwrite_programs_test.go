@@ -63,9 +63,13 @@ func TestArgumentWriteTargetsNameWhatEachProgramWrites(t *testing.T) {
 		{line: "ruby -pi -e x .env", targets: []string{".env"}},
 		{line: "ruby -pi.bak -e x f", targets: []string{"f", "f.bak"}},
 		{line: "ruby -i.bak -pe x f", targets: []string{"f", "f.bak"}},
-		{line: "ruby -e x f"},
+		{line: "ruby -e x f", opaque: true},
+		{line: "ruby script.rb", opaque: true},
+		{line: "ruby --version"},
 		{line: "ruby -C d -pi -e x f", targets: []string{"f"}, unjudged: true},
 		{line: "perl -pi -e x .env", targets: []string{".env"}},
+		{line: "perl -e x", opaque: true},
+		{line: "perl --version"},
 		// removals
 		{line: "rm .env", targets: []string{".env"}, deletes: []string{".env"}},
 		{line: "rm -- -f", targets: []string{"-f"}, deletes: []string{"-f"}},
@@ -104,6 +108,7 @@ func TestArgumentWriteTargetsNameWhatEachProgramWrites(t *testing.T) {
 		{line: "git -c core.x=1 checkout -- .env", targets: []string{".env"}},
 		// wrappers
 		{line: "xargs rm .env", targets: []string{".env"}, deletes: []string{".env"}, unjudged: true},
+		{line: "xargs -I{} dd of={}", opaque: true, unjudged: true},
 		{line: "find . -exec rm .env ;", targets: []string{".env"}, deletes: []string{".env"}},
 		{line: "sudo rm .env", targets: []string{".env"}, deletes: []string{".env"}},
 	}

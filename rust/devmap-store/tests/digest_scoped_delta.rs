@@ -367,6 +367,12 @@ fn drive(db: &Path, verify_every_row: bool) -> Vec<u32> {
                     GenerationWriteOpts {
                         affected_paths: step.affected,
                         deleted_paths: step.deleted,
+                        architecture: Some(devmap_store::derive_generation_architecture(
+                            0,
+                            &extractions,
+                            &resolution,
+                            &analysis,
+                        )),
                         verify_every_row,
                         ..Default::default()
                     },
@@ -468,6 +474,12 @@ fn a_file_the_edit_never_touched_is_still_compared_when_its_edges_move() {
                 // scoped on this rather than on what was resolved would never
                 // look at hub.py's rows.
                 affected_paths: vec!["mod_0.py".into()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &extractions,
+                    &resolution,
+                    &analysis,
+                )),
                 ..Default::default()
             },
         )
@@ -568,6 +580,12 @@ fn two_generations(
             &analysis,
             GenerationWriteOpts {
                 affected_paths: vec!["mod.py".into()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &extractions,
+                    &second,
+                    &analysis,
+                )),
                 verify_every_row,
                 ..Default::default()
             },
@@ -795,6 +813,12 @@ fn a_repeated_row_changes_the_digest_when_its_multiplicity_does() {
             &analysis,
             GenerationWriteOpts {
                 affected_paths: vec!["mod.py".into()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &extractions,
+                    &doubled,
+                    &analysis,
+                )),
                 ..Default::default()
             },
         )
@@ -864,6 +888,12 @@ fn a_generation_with_no_recorded_digests_is_compared_in_full() {
                 &analysis,
                 GenerationWriteOpts {
                     affected_paths: vec!["mod_1.py".into()],
+                    architecture: Some(devmap_store::derive_generation_architecture(
+                        0,
+                        &extractions,
+                        &resolution,
+                        &analysis,
+                    )),
                     verify_every_row: !erase_digests,
                     ..Default::default()
                 },
@@ -955,6 +985,12 @@ fn an_absent_digest_is_not_a_matching_one() {
             &analysis,
             GenerationWriteOpts {
                 affected_paths: vec!["mod.py".into()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &extractions,
+                    &second,
+                    &analysis,
+                )),
                 ..Default::default()
             },
         )
@@ -1048,6 +1084,12 @@ fn rows_deleted_behind_the_write_path_are_written_again() {
             &analysis,
             GenerationWriteOpts {
                 affected_paths: vec!["mod_1.py".into()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &extractions,
+                    &resolution,
+                    &analysis,
+                )),
                 ..Default::default()
             },
         )
@@ -1087,6 +1129,12 @@ fn pruning_a_generation_takes_its_digests_with_it() {
                     &analysis,
                     GenerationWriteOpts {
                         affected_paths: vec!["hub.py".into()],
+                        architecture: Some(devmap_store::derive_generation_architecture(
+                            0,
+                            &extractions,
+                            &resolution,
+                            &analysis,
+                        )),
                         ..Default::default()
                     },
                 )
@@ -1236,6 +1284,30 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
         "expected the reused-payload route count to search payload_routes by payload_id, got: {reused_routes_plan}"
     );
 
+    // v40 added `payload_route_sites` and `idx_payload_nodes_name`. Verify both
+    // use indexed searches rather than table scans.
+    let reused_route_sites_plan = explain_plan(
+        &conn,
+        "SELECT COUNT(*) FROM payload_route_sites WHERE payload_id = ?1",
+        &[&1i64],
+    );
+    assert!(
+        reused_route_sites_plan.contains("SEARCH payload_route_sites")
+            && !reused_route_sites_plan.contains("SCAN"),
+        "expected payload_route_sites count to search by payload_id, got: {reused_route_sites_plan}"
+    );
+
+    let nodes_by_name_plan = explain_plan(
+        &conn,
+        "SELECT payload_id, ord_in_file FROM payload_nodes WHERE name IN (?1, ?2)",
+        &[&"foo", &"bar"],
+    );
+    assert!(
+        nodes_by_name_plan.contains("idx_payload_nodes_name")
+            && !nodes_by_name_plan.contains("SCAN"),
+        "expected payload_nodes(name) lookup to use idx_payload_nodes_name, got: {nodes_by_name_plan}"
+    );
+
     // Confirm a v31+ store maintains the v30 reader compatibility floor.
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -1248,9 +1320,12 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
         )
         .unwrap();
     // v35 (#275, breaking-check cache), v36 (#295, normalized architecture
-    // tables) and v37 (#307, sub-function clone blocks) each raised the store
-    // schema; the reader floor stays at v30.
-    assert_eq!(version, 37);
+    // tables), v37 (#307, sub-function clone blocks), v38 (build_history
+    // structural summaries), v39 (package boundaries), v40 (#408, HTTP client
+    // route sites), v41 (#417, generation summary snapshots) and v42 (#522,
+    // dead-symbol test reachability) each raised the store schema; the reader
+    // floor stays at v30.
+    assert_eq!(version, 42);
     assert_eq!(floor, 30);
 
     let _ = fs::remove_dir_all(&dir);
@@ -1309,6 +1384,12 @@ fn isolated_edge_or_unresolved_deletions_trigger_mismatch_fallback() {
                 &analysis,
                 GenerationWriteOpts {
                     affected_paths: vec!["mod_0.py".into()],
+                    architecture: Some(devmap_store::derive_generation_architecture(
+                        0,
+                        &extractions,
+                        &resolution,
+                        &analysis,
+                    )),
                     ..Default::default()
                 },
             )
@@ -1402,6 +1483,12 @@ fn large_batch_chunked_in_and_majority_fallback_match_full_comparison() {
             &a1,
             GenerationWriteOpts {
                 affected_paths: vec!["f_0.py".into()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &base_extractions,
+                    &r1,
+                    &a1,
+                )),
                 ..Default::default()
             },
         )
@@ -1413,6 +1500,12 @@ fn large_batch_chunked_in_and_majority_fallback_match_full_comparison() {
             &a1,
             GenerationWriteOpts {
                 affected_paths: vec!["f_0.py".into()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &base_extractions,
+                    &r1,
+                    &a1,
+                )),
                 verify_every_row: true,
                 ..Default::default()
             },
@@ -1431,6 +1524,12 @@ fn large_batch_chunked_in_and_majority_fallback_match_full_comparison() {
             &a2,
             GenerationWriteOpts {
                 affected_paths: vec!["f_0.py".into()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &base_extractions,
+                    &r2,
+                    &a2,
+                )),
                 ..Default::default()
             },
         )
@@ -1442,6 +1541,12 @@ fn large_batch_chunked_in_and_majority_fallback_match_full_comparison() {
             &a2,
             GenerationWriteOpts {
                 affected_paths: vec!["f_0.py".into()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &base_extractions,
+                    &r2,
+                    &a2,
+                )),
                 verify_every_row: true,
                 ..Default::default()
             },

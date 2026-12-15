@@ -16,7 +16,7 @@ secrets.tsv	-----BEGIN OPENSSH PRIVATE KEY-----	-----BEGIN… (35 chars)
 secrets.tsv	-----BEGIN EC PRIVATE KEY-----	-----BEGIN… (30 chars)
 secrets.tsv	-----BEGIN PRIVATE KEY-----	-----BEGIN… (27 chars)
 secrets.tsv	const testKey = `-----BEGIN RSA PRIVATE KEY-----	const testKey = `-----BEGIN… (31 chars)
-secrets.tsv	  "private_key": "-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\n",	  "private_key": "-----BEGIN… (27 chars)\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\n",
+secrets.tsv	  "private_key": "-----BEGIN PRIVATE KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\n",	  "private_key": "-----BEGIN… (63 chars)",
 secrets.tsv	TOKEN = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"	TOKEN = "eyJ… (108 chars)"
 secrets.tsv	headers = {"Authorization": "Bearer 9f8e7d6c5b4a39281706f5e4d3c2b1a0"}	headers = {"Authorization": "Bearer … (32 chars)"}
 secrets.tsv	DATABASE_URL=postgres://app:s3cr3tPassw0rd@db.internal:5432/app	DATABASE_URL=postgres://app:… (14 chars)@db.internal:5432/app

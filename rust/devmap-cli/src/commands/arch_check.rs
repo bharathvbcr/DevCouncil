@@ -1,5 +1,5 @@
 use anyhow::bail;
-use devmap_query::{ArchCheckOptions, ArchCheckReport};
+use devmap_query::{ArchCheckOptions, ArchCheckReport, SubsystemGranularity};
 
 use crate::cli::Cli;
 use crate::output::{emit_unavailable, open_for_read};
@@ -11,6 +11,10 @@ pub(crate) struct Args {
     /// `.devcouncil/boundaries.toml` under the repository root when present.
     #[arg(long, value_name = "PATH")]
     pub(crate) config: Option<String>,
+    /// Subsystem grouping granularity (`package`, `directory`, or `layer`).
+    /// Defaults to the config's `defaults.granularity` or `package`.
+    #[arg(long, value_name = "MODE")]
+    pub(crate) granularity: Option<SubsystemGranularity>,
     /// Minimum edge confidence (`0.0..=1.0`) for subsystem cycle and boundary
     /// checks. Defaults to the config's `defaults.min_confidence` or `0.9`.
     #[arg(long)]
@@ -18,6 +22,10 @@ pub(crate) struct Args {
     /// Baseline generation ID to diff against using `edge_rows` validity ranges.
     #[arg(long, value_name = "GEN")]
     pub(crate) since: Option<u32>,
+    /// Maximum number of subsystem cycles and boundary violations to return
+    /// in each list. Exact totals and `--strict` pass/fail verdicts are preserved.
+    #[arg(long)]
+    pub(crate) limit: Option<usize>,
     /// Exit non-zero if any boundary violation is found or a configured cycle
     /// budget (`max_cycles`) is exceeded.
     #[arg(long)]
@@ -30,6 +38,8 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         config_path: args.config.clone(),
         min_confidence: args.min_confidence,
         since_generation: args.since,
+        granularity: args.granularity,
+        limit: args.limit,
     })?;
 
     if cli.json {
@@ -68,9 +78,12 @@ fn emit_arch_check(report: &ArchCheckReport) {
         return;
     }
 
+    let status = if report.passed { "passed" } else { "failed" };
     outln!(
-        "arch-check (gen {}): {} subsystem(s), {} cross-subsystem edge(s) across {} pair(s), {} cycle(s), {} boundary violation(s)",
+        "arch-check (gen {}, granularity={}, {}): {} subsystem(s), {} cross-subsystem edge(s) across {} pair(s), {} cycle(s), {} boundary violation(s)",
         report.generation_id.unwrap_or(0),
+        report.granularity,
+        status,
         report.subsystems_analyzed,
         report.cross_subsystem_edges_total,
         report.cross_subsystem_pairs,

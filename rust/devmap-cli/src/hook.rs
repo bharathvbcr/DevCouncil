@@ -463,6 +463,10 @@ fn run_hook_inner(
                 let stem = session_log::session_file_stem(&session);
                 let _ = claim_once(&marker_dir(root), &format!("{MARKER_PREFIX}start.{stem}"));
             }
+            record_session_start_attribution_capability(
+                &selection.roots,
+                session_log::host_session_id_from_env().is_some(),
+            );
             let stdout = session_start_sync(executable, &selection)?;
             Ok(HookOutcome {
                 exit_code: 0,
@@ -1060,11 +1064,11 @@ fn is_unsafe_root(root: &Path) -> bool {
 /// An index nothing queries costs build time and saves nothing: the tool
 /// names are the adoption lever, and the caveat is what keeps an empty answer
 /// from being read as proof of absence.
-const DEVMAP_DIRECTIVE: &str = "Ask DevMap before reading files: \
-     `devmap impact <name> --depth 1 --no-tests` (callers), `devmap search <name>`, \
-     `devmap ask --evidence \"<question>\"` (files, source, tests); MCP: devmap_search, \
-     devmap_impact, devmap_ask_evidence. Check truncated/walk_incomplete before \
-     treating an empty list as \"does not exist\".";
+const DEVMAP_DIRECTIVE: &str = "Ask DevMap before reading files or grepping: \
+     run `devmap impact <name> --depth 1 --no-tests` (callers; `--depth 2` for 2-hop), \
+     `devmap search <name>`, or `devmap ask --evidence \"<question>\"` via Bash first \
+     (MCP: devmap_impact, devmap_search, devmap_ask_evidence). Check truncated/walk_incomplete \
+     before treating an empty list as \"does not exist\".";
 
 /// Longest per-repository clause. Bounds one repository's contribution so a
 /// pathological status payload cannot crowd out the directive or the notes.
@@ -1552,6 +1556,18 @@ fn session_started_at(dir: &Path, stem: &str) -> Option<SystemTime> {
                 .ok()
         })
         .min()
+}
+
+/// Record attribution capability beside each resolved root's store when
+/// `SessionStart` inherits a recognized host session environment variable.
+fn record_session_start_attribution_capability(roots: &[PathBuf], host_session_present: bool) {
+    if !host_session_present {
+        return;
+    }
+    for root in roots {
+        let db = state_dir(root).join("codeintel").join("devmap.sqlite");
+        let _ = session_log::record_attribution_capability(&db);
+    }
 }
 
 /// Remind a session that has made no DevMap query, on the human's turn.
@@ -11149,6 +11165,36 @@ mod tests {
     }
 
     #[test]
+    fn fresh_repo_emits_prompt_nudge_after_startup_attribution_capability() {
+        let root = scratch("prompt-fresh-bootstrap");
+        store_bearing(&root);
+        let db = store_db(&root);
+        assert!(!session_log::attribution_seen(&db));
+        assert!(prompt(&root, "fresh-1").stdout.is_none());
+
+        // SessionStart without a recognized host session env var stays silent.
+        record_session_start_attribution_capability(std::slice::from_ref(&root), false);
+        assert!(!session_log::attribution_seen(&db));
+        assert!(prompt(&root, "fresh-1").stdout.is_none());
+
+        // SessionStart (or MCP initialize) with a recognized host session env
+        // var records capability without recording a fake query.
+        record_session_start_attribution_capability(std::slice::from_ref(&root), true);
+        assert!(session_log::attribution_seen(&db));
+        assert!(!session_log::session_has_queried(&db, "fresh-1"));
+
+        let first = prompt(&root, "fresh-1");
+        assert_eq!(first.exit_code, 0);
+        let text = nudge_text(&first).expect("fresh repo must nudge after startup capability");
+        assert!(text.contains("devmap_search"), "{text}");
+
+        // Once the session queries DevMap, subsequent prompts go silent.
+        session_log::append_query(&db, Some("fresh-1"), "devmap_search", None, None, None, 1);
+        assert!(prompt(&root, "fresh-1").stdout.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_prompt_nudge_is_bounded_per_session_and_needs_an_id() {
         let root = scratch("prompt-bound");
         store_bearing(&root);
@@ -12804,6 +12850,30 @@ mod attack_hook_trust {
         );
     }
 
+    #[test]
+    fn session_start_directive_covers_grepping_bash_first_and_stays_compact() {
+        assert!(
+            DEVMAP_DIRECTIVE.starts_with("Ask DevMap before reading files or grepping:"),
+            "directive must explicitly cover grepping before reading files: {DEVMAP_DIRECTIVE}"
+        );
+        for required in [
+            "devmap impact <name> --depth 1 --no-tests",
+            "--depth 2",
+            "via Bash first",
+            "truncated/walk_incomplete",
+        ] {
+            assert!(
+                DEVMAP_DIRECTIVE.contains(required),
+                "directive omits {required}: {DEVMAP_DIRECTIVE}"
+            );
+        }
+        assert!(
+            DEVMAP_DIRECTIVE.len() < 360,
+            "directive grew too large ({} bytes): {DEVMAP_DIRECTIVE}",
+            DEVMAP_DIRECTIVE.len()
+        );
+    }
+
     /// When every root is refused the cap note still counts what the hook
     /// attempted, never "first 0 repo(s)".
     #[test]
@@ -13290,6 +13360,9 @@ mod attack_hook_trust {
                     is_exempt: false,
                     exemption_reason: None,
                     evidence: None,
+                    delta_status: None,
+                    test_reachability: None,
+                    test_caller_count: None,
                 });
         }
         store
@@ -13328,6 +13401,121 @@ mod attack_hook_trust {
         assert!(is_likely_hook_unwired_exempt("pkg/foo_test.go"));
         assert!(is_likely_hook_unwired_exempt("src/main.rs"));
         assert!(!is_likely_hook_unwired_exempt("pkg/orphan.py"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn post_tool_diagnostics_on_stacked_lane_reflects_unwired_edits_immediately() {
+        let base = scratch("diag-stacked-unwired");
+        let main = base.join("main");
+        let lane = base.join("lane");
+        fs::create_dir_all(&main).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&main, &["init", "-b", "main"]);
+        git(&main, &["config", "user.email", "test@example.com"]);
+        git(&main, &["config", "user.name", "Test"]);
+
+        let app_src = "def run():\n    return 1\n\nif __name__ == \"__main__\":\n    run()\n";
+        let orphan_src = "def orphan_fn():\n    return 42\n";
+        fs::write(main.join("app.py"), app_src).unwrap();
+        fs::write(main.join("orphan.py"), orphan_src).unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-m", "init"]);
+        let head = git(&main, &["rev-parse", "HEAD"]);
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "lane-branch",
+                lane.to_str().unwrap(),
+            ],
+        );
+
+        {
+            let db = devmap_extract::paths::store_path(&main);
+            fs::create_dir_all(db.parent().unwrap()).unwrap();
+            let store = devmap_store::Store::open(&db).unwrap();
+            store.bind_repo_root(&main.canonicalize().unwrap()).unwrap();
+            let exts = vec![
+                devmap_extract::extract_file("app.py", app_src),
+                devmap_extract::extract_file("orphan.py", orphan_src),
+            ];
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&exts);
+            let res = resolver.resolve_all(&exts).unwrap();
+            let analysis = devmap_analyze::analyze(&exts, &res);
+            store
+                .save_generation_with_metadata(
+                    &exts,
+                    &res,
+                    &analysis,
+                    devmap_store::GenerationWriteOpts::default(),
+                    &head,
+                )
+                .unwrap();
+        }
+        devmap_query::provision_stacked_worktree(&main, &lane).unwrap();
+
+        // 1. Before wiring: orphan.py is reported as unwired on the clean stacked lane.
+        let orphan_payload = json!({"file_path": lane.join("orphan.py").to_str().unwrap()});
+        let before = compose_write_diagnostics(&lane, &orphan_payload, Duration::from_secs(5))
+            .expect("expected unwired warning for orphan.py before wiring");
+        assert!(
+            before.contains("unwired file: orphan.py"),
+            "expected unwired warning for orphan.py before wiring: {before}"
+        );
+
+        // 2. Wire orphan.py from app.py and add a brand-new unwired file in the
+        //    stacked worktree, then sync the lane's delta.
+        fs::write(
+            lane.join("app.py"),
+            "from orphan import orphan_fn\n\ndef run():\n    return orphan_fn()\n\nif __name__ == \"__main__\":\n    run()\n",
+        )
+        .unwrap();
+        fs::write(
+            lane.join("fresh_orphan.py"),
+            "def fresh_unused():\n    return 99\n",
+        )
+        .unwrap();
+        let mut stacked = devmap_query::StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+        drop(stacked);
+
+        // 3. orphan.py is now wired in the stacked overlay, so it must NOT emit
+        //    an unwired warning even though the base store still has it unwired.
+        let after_wired = compose_write_diagnostics(&lane, &orphan_payload, Duration::from_secs(5));
+        assert!(
+            after_wired
+                .as_deref()
+                .is_none_or(|text| !text.contains("unwired file: orphan.py")),
+            "wired stacked file must not emit stale base unwired warning: {after_wired:?}"
+        );
+
+        // 4. fresh_orphan.py exists only in the stacked overlay and must emit an
+        //    unwired warning immediately.
+        let fresh_payload = json!({"file_path": lane.join("fresh_orphan.py").to_str().unwrap()});
+        let after_added = compose_write_diagnostics(&lane, &fresh_payload, Duration::from_secs(5))
+            .expect("expected unwired warning for stacked fresh_orphan.py");
+        assert!(
+            after_added.contains("unwired file: fresh_orphan.py"),
+            "expected stacked unwired warning for fresh_orphan.py: {after_added}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -16,11 +16,13 @@ pub(crate) mod payload_codec;
 pub mod reuse_cache;
 pub mod schema;
 pub mod seed;
+pub mod summary_snapshot;
 
 pub use payload_codec::{compress_json_frame, inflate_json_frame};
 
 pub use architecture::{
-    StoredArchitecture, StoredFileSubsystem, StoredLayer, StoredSubsystem, StoredSubsystemEdge,
+    derive_generation_architecture, StoredArchitecture, StoredFileSubsystem, StoredLayer,
+    StoredSubsystem, StoredSubsystemEdge,
 };
 pub use delta::{
     DeltaArchitectureOverrides, DeltaBatchOp, DeltaBusy, DeltaDamaged, DeltaEdgeRecord,
@@ -40,16 +42,17 @@ pub use csr::{
     FastBitSet, IncrementalDigestEngine, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
 };
 pub use db::{
-    checked_min_confidence, current_git_head, AskFtsCandidate, AskFtsPage, BuildHistoryRow,
-    CallersPage, DeadFilter, DeadPage, FileEdges, FileSymbolsPage, GenerationWriteOpts,
-    KeywordNarrowing, LiteralPage, MissingDeclaredIndexes, MultiFileSymbolsPage,
-    PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile, PendingSupersede,
-    PendingWatermark, QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing,
-    SearchPage, SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile, StoredGraphNode,
-    StoredGraphRoute, StoredLiteral, StoredSymbol, StoredSymbolDefinition, UnresolvedSiteRow,
-    UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode,
-    WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockWait, MAX_PENDING_ATTEMPTS,
-    RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
+    checked_min_confidence, current_git_head, resolve_base_branch_head_shas, AskFtsCandidate,
+    AskFtsOptions, AskFtsPage, BuildHistoryRow, CallersPage, DeadFilter, DeadPage, FileEdges,
+    FileSymbolsPage, GenerationKindStats, GenerationWriteOpts, KeywordNarrowing, LiteralPage,
+    MissingDeclaredIndexes, MultiFileSymbolsPage, PageSizeConversion, PendingClaim,
+    PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
+    QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage,
+    SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile, StoredGraphNode, StoredGraphRoute,
+    StoredLiteral, StoredRouteSite, StoredRouteSiteScan, StoredSymbol, StoredSymbolDefinition,
+    UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,
+    WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockWait,
+    MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
 };
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{
@@ -64,3 +67,7 @@ pub use extract_cache::{
 };
 pub use index_state::{IndexError, IndexState, RecoveryAction};
 pub use schema::*;
+pub use summary_snapshot::{
+    GenerationSummarySnapshot, SummaryFileInput, SummaryFileMeta, SummaryUnattributedSite,
+    SummaryUnresolvedInput, SUMMARY_SNAPSHOT_FORMAT_VERSION, SUMMARY_UNATTRIBUTED_SITES_PER_KEY,
+};

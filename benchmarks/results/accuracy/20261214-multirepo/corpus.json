@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "description": "Pinned external (non-owner) repository corpus for DevMap blast-radius and regression-suspects accuracy evaluation.",
+  "excluded_owner_repos": [
+    "GitPulse",
+    "DevCouncil",
+    "Manvi",
+    "Portfolio-VBCR"
+  ],
+  "repositories": [
+    {
+      "name": "ripgrep",
+      "repo": "BurntSushi/ripgrep",
+      "url": "https://github.com/BurntSushi/ripgrep.git",
+      "language": "rust",
+      "extensions": [".rs"],
+      "pinned_commit": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+      "lsp_server": "rust-analyzer"
+    },
+    {
+      "name": "zap",
+      "repo": "uber-go/zap",
+      "url": "https://github.com/uber-go/zap.git",
+      "language": "go",
+      "extensions": [".go"],
+      "pinned_commit": "4892335e05f14bce8a98a69a577fcf3844a42623",
+      "lsp_server": "gopls"
+    },
+    {
+      "name": "zod",
+      "repo": "colinhacks/zod",
+      "url": "https://github.com/colinhacks/zod.git",
+      "language": "typescript",
+      "extensions": [".ts", ".tsx"],
+      "pinned_commit": "3202cedf255f9cb1df1b790ae481b8aa04009813",
+      "lsp_server": "typescript-language-server"
+    }
+  ]
+}

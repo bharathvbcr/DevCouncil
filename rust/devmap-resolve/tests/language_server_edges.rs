@@ -33,6 +33,7 @@ fn symbol(file: &str, name: &str, start: usize, end: usize) -> ExtractedSymbol {
         declaration_hash: None,
         return_type: None,
         php_namespace: None,
+        is_test_scoped: false,
     }
 }
 

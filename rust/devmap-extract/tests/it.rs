@@ -217,6 +217,8 @@ mod swift_targets_collect;
 mod swift_trailing_closure_operand;
 #[cfg(feature = "parse")]
 mod test_phase2_hardening;
+#[cfg(feature = "parse")]
+mod test_scope_tagging;
 mod the_bounded_runner_under_hostile_children;
 #[cfg(feature = "parse")]
 mod ts_import_export_fabrication;
