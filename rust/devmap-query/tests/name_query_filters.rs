@@ -235,3 +235,108 @@ fn each_filter_selects_exactly_the_namesakes_that_pass_it() {
         "{refused}"
     );
 }
+
+#[test]
+fn blank_and_whitespace_queries_return_invalid_parameter_errors() {
+    let dir = scratch("blank-query-refusal");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let src = "package main\nfunc alpha() { beta() }\nfunc beta() {}\n";
+    std::fs::write(dir.join("src/a.go"), src).unwrap();
+    let extractions = vec![extract_file("src/a.go", src)];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts {
+                repo_root: Some(dir.to_string_lossy().into_owned()),
+                ..GenerationWriteOpts::default()
+            },
+        )
+        .unwrap();
+    let engine = StoreQueryEngine::new(&store);
+    let narrowing = filter(&["src"], &["go"], &["function"]);
+
+    for blank in ["", "   ", "\t\n "] {
+        // 1. search_filtered (unfiltered and filtered)
+        for maybe_filter in [None, Some(&narrowing)] {
+            let err = engine
+                .search_filtered(
+                    Request {
+                        query: blank.to_string(),
+                        token_budget: 2_000,
+                        min_confidence: 0.0,
+                        max_depth: 1,
+                    },
+                    maybe_filter,
+                )
+                .expect_err("blank search_filtered must return Err(InvalidParameter)");
+            assert!(
+                err.is::<devmap_query::InvalidParameter>(),
+                "expected InvalidParameter for search_filtered({blank:?}), got: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("non-empty"),
+                "error should give an actionable hint: {err}"
+            );
+        }
+
+        // 2. search_semantic_filtered
+        let sem_err = engine
+            .search_semantic_filtered(blank, 2_000, None, &[])
+            .expect_err("blank search_semantic_filtered must return Err(InvalidParameter)");
+        assert!(
+            sem_err.is::<devmap_query::InvalidParameter>(),
+            "expected InvalidParameter for search_semantic_filtered({blank:?}), got: {sem_err:?}"
+        );
+
+        // 3. trace_between (either endpoint blank or whitespace-only)
+        for pair in [(blank, "beta"), ("alpha", blank), (blank, blank)] {
+            let err = engine
+                .trace_between(Request {
+                    query: (pair.0.to_string(), pair.1.to_string()),
+                    token_budget: 2_000,
+                    min_confidence: 0.0,
+                    max_depth: 3,
+                })
+                .expect_err("blank trace_between must return Err(InvalidParameter)");
+            assert!(
+                err.is::<devmap_query::InvalidParameter>(),
+                "expected InvalidParameter for trace_between({pair:?}), got: {err:?}"
+            );
+        }
+
+        // 4. trace_at_rung (forward trace)
+        let fwd_err = engine
+            .trace_at_rung(
+                Request {
+                    query: blank.to_string(),
+                    token_budget: 2_000,
+                    min_confidence: 0.0,
+                    max_depth: 3,
+                },
+                None,
+            )
+            .expect_err("blank trace_at_rung must return Err(InvalidParameter)");
+        assert!(
+            fwd_err.is::<devmap_query::InvalidParameter>(),
+            "expected InvalidParameter for trace_at_rung({blank:?}), got: {fwd_err:?}"
+        );
+
+        // 5. explore / explore_once
+        let exp_err = engine
+            .explore(blank, 5, 4_000, 0.0, 2)
+            .expect_err("blank explore must return Err(InvalidParameter)");
+        assert!(
+            exp_err.is::<devmap_query::InvalidParameter>(),
+            "expected InvalidParameter for explore({blank:?}), got: {exp_err:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

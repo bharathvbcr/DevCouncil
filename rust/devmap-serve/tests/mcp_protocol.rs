@@ -1202,3 +1202,232 @@ fn overlapping_tool_descriptions_explicitly_cross_route() {
     assert!(desc("devmap_trace").contains("devmap_dependencies"));
     assert!(desc("devmap_dependencies").contains("devmap_trace"));
 }
+
+#[tokio::test]
+async fn blank_search_explore_and_trace_return_tool_error_with_recovery_hint() {
+    let store = corpus();
+    let cases = [
+        ("devmap_search", json!({"query": ""})),
+        ("devmap_search", json!({"query": "   \t "})),
+        ("devmap_search", json!({"query": "   ", "semantic": true})),
+        ("devmap_explore", json!({"query": ""})),
+        ("devmap_explore", json!({"query": "  \n "})),
+        ("devmap_trace", json!({"from": ""})),
+        ("devmap_trace", json!({"from": "   "})),
+        ("devmap_trace", json!({"from": "alpha", "to": ""})),
+        ("devmap_trace", json!({"from": "alpha", "to": "   "})),
+    ];
+
+    for (tool, args) in cases {
+        let reply = call(&store, tool, args.clone()).await;
+        assert!(
+            reply.get("error").is_none(),
+            "{tool}({args}) should return in-band tool error, not protocol error: {reply}"
+        );
+        assert_eq!(
+            reply["result"]["isError"],
+            json!(true),
+            "{tool}({args}) must return isError: true: {reply}"
+        );
+        let text = reply["result"]["content"][0]["text"]
+            .as_str()
+            .expect("error text");
+        assert!(
+            !text.trim().is_empty(),
+            "{tool}({args}) error text must not be empty"
+        );
+    }
+}
+
+#[test]
+fn every_optional_property_is_nullable_in_schema_constraints_and_serde_and_required_rejects_null() {
+    let specs = tool_specs();
+    let required_sample = |tool: &str, key: &str, rules: &Value| -> Value {
+        if key == "repo_path" {
+            return json!("/tmp/sample-repo");
+        }
+        if key == "check" && tool == "devmap_diagnostics" {
+            return json!("dead_symbols");
+        }
+        if let Some(allowed) = rules.get("enum").and_then(Value::as_array) {
+            if let Some(first) = allowed.iter().find(|v| !v.is_null()) {
+                return first.clone();
+            }
+        }
+        match rules.get("type").and_then(Value::as_str) {
+            Some("array") => json!(["helper"]),
+            Some("integer") => json!(1),
+            Some("number") => json!(0.5),
+            Some("boolean") => json!(false),
+            _ => json!("helper"),
+        }
+    };
+
+    for spec in &specs {
+        let tool = spec["name"].as_str().expect("tool name");
+        let schema = &spec["inputSchema"];
+        assert_eq!(
+            schema["additionalProperties"],
+            json!(false),
+            "{tool} must preserve additionalProperties: false"
+        );
+        let required: std::collections::HashSet<&str> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let properties = schema["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{tool} missing properties"));
+
+        let mut base = serde_json::Map::new();
+        for (key, rules) in properties {
+            if required.contains(key.as_str()) {
+                base.insert(key.clone(), required_sample(tool, key, rules));
+            }
+        }
+
+        // Verify every required field is non-nullable in schema and rejects null at runtime.
+        for req_key in &required {
+            let rules = &properties[*req_key];
+            let allows_null = match rules.get("type") {
+                Some(Value::String(t)) => t == "null",
+                Some(Value::Array(ts)) => ts.iter().any(|t| t.as_str() == Some("null")),
+                _ => false,
+            };
+            assert!(
+                !allows_null,
+                "{tool}.{req_key} is required and must not declare null in type: {rules}"
+            );
+            let mut with_null = base.clone();
+            with_null.insert((*req_key).to_string(), Value::Null);
+            let err = to_ipc_command(tool, Some(&Value::Object(with_null))).expect_err(&format!(
+                "{tool}.{req_key}=null must be rejected for required field"
+            ));
+            assert!(
+                err.is_tool_input_fault(),
+                "{tool}.{req_key}=null must be a tool input fault: {err:?}"
+            );
+        }
+
+        // Verify every optional field declares nullable support in schema and is accepted by
+        // check_constraints + alias folding + serde deserialization.
+        let mut all_optional_null = base.clone();
+        for (key, rules) in properties {
+            if required.contains(key.as_str()) {
+                continue;
+            }
+            let types = rules
+                .get("type")
+                .and_then(Value::as_array)
+                .unwrap_or_else(|| {
+                    panic!("{tool}.{key} is optional and must declare a union type array: {rules}")
+                });
+            assert!(
+                types.iter().any(|t| t.as_str() == Some("null")),
+                "{tool}.{key} optional type must include \"null\": {rules}"
+            );
+            if let Some(allowed) = rules.get("enum").and_then(Value::as_array) {
+                assert!(
+                    allowed.iter().any(Value::is_null),
+                    "{tool}.{key} optional enum must include null for JSON Schema parity: {rules}"
+                );
+            }
+
+            let mut single_null = base.clone();
+            single_null.insert(key.clone(), Value::Null);
+            to_ipc_command(tool, Some(&Value::Object(single_null))).unwrap_or_else(|err| {
+                panic!("{tool}.{key}=null must pass check_constraints and serde: {err:?}")
+            });
+
+            all_optional_null.insert(key.clone(), Value::Null);
+        }
+
+        to_ipc_command(tool, Some(&Value::Object(all_optional_null))).unwrap_or_else(|err| {
+            panic!("{tool} with all optional fields set to null must deserialize cleanly: {err:?}")
+        });
+    }
+}
+
+#[tokio::test]
+async fn check_constraints_enforces_item_length_bounds_and_exclusive_minimum() {
+    let store = corpus();
+
+    // 1. items.minLength violations
+    for (label, args, needle) in [
+        (
+            "paths empty item",
+            json!({"query": "helper", "paths": [""]}),
+            "paths[0]",
+        ),
+        (
+            "languages empty item",
+            json!({"query": "helper", "languages": [""]}),
+            "languages[0]",
+        ),
+        (
+            "kinds empty item",
+            json!({"query": "helper", "kinds": [""]}),
+            "kinds[0]",
+        ),
+    ] {
+        let reply = call(&store, "devmap_search", args).await;
+        assert_eq!(reply["result"]["isError"], json!(true), "{label}: {reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains(needle) && text.contains("at least 1 characters"),
+            "{label}: expected {needle} minLength error, got: {text}"
+        );
+    }
+
+    // 2. items.maxLength violations
+    let over_lang = "a".repeat(65);
+    let over_path = "a".repeat(4097);
+    for (label, args, needle, limit) in [
+        (
+            "languages item over maxLength",
+            json!({"query": "helper", "languages": [over_lang]}),
+            "languages[0]",
+            "64-byte",
+        ),
+        (
+            "paths item over maxLength",
+            json!({"query": "helper", "paths": [over_path]}),
+            "paths[0]",
+            "4096-byte",
+        ),
+    ] {
+        let reply = call(&store, "devmap_search", args).await;
+        assert_eq!(reply["result"]["isError"], json!(true), "{label}: {reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains(needle) && text.contains(limit),
+            "{label}: expected {needle} {limit} error, got: {text}"
+        );
+    }
+
+    // 3. exclusiveMinimum violations on devmap_clones.min_similarity
+    for bad in [0.0, -0.25] {
+        let reply = call(&store, "devmap_clones", json!({"min_similarity": bad})).await;
+        assert_eq!(
+            reply["result"]["isError"],
+            json!(true),
+            "min_similarity={bad} must fail exclusiveMinimum: {reply}"
+        );
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("min_similarity") && text.contains("greater than 0"),
+            "min_similarity={bad}: expected exclusiveMinimum error, got: {text}"
+        );
+    }
+
+    // Positive value and null are both accepted on min_similarity.
+    for valid in [json!(0.5), Value::Null] {
+        let reply = call(&store, "devmap_clones", json!({"min_similarity": valid})).await;
+        assert_eq!(
+            reply["result"]["isError"],
+            json!(false),
+            "min_similarity={valid} must be accepted: {reply}"
+        );
+    }
+}

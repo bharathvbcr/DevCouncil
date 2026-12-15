@@ -513,8 +513,11 @@ impl<'a> StoreQueryEngine<'a> {
         filter: Option<&crate::scope::NameQueryFilter>,
     ) -> anyhow::Result<Response<SymbolHit>> {
         self.exit(|| {
-            if req.query.trim().is_empty() && filter.is_none() {
-                return Ok(budget_take(Vec::new(), req.token_budget, |_| 0));
+            let trimmed = req.query.trim();
+            if trimmed.is_empty() {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "search requires a non-empty query — pass a symbol name or prefix (e.g. `query: \"parse\"`).".to_string(),
+                }));
             }
             let page = search_page_size(req.token_budget);
             let pool = search_rank_pool_size(req.token_budget);
@@ -532,7 +535,7 @@ impl<'a> StoreQueryEngine<'a> {
             // That trade is about fan-outs. This is a count, one limited select and
             // one row — so the exact answer is affordable here, and an exact answer
             // beats a disclosed approximation whenever it can be had.
-            let snapshot = match self.keyword_page(&req.query, pool, filter)?.into_page() {
+            let snapshot = match self.keyword_page(trimmed, pool, filter)?.into_page() {
                 Ok(page) => page,
                 Err(reason) => {
                     return Ok(unavailable_response(ResolutionAvailability::Unavailable {
@@ -551,7 +554,7 @@ impl<'a> StoreQueryEngine<'a> {
             let scope = snapshot.narrowing.as_ref().map(|narrowing| {
                 scope_report_from_narrowing(narrowing, snapshot.analysis.as_ref())
             });
-            let query = req.query.to_lowercase();
+            let query = trimmed.to_lowercase();
             // Rank, then truncate — R7, and the reason the pool above is wider than
             // the page below. The store cuts its page with `ORDER BY bm25(...)` and
             // this function then re-scores what survived with a different ordering
@@ -614,7 +617,7 @@ impl<'a> StoreQueryEngine<'a> {
                     gap,
                 ));
             }
-            if let Some(gap) = empty_result_gap(total, &req.query) {
+            if let Some(gap) = empty_result_gap(total, trimmed) {
                 response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
                     crate::honesty::HonestyCategory::SearchScope,
                     None,
@@ -622,7 +625,7 @@ impl<'a> StoreQueryEngine<'a> {
                 ));
             }
             if total == 0 {
-                let outside = self.outside_index_reason(filter, &req.query)?;
+                let outside = self.outside_index_reason(filter, trimmed)?;
                 if let Some(note) = outside.note {
                     response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
                         crate::honesty::HonestyCategory::SearchScope,
@@ -1521,7 +1524,14 @@ impl<'a> StoreQueryEngine<'a> {
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
-        self.exit(|| self.traverse(req, false, min_rung, None))
+        self.exit(|| {
+            if req.query.trim().is_empty() {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "trace requires a non-empty `from` symbol or file path (e.g. `from: \"main\"`).".to_string(),
+                }));
+            }
+            self.traverse(req, false, min_rung, None)
+        })
     }
 
     /// Return one deterministic shortest path from `from` to `to`.
@@ -1536,20 +1546,29 @@ impl<'a> StoreQueryEngine<'a> {
         self.exit(|| {
             self.cancel.check()?;
             devmap_store::checked_min_confidence(req.min_confidence)?;
+            let (from, to) = req.query;
+            let from_trimmed = from.trim();
+            let to_trimmed = to.trim();
+            if from_trimmed.is_empty() || to_trimmed.is_empty() {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "scoped trace requires non-empty `from` and `to` endpoints — pass symbol names or file paths (or omit `to` for a forward trace).".to_string(),
+                }));
+            }
             let Some(index) = self.generation_edges()? else {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
                     reason: "no persisted generation is available".to_string(),
                 }));
             };
-            let (from, to) = req.query;
             let repo_root = self.latest_repo_root()?;
-            let from_norm = crate::path_norm::normalize_query_target(&from, repo_root.as_deref());
-            let to_norm = crate::path_norm::normalize_query_target(&to, repo_root.as_deref());
-            let from = from_norm.as_str();
-            let to = to_norm.as_str();
+            let from_norm =
+                crate::path_norm::normalize_query_target(from_trimmed, repo_root.as_deref());
+            let to_norm =
+                crate::path_norm::normalize_query_target(to_trimmed, repo_root.as_deref());
+            let from = from_norm.trim();
+            let to = to_norm.trim();
             if from.is_empty() || to.is_empty() {
-                return Ok(unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: "scoped trace endpoints must not be empty".to_string(),
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "scoped trace requires non-empty `from` and `to` endpoints — pass symbol names or file paths (or omit `to` for a forward trace).".to_string(),
                 }));
             }
             // `trace X X` walked the graph from `X` looking for `X`, never counted
@@ -2690,8 +2709,11 @@ impl<'a> StoreQueryEngine<'a> {
             budget,
             scope: None,
         };
-        if query.trim().is_empty() {
-            return Ok(empty("explore requires a non-empty query".to_string()));
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(anyhow::Error::new(InvalidParameter {
+                message: "explore requires a non-empty query — pass a symbol name or prefix (e.g. `query: \"parse\"`).".to_string(),
+            }));
         }
 
         let page = budget_page_size(budget.definitions);
@@ -4377,6 +4399,12 @@ impl<'a> StoreQueryEngine<'a> {
     ) -> anyhow::Result<Response<SymbolHit>> {
         self.exit(|| {
             self.cancel.check()?;
+            let query = query.trim();
+            if query.is_empty() {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: "search requires a non-empty query — pass a symbol name or prefix (e.g. `query: \"parse\"`).".to_string(),
+                }));
+            }
             let Some((mut snapshot, resolved)) = self.ranking_corpus(scope)? else {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
                     reason: "no persisted generation is available".to_string(),

@@ -2279,3 +2279,169 @@ async fn stacked_worktree_mcp_blast_suspects_use_delta_and_routes_answer_from_la
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn explicit_root_pin_resolves_subdirectories_across_main_and_registered_worktrees_and_isolates_nested_repos(
+) {
+    let base = scratch("pin-subdir-wt");
+    let main = base.join("main");
+    let main_web = main.join("packages").join("web");
+    let main_api = main.join("packages").join("api");
+    let wt = base.join("wt-lane");
+    let wt_sub = wt.join("packages").join("sub");
+    let nested = main.join("nested-repo");
+    let nested_sub = nested.join("src");
+    let forged = base.join("forged-lane");
+    let forged_sub = forged.join("src");
+
+    wire_registered_worktree(&main, "wt-lane", &wt);
+    std::fs::create_dir_all(&main_web).unwrap();
+    std::fs::create_dir_all(&main_api).unwrap();
+    std::fs::create_dir_all(&wt_sub).unwrap();
+    plant_store(&main);
+    plant_store(&wt);
+
+    // Separate nested git repository inside `main` with its own `.git` and store.
+    std::fs::create_dir_all(nested.join(".git")).unwrap();
+    std::fs::create_dir_all(&nested_sub).unwrap();
+    plant_store(&nested);
+
+    // Forged gitlink outside `main` pointing at `main/.git/worktrees/wt-lane`.
+    std::fs::create_dir_all(&forged_sub).unwrap();
+    std::fs::write(
+        forged.join(".git"),
+        format!(
+            "gitdir: {}\n",
+            main.join(".git/worktrees/wt-lane").display()
+        ),
+    )
+    .unwrap();
+    plant_store(&forged);
+
+    let main_canon = main.canonicalize().unwrap();
+    let wt_canon = wt.canonicalize().unwrap();
+
+    // 1. Server pinned with `--root` pointing at a subdirectory of `main`.
+    let subdir_pin_slot = Arc::new(StoreSlot::resolving(
+        None,
+        main_web.clone(),
+        Some(main_web.clone()),
+    ));
+
+    // Omitting `repo_path` resolves `--root` to enclosing worktree root `main`.
+    let no_arg = call(&subdir_pin_slot, "devmap_status", json!({})).await;
+    assert_eq!(
+        no_arg["result"]["isError"],
+        json!(false),
+        "--root subdirectory must resolve enclosing worktree store: {no_arg}"
+    );
+    assert_eq!(
+        Path::new(structured(&no_arg)["repository"]["root"].as_str().unwrap()),
+        main_canon.as_path()
+    );
+    assert_eq!(
+        structured(&no_arg)["repository"]["resolved_from"],
+        json!("root")
+    );
+
+    // Sibling subdirectory `repo_path` under the same repository succeeds.
+    let sibling_arg = call(
+        &subdir_pin_slot,
+        "devmap_status",
+        json!({"repo_path": main_api.display().to_string()}),
+    )
+    .await;
+    assert_eq!(
+        sibling_arg["result"]["isError"],
+        json!(false),
+        "sibling subdirectory repo_path must match --root subdirectory pin: {sibling_arg}"
+    );
+    assert_eq!(
+        Path::new(
+            structured(&sibling_arg)["repository"]["root"]
+                .as_str()
+                .unwrap()
+        ),
+        main_canon.as_path()
+    );
+
+    // Subdirectory inside a registered worktree succeeds for both checkout_for_call and open_for_call.
+    let wt_subdir_call = call(
+        &subdir_pin_slot,
+        "devmap_status",
+        json!({"repo_path": wt_sub.display().to_string()}),
+    )
+    .await;
+    assert_eq!(
+        wt_subdir_call["result"]["isError"],
+        json!(false),
+        "subdirectory of registered worktree must match --root pin: {wt_subdir_call}"
+    );
+    assert_eq!(
+        Path::new(
+            structured(&wt_subdir_call)["repository"]["root"]
+                .as_str()
+                .unwrap()
+        ),
+        wt_canon.as_path()
+    );
+    let (_, open_attr) = subdir_pin_slot
+        .open_for_call(Some(&wt_sub.display().to_string()))
+        .expect("open_for_call must accept subdirectory of registered worktree");
+    assert_eq!(open_attr.root, wt_canon);
+
+    // Nested separate git repo subdirectory stops at inner `.git` and is rejected by outer pin.
+    let nested_call = call(
+        &subdir_pin_slot,
+        "devmap_status",
+        json!({"repo_path": nested_sub.display().to_string()}),
+    )
+    .await;
+    let nested_err = tool_error_text(&nested_call);
+    assert!(
+        nested_err.contains("does not match this server's --root pin"),
+        "nested separate repo subdirectory must remain isolated from outer pin: {nested_err}"
+    );
+
+    // Forged gitlink subdirectory is rejected by pin.
+    let forged_call = call(
+        &subdir_pin_slot,
+        "devmap_status",
+        json!({"repo_path": forged_sub.display().to_string()}),
+    )
+    .await;
+    let forged_err = tool_error_text(&forged_call);
+    assert!(
+        forged_err.contains("does not match this server's --root pin"),
+        "forged gitlink subdirectory must be rejected by --root pin: {forged_err}"
+    );
+
+    // 2. Server pinned at `main` root also accepts subdirectory `repo_path` in main and worktrees.
+    let root_pin_slot = Arc::new(StoreSlot::resolving(None, main.clone(), Some(main.clone())));
+    for (label, path, expected_root) in [
+        ("main subdir", &main_web, &main_canon),
+        ("worktree subdir", &wt_sub, &wt_canon),
+    ] {
+        let resp = call(
+            &root_pin_slot,
+            "devmap_status",
+            json!({"repo_path": path.display().to_string()}),
+        )
+        .await;
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(false),
+            "{label} must be accepted by root-pinned server: {resp}"
+        );
+        assert_eq!(
+            Path::new(structured(&resp)["repository"]["root"].as_str().unwrap()),
+            expected_root.as_path()
+        );
+        let (_, attr) = root_pin_slot
+            .open_for_call(Some(&path.display().to_string()))
+            .unwrap_or_else(|e| panic!("open_for_call failed for {label}: {e}"));
+        assert_eq!(attr.root, *expected_root);
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

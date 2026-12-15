@@ -429,14 +429,17 @@ untracked registry lists, or call through an unpinned server.",
                 ..
             } => {
                 if let Some(root) = explicit_root {
-                    if let Some(effective) = crate::root_resolve::effective_store_for_root(root)? {
+                    let resolved_root = crate::root_resolve::resolve_worktree_root_for_store(root);
+                    if let Some(effective) =
+                        crate::root_resolve::effective_store_for_root(&resolved_root)?
+                    {
                         let store = devmap_extract::safe_fs::resolve_file_alias(&effective)
                             .map_err(|error| format!("unsafe store path: {error}"))?;
                         if store.is_file() {
                             return Ok(store);
                         }
                     }
-                    let expected = devmap_extract::paths::store_path(root);
+                    let expected = devmap_extract::paths::store_path(&resolved_root);
                     return Err(format!(
                         "could not resolve a DevMap store: --root {} has no readable store at {}. \
 Pass repo_path only when it names this same repository, or run `devmap build` there.",
@@ -495,9 +498,10 @@ with an absolute repository path."
                 ..
             } => {
                 if let Some(root) = explicit_root {
-                    if root_matches_store(root) {
+                    let resolved_root = crate::root_resolve::resolve_worktree_root_for_store(root);
+                    if root_matches_store(&resolved_root) {
                         return RepositoryRef {
-                            root: root.clone(),
+                            root: resolved_root,
                             store,
                             resolved_from: "root",
                         };
@@ -558,12 +562,13 @@ with an absolute repository path."
                 // A pin is itself a candidate so status stays honest about what
                 // this process could answer for, even when resolution prefers it.
                 if let Some(root) = explicit_root {
+                    let resolved_root = crate::root_resolve::resolve_worktree_root_for_store(root);
                     if matches!(
-                        crate::root_resolve::effective_store_for_root(root),
+                        crate::root_resolve::effective_store_for_root(&resolved_root),
                         Ok(Some(_))
-                    ) && !candidates.iter().any(|c| c == root)
+                    ) && !candidates.iter().any(|c| c == &resolved_root)
                     {
-                        candidates.push(root.clone());
+                        candidates.push(resolved_root);
                     }
                 }
                 candidates
@@ -953,9 +958,11 @@ with an absolute repository path."
         if let Some(raw) = repo_path {
             let requested_root = crate::root_resolve::validate_repo_path(raw)?;
             if let Some(pin) = self.explicit_root() {
-                let pin_canon = canonicalize_path(&pin);
-                if requested_root != pin_canon
-                    && !devmap_extract::same_registered_repo(&requested_root, &pin_canon)
+                let requested_wt =
+                    crate::root_resolve::resolve_worktree_root_for_store(&requested_root);
+                let pin_wt = crate::root_resolve::resolve_worktree_root_for_store(&pin);
+                if requested_wt != pin_wt
+                    && !devmap_extract::same_registered_repo(&requested_wt, &pin_wt)
                 {
                     return Err(format!(
                         "repo_path {} does not match this server's --root pin {}. \
@@ -1145,9 +1152,11 @@ and select with repo_path.",
         if let Some(raw) = repo_path {
             let requested_root = crate::root_resolve::validate_repo_path(raw)?;
             if let Some(pin) = self.explicit_root() {
-                let pin_canon = canonicalize_path(&pin);
-                if requested_root != pin_canon
-                    && !devmap_extract::same_registered_repo(&requested_root, &pin_canon)
+                let requested_wt =
+                    crate::root_resolve::resolve_worktree_root_for_store(&requested_root);
+                let pin_wt = crate::root_resolve::resolve_worktree_root_for_store(&pin);
+                if requested_wt != pin_wt
+                    && !devmap_extract::same_registered_repo(&requested_wt, &pin_wt)
                 {
                     return Err(format!(
                         "repo_path {} does not match this server's --root pin {}. \
@@ -1877,11 +1886,17 @@ fn fold_one_alias(
     let Some(value) = object.remove(singular) else {
         return Ok(());
     };
+    if value.is_null() {
+        return Ok(());
+    }
     let Value::String(text) = value else {
         return Err(format!("{singular} must be a string"));
     };
     match object.get_mut(plural) {
         None => {
+            object.insert(plural.to_string(), Value::Array(vec![Value::String(text)]));
+        }
+        Some(Value::Null) => {
             object.insert(plural.to_string(), Value::Array(vec![Value::String(text)]));
         }
         Some(Value::Array(items)) => {
@@ -1930,7 +1945,7 @@ scope echoes the filters that were applied, and total counts only matches that p
             json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "maxLength": 4096,
+                    "query": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "Symbol name or prefix to search for."},
                     "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
                     "semantic": {"type": "boolean", "default": false,
@@ -2072,9 +2087,9 @@ callers.",
             json!({
                 "type": "object",
                 "properties": {
-                    "from": {"type": "string", "maxLength": 4096,
+                    "from": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "Origin symbol, file path, or `file::symbol` to disambiguate a common name."},
-                    "to": {"type": "string", "maxLength": 4096,
+                    "to": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "Optional destination symbol, file path, or `file::symbol`; when set, returns paths between the two."},
                     "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
                     "depth": depth_prop(devmap_query::params::DEFAULT_WALK_DEPTH as u32),
@@ -2320,7 +2335,7 @@ or line range.",
             json!({
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "maxLength": 4096,
+                    "query": {"type": "string", "minLength": 1, "maxLength": 4096,
                         "description": "Symbol name or fragment to explore around."},
                     "path": singular_filter_prop(
                         "One repository-relative path prefix. Same as a single entry of paths."),
@@ -2651,7 +2666,57 @@ package:* import targets, and checks high-confidence Imports, Calls, Implements,
         ),
         other => unreachable!("command tag {other} has no schema"),
     };
-    (description, with_repo_scope_args(schema))
+    (
+        description,
+        make_optional_properties_nullable(with_repo_scope_args(schema)),
+    )
+}
+
+/// Declare every optional property (not in `required`) as explicitly nullable
+/// (`type: [<base>, "null"]`, plus `null` in `enum` when present) so strict
+/// client-side JSON Schema validators and server-side serde agree without
+/// hidden `null` stripping. Required properties stay non-nullable.
+fn make_optional_properties_nullable(mut schema: Value) -> Value {
+    let required: std::collections::HashSet<String> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        for (key, prop) in properties.iter_mut() {
+            if required.contains(key) {
+                continue;
+            }
+            let Some(prop_obj) = prop.as_object_mut() else {
+                continue;
+            };
+            if let Some(ty) = prop_obj.get_mut("type") {
+                match ty {
+                    Value::String(base) if base != "null" => {
+                        *ty = json!([base.clone(), "null"]);
+                    }
+                    Value::Array(types)
+                        if !types.iter().any(|entry| entry.as_str() == Some("null")) =>
+                    {
+                        types.push(Value::String("null".to_string()));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(Value::Array(allowed)) = prop_obj.get_mut("enum") {
+                if !allowed.iter().any(Value::is_null) {
+                    allowed.push(Value::Null);
+                }
+            }
+        }
+    }
+    schema
 }
 
 fn repo_scope_arg_schema() -> Value {
@@ -3873,7 +3938,6 @@ fn repo_scope_from_map(object: &Map<String, Value>) -> Result<Option<String>, St
     let as_opt = |key: &str| -> Result<Option<&str>, String> {
         match object.get(key) {
             None => Ok(None),
-            Some(Value::Null) => Ok(None),
             Some(Value::String(text)) => Ok(Some(text.as_str())),
             Some(other) => Err(format!("{key} must be a string, got {}", kind_of(other))),
         }
@@ -3915,6 +3979,36 @@ fn schema_properties(tool: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn schema_allows_null(rules: &Value) -> bool {
+    match rules.get("type") {
+        Some(Value::String(kind)) => kind == "null",
+        Some(Value::Array(kinds)) => kinds.iter().any(|entry| entry.as_str() == Some("null")),
+        _ => false,
+    }
+}
+
+fn check_string_length(key: &str, value: &Value, rules: &Value) -> Result<(), String> {
+    if let Some(text) = value.as_str() {
+        if let Some(minimum) = rules.get("minLength").and_then(Value::as_u64) {
+            if (text.len() as u64) < minimum {
+                return Err(format!(
+                    "{key} must be at least {minimum} characters, got {}",
+                    text.len()
+                ));
+            }
+        }
+        if let Some(maximum) = rules.get("maxLength").and_then(Value::as_u64) {
+            if (text.len() as u64) > maximum {
+                return Err(format!(
+                    "{key} is {} bytes, over the {maximum}-byte limit",
+                    text.len()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Enforce one property's declared constraints against the value supplied.
 ///
 /// Reads the rules out of the published schema rather than restating them, so a
@@ -3922,6 +4016,12 @@ fn schema_properties(tool: &str) -> Vec<String> {
 /// it is enforced. Constraints absent from a property are simply not checked —
 /// this validates what the schema claims, and claims nothing itself.
 fn check_constraints(key: &str, value: &Value, rules: &Value) -> Result<(), String> {
+    if value.is_null() {
+        if schema_allows_null(rules) {
+            return Ok(());
+        }
+        return Err(format!("{key} cannot be null"));
+    }
     if let Some(minimum) = rules.get("minimum").and_then(Value::as_f64) {
         // `as_f64` covers integers too, so one branch serves both declared
         // types. A non-numeric value here is left to serde, whose type error
@@ -3929,6 +4029,15 @@ fn check_constraints(key: &str, value: &Value, rules: &Value) -> Result<(), Stri
         if let Some(actual) = value.as_f64() {
             if actual < minimum {
                 return Err(format!("{key} must be at least {minimum}, got {actual}"));
+            }
+        }
+    }
+    if let Some(exclusive_minimum) = rules.get("exclusiveMinimum").and_then(Value::as_f64) {
+        if let Some(actual) = value.as_f64() {
+            if actual <= exclusive_minimum {
+                return Err(format!(
+                    "{key} must be greater than {exclusive_minimum}, got {actual}"
+                ));
             }
         }
     }
@@ -3962,33 +4071,19 @@ nothing.",
         if let Some(item_rules) = rules.get("items") {
             let case_insensitive = key == "kinds";
             for (index, item) in items.iter().enumerate() {
-                check_item_enum(
-                    &format!("{key}[{index}]"),
-                    item,
-                    item_rules,
-                    case_insensitive,
-                )?;
+                let item_key = format!("{key}[{index}]");
+                if item.is_null() {
+                    if !schema_allows_null(item_rules) {
+                        return Err(format!("{item_key} cannot be null"));
+                    }
+                    continue;
+                }
+                check_string_length(&item_key, item, item_rules)?;
+                check_item_enum(&item_key, item, item_rules, case_insensitive)?;
             }
         }
     }
-    if let Some(text) = value.as_str() {
-        if let Some(minimum) = rules.get("minLength").and_then(Value::as_u64) {
-            if (text.len() as u64) < minimum {
-                return Err(format!(
-                    "{key} must be at least {minimum} characters, got {}",
-                    text.len()
-                ));
-            }
-        }
-        if let Some(maximum) = rules.get("maxLength").and_then(Value::as_u64) {
-            if (text.len() as u64) > maximum {
-                return Err(format!(
-                    "{key} is {} bytes, over the {maximum}-byte limit",
-                    text.len()
-                ));
-            }
-        }
-    }
+    check_string_length(key, value, rules)?;
     check_item_enum(key, value, rules, key == "kind")?;
     Ok(())
 }
@@ -6972,6 +7067,12 @@ mod cache_open_stat_and_poison_tests {
                 .clone()
         };
 
+        let nullable_enum = |labels: &[&str]| -> Value {
+            let mut items: Vec<Value> = labels.iter().map(|l| json!(l)).collect();
+            items.push(Value::Null);
+            Value::Array(items)
+        };
+
         // 1. ask and ask_evidence advertise min_confidence default 1.0, min_rung enum, and singular path/language aliases.
         for tool_name in ["devmap_ask", "devmap_ask_evidence"] {
             let props = &find(tool_name)["inputSchema"]["properties"];
@@ -6982,7 +7083,7 @@ mod cache_open_stat_and_poison_tests {
             );
             assert_eq!(
                 props["min_rung"]["enum"],
-                json!(devmap_query::params::RUNG_LABELS),
+                nullable_enum(devmap_query::params::RUNG_LABELS),
                 "{tool_name} min_rung enum"
             );
             assert!(props["path"].is_object(), "{tool_name} missing path alias");
@@ -6997,7 +7098,7 @@ mod cache_open_stat_and_poison_tests {
             let props = &find(tool_name)["inputSchema"]["properties"];
             assert_eq!(
                 props["kind"]["enum"],
-                json!(devmap_query::params::SYMBOL_KIND_LABELS),
+                nullable_enum(devmap_query::params::SYMBOL_KIND_LABELS),
                 "{tool_name} kind enum"
             );
             assert_eq!(
@@ -7023,7 +7124,7 @@ mod cache_open_stat_and_poison_tests {
             );
             assert_eq!(
                 props["min_rung"]["enum"],
-                json!(devmap_query::params::RUNG_LABELS),
+                nullable_enum(devmap_query::params::RUNG_LABELS),
                 "{tool_name} min_rung enum"
             );
             let desc = props[target_key]["description"]
@@ -8364,7 +8465,11 @@ pub fn entry() -> i32 {
                 .find(|t| t["name"] == name)
                 .unwrap_or_else(|| panic!("missing tool {name}"));
             let prop = &tool["inputSchema"]["properties"]["access_modes"];
-            assert_eq!(prop["type"], "array", "{name} access_modes must be array");
+            assert_eq!(
+                prop["type"],
+                json!(["array", "null"]),
+                "{name} access_modes must be nullable array"
+            );
             assert_eq!(
                 prop["items"]["enum"],
                 json!(["read", "write", "read_write", "unrecorded"]),

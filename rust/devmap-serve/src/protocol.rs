@@ -322,6 +322,44 @@ fn default_cone_depth() -> u32 {
     dc_regress::DEFAULT_CONE_DEPTH
 }
 
+/// Deserialize an optional field where JSON `null` means "use `T::default()`".
+///
+/// Keeps serde in lockstep with the nullable MCP input schemas published by
+/// `describe` without hidden `null`-stripping in the MCP transport.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+macro_rules! null_as_custom_default {
+    ($fn_name:ident, $ty:ty, $default_fn:ident) => {
+        fn $fn_name<'de, D>(deserializer: D) -> Result<$ty, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            Ok(Option::<$ty>::deserialize(deserializer)?.unwrap_or_else($default_fn))
+        }
+    };
+}
+
+null_as_custom_default!(null_as_true, bool, default_true);
+null_as_custom_default!(null_as_workspace_rows, u32, default_workspace_rows);
+null_as_custom_default!(null_as_budget, u32, default_budget);
+null_as_custom_default!(null_as_depth, usize, default_depth);
+null_as_custom_default!(null_as_cone_depth, u32, default_cone_depth);
+null_as_custom_default!(
+    null_as_semantic_conflicts_limit,
+    usize,
+    default_semantic_conflicts_limit
+);
+null_as_custom_default!(null_as_preview_confidence, f32, default_preview_confidence);
+null_as_custom_default!(null_as_explore_limit, usize, default_explore_limit);
+null_as_custom_default!(null_as_cypher_limit, usize, default_cypher_limit);
+null_as_custom_default!(null_as_explore_budget, u32, default_explore_budget);
+
 /// The graph both git-joined commands read, rooted at the indexed checkout.
 ///
 /// `dispatch` receives a `&Store` and no root, so the generation's own
@@ -557,29 +595,29 @@ pub enum IpcCommand {
     Status {
         /// Omit per-bucket `paths` arrays in `coverage_gaps`, keeping only
         /// counts (`total`, `shown: 0`, `truncated`).
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         summary: bool,
     },
     Search {
         query: String,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
         /// Rank by name similarity instead of FTS5 prefix matching.
         /// `serde(default)` is false, so a client that predates this field
         /// gets exactly the search it always got.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         semantic: bool,
         /// Repository-relative path prefixes the ranking is restricted to.
         /// Applied before the page is cut, for keyword and semantic search.
         /// An older daemon ignores this field; see `scope_of`.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         paths: Vec<String>,
         /// Languages the ranking is restricted to, as the extractor labels them.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         languages: Vec<String>,
         /// Symbol kinds, matched ignoring case and echoed canonically.
         /// One unknown entry refuses the call.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         kinds: Vec<String>,
     },
     /// Plain-language find: name+docstring TF-IDF seeds, re-ranked by
@@ -587,7 +625,7 @@ pub enum IpcCommand {
     /// `semantic: true`, which ranks names only.
     Ask {
         query: String,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
         /// Minimum call-edge confidence. Defaults to the deterministic rung
         /// (`ASK_DEFAULT_MIN_CONFIDENCE`) when neither `min_confidence` nor
@@ -598,10 +636,10 @@ pub enum IpcCommand {
         #[serde(default)]
         min_rung: Option<String>,
         /// Path prefixes to rank within; see `scope_of`.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         paths: Vec<String>,
         /// Languages to rank within; see `scope_of`.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         languages: Vec<String>,
     },
     /// [`Self::Ask`], answered as an evidence pack: the same hits grouped by
@@ -609,22 +647,22 @@ pub enum IpcCommand {
     /// folded into the hit that shows it.
     AskEvidence {
         query: String,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
         #[serde(default)]
         min_confidence: Option<f32>,
         #[serde(default)]
         min_rung: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         paths: Vec<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         languages: Vec<String>,
     },
     Deps {
         target: String,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         min_confidence: f32,
         /// A named floor on the resolution ladder — `deterministic`, `high` or
         /// `speculative`. Absent means no floor, which is the behaviour every
@@ -643,11 +681,11 @@ pub enum IpcCommand {
     },
     Impact {
         target: String,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
-        #[serde(default = "default_depth")]
+        #[serde(default = "default_depth", deserialize_with = "null_as_depth")]
         depth: usize,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         min_confidence: f32,
         /// See `Deps::min_rung`. `impact` and `trace` took no threshold at all
         /// before this, so the two queries a refactor actually runs were the
@@ -665,18 +703,18 @@ pub enum IpcCommand {
         /// with `min_rung` or `access_modes`: the band walk takes a confidence
         /// floor and neither filter, so honouring one would narrow half the
         /// answer.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         layers: bool,
     },
     Trace {
         from: String,
         #[serde(default)]
         to: Option<String>,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
-        #[serde(default = "default_depth")]
+        #[serde(default = "default_depth", deserialize_with = "null_as_depth")]
         depth: usize,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         min_confidence: f32,
         /// See `Deps::min_rung`.
         #[serde(default)]
@@ -692,11 +730,11 @@ pub enum IpcCommand {
     /// engine, so an over-long list is refused rather than quietly trimmed.
     Neighbors {
         targets: Vec<String>,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
-        #[serde(default = "default_depth")]
+        #[serde(default = "default_depth", deserialize_with = "null_as_depth")]
         depth: usize,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         min_confidence: f32,
         /// The rung floor, which this composition accepts because `impact` and
         /// `deps` — the two queries it is — each accept one. Absent means no
@@ -709,21 +747,21 @@ pub enum IpcCommand {
         access_modes: Option<Vec<String>>,
     },
     Dead {
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         paths: Vec<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         languages: Vec<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         kinds: Vec<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         min_confidence: f32,
     },
     /// Definitions in one file as signature plus span — never the body.
     Skeleton {
         file: String,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
     },
     /// Definitions matching a query, with source, both call-graph directions
@@ -734,24 +772,30 @@ pub enum IpcCommand {
     /// composition is the cost, so the composition moved into the kernel.
     Explore {
         query: String,
-        #[serde(default = "default_explore_limit")]
+        #[serde(
+            default = "default_explore_limit",
+            deserialize_with = "null_as_explore_limit"
+        )]
         limit: usize,
-        #[serde(default = "default_explore_budget")]
+        #[serde(
+            default = "default_explore_budget",
+            deserialize_with = "null_as_explore_budget"
+        )]
         budget: u32,
-        #[serde(default = "default_depth")]
+        #[serde(default = "default_depth", deserialize_with = "null_as_depth")]
         depth: usize,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         min_confidence: f32,
         #[serde(default)]
         min_rung: Option<String>,
         /// Path prefixes, applied to the definition search before it is cut.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         paths: Vec<String>,
         /// Languages, as the extractor labels them.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         languages: Vec<String>,
         /// Symbol kinds. One unknown entry refuses the call.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         kinds: Vec<String>,
     },
     /// Where a string value is written, exact or by prefix.
@@ -761,9 +805,9 @@ pub enum IpcCommand {
     /// the file, line and enclosing symbol.
     Literals {
         query: String,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         exact: bool,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
     },
     /// Markdown references to code that no longer exists or has moved.
@@ -773,15 +817,15 @@ pub enum IpcCommand {
     /// Answered from the store and the working tree; see
     /// `devmap_query::doc_drift`.
     DocDrift {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         paths: Vec<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         exclude: Vec<String>,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
         /// Leave out the default exclusions (`docs/archive`) unless a path
         /// names something inside one. False scans everything.
-        #[serde(default = "default_true")]
+        #[serde(default = "default_true", deserialize_with = "null_as_true")]
         default_excludes: bool,
     },
     /// Subsystem cycle detection, boundary rule enforcement, and generation
@@ -797,11 +841,11 @@ pub enum IpcCommand {
     /// Test files reachable through the inbound blast radius of some targets.
     Affected {
         targets: Vec<String>,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
-        #[serde(default = "default_depth")]
+        #[serde(default = "default_depth", deserialize_with = "null_as_depth")]
         depth: usize,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         min_confidence: f32,
         #[serde(default)]
         min_rung: Option<String>,
@@ -813,7 +857,10 @@ pub enum IpcCommand {
     Suspects {
         symptom: String,
         since: String,
-        #[serde(default = "default_cone_depth")]
+        #[serde(
+            default = "default_cone_depth",
+            deserialize_with = "null_as_cone_depth"
+        )]
         depth: u32,
     },
     /// What a change affects: the symbols, files, modules and tests
@@ -829,7 +876,10 @@ pub enum IpcCommand {
         since: Option<String>,
         #[serde(default)]
         at: Option<String>,
-        #[serde(default = "default_cone_depth")]
+        #[serde(
+            default = "default_cone_depth",
+            deserialize_with = "null_as_cone_depth"
+        )]
         depth: u32,
     },
     /// HTTP routes, their handlers, their middleware, and the clients that
@@ -842,7 +892,7 @@ pub enum IpcCommand {
         /// `shape-check` and `api-impact` use.
         #[serde(default)]
         filter: Option<String>,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
     },
     /// What changing one route reaches: callers, shape mismatches, middleware
@@ -855,20 +905,26 @@ pub enum IpcCommand {
     /// refused, never widened.
     Cypher {
         query: String,
-        #[serde(default = "default_cypher_limit")]
+        #[serde(
+            default = "default_cypher_limit",
+            deserialize_with = "null_as_cypher_limit"
+        )]
         limit: usize,
     },
     /// Search every repository the calling repository's own workspace
     /// registry declares. See [`crate::workspace_tools`] for what bounds it.
     WorkspaceSearch {
         query: String,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
     },
     /// Cross-repository link candidates over the calling repository's own
     /// workspace registry.
     WorkspaceLinks {
-        #[serde(default = "default_workspace_rows")]
+        #[serde(
+            default = "default_workspace_rows",
+            deserialize_with = "null_as_workspace_rows"
+        )]
         limit: u32,
     },
     /// Cross-repository uses of one symbol over the calling repository's own
@@ -879,7 +935,10 @@ pub enum IpcCommand {
         /// repository is searched for definitions when absent.
         #[serde(default)]
         source_repo: Option<String>,
-        #[serde(default = "default_workspace_rows")]
+        #[serde(
+            default = "default_workspace_rows",
+            deserialize_with = "null_as_workspace_rows"
+        )]
         limit: u32,
     },
     /// Cross-repository exact and structural clone grouping over the calling
@@ -888,11 +947,14 @@ pub enum IpcCommand {
         /// `exact`, `structural`, or absent for both.
         #[serde(default)]
         kind: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         min_nodes: u32,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         cross_repo_only: bool,
-        #[serde(default = "default_workspace_rows")]
+        #[serde(
+            default = "default_workspace_rows",
+            deserialize_with = "null_as_workspace_rows"
+        )]
         limit: u32,
     },
     /// Cross-repository exported dead-symbol analysis over the calling
@@ -900,7 +962,10 @@ pub enum IpcCommand {
     WorkspaceDead {
         #[serde(default)]
         source_repo: Option<String>,
-        #[serde(default = "default_workspace_rows")]
+        #[serde(
+            default = "default_workspace_rows",
+            deserialize_with = "null_as_workspace_rows"
+        )]
         limit: u32,
     },
     Preview {
@@ -911,28 +976,31 @@ pub enum IpcCommand {
         /// `MAX_SOURCE_BYTES` ceiling — a buffer too large to preview is
         /// refused at the frame, before anything tries to parse it.
         content: String,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
-        #[serde(default = "default_preview_confidence")]
+        #[serde(
+            default = "default_preview_confidence",
+            deserialize_with = "null_as_preview_confidence"
+        )]
         min_confidence: f32,
     },
     Clones {
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
         /// `exact`, `structural`, `near`, or absent for all. Rejected rather
         /// than silently ignored when it is anything else, so a typo cannot
         /// come back as a full report the caller reads as filtered.
         #[serde(default)]
         kind: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         min_nodes: u32,
         /// A repository-relative file or directory: only the groups holding a
         /// symbol from it. Absent for every group.
         #[serde(default)]
         path: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         include_tests: bool,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         cross_file_only: bool,
         #[serde(default)]
         min_similarity: Option<f32>,
@@ -949,9 +1017,9 @@ pub enum IpcCommand {
         scope: String,
         #[serde(default)]
         space_id: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         crypto_preview: bool,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         pull_on_attach: bool,
     },
     /// Architectural layers, subsystem boundaries, entry points, and
@@ -964,12 +1032,12 @@ pub enum IpcCommand {
         layer: Option<String>,
         #[serde(default)]
         depth: Option<u32>,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
     },
     /// Oversized symbols and god files measured from persisted `payload_nodes`.
     Bloat {
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
         /// Optional override for minimum AST `body_nodes` count (>= 1).
         #[serde(default)]
@@ -983,7 +1051,7 @@ pub enum IpcCommand {
     },
     /// Hardened graph intelligence: god nodes, circular imports, and churn hotspots.
     Intel {
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
         /// `god_nodes`, `circular_imports`, `hotspots`, or absent for all three.
         #[serde(default)]
@@ -999,13 +1067,13 @@ pub enum IpcCommand {
         /// Which diagnostic check to run: `dead_symbols`, `clones`, or
         /// `graph_health`.
         check: String,
-        #[serde(default = "default_budget")]
+        #[serde(default = "default_budget", deserialize_with = "null_as_budget")]
         budget: u32,
         /// Clone-only filter: `exact`, `structural`, or absent for both.
         #[serde(default)]
         kind: Option<String>,
         /// Clone-only filter: ignore groups smaller than this AST node count.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         min_nodes: u32,
         /// Clone-only filter: repository-relative file or directory.
         #[serde(default)]
@@ -1018,7 +1086,10 @@ pub enum IpcCommand {
         target_b: String,
         #[serde(default)]
         base_ref: Option<String>,
-        #[serde(default = "default_semantic_conflicts_limit")]
+        #[serde(
+            default = "default_semantic_conflicts_limit",
+            deserialize_with = "null_as_semantic_conflicts_limit"
+        )]
         limit: usize,
     },
 }
@@ -1425,7 +1496,15 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             return Ok(());
         }
-        IpcCommand::Search { query, budget, .. } => (query.as_str(), *budget, 1, None),
+        IpcCommand::Search { query, budget, .. } => {
+            if query.trim().is_empty() {
+                return Err(
+                    "search requires a non-empty query — pass a symbol name or prefix (e.g. `query: \"parse\"`)."
+                        .to_string(),
+                );
+            }
+            (query.as_str(), *budget, 1, None)
+        }
         IpcCommand::Ask {
             query,
             budget,
@@ -1459,11 +1538,22 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             min_confidence,
             ..
         } => {
-            if to
-                .as_ref()
-                .is_some_and(|value| value.len() > MAX_QUERY_BYTES)
-            {
-                return Err(format!("trace destination exceeds {MAX_QUERY_BYTES} bytes"));
+            if from.trim().is_empty() {
+                return Err(
+                    "trace requires a non-empty `from` symbol or file path (e.g. `from: \"main\"`)."
+                        .to_string(),
+                );
+            }
+            if let Some(value) = to.as_deref() {
+                if value.trim().is_empty() {
+                    return Err(
+                        "trace `to` destination must not be blank — omit `to` for a forward trace or pass a target symbol/file path."
+                            .to_string(),
+                    );
+                }
+                if value.len() > MAX_QUERY_BYTES {
+                    return Err(format!("trace destination exceeds {MAX_QUERY_BYTES} bytes"));
+                }
             }
             (from.as_str(), *budget, *depth, Some(*min_confidence))
         }
@@ -1509,6 +1599,12 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             min_confidence,
             ..
         } => {
+            if query.trim().is_empty() {
+                return Err(
+                    "explore requires a non-empty query — pass a symbol name or prefix (e.g. `query: \"parse\"`)."
+                        .to_string(),
+                );
+            }
             // Refused, not clamped: a caller that asked for 500 definitions and
             // silently received 100 cannot tell a capped list from the whole
             // match set, which is the one thing every count here exists to
