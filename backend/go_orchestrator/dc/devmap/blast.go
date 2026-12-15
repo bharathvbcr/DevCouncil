@@ -85,11 +85,15 @@ type BlastTest struct {
 type BlastUnattributed struct {
 	Path string
 	// Reason is the producer's kind: outside_every_symbol, file_not_indexed,
-	// no_post_image_lines, basis_mismatch, beyond_end_of_file or
+	// no_post_image_lines, file_renamed, basis_mismatch, beyond_end_of_file or
 	// content_unavailable. Unknown kinds are kept, not rejected.
 	Reason string
 	// NearestSymbol is set only for outside_every_symbol.
 	NearestSymbol string
+	// Status is set only for no_post_image_lines (e.g. "deleted" or "binary").
+	Status string
+	// From is set only for file_renamed: the pre-image path before the rename.
+	From string
 }
 
 // BlastUnavailable is one declared limit on the answer.
@@ -141,6 +145,8 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 			Reason *struct {
 				Kind          string `json:"kind"`
 				NearestSymbol string `json:"nearest_symbol"`
+				Status        string `json:"status"`
+				From          string `json:"from"`
 			} `json:"reason"`
 		} `json:"unattributed"`
 		Unavailable *[]json.RawMessage `json:"unavailable"`
@@ -193,7 +199,18 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		if u.Reason == nil || u.Reason.Kind == "" {
 			return nil, fmt.Errorf("devmap blast unattributed[%d] (%s) has no reason kind", i, u.Path)
 		}
-		b.Unattributed = append(b.Unattributed, BlastUnattributed{Path: u.Path, Reason: u.Reason.Kind, NearestSymbol: u.Reason.NearestSymbol})
+		if u.Reason.From != "" {
+			if err := checkRepoPath(u.Reason.From); err != nil {
+				return nil, fmt.Errorf("devmap blast unattributed[%d] from: %w", i, err)
+			}
+		}
+		b.Unattributed = append(b.Unattributed, BlastUnattributed{
+			Path:          u.Path,
+			Reason:        u.Reason.Kind,
+			NearestSymbol: u.Reason.NearestSymbol,
+			Status:        u.Reason.Status,
+			From:          u.Reason.From,
+		})
 	}
 	for i, entry := range *w.Unavailable {
 		var u struct {
