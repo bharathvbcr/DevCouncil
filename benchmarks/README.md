@@ -1,5 +1,7 @@
 # DevCouncil Effectiveness Benchmark
 
+> **Deprecated (`benchmarks/run_bench.py`):** The legacy Python effectiveness harness (`benchmarks/run_bench.py`, `tasks.py`, `analyze.py`, `calibration_dashboard.py`) targets the retired Python `dev` CLI on 11 single-file toy functions and is **deprecated**. For live, controlled verification-gate lift measurements using `dcverify`, use Manvi's `manvibench` ablation workflow (`manvibench --end-of-turn-check --dcverify-gate`) against the multi-language regression corpus (`Manvi/bench/tasks_verify_gate/`), documented in `Manvi/docs/research/verification-gate-lift.md`. Historical results under `benchmarks/results/` are retained solely as provenance for the plots below.
+
 A reproducible benchmark that measures whether DevCouncil's gated loop actually
 improves AI-generated code — and whether its **verdict can be trusted** — versus
 running the same coding agent alone.
