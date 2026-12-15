@@ -1152,10 +1152,22 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // v118 adds PHP namespace facts (`php_uses`, `php_namespace_scopes`,
     // `ExtractedSymbol::php_namespace`) for the namespace index (unbumped on
     // its branch).
-    // v119 extends `BodySignature` with AST complexity metrics (`line_span`,
+    // v119 adds tree-sitter call extraction for Terraform, Protobuf and
+    // PowerShell (stamped 110 on its branch).
+    // v120 adds structure-preserving clone hashing, shingle sketches and
+    // sub-function `clone_blocks` (stamped 110 on its branch).
+    // v121 adds Rust/Go/TS/Python `Field` symbols and private module-level
+    // `Variable` bindings (stamped 110 on its branch).
+    // v122 adds durable cross-language seam facts (`process_invocations`,
+    // `go_binary_hints`, `embedded_assets`, `http_client_calls`; stamped 119
+    // on its branch).
+    // v123 extends manifest-based `ModulePrivateScope` wiring annotations to
+    // Python (`pyproject.toml`), C/C++ (`CMakeLists.txt`), and C# (`.csproj`;
+    // stamped 119 on its branch).
+    // v124 extends `BodySignature` with AST complexity metrics (`line_span`,
     // `param_arity`, `branch_count`, `max_nesting`).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "119",
+        EXTRACTION_SCHEMA_VERSION, "124",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

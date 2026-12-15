@@ -13,13 +13,19 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
-/// v35's four AST complexity metric columns on `payload_nodes`.
+/// v40's four AST complexity metric columns on `payload_nodes`.
 #[allow(dead_code)]
-pub const REDUCE_V35_TO_V34: &str = "\
+pub const REDUCE_V40_TO_V39: &str = "\
 ALTER TABLE payload_nodes DROP COLUMN line_span;
 ALTER TABLE payload_nodes DROP COLUMN param_arity;
 ALTER TABLE payload_nodes DROP COLUMN branch_count;
 ALTER TABLE payload_nodes DROP COLUMN max_nesting;";
+
+/// v39's three generation-scoped package boundary tables.
+#[allow(dead_code)]
+pub const REDUCE_V39_TO_V38: &str = "DROP TABLE IF EXISTS generation_package_deps;
+DROP TABLE IF EXISTS generation_package_members;
+DROP TABLE IF EXISTS generation_packages;";
 
 /// v34's `payload_routes` table.
 #[allow(dead_code)]

@@ -1,108 +1,154 @@
-//! Structural bloat and complexity diagnostics over symbol AST metrics.
+//! Store-backed bloat diagnostics: oversized symbols and god files.
 //!
-//! Pure function of [`SymbolMetricsRow`] slices handed in by the store or
-//! stacked worktree overlay. Ranks five independent bloat surfaces with
-//! deterministic tie-breakers:
+//! Operates purely on symbol spans, `body_nodes` counts, kinds, and export
+//! flags already persisted in `payload_nodes` (schema v30) — no re-indexing or
+//! schema migration is required.
 //!
-//! 1. Oversized symbols (`line_span >= min_symbol_lines` or `body_nodes >= min_symbol_nodes`)
-//! 2. God files (`symbol_count >= min_file_symbols` or `total_line_span >= min_file_lines`)
-//! 3. High-arity callables (`param_arity >= min_arity`)
-//! 4. High-complexity bodies (`branch_count >= min_branches`)
-//! 5. Deeply nested bodies (`max_nesting >= min_nesting`)
-//!
-//! Carries `measured_symbols` and `unmeasured_symbols` explicitly so a store
-//! that has not yet been re-extracted under schema v31 / extract-v110 never
-//! reports "clean" for rows that were never measured.
+//! Every report carries explicit denominators (`measured_symbols`,
+//! `unmeasured_symbols`, `total_files`, `unmeasured_files`) so a tree whose
+//! symbols carry `NULL` `body_nodes` (regex fallback, unparsed files, or kinds
+//! without body signatures) never reads as clean.
 
 use std::collections::BTreeMap;
 
-use devmap_extract::model::SymbolKind;
+use devmap_extract::model::{Extraction, SymbolKind};
 use serde::{Deserialize, Serialize};
 
-use crate::clones::path_is_under;
+/// Default AST `body_nodes` threshold for flagging an oversized symbol.
+pub const DEFAULT_MIN_BODY_NODES: u32 = 150;
 
-/// Default line-span threshold for flagging an oversized symbol.
-pub const DEFAULT_MIN_SYMBOL_LINES: u32 = 80;
-/// Default AST node-count threshold for flagging an oversized symbol.
-pub const DEFAULT_MIN_SYMBOL_NODES: u32 = 400;
-/// Default parameter-arity threshold for flagging a high-arity function/method.
-pub const DEFAULT_MIN_ARITY: u32 = 6;
-/// Default branch-count threshold for flagging a high-complexity body.
-pub const DEFAULT_MIN_BRANCHES: u32 = 10;
-/// Default maximum nesting-depth threshold for flagging a deeply nested body.
-pub const DEFAULT_MIN_NESTING: u32 = 4;
-/// Default symbol-count threshold for flagging a god file.
-pub const DEFAULT_MIN_FILE_SYMBOLS: u32 = 30;
-/// Default cumulative symbol line-span threshold for flagging a god file.
-pub const DEFAULT_MIN_FILE_LINES: u32 = 500;
+/// Default byte-span threshold for flagging an oversized symbol (4 KiB).
+pub const DEFAULT_MIN_SYMBOL_BYTES: usize = 4_096;
 
-/// One persisted symbol row with its optional AST size and complexity metrics.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SymbolMetricsRow {
+/// Default total symbol count threshold for flagging a god file.
+pub const DEFAULT_MIN_FILE_SYMBOLS: usize = 30;
+
+/// Default exported symbol count threshold for flagging a god file.
+pub const DEFAULT_MIN_EXPORTED_SYMBOLS: usize = 15;
+
+/// Default cumulative `body_nodes` threshold for flagging a god file.
+pub const DEFAULT_MIN_FILE_BODY_NODES: u64 = 1_500;
+
+/// Default cumulative symbol byte-span threshold for flagging a god file (32 KiB).
+pub const DEFAULT_MIN_FILE_BYTES: usize = 32_768;
+
+/// Default parameter count threshold for flagging a high-arity callable.
+pub const DEFAULT_MIN_PARAM_ARITY: u32 = 6;
+
+/// Default control-flow branch count threshold for flagging a complex body.
+pub const DEFAULT_MIN_BRANCH_COUNT: u32 = 15;
+
+/// Default control-flow nesting depth threshold for flagging deep nesting.
+pub const DEFAULT_MIN_MAX_NESTING: u32 = 5;
+
+/// One symbol's persisted size, AST complexity, and export metadata.
+///
+/// Owned rather than borrowed so both live `Extraction` slices and SQLite
+/// `payload_nodes` rows produce the exact same input shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolSizeRecord {
     pub file_path: String,
     pub symbol_name: String,
     pub qualified_name: String,
     pub kind: SymbolKind,
     pub span_start: usize,
     pub span_end: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_exported: bool,
     pub body_nodes: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_span: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub param_arity: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_count: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_nesting: Option<u32>,
 }
 
-/// Configurable thresholds for bloat and complexity diagnostics.
+impl SymbolSizeRecord {
+    /// Byte length of this symbol's span.
+    pub fn byte_span(&self) -> usize {
+        self.span_end.saturating_sub(self.span_start)
+    }
+}
+
+/// Lift symbol size records out of extractions, matching the exact fields
+/// persisted in `payload_nodes`.
+pub fn symbol_sizes_from_extractions(extractions: &[Extraction]) -> Vec<SymbolSizeRecord> {
+    let mut records = Vec::new();
+    for extraction in extractions {
+        for symbol in &extraction.symbols {
+            records.push(SymbolSizeRecord {
+                file_path: extraction.file_path.clone(),
+                symbol_name: symbol.name.clone(),
+                qualified_name: symbol.qualified_name.clone(),
+                kind: symbol.kind,
+                span_start: symbol.span.start_byte,
+                span_end: symbol.span.end_byte,
+                is_exported: symbol.is_exported,
+                body_nodes: symbol.body_signature.map(|sig| sig.nodes),
+                line_span: symbol.body_signature.and_then(|sig| sig.line_span),
+                param_arity: symbol.body_signature.and_then(|sig| sig.param_arity),
+                branch_count: symbol.body_signature.and_then(|sig| sig.branch_count),
+                max_nesting: symbol.body_signature.and_then(|sig| sig.max_nesting),
+            });
+        }
+    }
+    records
+}
+
+/// Configurable thresholds for bloat detection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BloatThresholds {
-    pub min_symbol_lines: u32,
-    pub min_symbol_nodes: u32,
-    pub min_arity: u32,
-    pub min_branches: u32,
-    pub min_nesting: u32,
-    pub min_file_symbols: u32,
-    pub min_file_lines: u32,
+    pub min_body_nodes: u32,
+    pub min_symbol_bytes: usize,
+    pub min_file_symbols: usize,
+    pub min_exported_symbols: usize,
+    pub min_file_body_nodes: u64,
+    pub min_file_bytes: usize,
+    #[serde(default = "default_min_param_arity")]
+    pub min_param_arity: u32,
+    #[serde(default = "default_min_branch_count")]
+    pub min_branch_count: u32,
+    #[serde(default = "default_min_max_nesting")]
+    pub min_max_nesting: u32,
+}
+
+fn default_min_param_arity() -> u32 {
+    DEFAULT_MIN_PARAM_ARITY
+}
+
+fn default_min_branch_count() -> u32 {
+    DEFAULT_MIN_BRANCH_COUNT
+}
+
+fn default_min_max_nesting() -> u32 {
+    DEFAULT_MIN_MAX_NESTING
 }
 
 impl Default for BloatThresholds {
     fn default() -> Self {
         Self {
-            min_symbol_lines: DEFAULT_MIN_SYMBOL_LINES,
-            min_symbol_nodes: DEFAULT_MIN_SYMBOL_NODES,
-            min_arity: DEFAULT_MIN_ARITY,
-            min_branches: DEFAULT_MIN_BRANCHES,
-            min_nesting: DEFAULT_MIN_NESTING,
+            min_body_nodes: DEFAULT_MIN_BODY_NODES,
+            min_symbol_bytes: DEFAULT_MIN_SYMBOL_BYTES,
             min_file_symbols: DEFAULT_MIN_FILE_SYMBOLS,
-            min_file_lines: DEFAULT_MIN_FILE_LINES,
+            min_exported_symbols: DEFAULT_MIN_EXPORTED_SYMBOLS,
+            min_file_body_nodes: DEFAULT_MIN_FILE_BODY_NODES,
+            min_file_bytes: DEFAULT_MIN_FILE_BYTES,
+            min_param_arity: DEFAULT_MIN_PARAM_ARITY,
+            min_branch_count: DEFAULT_MIN_BRANCH_COUNT,
+            min_max_nesting: DEFAULT_MIN_MAX_NESTING,
         }
     }
 }
 
-/// Which diagnostic threshold(s) a symbol finding tripped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BloatCategory {
-    OversizedSymbol,
-    GodFile,
-    HighArity,
-    HighComplexity,
-    DeepNesting,
-}
-
-/// One symbol flagged by a size, arity, complexity, or nesting threshold.
+/// A symbol flagged as oversized by `body_nodes` and/or byte span.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SymbolBloatFinding {
+pub struct OversizedSymbol {
     pub file_path: String,
     pub symbol_name: String,
     pub qualified_name: String,
     pub kind: SymbolKind,
     pub span_start: usize,
     pub span_end: usize,
+    pub byte_span: usize,
+    pub is_exported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_nodes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,234 +159,352 @@ pub struct SymbolBloatFinding {
     pub branch_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_nesting: Option<u32>,
-    pub reasons: Vec<BloatCategory>,
+    pub reasons: Vec<String>,
 }
 
-/// One file flagged as a god file by symbol density or cumulative body size.
+/// A callable flagged for having too many declared parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GodFileFinding {
+pub struct HighAritySymbol {
     pub file_path: String,
-    pub symbol_count: u32,
-    pub measured_symbols: u32,
-    pub total_body_nodes: u32,
-    pub total_line_span: u32,
-    pub max_symbol_lines: u32,
-    pub max_branch_count: u32,
-    pub max_nesting: u32,
+    pub symbol_name: String,
+    pub qualified_name: String,
+    pub kind: SymbolKind,
+    pub span_start: usize,
+    pub span_end: usize,
+    pub is_exported: bool,
+    pub param_arity: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_span: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_nodes: Option<u32>,
 }
 
-/// Complete ranked bloat and complexity summary over a generation.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BloatSummary {
-    pub oversized_symbols: Vec<SymbolBloatFinding>,
-    pub god_files: Vec<GodFileFinding>,
-    pub high_arity: Vec<SymbolBloatFinding>,
-    pub high_complexity: Vec<SymbolBloatFinding>,
-    pub deep_nesting: Vec<SymbolBloatFinding>,
+/// A symbol flagged for high control-flow branch count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComplexSymbol {
+    pub file_path: String,
+    pub symbol_name: String,
+    pub qualified_name: String,
+    pub kind: SymbolKind,
+    pub span_start: usize,
+    pub span_end: usize,
+    pub is_exported: bool,
+    pub branch_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_nesting: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_span: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_nodes: Option<u32>,
+}
+
+/// A symbol flagged for excessive control-flow nesting depth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeepNestingSymbol {
+    pub file_path: String,
+    pub symbol_name: String,
+    pub qualified_name: String,
+    pub kind: SymbolKind,
+    pub span_start: usize,
+    pub span_end: usize,
+    pub is_exported: bool,
+    pub max_nesting: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_span: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_nodes: Option<u32>,
+}
+
+/// A file flagged as a god file by symbol count, exported count, or cumulative
+/// body size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GodFile {
+    pub file_path: String,
+    pub symbol_count: usize,
+    pub exported_symbol_count: usize,
     pub measured_symbols: usize,
     pub unmeasured_symbols: usize,
+    pub total_body_nodes: u64,
+    pub total_symbol_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_symbol_body_nodes: Option<u32>,
+    pub max_symbol_bytes: usize,
+    pub reasons: Vec<String>,
+}
+
+/// Full deterministic bloat analysis result with explicit measurement
+/// denominators.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BloatSummary {
+    pub oversized_symbols: Vec<OversizedSymbol>,
+    pub god_files: Vec<GodFile>,
+    #[serde(default)]
+    pub high_arity: Vec<HighAritySymbol>,
+    #[serde(default)]
+    pub complex_bodies: Vec<ComplexSymbol>,
+    #[serde(default)]
+    pub deep_nesting: Vec<DeepNestingSymbol>,
+    pub total_symbols: usize,
+    pub measured_symbols: usize,
+    pub unmeasured_symbols: usize,
+    pub total_files: usize,
+    pub unmeasured_files: usize,
 }
 
 #[derive(Default)]
 struct FileAccumulator {
-    symbol_count: u32,
-    measured_symbols: u32,
-    total_body_nodes: u32,
-    total_line_span: u32,
-    max_symbol_lines: u32,
-    max_branch_count: u32,
-    max_nesting: u32,
+    symbol_count: usize,
+    exported_symbol_count: usize,
+    measured_symbols: usize,
+    unmeasured_symbols: usize,
+    total_body_nodes: u64,
+    total_symbol_bytes: usize,
+    max_symbol_body_nodes: Option<u32>,
+    max_symbol_bytes: usize,
 }
 
-fn to_finding(row: &SymbolMetricsRow, reasons: Vec<BloatCategory>) -> SymbolBloatFinding {
-    SymbolBloatFinding {
-        file_path: row.file_path.clone(),
-        symbol_name: row.symbol_name.clone(),
-        qualified_name: row.qualified_name.clone(),
-        kind: row.kind,
-        span_start: row.span_start,
-        span_end: row.span_end,
-        body_nodes: row.body_nodes,
-        line_span: row.line_span,
-        param_arity: row.param_arity,
-        branch_count: row.branch_count,
-        max_nesting: row.max_nesting,
-        reasons,
-    }
-}
-
-/// Score and rank bloat and complexity findings deterministically.
+/// Analyze symbol size records for oversized symbols and god files.
 ///
-/// When `under` is `Some(scope)`, only rows whose `file_path` lies under
-/// `scope` (by [`path_is_under`]) are evaluated, and `measured_symbols` /
-/// `unmeasured_symbols` reflect the scoped population (for unscoped calls,
-/// `unmeasured_symbols` is preserved verbatim from the store, including any
-/// rows with unknown persisted kinds).
+/// `unrecognized_symbols` counts persisted rows whose `kind` could not be
+/// decoded; they are folded into `total_symbols` and `unmeasured_symbols` so
+/// they are never silently dropped from the denominator.
 pub fn analyze_bloat(
-    rows: &[SymbolMetricsRow],
-    store_unmeasured_symbols: usize,
+    records: &[SymbolSizeRecord],
+    unrecognized_symbols: usize,
     thresholds: &BloatThresholds,
-    under: Option<&str>,
 ) -> BloatSummary {
     let mut oversized_symbols = Vec::new();
     let mut high_arity = Vec::new();
-    let mut high_complexity = Vec::new();
+    let mut complex_bodies = Vec::new();
     let mut deep_nesting = Vec::new();
-    let mut files: BTreeMap<&str, FileAccumulator> = BTreeMap::new();
+    let mut by_file: BTreeMap<&str, FileAccumulator> = BTreeMap::new();
     let mut measured_symbols = 0usize;
-    let mut scoped_unmeasured = 0usize;
+    let mut unmeasured_symbols = unrecognized_symbols;
 
-    for row in rows {
-        if let Some(scope) = under {
-            if !path_is_under(&row.file_path, scope) {
-                continue;
-            }
-        }
-        let acc = files.entry(row.file_path.as_str()).or_default();
-        acc.symbol_count = acc.symbol_count.saturating_add(1);
-
-        let is_measured = row.line_span.is_some();
-        if is_measured {
+    for record in records {
+        let byte_span = record.byte_span();
+        if record.body_nodes.is_some() {
             measured_symbols += 1;
-            acc.measured_symbols = acc.measured_symbols.saturating_add(1);
         } else {
-            scoped_unmeasured += 1;
+            unmeasured_symbols += 1;
         }
 
-        if let Some(nodes) = row.body_nodes {
-            acc.total_body_nodes = acc.total_body_nodes.saturating_add(nodes);
+        let acc = by_file.entry(record.file_path.as_str()).or_default();
+        acc.symbol_count += 1;
+        if record.is_exported {
+            acc.exported_symbol_count += 1;
         }
-        if let Some(lines) = row.line_span {
-            acc.total_line_span = acc.total_line_span.saturating_add(lines);
-            acc.max_symbol_lines = acc.max_symbol_lines.max(lines);
+        if let Some(nodes) = record.body_nodes {
+            acc.measured_symbols += 1;
+            acc.total_body_nodes = acc.total_body_nodes.saturating_add(u64::from(nodes));
+            acc.max_symbol_body_nodes = Some(
+                acc.max_symbol_body_nodes
+                    .map_or(nodes, |prev| prev.max(nodes)),
+            );
+        } else {
+            acc.unmeasured_symbols += 1;
         }
-        if let Some(branches) = row.branch_count {
-            acc.max_branch_count = acc.max_branch_count.max(branches);
-        }
-        if let Some(nesting) = row.max_nesting {
-            acc.max_nesting = acc.max_nesting.max(nesting);
-        }
+        acc.total_symbol_bytes = acc.total_symbol_bytes.saturating_add(byte_span);
+        acc.max_symbol_bytes = acc.max_symbol_bytes.max(byte_span);
 
         let mut reasons = Vec::new();
-        let is_oversized = row
-            .line_span
-            .is_some_and(|l| l >= thresholds.min_symbol_lines)
-            || row
-                .body_nodes
-                .is_some_and(|n| n >= thresholds.min_symbol_nodes);
-        if is_oversized {
-            reasons.push(BloatCategory::OversizedSymbol);
+        if let Some(nodes) = record.body_nodes {
+            if nodes >= thresholds.min_body_nodes {
+                reasons.push(format!(
+                    "body_nodes {} >= {}",
+                    nodes, thresholds.min_body_nodes
+                ));
+            }
         }
-        let is_high_arity = row.param_arity.is_some_and(|a| a >= thresholds.min_arity);
-        if is_high_arity {
-            reasons.push(BloatCategory::HighArity);
+        if byte_span >= thresholds.min_symbol_bytes {
+            reasons.push(format!(
+                "byte_span {} >= {}",
+                byte_span, thresholds.min_symbol_bytes
+            ));
         }
-        let is_high_complexity = row
-            .branch_count
-            .is_some_and(|b| b >= thresholds.min_branches);
-        if is_high_complexity {
-            reasons.push(BloatCategory::HighComplexity);
-        }
-        let is_deep_nesting = row.max_nesting.is_some_and(|d| d >= thresholds.min_nesting);
-        if is_deep_nesting {
-            reasons.push(BloatCategory::DeepNesting);
+        if !reasons.is_empty() {
+            oversized_symbols.push(OversizedSymbol {
+                file_path: record.file_path.clone(),
+                symbol_name: record.symbol_name.clone(),
+                qualified_name: record.qualified_name.clone(),
+                kind: record.kind,
+                span_start: record.span_start,
+                span_end: record.span_end,
+                byte_span,
+                is_exported: record.is_exported,
+                body_nodes: record.body_nodes,
+                line_span: record.line_span,
+                param_arity: record.param_arity,
+                branch_count: record.branch_count,
+                max_nesting: record.max_nesting,
+                reasons,
+            });
         }
 
-        if is_oversized {
-            oversized_symbols.push(to_finding(row, reasons.clone()));
+        if let Some(arity) = record.param_arity {
+            if arity >= thresholds.min_param_arity {
+                high_arity.push(HighAritySymbol {
+                    file_path: record.file_path.clone(),
+                    symbol_name: record.symbol_name.clone(),
+                    qualified_name: record.qualified_name.clone(),
+                    kind: record.kind,
+                    span_start: record.span_start,
+                    span_end: record.span_end,
+                    is_exported: record.is_exported,
+                    param_arity: arity,
+                    line_span: record.line_span,
+                    body_nodes: record.body_nodes,
+                });
+            }
         }
-        if is_high_arity {
-            high_arity.push(to_finding(row, reasons.clone()));
+        if let Some(branches) = record.branch_count {
+            if branches >= thresholds.min_branch_count {
+                complex_bodies.push(ComplexSymbol {
+                    file_path: record.file_path.clone(),
+                    symbol_name: record.symbol_name.clone(),
+                    qualified_name: record.qualified_name.clone(),
+                    kind: record.kind,
+                    span_start: record.span_start,
+                    span_end: record.span_end,
+                    is_exported: record.is_exported,
+                    branch_count: branches,
+                    max_nesting: record.max_nesting,
+                    line_span: record.line_span,
+                    body_nodes: record.body_nodes,
+                });
+            }
         }
-        if is_high_complexity {
-            high_complexity.push(to_finding(row, reasons.clone()));
-        }
-        if is_deep_nesting {
-            deep_nesting.push(to_finding(row, reasons));
+        if let Some(nesting) = record.max_nesting {
+            if nesting >= thresholds.min_max_nesting {
+                deep_nesting.push(DeepNestingSymbol {
+                    file_path: record.file_path.clone(),
+                    symbol_name: record.symbol_name.clone(),
+                    qualified_name: record.qualified_name.clone(),
+                    kind: record.kind,
+                    span_start: record.span_start,
+                    span_end: record.span_end,
+                    is_exported: record.is_exported,
+                    max_nesting: nesting,
+                    branch_count: record.branch_count,
+                    line_span: record.line_span,
+                    body_nodes: record.body_nodes,
+                });
+            }
         }
     }
 
-    let mut god_files: Vec<GodFileFinding> = files
-        .into_iter()
-        .filter(|(_, acc)| {
-            acc.symbol_count >= thresholds.min_file_symbols
-                || acc.total_line_span >= thresholds.min_file_lines
-        })
-        .map(|(path, acc)| GodFileFinding {
-            file_path: path.to_string(),
-            symbol_count: acc.symbol_count,
-            measured_symbols: acc.measured_symbols,
-            total_body_nodes: acc.total_body_nodes,
-            total_line_span: acc.total_line_span,
-            max_symbol_lines: acc.max_symbol_lines,
-            max_branch_count: acc.max_branch_count,
-            max_nesting: acc.max_nesting,
-        })
-        .collect();
+    high_arity.sort_by(|left, right| {
+        right
+            .param_arity
+            .cmp(&left.param_arity)
+            .then_with(|| left.file_path.cmp(&right.file_path))
+            .then_with(|| left.span_start.cmp(&right.span_start))
+            .then_with(|| left.qualified_name.cmp(&right.qualified_name))
+    });
+    complex_bodies.sort_by(|left, right| {
+        right
+            .branch_count
+            .cmp(&left.branch_count)
+            .then_with(|| left.file_path.cmp(&right.file_path))
+            .then_with(|| left.span_start.cmp(&right.span_start))
+            .then_with(|| left.qualified_name.cmp(&right.qualified_name))
+    });
+    deep_nesting.sort_by(|left, right| {
+        right
+            .max_nesting
+            .cmp(&left.max_nesting)
+            .then_with(|| left.file_path.cmp(&right.file_path))
+            .then_with(|| left.span_start.cmp(&right.span_start))
+            .then_with(|| left.qualified_name.cmp(&right.qualified_name))
+    });
 
-    // Deterministic rankings with explicit tie-breakers (R4).
-    oversized_symbols.sort_by(|a, b| {
-        b.line_span
+    // Deterministic ordering: largest body_nodes first, then largest byte_span,
+    // then path, span_start, and qualified_name ascending.
+    oversized_symbols.sort_by(|left, right| {
+        right
+            .body_nodes
             .unwrap_or(0)
-            .cmp(&a.line_span.unwrap_or(0))
-            .then_with(|| b.body_nodes.unwrap_or(0).cmp(&a.body_nodes.unwrap_or(0)))
-            .then_with(|| a.qualified_name.cmp(&b.qualified_name))
-            .then_with(|| a.span_start.cmp(&b.span_start))
+            .cmp(&left.body_nodes.unwrap_or(0))
+            .then_with(|| right.byte_span.cmp(&left.byte_span))
+            .then_with(|| left.file_path.cmp(&right.file_path))
+            .then_with(|| left.span_start.cmp(&right.span_start))
+            .then_with(|| left.qualified_name.cmp(&right.qualified_name))
     });
 
-    god_files.sort_by(|a, b| {
-        b.total_line_span
-            .cmp(&a.total_line_span)
-            .then_with(|| b.total_body_nodes.cmp(&a.total_body_nodes))
-            .then_with(|| b.symbol_count.cmp(&a.symbol_count))
-            .then_with(|| a.file_path.cmp(&b.file_path))
-    });
+    let total_files = by_file.len();
+    let mut unmeasured_files = 0usize;
+    let mut god_files = Vec::new();
 
-    high_arity.sort_by(|a, b| {
-        b.param_arity
-            .unwrap_or(0)
-            .cmp(&a.param_arity.unwrap_or(0))
-            .then_with(|| b.line_span.unwrap_or(0).cmp(&a.line_span.unwrap_or(0)))
-            .then_with(|| a.qualified_name.cmp(&b.qualified_name))
-            .then_with(|| a.span_start.cmp(&b.span_start))
-    });
+    for (file_path, acc) in by_file {
+        if acc.measured_symbols == 0 && acc.unmeasured_symbols > 0 {
+            unmeasured_files += 1;
+        }
+        let mut reasons = Vec::new();
+        if acc.symbol_count >= thresholds.min_file_symbols {
+            reasons.push(format!(
+                "symbol_count {} >= {}",
+                acc.symbol_count, thresholds.min_file_symbols
+            ));
+        }
+        if acc.exported_symbol_count >= thresholds.min_exported_symbols {
+            reasons.push(format!(
+                "exported_symbol_count {} >= {}",
+                acc.exported_symbol_count, thresholds.min_exported_symbols
+            ));
+        }
+        if acc.total_body_nodes >= thresholds.min_file_body_nodes {
+            reasons.push(format!(
+                "total_body_nodes {} >= {}",
+                acc.total_body_nodes, thresholds.min_file_body_nodes
+            ));
+        }
+        if acc.total_symbol_bytes >= thresholds.min_file_bytes {
+            reasons.push(format!(
+                "total_symbol_bytes {} >= {}",
+                acc.total_symbol_bytes, thresholds.min_file_bytes
+            ));
+        }
+        if !reasons.is_empty() {
+            god_files.push(GodFile {
+                file_path: file_path.to_string(),
+                symbol_count: acc.symbol_count,
+                exported_symbol_count: acc.exported_symbol_count,
+                measured_symbols: acc.measured_symbols,
+                unmeasured_symbols: acc.unmeasured_symbols,
+                total_body_nodes: acc.total_body_nodes,
+                total_symbol_bytes: acc.total_symbol_bytes,
+                max_symbol_body_nodes: acc.max_symbol_body_nodes,
+                max_symbol_bytes: acc.max_symbol_bytes,
+                reasons,
+            });
+        }
+    }
 
-    high_complexity.sort_by(|a, b| {
-        b.branch_count
-            .unwrap_or(0)
-            .cmp(&a.branch_count.unwrap_or(0))
-            .then_with(|| b.max_nesting.unwrap_or(0).cmp(&a.max_nesting.unwrap_or(0)))
-            .then_with(|| a.qualified_name.cmp(&b.qualified_name))
-            .then_with(|| a.span_start.cmp(&b.span_start))
+    // Deterministic ordering: cumulative body_nodes desc, cumulative bytes desc,
+    // symbol count desc, exported count desc, file_path asc.
+    god_files.sort_by(|left, right| {
+        right
+            .total_body_nodes
+            .cmp(&left.total_body_nodes)
+            .then_with(|| right.total_symbol_bytes.cmp(&left.total_symbol_bytes))
+            .then_with(|| right.symbol_count.cmp(&left.symbol_count))
+            .then_with(|| right.exported_symbol_count.cmp(&left.exported_symbol_count))
+            .then_with(|| left.file_path.cmp(&right.file_path))
     });
-
-    deep_nesting.sort_by(|a, b| {
-        b.max_nesting
-            .unwrap_or(0)
-            .cmp(&a.max_nesting.unwrap_or(0))
-            .then_with(|| {
-                b.branch_count
-                    .unwrap_or(0)
-                    .cmp(&a.branch_count.unwrap_or(0))
-            })
-            .then_with(|| a.qualified_name.cmp(&b.qualified_name))
-            .then_with(|| a.span_start.cmp(&b.span_start))
-    });
-
-    let unmeasured_symbols = if under.is_some() {
-        scoped_unmeasured
-    } else {
-        store_unmeasured_symbols
-    };
 
     BloatSummary {
         oversized_symbols,
         god_files,
         high_arity,
-        high_complexity,
+        complex_bodies,
         deep_nesting,
+        total_symbols: records.len().saturating_add(unrecognized_symbols),
         measured_symbols,
         unmeasured_symbols,
+        total_files,
+        unmeasured_files,
     }
 }
 
@@ -348,116 +512,99 @@ pub fn analyze_bloat(
 mod tests {
     use super::*;
 
-    fn row(
-        path: &str,
+    fn record(
+        file: &str,
         name: &str,
-        nodes: Option<u32>,
-        lines: Option<u32>,
-        arity: Option<u32>,
-        branches: Option<u32>,
-        nesting: Option<u32>,
-    ) -> SymbolMetricsRow {
-        SymbolMetricsRow {
-            file_path: path.to_string(),
+        span_start: usize,
+        span_end: usize,
+        is_exported: bool,
+        body_nodes: Option<u32>,
+    ) -> SymbolSizeRecord {
+        SymbolSizeRecord {
+            file_path: file.to_string(),
             symbol_name: name.to_string(),
-            qualified_name: format!("{path}::{name}"),
+            qualified_name: format!("{file}::{name}"),
             kind: SymbolKind::Function,
-            span_start: 0,
-            span_end: 100,
-            body_nodes: nodes,
-            line_span: lines,
-            param_arity: arity,
-            branch_count: branches,
-            max_nesting: nesting,
+            span_start,
+            span_end,
+            is_exported,
+            body_nodes,
+            line_span: None,
+            param_arity: None,
+            branch_count: None,
+            max_nesting: None,
         }
     }
 
     #[test]
-    fn ranks_all_five_categories_deterministically() {
-        let rows = vec![
-            row(
-                "src/big.rs",
-                "huge",
-                Some(600),
-                Some(120),
-                Some(8),
-                Some(15),
-                Some(5),
-            ),
-            row(
-                "src/big.rs",
-                "nested",
-                Some(200),
-                Some(45),
-                Some(2),
-                Some(12),
-                Some(6),
-            ),
-            row(
-                "src/small.rs",
-                "clean",
-                Some(50),
-                Some(12),
-                Some(2),
-                Some(1),
-                Some(1),
-            ),
-            row("src/small.rs", "unmeasured", None, None, None, None, None),
+    fn flags_oversized_symbols_by_body_nodes_and_byte_span() {
+        let records = vec![
+            record("src/small.rs", "tiny", 0, 100, false, Some(20)),
+            record("src/big.rs", "by_nodes", 0, 1000, true, Some(220)),
+            record("src/big.rs", "by_bytes", 1100, 6200, false, None),
+            record("src/big.rs", "both", 7000, 14000, true, Some(300)),
         ];
-        let thresholds = BloatThresholds {
-            min_file_lines: 150,
-            ..BloatThresholds::default()
-        };
-        let summary = analyze_bloat(&rows, 1, &thresholds, None);
+        let summary = analyze_bloat(&records, 0, &BloatThresholds::default());
+        assert_eq!(summary.total_symbols, 4);
         assert_eq!(summary.measured_symbols, 3);
         assert_eq!(summary.unmeasured_symbols, 1);
-
-        assert_eq!(summary.oversized_symbols.len(), 1);
-        assert_eq!(summary.oversized_symbols[0].symbol_name, "huge");
-
-        assert_eq!(summary.high_arity.len(), 1);
-        assert_eq!(summary.high_arity[0].symbol_name, "huge");
-
-        assert_eq!(summary.high_complexity.len(), 2);
-        assert_eq!(summary.high_complexity[0].symbol_name, "huge");
-        assert_eq!(summary.high_complexity[1].symbol_name, "nested");
-
-        assert_eq!(summary.deep_nesting.len(), 2);
-        assert_eq!(summary.deep_nesting[0].symbol_name, "nested");
-        assert_eq!(summary.deep_nesting[1].symbol_name, "huge");
-
-        assert_eq!(summary.god_files.len(), 1);
-        assert_eq!(summary.god_files[0].file_path, "src/big.rs");
-        assert_eq!(summary.god_files[0].total_line_span, 165);
+        assert_eq!(summary.oversized_symbols.len(), 3);
+        // Ranked by body_nodes desc, then byte_span desc.
+        assert_eq!(summary.oversized_symbols[0].symbol_name, "both");
+        assert_eq!(summary.oversized_symbols[0].reasons.len(), 2);
+        assert_eq!(summary.oversized_symbols[1].symbol_name, "by_nodes");
+        assert_eq!(summary.oversized_symbols[1].reasons.len(), 1);
+        assert_eq!(summary.oversized_symbols[2].symbol_name, "by_bytes");
+        assert_eq!(summary.oversized_symbols[2].body_nodes, None);
+        assert_eq!(summary.oversized_symbols[2].byte_span, 5100);
     }
 
     #[test]
-    fn path_scoping_filters_findings_and_denominators() {
-        let rows = vec![
-            row(
-                "pkg/a.rs",
-                "fa",
-                Some(500),
-                Some(90),
-                Some(7),
-                Some(11),
-                Some(4),
-            ),
-            row(
-                "other/b.rs",
-                "fb",
-                Some(700),
-                Some(150),
-                Some(9),
-                Some(20),
-                Some(6),
-            ),
-            row("pkg/a.rs", "unm", None, None, None, None, None),
+    fn flags_god_files_and_tracks_unmeasured_denominators() {
+        let mut records = Vec::new();
+        // File with 16 exported symbols (triggers exported threshold = 15)
+        for i in 0..16 {
+            records.push(record(
+                "src/exports.ts",
+                &format!("fn_{i}"),
+                i * 100,
+                i * 100 + 80,
+                true,
+                Some(30),
+            ));
+        }
+        // File with high cumulative body_nodes
+        records.push(record("src/huge.py", "a", 0, 5000, false, Some(900)));
+        records.push(record("src/huge.py", "b", 5000, 10000, false, Some(800)));
+        // Unmeasured file (NULL body_nodes on every symbol)
+        records.push(record("src/unmeasured.txt", "u1", 0, 50, false, None));
+
+        let summary = analyze_bloat(&records, 2, &BloatThresholds::default());
+        assert_eq!(summary.total_files, 3);
+        assert_eq!(summary.unmeasured_files, 1);
+        assert_eq!(summary.measured_symbols, 18);
+        assert_eq!(summary.unmeasured_symbols, 3); // 1 NULL + 2 unrecognized
+        assert_eq!(summary.total_symbols, 21);
+        assert_eq!(summary.god_files.len(), 2);
+        // src/huge.py has 1700 total_body_nodes > src/exports.ts's 480
+        assert_eq!(summary.god_files[0].file_path, "src/huge.py");
+        assert_eq!(summary.god_files[0].total_body_nodes, 1700);
+        assert_eq!(summary.god_files[1].file_path, "src/exports.ts");
+        assert_eq!(summary.god_files[1].exported_symbol_count, 16);
+    }
+
+    #[test]
+    fn ties_are_broken_deterministically() {
+        let records = vec![
+            record("src/b.rs", "f", 0, 5000, false, Some(200)),
+            record("src/a.rs", "f", 0, 5000, false, Some(200)),
         ];
-        let summary = analyze_bloat(&rows, 1, &BloatThresholds::default(), Some("pkg"));
-        assert_eq!(summary.measured_symbols, 1);
-        assert_eq!(summary.unmeasured_symbols, 1);
-        assert_eq!(summary.oversized_symbols.len(), 1);
-        assert_eq!(summary.oversized_symbols[0].file_path, "pkg/a.rs");
+        let summary = analyze_bloat(&records, 0, &BloatThresholds::default());
+        let paths: Vec<&str> = summary
+            .oversized_symbols
+            .iter()
+            .map(|s| s.file_path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["src/a.rs", "src/b.rs"]);
     }
 }

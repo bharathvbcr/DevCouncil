@@ -214,7 +214,9 @@ fn reduce_to_v28(db: &Path) {
          ALTER TABLE payload_nodes DROP COLUMN param_arity;
          ALTER TABLE payload_nodes DROP COLUMN branch_count;
          ALTER TABLE payload_nodes DROP COLUMN max_nesting;
-         DROP TABLE IF EXISTS payload_routes;
+         DROP TABLE IF EXISTS generation_package_deps;
+         DROP TABLE IF EXISTS generation_package_members;
+         DROP TABLE IF EXISTS generation_packages;
          DROP INDEX IF EXISTS idx_file_payloads_unconverted;
          DROP INDEX IF EXISTS idx_edge_rows_confidence_mismatch;
          DROP INDEX IF EXISTS idx_edge_rows_missing_resolution;
@@ -231,7 +233,7 @@ fn reduce_to_v28(db: &Path) {
 #[test]
 fn a_new_store_holds_every_extraction_as_a_frame_with_its_entry_wiring() {
     let (dir, db) = written_store("frames");
-    assert_eq!(CURRENT_SCHEMA_VERSION, 35);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 40);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
     assert_eq!(
         one::<i64>(&db, "PRAGMA user_version"),

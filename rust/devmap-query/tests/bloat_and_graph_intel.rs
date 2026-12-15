@@ -1,82 +1,64 @@
-//! End-to-end verification of schema v31 AST complexity metrics, bloat scoring,
-//! and unified graph-intelligence queries through `Store`, `StoreQueryEngine`,
-//! and `code_graph`.
+//! Store-backed bloat diagnostics and interactive graph intelligence parity
+//! with `code_graph.json` on schema v30 stores.
 
 #![cfg(feature = "parse")]
 
-use devmap_analyze::{analyze, BloatThresholds};
+use devmap_analyze::analyze;
 use devmap_extract::extract_file;
-use devmap_query::engine::StoreQueryEngine;
+use devmap_query::{build_code_graph_value, FreshnessInfo, GraphIntelKind, StoreQueryEngine};
 use devmap_resolve::Resolver;
-use devmap_store::Store;
+use devmap_store::{Store, CURRENT_SCHEMA_VERSION};
 
-fn build_store() -> Store {
-    // A bloated Rust function with high arity (7 params), multiple branches,
-    // nesting depth >= 4, and > 32 AST nodes so `BodySignature` is emitted,
-    // plus a tiny accessor below `MIN_SIGNATURE_NODES` so `unmeasured_symbols > 0`.
-    let bloated_rs = r#"
-pub fn tiny_accessor(x: i32) -> i32 {
-    x + 1
-}
-
-pub fn mega_dispatch(
-    a: i32,
-    b: i32,
-    c: i32,
-    d: i32,
-    e: i32,
-    f: i32,
-    g: i32,
-) -> i32 {
-    let mut total = a + b + c + d + e + f + g;
-    if a > 0 {
-        for i in 0..b {
-            if i % 2 == 0 {
-                while total > 10 {
-                    if total % 3 == 0 {
-                        total -= 1;
-                    } else {
-                        total -= 2;
-                    }
-                }
-            } else {
-                total += tiny_accessor(i);
-            }
-        }
-    } else if c > 0 {
-        match d {
-            1 => total += 10,
-            2 => total += 20,
-            _ => total += 30,
-        }
+fn build_fixture() -> (
+    Store,
+    Vec<devmap_extract::model::Extraction>,
+    devmap_resolve::model::ResolutionResult,
+    devmap_analyze::model::AnalysisSummary,
+) {
+    // Build a large Python function (> 150 AST body_nodes) and a file with
+    // enough functions to trigger bloat diagnostics, plus a hub and a genuine
+    // import cycle alongside barrel files that must be excluded.
+    let mut big_body = String::from("def mega_handler(x):\n    total = 0\n");
+    for i in 0..45 {
+        big_body.push_str(&format!("    if x > {i}:\n        total += x * {i} + 1\n"));
     }
-    total
-}
-"#;
+    big_body.push_str("    return total\n");
 
-    // Caller calling `mega_dispatch` three times in the same function:
-    // god-node deduplication must count this as fan_in = 1, not 3.
-    let caller_rs = r#"
-use crate::bloated::mega_dispatch;
-
-pub fn caller_one() -> i32 {
-    let x = mega_dispatch(1, 2, 3, 4, 5, 6, 7);
-    let y = mega_dispatch(2, 3, 4, 5, 6, 7, 8);
-    let z = mega_dispatch(3, 4, 5, 6, 7, 8, 9);
-    x + y + z
-}
-"#;
+    let mut god_file_src = String::new();
+    for i in 0..32 {
+        god_file_src.push_str(&format!("def exported_{i}(v):\n    return v + {i}\n\n"));
+    }
 
     let extractions = vec![
-        extract_file("src/bloated.rs", bloated_rs),
-        extract_file("src/caller.rs", caller_rs),
+        extract_file("src/bloat/mega.py", &big_body),
+        extract_file("src/bloat/god_module.py", &god_file_src),
         extract_file(
-            "src/cyc_a.py",
-            "from src.cyc_b import b_fn\n\ndef a_fn():\n    return b_fn()\n",
+            "src/core/hub.py",
+            "def shared():\n    return 1\n\ndef also():\n    return 2\n",
         ),
         extract_file(
-            "src/cyc_b.py",
-            "from src.cyc_a import a_fn\n\ndef b_fn():\n    return a_fn()\n",
+            "src/app/one.py",
+            "from src.core.hub import shared\n\ndef one():\n    return shared() + shared()\n",
+        ),
+        extract_file(
+            "src/app/two.py",
+            "from src.core.hub import shared\n\ndef two():\n    return shared()\n",
+        ),
+        extract_file(
+            "src/cyc/a.py",
+            "from src.cyc.b import bee\n\ndef ay():\n    return bee()\n",
+        ),
+        extract_file(
+            "src/cyc/b.py",
+            "from src.cyc.a import ay\n\ndef bee():\n    return 1\n",
+        ),
+        extract_file(
+            "src/barrel/__init__.py",
+            "from src.barrel.sub import helper\n",
+        ),
+        extract_file(
+            "src/barrel/sub.py",
+            "from src.barrel import helper\n\ndef helper():\n    return 1\n",
         ),
     ];
 
@@ -85,91 +67,130 @@ pub fn caller_one() -> i32 {
     let resolution = resolver.resolve_all(&extractions).expect("resolve");
     let analysis = analyze(&extractions, &resolution);
 
-    let store = Store::open_in_memory().expect("in-memory store");
+    let store = Store::open_in_memory().expect("open store");
     store
         .save_generation(&extractions, &resolution, &analysis)
         .expect("save generation");
-    store
+
+    (store, extractions, resolution, analysis)
 }
 
 #[test]
-fn v31_metrics_flow_through_store_bloat_and_graph_intel() {
-    let store = build_store();
-
-    // 1. Store::latest_symbol_metrics returns measured rows AND unmeasured count.
-    let (rows, unmeasured) = store
-        .latest_symbol_metrics()
-        .expect("latest_symbol_metrics");
-    assert!(
-        unmeasured > 0,
-        "tiny_accessor and small Python functions should be counted as unmeasured"
-    );
-    let mega = rows
-        .iter()
-        .find(|r| r.symbol_name == "mega_dispatch")
-        .expect("mega_dispatch must have persisted v31 AST metrics");
-    assert_eq!(mega.param_arity, Some(7));
-    assert!(mega.line_span.unwrap_or(0) >= 30);
-    assert!(mega.branch_count.unwrap_or(0) >= 6);
-    assert!(mega.max_nesting.unwrap_or(0) >= 4);
-
-    // 2. StoreQueryEngine::bloat scores high-arity & deep-nesting findings and
-    //    surfaces unmeasured_symbols cleanly.
+fn bloat_query_reads_v30_payload_nodes_with_denominators_and_path_scoping() {
+    // `payload_nodes.body_nodes` arrived in v30 (#304); the store schema
+    // bumps merged beside it in wave 2 brought the pin to v37, wave 3's
+    // #373 (v38) and #353 (v39) to v39, and #302's AST complexity columns to v40.
+    assert_eq!(CURRENT_SCHEMA_VERSION, 40);
+    let (store, _, _, _) = build_fixture();
     let engine = StoreQueryEngine::new(&store);
-    let bloat = engine
-        .bloat(4_000, None, BloatThresholds::default(), None)
-        .expect("bloat query");
-    assert!(bloat.unmeasured_symbols > 0);
-    assert!(
-        bloat
-            .high_arity
-            .items
-            .iter()
-            .any(|f| f.symbol_name == "mega_dispatch"),
-        "expected mega_dispatch to be flagged for high_arity: {:?}",
-        bloat.high_arity.items
+
+    let report = engine
+        .bloat(4000, None, None, None)
+        .expect("bloat query succeeds");
+    assert!(report.total_symbols > 0);
+    assert_eq!(
+        report.total_symbols,
+        report.measured_symbols + report.unmeasured_symbols
     );
     assert!(
-        bloat
-            .deep_nesting
+        report
+            .oversized_symbols
             .items
             .iter()
-            .any(|f| f.symbol_name == "mega_dispatch"),
-        "expected mega_dispatch to be flagged for deep_nesting: {:?}",
-        bloat.deep_nesting.items
+            .any(|s| s.symbol_name == "mega_handler" && s.body_nodes.is_some()),
+        "mega_handler must be flagged as oversized: {:?}",
+        report.oversized_symbols.items
+    );
+    assert!(
+        report
+            .god_files
+            .items
+            .iter()
+            .any(|f| f.file_path == "src/bloat/god_module.py" && f.symbol_count >= 30),
+        "god_module.py must be flagged as a god file: {:?}",
+        report.god_files.items
     );
 
-    // 3. StoreQueryEngine::graph_intel returns deduplicated god nodes with
-    //    metric context and detects the Python import cycle.
-    let intel = engine
-        .graph_intel(4_000, None, None)
-        .expect("graph_intel query");
-    if let Some(god_mega) = intel
+    // Path prefix filtering narrows results and denominators to `src/bloat`.
+    let scoped = engine
+        .bloat(4000, None, None, Some("src/bloat"))
+        .expect("scoped bloat query succeeds");
+    assert_eq!(scoped.total_files, 2);
+    assert!(scoped
+        .oversized_symbols
+        .items
+        .iter()
+        .all(|s| s.file_path.starts_with("src/bloat/")));
+    assert!(scoped
+        .god_files
+        .items
+        .iter()
+        .all(|f| f.file_path.starts_with("src/bloat/")));
+
+    // Tiny budget reports deterministic truncation metadata.
+    let tight = engine
+        .bloat(1, Some(1), Some(1), None)
+        .expect("tight bloat query succeeds");
+    assert!(tight.oversized_symbols.total > 0);
+    assert_eq!(
+        tight.oversized_symbols.shown + tight.oversized_symbols.hidden,
+        tight.oversized_symbols.total
+    );
+}
+
+#[test]
+fn interactive_graph_intel_matches_code_graph_json_rankings() {
+    let (store, extractions, resolution, analysis) = build_fixture();
+    let engine = StoreQueryEngine::new(&store);
+
+    let graph = build_code_graph_value(
+        &extractions,
+        &analysis,
+        &resolution.edges,
+        &FreshnessInfo::new("head".into(), 1, 0),
+        None,
+    )
+    .expect("build code_graph.json");
+
+    let interactive = engine
+        .graph_intel(16_000, None, None)
+        .expect("interactive graph_intel");
+
+    // Top god nodes and circular imports must match code_graph.json exactly.
+    let expected_gods: Vec<devmap_analyze::GodNode> =
+        serde_json::from_value(graph["meta"]["god_nodes"].clone()).expect("god_nodes json");
+    let interactive_gods_top: Vec<devmap_analyze::GodNode> = interactive
         .god_nodes
         .items
         .iter()
-        .find(|g| g.name == "mega_dispatch")
-    {
-        assert_eq!(
-            god_mega.line_span, mega.line_span,
-            "god node should carry attached line_span context"
-        );
-        assert_eq!(
-            god_mega.branch_count, mega.branch_count,
-            "god node should carry attached branch_count context"
-        );
-        assert_eq!(
-            god_mega.max_nesting, mega.max_nesting,
-            "god node should carry attached max_nesting context"
-        );
-    }
-    assert!(
-        intel.circular_imports.items.iter().any(|c| c
-            .nodes
-            .iter()
-            .any(|f| f.ends_with("cyc_a.py"))
-            && c.nodes.iter().any(|f| f.ends_with("cyc_b.py"))),
-        "expected import cycle between cyc_a.py and cyc_b.py: {:?}",
-        intel.circular_imports.items
+        .take(devmap_analyze::GOD_NODE_CAP)
+        .cloned()
+        .collect();
+    assert_eq!(interactive_gods_top, expected_gods);
+
+    let expected_cycles: Vec<devmap_analyze::ImportCycle> =
+        serde_json::from_value(graph["meta"]["circular_imports"].clone())
+            .expect("circular_imports json");
+    assert_eq!(interactive.circular_imports.items, expected_cycles);
+    assert_eq!(interactive.circular_imports.items.len(), 1);
+    assert_eq!(
+        interactive.circular_imports.items[0].nodes,
+        vec!["src/cyc/a.py", "src/cyc/b.py"]
     );
+
+    // No repo root recorded -> hotspots_computed is false with explicit reason.
+    assert!(!interactive.hotspots_computed);
+    assert!(!interactive.hotspots_unavailable_reason.is_empty());
+
+    // Kind filtering + path scoping work deterministically.
+    let scoped_gods = engine
+        .graph_intel(4000, Some(GraphIntelKind::GodNodes), Some("src/core"))
+        .expect("scoped god nodes");
+    assert!(scoped_gods
+        .god_nodes
+        .items
+        .iter()
+        .all(|n| n.path.starts_with("src/core/")));
+    assert!(scoped_gods.circular_imports.items.is_empty());
+    assert!(scoped_gods.hotspots.items.is_empty());
 }

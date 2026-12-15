@@ -1032,11 +1032,51 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// none of the namespace facts, so the index would treat every PHP class as
 /// global. (Its branch did not bump; the merge takes 118.)
 ///
-/// v119 extends `BodySignature` with AST complexity metrics (`line_span`,
+/// v119 enables tree-sitter call extraction for Terraform (`hcl`), Protobuf
+/// (`protobuf`), and PowerShell (`powershell`), linking `tree-sitter-proto` and
+/// `tree-sitter-powershell` under the `parse` feature and extracting `module`
+/// invocations in HCL, `rpc` message references/calls in Protobuf, and command
+/// and method invocations in PowerShell. A v118 row for any of those three
+/// languages lacks those calls (and for `.proto`/`.ps1` came from regex
+/// fallback rather than tree-sitter). (Its branch stamped 110; the merge takes
+/// 119.)
+///
+/// v120 isolates declaration bodies when computing `body_signature`, switches
+/// to delimited structure-preserving AST hashing with compact shingle MinHash
+/// sketches, and extracts compound sub-function `clone_blocks`. A v119 payload
+/// hashed full declaration nodes (leaking symbol names into `exact`) and
+/// carries neither shingle sketches nor sub-function clone blocks. (Its branch
+/// stamped 110; the merge takes 120.)
+///
+/// v121 adds dedicated per-language `SymbolKind::Field` extraction for Rust,
+/// Go, TypeScript/TSX, and Python (independent of `langfields` type-annotation
+/// filtering), retains private module-level `SymbolKind::Variable` bindings in
+/// Rust, Go, and JS/TS/TSX without file-scope local shadowing, and tags
+/// structural field metadata (`RUST_DERIVED_FIELD`, `GO_TAGGED_FIELD`,
+/// `GO_EMBEDDED_FIELD`, `PYTHON_DATACLASS_FIELD`) for liveness exemptions. A
+/// v120 row has no Rust/Go/TS/Python `Field` symbols and omits private module
+/// globals and their `Name` references. (Its branch stamped 110; the merge
+/// takes 121.)
+///
+/// v122 adds durable cross-language seam facts on `Extraction`:
+/// `process_invocations`, `go_binary_hints`, `embedded_assets`, and
+/// `http_client_calls`. A v121 payload carries none of these, so a cached build
+/// would omit cross-language `WiredTo` seam edges. (Its branch stamped 119;
+/// the merge takes 122.)
+///
+/// v123 extends manifest-based `ModulePrivateScope` wiring annotations to
+/// Python (`pyproject.toml` application manifests without library/build-backend
+/// packaging), C/C++ (`CMakeLists.txt` with `add_executable` and no
+/// `add_library`), and C# (`.csproj` with `OutputType` `Exe`/`WinExe` and
+/// `IsPackable != true`), and recognizes `CMakeLists.txt` and `*.csproj` as
+/// config manifests. A v122 row for those manifests lacks `ModulePrivateScope`
+/// wiring annotations. (Its branch stamped 119; the merge takes 123.)
+///
+/// v124 extends `BodySignature` with AST complexity metrics (`line_span`,
 /// `param_arity`, `branch_count`, `max_nesting`) computed in the single-pass
 /// `clonesig` worklist walk so incremental builds re-extract payloads to
-/// populate schema v35's `payload_nodes` metric columns.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "119";
+/// populate schema v40's `payload_nodes` metric columns.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "124";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -1328,6 +1368,18 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
                 "sql",
                 tree_sitter_sequel::LANGUAGE.into(),
             ),
+            "protobuf" => (
+                "tree-sitter-proto",
+                env!("DEVMAP_GRAMMAR_PROTO_VERSION"),
+                "protobuf",
+                tree_sitter_proto::LANGUAGE.into(),
+            ),
+            "powershell" => (
+                "tree-sitter-powershell",
+                env!("DEVMAP_GRAMMAR_POWERSHELL_VERSION"),
+                "powershell",
+                tree_sitter_powershell::LANGUAGE.into(),
+            ),
             "kotlin" => (
                 "tree-sitter-kotlin-ng",
                 env!("DEVMAP_GRAMMAR_KOTLIN_VERSION"),
@@ -1489,6 +1541,8 @@ mod tests {
             "astro",
             "vue",
             "liquid",
+            "protobuf",
+            "powershell",
         ];
         let mut seen = std::collections::BTreeSet::new();
         for language in linked {
