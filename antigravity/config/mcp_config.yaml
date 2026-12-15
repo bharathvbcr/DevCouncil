@@ -10,13 +10,13 @@ mcpServers:
       - mcp
     transport: stdio
     tools:
+      - devcouncil_get_diff
       - devcouncil_checkout_task
       - devcouncil_renew_lease
       - devcouncil_release_task
       - devcouncil_next_task
       - devcouncil_verify_task
       - devcouncil_get_gaps
-      - devcouncil_get_diff
       - devcouncil_policy_check_write
       - devcouncil_policy_check_command
     description: DevCouncil task leasing, spec enforcement, and deterministic verification gates
@@ -40,16 +40,27 @@ mcpServers:
       - devmap_dead_symbols
       - devmap_skeleton
       - devmap_clones
+      - devmap_bloat
+      - devmap_intel
+      - devmap_diagnostics
       - devmap_preview
       - devmap_explore
       - devmap_literals
       - devmap_doc_drift
+      - devmap_arch_check
       - devmap_affected_tests
       - devmap_suspects
       - devmap_blast
       - devmap_routes
       - devmap_api_impact
       - devmap_cypher
+      - devmap_workspace_search
+      - devmap_workspace_links
+      - devmap_federate_impact
+      - devmap_architecture
+      - devmap_semantic_conflicts
+      - devmap_workspace_clones
+      - devmap_workspace_dead
     description: DevMap high-precision 11-tier code intelligence, AST extraction, and graph search
 
   waylode:

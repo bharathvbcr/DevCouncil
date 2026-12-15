@@ -74,6 +74,9 @@ jobs:
       - name: dcverify wire bindings
         run: npm run check:dcverify-wire
 
+      - name: Generated agent assets
+        run: npm run assets:check
+
       - name: Release identity
         run: |
           set -euo pipefail

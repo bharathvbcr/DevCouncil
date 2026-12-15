@@ -44,28 +44,11 @@ A2A_TOOLS = (
 )
 OLD_A2A_TOOLS = tuple(name.replace("waylode_", "gitpulse_", 1) for name in A2A_TOOLS)
 
-EXPECTED_21_DEVMAP_TOOLS = [
-    "devmap_status",
-    "devmap_search",
-    "devmap_ask",
-    "devmap_ask_evidence",
-    "devmap_dependencies",
-    "devmap_impact",
-    "devmap_trace",
-    "devmap_neighbors",
-    "devmap_dead_symbols",
-    "devmap_skeleton",
-    "devmap_clones",
-    "devmap_preview",
-    "devmap_explore",
-    "devmap_literals",
-    "devmap_doc_drift",
-    "devmap_affected_tests",
-    "devmap_suspects",
-    "devmap_blast",
-    "devmap_routes",
-    "devmap_api_impact",
-    "devmap_cypher",
+EXPECTED_DEVMAP_TOOLS = [
+    entry["name"]
+    for entry in json.loads(
+        (REPO_ROOT / "protocols" / "devmap" / "tools.v1.json").read_text()
+    )["tools"]
 ]
 
 
@@ -122,15 +105,16 @@ def test_waylode_a2a_tools_unprefixed_and_synced_across_all_manifests():
     assert [s.name for s in cfg.mcp_servers].count("waylode") == 1
 
 
-def test_all_21_devmap_tools_and_8_devcouncil_tools_synced_across_manifests():
+def test_all_devmap_tools_and_devcouncil_tools_synced_across_manifests():
     config_dir = Path(__file__).resolve().parent
     json_cfg = json.loads((config_dir / "mcp_config.json").read_text())
     yaml_text = (config_dir / "mcp_config.yaml").read_text()
 
-    assert DEVMAP_TOOLS == EXPECTED_21_DEVMAP_TOOLS
-    assert len(DEVMAP_TOOLS) == 21
-    assert json_cfg["mcpServers"]["devmap"]["tools"] == EXPECTED_21_DEVMAP_TOOLS
-    assert _yaml_server_tools(yaml_text, "devmap") == EXPECTED_21_DEVMAP_TOOLS
+    assert DEVMAP_TOOLS == EXPECTED_DEVMAP_TOOLS
+    assert len(DEVMAP_TOOLS) == len(EXPECTED_DEVMAP_TOOLS)
+    assert len(DEVMAP_TOOLS) >= 32
+    assert json_cfg["mcpServers"]["devmap"]["tools"] == EXPECTED_DEVMAP_TOOLS
+    assert _yaml_server_tools(yaml_text, "devmap") == EXPECTED_DEVMAP_TOOLS
 
     assert len(DEVCOUNCIL_TOOLS) == 9
     assert "devcouncil_policy_check_command" in DEVCOUNCIL_TOOLS
@@ -138,7 +122,7 @@ def test_all_21_devmap_tools_and_8_devcouncil_tools_synced_across_manifests():
     assert _yaml_server_tools(yaml_text, "devcouncil") == DEVCOUNCIL_TOOLS
 
     cfg = create_unified_antigravity_config(workspace_root=str(REPO_ROOT))
-    assert cfg.get_server("devmap").enabled_tools == EXPECTED_21_DEVMAP_TOOLS
+    assert cfg.get_server("devmap").enabled_tools == EXPECTED_DEVMAP_TOOLS
     assert cfg.get_server("devcouncil").enabled_tools == DEVCOUNCIL_TOOLS
 
 
