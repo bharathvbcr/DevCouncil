@@ -313,7 +313,7 @@ impl Resolver {
     /// the caller does not know which language wrote the string.
     pub(super) fn path_root(path: &str) -> &str {
         let trimmed = path.strip_prefix("::").unwrap_or(path);
-        trimmed
+        let root = trimmed
             .split("::")
             .next()
             .unwrap_or(trimmed)
@@ -328,7 +328,10 @@ impl Resolver {
             .unwrap_or(trimmed)
             .split('/')
             .next()
-            .unwrap_or(trimmed)
+            .unwrap_or(trimmed);
+        root.strip_suffix("()")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(root)
     }
 
     /// Whether any indexed file this family may resolve into declares `name`.
@@ -651,8 +654,10 @@ impl Resolver {
         if let Some(imports) = external {
             // `strings.TrimSpace()` / `assert.Equal()`: the receiver is the
             // local handle for a module that resolved to no indexed file.
-            // A captured value bearing that name is a different binding.
-            if receiver_binding.is_none() {
+            // A captured value or local binding bearing that name is a different binding.
+            if receiver_binding.is_none()
+                && !self.scope_declares_local(file_path, enclosing_symbol, root)
+            {
                 if let Some(module) = imports.get(root) {
                     return UnresolvedClass::External {
                         module: module.clone(),
