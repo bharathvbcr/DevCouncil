@@ -189,6 +189,11 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V39_TO_V40: canonical `topology_role` columns on architecture tables.
+        40 => {
+            "ALTER TABLE generation_subsystems DROP COLUMN topology_role;
+             ALTER TABLE generation_file_subsystems DROP COLUMN topology_role;"
+        }
         // MIGRATION_V38_TO_V39: generation-scoped package boundary tables.
         39 => v27_shape::REDUCE_V39_TO_V38,
         // MIGRATION_V37_TO_V38: `build_history` structural summary columns.

@@ -1,4 +1,5 @@
 pub mod arch;
+pub mod arch_model;
 pub mod bloat;
 pub mod clones;
 pub mod clustering;
@@ -28,6 +29,13 @@ pub use arch::{
     BoundaryConfig, BoundaryDefaults, BoundaryRule, BoundaryViolation, RuleAction, SubsystemCycle,
     SubsystemDef, SubsystemEdge, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE, SUBSYSTEM_CYCLE_CAP,
     SUBSYSTEM_CYCLE_EDGE_CAP,
+};
+pub use arch_model::{
+    ancestor_chain, build_subsystem_summary, classify_topology_role, infer_semantic_layer,
+    is_entry_point_extraction, is_in_subsystem_subtree, materialize_parent_subsystems,
+    parent_subsystem_of, resolve_relative_import_path, semantic_layer_rank, subsystem_depth,
+    subsystem_id_for_path, ArchitectureModel, CanonicalFileSubsystem, CanonicalLayer,
+    CanonicalSubsystem, CanonicalSubsystemEdge, MAX_SAMPLE_SUBSYSTEM_EDGES,
 };
 pub use bloat::{
     analyze_bloat, symbol_sizes_from_extractions, BloatSummary, BloatThresholds, GodFile,

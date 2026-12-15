@@ -1080,6 +1080,7 @@ impl<'a> StoreQueryEngine<'a> {
                         seeds_total: 0,
                         seeds_omitted: 0,
                         total_impacted: 0,
+                        architectural_layers: Vec::new(),
                     },
                 });
             };
@@ -1131,6 +1132,7 @@ impl<'a> StoreQueryEngine<'a> {
                     ),
                 );
             }
+            self.annotate_blast_radius_architecture(&mut blast_radius)?;
             Ok(LayeredImpact {
                 edges,
                 blast_radius,
@@ -1165,6 +1167,7 @@ impl<'a> StoreQueryEngine<'a> {
                     seeds_total: 0,
                     seeds_omitted: 0,
                     total_impacted: 0,
+                    architectural_layers: Vec::new(),
                 },
             };
             if targets.is_empty() {
@@ -1194,11 +1197,115 @@ impl<'a> StoreQueryEngine<'a> {
             let failed = self.note_failed_parses(&mut edges)?;
             blast_radius.layers.walk_incomplete =
                 devmap_analyze::combine_reasons(blast_radius.layers.walk_incomplete.take(), failed);
+            self.annotate_blast_radius_architecture(&mut blast_radius)?;
             Ok(LayeredImpact {
                 edges,
                 blast_radius,
             })
         })
+    }
+
+    /// Annotate a [`BlastRadius`] with canonical architectural `semantic_layer`,
+    /// `topology_role`, and `subsystem_id` groupings derived from the persisted
+    /// canonical architecture tables. Keeps BFS hop rings (`depth`) intact.
+    fn annotate_blast_radius_architecture(
+        &self,
+        blast_radius: &mut BlastRadius,
+    ) -> anyhow::Result<()> {
+        if blast_radius.layers.items.is_empty() {
+            return Ok(());
+        }
+        let Some(stored_arch) = self.store.latest_architecture()? else {
+            return Ok(());
+        };
+        let by_file: BTreeMap<&str, (&str, &str, &str)> = stored_arch
+            .files
+            .iter()
+            .map(|f| {
+                (
+                    f.file_path.as_str(),
+                    (
+                        f.subsystem_id.as_str(),
+                        f.layer_name.as_str(),
+                        f.topology_role.as_str(),
+                    ),
+                )
+            })
+            .collect();
+        let by_sub: BTreeMap<&str, (&str, &str)> = stored_arch
+            .subsystems
+            .iter()
+            .map(|s| {
+                (
+                    s.subsystem_id.as_str(),
+                    (s.layer_name.as_str(), s.topology_role.as_str()),
+                )
+            })
+            .collect();
+
+        let group_nodes = |nodes: &[String]| -> Vec<ImpactLayerGroup> {
+            type SubsystemNodes = (String, BTreeSet<String>);
+            type LayerBuckets = BTreeMap<(i32, String), BTreeMap<String, SubsystemNodes>>;
+            // (rank, semantic_layer) -> subsystem_id -> (topology_role, BTreeSet<node>)
+            let mut by_layer: LayerBuckets = BTreeMap::new();
+            for node in nodes {
+                let file_path = node
+                    .split_once("::")
+                    .map(|(f, _)| f)
+                    .unwrap_or(node.as_str());
+                let (subsystem_id, semantic_layer, topology_role) =
+                    if let Some(&(sub, layer, role)) = by_file.get(file_path) {
+                        (sub.to_string(), layer.to_string(), role.to_string())
+                    } else {
+                        let sub = devmap_store::architecture::subsystem_id_for_path(file_path);
+                        let (layer, role) =
+                            by_sub.get(sub.as_str()).copied().unwrap_or_else(|| {
+                                (
+                                    devmap_store::architecture::infer_layer(&sub, &[file_path]).0,
+                                    "isolated",
+                                )
+                            });
+                        (sub, layer.to_string(), role.to_string())
+                    };
+                let rank = devmap_store::architecture::layer_rank(&semantic_layer);
+                let sub_entry = by_layer
+                    .entry((rank, semantic_layer))
+                    .or_default()
+                    .entry(subsystem_id)
+                    .or_insert_with(|| (topology_role, BTreeSet::new()));
+                sub_entry.1.insert(node.clone());
+            }
+
+            by_layer
+                .into_iter()
+                .map(|((rank, semantic_layer), subs)| {
+                    let subsystems = subs
+                        .into_iter()
+                        .map(
+                            |(subsystem_id, (topology_role, node_set))| ImpactSubsystemGroup {
+                                subsystem_id,
+                                semantic_layer: semantic_layer.clone(),
+                                topology_role,
+                                nodes: node_set.into_iter().collect(),
+                            },
+                        )
+                        .collect();
+                    ImpactLayerGroup {
+                        semantic_layer,
+                        rank,
+                        subsystems,
+                    }
+                })
+                .collect()
+        };
+
+        let mut all_nodes: Vec<String> = Vec::new();
+        for band in &mut blast_radius.layers.items {
+            band.architectural_layers = group_nodes(&band.nodes);
+            all_nodes.extend(band.nodes.iter().cloned());
+        }
+        blast_radius.architectural_layers = group_nodes(&all_nodes);
+        Ok(())
     }
 
     /// Answer both call-graph directions for several targets in one pass.
@@ -2413,6 +2520,7 @@ impl<'a> StoreQueryEngine<'a> {
                 seeds_total: 0,
                 seeds_omitted: 0,
                 total_impacted: 0,
+                architectural_layers: Vec::new(),
             });
             return Ok((response, bands, deferred_start));
         }
@@ -2686,6 +2794,7 @@ impl<'a> StoreQueryEngine<'a> {
                 seeds_total: 0,
                 seeds_omitted: 0,
                 total_impacted: 0,
+                architectural_layers: Vec::new(),
             },
             budget,
             scope: None,
@@ -2974,6 +3083,7 @@ impl<'a> StoreQueryEngine<'a> {
                 seeds_total: 0,
                 seeds_omitted: 0,
                 total_impacted: 0,
+                architectural_layers: Vec::new(),
             },
         };
         if self.store.latest_generation_id()?.is_none() {

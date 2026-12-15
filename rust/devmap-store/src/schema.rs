@@ -2089,7 +2089,17 @@ CREATE INDEX IF NOT EXISTS idx_generation_package_deps_target
     ON generation_package_deps(generation_id, target_package_id);
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 39;
+/// v40: persist canonical `topology_role` (`entry`, `orchestration`, `domain`,
+/// `foundation`, `isolated`) alongside semantic `layer_name` on
+/// `generation_subsystems` and `generation_file_subsystems`. Additive columns
+/// with a constant default that v30..v39 readers never select, so
+/// `MIN_READER_SCHEMA_VERSION` stays 30.
+pub const MIGRATION_V39_TO_V40: &str = r#"
+ALTER TABLE generation_subsystems ADD COLUMN topology_role TEXT NOT NULL DEFAULT 'isolated';
+ALTER TABLE generation_file_subsystems ADD COLUMN topology_role TEXT NOT NULL DEFAULT 'isolated';
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 40;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2142,6 +2152,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (37, 30),
     (38, 30),
     (39, 30),
+    (40, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2240,6 +2251,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V37_TO_V38,
     // v39 adds generation-scoped package boundary tables.
     MIGRATION_V38_TO_V39,
+    // v40 adds canonical `topology_role` to generation architecture tables.
+    MIGRATION_V39_TO_V40,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

@@ -3258,6 +3258,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "file_count",
             "symbol_count",
             "entry_points_json",
+            "topology_role",
         ],
     ),
     (
@@ -3268,6 +3269,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "subsystem_id",
             "layer_name",
             "is_entry_point",
+            "topology_role",
         ],
     ),
     (

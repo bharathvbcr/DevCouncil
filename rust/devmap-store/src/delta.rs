@@ -64,6 +64,7 @@ CREATE TABLE IF NOT EXISTS delta_file_subsystems (
     path           TEXT PRIMARY KEY,
     subsystem_id   TEXT NOT NULL,
     layer_name     TEXT NOT NULL,
+    topology_role  TEXT NOT NULL DEFAULT 'isolated',
     is_entry_point INTEGER NOT NULL CHECK (is_entry_point IN (0, 1)),
     symbol_count   INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (path) REFERENCES delta_files(path) ON DELETE CASCADE
@@ -88,6 +89,7 @@ CREATE TABLE IF NOT EXISTS delta_file_subsystems (
     path           TEXT PRIMARY KEY,
     subsystem_id   TEXT NOT NULL,
     layer_name     TEXT NOT NULL,
+    topology_role  TEXT NOT NULL DEFAULT 'isolated',
     is_entry_point INTEGER NOT NULL CHECK (is_entry_point IN (0, 1)),
     symbol_count   INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (path) REFERENCES delta_files(path) ON DELETE CASCADE
@@ -142,11 +144,17 @@ pub struct DeltaEdgeRecord {
     pub confidence: u8,
 }
 
+fn default_delta_topology_role() -> String {
+    "isolated".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeltaFileSubsystemRecord {
     pub path: String,
     pub subsystem_id: String,
     pub layer_name: String,
+    #[serde(default = "default_delta_topology_role")]
+    pub topology_role: String,
     pub is_entry_point: bool,
     pub symbol_count: u32,
 }
@@ -1076,20 +1084,46 @@ impl DeltaStore {
             |row| row.get(0),
         )?;
         let file_subsystems = if has_file_subsystems > 0 {
-            let mut stmt = conn.prepare(
-                "SELECT path, subsystem_id, layer_name, is_entry_point, symbol_count
-                 FROM delta_file_subsystems ORDER BY path",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok(DeltaFileSubsystemRecord {
-                    path: row.get(0)?,
-                    subsystem_id: row.get(1)?,
-                    layer_name: row.get(2)?,
-                    is_entry_point: row.get::<_, i64>(3)? != 0,
-                    symbol_count: u32::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(0),
-                })
-            })?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
+            let has_topology_role =
+                delta_table_has_column(&conn, "delta_file_subsystems", "topology_role")?;
+            if has_topology_role {
+                let mut stmt = conn.prepare(
+                    "SELECT path, subsystem_id, layer_name, topology_role, is_entry_point, symbol_count
+                     FROM delta_file_subsystems ORDER BY path",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok(DeltaFileSubsystemRecord {
+                        path: row.get(0)?,
+                        subsystem_id: row.get(1)?,
+                        layer_name: row.get(2)?,
+                        topology_role: row.get(3)?,
+                        is_entry_point: row.get::<_, i64>(4)? != 0,
+                        symbol_count: u32::try_from(row.get::<_, i64>(5)?.max(0)).unwrap_or(0),
+                    })
+                })?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT path, subsystem_id, layer_name, is_entry_point, symbol_count
+                     FROM delta_file_subsystems ORDER BY path",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    let is_entry_point = row.get::<_, i64>(3)? != 0;
+                    Ok(DeltaFileSubsystemRecord {
+                        path: row.get(0)?,
+                        subsystem_id: row.get(1)?,
+                        layer_name: row.get(2)?,
+                        topology_role: if is_entry_point {
+                            "entry".to_string()
+                        } else {
+                            "isolated".to_string()
+                        },
+                        is_entry_point,
+                        symbol_count: u32::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(0),
+                    })
+                })?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            }
         } else {
             Vec::new()
         };
@@ -1155,6 +1189,17 @@ impl DeltaStore {
     }
 }
 
+fn delta_table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info(\"{table}\")"))?;
+    let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for name in names {
+        if name? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Record one live file's subsystem row and the subsystem edges its imports
 /// imply, so a stacked architecture query sees the lane's edits. Every delta
 /// writer that upserts an extraction calls this; the rows cascade away with
@@ -1165,17 +1210,25 @@ fn insert_file_architecture(
     extraction: &Extraction,
     edges: &[DeltaEdgeRecord],
 ) -> Result<()> {
+    if !delta_table_has_column(conn, "delta_file_subsystems", "topology_role")? {
+        conn.execute(
+            "ALTER TABLE delta_file_subsystems ADD COLUMN topology_role TEXT NOT NULL DEFAULT 'isolated'",
+            [],
+        )?;
+    }
     let subsystem_id = crate::architecture::subsystem_id_for_path(rel_path);
     let (layer_name, _) = crate::architecture::infer_layer(&subsystem_id, &[rel_path]);
     let is_entry_point = crate::architecture::is_entry_point_extraction(extraction);
+    let topology_role = if is_entry_point { "entry" } else { "isolated" };
     conn.execute(
         "INSERT OR REPLACE INTO delta_file_subsystems
-                (path, subsystem_id, layer_name, is_entry_point, symbol_count)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+                (path, subsystem_id, layer_name, topology_role, is_entry_point, symbol_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             rel_path,
             subsystem_id,
             layer_name,
+            topology_role,
             is_entry_point as i32,
             extraction.symbols.len() as i64,
         ],

@@ -835,6 +835,23 @@ pub struct SymbolHit {
     pub score: f32,
 }
 
+/// Impacted items grouped by canonical subsystem within an architectural layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImpactSubsystemGroup {
+    pub subsystem_id: String,
+    pub semantic_layer: String,
+    pub topology_role: String,
+    pub nodes: Vec<String>,
+}
+
+/// Impacted items grouped by canonical architectural semantic layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImpactLayerGroup {
+    pub semantic_layer: String,
+    pub rank: i32,
+    pub subsystems: Vec<ImpactSubsystemGroup>,
+}
+
 /// One distance band of an inbound blast radius.
 ///
 /// `nodes` is what the walk reached at exactly this depth; `node_count` is how
@@ -866,6 +883,10 @@ pub struct BlastLayer {
     /// as `direct`. Depth is unchanged: a dispatch caller is still one hop.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dispatch: Vec<String>,
+    /// Sampled nodes in this BFS hop band grouped by canonical architectural
+    /// `semantic_layer` and `subsystem_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub architectural_layers: Vec<ImpactLayerGroup>,
 }
 
 /// What an inbound walk from a set of seeds reaches, banded by distance.
@@ -897,6 +918,10 @@ pub struct BlastRadius {
     pub layers: Response<BlastLayer>,
     /// Distinct nodes reached, excluding the seeds themselves.
     pub total_impacted: u32,
+    /// Sampled impacted nodes across BFS rings, grouped by canonical
+    /// architectural `semantic_layer` and `subsystem_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub architectural_layers: Vec<ImpactLayerGroup>,
 }
 
 /// An `impact` answer together with how far each reached symbol actually is.

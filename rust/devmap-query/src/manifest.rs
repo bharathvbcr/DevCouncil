@@ -453,6 +453,11 @@ fn consumer_manifest_json(
     inventory_capped_from: Option<usize>,
     packages: Option<&devmap_extract::PackageManifestSet>,
 ) -> String {
+    let arch_model = devmap_analyze::arch_model::ArchitectureModel::build(
+        extractions,
+        edges,
+        &analysis.communities,
+    );
     let mut languages: BTreeSet<String> = BTreeSet::new();
     // Frameworks, from the routes that prove them.
     //
@@ -495,6 +500,16 @@ fn consumer_manifest_json(
             }
         }
         let area = file_owner_area(&ext.file_path, packages, &community_roots);
+        let file_arch = arch_model.file_by_path(&ext.file_path);
+        let file_subsystem_id = file_arch
+            .map(|f| f.subsystem_id.as_str())
+            .unwrap_or_else(|| area.as_str());
+        let file_semantic_layer = file_arch
+            .map(|f| f.semantic_layer.as_str())
+            .unwrap_or("other");
+        let file_topology_role = file_arch
+            .map(|f| f.topology_role.as_str())
+            .unwrap_or("isolated");
         // No `summary` key. It was emitted as a constant `""` on every one of
         // these entries — 1,306 of them on this repository — and nothing reads
         // it: not the Python consumers, not the agent guides, not the visualizer
@@ -504,6 +519,9 @@ fn consumer_manifest_json(
         files.push(json!({
             "path": ext.file_path,
             "area": area,
+            "subsystem_id": file_subsystem_id,
+            "semantic_layer": file_semantic_layer,
+            "topology_role": file_topology_role,
             "kind": file_kind(&ext.file_path, lang),
             "language": lang,
         }));
@@ -849,14 +867,37 @@ fn consumer_manifest_json(
                             }) && is_entry_root(ext)
                         })
                 });
-            let layer = subsystem_layer(has_entry_root, fan_in, fan_out);
+            let canon_sub = arch_model.subsystem_by_id(area);
+            let subsystem_id = canon_sub.map(|s| s.subsystem_id.as_str()).unwrap_or(area);
+            let parent_id: Option<String> = canon_sub
+                .map(|s| s.parent_id.clone())
+                .unwrap_or_else(|| devmap_analyze::arch_model::parent_subsystem_of(area));
+            let depth = canon_sub
+                .map(|s| s.depth)
+                .unwrap_or_else(|| devmap_analyze::arch_model::subsystem_depth(area));
+            let semantic_layer =
+                canon_sub
+                    .map(|s| s.semantic_layer.as_str())
+                    .unwrap_or_else(|| {
+                        devmap_analyze::arch_model::infer_semantic_layer(area, &area_files).0
+                    });
+            let topology_role = canon_sub
+                .map(|s| s.topology_role.as_str())
+                .unwrap_or_else(|| subsystem_layer(has_entry_root, fan_in, fan_out));
             let key_exports = subsystem_key_exports(&area_files, &extractions_by_path);
             let mut obj = json!({
                 "area": area,
-                "layer": layer,
+                "subsystem_id": subsystem_id,
+                "parent_id": parent_id,
+                "depth": depth,
+                // Legacy `layer` field now equals canonical `semantic_layer` so
+                // `repo_map.json` agrees 100% with SQLite `generation_subsystems.layer_name`.
+                "layer": semantic_layer,
+                "semantic_layer": semantic_layer,
+                "topology_role": topology_role,
                 "summary": subsystem_summary(
                     area,
-                    layer,
+                    semantic_layer,
                     &area_files,
                     &bucket_counts,
                     &key_exports,
@@ -3609,12 +3650,19 @@ mod tests {
         };
 
         let cli = by_area("cli");
-        assert_eq!(cli["layer"], json!("entry"));
+        assert_eq!(cli["subsystem_id"], json!("cli"));
+        assert_eq!(cli["parent_id"], json!(null));
+        assert_eq!(cli["depth"], json!(0));
+        assert_eq!(cli["semantic_layer"], json!("cli"));
+        assert_eq!(cli["layer"], json!("cli"));
+        assert_eq!(cli["topology_role"], json!("entry"));
         assert_eq!(cli["depends_on"], json!(["orch"]));
         assert_eq!(cli["depended_by"], json!([]));
 
         let orch = by_area("orch");
-        assert_eq!(orch["layer"], json!("orchestration"));
+        assert_eq!(orch["semantic_layer"], json!("other"));
+        assert_eq!(orch["layer"], json!("other"));
+        assert_eq!(orch["topology_role"], json!("orchestration"));
         assert_eq!(orch["depends_on"], json!(["domain", "foundation"]));
         assert_eq!(orch["depended_by"], json!(["cli"]));
         assert_eq!(
@@ -3624,22 +3672,28 @@ mod tests {
         );
 
         let domain = by_area("domain");
-        assert_eq!(domain["layer"], json!("domain"));
+        assert_eq!(domain["semantic_layer"], json!("core"));
+        assert_eq!(domain["layer"], json!("core"));
+        assert_eq!(domain["topology_role"], json!("domain"));
         assert_eq!(domain["depends_on"], json!(["foundation"]));
         assert_eq!(domain["depended_by"], json!(["orch"]));
         assert_eq!(domain["key_exports"], json!(["Order", "process_order"]));
         let domain_summary = domain["summary"].as_str().unwrap();
-        assert!(domain_summary.starts_with("domain: domain layer, "));
+        assert!(domain_summary.starts_with("domain: core layer, "));
         assert!(domain_summary.contains("exports: Order, process_order"));
         assert!(domain_summary.contains("depends on 1, depended on by 1"));
 
         let foundation = by_area("foundation");
-        assert_eq!(foundation["layer"], json!("foundation"));
+        assert_eq!(foundation["semantic_layer"], json!("other"));
+        assert_eq!(foundation["layer"], json!("other"));
+        assert_eq!(foundation["topology_role"], json!("foundation"));
         assert_eq!(foundation["depends_on"], json!([]));
         assert_eq!(foundation["depended_by"], json!(["domain", "orch"]));
 
         let isolated = by_area("isolated");
-        assert_eq!(isolated["layer"], json!("isolated"));
+        assert_eq!(isolated["semantic_layer"], json!("other"));
+        assert_eq!(isolated["layer"], json!("other"));
+        assert_eq!(isolated["topology_role"], json!("isolated"));
         assert_eq!(isolated["role_files"]["docs"], json!(["isolated/notes.md"]));
         assert!(isolated["summary"]
             .as_str()

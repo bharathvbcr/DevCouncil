@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use devmap_store::architecture::{
-    build_subsystem_summary, infer_layer, layer_rank, parent_subsystem_of, subsystem_depth,
-    subsystem_id_for_path, StoredArchitecture, StoredFileSubsystem, StoredLayer, StoredSubsystem,
-    StoredSubsystemEdge, MAX_SAMPLE_SUBSYSTEM_EDGES,
+    build_subsystem_summary, classify_topology_role, infer_layer, layer_rank, parent_subsystem_of,
+    subsystem_depth, subsystem_id_for_path, StoredArchitecture, StoredFileSubsystem, StoredLayer,
+    StoredSubsystem, StoredSubsystemEdge, MAX_SAMPLE_SUBSYSTEM_EDGES,
 };
 use devmap_store::{DeltaArchitectureOverrides, DeltaEdgeRecord, DeltaSymbolRecord};
 use serde::{Deserialize, Serialize};
@@ -45,7 +45,10 @@ pub struct ArchitectureLayer {
 pub struct ArchitectureSubsystem {
     pub subsystem_id: String,
     pub name: String,
+    /// Legacy alias for `semantic_layer`, preserved for backward compatibility.
     pub layer: String,
+    pub semantic_layer: String,
+    pub topology_role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     pub depth: u32,
@@ -168,6 +171,7 @@ pub fn merge_architecture_with_delta(
                 file_path: rec.path.clone(),
                 subsystem_id: rec.subsystem_id.clone(),
                 layer_name: rec.layer_name.clone(),
+                topology_role: rec.topology_role.clone(),
                 is_entry_point: rec.is_entry_point,
             },
         );
@@ -179,7 +183,8 @@ pub fn merge_architecture_with_delta(
             .or_default() += 1;
     }
 
-    // Group merged files by subsystem_id.
+    // Group merged files by direct subsystem_id and materialize every missing
+    // intermediate parent directory so `parent_id` never dangles.
     let mut files_by_sub: BTreeMap<String, Vec<&StoredFileSubsystem>> = BTreeMap::new();
     for file in merged_files.values() {
         files_by_sub
@@ -187,101 +192,22 @@ pub fn merge_architecture_with_delta(
             .or_default()
             .push(file);
     }
-
-    let mut subsystems = Vec::with_capacity(files_by_sub.len());
-    let mut layer_acc: BTreeMap<String, (i32, u32, u32)> = BTreeMap::new();
-
-    for (sub_id, sub_files) in &files_by_sub {
-        let paths: Vec<&str> = sub_files.iter().map(|f| f.file_path.as_str()).collect();
-        let (inferred_layer, inferred_rank) = infer_layer(sub_id, &paths);
-        let layer_name = base_sub_map
-            .get(sub_id)
-            .map(|b| b.layer_name.as_str())
-            .unwrap_or(inferred_layer);
-        let rank = if base_sub_map.contains_key(sub_id) {
-            layer_rank(layer_name)
-        } else {
-            inferred_rank
-        };
-        let parent_id = parent_subsystem_of(sub_id);
-        let depth = subsystem_depth(sub_id);
-        let file_count = sub_files.len() as u32;
-        let mut entry_points: Vec<String> = sub_files
-            .iter()
-            .filter(|f| f.is_entry_point)
-            .map(|f| f.file_path.clone())
-            .collect();
-        entry_points.sort();
-        entry_points.dedup();
-
-        // Approximate updated symbol count: preserve base symbol count adjusted
-        // for delta additions/removals.
-        let base_sym = base_sub_map
-            .get(sub_id)
-            .map(|b| b.symbol_count)
-            .unwrap_or(0);
-        let base_fc = base_file_counts.get(sub_id).copied().unwrap_or(0);
-        let delta_syms = delta_symbol_counts_by_sub.get(sub_id).copied().unwrap_or(0);
-        let delta_fc = delta_file_counts_by_sub.get(sub_id).copied().unwrap_or(0);
-        let symbol_count = if base_fc == 0 {
-            delta_syms
-        } else if delta_fc == 0 && file_count == base_fc {
-            base_sym
-        } else {
-            // Pro-rate surviving base files and add delta symbol counts.
-            let surviving_base = file_count.saturating_sub(delta_fc);
-            let scaled_base = ((u64::from(base_sym) * u64::from(surviving_base))
-                / u64::from(base_fc.max(1))) as u32;
-            scaled_base.saturating_add(delta_syms)
-        };
-
-        let cohesion_score = base_sub_map
-            .get(sub_id)
-            .map(|b| b.cohesion_score)
-            .unwrap_or(0.0);
-        let summary =
-            build_subsystem_summary(sub_id, layer_name, file_count, symbol_count, &entry_points);
-
-        let layer_entry = layer_acc
-            .entry(layer_name.to_string())
-            .or_insert((rank, 0, 0));
-        layer_entry.1 = layer_entry.1.saturating_add(1);
-        layer_entry.2 = layer_entry.2.saturating_add(file_count);
-
-        subsystems.push(StoredSubsystem {
-            subsystem_id: sub_id.clone(),
-            name: sub_id.clone(),
-            layer_name: layer_name.to_string(),
-            parent_id,
-            depth,
-            summary,
-            cohesion_score,
-            file_count,
-            symbol_count,
-            entry_points,
-        });
+    let mut all_sub_ids: BTreeSet<String> = BTreeSet::new();
+    for sub_id in files_by_sub.keys() {
+        all_sub_ids.insert(sub_id.clone());
+        let mut cursor = parent_subsystem_of(sub_id);
+        while let Some(parent) = cursor {
+            if !all_sub_ids.insert(parent.clone()) {
+                break;
+            }
+            cursor = parent_subsystem_of(&parent);
+        }
     }
 
-    let active_subs: BTreeSet<&str> = files_by_sub.keys().map(String::as_str).collect();
+    let active_subs: BTreeSet<&str> = all_sub_ids.iter().map(String::as_str).collect();
 
-    let mut layers: Vec<StoredLayer> = layer_acc
-        .into_iter()
-        .map(
-            |(layer_name, (rank, subsystem_count, file_count))| StoredLayer {
-                layer_name,
-                rank,
-                subsystem_count,
-                file_count,
-            },
-        )
-        .collect();
-    layers.sort_by(|a, b| {
-        a.rank
-            .cmp(&b.rank)
-            .then_with(|| a.layer_name.cmp(&b.layer_name))
-    });
-
-    // Merge cross-subsystem edges.
+    // Merge cross-subsystem edges first so topology_role can be derived from
+    // the merged directed coupling graph.
     let mut edge_acc: BTreeMap<(String, String), (u32, BTreeSet<String>)> = BTreeMap::new();
     for edge in base.edges {
         if !active_subs.contains(edge.source_subsystem.as_str())
@@ -387,11 +313,152 @@ pub fn merge_architecture_with_delta(
             .then_with(|| a.target_subsystem.cmp(&b.target_subsystem))
     });
 
+    // Compute subtree-external fan-in / fan-out and entry roots for topology_role.
+    let mut fan_out_peers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut fan_in_peers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for edge in &edges {
+        for sub_id in &all_sub_ids {
+            let src_in = sub_id == "."
+                || edge.source_subsystem == *sub_id
+                || edge.source_subsystem.starts_with(&format!("{sub_id}/"));
+            let dst_in = sub_id == "."
+                || edge.target_subsystem == *sub_id
+                || edge.target_subsystem.starts_with(&format!("{sub_id}/"));
+            if src_in && !dst_in {
+                fan_out_peers
+                    .entry(sub_id.as_str())
+                    .or_default()
+                    .insert(edge.target_subsystem.as_str());
+            } else if dst_in && !src_in {
+                fan_in_peers
+                    .entry(sub_id.as_str())
+                    .or_default()
+                    .insert(edge.source_subsystem.as_str());
+            }
+        }
+    }
+
+    let mut subsystems = Vec::with_capacity(all_sub_ids.len());
+    let mut layer_acc: BTreeMap<String, (i32, u32, u32)> = BTreeMap::new();
+    let mut sub_topology: BTreeMap<String, String> = BTreeMap::new();
+
+    for sub_id in &all_sub_ids {
+        let sub_files = files_by_sub.get(sub_id).map(Vec::as_slice).unwrap_or(&[]);
+        let paths: Vec<&str> = sub_files.iter().map(|f| f.file_path.as_str()).collect();
+        let (inferred_layer, inferred_rank) = infer_layer(sub_id, &paths);
+        let layer_name = base_sub_map
+            .get(sub_id)
+            .map(|b| b.layer_name.as_str())
+            .unwrap_or(inferred_layer);
+        let rank = if base_sub_map.contains_key(sub_id) {
+            layer_rank(layer_name)
+        } else {
+            inferred_rank
+        };
+        let parent_id = parent_subsystem_of(sub_id);
+        let depth = subsystem_depth(sub_id);
+        let file_count = sub_files.len() as u32;
+        let mut entry_points: Vec<String> = sub_files
+            .iter()
+            .filter(|f| f.is_entry_point)
+            .map(|f| f.file_path.clone())
+            .collect();
+        entry_points.sort();
+        entry_points.dedup();
+
+        let has_entry_root = !entry_points.is_empty()
+            || merged_files.values().any(|f| {
+                f.is_entry_point
+                    && (sub_id == "."
+                        || f.subsystem_id == *sub_id
+                        || f.subsystem_id.starts_with(&format!("{sub_id}/")))
+            });
+        let fan_in = fan_in_peers.get(sub_id.as_str()).map_or(0, BTreeSet::len);
+        let fan_out = fan_out_peers.get(sub_id.as_str()).map_or(0, BTreeSet::len);
+        let topology_role = classify_topology_role(has_entry_root, fan_in, fan_out).to_string();
+        sub_topology.insert(sub_id.clone(), topology_role.clone());
+
+        // Approximate updated symbol count: preserve base symbol count adjusted
+        // for delta additions/removals.
+        let base_sym = base_sub_map
+            .get(sub_id)
+            .map(|b| b.symbol_count)
+            .unwrap_or(0);
+        let base_fc = base_file_counts.get(sub_id).copied().unwrap_or(0);
+        let delta_syms = delta_symbol_counts_by_sub.get(sub_id).copied().unwrap_or(0);
+        let delta_fc = delta_file_counts_by_sub.get(sub_id).copied().unwrap_or(0);
+        let symbol_count = if base_fc == 0 {
+            delta_syms
+        } else if delta_fc == 0 && file_count == base_fc {
+            base_sym
+        } else {
+            // Pro-rate surviving base files and add delta symbol counts.
+            let surviving_base = file_count.saturating_sub(delta_fc);
+            let scaled_base = ((u64::from(base_sym) * u64::from(surviving_base))
+                / u64::from(base_fc.max(1))) as u32;
+            scaled_base.saturating_add(delta_syms)
+        };
+
+        let cohesion_score = base_sub_map
+            .get(sub_id)
+            .map(|b| b.cohesion_score)
+            .unwrap_or(0.0);
+        let summary =
+            build_subsystem_summary(sub_id, layer_name, file_count, symbol_count, &entry_points);
+
+        let layer_entry = layer_acc
+            .entry(layer_name.to_string())
+            .or_insert((rank, 0, 0));
+        layer_entry.1 = layer_entry.1.saturating_add(1);
+        layer_entry.2 = layer_entry.2.saturating_add(file_count);
+
+        subsystems.push(StoredSubsystem {
+            subsystem_id: sub_id.clone(),
+            name: sub_id.clone(),
+            layer_name: layer_name.to_string(),
+            topology_role,
+            parent_id,
+            depth,
+            summary,
+            cohesion_score,
+            file_count,
+            symbol_count,
+            entry_points,
+        });
+    }
+
+    let mut layers: Vec<StoredLayer> = layer_acc
+        .into_iter()
+        .map(
+            |(layer_name, (rank, subsystem_count, file_count))| StoredLayer {
+                layer_name,
+                rank,
+                subsystem_count,
+                file_count,
+            },
+        )
+        .collect();
+    layers.sort_by(|a, b| {
+        a.rank
+            .cmp(&b.rank)
+            .then_with(|| a.layer_name.cmp(&b.layer_name))
+    });
+
+    let files = merged_files
+        .into_values()
+        .map(|mut f| {
+            if let Some(role) = sub_topology.get(&f.subsystem_id) {
+                f.topology_role = role.clone();
+            }
+            f
+        })
+        .collect();
+
     StoredArchitecture {
         generation_id: base.generation_id,
         layers,
         subsystems,
-        files: merged_files.into_values().collect(),
+        files,
         edges,
     }
 }
@@ -474,6 +541,8 @@ pub fn build_architecture_report(
             subsystem_id: sub.subsystem_id.clone(),
             name: sub.name.clone(),
             layer: sub.layer_name.clone(),
+            semantic_layer: sub.layer_name.clone(),
+            topology_role: sub.topology_role.clone(),
             parent_id: sub.parent_id.clone(),
             depth: sub.depth,
             summary: sub.summary.clone(),
@@ -642,6 +711,7 @@ mod tests {
                     subsystem_id: "api".to_string(),
                     name: "api".to_string(),
                     layer_name: "api".to_string(),
+                    topology_role: "entry".to_string(),
                     parent_id: None,
                     depth: 0,
                     summary: "api subsystem".to_string(),
@@ -654,6 +724,7 @@ mod tests {
                     subsystem_id: "core/domain".to_string(),
                     name: "core/domain".to_string(),
                     layer_name: "core".to_string(),
+                    topology_role: "foundation".to_string(),
                     parent_id: Some("core".to_string()),
                     depth: 1,
                     summary: "domain subsystem".to_string(),
@@ -666,6 +737,7 @@ mod tests {
                     subsystem_id: "store".to_string(),
                     name: "store".to_string(),
                     layer_name: "data".to_string(),
+                    topology_role: "isolated".to_string(),
                     parent_id: None,
                     depth: 0,
                     summary: "store subsystem".to_string(),
@@ -680,18 +752,21 @@ mod tests {
                     file_path: "api/handler.ts".to_string(),
                     subsystem_id: "api".to_string(),
                     layer_name: "api".to_string(),
+                    topology_role: "entry".to_string(),
                     is_entry_point: true,
                 },
                 StoredFileSubsystem {
                     file_path: "core/domain/model.ts".to_string(),
                     subsystem_id: "core/domain".to_string(),
                     layer_name: "core".to_string(),
+                    topology_role: "foundation".to_string(),
                     is_entry_point: false,
                 },
                 StoredFileSubsystem {
                     file_path: "store/db.ts".to_string(),
                     subsystem_id: "store".to_string(),
                     layer_name: "data".to_string(),
+                    topology_role: "isolated".to_string(),
                     is_entry_point: false,
                 },
             ],
@@ -765,6 +840,7 @@ mod tests {
                 path: "api/handler.ts".to_string(),
                 subsystem_id: "api".to_string(),
                 layer_name: "api".to_string(),
+                topology_role: "entry".to_string(),
                 is_entry_point: true,
                 symbol_count: 5,
             }],

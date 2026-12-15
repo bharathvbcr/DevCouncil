@@ -51,6 +51,7 @@ use serde_json::{json, Map, Value};
 /// because *that* is silent — the field simply loads as its default, and for
 /// `dead_clusters` that default said "the component pass never ran".
 pub const CODE_GRAPH_TOP_LEVEL_KEYS: &[&str] = &[
+    "architecture",
     "content_fingerprint",
     "dead_clusters",
     "dead_clusters_incomplete",
@@ -595,6 +596,9 @@ struct GraphProvenance {
 struct GraphCore {
     nodes: Vec<Value>,
     edges: Vec<Value>,
+    /// Compact canonical architecture summary (`layers` + `subsystems`) shared
+    /// once at the top level so individual nodes only carry lightweight ids/tags.
+    architecture: Value,
     /// id -> (line, kind label), so `dead_code` can carry the line and kind its
     /// schema declares instead of a zero that means nothing.
     node_index: BTreeMap<String, (u32, &'static str)>,
@@ -640,6 +644,11 @@ fn graph_core(
     provenance.regex_fallback_files = coverage.pattern_recovered_files;
     provenance.parse_failed_files = coverage.parse_failed_files;
     let communities = community_by_file(analysis);
+    let arch_model = devmap_analyze::arch_model::ArchitectureModel::build(
+        extractions,
+        edges,
+        &analysis.communities,
+    );
 
     let mut ordered: Vec<&Extraction> = extractions.iter().collect();
     ordered.sort_by(|left, right| left.file_path.cmp(&right.file_path));
@@ -662,6 +671,16 @@ fn graph_core(
             provenance.files_without_readable_source += 1;
         }
         let area = file_area(&ext.file_path);
+        let file_arch = arch_model.file_by_path(&ext.file_path);
+        let subsystem_id = file_arch
+            .map(|f| f.subsystem_id.as_str())
+            .unwrap_or(area.as_str());
+        let semantic_layer = file_arch
+            .map(|f| f.semantic_layer.as_str())
+            .unwrap_or("other");
+        let topology_role = file_arch
+            .map(|f| f.topology_role.as_str())
+            .unwrap_or("isolated");
         let community = communities
             .get(ext.file_path.as_str())
             .copied()
@@ -755,6 +774,9 @@ fn graph_core(
                 "line": line,
                 "end_line": end_line,
                 "area": area,
+                "subsystem_id": subsystem_id,
+                "semantic_layer": semantic_layer,
+                "topology_role": topology_role,
                 "language": ext.language,
                 "exported": symbol.is_exported,
                 "community": community,
@@ -846,6 +868,9 @@ fn graph_core(
                 "line": line,
                 "end_line": end_line,
                 "area": area,
+                "subsystem_id": subsystem_id,
+                "semantic_layer": semantic_layer,
+                "topology_role": topology_role,
                 "language": ext.language,
                 // An HTTP route is reached from outside the program by
                 // definition; there is no module boundary for it to be
@@ -883,6 +908,20 @@ fn graph_core(
                 .unwrap_or(contract_id);
             let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
             let area = file_area(rel_path);
+            let contract_sub_id = devmap_analyze::arch_model::subsystem_id_for_path(rel_path);
+            let (contract_semantic_layer, contract_topology_role) = arch_model
+                .subsystem_by_id(&contract_sub_id)
+                .map(|s| (s.semantic_layer.as_str(), s.topology_role.as_str()))
+                .unwrap_or_else(|| {
+                    (
+                        devmap_analyze::arch_model::infer_semantic_layer(
+                            &contract_sub_id,
+                            &[rel_path],
+                        )
+                        .0,
+                        "isolated",
+                    )
+                });
             let community = communities.get(contract_id).copied().unwrap_or_default();
             let language = contract_language(rel_path);
             let kind = node_kind_label(SymbolKind::Interface);
@@ -903,6 +942,9 @@ fn graph_core(
                 "line": 0,
                 "end_line": 0,
                 "area": area,
+                "subsystem_id": contract_sub_id,
+                "semantic_layer": contract_semantic_layer,
+                "topology_role": contract_topology_role,
                 "language": language,
                 "exported": true,
                 "community": community,
@@ -993,9 +1035,36 @@ fn graph_core(
 
     provenance.distinct_edge_endpoints_without_node = missing_endpoints.len();
 
+    let architecture = json!({
+        "layers": arch_model
+            .layers
+            .iter()
+            .map(|l| json!({
+                "layer": l.layer_name,
+                "rank": l.rank,
+                "subsystem_count": l.subsystem_count,
+                "file_count": l.file_count,
+            }))
+            .collect::<Vec<_>>(),
+        "subsystems": arch_model
+            .subsystems
+            .iter()
+            .map(|s| json!({
+                "subsystem_id": s.subsystem_id,
+                "parent_id": s.parent_id,
+                "depth": s.depth,
+                "semantic_layer": s.semantic_layer,
+                "topology_role": s.topology_role,
+                "file_count": s.file_count,
+                "symbol_count": s.symbol_count,
+            }))
+            .collect::<Vec<_>>(),
+    });
+
     GraphCore {
         nodes,
         edges: edge_values,
+        architecture,
         node_index,
         provenance,
     }
@@ -1038,6 +1107,7 @@ pub fn build_code_graph_value(
     let GraphCore {
         nodes,
         edges: edge_values,
+        architecture,
         node_index,
         mut provenance,
     } = graph_core(extractions, analysis, edges, repo_root);
@@ -1207,6 +1277,7 @@ pub fn build_code_graph_value(
 
     let payload = json!({
         "schema_version": CODE_GRAPH_SCHEMA_VERSION,
+        "architecture": architecture,
         "nodes": nodes,
         "edges": edge_values,
         "dead_code": dead_code,
@@ -1502,6 +1573,10 @@ fn oversized_code_graph_stub(bytes: u64, limit: u64, freshness: &FreshnessInfo) 
          rather than this file"
     );
     serde_json::to_string(&json!({
+        "architecture": {
+            "layers": [],
+            "subsystems": [],
+        },
         "content_fingerprint": null,
         "dead_clusters": [],
         "dead_clusters_incomplete": null,
@@ -2082,8 +2157,11 @@ mod tests {
                 "line",
                 "name",
                 "path",
+                "semantic_layer",
+                "subsystem_id",
+                "topology_role",
             ],
-            "GraphNode fields must match schema.py"
+            "GraphNode fields must include canonical architecture attributes"
         );
 
         let mut dead_keys: Vec<&str> = value["dead_code"][0]

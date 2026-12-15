@@ -2849,7 +2849,7 @@ impl Store {
             .collect::<Result<_>>()?;
 
         let mut sub_stmt = snapshot.prepare(
-            "SELECT subsystem_id, name, layer_name, parent_id, depth, summary,
+            "SELECT subsystem_id, name, layer_name, topology_role, parent_id, depth, summary,
                     cohesion_score, file_count, symbol_count, entry_points_json
              FROM generation_subsystems
              WHERE generation_id = ?1
@@ -2857,25 +2857,26 @@ impl Store {
         )?;
         let subsystems: Vec<StoredSubsystem> = sub_stmt
             .query_map(params![gen], |row| {
-                let ep_json: String = row.get(9)?;
+                let ep_json: String = row.get(10)?;
                 let entry_points: Vec<String> = serde_json::from_str(&ep_json).unwrap_or_default();
                 Ok(StoredSubsystem {
                     subsystem_id: row.get(0)?,
                     name: row.get(1)?,
                     layer_name: row.get(2)?,
-                    parent_id: row.get(3)?,
-                    depth: row.get(4)?,
-                    summary: row.get(5)?,
-                    cohesion_score: row.get::<_, f64>(6)? as f32,
-                    file_count: row.get(7)?,
-                    symbol_count: row.get(8)?,
+                    topology_role: row.get(3)?,
+                    parent_id: row.get(4)?,
+                    depth: row.get(5)?,
+                    summary: row.get(6)?,
+                    cohesion_score: row.get::<_, f64>(7)? as f32,
+                    file_count: row.get(8)?,
+                    symbol_count: row.get(9)?,
                     entry_points,
                 })
             })?
             .collect::<Result<_>>()?;
 
         let mut file_stmt = snapshot.prepare(
-            "SELECT p.path, gfs.subsystem_id, gfs.layer_name, gfs.is_entry_point
+            "SELECT p.path, gfs.subsystem_id, gfs.layer_name, gfs.topology_role, gfs.is_entry_point
              FROM generation_file_subsystems gfs
              JOIN paths p ON p.id = gfs.file_id
              WHERE gfs.generation_id = ?1
@@ -2887,7 +2888,8 @@ impl Store {
                     file_path: row.get(0)?,
                     subsystem_id: row.get(1)?,
                     layer_name: row.get(2)?,
-                    is_entry_point: row.get::<_, i64>(3)? != 0,
+                    topology_role: row.get(3)?,
+                    is_entry_point: row.get::<_, i64>(4)? != 0,
                 })
             })?
             .collect::<Result<_>>()?;

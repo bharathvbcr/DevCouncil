@@ -349,12 +349,28 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
                 .and_then(|extras| extras.get("liveness_reason"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let area = node.get("area").and_then(Value::as_str).unwrap_or("");
+            let subsystem_id = node
+                .get("subsystem_id")
+                .and_then(Value::as_str)
+                .unwrap_or(area);
+            let semantic_layer = node
+                .get("semantic_layer")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let topology_role = node
+                .get("topology_role")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             json!({
                 "id": id,
                 "name": node.get("name").and_then(Value::as_str).unwrap_or(id),
                 "kind": node.get("kind").and_then(Value::as_str).unwrap_or(""),
                 "path": path,
-                "area": node.get("area").and_then(Value::as_str).unwrap_or(""),
+                "area": area,
+                "subsystem_id": subsystem_id,
+                "semantic_layer": semantic_layer,
+                "topology_role": topology_role,
                 "community": node.get("community").and_then(Value::as_str).unwrap_or(""),
                 "language": node.get("language").and_then(Value::as_str).unwrap_or(""),
                 "liveness": liveness,
@@ -444,8 +460,14 @@ pub fn build_payload(graph: &Value, options: &VizOptions) -> Value {
         .map(Value::from)
         .unwrap_or(Value::Null);
 
+    let architecture = graph
+        .get("architecture")
+        .cloned()
+        .unwrap_or_else(|| json!({"layers": [], "subsystems": []}));
+
     json!({
         "level": if options.symbols { "symbol" } else { "file" },
+        "architecture": architecture,
         "nodes": nodes,
         "links": links,
         // Both numbers, always. The whole reason the cap is safe to have.
@@ -634,6 +656,8 @@ pub fn render_html_from_payload(mut payload: Value, options: &VizOptions) -> Str
         "unplaced_note": unplaced_note,
         "detail_fields": [
             ["Path", "path"], ["Kind", "kind"], ["Area", "area"],
+            ["Subsystem", "subsystem_id"], ["Layer", "semantic_layer"],
+            ["Topology", "topology_role"],
             ["Community", "community"], ["Language", "language"],
             ["Liveness", "liveness"], ["Why", "liveness_reason"],
         ],
@@ -938,6 +962,19 @@ pub fn build_payload_from_store(
 
     let shown: BTreeSet<&str> = candidates.iter().map(|n| n.id.as_str()).collect();
 
+    let stored_arch = store.latest_architecture()?.unwrap_or_default();
+    let arch_by_file: BTreeMap<&str, &devmap_store::architecture::StoredFileSubsystem> =
+        stored_arch
+            .files
+            .iter()
+            .map(|f| (f.file_path.as_str(), f))
+            .collect();
+    let arch_by_sub: BTreeMap<&str, &devmap_store::architecture::StoredSubsystem> = stored_arch
+        .subsystems
+        .iter()
+        .map(|s| (s.subsystem_id.as_str(), s))
+        .collect();
+
     // Only compute `LineIndex` for surviving symbol nodes (never for file
     // nodes, whose line is always 0).
     let mut line_cache: BTreeMap<&str, Option<devmap_extract::model::LineIndex>> = BTreeMap::new();
@@ -947,6 +984,22 @@ pub fn build_payload_from_store(
             let id = node.id.as_str();
             let path = node.path.as_str();
             let area = crate::artifacts::file_area(path);
+            let (subsystem_id, semantic_layer, topology_role) =
+                if let Some(f) = arch_by_file.get(path) {
+                    (
+                        f.subsystem_id.as_str(),
+                        f.layer_name.as_str(),
+                        f.topology_role.as_str(),
+                    )
+                } else if let Some(s) = arch_by_sub.get(area.as_str()) {
+                    (
+                        s.subsystem_id.as_str(),
+                        s.layer_name.as_str(),
+                        s.topology_role.as_str(),
+                    )
+                } else {
+                    (area.as_str(), "", "")
+                };
             let community = communities_by_file.get(path).copied().unwrap_or_default();
             let mut node_flags = Vec::new();
             if let Some(confidence) = dead.get(id) {
@@ -997,6 +1050,9 @@ pub fn build_payload_from_store(
                 "kind": node.kind,
                 "path": path,
                 "area": area,
+                "subsystem_id": subsystem_id,
+                "semantic_layer": semantic_layer,
+                "topology_role": topology_role,
                 "community": community,
                 "language": node.language,
                 "liveness": liveness,
@@ -1068,8 +1124,35 @@ pub fn build_payload_from_store(
         &symbol_sizes,
     );
 
+    let architecture = json!({
+        "layers": stored_arch
+            .layers
+            .iter()
+            .map(|l| json!({
+                "layer": l.layer_name,
+                "rank": l.rank,
+                "subsystem_count": l.subsystem_count,
+                "file_count": l.file_count,
+            }))
+            .collect::<Vec<_>>(),
+        "subsystems": stored_arch
+            .subsystems
+            .iter()
+            .map(|s| json!({
+                "subsystem_id": s.subsystem_id,
+                "parent_id": s.parent_id,
+                "depth": s.depth,
+                "semantic_layer": s.layer_name,
+                "topology_role": s.topology_role,
+                "file_count": s.file_count,
+                "symbol_count": s.symbol_count,
+            }))
+            .collect::<Vec<_>>(),
+    });
+
     Ok(json!({
         "level": if options.symbols { "symbol" } else { "file" },
+        "architecture": architecture,
         "nodes": nodes,
         "links": links,
         "counts": {

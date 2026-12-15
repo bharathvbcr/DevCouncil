@@ -2287,9 +2287,9 @@ impl Store {
             }
             let mut insert_subsystem = tx.prepare(
                 "INSERT INTO generation_subsystems
-                 (generation_id, subsystem_id, name, layer_name, parent_id, depth,
+                 (generation_id, subsystem_id, name, layer_name, topology_role, parent_id, depth,
                   summary, cohesion_score, file_count, symbol_count, entry_points_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?;
             for sub in &arch.subsystems {
                 let entry_points_json = serde_json::to_string(&sub.entry_points).map_err(|e| {
@@ -2303,6 +2303,7 @@ impl Store {
                     sub.subsystem_id,
                     sub.name,
                     sub.layer_name,
+                    sub.topology_role,
                     sub.parent_id,
                     sub.depth,
                     sub.summary,
@@ -2314,8 +2315,8 @@ impl Store {
             }
             let mut insert_file_sub = tx.prepare(
                 "INSERT OR REPLACE INTO generation_file_subsystems
-                 (generation_id, file_id, subsystem_id, layer_name, is_entry_point)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                 (generation_id, file_id, subsystem_id, layer_name, topology_role, is_entry_point)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for file in &arch.files {
                 let file_id = Self::ensure_path_id_cached(&tx, &mut path_ids, &file.file_path)?;
@@ -2324,6 +2325,7 @@ impl Store {
                     file_id,
                     file.subsystem_id,
                     file.layer_name,
+                    file.topology_role,
                     file.is_entry_point as i32,
                 ])?;
             }

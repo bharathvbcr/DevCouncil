@@ -721,6 +721,7 @@ impl BlastWalk {
                     lowest_confidence: band.lowest_confidence,
                     direct: Vec::new(),
                     dispatch: Vec::new(),
+                    architectural_layers: Vec::new(),
                 }
             })
             .collect();
@@ -829,6 +830,7 @@ fn pack_radius(
         unmatched_targets,
         layers: budget_take(layers, band_budget, blast_layer_tokens),
         total_impacted,
+        architectural_layers: Vec::new(),
     }
 }
 
@@ -966,6 +968,7 @@ pub(super) fn blast_radius_from_edges(
                 lowest_confidence: lowest,
                 direct,
                 dispatch,
+                architectural_layers: Vec::new(),
             }
         })
         .collect();

@@ -626,6 +626,29 @@ pub(crate) fn emit_blast_radius(radius: &devmap_query::BlastRadius, verbose: boo
             outln!("    {node}");
         }
     }
+    if !radius.architectural_layers.is_empty() {
+        outln!("  architectural layers:");
+        for group in &radius.architectural_layers {
+            let sub_summary: Vec<String> = group
+                .subsystems
+                .iter()
+                .map(|sub| {
+                    format!(
+                        "{} [{}] ({})",
+                        sub.subsystem_id,
+                        sub.topology_role,
+                        sub.nodes.len()
+                    )
+                })
+                .collect();
+            outln!(
+                "    {} (rank {}): {}",
+                group.semantic_layer,
+                group.rank,
+                sub_summary.join(", ")
+            );
+        }
+    }
     emit_truncation(
         radius.layers.shown,
         radius.layers.hidden,

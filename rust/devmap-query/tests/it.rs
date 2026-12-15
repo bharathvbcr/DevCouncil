@@ -67,6 +67,8 @@ mod attack2_exit_close;
 mod attack3_verdict_pin;
 #[cfg(feature = "parse")]
 mod bloat_and_graph_intel;
+#[cfg(feature = "parse")]
+mod canonical_architecture_parity;
 mod common;
 #[cfg(feature = "parse")]
 mod coupling_spans_inheritance;
