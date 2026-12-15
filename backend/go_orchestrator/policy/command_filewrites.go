@@ -602,6 +602,9 @@ func inPlaceWrites(args []shellWord, flavor inPlaceFlavor) ([]string, bool, stri
 		}
 	}
 	if !inPlace {
+		if haveScript || len(operands) > 0 {
+			return nil, true, unjudged
+		}
 		return nil, false, ""
 	}
 	if !haveScript && len(operands) > 0 {
@@ -732,12 +735,16 @@ func xargsWrites(args []shellWord, depth int) argWrites {
 		return w
 	}
 	static := commandWrites(inner, at, inner[at+1:], depth+1)
-	w.opaque = static.opaque
+	w.opaque = w.opaque || static.opaque
 	if w.unjudged == "" {
 		w.unjudged = static.unjudged
 	}
 	for _, t := range static.targets {
 		if replacement != "" && strings.Contains(t, replacement) {
+			w.opaque = true
+			if w.unjudged == "" {
+				w.unjudged = "`xargs " + path.Base(inner[at].text) + "` writes paths only its input supplies"
+			}
 			continue
 		}
 		w.targets = append(w.targets, t)

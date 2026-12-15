@@ -384,7 +384,8 @@ const MAX_TEXT_NAMESAKE_SITES: usize = 10;
 /// Format `unresolved_namesakes` into bounded, terminal-sanitized text lines.
 ///
 /// Quiet when no candidate sites were found and nothing was omitted, truncated,
-/// or left unchecked, so clean answers stay compact.
+/// or left unchecked, so clean answers stay compact. Never prints receiver text
+/// when `site.withheld` is set.
 pub(crate) fn unresolved_namesakes_lines(
     namesakes: &devmap_query::UnresolvedNamesakes,
     verbose: bool,
@@ -396,70 +397,56 @@ pub(crate) fn unresolved_namesakes_lines(
     {
         return Vec::new();
     }
-    let names = namesakes
-        .names
-        .iter()
-        .map(|name| sanitize_terminal_text(name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut lines = Vec::new();
-    let total_known = namesakes
-        .sites
-        .len()
-        .saturating_add(namesakes.sites_omitted);
-    let prefix = if namesakes.truncated { "at least " } else { "" };
-    if names.is_empty() {
-        lines.push(format!(
-            "unresolved namesakes (candidates to verify, not confirmed callers): {prefix}{total_known} site(s)"
-        ));
-    } else {
-        lines.push(format!(
-            "unresolved namesakes (candidates to verify, not confirmed callers): {prefix}{total_known} site(s) for [{names}]"
-        ));
-    }
+
     let show_limit = if verbose {
         namesakes.sites.len()
     } else {
-        MAX_TEXT_NAMESAKE_SITES
+        MAX_TEXT_NAMESAKE_SITES.min(namesakes.sites.len())
     };
-    for site in namesakes.sites.iter().take(show_limit) {
-        let source = sanitize_terminal_text(&symbol_id(&site.source_file, &site.source_symbol));
-        let callee = sanitize_terminal_text(&site.callee_name);
-        let classification = sanitize_terminal_text(&site.classification);
-        let call_expr = if site.withheld.is_some() {
-            format!("{callee} ({classification}; receiver withheld)")
-        } else if let Some(receiver) = site.receiver.as_deref().filter(|r| !r.is_empty()) {
-            format!(
-                "{}.{callee} ({classification})",
-                sanitize_terminal_text(receiver)
-            )
-        } else {
-            format!("{callee} ({classification})")
-        };
-        lines.push(format!("  {source} -> {call_expr}"));
-    }
     let hidden_in_text = namesakes.sites.len().saturating_sub(show_limit);
-    let omitted = namesakes.sites_omitted.saturating_add(hidden_in_text);
-    let mut tail_parts = Vec::new();
-    if omitted > 0 {
-        tail_parts.push(format!("{omitted} more site(s) omitted"));
-    }
-    if namesakes.truncated {
-        tail_parts.push("ledger capped".to_string());
+    let total_omitted = namesakes.sites_omitted.saturating_add(hidden_in_text);
+
+    let mut header = format!("unresolved namesakes ({show_limit} candidate(s)");
+    if total_omitted > 0 {
+        header.push_str(&format!(", {total_omitted} omitted"));
     }
     if namesakes.names_not_checked > 0 {
-        tail_parts.push(format!(
-            "{} name(s) not checked",
+        header.push_str(&format!(
+            ", {} name(s) not checked",
             namesakes.names_not_checked
         ));
     }
-    if !tail_parts.is_empty() {
-        let hint = if !verbose && hidden_in_text > 0 {
-            " (use --verbose or --json for more)"
+    if namesakes.truncated {
+        header.push_str(", truncated");
+    }
+    header.push_str("):");
+
+    let mut lines = Vec::with_capacity(show_limit + 2);
+    lines.push(header);
+    for site in namesakes.sites.iter().take(show_limit) {
+        let source_raw = if site.source_symbol.is_empty() {
+            site.source_file.clone()
         } else {
-            ""
+            symbol_id(&site.source_file, &site.source_symbol)
         };
-        lines.push(format!("  ... {}{hint}", tail_parts.join("; ")));
+        let source = sanitize_terminal_text(&source_raw);
+        let callee = sanitize_terminal_text(&site.callee_name);
+        let classification = sanitize_terminal_text(&site.classification);
+        let receiver_part = if let Some(reason) = site.withheld.as_deref() {
+            format!(" [receiver withheld: {}]", sanitize_terminal_text(reason))
+        } else if let Some(receiver) = site.receiver.as_deref().filter(|r| !r.is_empty()) {
+            format!(" receiver={}", sanitize_terminal_text(receiver))
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "  {source}  --unresolved-->  {callee}  [{classification}]{receiver_part}"
+        ));
+    }
+    if hidden_in_text > 0 {
+        lines.push(format!(
+            "  ... {hidden_in_text} more candidate(s) hidden (use --verbose or --json for more)"
+        ));
     }
     lines
 }
@@ -613,14 +600,55 @@ pub(crate) fn emit_scope(scope: Option<&devmap_query::ScopeReport>) {
     }
 }
 
+/// Resolution tier label for a resolved edge: prefers stored/live `evidence`,
+/// falls back to the in-memory `resolution` payload, and falls back to the
+/// confidence rung when neither is present.
+fn edge_tier_label(edge: &devmap_resolve::ResolvedEdge) -> &'static str {
+    if let Some(evidence) = &edge.evidence {
+        evidence.kind.label()
+    } else if let Some(resolution) = &edge.resolution {
+        resolution.kind().label()
+    } else {
+        devmap_query::Rung::of_millis(edge.confidence.to_millis()).label()
+    }
+}
+
 /// One edge as text mode prints it.
 fn edge_line(edge: &devmap_resolve::ResolvedEdge) -> String {
     format!(
-        "{}  --{:?}-->  {}",
+        "{}  --{:?}-->  {}  [{:.2} {}]",
         symbol_id(&edge.source_file, &edge.source_symbol),
         edge.edge_kind,
-        symbol_id(&edge.target_file, &edge.target_symbol)
+        symbol_id(&edge.target_file, &edge.target_symbol),
+        edge.confidence.0,
+        edge_tier_label(edge),
     )
+}
+
+/// Summary line for the edge rung histogram.
+///
+/// When `--min-rung` filtered edges out, reports the filtering cost using the
+/// `--min-rung hid` note. When unfiltered output includes non-deterministic
+/// edges (`high` or `speculative`), emits a concise rung breakdown; stays
+/// quiet when all unfiltered edges are deterministic.
+fn rungs_line(rungs: &devmap_query::RungHistogram) -> Option<String> {
+    if rungs.filtered_out > 0 {
+        Some(format!(
+            "note: --min-rung hid {} of {} edges (deterministic {}, high {}, speculative {})",
+            rungs.filtered_out,
+            rungs.total(),
+            rungs.deterministic,
+            rungs.high,
+            rungs.speculative
+        ))
+    } else if rungs.high > 0 || rungs.speculative > 0 {
+        Some(format!(
+            "rungs: deterministic {}, high {}, speculative {}",
+            rungs.deterministic, rungs.high, rungs.speculative
+        ))
+    } else {
+        None
+    }
 }
 
 /// `<file>::<name>` once. The extractors store a symbol already qualified by
@@ -747,22 +775,11 @@ pub(crate) fn emit_edges_section(
         resp.truncated,
         Some(WIDEN_BUDGET),
     );
-    // What a `--min-rung` floor cost, printed only when it cost something.
-    //
-    // Without it a narrowed answer is indistinguishable at the terminal from a
-    // sparse graph, and the second reading is the one that gets a live symbol
-    // deleted. Silent when nothing was filtered, so an unfiltered query reads
-    // exactly as it did before the flag existed.
+    // What a `--min-rung` floor cost, or a concise rung breakdown when
+    // unfiltered output contains non-deterministic edges.
     if let Some(rungs) = &resp.rungs {
-        if rungs.filtered_out > 0 {
-            outln!(
-                "note: --min-rung hid {} of {} edges (deterministic {}, high {}, speculative {})",
-                rungs.filtered_out,
-                rungs.total(),
-                rungs.deterministic,
-                rungs.high,
-                rungs.speculative
-            );
+        if let Some(line) = rungs_line(rungs) {
+            outln!("{line}");
         }
     }
     if let Some(accounting) = &resp.access_accounting {
@@ -783,6 +800,7 @@ pub(crate) fn emit_edges_section(
         emit_unresolved_namesakes(namesakes, verbose);
     }
     emit_honesty_summary(&resp.effective_honesty(), verbose);
+    // Information about a complete answer, not a defect in it: no `warning:`.
     if let Some(note) = &resp.note {
         outln!("note: {note}");
     }
@@ -914,7 +932,7 @@ mod tests {
         ));
         assert_eq!(
             line,
-            "crates/core/flags/hiargs.rs::HiArgs.searcher  --Calls-->  crates/core/main.rs::search"
+            "crates/core/flags/hiargs.rs::HiArgs.searcher  --Calls-->  crates/core/main.rs::search  [1.00 deterministic]"
         );
         assert_eq!(line.matches("hiargs.rs").count(), 1, "{line}");
         assert_eq!(line.matches("main.rs").count(), 1, "{line}");
@@ -925,7 +943,138 @@ mod tests {
     #[test]
     fn an_edge_line_qualifies_a_bare_symbol_with_its_file() {
         let line = edge_line(&edge("a.rs", "run", "b.rs", "b.rs::go"));
-        assert_eq!(line, "a.rs::run  --Calls-->  b.rs::go");
+        assert_eq!(
+            line,
+            "a.rs::run  --Calls-->  b.rs::go  [1.00 deterministic]"
+        );
+    }
+
+    #[test]
+    fn edge_line_prefers_evidence_then_resolution_then_rung_fallback() {
+        // 1. `evidence` wins even when `resolution` is also present.
+        let mut with_evidence = edge("a.rs", "a.rs::caller", "b.rs", "b.rs::callee");
+        with_evidence.confidence = devmap_extract::Confidence::HIGH;
+        with_evidence.evidence = Some(devmap_resolve::Evidence {
+            kind: devmap_resolve::ResolutionKind::UniqueGlobal,
+            source: devmap_resolve::ResolutionSource::Stored,
+        });
+        with_evidence.resolution =
+            Some(std::sync::Arc::new(devmap_resolve::Resolution::SameFile {
+                target_symbol: "b.rs::callee".into(),
+                target_file: "b.rs".into(),
+            }));
+        assert_eq!(
+            edge_line(&with_evidence),
+            "a.rs::caller  --Calls-->  b.rs::callee  [0.90 UniqueGlobal]"
+        );
+
+        // 2. Falls back to `resolution.kind().label()` when `evidence` is None.
+        let mut with_resolution = edge("a.rs", "a.rs::caller", "b.rs", "b.rs::callee");
+        with_resolution.confidence = devmap_extract::Confidence::DETERMINISTIC;
+        with_resolution.resolution =
+            Some(std::sync::Arc::new(devmap_resolve::Resolution::SameFile {
+                target_symbol: "b.rs::callee".into(),
+                target_file: "b.rs".into(),
+            }));
+        assert_eq!(
+            edge_line(&with_resolution),
+            "a.rs::caller  --Calls-->  b.rs::callee  [1.00 SameFile]"
+        );
+
+        // 3. Falls back to `Rung::of_millis` when both `evidence` and `resolution` are None.
+        let mut high_fallback = edge("a.rs", "a.rs::caller", "b.rs", "b.rs::callee");
+        high_fallback.confidence = devmap_extract::Confidence::HIGH;
+        assert_eq!(
+            edge_line(&high_fallback),
+            "a.rs::caller  --Calls-->  b.rs::callee  [0.90 high]"
+        );
+
+        let mut speculative_fallback = edge("a.rs", "a.rs::caller", "b.rs", "b.rs::callee");
+        speculative_fallback.confidence = devmap_extract::Confidence::SPECULATIVE;
+        assert_eq!(
+            edge_line(&speculative_fallback),
+            "a.rs::caller  --Calls-->  b.rs::callee  [0.20 speculative]"
+        );
+    }
+
+    #[test]
+    fn rungs_line_reports_filter_cost_or_unfiltered_mixed_rungs() {
+        let deterministic_only = devmap_query::RungHistogram {
+            deterministic: 3,
+            high: 0,
+            speculative: 0,
+            filtered_out: 0,
+        };
+        assert_eq!(rungs_line(&deterministic_only), None);
+
+        let unfiltered_mixed = devmap_query::RungHistogram {
+            deterministic: 2,
+            high: 1,
+            speculative: 1,
+            filtered_out: 0,
+        };
+        let mixed_line = rungs_line(&unfiltered_mixed).expect("mixed rungs line");
+        assert_eq!(mixed_line, "rungs: deterministic 2, high 1, speculative 1");
+        assert!(!mixed_line.contains("--min-rung hid"));
+
+        let filtered = devmap_query::RungHistogram {
+            deterministic: 2,
+            high: 0,
+            speculative: 3,
+            filtered_out: 3,
+        };
+        assert_eq!(
+            rungs_line(&filtered).as_deref(),
+            Some("note: --min-rung hid 3 of 5 edges (deterministic 2, high 0, speculative 3)")
+        );
+    }
+
+    #[test]
+    fn unresolved_namesakes_lines_formats_sites_redaction_and_counts() {
+        // Empty / clean namesakes produces no lines.
+        let empty = devmap_query::UnresolvedNamesakes::default();
+        assert!(unresolved_namesakes_lines(&empty, false).is_empty());
+
+        // Populated with normal site, withheld secret_path site, omission, unchecked, and truncation.
+        let populated = devmap_query::UnresolvedNamesakes {
+            generation_id: 1,
+            names: vec!["resolve_with".into()],
+            names_not_checked: 2,
+            sites: vec![
+                devmap_query::UnresolvedSite {
+                    source_file: "src/recv.rs".into(),
+                    source_symbol: "src/recv.rs::call_site".into(),
+                    callee_name: "resolve_with".into(),
+                    receiver: Some("dyn_client".into()),
+                    classification: "untyped_receiver".into(),
+                    withheld: None,
+                },
+                devmap_query::UnresolvedSite {
+                    source_file: "secrets/keys.rs".into(),
+                    source_symbol: "load_key".into(),
+                    callee_name: "resolve_with".into(),
+                    receiver: Some("SHOULD_NEVER_PRINT".into()),
+                    classification: "untyped_receiver".into(),
+                    withheld: Some("secret_path".into()),
+                },
+            ],
+            sites_omitted: 4,
+            other_language_sites: 0,
+            truncated: true,
+        };
+        let lines = unresolved_namesakes_lines(&populated, false);
+        assert_eq!(
+            lines,
+            vec![
+                "unresolved namesakes (2 candidate(s), 4 omitted, 2 name(s) not checked, truncated):",
+                "  src/recv.rs::call_site  --unresolved-->  resolve_with  [untyped_receiver] receiver=dyn_client",
+                "  secrets/keys.rs::load_key  --unresolved-->  resolve_with  [untyped_receiver] [receiver withheld: secret_path]",
+            ]
+        );
+        assert!(
+            lines.iter().all(|l| !l.contains("SHOULD_NEVER_PRINT")),
+            "withheld receiver text must never be printed: {lines:?}"
+        );
     }
 
     /// The truncation line names the flag its caller says widens the answer.
@@ -1176,15 +1325,19 @@ mod tests {
             "{compact:?}"
         );
         assert!(
-            compact[0].contains("unresolved namesakes")
-                && compact[0].contains("at least 18 site(s)"),
+            compact[0].contains("unresolved namesakes (10 candidate(s), 8 omitted, 2 name(s) not checked, truncated):"),
             "{compact:?}"
         );
-        assert!(compact[1].contains("dyn_obj"), "{compact:?}");
-        assert!(compact[2].contains("receiver withheld"), "{compact:?}");
+        assert!(compact[1].contains("receiver=dyn_obj"), "{compact:?}");
         assert!(
-            compact.last().unwrap().contains("8 more site(s) omitted")
-                && compact.last().unwrap().contains("2 name(s) not checked"),
+            compact[2].contains("[receiver withheld: secret_path]"),
+            "{compact:?}"
+        );
+        assert!(
+            compact
+                .last()
+                .unwrap()
+                .contains("5 more candidate(s) hidden (use --verbose or --json for more)"),
             "{compact:?}"
         );
         assert!(
@@ -1193,6 +1346,6 @@ mod tests {
         );
 
         let verbose = unresolved_namesakes_lines(&populated, true);
-        assert_eq!(verbose.len(), 1 + 15 + 1, "{verbose:?}");
+        assert_eq!(verbose.len(), 1 + 15, "{verbose:?}");
     }
 }

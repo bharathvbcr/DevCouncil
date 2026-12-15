@@ -80,6 +80,9 @@ pub(crate) fn emit_suspects(report: &dc_regress::SuspectReport) {
         }
         outln!("");
     }
+    if !report.resolved_targets.is_empty() {
+        outln!("resolved target(s): {}", report.resolved_targets.join(", "));
+    }
     if report.suspects.is_empty() {
         if report.complete {
             outln!(

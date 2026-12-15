@@ -1,0 +1,203 @@
+{"id":"c0001","query":"handle empty markers in split_pyspec (#4063)","relevant":["src/pdm/models/markers.py"],"source":"commit:944a6f8fd09d"}
+{"id":"c0002","query":"validate inputs for pylock export (#4069)","relevant":["src/pdm/cli/commands/export.py"],"source":"commit:be65f30571a5"}
+{"id":"c0003","query":"suppress missing-index link collection warnings (#4052)","relevant":["src/pdm/termui.py"],"source":"commit:03f47d8e54ce"}
+{"id":"c0004","query":"normalize group name when checking lockfile groups in pdm remove (#4056)","relevant":["src/pdm/cli/commands/remove.py"],"source":"commit:00b3853a1457"}
+{"id":"c0005","query":"build SSLContext for custom CA bundles and client certificates (#4054)","relevant":["src/pdm/models/session.py"],"source":"commit:e787640ce871"}
+{"id":"c0006","query":"do not check updates when running PDM via uvx (#4020)","relevant":["src/pdm/cli/actions.py","src/pdm/cli/utils.py"],"source":"commit:626c6aa6edba"}
+{"id":"c0007","query":"show only the error message for failed package operations (#4017)","relevant":["src/pdm/installers/synchronizers.py"],"source":"commit:d2e09414e17c"}
+{"id":"c0008","query":"rebuild missing cached wheel files (#4047)","relevant":["src/pdm/models/candidates.py"],"source":"commit:400ab76cd2ff"}
+{"id":"c0009","query":"write TOML files modified without open_for_write() instead of raising (#4035)","relevant":["src/pdm/project/toml_file.py"],"source":"commit:46a74b124f00"}
+{"id":"c0010","query":"restrict PyPI JSON API lookups to candidate's matching source (#4046)","relevant":["src/pdm/models/repositories/pypi.py"],"source":"commit:28a968968606"}
+{"id":"c0011","query":"clean up package cache after wheel unpacking failures (#4049)","relevant":["src/pdm/models/caches.py"],"source":"commit:b8e0860708e8"}
+{"id":"c0012","query":"add python.auto_install config to disable automatic interpreter installation (#4044)","relevant":["src/pdm/project/config.py","src/pdm/project/core.py"],"source":"commit:c5cdec095277"}
+{"id":"c0013","query":"preserve PEP 440 epochs in Poetry caret and tilde bounds (#4030)","relevant":["src/pdm/formats/poetry.py"],"source":"commit:2d4cc9accd9b"}
+{"id":"c0014","query":"cover CandidateNotFound paths in resolution (#4041)","relevant":["src/pdm/resolver/providers.py"],"source":"commit:c7e0cd571bfe"}
+{"id":"c0015","query":"allow specifying lockfile targets in pyproject.toml (#3188) (#3980)","relevant":["src/pdm/project/core.py"],"source":"commit:3c740dba9d8b"}
+{"id":"c0016","query":"normalize PEP 685 extra names in Requirement.identify and _hash_key (#4036)","relevant":["src/pdm/models/requirements.py"],"source":"commit:61753d627490"}
+{"id":"c0017","query":"accept a single = pin when importing Poetry constraints (#4037)","relevant":["src/pdm/formats/poetry.py"],"source":"commit:abfaffe3ae89"}
+{"id":"c0018","query":"separate Pipfile marker keys from their operators (#4038)","relevant":["src/pdm/formats/pipfile.py"],"source":"commit:d3ab7e223bb4"}
+{"id":"c0019","query":"classify pylock wheels by artifact filename (#4040)","relevant":["src/pdm/formats/pylock.py"],"source":"commit:46cbf853c5d6"}
+{"id":"c0020","query":"pin compatible packaging version in .compat_libs (#4027)","relevant":["src/pdm/environments/base.py"],"source":"commit:4d5c6216fe96"}
+{"id":"c0021","query":"drop the #egg fragment from relative editable paths (#4026)","relevant":["src/pdm/formats/requirements.py"],"source":"commit:7825ffa8a7b5"}
+{"id":"c0022","query":"don't crash when adding to a group whose name isn't normalized (#4025)","relevant":["src/pdm/cli/commands/add.py"],"source":"commit:cc921f2a0b99"}
+{"id":"c0023","query":"preserve non-ASCII bytes in PEP 582 setup under dash (#4007) (#4008)","relevant":["src/pdm/cli/actions.py"],"source":"commit:d91829dc82fd"}
+{"id":"c0024","query":"keep version exclusions when pinning a requirement (#4014)","relevant":["src/pdm/models/requirements.py"],"source":"commit:6f54e02e34f0"}
+{"id":"c0025","query":"quote apostrophes in PEP 582 csh setup (#4015)","relevant":["src/pdm/cli/actions.py"],"source":"commit:674fb8ae7cf0"}
+{"id":"c0026","query":"quote the cmd activate script path (#4009)","relevant":["src/pdm/cli/commands/venv/activate.py"],"source":"commit:6d3e80d7b7b0"}
+{"id":"c0027","query":"add timeout for checking latest PDM version from PyPI (#4021)","relevant":["src/pdm/cli/actions.py"],"source":"commit:5d8fdc61ba00"}
+{"id":"c0028","query":"show a message when checking for PDM updates (#4018)","relevant":["src/pdm/cli/actions.py"],"source":"commit:241e3948575d"}
+{"id":"c0029","query":"save valid compatible specifiers for single-segment and epoch versions (#4005)","relevant":["src/pdm/cli/utils.py"],"source":"commit:9af22ebcd76e"}
+{"id":"c0030","query":"keep the HTTP cache across clients and raise hash fetch errors (#4001)","relevant":["src/pdm/models/repositories/base.py","src/pdm/models/session.py"],"source":"commit:0f6ea802663d"}
+{"id":"c0031","query":"quote the PDM placeholder for Windows shell tasks (#4003)","relevant":["src/pdm/cli/commands/run.py"],"source":"commit:b9aa1b6d02ae"}
+{"id":"c0032","query":"resolve script metadata from the task working directory (#4002)","relevant":["src/pdm/cli/commands/run.py"],"source":"commit:5bb975f3f280"}
+{"id":"c0033","query":"quote Poetry platform markers without repr() (#3994)","relevant":["src/pdm/formats/poetry.py"],"source":"commit:c23624599274"}
+{"id":"c0034","query":"fall back to in-place restore when pyproject.toml or uv.lock cannot be renamed (#3990)","relevant":["src/pdm/formats/uv.py"],"source":"commit:a642fbe8fa41"}
+{"id":"c0035","query":"quote apostrophes in PEP 582 Bash setup (#3986)","relevant":["src/pdm/cli/actions.py"],"source":"commit:d88d3b15c27d"}
+{"id":"c0036","query":"remove the downloaded archive after installing (#3988)","relevant":["src/pdm/cli/commands/python.py"],"source":"commit:173a823ff1e5"}
+{"id":"c0037","query":"save explicitly provided empty string values (#3984)","relevant":["src/pdm/cli/commands/config.py"],"source":"commit:78f5c50d93ee"}
+{"id":"c0038","query":"honor local artifact paths and names in pylock.toml (#3975)","relevant":["src/pdm/models/candidates.py","src/pdm/models/repositories/lock.py"],"source":"commit:a4965a8f116d"}
+{"id":"c0039","query":"percent-encode source credentials in index URLs (#3974)","relevant":["src/pdm/_types.py"],"source":"commit:dc1f476a5304"}
+{"id":"c0040","query":"keep the version from an earlier project file when a later one has none (#3983)","relevant":["src/pdm/models/setup.py"],"source":"commit:cb69d6abdc2f"}
+{"id":"c0041","query":"save publish credentials only on success (#3982)","relevant":["src/pdm/cli/commands/publish/repository.py"],"source":"commit:4cc643df2650"}
+{"id":"c0042","query":"handle a patch version in python_version comparisons (#3978)","relevant":["src/pdm/models/markers.py"],"source":"commit:7944ce0fdc88"}
+{"id":"c0043","query":"read the homepage from Project-URL in pdm list (#3973)","relevant":["src/pdm/cli/commands/list.py","src/pdm/models/project_info.py","src/pdm/pytest.py"],"source":"commit:41b1560c6963"}
+{"id":"c0044","query":"preserve Git source subdirectories (#3966)","relevant":["src/pdm/formats/uv.py","src/pdm/resolver/uv.py"],"source":"commit:162d3edc674c"}
+{"id":"c0045","query":"preserve extras and markers for file requirements (#3965)","relevant":["src/pdm/formats/uv.py"],"source":"commit:d8421451d446"}
+{"id":"c0046","query":"omit missing package versions in pylock exports (#3972)","relevant":["src/pdm/formats/pylock.py"],"source":"commit:26f35d370373"}
+{"id":"c0047","query":"preserve archive subdirectories in pylock.toml (#3964)","relevant":["src/pdm/formats/pylock.py"],"source":"commit:f01b85810baa"}
+{"id":"c0048","query":"quote shell script arguments for cmd.exe on Windows (#3971)","relevant":["src/pdm/cli/commands/run.py"],"source":"commit:7aaeb992092d"}
+{"id":"c0049","query":"sort packages with missing optional metadata (#3967)","relevant":["src/pdm/cli/commands/list.py"],"source":"commit:2eaefb72b88a"}
+{"id":"c0050","query":"read the homepage from Project-URL in pdm show (#3969)","relevant":["src/pdm/models/project_info.py"],"source":"commit:950f0e1d4384"}
+{"id":"c0051","query":"quote the PowerShell activate script path (#3970)","relevant":["src/pdm/cli/commands/venv/activate.py"],"source":"commit:4b4ed13ae51a"}
+{"id":"c0052","query":"detect responses served from the HTTP cache (#3961)","relevant":["src/pdm/models/session.py"],"source":"commit:49e8058a37f4"}
+{"id":"c0053","query":"enable setting lockfile format in pyproject.toml (#3958)","relevant":["src/pdm/project/core.py","src/pdm/project/lockfile/__init__.py"],"source":"commit:4c2ceb97af73"}
+{"id":"c0054","query":"don't exclude packages from lock targets sharing the platform (#3950)","relevant":["src/pdm/models/repositories/lock.py"],"source":"commit:13ce941ef29a"}
+{"id":"c0055","query":"preserve archive hashes when reading pylock.toml (#3956)","relevant":["src/pdm/models/repositories/lock.py"],"source":"commit:adfdb5dccacc"}
+{"id":"c0056","query":"handle wildcard versions in python_version markers (#3951)","relevant":["src/pdm/models/markers.py"],"source":"commit:301ca8c8745f"}
+{"id":"c0057","query":"preserve subdirectory fragments in archive requirements (#3954)","relevant":["src/pdm/models/requirements.py"],"source":"commit:f41b4e7c0d12"}
+{"id":"c0058","query":"send License-Expression and License-File in pdm publish (#3953)","relevant":["src/pdm/cli/commands/publish/package.py"],"source":"commit:297407e0b379"}
+{"id":"c0059","query":"read License-Expression in pdm show and pdm list (#3949)","relevant":["src/pdm/cli/commands/list.py","src/pdm/models/project_info.py"],"source":"commit:782ab242de26"}
+{"id":"c0060","query":"don't modify dependency-groups when merging legacy dev-dependencies (#3947)","relevant":["src/pdm/project/project_file.py"],"source":"commit:201bdc719c15"}
+{"id":"c0061","query":"handle src layouts and annotated version assignments (#3942)","relevant":["src/pdm/formats/flit.py"],"source":"commit:e4a9a6cea440"}
+{"id":"c0062","query":"skip packages newer than the index in pdm outdated (#3946)","relevant":["src/pdm/cli/commands/outdated.py"],"source":"commit:7fcf1609d2ae"}
+{"id":"c0063","query":"preserve dual-format Poetry includes on import (#3941)","relevant":["src/pdm/formats/poetry.py"],"source":"commit:27e0cca75aeb"}
+{"id":"c0064","query":"pin Pipfile versions given without an operator (#3940)","relevant":["src/pdm/formats/pipfile.py"],"source":"commit:5516f528e1bd"}
+{"id":"c0065","query":"accept requirements files that start with a UTF-8 BOM (#3938)","relevant":["src/pdm/formats/requirements.py"],"source":"commit:fbbfe3304cf4"}
+{"id":"c0066","query":"keep the existing license shape when re-running pdm init (#3930)","relevant":["src/pdm/cli/commands/init.py","src/pdm/cli/templates/__init__.py","src/pdm/models/backends.py"],"source":"commit:0f06db61b9ed"}
+{"id":"c0067","query":"resolve relative Pipfile paths from the Pipfile directory (#3936)","relevant":["src/pdm/formats/pipfile.py"],"source":"commit:9437f9a75549"}
+{"id":"c0068","query":"split space-separated Poetry version constraints (#3934)","relevant":["src/pdm/formats/poetry.py"],"source":"commit:b8b21a9ce2b8"}
+{"id":"c0069","query":"read inline script metadata after a UTF-8 BOM (#3931)","relevant":["src/pdm/cli/commands/run.py"],"source":"commit:7219f9351474"}
+{"id":"c0070","query":"don't write empty dependency groups (#3926)","relevant":["src/pdm/cli/commands/import_cmd.py"],"source":"commit:11d623ffd304"}
+{"id":"c0071","query":"strip every leading and trailing separator from the default project name (#3928)","relevant":["src/pdm/utils.py"],"source":"commit:88465cc5c5b8"}
+{"id":"c0072","query":"preserve Poetry platform markers during import (#3921)","relevant":["src/pdm/formats/poetry.py"],"source":"commit:23fe9e956456"}
+{"id":"c0073","query":"import Poetry develop dependencies as editable in groups (#3914)","relevant":["src/pdm/formats/poetry.py"],"source":"commit:d8e75f012017"}
+{"id":"c0074","query":"keep Pipfile file URLs on import (#3919)","relevant":["src/pdm/formats/pipfile.py"],"source":"commit:37f4349b4d80"}
+{"id":"c0075","query":"read an exclude-newer timestamp without an offset as UTC (#3923)","relevant":["src/pdm/utils.py"],"source":"commit:4835af670b40"}
+{"id":"c0076","query":"keep the plain requirement in export when extras have a narrower marker (#3900)","relevant":["src/pdm/cli/commands/export.py"],"source":"commit:b5b69f414480"}
+{"id":"c0077","query":"don't duplicate groups when importing the project's Poetry file (#3916)","relevant":["src/pdm/cli/commands/import_cmd.py","src/pdm/project/project_file.py"],"source":"commit:75aef4f4008a"}
+{"id":"c0078","query":"import custom Pipfile package categories as groups (#3911)","relevant":["src/pdm/formats/pipfile.py"],"source":"commit:219ced021cd2"}
+{"id":"c0079","query":"keep editable requirements out of [dependency-groups] (#3912)","relevant":["src/pdm/cli/commands/import_cmd.py"],"source":"commit:95d009b36096"}
+{"id":"c0080","query":"match Poetry optional dependencies to extras by normalized name (#3899)","relevant":["src/pdm/formats/poetry.py"],"source":"commit:0ecd31e67a7f"}
+{"id":"c0081","query":"convert flit keywords and dev-requires on import (#3908)","relevant":["src/pdm/formats/flit.py"],"source":"commit:d698095d2c86"}
+{"id":"c0082","query":"add --venv option to pdm outdated (#3904)","relevant":["src/pdm/cli/commands/outdated.py"],"source":"commit:2e46485cc984"}
+{"id":"c0083","query":"do not leak a task's env into the next task of a composite script (#3903)","relevant":["src/pdm/cli/commands/run.py"],"source":"commit:4f632e1b772b"}
+{"id":"c0084","query":"make pdm install interruptible with Ctrl+C (#3898)","relevant":["src/pdm/installers/synchronizers.py"],"source":"commit:2d44b7df119b"}
+{"id":"c0085","query":"keep patch releases in python_version <= \"X.Y\" (#3902)","relevant":["src/pdm/models/markers.py"],"source":"commit:a977afbaa9dd"}
+{"id":"c0086","query":"do not skip build deps from host system-site-packages (#3897)","relevant":["src/pdm/environments/python.py"],"source":"commit:e8ced850bc1b"}
+{"id":"c0087","query":"preserve local paths containing spaces (#3894)","relevant":["src/pdm/models/requirements.py"],"source":"commit:eddbb6feb402"}
+{"id":"c0088","query":"handle bare relative filenames in atomic file writing (#3892)","relevant":["src/pdm/utils.py"],"source":"commit:59b04e53fa70"}
+{"id":"c0089","query":"explain recovery for groups missing from lockfile (#3886)","relevant":["src/pdm/cli/filters.py"],"source":"commit:924c6d185f5e"}
+{"id":"c0090","query":"keep quoted local paths containing space-dash (#3885)","relevant":["src/pdm/formats/requirements.py"],"source":"commit:b4666ebefaa2"}
+{"id":"c0091","query":"replace the destination atomically instead of unlinking it (#3878)","relevant":["src/pdm/utils.py"],"source":"commit:2ce2127f9c3d"}
+{"id":"c0092","query":"name the version part that could not be read (#3881)","relevant":["src/pdm/models/versions.py"],"source":"commit:dea18eb6b0aa"}
+{"id":"c0093","query":"resolve the root before making member paths relative (#3874)","relevant":["src/pdm/project/workspace.py"],"source":"commit:e9d65f04f7e7"}
+{"id":"c0094","query":"write project TOML files atomically (#3871)","relevant":["src/pdm/project/toml_file.py","src/pdm/utils.py"],"source":"commit:4abfe39f098f"}
+{"id":"c0095","query":"escape glob characters in the venv lookup prefix (#3869)","relevant":["src/pdm/cli/commands/venv/utils.py"],"source":"commit:b6acd0e8e3f1"}
+{"id":"c0096","query":"parse multi-constraint and v-prefixed Poetry versions (#3860)","relevant":["src/pdm/formats/poetry.py"],"source":"commit:bf6f64b5a9fd"}
+{"id":"c0097","query":"respect group selections in pylock exports (#3867)","relevant":["src/pdm/cli/commands/export.py","src/pdm/formats/pylock.py"],"source":"commit:a2801e3201e9"}
+{"id":"c0098","query":"don't crash on an unusual Poetry author entry (#3861)","relevant":["src/pdm/formats/poetry.py"],"source":"commit:db7cc1782a08"}
+{"id":"c0099","query":"survive an unparseable module when importing from flit (#3864)","relevant":["src/pdm/formats/flit.py"],"source":"commit:1a6def2bd468"}
+{"id":"c0100","query":"don't write \">=None\" when a Pipfile pins no python (#3862)","relevant":["src/pdm/formats/pipfile.py"],"source":"commit:c8f975aaa226"}
+{"id":"c0101","query":"add --env, --env-file and --working-dir options to pdm run (#3865)","relevant":["src/pdm/cli/commands/run.py"],"source":"commit:50ca50943b5a"}
+{"id":"c0102","query":"--append adds packages that get installed on other targets (#3855)","relevant":["src/pdm/models/repositories/lock.py"],"source":"commit:14b5b9dd9ca1"}
+{"id":"c0103","query":"Poetry tilde on a short version converts to the wrong upper bound (#3858)","relevant":["src/pdm/formats/poetry.py"],"source":"commit:d08a1cc045fa"}
+{"id":"c0104","query":"accept --no-verify-ssl as the option name (#3857)","relevant":["src/pdm/cli/commands/publish/__init__.py"],"source":"commit:7a0d759405ba"}
+{"id":"c0105","query":"export editable local dependencies with relative paths (#3856)","relevant":["src/pdm/formats/requirements.py"],"source":"commit:a7e9d0015b4d"}
+{"id":"c0106","query":"Poetry include entries marked sdist-only are dropped on import (#3854)","relevant":["src/pdm/formats/poetry.py"],"source":"commit:394fe28c69cb"}
+{"id":"c0107","query":"uv cannot lock a project that declares no name or version (#3849)","relevant":["src/pdm/formats/uv.py","src/pdm/resolver/uv.py"],"source":"commit:85ae8d2a9fba"}
+{"id":"c0108","query":"resolve nested remote requirement URLs (#3851)","relevant":["src/pdm/formats/requirements.py"],"source":"commit:b15d75d61b9d"}
+{"id":"c0109","query":"Poetry caret on a 0.x version converts to the wrong upper bound (#3848)","relevant":["src/pdm/formats/poetry.py"],"source":"commit:95a7777a4349"}
+{"id":"c0110","query":"cache the update check timestamp when the version lookup fails (#3846)","relevant":["src/pdm/cli/actions.py"],"source":"commit:48f7a76f9121"}
+{"id":"c0111","query":"a ~ in venv.location hides every created virtualenv (#3847)","relevant":["src/pdm/cli/commands/venv/backends.py","src/pdm/cli/commands/venv/utils.py"],"source":"commit:ef747c9da2ef"}
+{"id":"c0112","query":"--trusted-host ignores the port on import and drops it on export (#3845)","relevant":["src/pdm/formats/requirements.py"],"source":"commit:fd378b1e91d5"}
+{"id":"c0113","query":"a tab before a comment breaks requirements.txt import (#3844)","relevant":["src/pdm/formats/requirements.py"],"source":"commit:5a6ea88a2678"}
+{"id":"c0114","query":"a blank script crashes pdm run --list (#3842)","relevant":["src/pdm/cli/commands/run.py"],"source":"commit:245fd1c34f7e"}
+{"id":"c0115","query":"an ssh:// template URL is truncated at the userinfo @ (#3843)","relevant":["src/pdm/cli/templates/__init__.py"],"source":"commit:3034fa0a3816"}
+{"id":"c0116","query":"support old Python targets with dep-logic 0.7 (#3839)","relevant":["src/pdm/environments/base.py","src/pdm/models/in_process/__init__.py"],"source":"commit:a50e76fca4be"}
+{"id":"c0117","query":"add {run_cwd} placeholder for cross-platform scripts (#3815)","relevant":["src/pdm/cli/commands/run.py"],"source":"commit:d6d4b6680f23"}
+{"id":"c0118","query":"don't emit null values when importing a flit project (#3832)","relevant":["src/pdm/formats/flit.py"],"source":"commit:410a6515071d"}
+{"id":"c0119","query":"add an optional dependency to every extra that lists it (#3831)","relevant":["src/pdm/formats/poetry.py"],"source":"commit:c6e265b68cf8"}
+{"id":"c0120","query":"defer Python installer import (#3836)","relevant":["src/pdm/project/core.py"],"source":"commit:d98f6bb8a1df"}
+{"id":"c0121","query":"keep declared group for workspace members in lockfile (#3819)","relevant":["src/pdm/project/core.py","src/pdm/project/workspace.py","src/pdm/resolver/providers.py"],"source":"commit:34e754e5adeb"}
+{"id":"c0122","query":"implement WorkspaceManager for managing workspace membership and project state (#3826)","relevant":["src/pdm/cli/commands/build.py","src/pdm/project/core.py","src/pdm/project/workspace.py"],"source":"commit:7cb83672d277"}
+{"id":"c0123","query":"integrate argcomplete for enhanced command-line completion (#3823)","relevant":["src/pdm/cli/completions/__init__.py","src/pdm/core.py","tasks/complete.py"],"source":"commit:de09129efc98"}
+{"id":"c0124","query":"don't mutate the cached Version when stripping a local segment (#3818)","relevant":["src/pdm/utils.py"],"source":"commit:8621b8fb42c3"}
+{"id":"c0125","query":"avoid forwarding duplicate SIGINT in pdm run on POSIX (#3808)","relevant":["src/pdm/cli/commands/run.py"],"source":"commit:d69354244cb9"}
+{"id":"c0126","query":"defer command imports during startup (#3805)","relevant":["src/pdm/cli/commands/python.py","src/pdm/cli/commands/self_cmd.py","src/pdm/cli/commands/use.py"],"source":"commit:e02de21ca396"}
+{"id":"c0127","query":"Use an existing `pyproject.toml` with PDM (#3797)","relevant":["src/pdm/cli/commands/init.py","src/pdm/cli/templates/__init__.py"],"source":"commit:5397cc96489c"}
+{"id":"c0128","query":"add configuration option for default lock `--exclude-newer` value (#3795)","relevant":["src/pdm/core.py","src/pdm/project/config.py"],"source":"commit:fecb9aac2fd5"}
+{"id":"c0129","query":"use_uv with editable package and dynamic version failing. Fixes #3789","relevant":["src/pdm/resolver/uv.py"],"source":"commit:c697a2827496"}
+{"id":"c0130","query":"PDM_LOCKFILE ignored issue. Fixes #3794","relevant":["src/pdm/cli/options.py","src/pdm/project/core.py"],"source":"commit:01c42650542e"}
+{"id":"c0131","query":"update the minimum python version to 3.10 (#3787)","relevant":["src/pdm/installers/installers.py"],"source":"commit:41aa5f94a30e"}
+{"id":"c0132","query":"convert lockfile and venv options to callback functions","relevant":["src/pdm/cli/options.py","src/pdm/core.py"],"source":"commit:b059077a4ebe"}
+{"id":"c0133","query":"move build_isolation assignment and handle exclude-newer in project creation","relevant":["src/pdm/core.py"],"source":"commit:60896dc2de60"}
+{"id":"c0134","query":"update pdm_scheme to set pep582_base in sysconfig and add corresponding test (#3781)","relevant":["src/pdm/installers/installers.py","src/pdm/utils.py"],"source":"commit:22d13eb113bc"}
+{"id":"c0135","query":"don't validate target path when using symlink mode","relevant":["src/pdm/installers/installers.py"],"source":"commit:cded15486501"}
+{"id":"c0136","query":"preserve package markers in pylock during lockfile refresh","relevant":["src/pdm/formats/pylock.py"],"source":"commit:b6854f833873"}
+{"id":"c0137","query":"handle impossible Python version ranges in PySpecSet merging (#3768)","relevant":["src/pdm/models/specifiers.py"],"source":"commit:5bf3a29315be"}
+{"id":"c0138","query":"Add make_file_executable to utils (#3764)","relevant":["src/pdm/installers/installers.py","src/pdm/models/caches.py","src/pdm/utils.py"],"source":"commit:a101c24dbda0"}
+{"id":"c0139","query":"update CLI argument handling to read options from target project","relevant":["src/pdm/core.py"],"source":"commit:0765ad9c1c8a"}
+{"id":"c0140","query":"load [tool.pdm.options] from target project when -p/--project is used (#3759)","relevant":["src/pdm/core.py"],"source":"commit:40034ac0af6a"}
+{"id":"c0141","query":"relative exclude newer date string (#3760)","relevant":["src/pdm/cli/commands/lock.py","src/pdm/utils.py"],"source":"commit:9de064fb9b09"}
+{"id":"c0142","query":"implement conflict promotion logic in requirement selection (#3751)","relevant":["src/pdm/resolver/providers.py"],"source":"commit:2520466cf2b3"}
+{"id":"c0143","query":"clear build directory cache in pytest fixture to avoid stale references (#3743)","relevant":["src/pdm/pytest.py","src/pdm/utils.py"],"source":"commit:a9e5f64af84c"}
+{"id":"c0144","query":"disable argparse color instead of falling back to default formatter for Python 3.14 (#3738)","relevant":["src/pdm/cli/utils.py"],"source":"commit:2c93d669a057"}
+{"id":"c0145","query":"Fix compatibility with packaging 26 (#3730)","relevant":["src/pdm/models/repositories/base.py","src/pdm/utils.py"],"source":"commit:66f306f97bb1"}
+{"id":"c0146","query":"respect project path when using cookiecutter template in pdm init command (#3728)","relevant":["src/pdm/cli/commands/init.py"],"source":"commit:fe4406cdcf56"}
+{"id":"c0147","query":"apply resolution.excludes when evaluating candidates from the lock file (#3727)","relevant":["src/pdm/models/repositories/lock.py"],"source":"commit:eb8a3df6fa5c"}
+{"id":"c0148","query":"handle both directory and file when clearing old http cache files (#3716)","relevant":["src/pdm/models/session.py"],"source":"commit:26cd4a9abca9"}
+{"id":"c0149","query":"pypy problem cannot commit transaction (#3708)","relevant":["src/pdm/models/session.py"],"source":"commit:a0c6090184ab"}
+{"id":"c0150","query":"uv mode test failure for non-venv python (#3699)","relevant":["src/pdm/resolver/uv.py"],"source":"commit:21d154c1c014"}
+{"id":"c0151","query":"pylock.toml + git dependency => lock failure. (#3695)","relevant":["src/pdm/formats/pylock.py"],"source":"commit:312f2fbd5b89"}
+{"id":"c0152","query":"Fix the sysconfig metadata for managed python installations (#3693)","relevant":["src/pdm/cli/commands/python.py","src/pdm/misc/__init__.py","src/pdm/misc/sysconfig_patcher.py"],"source":"commit:0a2e7fd47e1d"}
+{"id":"c0153","query":"make `PdmBasicAuth` a `cached_property` to accelerate execution (#3684)","relevant":["src/pdm/environments/base.py"],"source":"commit:cf487283dd85"}
+{"id":"c0154","query":"close issue #3682 use the default python fomatter in 314 (#3683)","relevant":["src/pdm/cli/utils.py"],"source":"commit:7033fb22b1f4"}
+{"id":"c0155","query":"binary installation script and checksum files (#3680)","relevant":["install-pdm.sh"],"source":"commit:b342227313a9"}
+{"id":"c0156","query":"no output from `pdm search`. Fixes #3674","relevant":["src/pdm/cli/commands/search.py"],"source":"commit:65bfc9c5a503"}
+{"id":"c0157","query":"pdm with uv resolver doesn't seem to recognize conda env on Windows (#3678)","relevant":["src/pdm/installers/uv.py","src/pdm/resolver/uv.py"],"source":"commit:8bae33394540"}
+{"id":"c0158","query":"ensure gil_disabled is a boolean in get_current_env_spec (#3677)","relevant":["src/pdm/models/in_process/env_spec.py"],"source":"commit:5af670d3c968"}
+{"id":"c0159","query":"Enable private repo at install script (#3671)","relevant":["install-pdm.py"],"source":"commit:66c86908c9b9"}
+{"id":"c0160","query":"update default behavior of expand_env_vars to return empty string for missing env vars (#3655)","relevant":["src/pdm/utils.py"],"source":"commit:16a27ddbfcd9"}
+{"id":"c0161","query":"skip candidates of the same version when resolving (#3647)","relevant":["src/pdm/resolver/providers.py"],"source":"commit:fcc8372b9af5"}
+{"id":"c0162","query":"correct prerelease condition logic in BaseProvider (#3645)","relevant":["src/pdm/resolver/providers.py"],"source":"commit:9901b1b2a063"}
+{"id":"c0163","query":"Limit the log file size to 100MB and truncate the log output if exceeded (#3644)","relevant":["src/pdm/termui.py"],"source":"commit:69a788722aba"}
+{"id":"c0164","query":"ignore unnecessary 'python' requirement during lock (#3643)","relevant":["src/pdm/cli/actions.py"],"source":"commit:da748c576bd8"}
+{"id":"c0165","query":"Huge amounts of debug logging when using keyring and AWS private index (#3642)","relevant":["src/pdm/termui.py"],"source":"commit:28a71dfbdd45"}
+{"id":"c0166","query":"handle uv lock entries missing artifact urls (#3641)","relevant":["src/pdm/resolver/uv.py"],"source":"commit:056451ba32ef"}
+{"id":"c0167","query":"`pdm.toml` is not considered in `pdm build` if it is created on-the-fly in a pre_build hook (#3621)","relevant":["src/pdm/cli/commands/run.py","src/pdm/project/config.py"],"source":"commit:a8d967960b7c"}
+{"id":"c0168","query":"set UV_PROJECT_ENVIRONMENT in subprocess calls for synchronization and locking (#3618)","relevant":["src/pdm/installers/uv.py","src/pdm/resolver/uv.py"],"source":"commit:a43748b770ed"}
+{"id":"c0169","query":"`publish --skip-existing` for Nexus Repository OSS >= 3.70 (#3617)","relevant":["src/pdm/cli/commands/publish/__init__.py"],"source":"commit:f8ae0926b3a4"}
+{"id":"c0170","query":"prevent use of 'default' as a dependency group name","relevant":["src/pdm/project/core.py"],"source":"commit:83aa5d8a7863"}
+{"id":"c0171","query":"prevent use of reserved names in optional dependencies (#3612)","relevant":["src/pdm/project/core.py"],"source":"commit:c91348d2e45f"}
+{"id":"c0172","query":"prevent hash clearing when appending to lockfile with env_spec (#3611)","relevant":["src/pdm/cli/actions.py"],"source":"commit:ce88453176cb"}
+{"id":"c0173","query":"fix issue 3556 (#3600)","relevant":["src/pdm/cli/commands/info.py"],"source":"commit:9cb200f50b55"}
+{"id":"c0174","query":"PDM adds +cpu to torch version and then fails to install it (#3607)","relevant":["src/pdm/models/candidates.py"],"source":"commit:f42d4de822ba"}
+{"id":"c0175","query":"show download URL in 'pdm python install -v' (#3596)","relevant":["src/pdm/cli/commands/python.py"],"source":"commit:d2a635831a54"}
+{"id":"c0176","query":"Re-calculate artifact files and hashes when the lock target changes","relevant":["src/pdm/cli/actions.py"],"source":"commit:05f152e821bc"}
+{"id":"c0177","query":"Preserve multi-line formatting in help output. (#3587)","relevant":["src/pdm/cli/utils.py"],"source":"commit:625e2a5587b7"}
+{"id":"c0178","query":"Ensure make_array always returns a tomlkit array type. (#3586)","relevant":["src/pdm/formats/base.py"],"source":"commit:4324dd684ea3"}
+{"id":"c0179","query":"read metadata from installed file when reuse-installed strategy is used. (#3585)","relevant":["src/pdm/models/candidates.py","src/pdm/resolver/providers.py"],"source":"commit:72c3c6b1cfb1"}
+{"id":"c0180","query":"Error when locking git dependency in pylock.toml format (#3584)","relevant":["src/pdm/formats/pylock.py"],"source":"commit:a7bd243a6df2"}
+{"id":"c0181","query":"export from pylock.toml produces empty requirements.txt (#3573) (#3575)","relevant":["src/pdm/cli/commands/export.py","src/pdm/models/repositories/lock.py"],"source":"commit:a14f86efc0aa"}
+{"id":"c0182","query":"editable local packages causes empty urls when pylock is used (#3566)","relevant":["src/pdm/models/repositories/lock.py"],"source":"commit:ef8fa4ee7aaa"}
+{"id":"c0183","query":"prefer non-threaded python for auto-installation","relevant":["src/pdm/project/core.py"],"source":"commit:60b2383c76d3"}
+{"id":"c0184","query":"tell the difference between freethreaded python and normal ones (#3564)","relevant":["src/pdm/cli/commands/python.py","src/pdm/models/python.py"],"source":"commit:b4972b645c06"}
+{"id":"c0185","query":"improve the terminal output when setting up script env (#3560)","relevant":["src/pdm/cli/commands/run.py"],"source":"commit:5507aef0fed8"}
+{"id":"c0186","query":"skip non-existent library paths in synchronizer (#3561)","relevant":["src/pdm/installers/synchronizers.py"],"source":"commit:a2d1098edc6a"}
+{"id":"c0187","query":"Extra dependencies of transitive dependencies are not properly installed when USE_UV=true (#3559)","relevant":["src/pdm/resolver/uv.py"],"source":"commit:8315628f67a2"}
+{"id":"c0188","query":"add credentials when passing source urls to uv resolver (#3554)","relevant":["src/pdm/_types.py","src/pdm/resolver/uv.py"],"source":"commit:b728ef778f4d"}
+{"id":"c0189","query":"split group markers from others when parsing pylock.toml (#3550)","relevant":["src/pdm/models/markers.py","src/pdm/models/repositories/lock.py"],"source":"commit:b5ac9b656b5e"}
+{"id":"c0190","query":"package metadata missing when reading from lockfile after 2.25 (#3547)","relevant":["src/pdm/core.py","src/pdm/models/repositories/lock.py","src/pdm/resolver/providers.py"],"source":"commit:4f243dd992db"}
+{"id":"c0191","query":"adding a dependency duplicates lockfile dependencies entries (#3546)","relevant":["src/pdm/models/repositories/base.py","src/pdm/resolver/providers.py"],"source":"commit:5c16ee7dd459"}
+{"id":"c0192","query":"Stabilize ordering of extras and dependency-groups in pylock output (#3544)","relevant":["src/pdm/formats/pylock.py"],"source":"commit:256f936442c6"}
+{"id":"c0193","query":"include dependencies in exported pylock.toml","relevant":["src/pdm/formats/pylock.py"],"source":"commit:a93208db12ba"}
+{"id":"c0194","query":"avoid infinite recursion when reading pyproject.toml with circular file dependencies (#3539)","relevant":["src/pdm/models/requirements.py"],"source":"commit:a3f8db76d1e9"}
+{"id":"c0195","query":"enhance uv resolver to include hash for packages (#3535)","relevant":["src/pdm/resolver/uv.py"],"source":"commit:9874d503df90"}
+{"id":"c0196","query":"delete some dead using vulture (#3533)","relevant":["src/pdm/cli/commands/publish/repository.py","src/pdm/installers/installers.py","src/pdm/termui.py"],"source":"commit:93651eb05509"}
+{"id":"c0197","query":"merge collected groups for all targets","relevant":["src/pdm/cli/actions.py"],"source":"commit:a2e22fb94260"}
+{"id":"c0198","query":"Change the return type of `array_of_inline_tables` to list[dict]… (#3524)","relevant":["src/pdm/formats/base.py","src/pdm/formats/poetry.py"],"source":"commit:2e025ca8d420"}
+{"id":"c0199","query":"Add missing urls when running `pdm export -f pylock. (#3519)","relevant":["src/pdm/formats/pylock.py"],"source":"commit:c0fb96d2442b"}
+{"id":"c0200","query":"`pdm export -f pylock --self` misses self. (#3520)","relevant":["src/pdm/cli/commands/export.py","src/pdm/formats/pylock.py","src/pdm/models/requirements.py"],"source":"commit:72a7a6aa7d1a"}
+{"id":"c0201","query":"Reinstalling local wheel should check it's signature (#3514)","relevant":["src/pdm/installers/base.py","src/pdm/models/repositories/base.py"],"source":"commit:28392a63f224"}
+{"id":"c0202","query":"Use `sys.executable` in `project_no_init` pytest fixture (#3504)","relevant":["src/pdm/pytest.py"],"source":"commit:f70a9308b177"}
+{"id":"c0203","query":"make `pdm venv create --with-pip --with uv` pass correct args to `uv` (#3496)","relevant":["src/pdm/cli/commands/venv/backends.py"],"source":"commit:6605381a597b"}

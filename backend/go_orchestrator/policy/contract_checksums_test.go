@@ -226,3 +226,48 @@ func TestExpectedChecksumsKeepTheRecordedOrder(t *testing.T) {
 		t.Fatalf("want recorded names first in recorded order, then new ones: got %s", got)
 	}
 }
+
+// missingReadmeContractEntries returns every checksummed file name that does
+// not appear in the contracts README.
+func missingReadmeContractEntries(readme string, checksums map[string]string) []string {
+	var missing []string
+	for name := range checksums {
+		if !strings.Contains(readme, name) {
+			missing = append(missing, name)
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
+func TestContractsReadmeListsEveryChecksummedFile(t *testing.T) {
+	dir := contractsDir(t)
+	recorded, err := os.ReadFile(filepath.Join(dir, "CHECKSUMS"))
+	if err != nil {
+		t.Fatalf("reading CHECKSUMS: %v", err)
+	}
+	checksums, err := parseChecksums(string(recorded))
+	if err != nil {
+		t.Fatal(err)
+	}
+	readme, err := os.ReadFile(filepath.Join(dir, "README.md"))
+	if err != nil {
+		t.Fatalf("reading README.md: %v", err)
+	}
+	if missing := missingReadmeContractEntries(string(readme), checksums); len(missing) > 0 {
+		t.Fatalf("backend/contracts/README.md omits checksummed contract files: %v", missing)
+	}
+}
+
+func TestMissingReadmeContractEntryIsDetected(t *testing.T) {
+	checksums := map[string]string{
+		"README.md":          strings.Repeat("0", 64),
+		"dcgrep.schema.json": strings.Repeat("1", 64),
+		"event.schema.json":  strings.Repeat("2", 64),
+	}
+	readme := "# Shared contracts\n\n- `README.md`\n- `event.schema.json`\n"
+	missing := missingReadmeContractEntries(readme, checksums)
+	if len(missing) != 1 || missing[0] != "dcgrep.schema.json" {
+		t.Fatalf("want missing [dcgrep.schema.json], got %v", missing)
+	}
+}

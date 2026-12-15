@@ -480,7 +480,7 @@ fn impact_no_tests_renders_sanitized_unresolved_namesakes_in_text_mode() {
     );
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("unresolved namesakes (candidates to verify, not confirmed callers):"),
+        text.contains("unresolved namesakes ("),
         "expected unresolved namesakes section in text output:\n{text}"
     );
     assert!(

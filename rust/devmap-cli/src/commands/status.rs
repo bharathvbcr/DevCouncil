@@ -25,6 +25,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         auto_rebuild,
         summary,
     } = args;
+    let no_freshness_walk = cli.freshness_walk_disabled();
     if !*auto_rebuild {
         if let DaemonQueryOutcome::Answered(serde_json::Value::Object(mut payload)) = try_query(
             cli,
@@ -32,6 +33,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 "version": devmap_serve::PROTOCOL_VERSION,
                 "cmd": "status",
                 "summary": *summary,
+                "no_freshness_walk": no_freshness_walk,
             }),
         ) {
             let db = cli.db();
@@ -105,10 +107,11 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 Ok(Some(stacked)) => {
                     let st = stacked.status()?;
                     let base_path = std::path::PathBuf::from(&st.base_dir).join("base.sqlite");
-                    let mut payload = store_status_fields_with_summary(
+                    let mut payload = store_status_fields_with_options(
                         stacked.base_store(),
                         &base_path,
                         *summary,
+                        no_freshness_walk,
                     )?;
                     payload.insert("stacked".into(), serde_json::to_value(&st)?);
                     payload.insert("schema_outdated".into(), serde_json::json!(false));
@@ -301,7 +304,11 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                             .arg("--max-json-bytes")
                             .arg(cli.max_json_bytes.to_string());
                     }
-                    cmd.arg("--db").arg(cli.db()).arg("status");
+                    cmd.arg("--db").arg(cli.db());
+                    if no_freshness_walk {
+                        cmd.arg("--no-freshness-walk");
+                    }
+                    cmd.arg("status");
                     if *summary {
                         cmd.arg("--summary");
                     }
@@ -411,7 +418,8 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.db.is_none() {
         store.validate_repo_root(&cli.root_hint())?;
     }
-    let mut payload = store_status_fields_with_summary(&store, &cli.db(), *summary)?;
+    let mut payload =
+        store_status_fields_with_options(&store, &cli.db(), *summary, no_freshness_walk)?;
     payload.insert("schema_outdated".into(), serde_json::json!(false));
     payload.insert("schema_version".into(), serde_json::json!(stored_schema));
     payload.insert(
@@ -433,7 +441,12 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             Ok(()) => {
                 // Refresh fields after rebuild.
                 if let Some(store) = Store::open_existing(cli.db())? {
-                    payload = store_status_fields_with_summary(&store, &cli.db(), *summary)?;
+                    payload = store_status_fields_with_options(
+                        &store,
+                        &cli.db(),
+                        *summary,
+                        no_freshness_walk,
+                    )?;
                     payload.insert("schema_outdated".into(), serde_json::json!(false));
                     payload.insert("schema_version".into(), serde_json::json!(stored_schema));
                     payload.insert(
@@ -830,15 +843,20 @@ pub(crate) fn store_status_fields(
     store: &Store,
     db: &std::path::Path,
 ) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
-    store_status_fields_with_summary(store, db, false)
+    store_status_fields_with_options(store, db, false, false)
 }
 
-pub(crate) fn store_status_fields_with_summary(
+pub(crate) fn store_status_fields_with_options(
     store: &Store,
     db: &std::path::Path,
     summary: bool,
+    no_freshness_walk: bool,
 ) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
-    let status = store.status(&db.display().to_string())?;
+    let status = if no_freshness_walk {
+        store.status_without_freshness_walk(&db.display().to_string())?
+    } else {
+        store.status(&db.display().to_string())?
+    };
     // K-A2: the graph's own degradation belongs in the answer a health check
     // reads.
     //
