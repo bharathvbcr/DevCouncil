@@ -2177,6 +2177,7 @@ fn area_adjacency<'edges>(
             && is_contract_node(&edge.target_file)
             && crate::code_graph::confidence_label(edge.confidence.0) == "extracted"
             && file_paths.contains(edge.source_file.as_str())
+            && !devmap_extract::languages::is_test_path(edge.source_file.as_str())
         {
             contract_members
                 .entry(edge.target_file.as_str())
@@ -3652,8 +3653,8 @@ mod tests {
         use devmap_resolve::model::Resolution;
         use std::sync::Arc;
 
-        let go_file = "backend/go_orchestrator/dc/example/wire_contract_test.go";
-        let rust_file = "rust/example-cli/tests/cli_json_contract.rs";
+        let go_file = "backend/go_orchestrator/dc/example/wire.go";
+        let rust_file = "rust/example-cli/src/cli_json.rs";
         let contract = "contract:protocols/example/wire.v1.json";
 
         let lookup_areas = vec![
@@ -3825,5 +3826,171 @@ mod tests {
             handoffs.contains(&"go/svc/main.go -> rust/cli/main.rs"),
             "contract-mediated handoff must survive SUBSYSTEM_HANDOFF_CAP: {handoffs:?}"
         );
+    }
+
+    #[test]
+    fn area_adjacency_filters_test_paths_from_contract_projection() {
+        use devmap_resolve::model::Resolution;
+        use std::sync::Arc;
+
+        let go_prod = "backend/go_orchestrator/dc/example/wire.go";
+        let go_test = "backend/go_orchestrator/dc/example/wire_contract_test.go";
+        let rust_prod = "rust/example-cli/src/cli_json.rs";
+        let rust_test = "rust/other-cli/tests/cli_json_contract.rs";
+        let contract = "contract:protocols/example/wire.v1.json";
+
+        let lookup_areas = vec![
+            "backend/go_orchestrator/dc/example".to_string(),
+            "rust/example-cli".to_string(),
+            "rust/other-cli".to_string(),
+        ];
+        let file_paths: BTreeSet<&str> = [go_prod, go_test, rust_prod, rust_test]
+            .into_iter()
+            .collect();
+        let make_dep = |src: &str| {
+            ResolvedEdge::resolved(
+                src.to_string(),
+                contract.to_string(),
+                src.to_string(),
+                contract.to_string(),
+                EdgeKind::DependsOn,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.to_string(),
+                    target_file: contract.to_string(),
+                }),
+                None,
+            )
+        };
+        let edges = vec![
+            make_dep(go_prod),
+            make_dep(go_test),
+            make_dep(rust_prod),
+            make_dep(rust_test),
+        ];
+
+        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges, None);
+        assert!(
+            coupling.adjacency["backend/go_orchestrator/dc/example"]
+                .contains_key("rust/example-cli"),
+            "production contract pair must still project: {:?}",
+            coupling.adjacency
+        );
+        assert!(
+            !coupling.adjacency["backend/go_orchestrator/dc/example"]
+                .contains_key("rust/other-cli"),
+            "test-only contract consumer must not appear as a neighbor: {:?}",
+            coupling.adjacency
+        );
+        assert!(
+            !coupling.adjacency.contains_key("rust/other-cli"),
+            "area whose only contract member is a test file must have no projected neighbors: {:?}",
+            coupling.adjacency
+        );
+        assert!(
+            coupling.handoffs["backend/go_orchestrator/dc/example"]
+                .contains_key(&(go_prod, rust_prod)),
+            "production contract handoff must remain intact: {:?}",
+            coupling.handoffs
+        );
+        for pairs in coupling.handoffs.values() {
+            for &(from, to) in pairs.keys() {
+                assert!(
+                    !devmap_extract::languages::is_test_path(from)
+                        && !devmap_extract::languages::is_test_path(to),
+                    "test path leaked into handoffs: {from} -> {to}"
+                );
+            }
+        }
+        for pairs in coupling.contract_handoffs.values() {
+            for &(from, to) in pairs {
+                assert!(
+                    !devmap_extract::languages::is_test_path(from)
+                        && !devmap_extract::languages::is_test_path(to),
+                    "test path leaked into contract_handoffs: {from} -> {to}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_contract_handoffs_do_not_displace_production_handoffs_at_cap() {
+        use devmap_resolve::model::Resolution;
+        use std::sync::Arc;
+
+        let mut extractions = vec![
+            extract_file("go/svc/main.go", "package svc\nfunc Main() {}\n"),
+            extract_file("go/svc/wire_test.go", "package svc\nfunc TestWire() {}\n"),
+        ];
+        let mut edges = Vec::new();
+        // Fill exactly SUBSYSTEM_HANDOFF_CAP genuine production handoffs from `go/svc` to `go/util`.
+        for i in 0..SUBSYSTEM_HANDOFF_CAP {
+            let target = format!("go/util/helper_{i:02}.go");
+            extractions.push(extract_file(&target, "package util\nfunc H() {}\n"));
+            edges.push(ResolvedEdge::resolved(
+                "go/svc/main.go".to_string(),
+                target.clone(),
+                "go/svc/main.go".to_string(),
+                target.clone(),
+                EdgeKind::Calls,
+                Arc::new(Resolution::Structural {
+                    target_symbol: target.clone(),
+                    target_file: target.clone(),
+                }),
+                None,
+            ));
+        }
+        // Add several test-only contract edges from `go/svc/wire_test.go` to other test areas.
+        for i in 0..4 {
+            let other_test = format!("rust/other_{i}/tests/contract.rs");
+            extractions.push(extract_file(&other_test, "fn check() {}\n"));
+            let contract = format!("contract:protocols/example/c_{i}.v1.json");
+            for endpoint in ["go/svc/wire_test.go", other_test.as_str()] {
+                edges.push(ResolvedEdge::resolved(
+                    endpoint.to_string(),
+                    contract.clone(),
+                    endpoint.to_string(),
+                    contract.clone(),
+                    EdgeKind::DependsOn,
+                    Arc::new(Resolution::Structural {
+                        target_symbol: contract.clone(),
+                        target_file: contract.clone(),
+                    }),
+                    None,
+                ));
+            }
+        }
+
+        let mut analysis = empty_analysis();
+        analysis.communities = vec![CommunityReport {
+            community_id: 0,
+            name: "go-svc".to_string(),
+            members: vec!["go/svc/main.go".to_string()],
+            cohesion_score: 1.0,
+            dominant_area: None,
+            member_centrality: Vec::new(),
+            ..Default::default()
+        }];
+
+        let value = consumer_json(&extractions, &analysis, &edges);
+        let go_sub = value["subsystems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["area"] == "go/svc")
+            .expect("go/svc subsystem");
+        let handoffs: Vec<&str> = go_sub["handoff_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(handoffs.len(), SUBSYSTEM_HANDOFF_CAP);
+        for i in 0..SUBSYSTEM_HANDOFF_CAP {
+            let expected = format!("go/svc/main.go -> go/util/helper_{i:02}.go");
+            assert!(
+                handoffs.contains(&expected.as_str()),
+                "production handoff {expected} was displaced by test contract: {handoffs:?}"
+            );
+        }
     }
 }
