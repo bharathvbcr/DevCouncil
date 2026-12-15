@@ -353,3 +353,158 @@ async fn workspace_dead_returns_unified_supergraph_fields_and_applies_filters() 
     .await;
     assert_eq!(bad["isError"], json!(true), "{bad}");
 }
+
+async fn call_ipc_federate_impact(owner: &std::path::Path, symbol: &str, limit: u32) -> Value {
+    use devmap_serve::protocol::{handle_stream_with_state, ServeState};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let db = devmap_extract::paths::store_path(owner);
+    let store = Arc::new(devmap_store::Store::open(&db).expect("open owner store"));
+    let mut state = ServeState::default();
+    state.owner_root = Some(owner.to_path_buf());
+
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let server_task =
+        tokio::spawn(async move { handle_stream_with_state(server, store, &state).await });
+
+    let req = json!({
+        "version": 1,
+        "cmd": "federate_impact",
+        "symbol": symbol,
+        "limit": limit
+    });
+    client
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .expect("write ipc request");
+    client.shutdown().await.expect("shutdown ipc writer");
+
+    let mut reader = BufReader::new(client);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.expect("read ipc reply");
+    server_task.await.expect("server join").expect("server ok");
+
+    let reply: Value = serde_json::from_str(line.trim()).expect("parse ipc reply");
+    assert_eq!(reply["ok"], json!(true), "IPC request failed: {reply}");
+    reply["result"].clone()
+}
+
+#[tokio::test]
+async fn federated_impact_honesty_contract_holds_across_mcp_and_daemon_ipc() {
+    let ws = fixture("honesty-contract");
+    let app = ws.app.display().to_string();
+
+    // 1. Clean workspace: complete=true, all_repos_examined=true, no walk_incomplete, no honesty.
+    let mcp_clean = call(
+        "devmap_federate_impact",
+        json!({"repo_path": app, "symbol": "shared_helper"}),
+    )
+    .await;
+    let mcp_clean = ok(&mcp_clean);
+    let ipc_clean = call_ipc_federate_impact(&ws.app, "shared_helper", 100).await;
+    for (surface, val) in [("mcp", mcp_clean), ("ipc", &ipc_clean)] {
+        assert_eq!(val["complete"], json!(true), "{surface}: {val}");
+        assert_eq!(val["all_repos_examined"], json!(true), "{surface}: {val}");
+        assert!(val.get("walk_incomplete").is_none(), "{surface}: {val}");
+        assert!(val.get("honesty").is_none(), "{surface}: {val}");
+        assert_eq!(val["unavailable"], json!([]), "{surface}: {val}");
+    }
+
+    // 2. Truncated hit list (`limit: 1` when app has both import and call hits):
+    //    all_repos_examined=true, complete=false, walk_incomplete non-null, honesty has node_limit.
+    let mcp_trunc = call(
+        "devmap_federate_impact",
+        json!({"repo_path": app, "symbol": "shared_helper", "limit": 1}),
+    )
+    .await;
+    let mcp_trunc = ok(&mcp_trunc);
+    let ipc_trunc = call_ipc_federate_impact(&ws.app, "shared_helper", 1).await;
+    assert_eq!(mcp_trunc["complete"], ipc_trunc["complete"]);
+    assert_eq!(mcp_trunc["honesty"], ipc_trunc["honesty"]);
+    for (surface, val) in [("mcp", mcp_trunc), ("ipc", &ipc_trunc)] {
+        assert_eq!(val["truncated"], json!(true), "{surface}: {val}");
+        assert_eq!(val["all_repos_examined"], json!(true), "{surface}: {val}");
+        assert_eq!(val["complete"], json!(false), "{surface}: {val}");
+        assert!(
+            val["walk_incomplete"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{surface}: {val}"
+        );
+        let caveats = val["honesty"]["caveats"].as_array().expect("caveats");
+        assert!(
+            caveats.iter().any(|c| c["category"] == "node_limit"),
+            "{surface}: expected node_limit caveat: {val}"
+        );
+    }
+
+    // 3. Stale sibling store: all_repos_examined=true, unavailable=[], complete=false,
+    //    walk_incomplete non-null, honesty has stale_store — across impact, search, and links.
+    let lib_db = devmap_extract::paths::store_path(&ws.lib);
+    devmap_store::Store::open(&lib_db)
+        .expect("open lib store")
+        .enqueue_pending_paths(&["pkg/__init__.py".to_string()])
+        .expect("enqueue pending path");
+
+    let mcp_stale = call(
+        "devmap_federate_impact",
+        json!({"repo_path": app, "symbol": "shared_helper"}),
+    )
+    .await;
+    let mcp_stale = ok(&mcp_stale);
+    let ipc_stale = call_ipc_federate_impact(&ws.app, "shared_helper", 100).await;
+    assert_eq!(mcp_stale["complete"], ipc_stale["complete"]);
+    assert_eq!(mcp_stale["honesty"], ipc_stale["honesty"]);
+    for (surface, val) in [("mcp", mcp_stale), ("ipc", &ipc_stale)] {
+        assert_eq!(val["all_repos_examined"], json!(true), "{surface}: {val}");
+        assert_eq!(val["unavailable"], json!([]), "{surface}: {val}");
+        assert_eq!(val["complete"], json!(false), "{surface}: {val}");
+        assert!(
+            val["walk_incomplete"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{surface}: {val}"
+        );
+        let caveats = val["honesty"]["caveats"].as_array().expect("caveats");
+        assert!(
+            caveats.iter().any(|c| c["category"] == "stale_store"),
+            "{surface}: expected stale_store caveat: {val}"
+        );
+    }
+
+    // `workspace_search` and `workspace_links` also fail closed on stale stores while keeping
+    // `all_repos_examined: true`.
+    let search_stale = call(
+        "devmap_workspace_search",
+        json!({"repo_path": app, "query": "shared_helper"}),
+    )
+    .await;
+    let search_stale = ok(&search_stale);
+    assert_eq!(
+        search_stale["all_repos_examined"],
+        json!(true),
+        "{search_stale}"
+    );
+    assert_eq!(search_stale["complete"], json!(false), "{search_stale}");
+    assert!(
+        search_stale["honesty"]["caveats"]
+            .as_array()
+            .is_some_and(|cs| cs.iter().any(|c| c["category"] == "stale_store")),
+        "{search_stale}"
+    );
+
+    let links_stale = call("devmap_workspace_links", json!({"repo_path": app})).await;
+    let links_stale = ok(&links_stale);
+    assert_eq!(
+        links_stale["all_repos_examined"],
+        json!(true),
+        "{links_stale}"
+    );
+    assert_eq!(links_stale["complete"], json!(false), "{links_stale}");
+    assert!(
+        links_stale["honesty"]["caveats"]
+            .as_array()
+            .is_some_and(|cs| cs.iter().any(|c| c["category"] == "stale_store")),
+        "{links_stale}"
+    );
+}

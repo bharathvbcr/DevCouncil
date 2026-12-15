@@ -916,6 +916,14 @@ pub struct Store {
     /// The index is unfiltered; `min_confidence` is applied per request against
     /// the same rounding rule the SQL used, so the answer is unchanged.
     edge_index: Mutex<Option<(u32, std::sync::Arc<GenerationEdges>)>>,
+    /// The latest loaded per-generation symbol, file-metadata, and bounded
+    /// unattributed-site summary snapshot, keyed by generation id.
+    summary_snapshot: Mutex<
+        Option<(
+            u32,
+            std::sync::Arc<crate::summary_snapshot::GenerationSummarySnapshot>,
+        )>,
+    >,
     /// The latest generation's trimmed non-empty docstrings keyed by symbol
     /// qualified name, cached per generation id.
     ///
@@ -2681,6 +2689,43 @@ pub(crate) const ASK_FTS_PAYLOAD_SQL: &str = "(ask_fts.rowid >> 24)";
 /// The symbol's place in its payload for `ask_fts`, as SQL.
 pub(crate) const ASK_FTS_ORD_SQL: &str = "(ask_fts.rowid & 16777215)";
 
+/// Options controlling `Store::ask_fts_candidates`.
+#[derive(Debug, Clone, Default)]
+pub struct AskFtsOptions<'a> {
+    /// When `Some`, restricts candidates, BM25 IDF scoring, and term-presence
+    /// probes to symbols in the given repository-relative paths.
+    pub allowed_paths: Option<&'a std::collections::HashSet<String>>,
+    /// When `Some`, restricts candidates, `total_matches`, `scoped_symbols`,
+    /// term-presence probes, and `doc_freqs` to symbols whose `kind` is in the set.
+    pub allowed_kinds: Option<&'a std::collections::HashSet<String>>,
+    /// When `true`, restricts FTS5 matching, BM25 scoring, and term-presence
+    /// probes to `name` and `qualified_name` columns (ignoring `docstring`).
+    pub names_only: bool,
+    /// When `true` (stacked worktree delta merging), populates `doc_freqs` and
+    /// `avg_doc_len` so delta candidates can be scored on the same BM25 scale.
+    pub need_bm25_stats: bool,
+}
+
+/// Lightweight per-generation kind summary used to validate requested kinds
+/// and populate `ScopeReport` counts without loading symbol rows.
+#[derive(Debug, Clone)]
+pub struct GenerationKindStats {
+    /// Distinct symbol kinds present in the path/language scope (or whole
+    /// generation when `allowed_paths` is `None`).
+    pub present_kinds: BTreeSet<String>,
+    /// Total symbol count across the whole generation.
+    pub total_symbols: u32,
+    /// Distinct files with at least one symbol across the whole generation.
+    pub total_symbol_files: u32,
+    /// Symbol count matching both `allowed_paths` (if any) and `allowed_kinds` (if any).
+    pub scoped_symbols: u32,
+    /// Distinct files containing at least one symbol matching both
+    /// `allowed_paths` (if any) and `allowed_kinds` (if any).
+    pub scoped_kind_files: u32,
+    /// Analysis disclosure for the generation, if available.
+    pub analysis: Option<AnalysisDisclosure>,
+}
+
 /// One candidate symbol returned by `ask_fts` BM25 seeding.
 #[derive(Debug, Clone)]
 pub struct AskFtsCandidate {
@@ -2953,6 +2998,9 @@ struct StoredPayload<'a> {
     /// [`payload_digest`] of the three documents above *as text*, before the
     /// extraction was compressed: the sixth part of the payload's identity.
     payload_digest: &'a [u8],
+    /// Byte length of the source text scanned for HTTP client call sites, or
+    /// `None` when source text was not available at write time.
+    route_sites_bytes: Option<i64>,
 }
 
 /// Relations the current schema creates that a reader must tolerate *absent*,
@@ -3025,6 +3073,27 @@ pub struct StoredGraphRoute {
     pub span_start: usize,
     pub span_end: usize,
     pub middleware_json: Option<String>,
+}
+
+/// One indexed HTTP client call site row (or unreadable-shape marker row when
+/// `url` is empty and `unreadable_count > 0`) read from `payload_route_sites`.
+#[derive(Debug, Clone)]
+pub struct StoredRouteSite {
+    pub path: String,
+    pub line: usize,
+    pub url: String,
+    pub verb: String,
+    pub response_var: String,
+    pub keys_json: String,
+    pub unreadable_count: usize,
+}
+
+/// Indexed HTTP client call sites and file totals for the latest generation.
+#[derive(Debug, Clone, Default)]
+pub struct StoredRouteSiteScan {
+    pub files_eligible: usize,
+    pub source_bytes_read: u64,
+    pub rows: Vec<StoredRouteSite>,
 }
 
 const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
@@ -3106,6 +3175,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "extraction_json",
             "payload_digest",
             "entry_wiring_json",
+            "route_sites_bytes",
         ],
     ),
     (
@@ -3165,6 +3235,10 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "edge_count",
             "snapshot_blob",
         ],
+    ),
+    (
+        "generation_summary_snapshots",
+        &["generation_id", "format_version", "snapshot_blob"],
     ),
     (
         "generation_status_summary",
@@ -3366,6 +3440,19 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "span_start",
             "span_end",
             "middleware_json",
+        ],
+    ),
+    (
+        "payload_route_sites",
+        &[
+            "payload_id",
+            "ord_in_file",
+            "line",
+            "url",
+            "verb",
+            "response_var",
+            "keys_json",
+            "unreadable_count",
         ],
     ),
     (

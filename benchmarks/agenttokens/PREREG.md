@@ -3,6 +3,11 @@
 Written before the first measured run. Changes after the first measured run go
 in a dated **Deviations** section at the end, never into the text above it.
 
+> For the follow-up third-party multi-language `"discovery"` stratum (`ArmV` vs.
+> `ArmR` on `goreleaser`, `hono`, and `pdm`), see
+> [PREREG-DISCOVERY.md](PREREG-DISCOVERY.md) and
+> [DISCOVERY_REPORT.md](DISCOVERY_REPORT.md).
+
 ## Question
 
 Does installing DevCouncil reduce what a coding agent spends, in tokens and in

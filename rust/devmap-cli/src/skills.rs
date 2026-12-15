@@ -47,6 +47,11 @@ pub struct SkillInstallReport {
     pub written: Vec<PathBuf>,
     pub receipt: PathBuf,
     pub check_ok: bool,
+    /// Number of skill targets matched for installation or refresh.
+    pub matched: usize,
+    /// Informational notes (e.g., skipping `.claude/skills` when an enabled
+    /// Claude plugin already provides DevMap skills).
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +152,133 @@ fn embedded_devmap_skill_for_path(relative: &str) -> Option<Vec<u8>> {
         .iter()
         .find(|(skill_name, _)| *skill_name == name)
         .map(|(_, body)| devmap_skill_content(body))
+}
+
+fn receipt_skill_destination(relative: &str) -> Option<&str> {
+    let prefix = relative.strip_suffix("/SKILL.md")?;
+    let (dest, _) = prefix.rsplit_once('/')?;
+    (!dest.is_empty()).then_some(dest)
+}
+
+fn claude_plugin_provides_devmap_skills() -> bool {
+    let Some(home) = crate::installation::user_home_dir() else {
+        return false;
+    };
+    let install = crate::claude::claude_plugin_install(&home);
+    crate::integrate::claude_plugin_skills(&install).is_some()
+}
+
+/// Refresh only DevMap skills already recorded in `.devcouncil-skills.json`.
+///
+/// Never creates `.devcouncil-skills.json` when absent, never writes to
+/// unrecorded skill directories, and skips `.claude/skills` when an enabled
+/// Claude plugin already ships DevMap skills. When `destinations` is non-empty,
+/// only recorded entries under those destinations are refreshed.
+pub fn refresh_devmap_skills(
+    project_root: &Path,
+    destinations: &[&str],
+    dry_run: bool,
+    check: bool,
+) -> anyhow::Result<SkillInstallReport> {
+    refresh_devmap_skills_with_plugin_status(
+        project_root,
+        destinations,
+        dry_run,
+        check,
+        claude_plugin_provides_devmap_skills(),
+    )
+}
+
+pub(crate) fn refresh_devmap_skills_with_plugin_status(
+    project_root: &Path,
+    destinations: &[&str],
+    dry_run: bool,
+    check: bool,
+    claude_plugin_provides_skills: bool,
+) -> anyhow::Result<SkillInstallReport> {
+    let root = project_root
+        .canonicalize()
+        .with_context(|| format!("skill destination root {}", project_root.display()))?;
+    if !root.is_dir() {
+        bail!(
+            "{}: skill destination root is not a directory",
+            root.display()
+        );
+    }
+    if destinations.len() > MAX_DESTINATIONS {
+        bail!("Skill install limit: 1–{MAX_DESTINATIONS} destinations");
+    }
+    let mut allowed_destinations = std::collections::BTreeSet::new();
+    for rel in destinations {
+        validate_relative(&root, rel)?;
+        allowed_destinations.insert((*rel).to_string());
+    }
+
+    let receipt = validate_relative(&root, RECEIPT_REL)?;
+    match receipt.symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SkillInstallReport {
+                check_ok: true,
+                differing: Vec::new(),
+                written: Vec::new(),
+                receipt,
+                matched: 0,
+                notes: Vec::new(),
+            });
+        }
+        Err(err) => return Err(err.into()),
+        Ok(_) => {}
+    }
+
+    let hashes = read_receipt_hashes(&root, &receipt)?;
+    let mut rendered: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
+    let mut notes = Vec::new();
+    let mut skipped_claude_for_plugin = false;
+
+    for relative in hashes.keys() {
+        let Some(embedded) = embedded_devmap_skill_for_path(relative) else {
+            continue;
+        };
+        let Some(dest) = receipt_skill_destination(relative) else {
+            continue;
+        };
+        if !allowed_destinations.is_empty() && !allowed_destinations.contains(dest) {
+            continue;
+        }
+        if claude_plugin_provides_skills && dest == ".claude/skills" {
+            skipped_claude_for_plugin = true;
+            continue;
+        }
+        let target = validate_relative(&root, relative)?;
+        rendered.insert(target, embedded);
+    }
+
+    if skipped_claude_for_plugin {
+        notes.push(
+            "skipped .claude/skills DevMap skill refresh (enabled Claude plugin already ships \
+             DevMap skills)"
+                .to_string(),
+        );
+    }
+
+    let matched = rendered.len();
+    let batch: usize = rendered.values().map(Vec::len).sum();
+    if batch > MAX_BATCH_BYTES {
+        bail!("Skill install exceeds 8 MiB batch limit");
+    }
+
+    if rendered.is_empty() {
+        return Ok(SkillInstallReport {
+            check_ok: true,
+            differing: Vec::new(),
+            written: Vec::new(),
+            receipt,
+            matched: 0,
+            notes,
+        });
+    }
+
+    apply_rendered_skills(&root, &receipt, &rendered, dry_run, check, matched, notes)
 }
 
 /// Install the five embedded DevMap skills under each destination.
@@ -267,7 +399,28 @@ pub fn install_skills(
     }
 
     let receipt = validate_relative(&root, RECEIPT_REL)?;
-    let (plan, _hashes) = scaffold_plan(&root, &rendered, &receipt, dry_run || check)?;
+    let matched = rendered.len();
+    apply_rendered_skills(
+        &root,
+        &receipt,
+        &rendered,
+        dry_run,
+        check,
+        matched,
+        Vec::new(),
+    )
+}
+
+fn apply_rendered_skills(
+    root: &Path,
+    receipt: &Path,
+    rendered: &BTreeMap<PathBuf, Vec<u8>>,
+    dry_run: bool,
+    check: bool,
+    matched: usize,
+    notes: Vec<String>,
+) -> anyhow::Result<SkillInstallReport> {
+    let (plan, _hashes) = scaffold_plan(root, rendered, receipt, dry_run || check)?;
     let differing: Vec<PathBuf> = plan.iter().map(|p| p.target.clone()).collect();
 
     if dry_run || check || rendered.is_empty() {
@@ -275,17 +428,19 @@ pub fn install_skills(
             check_ok: differing.is_empty(),
             differing,
             written: Vec::new(),
-            receipt,
+            receipt: receipt.to_path_buf(),
+            matched,
+            notes,
         });
     }
 
     let lock = root.join(LOCK_REL);
     acquire_lock(&lock)?;
     let result = (|| -> anyhow::Result<SkillInstallReport> {
-        let (plan, hashes) = scaffold_plan(&root, &rendered, &receipt, false)?;
+        let (plan, hashes) = scaffold_plan(root, rendered, receipt, false)?;
         let mut written = Vec::with_capacity(plan.len());
         for step in &plan {
-            validate_relative(&root, &step.relative)?;
+            validate_relative(root, &step.relative)?;
             if read_bounded(&step.target, SKILL_FILE_LIMIT)? != step.previous {
                 bail!(
                     "{}: modified while installing skills",
@@ -300,18 +455,20 @@ pub fn install_skills(
         }
         let document = json!({"schema": 1, "files": hashes});
         let encoded = serde_json::to_vec_pretty(&document)?;
-        let prior = read_bounded(&receipt, SKILL_RECEIPT_LIMIT)?;
+        let prior = read_bounded(receipt, SKILL_RECEIPT_LIMIT)?;
         if prior.as_deref() != Some(encoded.as_slice()) {
             if let Some(parent) = receipt.parent() {
                 fs::create_dir_all(parent)?;
             }
-            write_atomic_bytes(&receipt, &encoded)?;
+            write_atomic_bytes(receipt, &encoded)?;
         }
         Ok(SkillInstallReport {
             check_ok: true,
             differing: written.clone(),
             written,
-            receipt,
+            receipt: receipt.to_path_buf(),
+            matched,
+            notes,
         })
     })();
     let _ = fs::remove_dir(&lock);
@@ -1530,5 +1687,107 @@ mod tests {
         assert_eq!(fs::read_to_string(&victim).unwrap(), "do not touch");
         fs::remove_dir_all(&root).ok();
         fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn refresh_devmap_skills_is_receipt_scoped_and_ignores_unrecorded_dirs() {
+        let root = scratch("refresh-receipt-scoped");
+        // Missing receipt -> no-op, no receipt created.
+        let empty = refresh_devmap_skills_with_plugin_status(&root, &[], false, false, false)
+            .expect("missing receipt should succeed");
+        assert!(empty.check_ok);
+        assert_eq!(empty.matched, 0);
+        assert!(empty.written.is_empty());
+        assert!(!root.join(RECEIPT_REL).exists());
+
+        // Install DevMap skills only into .cursor/skills, and a custom domain skill into .agents/skills.
+        install_devmap_skills(&root, &[".cursor/skills"], false, false).unwrap();
+        let domain = vec![Skill {
+            name: "my-domain-skill".to_string(),
+            content: b"domain skill body\n".to_vec(),
+        }];
+        install_skills(&root, &[".agents/skills"], &domain, false, false).unwrap();
+
+        // Create an unrelated .claude/skills directory on disk that is not in the receipt.
+        fs::create_dir_all(root.join(".claude/skills/user-authored")).unwrap();
+        fs::write(
+            root.join(".claude/skills/user-authored/SKILL.md"),
+            "user content\n",
+        )
+        .unwrap();
+
+        // Simulate a stale DevMap skill file whose receipt hash matches the old body.
+        let stale_rel = ".cursor/skills/devmap/SKILL.md";
+        let stale_path = root.join(stale_rel);
+        let old_body = b"old devmap skill content\n";
+        fs::write(&stale_path, old_body).unwrap();
+        let receipt_path = root.join(RECEIPT_REL);
+        let mut receipt: Value = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        receipt["files"][stale_rel] = Value::String(sha256_hex(old_body));
+        fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+
+        // Refresh should update only the stale recorded DevMap skill under .cursor/skills.
+        let report =
+            refresh_devmap_skills_with_plugin_status(&root, &[], false, false, false).unwrap();
+        assert!(report.check_ok);
+        assert_eq!(report.matched, PLUGIN_SKILLS.len());
+        assert_eq!(report.written.len(), 1);
+        assert!(report.written[0].ends_with("devmap/SKILL.md"));
+        assert!(report.notes.is_empty());
+
+        // Unrecorded .claude/skills and .agents/skills must not receive DevMap skills.
+        assert!(!root.join(".claude/skills/devmap/SKILL.md").exists());
+        assert!(!root.join(".agents/skills/devmap/SKILL.md").exists());
+        assert_eq!(
+            fs::read_to_string(root.join(".claude/skills/user-authored/SKILL.md")).unwrap(),
+            "user content\n"
+        );
+        // Domain skill in receipt and on disk must remain untouched.
+        assert_eq!(
+            fs::read_to_string(root.join(".agents/skills/my-domain-skill/SKILL.md")).unwrap(),
+            "domain skill body\n"
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn refresh_devmap_skills_skips_claude_skills_when_plugin_is_enabled() {
+        let root = scratch("refresh-plugin-skip");
+        install_devmap_skills(&root, &[".claude/skills", ".cursor/skills"], false, false).unwrap();
+
+        // Remove the .claude/skills copy (as if retired) and make .cursor/skills stale.
+        let claude_skill = root.join(".claude/skills/devmap/SKILL.md");
+        fs::remove_file(&claude_skill).unwrap();
+
+        let cursor_rel = ".cursor/skills/devmap/SKILL.md";
+        let cursor_skill = root.join(cursor_rel);
+        let old_body = b"old cursor skill\n";
+        fs::write(&cursor_skill, old_body).unwrap();
+        let receipt_path = root.join(RECEIPT_REL);
+        let mut receipt: Value = serde_json::from_slice(&fs::read(&receipt_path).unwrap()).unwrap();
+        receipt["files"][cursor_rel] = Value::String(sha256_hex(old_body));
+        fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+
+        // With Claude plugin enabled, .claude/skills must be skipped and not re-created,
+        // while .cursor/skills is refreshed.
+        let report =
+            refresh_devmap_skills_with_plugin_status(&root, &[], false, false, true).unwrap();
+        assert!(report.check_ok);
+        assert_eq!(report.matched, PLUGIN_SKILLS.len());
+        assert_eq!(report.written.len(), 1);
+        assert!(report.written[0].ends_with(".cursor/skills/devmap/SKILL.md"));
+        assert!(
+            !claude_skill.exists(),
+            ".claude/skills must not be recreated"
+        );
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains(".claude/skills") && n.contains("Claude plugin")),
+            "expected note about skipping .claude/skills, got: {:?}",
+            report.notes
+        );
+        fs::remove_dir_all(&root).ok();
     }
 }
