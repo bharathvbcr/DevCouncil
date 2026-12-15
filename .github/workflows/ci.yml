@@ -74,6 +74,9 @@ jobs:
       - name: dcverify wire bindings
         run: npm run check:dcverify-wire
 
+      - name: Parity matrix
+        run: npm run check:parity-matrix
+
       - name: Release identity
         run: |
           set -euo pipefail

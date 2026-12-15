@@ -18,7 +18,9 @@ CodeGraph won single-file edit re-indexing on every corpus and Graphify and
 CodeGraph shipped smaller stores. Read the
 [full historical benchmark report](../../benchmarks/results/competition/20260914-v0.2.2/REPORT.md)
 for the method, the failures, and the limits before quoting any historical
-figure.
+figure. For the broader, versioned, source-cited capability comparison of
+DevCouncil (DevMap) and Manvi against 10 leading competitors across 11
+dimensions, see the [parity matrix](../parity-matrix.md).
 
 ## Indexing, across four repositories
 
