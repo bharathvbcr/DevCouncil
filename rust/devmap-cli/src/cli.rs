@@ -1020,6 +1020,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             min_confidence,
             max_files: _,
             max_file_bytes: _,
+            strict: _,
         }) => {
             if since.trim().is_empty() {
                 return Err(

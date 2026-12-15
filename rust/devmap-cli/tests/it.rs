@@ -64,6 +64,7 @@ mod blast_names_what_a_change_reaches;
 mod blast_reads_once_and_names_every_path;
 mod blast_whole_file_has_no_sentinel_line;
 mod bloat_and_intel_cli;
+mod breaking_and_diff_check_cli;
 mod budget_refusal_attack;
 mod build_lsp_opt_in;
 mod build_lsp_paths_are_anchored;
