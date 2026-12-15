@@ -484,4 +484,58 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn delta_insert_file_architecture_ignores_external_slash_imports() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-delta-arch-ext-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let delta = DeltaStore::open(dir.join("delta.sqlite")).expect("open delta");
+        let ext = extract_file(
+            "api/handler.go",
+            "package api\nimport \"encoding/json\"\nimport \"net/http\"\nfunc Handle() {}\n",
+        );
+        let edges = vec![
+            DeltaEdgeRecord {
+                path: "api/handler.go".to_string(),
+                source_symbol: "api/handler.go".to_string(),
+                target_symbol: "encoding/json".to_string(),
+                edge_kind: "Imports".to_string(),
+                confidence: 95,
+            },
+            DeltaEdgeRecord {
+                path: "api/handler.go".to_string(),
+                source_symbol: "api/handler.go".to_string(),
+                target_symbol: "github.com/pkg/errors".to_string(),
+                edge_kind: "Imports".to_string(),
+                confidence: 95,
+            },
+            DeltaEdgeRecord {
+                path: "api/handler.go".to_string(),
+                source_symbol: "api/handler.go".to_string(),
+                target_symbol: "@types/node".to_string(),
+                edge_kind: "Imports".to_string(),
+                confidence: 95,
+            },
+        ];
+        delta
+            .upsert_extracted_file("api/handler.go", "hash1", &ext, &edges, 1000)
+            .expect("upsert");
+
+        let overrides = delta.load_architecture_overrides().expect("load overrides");
+        assert!(
+            overrides.subsystem_edges.is_empty(),
+            "external slash imports must not create delta_subsystem_edges: {:?}",
+            overrides.subsystem_edges
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

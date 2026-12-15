@@ -8169,7 +8169,15 @@ mod cache_open_stat_and_poison_tests {
         let analysis = devmap_analyze::analyze(&extractions, &resolution);
         let store = Store::open(&db).expect("create store");
         store
-            .save_generation(&extractions, &resolution, &analysis)
+            .save_generation_with_opts(
+                &extractions,
+                &resolution,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(root.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
             .expect("save generation");
         drop(store);
 
@@ -8197,6 +8205,7 @@ mod cache_open_stat_and_poison_tests {
         assert_eq!(sc["total"], json!(2), "{sc}");
         assert_eq!(sc["truncated"], json!(false), "{sc}");
         assert!(sc["source_freshness"].is_object(), "{sc}");
+        assert_eq!(sc["source_freshness"]["fresh"], json!(true), "{sc}");
 
         // Verify layer filter works over MCP.
         let filtered_req = json!({

@@ -3910,20 +3910,85 @@ impl StackedStore {
     }
 
     /// Read base generation architecture merged with per-worktree `delta.sqlite`
-    /// overrides (dirty files, tombstones, and cross-subsystem delta edges).
+    /// overrides (dirty files, tombstones, and language-aware resolved edges).
     pub fn latest_architecture(&self) -> Result<Option<devmap_store::StoredArchitecture>> {
+        self.latest_architecture_with_cancel(&crate::cancel::Cancel::new())
+    }
+
+    /// Read base generation architecture merged with per-worktree `delta.sqlite`
+    /// overrides using the stacked language-aware edge resolver, honoring
+    /// cooperative query cancellation.
+    pub fn latest_architecture_with_cancel(
+        &self,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Option<devmap_store::StoredArchitecture>> {
         let Some(base_arch) = self.base.latest_architecture()? else {
             return Ok(None);
         };
         let Some(delta) = self.delta.as_ref() else {
-            return Ok(Some(base_arch));
+            if !self.has_delta_changes() {
+                return Ok(Some(base_arch));
+            }
+            let overrides = self.architecture_overrides_from_overlay();
+            return if let Some((_, merged_edges)) = self.generation_edges_with_id(cancel)? {
+                Ok(Some(
+                    crate::architecture::merge_architecture_with_resolved_edges(
+                        base_arch,
+                        &overrides,
+                        &merged_edges,
+                    ),
+                ))
+            } else {
+                Ok(Some(base_arch))
+            };
         };
-        let overrides = delta.load_architecture_overrides()?;
+        let mut overrides = delta.load_architecture_overrides()?;
+        // Backward compatibility for legacy 3-table `delta.sqlite` files that
+        // predate `delta_file_subsystems`: synthesize file-subsystem records
+        // from the in-memory overlay extractions for any dirty non-tombstoned
+        // files missing from `overrides.file_subsystems`.
+        if !self.overlay.added_extractions.is_empty() {
+            let existing: HashSet<&str> = overrides
+                .file_subsystems
+                .iter()
+                .map(|r| r.path.as_str())
+                .collect();
+            let tombstoned: HashSet<&str> = overrides
+                .tombstoned_paths
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let mut missing = Vec::new();
+            for (path, ext) in &self.overlay.added_extractions {
+                if !existing.contains(path.as_str()) && !tombstoned.contains(path.as_str()) {
+                    let subsystem_id = devmap_store::architecture::subsystem_id_for_path(path);
+                    let (layer_name, _) =
+                        devmap_store::architecture::infer_layer(&subsystem_id, &[path.as_str()]);
+                    missing.push(devmap_store::DeltaFileSubsystemRecord {
+                        path: path.clone(),
+                        subsystem_id,
+                        layer_name: layer_name.to_string(),
+                        is_entry_point: devmap_store::architecture::is_entry_point_extraction(ext),
+                        symbol_count: ext.symbols.len() as u32,
+                    });
+                }
+            }
+            overrides.file_subsystems.extend(missing);
+        }
         if overrides.dirty_paths.is_empty()
             && overrides.file_subsystems.is_empty()
             && overrides.subsystem_edges.is_empty()
         {
             return Ok(Some(base_arch));
+        }
+        if let Some((_, merged_edges)) = self.generation_edges_with_id(cancel)? {
+            return Ok(Some(
+                crate::architecture::merge_architecture_with_resolved_edges(
+                    base_arch,
+                    &overrides,
+                    &merged_edges,
+                ),
+            ));
         }
         let snapshot = delta.load_snapshot()?;
         Ok(Some(crate::architecture::merge_architecture_with_delta(
@@ -3934,25 +3999,42 @@ impl StackedStore {
         )))
     }
 
-    /// Execute a live, filtered, token-budgeted architecture query over this
-    /// stacked worktree lane.
-    pub fn architecture(
-        &self,
-        query: &crate::architecture::ArchitectureQuery,
-    ) -> Result<crate::architecture::ArchitectureReport> {
-        let Some(merged) = self.latest_architecture()? else {
-            return Ok(crate::architecture::ArchitectureReport::unavailable(
-                "no persisted generation is available",
-            ));
-        };
-        let mut report = crate::architecture::build_architecture_report(merged, query);
-        if self.has_delta_changes() {
-            report.source_freshness = self.delta_source_freshness();
-        } else {
-            report.source_freshness =
-                crate::model::SourceFreshness::from_store(self.base.query_source_freshness());
+    fn architecture_overrides_from_overlay(&self) -> devmap_store::DeltaArchitectureOverrides {
+        let mut dirty_paths: BTreeSet<String> = BTreeSet::new();
+        let mut tombstoned_paths: BTreeSet<String> = BTreeSet::new();
+        for p in &self.overlay.tombstoned_files {
+            if let Some(s) = p.to_str() {
+                dirty_paths.insert(s.to_string());
+                tombstoned_paths.insert(s.to_string());
+            }
         }
-        Ok(report)
+        for p in self.overlay.modified_files.keys() {
+            if let Some(s) = p.to_str() {
+                dirty_paths.insert(s.to_string());
+            }
+        }
+        let mut file_subsystems = Vec::new();
+        for (path, ext) in &self.overlay.added_extractions {
+            dirty_paths.insert(path.clone());
+            if !tombstoned_paths.contains(path) {
+                let subsystem_id = devmap_store::architecture::subsystem_id_for_path(path);
+                let (layer_name, _) =
+                    devmap_store::architecture::infer_layer(&subsystem_id, &[path.as_str()]);
+                file_subsystems.push(devmap_store::DeltaFileSubsystemRecord {
+                    path: path.clone(),
+                    subsystem_id,
+                    layer_name: layer_name.to_string(),
+                    is_entry_point: devmap_store::architecture::is_entry_point_extraction(ext),
+                    symbol_count: ext.symbols.len() as u32,
+                });
+            }
+        }
+        devmap_store::DeltaArchitectureOverrides {
+            file_subsystems,
+            subsystem_edges: Vec::new(),
+            tombstoned_paths: tombstoned_paths.into_iter().collect(),
+            dirty_paths: dirty_paths.into_iter().collect(),
+        }
     }
 
     pub fn latest_clone_block_candidates(&self) -> Result<Vec<devmap_analyze::CloneCandidate>> {
@@ -4861,6 +4943,273 @@ fn extraction_has_reexports(ext: &Extraction) -> bool {
             || !ext.exports.is_empty())
 }
 
+fn rust_crate_src_root(from_path: &str) -> String {
+    let mut dir = parent_dir_str(from_path);
+    loop {
+        if dir == "src" || dir.ends_with("/src") {
+            return dir.to_string();
+        }
+        match dir.rsplit_once('/') {
+            Some((parent, _)) if !parent.is_empty() => dir = parent,
+            _ => return String::new(),
+        }
+    }
+}
+
+fn resolve_rust_specifier_to_live_file(
+    from_path: &str,
+    spec: &str,
+    live_files: &HashSet<&str>,
+) -> Option<String> {
+    let clean = spec.trim().trim_start_matches("::");
+    if clean.is_empty() {
+        return None;
+    }
+    let head = clean.split("::").next().unwrap_or("");
+    if matches!(head, "std" | "core" | "alloc" | "proc_macro" | "test") {
+        return None;
+    }
+
+    let join_rel = |base: &str, rel: &str| -> String {
+        if base.is_empty() || base == "." {
+            rel.to_string()
+        } else {
+            format!("{base}/{rel}")
+        }
+    };
+
+    if clean == "self" {
+        return None;
+    }
+    if clean == "crate" {
+        let root = rust_crate_src_root(from_path);
+        for cand in [join_rel(&root, "lib.rs"), join_rel(&root, "main.rs")] {
+            if cand != from_path && live_files.contains(cand.as_str()) {
+                return Some(cand);
+            }
+        }
+        return None;
+    }
+    if clean == "super" {
+        let dir = parent_dir_str(from_path);
+        let file_name = Path::new(from_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let target_dir = if matches!(file_name, "mod.rs" | "lib.rs" | "main.rs") {
+            parent_dir_str(dir)
+        } else {
+            dir
+        };
+        let mut cands = Vec::new();
+        if !target_dir.is_empty() {
+            cands.push(format!("{target_dir}/mod.rs"));
+            cands.push(format!("{target_dir}.rs"));
+            cands.push(format!("{target_dir}/lib.rs"));
+            cands.push(format!("{target_dir}/main.rs"));
+        } else {
+            cands.push("lib.rs".to_string());
+            cands.push("main.rs".to_string());
+        }
+        for cand in cands {
+            if cand != from_path && live_files.contains(cand.as_str()) {
+                return Some(cand);
+            }
+        }
+        return None;
+    }
+
+    if let Some(crate_tail) = clean.strip_prefix("crate::") {
+        let root = rust_crate_src_root(from_path);
+        let mut parts: Vec<&str> = crate_tail.split("::").filter(|p| !p.is_empty()).collect();
+        while !parts.is_empty() {
+            let rel = parts.join("/");
+            for cand in [
+                join_rel(&root, &format!("{rel}.rs")),
+                join_rel(&root, &format!("{rel}/mod.rs")),
+            ] {
+                if cand != from_path && live_files.contains(cand.as_str()) {
+                    return Some(cand);
+                }
+            }
+            parts.pop();
+        }
+        return None;
+    }
+
+    if clean.starts_with("self::") || clean.starts_with("super::") {
+        let mut tail = clean;
+        let mut hops = 0usize;
+        let file_name = Path::new(from_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        let is_dir_mod = matches!(file_name, "mod.rs" | "lib.rs" | "main.rs");
+        let mut base = if let Some(stripped) = tail.strip_prefix("self::") {
+            tail = stripped;
+            if is_dir_mod {
+                parent_dir_str(from_path).to_string()
+            } else {
+                from_path
+                    .strip_suffix(".rs")
+                    .unwrap_or(from_path)
+                    .to_string()
+            }
+        } else {
+            while let Some(stripped) = tail.strip_prefix("super::") {
+                hops += 1;
+                tail = stripped;
+            }
+            let mut d = parent_dir_str(from_path).to_string();
+            let climbs = if is_dir_mod {
+                hops
+            } else {
+                hops.saturating_sub(1)
+            };
+            for _ in 0..climbs {
+                d = parent_dir_str(&d).to_string();
+            }
+            d
+        };
+        let _ = &mut base;
+        let mut parts: Vec<&str> = tail.split("::").filter(|p| !p.is_empty()).collect();
+        while !parts.is_empty() {
+            let rel = parts.join("/");
+            if let Some(norm) = devmap_resolve::importpath::normalize_rel(&base, &rel) {
+                for cand in [format!("{norm}.rs"), format!("{norm}/mod.rs")] {
+                    if cand != from_path && live_files.contains(cand.as_str()) {
+                        return Some(cand);
+                    }
+                }
+            }
+            parts.pop();
+        }
+        return None;
+    }
+
+    // Workspace crate import (`other_crate::mod::item`): look for a live crate
+    // root whose directory name matches `head` (with `_` or `-`).
+    let (crate_head, crate_tail) = clean.split_once("::").unwrap_or((clean, ""));
+    let hyphen_head = crate_head.replace('_', "-");
+    let mut crate_roots: BTreeSet<String> = BTreeSet::new();
+    for &lf in live_files {
+        if let Some(prefix) = lf
+            .strip_suffix("/src/lib.rs")
+            .or_else(|| lf.strip_suffix("/src/main.rs"))
+        {
+            let dir_name = prefix.rsplit('/').next().unwrap_or(prefix);
+            if dir_name == crate_head || dir_name == hyphen_head {
+                crate_roots.insert(format!("{prefix}/src"));
+            }
+        }
+    }
+    if crate_roots.len() == 1 {
+        let root = crate_roots.into_iter().next().unwrap();
+        let mut parts: Vec<&str> = if crate_tail.is_empty() {
+            Vec::new()
+        } else {
+            crate_tail.split("::").filter(|p| !p.is_empty()).collect()
+        };
+        while !parts.is_empty() {
+            let rel = parts.join("/");
+            for cand in [
+                join_rel(&root, &format!("{rel}.rs")),
+                join_rel(&root, &format!("{rel}/mod.rs")),
+            ] {
+                if cand != from_path && live_files.contains(cand.as_str()) {
+                    return Some(cand);
+                }
+            }
+            parts.pop();
+        }
+        for cand in [join_rel(&root, "lib.rs"), join_rel(&root, "main.rs")] {
+            if cand != from_path && live_files.contains(cand.as_str()) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_jsts_relative_to_live_file(
+    from_path: &str,
+    language: &str,
+    spec: &str,
+    live_files: &HashSet<&str>,
+) -> Option<String> {
+    let from_dir = parent_dir_str(from_path);
+    let base = devmap_resolve::importpath::normalize_rel(from_dir, spec)?;
+    let nodenext_siblings = |b: &str| -> Vec<String> {
+        let pairs: &[(&str, &[&str])] = &[
+            (".js", &[".ts", ".tsx"]),
+            (".jsx", &[".tsx", ".ts"]),
+            (".mjs", &[".mts"]),
+            (".cjs", &[".cts"]),
+        ];
+        for (ext, repls) in pairs {
+            if let Some(stem) = b.strip_suffix(ext) {
+                return repls.iter().map(|r| format!("{stem}{r}")).collect();
+            }
+        }
+        Vec::new()
+    };
+    let from_ts = matches!(language, "typescript" | "tsx");
+    if from_ts {
+        for cand in nodenext_siblings(&base) {
+            if cand != from_path && live_files.contains(cand.as_str()) {
+                return Some(cand);
+            }
+        }
+    }
+    for suffix in [
+        "",
+        ".ts",
+        ".tsx",
+        ".mts",
+        ".cts",
+        ".js",
+        ".jsx",
+        ".mjs",
+        ".cjs",
+        "/index.ts",
+        "/index.tsx",
+        "/index.mts",
+        "/index.cts",
+        "/index.js",
+        "/index.jsx",
+        "/index.mjs",
+        "/index.cjs",
+    ] {
+        let cand = format!("{base}{suffix}");
+        if cand != from_path && live_files.contains(cand.as_str()) {
+            return Some(cand);
+        }
+    }
+    if !from_ts {
+        for cand in nodenext_siblings(&base) {
+            if cand != from_path && live_files.contains(cand.as_str()) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn go_specifier_matches_file(specifier: &str, candidate_path: &str) -> bool {
+    if !candidate_path.ends_with(".go") || candidate_path.ends_with("_test.go") {
+        return false;
+    }
+    let spec = specifier.trim().trim_matches('"').trim_matches('/');
+    if spec.is_empty() {
+        return false;
+    }
+    let cand_dir = parent_dir_str(candidate_path);
+    if cand_dir.is_empty() || cand_dir == "." {
+        return false;
+    }
+    spec == cand_dir || spec.ends_with(&format!("/{cand_dir}"))
+}
+
 fn resolve_module_specifier_to_live_file(
     from_path: &str,
     language: &str,
@@ -4869,17 +5218,59 @@ fn resolve_module_specifier_to_live_file(
     live_files: &HashSet<&str>,
     base_scope_paths: &[String],
 ) -> Option<String> {
-    let spec = specifier.trim();
+    let spec = specifier.trim().trim_matches(|c| c == '\'' || c == '"');
     if spec.is_empty() {
         return None;
     }
+    // 1. Table-driven language rules from `devmap_resolve::importpath::IMPORT_PATH_RULES`.
     if let Some(rule) = devmap_resolve::importpath::rule_for(language) {
+        let clean = devmap_resolve::importpath::strip_dart_package_prefix(spec)
+            .filter(|_| language == "dart")
+            .unwrap_or(spec);
         let from_dir = parent_dir_str(from_path);
-        for candidate in devmap_resolve::importpath::candidates(rule, from_dir, spec) {
+        for candidate in devmap_resolve::importpath::candidates(rule, from_dir, clean) {
             if candidate != from_path && live_files.contains(candidate.as_str()) {
                 return Some(candidate);
             }
         }
+    }
+    // 2. Rust `::` module paths (`crate::`, `self::`, `super::`, workspace crates).
+    if language == "rust" {
+        return resolve_rust_specifier_to_live_file(from_path, spec, live_files);
+    }
+    // 3. JS/TS relative specifiers (do not fall through to suffix matching for
+    //    missing relative paths or scoped external packages).
+    if LangFamily::from_lang(language) == LangFamily::JsTs {
+        if spec.starts_with("./") || spec.starts_with("../") {
+            return resolve_jsts_relative_to_live_file(from_path, language, spec, live_files);
+        }
+        if spec.starts_with('@') {
+            return None;
+        }
+    }
+    // 4. Go imports name packages rather than individual files; full builds emit
+    //    `package:<dir>/<pkg>` targets (not file paths) for non-main packages,
+    //    and external stdlib/module imports must never match repo files.
+    if language == "go" {
+        return None;
+    }
+    // 5. Python relative dot-prefix imports.
+    if language == "python" && spec.starts_with('.') {
+        let dots = spec.chars().take_while(|c| *c == '.').count();
+        let from_dir = parent_dir_str(from_path);
+        let tail = spec[dots..].replace('.', "/");
+        let climb = "../".repeat(dots - 1);
+        let base = devmap_resolve::importpath::normalize_rel(from_dir, &format!("{climb}{tail}"))?;
+        let cands = if base.is_empty() {
+            vec!["__init__.py".to_string()]
+        } else if tail.is_empty() {
+            vec![format!("{base}/__init__.py")]
+        } else {
+            vec![format!("{base}.py"), format!("{base}/__init__.py")]
+        };
+        return cands
+            .into_iter()
+            .find(|c| c != from_path && live_files.contains(c.as_str()));
     }
     let mut matched: BTreeSet<String> = BTreeSet::new();
     for other_path in overlay.added_extractions.keys() {
@@ -5386,6 +5777,8 @@ fn resolve_delta_stored_edges_with_affected(
                         cand_qual.contains(&format!("{r}.{callee}"))
                             || cand_qual.contains(&format!("{r}::{callee}"))
                             || Path::new(cand_file).file_stem().and_then(|s| s.to_str()) == Some(r)
+                            || (caller_family == LangFamily::Go
+                                && parent_dir_str(cand_file).rsplit('/').next() == Some(r))
                     })
                     .cloned()
                     .collect();
@@ -5497,13 +5890,16 @@ fn resolve_delta_stored_edges_with_affected(
                 .iter()
                 .filter(|(cand_file, _)| {
                     Path::new(cand_file).parent() == Path::new(rel_path).parent()
-                        || explicit_specs
-                            .iter()
-                            .any(|spec| specifier_matches_path(spec, cand_file))
-                        || ext
-                            .imports
-                            .iter()
-                            .any(|imp| specifier_matches_path(&imp.module_specifier, cand_file))
+                        || explicit_specs.iter().any(|spec| {
+                            specifier_matches_path(spec, cand_file)
+                                || (caller_family == LangFamily::Go
+                                    && go_specifier_matches_file(spec, cand_file))
+                        })
+                        || ext.imports.iter().any(|imp| {
+                            specifier_matches_path(&imp.module_specifier, cand_file)
+                                || (caller_family == LangFamily::Go
+                                    && go_specifier_matches_file(&imp.module_specifier, cand_file))
+                        })
                 })
                 .collect();
 
@@ -5567,6 +5963,12 @@ fn resolve_delta_stored_edges_with_affected(
                 confidence: 1.0,
                 resolution: Some("ImportScoped".to_string()),
             });
+            continue;
+        }
+        if matches!(ext.language.as_str(), "rust" | "go")
+            || (LangFamily::from_lang(&ext.language) == LangFamily::JsTs
+                && (spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('@')))
+        {
             continue;
         }
         let mut candidate_specs = vec![spec.to_string()];
@@ -13936,9 +14338,19 @@ mod tests {
         let mut stacked = StackedStore::open(&lane).unwrap();
         stacked.sync_worktree().unwrap();
 
-        let report = stacked
+        let report = crate::StoreQueryEngine::new(&stacked.base)
+            .with_stacked(Some(&stacked))
             .architecture(&crate::ArchitectureQuery::default())
             .expect("stacked architecture after add");
+        assert!(
+            report
+                .source_freshness
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("answered over immutable base generation")),
+            "expected delta source_freshness stamp: {:?}",
+            report.source_freshness
+        );
         assert!(
             report
                 .subsystems
@@ -13957,15 +14369,404 @@ mod tests {
         // Delete `api/handler.ts` in the worktree and sync -> `api` subsystem disappears.
         fs::remove_file(lane.join("api/handler.ts")).unwrap();
         stacked.sync_file_from_disk("api/handler.ts").unwrap();
-        let after_delete = stacked
+        let after_delete = crate::StoreQueryEngine::new(&stacked.base)
+            .with_stacked(Some(&stacked))
             .architecture(&crate::ArchitectureQuery::default())
             .expect("stacked architecture after delete");
+        assert!(
+            after_delete
+                .source_freshness
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("answered over immutable base generation")),
+            "expected delta source_freshness stamp: {:?}",
+            after_delete.source_freshness
+        );
         assert!(
             !after_delete
                 .subsystems
                 .iter()
                 .any(|s| s.subsystem_id == "api"),
             "tombstoned `api` subsystem should be absent: {after_delete:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    fn full_build_architecture_report(
+        worktree_root: &Path,
+        rel_paths: &[&str],
+    ) -> crate::ArchitectureReport {
+        let extractions: Vec<Extraction> = rel_paths
+            .iter()
+            .map(|rel| {
+                let src = fs::read_to_string(worktree_root.join(rel)).unwrap();
+                devmap_extract::extract_file(rel, &src)
+            })
+            .collect();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        let db = worktree_root.join(".full-build-parity.sqlite");
+        let _ = fs::remove_file(&db);
+        let store = Store::open(&db).unwrap();
+        store
+            .save_generation_with_opts(
+                &extractions,
+                &resolution,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(worktree_root.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let report = crate::StoreQueryEngine::new(&store)
+            .architecture(&crate::ArchitectureQuery {
+                budget: 50_000,
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+        let _ = fs::remove_file(&db);
+        report
+    }
+
+    #[cfg(feature = "parse")]
+    fn edge_signature(report: &crate::ArchitectureReport) -> Vec<(String, String, u32)> {
+        let mut sig: Vec<(String, String, u32)> = report
+            .edges
+            .iter()
+            .map(|e| {
+                (
+                    e.source_subsystem.clone(),
+                    e.target_subsystem.clone(),
+                    e.edge_count,
+                )
+            })
+            .collect();
+        sig.sort();
+        sig
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_architecture_matches_full_build_for_rust_go_and_typescript() {
+        // 1. Rust: dirty edit adds `use crate::store::fetch_row;` + `use std::collections::HashMap;`
+        //    and calls clean base-generation `fetch_row()`.
+        {
+            let root = temp_repo_dir("arch-parity-rust");
+            let anchor = root.join("anchor");
+            fs::create_dir_all(anchor.join("src/api")).unwrap();
+            fs::create_dir_all(anchor.join("src/store")).unwrap();
+            fs::write(anchor.join("src/lib.rs"), "pub mod api;\npub mod store;\n").unwrap();
+            fs::write(
+                anchor.join("src/store/mod.rs"),
+                "pub fn fetch_row() -> i32 { 42 }\n",
+            )
+            .unwrap();
+            fs::write(
+                anchor.join("src/api/mod.rs"),
+                "pub fn handle() -> i32 { 0 }\n",
+            )
+            .unwrap();
+            run_git_ok(&anchor, &["init", "-b", "main"]);
+            run_git_ok(&anchor, &["add", "."]);
+            run_git_ok(&anchor, &["commit", "-m", "init"]);
+            index_tree(
+                &anchor,
+                &["src/lib.rs", "src/store/mod.rs", "src/api/mod.rs"],
+            );
+
+            let lane = add_lane(&anchor, &root, "lane-rust");
+            provision_stacked_worktree(&anchor, &lane).unwrap();
+
+            fs::write(
+                lane.join("src/api/mod.rs"),
+                "use std::collections::HashMap;\nuse crate::store::fetch_row;\npub fn handle() -> i32 {\n    let _m: HashMap<String, i32> = HashMap::new();\n    fetch_row()\n}\n",
+            )
+            .unwrap();
+
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+
+            let live = crate::StoreQueryEngine::new(&stacked.base)
+                .with_stacked(Some(&stacked))
+                .architecture(&crate::ArchitectureQuery {
+                    budget: 50_000,
+                    ..Default::default()
+                })
+                .expect("live rust architecture");
+            let full = full_build_architecture_report(
+                &lane,
+                &["src/lib.rs", "src/store/mod.rs", "src/api/mod.rs"],
+            );
+
+            assert!(
+                live.source_freshness
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("answered over immutable base generation")),
+                "expected delta freshness stamp: {:?}",
+                live.source_freshness
+            );
+            assert_eq!(
+                edge_signature(&live),
+                edge_signature(&full),
+                "Rust live vs full edges mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert!(
+                live.edges
+                    .iter()
+                    .any(|e| e.source_subsystem == "src/api" && e.target_subsystem == "src/store"),
+                "expected src/api -> src/store edge in Rust live report: {live:#?}"
+            );
+            assert!(
+                !live
+                    .edges
+                    .iter()
+                    .any(|e| e.target_subsystem.contains("std")),
+                "external std import leaked into Rust edges: {live:#?}"
+            );
+            let _ = remove_readonly_tree(&root);
+        }
+
+        // 2. Go: dirty edit imports `encoding/json`, `github.com/pkg/errors`, and
+        //    internal `example.com/app/internal/store`, calling clean base `store.FetchRow()`.
+        {
+            let root = temp_repo_dir("arch-parity-go");
+            let anchor = root.join("anchor");
+            fs::create_dir_all(anchor.join("api")).unwrap();
+            fs::create_dir_all(anchor.join("internal/store")).unwrap();
+            fs::write(
+                anchor.join("internal/store/db.go"),
+                "package store\n\nfunc FetchRow() int { return 42 }\n",
+            )
+            .unwrap();
+            fs::write(
+                anchor.join("api/handler.go"),
+                "package api\n\nfunc Handle() int { return 0 }\n",
+            )
+            .unwrap();
+            run_git_ok(&anchor, &["init", "-b", "main"]);
+            run_git_ok(&anchor, &["add", "."]);
+            run_git_ok(&anchor, &["commit", "-m", "init"]);
+            index_tree(&anchor, &["internal/store/db.go", "api/handler.go"]);
+
+            let lane = add_lane(&anchor, &root, "lane-go");
+            provision_stacked_worktree(&anchor, &lane).unwrap();
+
+            fs::write(
+                lane.join("api/handler.go"),
+                "package api\n\nimport (\n\t\"encoding/json\"\n\t\"github.com/pkg/errors\"\n\t\"example.com/app/internal/store\"\n)\n\nfunc Handle() int {\n\t_, _ = json.Marshal(errors.New(\"x\"))\n\treturn store.FetchRow()\n}\n",
+            )
+            .unwrap();
+
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+
+            let live = crate::StoreQueryEngine::new(&stacked.base)
+                .with_stacked(Some(&stacked))
+                .architecture(&crate::ArchitectureQuery {
+                    budget: 50_000,
+                    ..Default::default()
+                })
+                .expect("live go architecture");
+            let full =
+                full_build_architecture_report(&lane, &["internal/store/db.go", "api/handler.go"]);
+
+            assert!(
+                live.source_freshness
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("answered over immutable base generation")),
+                "expected delta freshness stamp: {:?}",
+                live.source_freshness
+            );
+            assert_eq!(
+                edge_signature(&live),
+                edge_signature(&full),
+                "Go live vs full edges mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert!(
+                live.edges.iter().any(|e| {
+                    e.source_subsystem == "api" && e.target_subsystem == "internal/store"
+                }),
+                "expected api -> internal/store edge in Go live report: {live:#?}"
+            );
+            assert!(
+                !live.edges.iter().any(|e| {
+                    e.target_subsystem.contains("encoding")
+                        || e.target_subsystem.contains("github.com")
+                }),
+                "external Go imports leaked into edges: {live:#?}"
+            );
+            let _ = remove_readonly_tree(&root);
+        }
+
+        // 3. TypeScript: dirty edit imports `@types/node` (external) and `../store/db`
+        //    (clean base file) and calls `fetchRow()`.
+        {
+            let root = temp_repo_dir("arch-parity-ts");
+            let anchor = root.join("anchor");
+            fs::create_dir_all(anchor.join("api")).unwrap();
+            fs::create_dir_all(anchor.join("store")).unwrap();
+            fs::write(
+                anchor.join("store/db.ts"),
+                "export function fetchRow(): number { return 42; }\n",
+            )
+            .unwrap();
+            fs::write(
+                anchor.join("api/handler.ts"),
+                "export function handle(): number { return 0; }\n",
+            )
+            .unwrap();
+            run_git_ok(&anchor, &["init", "-b", "main"]);
+            run_git_ok(&anchor, &["add", "."]);
+            run_git_ok(&anchor, &["commit", "-m", "init"]);
+            index_tree(&anchor, &["store/db.ts", "api/handler.ts"]);
+
+            let lane = add_lane(&anchor, &root, "lane-ts");
+            provision_stacked_worktree(&anchor, &lane).unwrap();
+
+            fs::write(
+                lane.join("api/handler.ts"),
+                "import type { Buffer } from '@types/node';\nimport { fetchRow } from '../store/db';\nexport function handle(): number {\n  const _b: Buffer | null = null;\n  return fetchRow();\n}\n",
+            )
+            .unwrap();
+
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+
+            let live = crate::StoreQueryEngine::new(&stacked.base)
+                .with_stacked(Some(&stacked))
+                .architecture(&crate::ArchitectureQuery {
+                    budget: 50_000,
+                    ..Default::default()
+                })
+                .expect("live ts architecture");
+            let full = full_build_architecture_report(&lane, &["store/db.ts", "api/handler.ts"]);
+
+            assert!(
+                live.source_freshness
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("answered over immutable base generation")),
+                "expected delta freshness stamp: {:?}",
+                live.source_freshness
+            );
+            assert_eq!(
+                edge_signature(&live),
+                edge_signature(&full),
+                "TS live vs full edges mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert!(
+                !live
+                    .edges
+                    .iter()
+                    .any(|e| e.target_subsystem.contains("@types")),
+                "external TS import leaked into edges: {live:#?}"
+            );
+            let _ = remove_readonly_tree(&root);
+        }
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_architecture_exact_accounting_over_eight_edges_zero_drift() {
+        let root = temp_repo_dir("arch-parity-hub-over8");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("api")).unwrap();
+        fs::create_dir_all(anchor.join("store")).unwrap();
+
+        let mut tracked: Vec<String> = Vec::new();
+        let mut hub_imports = String::new();
+        let mut hub_body = String::from("export function runHub(): number {\n  return 0");
+        // Create 12 distinct store files so `api/hub.ts -> store/*` has 24 base edges
+        // (12 Imports + 12 Calls) and 12 distinct file pairs (> MAX_SAMPLE_SUBSYSTEM_EDGES = 8).
+        for i in 1..=12 {
+            let rel = format!("store/mod_{i:02}.ts");
+            fs::write(
+                anchor.join(&rel),
+                format!("export function fn_{i:02}(): number {{ return {i}; }}\n"),
+            )
+            .unwrap();
+            tracked.push(rel);
+            hub_imports.push_str(&format!(
+                "import {{ fn_{i:02} }} from '../store/mod_{i:02}';\n"
+            ));
+            hub_body.push_str(&format!(" + fn_{i:02}()"));
+        }
+        hub_body.push_str(";\n}\n");
+        fs::write(
+            anchor.join("api/hub.ts"),
+            format!("{hub_imports}{hub_body}"),
+        )
+        .unwrap();
+        tracked.push("api/hub.ts".to_string());
+        // Keep a second clean file in `api` so `api` remains active even after `hub.ts` is deleted.
+        fs::write(
+            anchor.join("api/keep.ts"),
+            "import { fn_01 } from '../store/mod_01';\nexport function keep(): number { return fn_01(); }\n",
+        )
+        .unwrap();
+        tracked.push("api/keep.ts".to_string());
+
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        let tracked_refs: Vec<&str> = tracked.iter().map(String::as_str).collect();
+        index_tree(&anchor, &tracked_refs);
+
+        let lane = add_lane(&anchor, &root, "lane-hub");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        // Refactor `api/hub.ts` down from 12 targets (24 edges) to 2 targets (4 edges).
+        fs::write(
+            lane.join("api/hub.ts"),
+            "import { fn_01 } from '../store/mod_01';\nimport { fn_02 } from '../store/mod_02';\nexport function runHub(): number {\n  return fn_01() + fn_02();\n}\n",
+        )
+        .unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        let live_after_edit = crate::StoreQueryEngine::new(&stacked.base)
+            .with_stacked(Some(&stacked))
+            .architecture(&crate::ArchitectureQuery {
+                budget: 50_000,
+                ..Default::default()
+            })
+            .expect("live architecture after hub edit");
+        let full_after_edit = full_build_architecture_report(&lane, &tracked_refs);
+        assert_eq!(
+            edge_signature(&live_after_edit),
+            edge_signature(&full_after_edit),
+            "hub refactor (>8 edges) drifted vs full build"
+        );
+
+        // Now delete `api/hub.ts` completely -> only `api/keep.ts` edges remain.
+        fs::remove_file(lane.join("api/hub.ts")).unwrap();
+        stacked.sync_file_from_disk("api/hub.ts").unwrap();
+        let remaining_refs: Vec<&str> = tracked
+            .iter()
+            .filter(|p| p.as_str() != "api/hub.ts")
+            .map(String::as_str)
+            .collect();
+        let live_after_delete = crate::StoreQueryEngine::new(&stacked.base)
+            .with_stacked(Some(&stacked))
+            .architecture(&crate::ArchitectureQuery {
+                budget: 50_000,
+                ..Default::default()
+            })
+            .expect("live architecture after hub delete");
+        let full_after_delete = full_build_architecture_report(&lane, &remaining_refs);
+        assert_eq!(
+            edge_signature(&live_after_delete),
+            edge_signature(&full_after_delete),
+            "hub deletion (>8 edges) drifted vs full build"
         );
 
         let _ = remove_readonly_tree(&root);
