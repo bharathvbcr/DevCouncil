@@ -5,18 +5,22 @@
 # Fixture rows only — these are probe-dense audit fixtures, not a corpus sample.
 # 2026-12-13: rows rose with iterative dead peeling (#300), which reports symbols
 # whose every caller is dead; labelled `transitively_dead` or `exported_unreferenced`.
+# 2026-12-15: java, javascript, python, and swift file_private_function rows graduated
+# from 0.40 confident_tier_unproven to 0.90 via the per-language scope eligibility matrix.
+# 2026-12-15: kotlin fell from 24 rows (3 false positives) to 23 (2) once #512 made
+# bare assignment targets language-aware, so a mutated module variable gets its write reference.
 # language	rows	false_positive
 c	3	0
 cpp	2	0
 csharp	2	0
 go	2	0
-java	3	0
-javascript	6	0
-kotlin	24	3
+java	1	0
+javascript	4	0
+kotlin	23	2
 php	2	0
-python	144	1
+python	67	1
 ruby	2	0
 rust	5	0
-swift	10	0
+swift	9	0
 tsx	17	2
 typescript	84	3

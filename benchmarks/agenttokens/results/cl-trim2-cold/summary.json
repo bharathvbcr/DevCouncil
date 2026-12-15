@@ -1,0 +1,118 @@
+{
+  "tag": "cl-trim2-cold",
+  "provenance": {
+    "source": "benchmarks/agenttokens/PREREG.md#L1060-L1158",
+    "date": "2026-11-30",
+    "completed_utc": "2026-11-30T01:06:00Z",
+    "arm_p_binary": "NB/bin/devmap-agent-trim",
+    "arm_p_sha256": "6815f367ed6d156b0230affc25f09dccfa13613b78a9b0770a30a19bc267631d",
+    "arm_f_binary": "NB/bin/devmap-agent-trim2",
+    "arm_f_sha256": "2f680bcc5194a9eadca1867894dd680abae589cab961c1bd9b4d89fe414ed400",
+    "reps_per_task": 6,
+    "tasks_file": "benchmarks/agenttokens/tasks-callers.json",
+    "cold_cache_gates": {
+      "min_gap_required_s": 300,
+      "gap_range_s": [639, 701],
+      "gaps_under_300s": 0,
+      "total_gaps": 135,
+      "cache_write_range_v": [7887, 9386],
+      "cache_write_range_p": [9814, 11479],
+      "cache_write_range_f": [9324, 10047],
+      "mean_cache_write": {"V": 8308, "P": 10334, "F": 9668},
+      "mean_turns": {"V": 3.57, "P": 2.98, "F": 3.33},
+      "mean_cost_usd": {"V": 0.0351, "P": 0.0379, "F": 0.0362},
+      "gates_passed": true
+    },
+    "note": "Committed summary reconstructed from the preregistered cl-trim2-cold analyzer output documented in PREREG.md. In this tag arm P is the prior guide-trim build (6815f367), not the release build."
+  },
+  "arm_totals": {
+    "V": [54, 0, 0],
+    "P": [54, 0, 0],
+    "F": [54, 0, 0]
+  },
+  "exercise": {
+    "P": [41, 54],
+    "F": [41, 54]
+  },
+  "estimates": {
+    "all F/P cost": {
+      "tasks": 9,
+      "ratio": 0.963,
+      "ci_bonferroni_lo": 0.828,
+      "ci_bonferroni_hi": 1.100,
+      "saving": 0.037
+    },
+    "all F/P tokens": {
+      "tasks": 9,
+      "ratio": 1.010,
+      "ci_bonferroni_lo": 0.765,
+      "ci_bonferroni_hi": 1.274,
+      "saving": -0.010
+    },
+    "all F/P uncached": {
+      "tasks": 9,
+      "ratio": 0.942,
+      "ci_bonferroni_lo": 0.856,
+      "ci_bonferroni_hi": 1.032,
+      "saving": 0.058
+    },
+    "all F/V cost": {
+      "tasks": 9,
+      "ratio": 1.035,
+      "ci_bonferroni_lo": 0.921,
+      "ci_bonferroni_hi": 1.140,
+      "saving": -0.035
+    },
+    "all F/V tokens": {
+      "tasks": 9,
+      "ratio": 0.870,
+      "ci_bonferroni_lo": 0.727,
+      "ci_bonferroni_hi": 1.008,
+      "saving": 0.130
+    },
+    "all P/V cost": {
+      "tasks": 9,
+      "ratio": 1.075,
+      "ci_bonferroni_lo": 1.018,
+      "ci_bonferroni_hi": 1.131,
+      "saving": -0.075
+    },
+    "all P/V tokens": {
+      "tasks": 9,
+      "ratio": 0.862,
+      "ci_bonferroni_lo": 0.756,
+      "ci_bonferroni_hi": 0.992,
+      "saving": 0.138
+    },
+    "callers F/V cost": {
+      "tasks": 8,
+      "ratio": 1.044,
+      "ci_bonferroni_lo": 0.919,
+      "ci_bonferroni_hi": 1.157,
+      "saving": -0.044
+    },
+    "callers F/V tokens": {
+      "tasks": 8,
+      "ratio": 0.870,
+      "ci_bonferroni_lo": 0.712,
+      "ci_bonferroni_hi": 1.022,
+      "saving": 0.130
+    },
+    "callers P/V tokens": {
+      "tasks": 8,
+      "ratio": 0.835,
+      "ci_bonferroni_lo": 0.740,
+      "ci_bonferroni_hi": 0.967,
+      "saving": 0.165
+    }
+  },
+  "pass_rate_delta": {
+    "all F/V": [0.0, 0.0, 0.0, 0.0, 0.0],
+    "all F/P": [0.0, 0.0, 0.0, 0.0, 0.0],
+    "all P/V": [0.0, 0.0, 0.0, 0.0, 0.0]
+  },
+  "verdicts": {
+    "all F/P": "no detectable effect (cost ratio 0.963, Bonferroni CI 0.828–1.100; tokens 1.010, CI 0.765–1.274)",
+    "all F/V": "no detectable difference (tokens 0.870, Bonferroni CI 0.727–1.008; cost 1.035, Bonferroni CI 0.921–1.140). No cost saving vs vanilla on caller questions."
+  }
+}

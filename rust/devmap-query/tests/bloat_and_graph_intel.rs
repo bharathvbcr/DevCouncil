@@ -81,12 +81,12 @@ fn bloat_query_reads_v30_payload_nodes_with_denominators_and_path_scoping() {
     // bumps merged beside it in wave 2 brought the pin to v37, wave 3's
     // #373 (v38) and #353 (v39) to v39, and wave 4's #408 (v40) and #417
     // (v41) to v41.
-    assert_eq!(CURRENT_SCHEMA_VERSION, 41);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 42);
     let (store, _, _, _) = build_fixture();
     let engine = StoreQueryEngine::new(&store);
 
     let report = engine
-        .bloat(4000, None, None, None)
+        .bloat(4000, None, None, None, false)
         .expect("bloat query succeeds");
     assert!(report.total_symbols > 0);
     assert_eq!(
@@ -94,11 +94,26 @@ fn bloat_query_reads_v30_payload_nodes_with_denominators_and_path_scoping() {
         report.measured_symbols + report.unmeasured_symbols
     );
     assert!(
+        !report.churn_computed,
+        "in-memory store without repo root should report churn_computed: false"
+    );
+    assert!(!report.churn_unavailable_reason.is_empty());
+    assert!(
         report
             .oversized_symbols
             .items
             .iter()
-            .any(|s| s.symbol_name == "mega_handler" && s.body_nodes.is_some()),
+            .all(|s| s.kind != devmap_extract::model::SymbolKind::File),
+        "SymbolKind::File must never appear in oversized_symbols"
+    );
+    assert!(
+        report
+            .oversized_symbols
+            .items
+            .iter()
+            .any(|s| s.symbol_name == "mega_handler"
+                && s.body_nodes.is_some()
+                && s.bloat_score > 0.0),
         "mega_handler must be flagged as oversized: {:?}",
         report.oversized_symbols.items
     );
@@ -107,14 +122,16 @@ fn bloat_query_reads_v30_payload_nodes_with_denominators_and_path_scoping() {
             .god_files
             .items
             .iter()
-            .any(|f| f.file_path == "src/bloat/god_module.py" && f.symbol_count >= 30),
+            .any(|f| f.file_path == "src/bloat/god_module.py"
+                && f.symbol_count >= 30
+                && f.bloat_score > 0.0),
         "god_module.py must be flagged as a god file: {:?}",
         report.god_files.items
     );
 
     // Path prefix filtering narrows results and denominators to `src/bloat`.
     let scoped = engine
-        .bloat(4000, None, None, Some("src/bloat"))
+        .bloat(4000, None, None, Some("src/bloat"), false)
         .expect("scoped bloat query succeeds");
     assert_eq!(scoped.total_files, 2);
     assert!(scoped
@@ -130,12 +147,87 @@ fn bloat_query_reads_v30_payload_nodes_with_denominators_and_path_scoping() {
 
     // Tiny budget reports deterministic truncation metadata.
     let tight = engine
-        .bloat(1, Some(1), Some(1), None)
+        .bloat(1, Some(1), Some(1), None, false)
         .expect("tight bloat query succeeds");
     assert!(tight.oversized_symbols.total > 0);
     assert_eq!(
         tight.oversized_symbols.shown + tight.oversized_symbols.hidden,
         tight.oversized_symbols.total
+    );
+}
+
+#[test]
+fn bloat_excludes_tests_by_default_includes_with_flag_and_ranks_by_coupling() {
+    let mut big_body = String::from("def big_fn(x):\n    total = 0\n");
+    for i in 0..45 {
+        big_body.push_str(&format!("    if x > {i}:\n        total += x * {i} + 1\n"));
+    }
+    big_body.push_str("    return total\n");
+
+    let extractions = vec![
+        extract_file("src/static_mod.py", &big_body),
+        extract_file("src/coupled_mod.py", &big_body),
+        extract_file(
+            "src/caller_a.py",
+            "from src.coupled_mod import big_fn\n\ndef ca():\n    return big_fn(1)\n",
+        ),
+        extract_file(
+            "src/caller_b.py",
+            "from src.coupled_mod import big_fn\n\ndef cb():\n    return big_fn(2)\n",
+        ),
+        extract_file("tests/test_big.py", &big_body),
+    ];
+
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).expect("resolve");
+    let analysis = analyze(&extractions, &resolution);
+
+    let store = Store::open_in_memory().expect("open store");
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .expect("save generation");
+
+    // Verify Store::latest_symbol_sizes itself excludes SymbolKind::File.
+    let (sizes, _) = store.latest_symbol_sizes().expect("latest_symbol_sizes");
+    assert!(sizes
+        .iter()
+        .all(|rec| rec.kind != devmap_extract::model::SymbolKind::File));
+
+    let engine = StoreQueryEngine::new(&store);
+    let default_report = engine
+        .bloat(4000, None, None, None, false)
+        .expect("default bloat");
+    assert!(
+        default_report
+            .oversized_symbols
+            .items
+            .iter()
+            .all(|s| !s.file_path.starts_with("tests/")),
+        "test paths must be excluded by default: {:?}",
+        default_report.oversized_symbols.items
+    );
+    assert_eq!(default_report.oversized_symbols.items.len(), 2);
+    assert_eq!(
+        default_report.oversized_symbols.items[0].file_path, "src/coupled_mod.py",
+        "coupled symbol must outrank identical-size static symbol"
+    );
+    assert!(default_report.oversized_symbols.items[0].fan_in >= 2);
+    assert!(
+        default_report.oversized_symbols.items[0].bloat_score
+            > default_report.oversized_symbols.items[1].bloat_score
+    );
+
+    let with_tests = engine
+        .bloat(4000, None, None, None, true)
+        .expect("bloat with include_tests");
+    assert!(
+        with_tests
+            .oversized_symbols
+            .items
+            .iter()
+            .any(|s| s.file_path == "tests/test_big.py"),
+        "include_tests=true must include test paths"
     );
 }
 

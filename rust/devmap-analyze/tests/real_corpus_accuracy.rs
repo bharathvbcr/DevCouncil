@@ -2476,6 +2476,9 @@ fn the_scorer_buckets_a_coverage_capped_dead_row_with_the_confident_tier() {
         is_exempt: false,
         exemption_reason: reason.map(str::to_string),
         evidence: None,
+        delta_status: None,
+        test_reachability: None,
+        test_caller_count: None,
     };
     assert_eq!(tier_label(&row(0.663, Some(COVERAGE_LOSS_REASON))), "0.9");
     assert_eq!(tier_label(&row(0.4, Some(COVERAGE_LOSS_REASON))), "0.9");
@@ -5530,7 +5533,8 @@ fn promotion_readiness_gate_tracks_all_call_capable_languages() {
         .as_array()
         .expect("record.json has corpora array");
 
-    let mut by_language: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut by_lang_scope: BTreeMap<(String, devmap_analyze::ConfidentScope), Vec<(u64, u64)>> =
+        BTreeMap::new();
     for corpus in corpora {
         let languages = corpus["languages"]
             .as_object()
@@ -5554,25 +5558,70 @@ fn promotion_readiness_gate_tracks_all_call_capable_languages() {
                 ),
                 None => (0, 0),
             };
-            by_language
-                .entry(lang.clone())
+            by_lang_scope
+                .entry((lang.clone(), devmap_analyze::ConfidentScope::AllUnexported))
                 .or_default()
                 .push((fp, rows));
+            if let Some(by_scope) = entry.get("dead_fp_by_scope").and_then(Value::as_object) {
+                for (scope_name, scope_val) in by_scope {
+                    let scope = devmap_analyze::ConfidentScope::from_str_name(scope_name)
+                        .unwrap_or_else(|| panic!("unknown scope {scope_name:?} for {lang}"));
+                    if scope == devmap_analyze::ConfidentScope::AllUnexported {
+                        continue;
+                    }
+                    let s_fp = scope_val["false_positive"].as_u64().unwrap_or(0);
+                    let s_rows = scope_val["rows"].as_u64().unwrap_or(0);
+                    by_lang_scope
+                        .entry((lang.clone(), scope))
+                        .or_default()
+                        .push((s_fp, s_rows));
+                }
+            }
         }
     }
 
     for &lang in &call_capable {
         let has_fixture = fixture_languages.contains(lang);
-        let measurements = by_language.get(lang).map(Vec::as_slice).unwrap_or_default();
-        let corpus_rows: u64 = measurements.iter().map(|(_, rows)| *rows).sum();
-        let corpus_clean = measurements
+        let all_measurements = by_lang_scope
+            .get(&(
+                lang.to_string(),
+                devmap_analyze::ConfidentScope::AllUnexported,
+            ))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let all_rows: u64 = all_measurements.iter().map(|(_, rows)| *rows).sum();
+        let all_clean = all_measurements
             .iter()
             .all(|(fp, rows)| *rows == 0 || (*fp as f64 / *rows as f64) <= DEAD_FP_CEILING + 1e-12);
-        let eligible = devmap_analyze::CONFIDENT_TIER_ELIGIBLE.contains(&lang);
-        let ready = has_fixture && corpus_rows > 0 && corpus_clean;
+        let all_eligible = devmap_analyze::confident_tier_scopes(lang)
+            .contains(&devmap_analyze::ConfidentScope::AllUnexported);
+        let all_ready = has_fixture && all_rows > 0 && all_clean;
         assert_eq!(
-            eligible, ready,
-            "promotion-readiness mismatch for {lang}: eligible={eligible}, has_fixture={has_fixture}, corpus_rows={corpus_rows}, corpus_clean={corpus_clean}"
+            all_eligible, all_ready,
+            "promotion-readiness mismatch for ({lang}, all_unexported): eligible={all_eligible}, has_fixture={has_fixture}, corpus_rows={all_rows}, corpus_clean={all_clean}"
         );
+
+        for &scope in &[
+            devmap_analyze::ConfidentScope::FilePrivateFunction,
+            devmap_analyze::ConfidentScope::PrivateMember,
+        ] {
+            if all_eligible {
+                continue;
+            }
+            let measurements = by_lang_scope
+                .get(&(lang.to_string(), scope))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let corpus_rows: u64 = measurements.iter().map(|(_, rows)| *rows).sum();
+            let corpus_clean = measurements.iter().all(|(fp, rows)| {
+                *rows == 0 || (*fp as f64 / *rows as f64) <= DEAD_FP_CEILING + 1e-12
+            });
+            let eligible = devmap_analyze::confident_tier_scopes(lang).contains(&scope);
+            let ready = has_fixture && corpus_rows > 0 && corpus_clean;
+            assert_eq!(
+                eligible, ready,
+                "promotion-readiness mismatch for ({lang}, {scope}): eligible={eligible}, has_fixture={has_fixture}, corpus_rows={corpus_rows}, corpus_clean={corpus_clean}"
+            );
+        }
     }
 }

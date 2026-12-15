@@ -65,6 +65,12 @@ fn deletion_reconciliation_removes_live_nodes() {
                 discovery_refusals: None,
                 over_limit: None,
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    std::slice::from_ref(&a),
+                    &resolution2,
+                    &analysis2,
+                )),
                 verify_every_row: false,
             },
         )
@@ -791,6 +797,9 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             is_exempt: false,
             exemption_reason: None,
             evidence: None,
+            delta_status: None,
+            test_reachability: None,
+            test_caller_count: None,
         },
         DeadSymbolReport {
             symbol_name: "ambiguous".into(),
@@ -799,6 +808,9 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             is_exempt: false,
             exemption_reason: Some("only_ambiguous_callers".into()),
             evidence: None,
+            delta_status: None,
+            test_reachability: None,
+            test_caller_count: None,
         },
         DeadSymbolReport {
             symbol_name: "namesake".into(),
@@ -812,6 +824,9 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
                     .into(),
             ),
             evidence: None,
+            delta_status: None,
+            test_reachability: None,
+            test_caller_count: None,
         },
         DeadSymbolReport {
             symbol_name: "exempt".into(),
@@ -820,6 +835,9 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             is_exempt: true,
             exemption_reason: Some("exported".into()),
             evidence: None,
+            delta_status: None,
+            test_reachability: None,
+            test_caller_count: None,
         },
     ];
 
@@ -1502,6 +1520,12 @@ fn body_signatures_survive_an_incremental_carry_forward() {
                 discovery_refusals: None,
                 over_limit: None,
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &after,
+                    &resolution2,
+                    &analysis2,
+                )),
                 verify_every_row: false,
             },
         )
@@ -1729,6 +1753,12 @@ fn s2_build_history_counts_the_whole_generation_not_the_written_slice() {
                 discovery_refusals: None,
                 over_limit: None,
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &fresh,
+                    &resolution2,
+                    &analysis2,
+                )),
                 verify_every_row: false,
             },
             "warm-head",
@@ -2058,6 +2088,12 @@ fn the_stored_parse_failure_rule_matches_the_canonical_classifier() {
                 discovery_refusals: None,
                 over_limit: None,
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &fresh,
+                    &resolution2,
+                    &analysis2,
+                )),
                 verify_every_row: false,
             },
         )

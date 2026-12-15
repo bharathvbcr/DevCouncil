@@ -354,6 +354,7 @@ pub(super) enum TableId {
     Contracts = 145,
     CppTemplateFnFacts = 146,
     CppBindingTypeArgs = 147,
+    CSharpNamespaceFiles = 148,
 }
 
 #[inline]

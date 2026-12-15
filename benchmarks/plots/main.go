@@ -44,7 +44,7 @@ func run(root, out string) error {
 		return err
 	}
 	w := &writer{dir: out}
-	steps := []func(string, *writer) error{effectiveness, localMonitor, mapHistory, competition, competitionDrift, v022Detail, abCompare, buildCost}
+	steps := []func(string, *writer) error{effectiveness, localMonitor, mapHistory, competition, competitionDrift, v022Detail, abCompare, buildCost, prGate}
 	for _, s := range steps {
 		if err := s(root, w); err != nil {
 			return err
@@ -544,4 +544,75 @@ func buildCost(root string, w *writer) error {
 	return w.write("build-cost-edit-latency.svg", barChart(BarOpts{
 		Title: "Build cost: edit-to-query latency", Sub: fmt.Sprintf("Time to see an edit (and its restore) after touching a file; %d repeats; minimum (bar), median (tick), maximum (whisker).", edit.Repeat),
 		YLabel: "milliseconds (log)", Groups: g, Series: []Series{{"edit", "#2a78d6"}, {"restore", "#eb6834"}}, Cells: rows, Log: true, Fmt: ms, Labels: true}))
+}
+
+func prGate(root string, w *writer) error {
+	s, err := loadPRGate(root)
+	if err != nil {
+		return err
+	}
+	abSeries := []Series{
+		{"baseline-unrepaired", "#898781"},
+		{"with-parse-repair", "#2a78d6"},
+	}
+	abGroups := []string{"degraded rate", "false-block rate", "false-block + degraded", "defect recall", "CI-missed recall"}
+	abCells := [][]Cell{
+		{single(s.BaselineUnrepaired.DegradedRate), single(s.WithParseRepair.DegradedRate)},
+		{single(s.BaselineUnrepaired.FalseBlockRate), single(s.WithParseRepair.FalseBlockRate)},
+		{single(s.BaselineUnrepaired.FalseBlockPlusDegradedRate), single(s.WithParseRepair.FalseBlockPlusDegradedRate)},
+		{single(s.BaselineUnrepaired.Recall), single(s.WithParseRepair.Recall)},
+		{single(s.BaselineUnrepaired.CIMissedRecall), single(s.WithParseRepair.CIMissedRecall)},
+	}
+	if err := w.write("prgate-ab-degraded.svg", barChart(BarOpts{
+		Title: "PR Gate parse-repair A/B: degradation vs recall",
+		Sub: fmt.Sprintf("%d labeled PRs across %d repos: stub_ast_fallback fell %d -> %d while deterministic recall held at %.0f%%.",
+			s.CorpusSize, len(s.Repositories), s.BaselineUnrepaired.StubASTFallback, s.WithParseRepair.StubASTFallback, s.WithParseRepair.Recall*100),
+		YLabel: "share of PRs / defects",
+		Groups: abGroups,
+		Series: abSeries,
+		Cells:  abCells,
+		YMax:   1,
+		Fmt:    fmtPct,
+		Labels: true,
+	})); err != nil {
+		return err
+	}
+
+	baseSeries := []Series{
+		{"precision", "#1baf7a"},
+		{"recall", "#2a78d6"},
+		{"F1", "#6c5ce7"},
+		{"false-block + degraded", "#e34948"},
+	}
+	arms := []struct {
+		label string
+		m     prGateArm
+	}{
+		{"pr-gate (repaired)", s.WithParseRepair},
+		{"pr-gate (unrepaired)", s.BaselineUnrepaired},
+		{"standard CI linter", s.StandardCILinter},
+		{"vanilla LLM (3x)", s.VanillaLLM},
+	}
+	bg := make([]string, len(arms))
+	bc := make([][]Cell, len(arms))
+	for i, a := range arms {
+		bg[i] = a.label
+		bc[i] = []Cell{
+			single(a.m.Precision),
+			single(a.m.Recall),
+			single(a.m.F1),
+			single(a.m.FalseBlockPlusDegradedRate),
+		}
+	}
+	return w.write("prgate-baselines.svg", barChart(BarOpts{
+		Title:  "PR Gate vs standard CI linter and repeated vanilla LLM",
+		Sub:    fmt.Sprintf("%d labeled PRs across %d repos; pr-gate runs offline at %.2f ms median ($0) vs LLM %.0f ms ($%.2f).", s.CorpusSize, len(s.Repositories), s.WithParseRepair.MedianLatencyMS, s.VanillaLLM.MedianLatencyMS, s.VanillaLLM.TotalCostUSD),
+		YLabel: "score / rate",
+		Groups: bg,
+		Series: baseSeries,
+		Cells:  bc,
+		YMax:   1,
+		Fmt:    fmtPct,
+		Labels: true,
+	}))
 }

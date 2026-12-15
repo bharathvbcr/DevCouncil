@@ -318,6 +318,12 @@ fn b3_measure_one_file_edit(n: usize) -> B3WriteSet {
                     discovery_refusals: None,
                     over_limit: None,
                     package_manifests: None,
+                    architecture: Some(devmap_store::derive_generation_architecture(
+                        0,
+                        &edited,
+                        &resolution,
+                        &analysis,
+                    )),
                     verify_every_row: false,
                 },
             )
