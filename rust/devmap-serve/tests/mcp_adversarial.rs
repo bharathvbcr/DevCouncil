@@ -364,7 +364,8 @@ async fn every_published_default_is_the_default_that_is_applied() {
             | "devmap_clones"
             | "devmap_bloat"
             | "devmap_intel"
-            | "devmap_architecture" => json!({}),
+            | "devmap_architecture"
+            | "devmap_arch_check" => json!({}),
             "devmap_diagnostics" => json!({"check": "dead_symbols"}),
             "devmap_search" => json!({"query": "helper"}),
             "devmap_dependencies" | "devmap_impact" => json!({"target": "core.py"}),
@@ -413,6 +414,7 @@ async fn every_published_default_is_the_default_that_is_applied() {
             "devmap_semantic_conflicts" => json!({"target_a": "main", "target_b": "HEAD"}),
             "devmap_workspace_clones" => json!({"repo_path": app}),
             "devmap_workspace_dead" => json!({"repo_path": app}),
+            "devmap_access" | "devmap_writers" => json!({"target": "helper"}),
             other => panic!("tool {other} has no fixture in this gate"),
         };
 

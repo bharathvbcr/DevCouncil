@@ -354,6 +354,8 @@ sparse.jsonl
 # link it from the REPORT.
 benchmarks/results/competition/*/*.stdout
 benchmarks/results/competition/*/*.stderr
+benchmarks/results/accuracy/*/*.stdout
+benchmarks/results/accuracy/*/*.stderr
 
 # DevCouncil local state.
 #

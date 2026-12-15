@@ -244,6 +244,7 @@ mod tests {
             scope: None,
             recovery: None,
             access_accounting: None,
+            delta_basis: None,
         }
     }
 

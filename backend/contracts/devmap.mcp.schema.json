@@ -903,6 +903,14 @@
               "null"
             ]
           },
+          "delta": {
+            "default": false,
+            "description": "When true (requires `since`), diff HEAD against the persisted generation for `since`, classifying findings as `new` and dropping unchanged legacy rows.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "kind": {
             "description": "One symbol kind, ignoring case. Same as a single entry of kinds.",
             "maxLength": 4096,
@@ -1009,6 +1017,15 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
+          },
+          "since": {
+            "description": "Git revision (e.g. `origin/main`, `HEAD~1`) to scope findings to touched files, or to diff against when `delta` is true.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1074,6 +1091,14 @@
               "null"
             ]
           },
+          "delta": {
+            "default": false,
+            "description": "When true (requires `since`), diff HEAD clone groups against the persisted generation for `since`, returning only `new` or `expanded` groups.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "granularity": {
             "default": "symbols",
             "description": "Report whole-symbol groups (`symbols`), non-subsumed sub-function compound AST block groups (`blocks`), or both (`all`).",
@@ -1128,11 +1153,25 @@
             ]
           },
           "path": {
-            "description": "Repository-relative file or directory (an absolute path under the indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is under.",
+            "description": "One repository-relative file or directory (or absolute path under the indexed root). Same as a single entry of `paths`.",
             "maxLength": 4096,
             "minLength": 1,
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "paths": {
+            "description": "Restrict the clone query to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -1141,6 +1180,15 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
+          },
+          "since": {
+            "description": "Git revision (e.g. `origin/main`, `HEAD~1`) to scope clone groups to touched files, or to diff against when `delta` is true.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1161,6 +1209,13 @@
             "minimum": 1,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "include_tests": {
+            "description": "Include test paths in the bloat report (default: false).",
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -1276,15 +1331,123 @@
             ],
             "type": "string"
           },
+          "cross_file_only": {
+            "default": false,
+            "description": "Clone-only filter: return only clone groups spanning at least two distinct files.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "delta": {
+            "default": false,
+            "description": "When true (requires `since`), diff HEAD against the persisted generation for `since`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "granularity": {
+            "default": "symbols",
+            "description": "Clone-only filter: `symbols`, `blocks`, or `all`.",
+            "enum": [
+              "symbols",
+              "blocks",
+              "all",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "include_tests": {
+            "default": false,
+            "description": "Clone-only filter: include test files and test fixtures (excluded by default).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "kind": {
             "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones`.",
             "enum": [
               "exact",
               "structural",
+              "near",
               null
             ],
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "kinds": {
+            "description": "Restrict the name query to these symbol kinds (`function`, `struct`, `method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses the call and lists the known kinds. Combined with paths and languages, a symbol must pass all three. total counts only matches that pass.",
+            "items": {
+              "enum": [
+                "file",
+                "module",
+                "class",
+                "struct",
+                "enum",
+                "interface",
+                "trait",
+                "function",
+                "method",
+                "field",
+                "variable",
+                "route",
+                "endpoint",
+                "eventsubscriber",
+                "markupanchor",
+                "stylerule",
+                "macro",
+                "dependency",
+                "subsystem",
+                "community"
+              ],
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "language": {
+            "description": "Dead-symbols-only filter: one language as indexed. Same as a single entry of languages.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "languages": {
+            "description": "Restrict the dead_symbols diagnostics check to files in these languages, as the index labels them (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file must satisfy both. A language no indexed file has is refused, and the refusal lists the ones there are.",
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "min_confidence": {
+            "default": 0.0,
+            "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": [
+              "number",
               "null"
             ]
           },
@@ -1296,12 +1459,36 @@
               "null"
             ]
           },
+          "min_similarity": {
+            "default": 0.800000011920929,
+            "description": "Clone-only filter: minimum AST shingle Jaccard similarity in (0.0, 1.0] for `near` clones.",
+            "exclusiveMinimum": 0.0,
+            "maximum": 1.0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "path": {
-            "description": "Clone-only filter: repository-relative file or directory (or absolute path under the indexed root). Rejected unless `check` is `clones`.",
+            "description": "Repository-relative file or directory (or absolute path under the indexed root) for `dead_symbols` or `clones`. Rejected when `check` is `graph_health`.",
             "maxLength": 4096,
             "minLength": 1,
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "paths": {
+            "description": "Restrict the diagnostics query (dead_symbols or clones) to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -1310,6 +1497,15 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
+          },
+          "since": {
+            "description": "Git revision (e.g. `origin/main`, `HEAD~1`) to scope `dead_symbols` or `clones` to touched files, or to diff against when `delta` is true.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1673,6 +1869,28 @@
             "maxLength": 4096,
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "granularity": {
+            "default": "package",
+            "description": "Subsystem grouping granularity when no boundaries.toml subsystem glob matches.",
+            "enum": [
+              "package",
+              "directory",
+              "layer",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "Maximum number of subsystem cycles and boundary violations to return in each list; exact totals and `passed` verdicts are preserved.",
+            "minimum": 1,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -2070,99 +2288,6 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
-          "cross_repo_only": {
-            "default": false,
-            "description": "When true, only return clone groups with members in two or more distinct repositories.",
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
-          "kind": {
-            "description": "Filter by clone kind (`exact` or `structural`). Omit for both.",
-            "enum": [
-              "exact",
-              "structural",
-              null
-            ],
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "limit": {
-            "default": 100,
-            "description": "Clone groups to return; `total` still counts all matching groups.",
-            "maximum": 1000,
-            "minimum": 1,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "min_nodes": {
-            "default": 0,
-            "description": "Minimum AST node count for reported clone groups.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "repo_path": {
-            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          }
-        },
-        "required": [
-          "repo_path"
-        ],
-        "type": "object"
-      },
-      "name": "devmap_workspace_clones"
-    },
-    {
-      "inputSchema": {
-        "additionalProperties": false,
-        "properties": {
-          "limit": {
-            "default": 100,
-            "description": "Exported symbols to return across `unused_exports` and `active_exports`; `total` still counts all examined exports.",
-            "maximum": 1000,
-            "minimum": 1,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "repo_path": {
-            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
-            "maxLength": 4096,
-            "minLength": 1,
-            "type": "string"
-          },
-          "source_repo": {
-            "description": "Optional registered repository to restrict candidate exported symbols to; every declared repository is still scanned as a consumer.",
-            "maxLength": 4096,
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "repo_path"
-        ],
-        "type": "object"
-      },
-      "name": "devmap_workspace_dead"
-    },
-    {
-      "inputSchema": {
-        "additionalProperties": false,
-        "properties": {
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
@@ -2263,6 +2388,343 @@
         "type": "object"
       },
       "name": "devmap_semantic_conflicts"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cross_repo_only": {
+            "default": false,
+            "description": "When true, only return clone groups with members in two or more distinct repositories.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "granularity": {
+            "default": "symbols",
+            "description": "Report whole-symbol groups (`symbols`), non-subsumed sub-function compound AST block groups (`blocks`), or both (`all`).",
+            "enum": [
+              "symbols",
+              "blocks",
+              "all",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "include_tests": {
+            "default": false,
+            "description": "Include test files and test fixtures (excluded by default).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "kind": {
+            "description": "Filter by clone kind (`exact`, `structural`, or `near`). Omit for all.",
+            "enum": [
+              "exact",
+              "structural",
+              "near",
+              null
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": 100,
+            "description": "Clone groups to return; `total` still counts all matching groups.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_nodes": {
+            "default": 0,
+            "description": "Minimum AST node count for reported clone groups.",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_similarity": {
+            "default": 0.800000011920929,
+            "description": "Minimum AST shingle Jaccard similarity in (0.0, 1.0] for Type-3 `near` clone groups.",
+            "exclusiveMinimum": 0.0,
+            "maximum": 1.0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_workspace_clones"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "description": "One symbol kind, ignoring case. Same as a single entry of kinds.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kinds": {
+            "description": "Restrict the name query to these symbol kinds (`function`, `struct`, `method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses the call and lists the known kinds. Combined with paths and languages, a symbol must pass all three. total counts only matches that pass.",
+            "items": {
+              "enum": [
+                "file",
+                "module",
+                "class",
+                "struct",
+                "enum",
+                "interface",
+                "trait",
+                "function",
+                "method",
+                "field",
+                "variable",
+                "route",
+                "endpoint",
+                "eventsubscriber",
+                "markupanchor",
+                "stylerule",
+                "macro",
+                "dependency",
+                "subsystem",
+                "community"
+              ],
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "language": {
+            "description": "One language, as the index labels it. Same as a single entry of languages.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "languages": {
+            "description": "Restrict the workspace dead-code query to files in these languages, as the index labels them (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file must satisfy both. A language no indexed file has is refused, and the refusal lists the ones there are.",
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": 100,
+            "description": "Symbols to return across `unused_exports` and `active_exports` (and cap for `internal_dead_symbols`); `total` still counts all examined exports.",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_confidence": {
+            "default": 0.0,
+            "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "One path prefix (repo-relative or `<repo>::<path>`). Same as a single entry of paths.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "paths": {
+            "description": "Restrict the workspace dead-code query to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "source_repo": {
+            "description": "Optional registered repository to restrict candidate symbols and files to; every declared repository is still scanned as a consumer.",
+            "maxLength": 4096,
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_workspace_dead"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "depth": {
+            "default": 2,
+            "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
+            "maximum": 64,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": 50,
+            "description": "Maximum number of access sites to return per list.",
+            "maximum": 500,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "target": {
+            "description": "Symbol, field, global, or repository-relative file path to analyze.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_access"
+    },
+    {
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "budget": {
+            "default": 2000,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "depth": {
+            "default": 2,
+            "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
+            "maximum": 64,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "limit": {
+            "default": 50,
+            "description": "Maximum number of writer sites to return.",
+            "maximum": 500,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repo_path": {
+            "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "target": {
+            "description": "Symbol, field, global, or repository-relative file path to find writers for.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "repo_path"
+        ],
+        "type": "object"
+      },
+      "name": "devmap_writers"
     }
   ]
 }
