@@ -20,14 +20,7 @@ pub(crate) struct Args {
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let store = open_for_read(cli)?;
-    let report = compute_writers(
-        &store,
-        &cli.root_hint(),
-        &args.target,
-        args.depth,
-        args.budget,
-        args.limit,
-    )?;
+    let report = compute_writers(&store, &args.target, args.limit)?;
     if cli.json {
         let opened = match &store {
             ReadStore::Plain(s) => s.as_ref(),
@@ -48,7 +41,12 @@ fn emit_writers_text(report: &WritersReport) {
         report.writer_count
     );
     for site in &report.writers {
-        outln!("  write  {}  {}", site.file_path, site.symbol);
+        outln!(
+            "  {:<10}  {}  {}",
+            site.access_kind,
+            site.file_path,
+            site.symbol
+        );
     }
     if report.truncated {
         outln!(
@@ -56,6 +54,13 @@ fn emit_writers_text(report: &WritersReport) {
             report.shown,
             report.total,
             report.hidden
+        );
+    }
+    if report.truncated_files > 0 {
+        outln!(
+            "  hydration: hydrated {} file(s), skipped {} file(s)",
+            report.hydrated_files,
+            report.truncated_files
         );
     }
     if report.walk_incomplete {

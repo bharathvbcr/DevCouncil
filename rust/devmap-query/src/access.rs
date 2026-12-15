@@ -18,7 +18,8 @@ pub use filter::{classify_edge, narrow, parse_access_modes, unrecorded_reason, A
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use devmap_extract::model::{AccessMode, ExtractedReference, Extraction, ReferenceKind};
+use devmap_extract::model::{AccessMode, EdgeKind, ExtractedReference, Extraction, ReferenceKind};
+use devmap_resolve::model::{AccessMode as ResolvedAccessMode, ResolvedEdge};
 use devmap_store::StoredEdge;
 use serde::{Deserialize, Serialize};
 
@@ -157,22 +158,21 @@ fn parse_target_symbol<'a>(
 fn enclosing_matches(
     reference: &ExtractedReference,
     extraction: &Extraction,
-    edge: &StoredEdge,
+    source_file: &str,
+    source_symbol: &str,
 ) -> bool {
     let ref_enclosing = reference
         .enclosing_symbol
         .as_deref()
         .unwrap_or(&extraction.file_path);
-    if ref_enclosing == edge.source_symbol {
+    if ref_enclosing == source_symbol {
         return true;
     }
-    if !edge.source_file.is_empty()
-        && node_id_of(&edge.source_file, ref_enclosing) == edge.source_symbol
-    {
+    if !source_file.is_empty() && node_id_of(source_file, ref_enclosing) == source_symbol {
         return true;
     }
     if !extraction.file_path.is_empty()
-        && node_id_of(&extraction.file_path, ref_enclosing) == edge.source_symbol
+        && node_id_of(&extraction.file_path, ref_enclosing) == source_symbol
     {
         return true;
     }
@@ -222,7 +222,23 @@ pub fn hydrate_reference_edge(edge: &StoredEdge, extraction: &Extraction) -> Opt
     if edge.edge_kind != "References" {
         return None;
     }
-    let (target_name, target_owner) = parse_target_symbol(&edge.target_file, &edge.target_symbol);
+    hydrate_reference_fields(
+        &edge.source_file,
+        &edge.source_symbol,
+        &edge.target_file,
+        &edge.target_symbol,
+        extraction,
+    )
+}
+
+fn hydrate_reference_fields(
+    source_file: &str,
+    source_symbol: &str,
+    target_file: &str,
+    target_symbol: &str,
+    extraction: &Extraction,
+) -> Option<AccessMode> {
+    let (target_name, target_owner) = parse_target_symbol(target_file, target_symbol);
     if target_name.is_empty() {
         return None;
     }
@@ -238,7 +254,7 @@ pub fn hydrate_reference_edge(edge: &StoredEdge, extraction: &Extraction) -> Opt
                     | ReferenceKind::Heritage
                     | ReferenceKind::HeritageInterface
             ) && r.name == target_name
-                && enclosing_matches(r, extraction, edge)
+                && enclosing_matches(r, extraction, source_file, source_symbol)
         })
         .collect();
 
@@ -289,7 +305,9 @@ pub fn hydrate_reference_edge(edge: &StoredEdge, extraction: &Extraction) -> Opt
     //    their declared type names in this enclosing symbol.
     let mut local_types: HashMap<&str, HashSet<&str>> = HashMap::new();
     for r in &extraction.references {
-        if r.kind == ReferenceKind::Type && enclosing_matches(r, extraction, edge) {
+        if r.kind == ReferenceKind::Type
+            && enclosing_matches(r, extraction, source_file, source_symbol)
+        {
             if let Some(binding) = r.assigned_to.as_deref() {
                 local_types.entry(binding).or_default().insert(&r.name);
             }
@@ -326,6 +344,99 @@ pub fn hydrate_reference_edge(edge: &StoredEdge, extraction: &Extraction) -> Opt
 
     // Ambiguous reference match across multiple receivers -> unrecorded (`None`).
     None
+}
+
+/// Convert an extractor [`AccessMode`] into a resolver [`ResolvedAccessMode`].
+pub const fn extract_to_resolve_access_mode(mode: AccessMode) -> ResolvedAccessMode {
+    match mode {
+        AccessMode::Read => ResolvedAccessMode::Read,
+        AccessMode::Write => ResolvedAccessMode::Write,
+        AccessMode::ReadWrite => ResolvedAccessMode::ReadWrite,
+    }
+}
+
+/// Qualification for `Response::walk_incomplete` when on-demand access
+/// hydration hits its distinct-file budget.
+pub fn hydration_truncation_reason(
+    truncated_files: usize,
+    max_hydrated_files: usize,
+) -> Option<String> {
+    (truncated_files > 0).then(|| {
+        format!(
+            "access hydration skipped {truncated_files} source file(s) after reaching the \
+             {max_hydrated_files}-file hydration budget"
+        )
+    })
+}
+
+/// Hydrate `EdgeKind::References` edges on demand before applying
+/// [`crate::access::narrow`].
+///
+/// When `access_modes` is `None`, returns `(edges, None, None)` immediately
+/// without invoking `load_extraction` so unfiltered queries pay zero
+/// decompression cost and keep byte-compatible output.
+///
+/// When `access_modes` is `Some`, loads each distinct source file's stored
+/// [`Extraction`] at most once up to `max_hydrated_files`. Any file beyond
+/// that budget, missing a stored extraction payload, carrying pre-feature
+/// references without `access_mode`, or failing receiver disambiguation leaves
+/// `edge.access_mode` as `None` so [`classify_edge`] accounts it under
+/// `AccessMode::Unrecorded`.
+pub(crate) fn hydrate_and_narrow_resolved_edges<F>(
+    mut edges: Vec<ResolvedEdge>,
+    access_modes: Option<&[ResolvedAccessMode]>,
+    max_hydrated_files: usize,
+    mut load_extraction: F,
+) -> anyhow::Result<(Vec<ResolvedEdge>, Option<AccessAccounting>, Option<String>)>
+where
+    F: FnMut(&str) -> anyhow::Result<Option<Extraction>>,
+{
+    let Some(modes) = access_modes else {
+        return Ok((edges, None, None));
+    };
+
+    let mut cache: HashMap<String, Option<Extraction>> = HashMap::new();
+    let mut skipped_files: BTreeSet<String> = BTreeSet::new();
+    let mut hydrated_files = 0usize;
+
+    for edge in &mut edges {
+        if edge.edge_kind != EdgeKind::References || edge.access_mode.is_some() {
+            continue;
+        }
+        let extraction_opt: Option<&Extraction> = if cache.contains_key(&edge.source_file) {
+            cache.get(&edge.source_file).and_then(|v| v.as_ref())
+        } else if hydrated_files < max_hydrated_files {
+            let loaded = load_extraction(&edge.source_file)?;
+            hydrated_files += 1;
+            cache.insert(edge.source_file.clone(), loaded);
+            cache.get(&edge.source_file).and_then(|v| v.as_ref())
+        } else {
+            skipped_files.insert(edge.source_file.clone());
+            None
+        };
+
+        if let Some(mode) = extraction_opt.and_then(|ext| {
+            hydrate_reference_fields(
+                &edge.source_file,
+                &edge.source_symbol,
+                &edge.target_file,
+                &edge.target_symbol,
+                ext,
+            )
+        }) {
+            edge.access_mode = Some(extract_to_resolve_access_mode(mode));
+        }
+    }
+
+    let (kept, mut accounting) = narrow(edges, Some(modes));
+    let truncated_files = skipped_files.len();
+    if truncated_files > 0 {
+        if let Some(acc) = accounting.as_mut() {
+            acc.truncated = true;
+        }
+    }
+    let truncation_note = hydration_truncation_reason(truncated_files, max_hydrated_files);
+    Ok((kept, accounting, truncation_note))
 }
 
 /// Hydrate a collection of resolved `References` edges by loading each distinct

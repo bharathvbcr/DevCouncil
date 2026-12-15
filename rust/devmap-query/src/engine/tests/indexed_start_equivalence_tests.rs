@@ -213,9 +213,13 @@ fn the_indexed_traversed_edges_are_the_scan_s_traversed_edges() {
                     assert_eq!(scanned.max_depth_reached, walked.max_depth_reached);
 
                     let expected = traversed_resolution_edges(&scanned, &edges, floor);
-                    let (actual, accounting) =
-                        indexed_traversed_edges(&index, &walked, floor, None, &cancel).expect("ok");
+                    let (actual, accounting, truncation) =
+                        indexed_traversed_edges(&index, &walked, floor, None, &cancel, |_| {
+                            Ok(None)
+                        })
+                        .expect("ok");
                     assert!(accounting.is_none());
+                    assert!(truncation.is_none());
                     assert_eq!(
                         actual.len(),
                         expected.len(),

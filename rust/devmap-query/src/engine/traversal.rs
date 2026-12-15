@@ -131,13 +131,17 @@ pub(crate) fn node_id_of(file_path: &str, symbol_name: &str) -> String {
 /// allowed to cross, and the plain `>= min_confidence` below decides what the
 /// answer may contain. An edge can pass the first and fail the second, and it
 /// did before, so it still must.
-pub(super) fn indexed_traversed_edges(
+pub(super) fn indexed_traversed_edges<F>(
     index: &GenerationEdges,
     traversal: &devmap_analyze::traversal::TraversalResult,
     min_confidence: f32,
     access_modes: Option<&[AccessMode]>,
     cancel: &Cancel,
-) -> anyhow::Result<(Vec<ResolvedEdge>, Option<AccessAccounting>)> {
+    load_extraction: F,
+) -> anyhow::Result<(Vec<ResolvedEdge>, Option<AccessAccounting>, Option<String>)>
+where
+    F: FnMut(&str) -> anyhow::Result<Option<devmap_extract::model::Extraction>>,
+{
     let traversed: std::collections::BTreeSet<(&str, &str, &str)> = traversal
         .traversed_edges
         .iter()
@@ -176,7 +180,12 @@ pub(super) fn indexed_traversed_edges(
         cancel.check_every(checked)?;
         edges.push(stored_edge_to_resolved(index.stored_edge(id))?);
     }
-    Ok(crate::access::narrow(edges, access_modes))
+    crate::access::hydrate_and_narrow_resolved_edges(
+        edges,
+        access_modes,
+        crate::access::DEFAULT_HYDRATION_FILE_BUDGET,
+        load_extraction,
+    )
 }
 
 /// Traversal starts, found through the index rather than by scanning.

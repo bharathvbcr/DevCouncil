@@ -604,3 +604,443 @@ fn stacked_store_hydrates_dirty_files_from_delta_and_clean_files_from_base() {
         Some(Some(AccessMode::Write))
     );
 }
+
+#[test]
+fn graph_queries_hydrate_read_write_read_write_and_skip_when_unfiltered() {
+    use devmap_query::Request;
+    use devmap_resolve::model::AccessMode as ResolvedAccessMode;
+
+    let store = Store::open_in_memory().unwrap();
+
+    // `src/worker.rs::process` reads `State.a`, writes `State.b`, reads+writes `State.c`,
+    // has an unrecorded ref to `State.d`, and calls `src/helper.rs::assist`.
+    let mut worker_ext = extract_file("src/worker.rs", "");
+    worker_ext.references = vec![
+        make_ref(
+            "a",
+            "src/worker.rs::process",
+            Some("s"),
+            Some(AccessMode::Read),
+            1,
+        ),
+        make_ref(
+            "b",
+            "src/worker.rs::process",
+            Some("s"),
+            Some(AccessMode::Write),
+            2,
+        ),
+        make_ref(
+            "c",
+            "src/worker.rs::process",
+            Some("s"),
+            Some(AccessMode::Read),
+            3,
+        ),
+        make_ref(
+            "c",
+            "src/worker.rs::process",
+            Some("s"),
+            Some(AccessMode::Write),
+            4,
+        ),
+        make_ref("d", "src/worker.rs::process", Some("s"), None, 5),
+    ];
+
+    // `src/reader.rs::inspect` reads `State.b`.
+    let mut reader_ext = extract_file("src/reader.rs", "");
+    reader_ext.references = vec![make_ref(
+        "b",
+        "src/reader.rs::inspect",
+        Some("s"),
+        Some(AccessMode::Read),
+        1,
+    )];
+
+    // `src/mutator.rs::bump` read-writes `State.b`.
+    let mut mutator_ext = extract_file("src/mutator.rs", "");
+    mutator_ext.references = vec![make_ref(
+        "b",
+        "src/mutator.rs::bump",
+        Some("s"),
+        Some(AccessMode::ReadWrite),
+        1,
+    )];
+
+    // `src/legacy.rs::old_touch` has a pre-feature reference to `State.b` (access_mode = None).
+    let mut legacy_ext = extract_file("src/legacy.rs", "");
+    legacy_ext.references = vec![make_ref(
+        "b",
+        "src/legacy.rs::old_touch",
+        Some("s"),
+        None,
+        1,
+    )];
+
+    let call_edge = ResolvedEdge::resolved(
+        "src/worker.rs".to_string(),
+        "src/helper.rs".to_string(),
+        "src/worker.rs::process".to_string(),
+        "src/helper.rs::assist".to_string(),
+        EdgeKind::Calls,
+        Arc::new(Resolution::SameFile {
+            target_symbol: "src/helper.rs::assist".to_string(),
+            target_file: "src/helper.rs".to_string(),
+        }),
+        None,
+    );
+
+    let resolution = ResolutionResult {
+        edges: vec![
+            make_ref_edge(
+                "src/worker.rs",
+                "src/state.rs",
+                "src/worker.rs::process",
+                "src/state.rs::State.a",
+            ),
+            make_ref_edge(
+                "src/worker.rs",
+                "src/state.rs",
+                "src/worker.rs::process",
+                "src/state.rs::State.b",
+            ),
+            make_ref_edge(
+                "src/worker.rs",
+                "src/state.rs",
+                "src/worker.rs::process",
+                "src/state.rs::State.c",
+            ),
+            make_ref_edge(
+                "src/worker.rs",
+                "src/state.rs",
+                "src/worker.rs::process",
+                "src/state.rs::State.d",
+            ),
+            call_edge,
+            make_ref_edge(
+                "src/reader.rs",
+                "src/state.rs",
+                "src/reader.rs::inspect",
+                "src/state.rs::State.b",
+            ),
+            make_ref_edge(
+                "src/mutator.rs",
+                "src/state.rs",
+                "src/mutator.rs::bump",
+                "src/state.rs::State.b",
+            ),
+            make_ref_edge(
+                "src/legacy.rs",
+                "src/state.rs",
+                "src/legacy.rs::old_touch",
+                "src/state.rs::State.b",
+            ),
+        ],
+        unresolved: Vec::new(),
+        receiver_types: Default::default(),
+        reexport_chains: Default::default(),
+    };
+    let analysis = AnalysisSummary {
+        total_files: 4,
+        total_edges: resolution.edges.len(),
+        ..Default::default()
+    };
+    store
+        .save_generation(
+            &[worker_ext, reader_ext, mutator_ext, legacy_ext],
+            &resolution,
+            &analysis,
+        )
+        .unwrap();
+
+    let engine = StoreQueryEngine::new(&store);
+    let calls_before_unfiltered = store.latest_extraction_for_path_calls();
+
+    // 1. Omitting access_modes performs ZERO extraction decodes and emits no access_accounting/access_mode.
+    let plain_file_deps = engine
+        .dependencies_at_rung(
+            Request {
+                query: "src/worker.rs".to_string(),
+                token_budget: 4_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let plain_sym_deps = engine
+        .dependencies_at_rung(
+            Request {
+                query: "src/worker.rs::process".to_string(),
+                token_budget: 4_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let plain_impact = engine
+        .impact_at_rung(
+            Request {
+                query: "src/state.rs::State.b".to_string(),
+                token_budget: 4_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let plain_neighbors = engine
+        .neighbors_at_rung(
+            &["src/state.rs::State.b".to_string()],
+            4_000,
+            0.0,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        store.latest_extraction_for_path_calls(),
+        calls_before_unfiltered,
+        "unfiltered queries must perform zero extraction payload decodes"
+    );
+    for val in [
+        serde_json::to_value(&plain_file_deps).unwrap(),
+        serde_json::to_value(&plain_sym_deps).unwrap(),
+        serde_json::to_value(&plain_impact).unwrap(),
+        serde_json::to_value(&plain_neighbors[0].callers).unwrap(),
+    ] {
+        assert!(val.get("access_accounting").is_none());
+        for item in val["items"].as_array().unwrap() {
+            assert!(item.get("access_mode").is_none());
+        }
+    }
+
+    // 2. File-level dependencies_at_rung hydrates read, write, read_write, and keeps unrecorded separate.
+    let file_writes = engine
+        .dependencies_at_rung(
+            Request {
+                query: "src/worker.rs".to_string(),
+                token_budget: 4_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+            None,
+            Some(&[ResolvedAccessMode::Write, ResolvedAccessMode::ReadWrite]),
+        )
+        .unwrap();
+    assert_eq!(file_writes.items.len(), 2);
+    assert!(file_writes.items.iter().any(|e| {
+        e.target_symbol == "src/state.rs::State.b"
+            && e.access_mode == Some(ResolvedAccessMode::Write)
+    }));
+    assert!(file_writes.items.iter().any(|e| {
+        e.target_symbol == "src/state.rs::State.c"
+            && e.access_mode == Some(ResolvedAccessMode::ReadWrite)
+    }));
+    let file_acc = file_writes.access_accounting.as_ref().unwrap();
+    assert_eq!(file_acc.read, 1);
+    assert_eq!(file_acc.write, 1);
+    assert_eq!(file_acc.read_write, 1);
+    assert_eq!(file_acc.unrecorded, 1);
+    assert_eq!(file_acc.filtered_out, 3); // read + unrecorded + Calls
+    assert!(file_writes
+        .walk_incomplete
+        .as_deref()
+        .is_some_and(|w| w.contains("unrecorded")));
+
+    // 3. symbol_dependencies hydrates read, write, read_write, and keeps unrecorded out of read filter.
+    let sym_reads = engine
+        .dependencies_at_rung(
+            Request {
+                query: "src/worker.rs::process".to_string(),
+                token_budget: 4_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+            None,
+            Some(&[ResolvedAccessMode::Read]),
+        )
+        .unwrap();
+    assert_eq!(sym_reads.items.len(), 1);
+    assert_eq!(sym_reads.items[0].target_symbol, "src/state.rs::State.a");
+    assert_eq!(
+        sym_reads.items[0].access_mode,
+        Some(ResolvedAccessMode::Read)
+    );
+    let sym_acc = sym_reads.access_accounting.as_ref().unwrap();
+    assert_eq!(sym_acc.read, 1);
+    assert_eq!(sym_acc.write, 1);
+    assert_eq!(sym_acc.read_write, 1);
+    assert_eq!(sym_acc.unrecorded, 1);
+    assert!(sym_reads
+        .walk_incomplete
+        .as_deref()
+        .is_some_and(|w| w.contains("unrecorded")));
+
+    // 4. impact_at_rung hydrates inbound read, write, read_write, and keeps legacy payload unrecorded.
+    let impact_writes = engine
+        .impact_at_rung(
+            Request {
+                query: "src/state.rs::State.b".to_string(),
+                token_budget: 4_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+            None,
+            Some(&[ResolvedAccessMode::Write, ResolvedAccessMode::ReadWrite]),
+        )
+        .unwrap();
+    assert_eq!(impact_writes.items.len(), 2);
+    assert!(impact_writes.items.iter().any(|e| {
+        e.source_symbol == "src/worker.rs::process"
+            && e.access_mode == Some(ResolvedAccessMode::Write)
+    }));
+    assert!(impact_writes.items.iter().any(|e| {
+        e.source_symbol == "src/mutator.rs::bump"
+            && e.access_mode == Some(ResolvedAccessMode::ReadWrite)
+    }));
+    let impact_acc = impact_writes.access_accounting.as_ref().unwrap();
+    assert_eq!(impact_acc.read, 1);
+    assert_eq!(impact_acc.write, 1);
+    assert_eq!(impact_acc.read_write, 1);
+    assert_eq!(impact_acc.unrecorded, 1);
+    assert!(!impact_acc.truncated);
+    assert!(impact_writes
+        .walk_incomplete
+        .as_deref()
+        .is_some_and(|w| w.contains("unrecorded")));
+
+    // 5. neighbors_at_rung hydrates both callers and callees.
+    let neighbors = engine
+        .neighbors_at_rung(
+            &["src/worker.rs::process".to_string()],
+            4_000,
+            0.0,
+            1,
+            None,
+            Some(&[ResolvedAccessMode::ReadWrite]),
+        )
+        .unwrap();
+    assert_eq!(neighbors.len(), 1);
+    assert_eq!(neighbors[0].callees.items.len(), 1);
+    assert_eq!(
+        neighbors[0].callees.items[0].target_symbol,
+        "src/state.rs::State.c"
+    );
+    assert_eq!(
+        neighbors[0].callees.items[0].access_mode,
+        Some(ResolvedAccessMode::ReadWrite)
+    );
+    let callee_acc = neighbors[0].callees.access_accounting.as_ref().unwrap();
+    assert_eq!(callee_acc.read, 1);
+    assert_eq!(callee_acc.write, 1);
+    assert_eq!(callee_acc.read_write, 1);
+    assert_eq!(callee_acc.unrecorded, 1);
+}
+
+#[test]
+fn graph_queries_exceeding_hydration_file_budget_mark_truncated_and_unrecorded() {
+    use devmap_query::{Cancel, Request, DEFAULT_HYDRATION_FILE_BUDGET};
+    use devmap_resolve::model::AccessMode as ResolvedAccessMode;
+
+    let total_files = DEFAULT_HYDRATION_FILE_BUDGET + 2;
+    let store = Store::open_in_memory().unwrap();
+    let mut extractions = Vec::with_capacity(total_files);
+    let mut edges = Vec::with_capacity(total_files);
+
+    for i in 0..total_files {
+        let path = format!("src/f_{i:03}.rs");
+        let sym = format!("{path}::writer_{i:03}");
+        let mut ext = extract_file(&path, "");
+        ext.references = vec![make_ref(
+            "count",
+            &sym,
+            Some("s"),
+            Some(AccessMode::Write),
+            1,
+        )];
+        extractions.push(ext);
+        edges.push(make_ref_edge(
+            &path,
+            "src/state.rs",
+            &sym,
+            "src/state.rs::State.count",
+        ));
+    }
+
+    let resolution = ResolutionResult {
+        edges,
+        unresolved: Vec::new(),
+        receiver_types: Default::default(),
+        reexport_chains: Default::default(),
+    };
+    let analysis = AnalysisSummary {
+        total_files,
+        total_edges: total_files,
+        ..Default::default()
+    };
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+
+    let engine = StoreQueryEngine::new(&store);
+    let calls_before = store.latest_extraction_for_path_calls();
+    let resp = engine
+        .impact_at_rung(
+            Request {
+                query: "src/state.rs::State.count".to_string(),
+                token_budget: 20_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+            None,
+            Some(&[ResolvedAccessMode::Write]),
+        )
+        .unwrap();
+    let decodes = store.latest_extraction_for_path_calls() - calls_before;
+    assert_eq!(
+        decodes as usize, DEFAULT_HYDRATION_FILE_BUDGET,
+        "hydration must stop loading payloads after DEFAULT_HYDRATION_FILE_BUDGET files"
+    );
+    let acc = resp.access_accounting.as_ref().unwrap();
+    assert!(
+        acc.truncated,
+        "exceeding hydration budget must set truncated"
+    );
+    assert_eq!(acc.write, DEFAULT_HYDRATION_FILE_BUDGET);
+    assert_eq!(acc.unrecorded, 2);
+    assert_eq!(resp.items.len(), DEFAULT_HYDRATION_FILE_BUDGET);
+    assert!(
+        resp.walk_incomplete
+            .as_deref()
+            .is_some_and(|w| w.contains("hydration budget") && w.contains("unrecorded")),
+        "walk_incomplete must mention both budget truncation and unrecorded sites: {:?}",
+        resp.walk_incomplete
+    );
+
+    // Cancellation is respected during hydration.
+    let cancel = Cancel::new();
+    cancel.cancel();
+    let cancelled_engine = StoreQueryEngine::new(&store).with_cancel(cancel);
+    let err = cancelled_engine
+        .impact_at_rung(
+            Request {
+                query: "src/state.rs::State.count".to_string(),
+                token_budget: 20_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+            None,
+            Some(&[ResolvedAccessMode::Write]),
+        )
+        .expect_err("tripped cancel token must abort query");
+    assert!(
+        err.downcast_ref::<devmap_query::QueryCancelled>().is_some(),
+        "expected QueryCancelled, got: {err:?}"
+    );
+}
