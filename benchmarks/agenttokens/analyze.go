@@ -19,7 +19,7 @@ import (
 // two ways (E: quickstart, F: with the plugin) against vanilla. Then the base
 // build's plugin install (the "before"), the improvement F/P, and the base
 // quickstart. A comparison whose arms have no data is skipped.
-var comparisons = [][2]string{{ArmE, ArmV}, {ArmF, ArmV}, {ArmP, ArmV}, {ArmF, ArmP}, {ArmD, ArmV}, {ArmE, ArmD}}
+var comparisons = [][2]string{{ArmE, ArmV}, {ArmF, ArmV}, {ArmR, ArmV}, {ArmP, ArmV}, {ArmF, ArmP}, {ArmD, ArmV}, {ArmE, ArmD}}
 
 const primaryAlpha = 0.05 / 2
 
@@ -31,6 +31,7 @@ type ArmStat struct {
 	Tokens    float64    `json:"mean_tokens"`
 	Uncached  float64    `json:"mean_uncached_tokens"`
 	Cost      float64    `json:"mean_cost_usd"`
+	WallS     float64    `json:"mean_wall_s"`
 	Class     [4]float64 `json:"mean_class"` // input, cache read, cache write, output
 	CV        float64    `json:"cv_tokens"`
 	Exercised int        `json:"exercised"` // runs that called DevCouncil (treated arms)
@@ -56,6 +57,8 @@ type BothPass struct {
 	MeanTokY     float64 `json:"mean_tokens_y"`
 	MeanCostX    float64 `json:"mean_cost_x"`
 	MeanCostY    float64 `json:"mean_cost_y"`
+	MeanWallX    float64 `json:"mean_wall_s_x"`
+	MeanWallY    float64 `json:"mean_wall_s_y"`
 }
 
 // Estimate is a pooled ratio x/y: the geometric mean over tasks of per-task
@@ -81,9 +84,12 @@ type Summary struct {
 	// LeaveOneRepoOut is the primary estimate recomputed without each
 	// repository's tasks, so one repository cannot carry the headline unseen.
 	LeaveOneRepoOut map[string]Estimate `json:"leave_one_repo_out"`
-	Verdicts        map[string]string   `json:"verdicts"`
-	SpentUSD        float64             `json:"spent_usd"`
-	Ergonomics      *ErgonomicsReport   `json:"ergonomics,omitempty"`
+	// ThirdPartyLeaveOneRepoOut recomputes primary estimates over third-party
+	// (non-author-owned) held-out tasks without each repository in turn.
+	ThirdPartyLeaveOneRepoOut map[string]Estimate `json:"third_party_leave_one_repo_out,omitempty"`
+	Verdicts                  map[string]string   `json:"verdicts"`
+	SpentUSD                  float64             `json:"spent_usd"`
+	Ergonomics                *ErgonomicsReport   `json:"ergonomics,omitempty"`
 }
 
 func jsonIndent() json.Options { return jsontext.WithIndent("  ") }
@@ -114,6 +120,7 @@ func cmdAnalyze(c *config) error {
 	s := summarizeTuned(c.tag, rows, tuned)
 	s.SpentUSD, _, _ = c.spent()
 	s.LeaveOneRepoOut = leaveOneRepoOut(s.Tasks, repoOf)
+	s.ThirdPartyLeaveOneRepoOut = thirdPartyLeaveOneRepoOut(s.Tasks, repoOf, tuned)
 	erg, err := loadOrRunErgonomics(c)
 	if err != nil {
 		return err
@@ -156,10 +163,11 @@ func summarizeTuned(tag string, rows []Row, tuned map[string]bool) Summary {
 		}
 	}
 	strata := map[string]func(TaskStat) bool{
-		"all":     func(TaskStat) bool { return true },
-		"edit":    func(t TaskStat) bool { return t.Stratum == "edit" },
-		"callers": func(t TaskStat) bool { return t.Stratum == "callers" },
-		"neutral": func(t TaskStat) bool { return t.Stratum == "neutral" },
+		"all":       func(TaskStat) bool { return true },
+		"edit":      func(t TaskStat) bool { return t.Stratum == "edit" },
+		"callers":   func(t TaskStat) bool { return t.Stratum == "callers" },
+		"neutral":   func(t TaskStat) bool { return t.Stratum == "neutral" },
+		"discovery": func(t TaskStat) bool { return t.Stratum == "discovery" },
 	}
 	if tuned != nil {
 		strata["tuned"] = func(t TaskStat) bool { return tuned[t.Task] }
@@ -182,15 +190,17 @@ func summarizeTuned(tag string, rows []Row, tuned map[string]bool) Summary {
 			s.Estimates[k+" tokens"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { return t.Arms[x].Tokens, t.Arms[y].Tokens, has(t) })
 			s.Estimates[k+" uncached"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { return t.Arms[x].Uncached, t.Arms[y].Uncached, has(t) })
 			s.Estimates[k+" cost"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { return t.Arms[x].Cost, t.Arms[y].Cost, has(t) })
+			s.Estimates[k+" wall"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { return t.Arms[x].WallS, t.Arms[y].WallS, has(t) })
 			bp := func(t TaskStat) BothPass { return t.BothPass[x+"/"+y] }
 			s.Estimates[k+" tokens both-pass"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { b := bp(t); return b.MeanTokX, b.MeanTokY, b.Pairs > 0 })
 			s.Estimates[k+" cost both-pass"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { b := bp(t); return b.MeanCostX, b.MeanCostY, b.Pairs > 0 })
+			s.Estimates[k+" wall both-pass"] = pooled(sub, func(t TaskStat) (float64, float64, bool) { b := bp(t); return b.MeanWallX, b.MeanWallY, b.Pairs > 0 })
 			s.PassDelta[k] = passDelta(sub, x, y)
 		}
 	}
 	// The preregistered verdict for each primary comparison.
-	for _, cmp := range comparisons[:2] {
-		k := "all " + cmp[0] + "/" + cmp[1]
+	evalVerdict := func(prefix string, cmp [2]string) {
+		k := prefix + " " + cmp[0] + "/" + cmp[1]
 		e := s.Estimates[k+" tokens both-pass"]
 		pd := s.PassDelta[k]
 		switch {
@@ -205,11 +215,25 @@ func summarizeTuned(tag string, rows []Row, tuned map[string]bool) Summary {
 		default:
 			s.Verdicts[k] = fmt.Sprintf("no detectable difference (ratio %.3f, Bonferroni CI %.3f–%.3f)", e.Ratio, e.LoAdj, e.HiAdj)
 		}
-		if tuned != nil && strings.HasPrefix(s.Verdicts[k], "SAVING") {
+		if tuned != nil && prefix == "all" && strings.HasPrefix(s.Verdicts[k], "SAVING") {
 			cmpKey := cmp[0] + "/" + cmp[1] + " tokens both-pass"
 			a, b := s.Estimates["tuned "+cmpKey], s.Estimates["held-out "+cmpKey]
 			if a.Tasks > 0 && b.Tasks > 0 && (a.Ratio-1)*(b.Ratio-1) < 0 {
 				s.Verdicts[k] = fmt.Sprintf("no saving claimed: the tuned tasks (ratio %.3f) and the held-out tasks (ratio %.3f) point in opposite directions", a.Ratio, b.Ratio)
+			}
+		}
+	}
+	for _, cmp := range comparisons[:2] {
+		evalVerdict("all", cmp)
+	}
+	if s.ArmTotals[ArmR][0] > 0 {
+		evalVerdict("all", [2]string{ArmR, ArmV})
+		if e := s.Estimates["discovery R/V tokens both-pass"]; e.Tasks > 0 {
+			evalVerdict("discovery", [2]string{ArmR, ArmV})
+		}
+		if tuned != nil {
+			if e := s.Estimates["held-out R/V tokens both-pass"]; e.Tasks > 0 {
+				evalVerdict("held-out", [2]string{ArmR, ArmV})
 			}
 		}
 	}
@@ -233,6 +257,7 @@ func taskStats(rows []Row) []TaskStat {
 		tok := map[string][]float64{}
 		unc := map[string][]float64{}
 		cost := map[string][]float64{}
+		wall := map[string][]float64{}
 		cls := map[string][4][]float64{}
 		pass := map[string]float64{}
 		pair := map[int]map[string]Row{} // rep -> arm -> the last valid row
@@ -264,6 +289,7 @@ func taskStats(rows []Row) []TaskStat {
 			tok[r.Arm] = append(tok[r.Arm], float64(m.TotalTokens))
 			unc[r.Arm] = append(unc[r.Arm], c4[0]+c4[2]+c4[3])
 			cost[r.Arm] = append(cost[r.Arm], m.CostUSD)
+			wall[r.Arm] = append(wall[r.Arm], r.WallS)
 			cc := cls[r.Arm]
 			for i := range c4 {
 				cc[i] = append(cc[i], c4[i])
@@ -273,7 +299,7 @@ func taskStats(rows []Row) []TaskStat {
 		}
 		for arm, a := range ts.Arms {
 			a.Runs = len(tok[arm])
-			a.Tokens, a.Uncached, a.Cost, a.CV = mean(tok[arm]), mean(unc[arm]), mean(cost[arm]), cvOf(tok[arm])
+			a.Tokens, a.Uncached, a.Cost, a.WallS, a.CV = mean(tok[arm]), mean(unc[arm]), mean(cost[arm]), mean(wall[arm]), cvOf(tok[arm])
 			for i := range a.Class {
 				a.Class[i] = mean(cls[arm][i])
 			}
@@ -285,7 +311,7 @@ func taskStats(rows []Row) []TaskStat {
 		for _, cmp := range comparisons {
 			x, y := cmp[0], cmp[1]
 			var b BothPass
-			var tx, ty, cx, cy []float64
+			var tx, ty, cx, cy, wx, wy []float64
 			for _, p := range pair {
 				rx, okx := p[x]
 				ry, oky := p[y]
@@ -294,10 +320,13 @@ func taskStats(rows []Row) []TaskStat {
 					ty = append(ty, float64(ry.Metrics.TotalTokens))
 					cx = append(cx, rx.Metrics.CostUSD)
 					cy = append(cy, ry.Metrics.CostUSD)
+					wx = append(wx, rx.WallS)
+					wy = append(wy, ry.WallS)
 				}
 			}
 			b.Pairs = len(tx)
 			b.MeanTokX, b.MeanTokY, b.MeanCostX, b.MeanCostY = mean(tx), mean(ty), mean(cx), mean(cy)
+			b.MeanWallX, b.MeanWallY = mean(wx), mean(wy)
 			ts.BothPass[x+"/"+y] = b
 		}
 		out = append(out, ts)
@@ -415,7 +444,7 @@ func leaveOneRepoOut(stats []TaskStat, repoOf map[string]string) map[string]Esti
 		repos[repoOf[t.Task]] = true
 	}
 	out := map[string]Estimate{}
-	for _, cmp := range comparisons[:2] {
+	for _, cmp := range comparisons[:3] {
 		k := cmp[0] + "/" + cmp[1]
 		for repo := range repos {
 			var sub []TaskStat
@@ -427,13 +456,36 @@ func leaveOneRepoOut(stats []TaskStat, repoOf map[string]string) map[string]Esti
 			if len(sub) == 0 {
 				continue
 			}
-			out[k+" without "+repo] = pooled(sub, func(t TaskStat) (float64, float64, bool) {
+			e := pooled(sub, func(t TaskStat) (float64, float64, bool) {
 				b := t.BothPass[k]
 				return b.MeanTokX, b.MeanTokY, b.Pairs > 0
 			})
+			if e.Tasks > 0 {
+				out[k+" without "+repo] = e
+			}
 		}
 	}
 	return out
+}
+
+// thirdPartyLeaveOneRepoOut recomputes primary comparisons over held-out
+// third-party (non-author-owned) repositories without each repository in turn.
+func thirdPartyLeaveOneRepoOut(stats []TaskStat, repoOf map[string]string, tuned map[string]bool) map[string]Estimate {
+	var tp []TaskStat
+	for _, t := range stats {
+		repo := repoOf[t.Task]
+		if repo == "" || !isThirdPartyRepo(repo) {
+			continue
+		}
+		if tuned != nil && tuned[t.Task] {
+			continue
+		}
+		tp = append(tp, t)
+	}
+	if len(tp) == 0 {
+		return nil
+	}
+	return leaveOneRepoOut(tp, repoOf)
 }
 
 func report(s Summary) string {
@@ -461,9 +513,19 @@ func report(s Summary) string {
 			fmt.Fprintf(&b, "| %s | %d | %.3f | [%.3f, %.3f] | [%.3f, %.3f] |\n", k, e.Tasks, e.Ratio, e.Lo95, e.Hi95, e.LoAdj, e.HiAdj)
 		}
 	}
+	if len(s.ThirdPartyLeaveOneRepoOut) > 0 {
+		b.WriteString("\n## Third-party held-out leave one repository out (excludes author-owned repos)\n\n| estimate | tasks | ratio | 95% CI | Bonferroni CI |\n|---|---|---|---|---|\n")
+		for _, k := range sortedKeys(s.ThirdPartyLeaveOneRepoOut) {
+			e := s.ThirdPartyLeaveOneRepoOut[k]
+			fmt.Fprintf(&b, "| %s | %d | %.3f | [%.3f, %.3f] | [%.3f, %.3f] |\n", k, e.Tasks, e.Ratio, e.Lo95, e.Hi95, e.LoAdj, e.HiAdj)
+		}
+	}
 	b.WriteString("\n## Pooled ratios (geometric mean over tasks; task bootstrap)\n\n| estimate | tasks | ratio | 95% CI | Bonferroni CI | saving | tasks lower |\n|---|---|---|---|---|---|---|\n")
 	for _, k := range sortedKeys(s.Estimates) {
 		e := s.Estimates[k]
+		if e.Tasks == 0 {
+			continue
+		}
 		fmt.Fprintf(&b, "| %s | %d | %.3f | [%.3f, %.3f] | [%.3f, %.3f] | %.1f%% | %d |\n", k, e.Tasks, e.Ratio, e.Lo95, e.Hi95, e.LoAdj, e.HiAdj, 100*e.Saving, e.TasksLess)
 	}
 	b.WriteString("\n## Pass rate difference (mean over tasks)\n\n| comparison | delta | 95% CI | Bonferroni CI |\n|---|---|---|---|\n")
@@ -471,12 +533,12 @@ func report(s Summary) string {
 		d := s.PassDelta[k]
 		fmt.Fprintf(&b, "| %s | %+.2f | [%+.2f, %+.2f] | [%+.2f, %+.2f] |\n", k, d[0], d[1], d[2], d[3], d[4])
 	}
-	b.WriteString("\n## Per task and arm\n\n| task | stratum | arm | runs | pass | mean tokens | uncached | mean cost | CV | used DC | censored | invalid | input / cache read / cache write / output |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+	b.WriteString("\n## Per task and arm\n\n| task | stratum | arm | runs | pass | mean tokens | uncached | mean cost | wall s | CV | used DC | censored | invalid | input / cache read / cache write / output |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, t := range s.Tasks {
 		for _, arm := range sortedKeys(t.Arms) {
 			a := t.Arms[arm]
-			fmt.Fprintf(&b, "| %s | %s | %s | %d | %.2f | %.0f | %.0f | $%.3f | %.2f | %d | %d | %d | %.0f / %.0f / %.0f / %.0f |\n",
-				t.Task, t.Stratum, arm, a.Runs, a.Pass, a.Tokens, a.Uncached, a.Cost, a.CV, a.Exercised, a.Censored, a.Invalid, a.Class[0], a.Class[1], a.Class[2], a.Class[3])
+			fmt.Fprintf(&b, "| %s | %s | %s | %d | %.2f | %.0f | %.0f | $%.3f | %.1f | %.2f | %d | %d | %d | %.0f / %.0f / %.0f / %.0f |\n",
+				t.Task, t.Stratum, arm, a.Runs, a.Pass, a.Tokens, a.Uncached, a.Cost, a.WallS, a.CV, a.Exercised, a.Censored, a.Invalid, a.Class[0], a.Class[1], a.Class[2], a.Class[3])
 		}
 	}
 	if s.Ergonomics != nil {

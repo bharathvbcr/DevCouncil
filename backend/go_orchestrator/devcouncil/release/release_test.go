@@ -728,3 +728,33 @@ func TestAMemberTheParserCannotReadFailsClosed(t *testing.T) {
 		t.Fatalf("errors: %v", errs)
 	}
 }
+
+func TestInspectRequiresAllStandaloneBundlesAndChecksumsWhenTagAndArtifactsAreSet(t *testing.T) {
+	root := scratchTree(t, defaultTree())
+	art := filepath.Join(root, "artifacts")
+	for _, name := range append(append([]string{}, RequiredArchives...), RequiredInstallers...) {
+		write(t, filepath.Join(art, name), "x")
+	}
+
+	// Missing all standalone bundles fails naming every tarball and sha256.
+	errs := Inspect(DefaultSources(root), Options{Tag: "v0.2.0", ArtifactsDir: art}).Errors
+	for _, asset := range RequiredStandaloneBundles("v0.2.0") {
+		if !anyContains(errs, "required standalone bundles missing", asset) {
+			t.Fatalf("%s not named; errors: %v", asset, errs)
+		}
+	}
+
+	// Planting all tarballs but omitting one .sha256 still fails.
+	bundles := RequiredStandaloneBundles("v0.2.0")
+	for _, asset := range bundles[:len(bundles)-1] {
+		write(t, filepath.Join(art, asset), "x")
+	}
+	errs = Inspect(DefaultSources(root), Options{Tag: "v0.2.0", ArtifactsDir: art}).Errors
+	if !anyContains(errs, "required standalone bundles missing", bundles[len(bundles)-1]) {
+		t.Fatalf("missing trailing sha256 not reported; errors: %v", errs)
+	}
+
+	// Planting the final .sha256 passes.
+	write(t, filepath.Join(art, bundles[len(bundles)-1]), "x")
+	mustEqual(t, Inspect(DefaultSources(root), Options{Tag: "v0.2.0", ArtifactsDir: art}).Errors, []string(nil))
+}
