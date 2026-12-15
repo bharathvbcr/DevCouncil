@@ -365,6 +365,7 @@ pub fn scan_lean(_file_path: &str, source: &str) -> FallbackScan {
                                 enclosing_symbol: Some(qualified_name.clone()),
                                 assigned_to: None,
                                 receiver_expr: None,
+                                receiver_chain: None,
                                 access_mode: None,
                             });
                         }
@@ -431,6 +432,7 @@ pub fn scan_lean(_file_path: &str, source: &str) -> FallbackScan {
                                         enclosing_symbol: Some(qualified_name.clone()),
                                         assigned_to: None,
                                         receiver_expr,
+                                        receiver_chain: None,
                                         access_mode: None,
                                     });
                                 }
@@ -465,6 +467,7 @@ pub fn scan_lean(_file_path: &str, source: &str) -> FallbackScan {
                                         enclosing_symbol: Some(qualified_name.clone()),
                                         assigned_to: None,
                                         receiver_expr,
+                                        receiver_chain: None,
                                         access_mode: None,
                                     });
                                 }
@@ -521,6 +524,7 @@ pub fn scan_lean(_file_path: &str, source: &str) -> FallbackScan {
                                 enclosing_symbol: Some(qualified_name.clone()),
                                 assigned_to: None,
                                 receiver_expr,
+                                receiver_chain: None,
                                 access_mode: None,
                             });
                         }

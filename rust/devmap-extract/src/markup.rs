@@ -254,6 +254,7 @@ impl<'a> Collector<'a> {
             enclosing_symbol: None,
             assigned_to: None,
             receiver_expr: None,
+            receiver_chain: None,
             access_mode: None,
         });
     }
@@ -1154,6 +1155,7 @@ pub fn selector_references(
                     enclosing_symbol: None,
                     assigned_to: None,
                     receiver_expr: None,
+                    receiver_chain: None,
                     access_mode: None,
                 });
             }

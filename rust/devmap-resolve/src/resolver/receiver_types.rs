@@ -1220,31 +1220,39 @@ impl Resolver {
         }
         if !chain.steps.is_empty() {
             let family = self.family_of_file(file)?;
-            let (first, rest) = chain.steps.split_first()?;
+            let (first, mut rest) = chain.steps.split_first()?;
             let mut current = match first.kind {
                 ReceiverChainStepKind::Constructor => {
                     Self::admissible_nominal_type_for(Some(family), &first.name)?
                 }
                 ReceiverChainStepKind::Root => {
+                    let root_binding = binding.filter(|b| b.name == first.name);
                     if Self::receiver_is_self(&first.name)
                         || (family == LangFamily::Php && first.name == "static")
                     {
                         scope
                             .and_then(|s| self.declaring_type_of(file, s))?
                             .to_string()
-                    } else if let Some(ty) = self.receiver_type_for(
-                        file,
-                        scope,
-                        &first.name,
-                        binding.filter(|b| b.name == first.name),
-                    ) {
+                    } else if let Some(ty) =
+                        self.receiver_type_for(file, scope, &first.name, root_binding)
+                    {
                         ty
                     } else if !rest.is_empty()
                         && first.name.starts_with(|c: char| c.is_ascii_uppercase())
+                        && Self::admissible_nominal_type_for(Some(family), &first.name).is_some()
                     {
                         // Static type root for chains like `ServiceBuilder.create().save()`
                         // or `ServiceBuilder::create()->save()`.
                         Self::admissible_nominal_type_for(Some(family), &first.name)?
+                    } else if root_binding.is_none()
+                        && rest
+                            .first()
+                            .is_some_and(|step| step.kind == ReceiverChainStepKind::MethodCall)
+                    {
+                        let (call_step, tail) = rest.split_first()?;
+                        let shape = format!("{}.{}", first.name, call_step.name);
+                        rest = tail;
+                        self.factory_return_type(family, file, scope, &shape)?
                     } else {
                         return None;
                     }
@@ -1257,11 +1265,10 @@ impl Resolver {
                         });
                     if let Some(ty) = from_owner {
                         ty
+                    } else if binding.is_some_and(|b| b.name == first.name) {
+                        return None;
                     } else {
-                        let (callee_file, callee) =
-                            self.resolve_factory_callee(family, file, scope, &first.name)?;
-                        let written = self.return_types.get(&(callee_file, callee))?.trim();
-                        Self::admissible_nominal_type_for(Some(family), written)?
+                        self.factory_return_type(family, file, scope, &first.name)?
                     }
                 }
                 ReceiverChainStepKind::Field => return None,

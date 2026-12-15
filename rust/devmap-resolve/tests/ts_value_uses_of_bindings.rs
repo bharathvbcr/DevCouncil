@@ -298,3 +298,140 @@ export function Page() {
         built.ledger
     );
 }
+
+#[test]
+fn a_destructured_bare_nominal_factory_resolves_calls_and_value_uses() {
+    let context = "\
+export interface ControlPlaneContextValue {
+  refresh(): void;
+  status: string;
+}
+export function useControlPlane(): ControlPlaneContextValue {
+  return {
+    refresh() {},
+    status: 'ok',
+  };
+}
+";
+    let page = "\
+import { useControlPlane } from './controlPlane';
+export function Panel() {
+  const { refresh, status } = useControlPlane();
+  refresh();
+  return [refresh, status];
+}
+export function Shadowed(useControlPlane: () => { refresh(): void }) {
+  const { refresh } = useControlPlane();
+  refresh();
+}
+";
+    let built = build(&[("src/controlPlane.ts", context), ("src/Panel.tsx", page)]);
+    assert!(
+        built.has(
+            "Calls",
+            "src/Panel.tsx::Panel",
+            "src/controlPlane.ts::ControlPlaneContextValue.refresh"
+        ),
+        "bare nominal factory call must resolve: {:?}",
+        built.edges
+    );
+    assert!(
+        built.has(
+            "References",
+            "src/Panel.tsx::Panel",
+            "src/controlPlane.ts::ControlPlaneContextValue.refresh"
+        ),
+        "bare nominal factory method value use must resolve: {:?}",
+        built.edges
+    );
+    assert!(
+        built.has(
+            "References",
+            "src/Panel.tsx::Panel",
+            "src/controlPlane.ts::ControlPlaneContextValue.status"
+        ),
+        "bare nominal factory field value use must resolve: {:?}",
+        built.edges
+    );
+    assert!(
+        !built.any_edge(
+            "src/Panel.tsx::Shadowed",
+            "src/controlPlane.ts::ControlPlaneContextValue.refresh"
+        ),
+        "shadowed parameter must not resolve to module factory: {:?}",
+        built.edges
+    );
+}
+
+#[test]
+fn a_destructured_dotted_method_call_resolves_nominal_members() {
+    let renderer = "\
+export interface GraphRenderConfig {
+  rowHeight: number;
+  reset(): void;
+}
+export class GraphRenderer {
+  getConfig(): GraphRenderConfig {
+    return { rowHeight: 24, reset() {} };
+  }
+}
+";
+    let composite = "\
+import { GraphRenderer } from './GraphRenderer';
+export function layout(renderer: GraphRenderer) {
+  const { rowHeight, reset } = renderer.getConfig();
+  reset();
+  return rowHeight;
+}
+";
+    let built = build(&[
+        ("src/GraphRenderer.ts", renderer),
+        ("src/graphComposite.ts", composite),
+    ]);
+    assert!(
+        built.has(
+            "References",
+            "src/graphComposite.ts::layout",
+            "src/GraphRenderer.ts::GraphRenderConfig.rowHeight"
+        ),
+        "dotted method call field read must resolve: {:?}",
+        built.edges
+    );
+    assert!(
+        built.has(
+            "Calls",
+            "src/graphComposite.ts::layout",
+            "src/GraphRenderer.ts::GraphRenderConfig.reset"
+        ),
+        "dotted method call method invocation must resolve: {:?}",
+        built.edges
+    );
+}
+
+#[test]
+fn a_destructured_external_helper_is_classified_as_external() {
+    let store = "\
+import { writable } from 'svelte/store';
+import { render } from 'svelte/server';
+export function makeStore(App: unknown) {
+  const { subscribe, set } = writable(0);
+  subscribe(() => {});
+  set(1);
+  const { body } = render(App);
+  return [subscribe, body];
+}
+";
+    let built = build(&[("src/previewStore.ts", store)]);
+    for member in ["subscribe", "set", "body"] {
+        assert!(
+            built
+                .ledger
+                .iter()
+                .any(|(s, n, cls)| s == "src/previewStore.ts::makeStore"
+                    && n == member
+                    && cls == "external"),
+            "destructured external helper member `{member}` must be classified as external, got: {:?}",
+            built.ledger
+        );
+    }
+}

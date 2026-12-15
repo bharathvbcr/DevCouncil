@@ -174,9 +174,9 @@ fn maybe_push_name_reference_inner(
         && matches!(node.kind(), "identifier" | "shorthand_property_identifier")
         && member_access_receiver(node, source).is_none()
     {
-        if let Some((member, receiver)) = js_destructured_call_member(node, source) {
+        if let Some(destructured) = js_destructured_call_member(node, source) {
             references.push(ExtractedReference {
-                name: member,
+                name: destructured.member,
                 kind: ref_kind,
                 span: node_span(node),
                 enclosing_symbol: enclosing_emitted_symbol_for(
@@ -186,7 +186,8 @@ fn maybe_push_name_reference_inner(
                     file_symbol_name,
                 ),
                 assigned_to: None,
-                receiver_expr: Some(receiver),
+                receiver_expr: Some(destructured.receiver_expr),
+                receiver_chain: destructured.receiver_chain,
                 access_mode: Some(AccessMode::Read),
             });
             return;
@@ -230,6 +231,7 @@ fn maybe_push_name_reference_inner(
         // The object half of a member access, so the resolver can tell
         // `cfg.enabled` from a bare local named `enabled`.
         receiver_expr,
+        receiver_chain: None,
         access_mode: classify_access_mode(node, ref_kind),
     });
 }
@@ -382,6 +384,7 @@ fn push_go_qualified_var_type(
         enclosing_symbol: enclosing_symbol.clone(),
         assigned_to: Some(binding.clone()),
         receiver_expr: None,
+        receiver_chain: None,
         access_mode: None,
     });
     references.push(ExtractedReference {
@@ -391,6 +394,7 @@ fn push_go_qualified_var_type(
         enclosing_symbol,
         assigned_to: Some(binding),
         receiver_expr: None,
+        receiver_chain: None,
         access_mode: None,
     });
     true

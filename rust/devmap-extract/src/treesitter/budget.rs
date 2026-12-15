@@ -1,8 +1,17 @@
 use super::*;
 
-/// One scope's destructured-call locals: local name to `(member, receiver)`,
-/// `None` when the name is bound there more than once.
-pub(super) type DestructuredCallMembers = HashMap<String, Option<(String, String)>>;
+/// A destructured JS/TS call member: property name, suffix-free receiver
+/// expression, and optional structured receiver chain ending in `MethodCall`.
+#[derive(Debug, Clone)]
+pub(super) struct DestructuredCallMember {
+    pub(super) member: String,
+    pub(super) receiver_expr: String,
+    pub(super) receiver_chain: Option<ReceiverChain>,
+}
+
+/// One scope's destructured-call locals: local name to its destructured call
+/// member, `None` when the name is bound there more than once.
+pub(super) type DestructuredCallMembers = HashMap<String, Option<DestructuredCallMember>>;
 
 thread_local! {
     pub(super) static SCOPE_LOCALS: RefCell<

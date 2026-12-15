@@ -791,6 +791,7 @@ impl WorkspaceIndexReader {
                         enclosing_symbol,
                         assigned_to: None,
                         receiver_expr: None,
+                        receiver_chain: None,
                         access_mode: None,
                     },
                 });

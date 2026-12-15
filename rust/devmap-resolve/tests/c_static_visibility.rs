@@ -226,6 +226,7 @@ fn reference_and_route_import_rungs_do_not_bind_cross_file_tu_private_static() {
         enclosing_symbol: Some("c/main.c::run".to_string()),
         assigned_to: None,
         receiver_expr: None,
+        receiver_chain: None,
         access_mode: None,
     });
 

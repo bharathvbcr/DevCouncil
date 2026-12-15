@@ -643,13 +643,28 @@ impl Resolver {
 
     /// A receiver the extractor wrote as a call's result, and the callee it
     /// names: `useNav()` for a member destructured out of
-    /// `const { goBack } = useNav()`. The call is not at the use site, so
-    /// [`Self::is_chained_factory_receiver`] cannot see it; the spelling says
-    /// it instead, and the extractor's receivers carry no `()` otherwise.
+    /// `const { goBack } = useNav()`. Retained for backwards compatibility with
+    /// pre-v127 extractions; v127+ payloads omit `()` and attach a structured
+    /// [`devmap_extract::model::ReceiverChain`] ending in `MethodCall`.
     pub(super) fn called_receiver(receiver: &str) -> Option<&str> {
         receiver
             .strip_suffix("()")
             .filter(|callee| !callee.is_empty() && !callee.contains('('))
+    }
+
+    /// Whether a structured receiver chain represents a value traversal whose
+    /// final hop is a function/method invocation (`useNav()`, `api.useNav()`).
+    pub(super) fn chain_ends_with_method_call(
+        chain: Option<&devmap_extract::model::ReceiverChain>,
+    ) -> bool {
+        use devmap_extract::model::{ReceiverChainKind, ReceiverChainStepKind};
+        chain.is_some_and(|chain| {
+            chain.kind == ReceiverChainKind::ValueChain
+                && chain
+                    .steps
+                    .last()
+                    .is_some_and(|step| step.kind == ReceiverChainStepKind::MethodCall)
+        })
     }
 
     /// Whether `ext` contains an inner call to `receiver` starting at the same

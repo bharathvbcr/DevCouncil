@@ -62,6 +62,7 @@ fn extract_function_call(
         enclosing_symbol: Some(caller_symbol.clone()),
         assigned_to: None,
         receiver_expr: None,
+        receiver_chain: None,
         access_mode: None,
     });
     calls.push(ExtractedCall {
@@ -126,6 +127,7 @@ fn extract_module_invocation(
             enclosing_symbol: Some(caller_symbol.clone()),
             assigned_to: None,
             receiver_expr: None,
+            receiver_chain: None,
             access_mode: None,
         });
         calls.push(ExtractedCall {

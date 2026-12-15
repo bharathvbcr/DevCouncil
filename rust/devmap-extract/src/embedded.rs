@@ -928,6 +928,7 @@ fn take_expression(
                         enclosing_symbol: Some(file_path.to_string()),
                         assigned_to: None,
                         receiver_expr: None,
+                        receiver_chain: None,
                         access_mode: None,
                     });
                     return;
@@ -945,6 +946,7 @@ fn take_expression(
                         enclosing_symbol: Some(file_path.to_string()),
                         assigned_to: None,
                         receiver_expr: None,
+                        receiver_chain: None,
                         access_mode: None,
                     });
                 }
@@ -964,6 +966,7 @@ fn take_expression(
                 enclosing_symbol: Some(file_path.to_string()),
                 assigned_to: None,
                 receiver_expr: None,
+                receiver_chain: None,
                 access_mode: None,
             });
             return;
@@ -982,6 +985,7 @@ fn take_expression(
             enclosing_symbol: Some(file_path.to_string()),
             assigned_to: None,
             receiver_expr: None,
+            receiver_chain: None,
             access_mode: None,
         });
         return;
@@ -1150,6 +1154,7 @@ fn directive_reference(node: Node, source: &str, file_path: &str) -> Option<Extr
         enclosing_symbol: Some(file_path.to_string()),
         assigned_to: None,
         receiver_expr: None,
+        receiver_chain: None,
         access_mode: None,
     })
 }
@@ -2125,6 +2130,7 @@ fn push_store_reads(
             enclosing_symbol: Some(enclosing),
             assigned_to: None,
             receiver_expr: None,
+            receiver_chain: None,
             access_mode: None,
         });
     }

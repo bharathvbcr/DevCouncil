@@ -264,6 +264,7 @@ fn attribute_invocation(
             enclosing_symbol: Some(qualified.to_string()),
             assigned_to: None,
             receiver_expr: None,
+            receiver_chain: None,
             access_mode: None,
         });
     }

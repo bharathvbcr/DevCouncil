@@ -460,6 +460,7 @@ fn cstyle_interface_protocol_dispatches_via_protocol_dispatch() {
         enclosing_symbol: Some("src/ProdGreeter.cpp::ProdGreeter".to_string()),
         assigned_to: None,
         receiver_expr: None,
+        receiver_chain: None,
         access_mode: None,
     });
 
@@ -474,6 +475,7 @@ fn cstyle_interface_protocol_dispatches_via_protocol_dispatch() {
         enclosing_symbol: Some("tests/FakeGreeterTest.cpp::FakeGreeter".to_string()),
         assigned_to: None,
         receiver_expr: None,
+        receiver_chain: None,
         access_mode: None,
     });
 

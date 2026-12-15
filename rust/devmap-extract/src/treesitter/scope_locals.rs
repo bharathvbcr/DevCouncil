@@ -495,7 +495,10 @@ pub(super) fn with_scope_locals<R>(
 /// binds it any other way — a parameter, a `let` or `var`, a default value, a
 /// rest element, a second destructuring — answers `None`: its value is then
 /// not only the member's.
-pub(super) fn js_destructured_call_member(node: Node, source: &str) -> Option<(String, String)> {
+pub(super) fn js_destructured_call_member(
+    node: Node,
+    source: &str,
+) -> Option<DestructuredCallMember> {
     let name = get_node_text(node, source);
     let mut scope = enclosing_scope_node(node);
     loop {
@@ -536,7 +539,7 @@ fn callable_binds_parameter(scope: Node, source: &str, name: &str) -> bool {
 fn with_destructured_call_members<R>(
     scope: Node,
     source: &str,
-    visit: impl FnOnce(&HashMap<String, Option<(String, String)>>) -> R,
+    visit: impl FnOnce(&DestructuredCallMembers) -> R,
 ) -> R {
     let id = scope.id();
     let known = DESTRUCTURED_CALL_MEMBERS.with(|cache| cache.borrow().contains_key(&id));
@@ -558,12 +561,9 @@ fn with_destructured_call_members<R>(
 
 /// Every name one scope's `const { … } = call(…)` declarators bind, outside
 /// nested callables: see [`js_destructured_call_member`].
-fn collect_destructured_call_members(
-    scope: Node,
-    source: &str,
-) -> HashMap<String, Option<(String, String)>> {
-    let mut members: HashMap<String, Option<(String, String)>> = HashMap::new();
-    let mut bind = |local: String, entry: Option<(String, String)>| {
+fn collect_destructured_call_members(scope: Node, source: &str) -> DestructuredCallMembers {
+    let mut members: DestructuredCallMembers = HashMap::new();
+    let mut bind = |local: String, entry: Option<DestructuredCallMember>| {
         if local.is_empty() {
             return;
         }
@@ -611,7 +611,13 @@ fn collect_destructured_call_members(
                             let local = get_node_text(property, source);
                             bind(
                                 local.clone(),
-                                receiver.clone().map(|receiver| (local, receiver)),
+                                receiver.clone().map(|(receiver_expr, receiver_chain)| {
+                                    DestructuredCallMember {
+                                        member: local,
+                                        receiver_expr,
+                                        receiver_chain,
+                                    }
+                                }),
                             );
                         }
                         "pair_pattern" => {
@@ -628,7 +634,11 @@ fn collect_destructured_call_members(
                             let entry = (key.kind() == "property_identifier")
                                 .then(|| receiver.clone())
                                 .flatten()
-                                .map(|receiver| (get_node_text(key, source), receiver));
+                                .map(|(receiver_expr, receiver_chain)| DestructuredCallMember {
+                                    member: get_node_text(key, source),
+                                    receiver_expr,
+                                    receiver_chain,
+                                });
                             bind(local, entry);
                         }
                         // `{ a = fallback }` and `{ ...rest }`: the value is not
@@ -653,12 +663,127 @@ fn collect_destructured_call_members(
     members
 }
 
-/// The receiver a `const { … } = f(…)` declarator destructures, spelled as a
-/// call's result (`useNav()`, `api.useNav()`) so the resolver's factory rungs
-/// read it as `f(…).member` rather than a property of the function: `None` for a `let`
-/// or `var`, a value that is not a direct call, or a module load, whose
-/// bindings are imports.
-fn js_destructured_call_receiver(declarator: Node, source: &str) -> Option<String> {
+/// Build typed [`ReceiverChainStep`] hops for a JS/TS expression rooted at an
+/// identifier, `this`, `super`, `new_expression`, or bare `call_expression`.
+fn js_receiver_chain_steps(
+    mut node: Node,
+    source: &str,
+    depth: usize,
+    steps: &mut Vec<ReceiverChainStep>,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    while matches!(
+        node.kind(),
+        "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+    ) {
+        let Some(inner) = node.named_child(0) else {
+            return false;
+        };
+        node = inner;
+    }
+    match node.kind() {
+        "identifier" | "this" | "super" => {
+            let name = get_node_text(node, source);
+            if name.is_empty() {
+                return false;
+            }
+            steps.push(ReceiverChainStep {
+                kind: ReceiverChainStepKind::Root,
+                name,
+            });
+            true
+        }
+        "member_expression" => {
+            let (Some(obj), Some(prop)) = (
+                node.child_by_field_name("object"),
+                node.child_by_field_name("property"),
+            ) else {
+                return false;
+            };
+            let prop_name = get_node_text(prop, source);
+            if prop_name.is_empty() || !js_receiver_chain_steps(obj, source, depth + 1, steps) {
+                return false;
+            }
+            steps.push(ReceiverChainStep {
+                kind: ReceiverChainStepKind::Field,
+                name: prop_name,
+            });
+            true
+        }
+        "call_expression" => {
+            let Some(func) = node.child_by_field_name("function") else {
+                return false;
+            };
+            match func.kind() {
+                "identifier" => {
+                    let name = get_node_text(func, source);
+                    if name.is_empty() {
+                        return false;
+                    }
+                    steps.push(ReceiverChainStep {
+                        kind: ReceiverChainStepKind::MethodCall,
+                        name,
+                    });
+                    true
+                }
+                "member_expression" => {
+                    let (Some(obj), Some(prop)) = (
+                        func.child_by_field_name("object"),
+                        func.child_by_field_name("property"),
+                    ) else {
+                        return false;
+                    };
+                    let prop_name = get_node_text(prop, source);
+                    if prop_name.is_empty()
+                        || !js_receiver_chain_steps(obj, source, depth + 1, steps)
+                    {
+                        return false;
+                    }
+                    steps.push(ReceiverChainStep {
+                        kind: ReceiverChainStepKind::MethodCall,
+                        name: prop_name,
+                    });
+                    true
+                }
+                _ => false,
+            }
+        }
+        "new_expression" => {
+            let Some(ctor) = node.child_by_field_name("constructor") else {
+                return false;
+            };
+            let Some((name, _)) = split_call_target(ctor, source) else {
+                return false;
+            };
+            if name.is_empty() {
+                return false;
+            }
+            steps.push(ReceiverChainStep {
+                kind: ReceiverChainStepKind::Constructor,
+                name,
+            });
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The receiver a `const { … } = f(…)` declarator destructures: a plain,
+/// suffix-free `receiver_expr` (`useNav`, `renderer.getConfig`) paired with a
+/// structured [`ReceiverChain::value_chain`] ending in
+/// [`ReceiverChainStepKind::MethodCall`] so the resolver's nominal and factory
+/// rungs read it as `f(…).member` rather than a property of the function.
+/// Returns `None` for a `let` or `var`, a value that is not a direct call, or
+/// a module load (`require`/`import`), whose bindings are imports.
+fn js_destructured_call_receiver(
+    declarator: Node,
+    source: &str,
+) -> Option<(String, Option<ReceiverChain>)> {
     if !js_declaration_is_const(declarator) {
         return None;
     }
@@ -681,9 +806,17 @@ fn js_destructured_call_receiver(declarator: Node, source: &str) -> Option<Strin
     {
         return None;
     }
-    Some(receiver_identity(value, source, 0))
-        .filter(|receiver| !receiver.is_empty() && !receiver.contains('('))
-        .map(|receiver| format!("{receiver}()"))
+    let receiver = receiver_identity(value, source, 0);
+    if receiver.is_empty() || receiver.contains('(') {
+        return None;
+    }
+    let mut steps = Vec::new();
+    let chain = (js_receiver_chain_steps(value, source, 0, &mut steps)
+        && steps
+            .last()
+            .is_some_and(|step| step.kind == ReceiverChainStepKind::MethodCall))
+    .then(|| ReceiverChain::value_chain(steps));
+    Some((receiver, chain))
 }
 
 /// Module fixtures with an explicit import from pytest. A bare decorator of

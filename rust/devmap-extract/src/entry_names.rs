@@ -225,6 +225,7 @@ pub(crate) fn collect(
                     enclosing_symbol: context.owner.as_deref().map(str::to_string),
                     assigned_to: context.binding.as_deref().map(str::to_string),
                     receiver_expr: None,
+                    receiver_chain: None,
                     access_mode: None,
                 });
             }

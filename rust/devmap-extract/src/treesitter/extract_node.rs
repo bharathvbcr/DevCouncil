@@ -885,14 +885,18 @@ pub(super) fn extract_node(
                             // `goBack()` after `const { goBack } = useNav()` is
                             // `useNav().goBack()`: the member of the call's
                             // result, which the receiver rungs bind.
-                            let (callee_name, receiver_expr) = match receiver_expr {
+                            let (callee_name, receiver_expr, receiver_chain) = match receiver_expr {
                                 None if f.kind() == "identifier" => {
                                     match js_destructured_call_member(f, source) {
-                                        Some((member, receiver)) => (member, Some(receiver)),
-                                        None => (callee_name, None),
+                                        Some(destructured) => (
+                                            destructured.member,
+                                            Some(destructured.receiver_expr),
+                                            destructured.receiver_chain,
+                                        ),
+                                        None => (callee_name, None, None),
                                     }
                                 }
-                                receiver_expr => (callee_name, receiver_expr),
+                                receiver_expr => (callee_name, receiver_expr, None),
                             };
                             calls.push(ExtractedCall {
                                 caller_symbol: enclosing_callable_qualified(
@@ -902,7 +906,7 @@ pub(super) fn extract_node(
                                 ),
                                 callee_name,
                                 receiver_expr,
-                                receiver_chain: None,
+                                receiver_chain,
                                 span,
                             });
                         }
@@ -977,6 +981,7 @@ pub(super) fn extract_node(
                                 assigned_to: Some(param.clone()),
                                 // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
                                 receiver_expr: None,
+                                receiver_chain: None,
                                 access_mode: None,
                             });
                         }
@@ -988,6 +993,7 @@ pub(super) fn extract_node(
                             assigned_to: Some(param),
                             // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
                             receiver_expr: None,
+                            receiver_chain: None,
                             access_mode: None,
                         });
                     }
@@ -1000,6 +1006,7 @@ pub(super) fn extract_node(
                                 enclosing_symbol: Some(qualified_name.clone()),
                                 assigned_to: None,
                                 receiver_expr: None,
+                                receiver_chain: None,
                                 access_mode: None,
                             });
                         }
@@ -1070,6 +1077,7 @@ pub(super) fn extract_node(
                         enclosing_symbol: caller.clone(),
                         assigned_to: None,
                         receiver_expr,
+                        receiver_chain: None,
                         access_mode: None,
                     });
                 }
@@ -1143,6 +1151,7 @@ pub(super) fn extract_node(
                                 enclosing_symbol: Some(qualified_name.clone()),
                                 assigned_to: None,
                                 receiver_expr: None,
+                                receiver_chain: None,
                                 access_mode: None,
                             });
                         }
@@ -1326,6 +1335,7 @@ pub(super) fn extract_node(
                             ),
                             assigned_to: binding,
                             receiver_expr: None,
+                            receiver_chain: None,
                             access_mode: None,
                         });
                     }
@@ -1429,6 +1439,7 @@ pub(super) fn extract_node(
                                 assigned_to: Some(param.clone()),
                                 // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
                                 receiver_expr: None,
+                                receiver_chain: None,
                                 access_mode: None,
                             });
                         }
@@ -1440,6 +1451,7 @@ pub(super) fn extract_node(
                             assigned_to: Some(param),
                             // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
                             receiver_expr: None,
+                            receiver_chain: None,
                             access_mode: None,
                         });
                     }
@@ -1476,6 +1488,7 @@ pub(super) fn extract_node(
                                 assigned_to: Some(recv_name.clone()),
                                 // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
                                 receiver_expr: None,
+                                receiver_chain: None,
                                 access_mode: None,
                             });
                         }
@@ -1891,6 +1904,7 @@ pub(super) fn extract_node(
                                 enclosing_symbol: scope.clone(),
                                 assigned_to: Some(param.clone()),
                                 receiver_expr: None,
+                                receiver_chain: None,
                                 access_mode: None,
                             });
                         }
@@ -1901,6 +1915,7 @@ pub(super) fn extract_node(
                             enclosing_symbol: scope,
                             assigned_to: Some(param),
                             receiver_expr: None,
+                            receiver_chain: None,
                             access_mode: None,
                         });
                     }

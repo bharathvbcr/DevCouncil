@@ -1092,7 +1092,17 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// constructor references and keeps `super.m()` / `Interface.super.m()` calls
 /// with a `super` receiver. A v125 Java row has none of those calls. (Its
 /// branch did not bump; the merge takes 126.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "126";
+///
+/// v127 adds `receiver_chain: Option<ReceiverChain>` to `ExtractedReference`
+/// and represents JS/TS destructured call receivers (`const { a } = f()`,
+/// `const { rowHeight } = renderer.getConfig()`) with suffix-free
+/// `receiver_expr` plus a structured `ReceiverChain::value_chain` ending in
+/// `ReceiverChainStepKind::MethodCall` on both `ExtractedCall` and
+/// `ExtractedReference`. A v126 JS/TS row carries `()`-suffixed
+/// `receiver_expr` strings with no `receiver_chain`, so reusing it would keep
+/// failing nominal typing and external import classification on destructured
+/// call results.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "127";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

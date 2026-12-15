@@ -1421,6 +1421,7 @@ impl Resolver {
                                     self.scope_declares_local(&ext.file_path, scope, first)
                                 });
                             let chained_call = called.is_some()
+                                || Self::chain_ends_with_method_call(call.receiver_chain.as_ref())
                                 || Self::is_chained_factory_receiver(ext, &call.span, recv);
                             let answer = if !shadowed {
                                 let use_at = call

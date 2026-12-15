@@ -62,6 +62,7 @@ fn make_ref(
         enclosing_symbol: Some(enclosing.to_string()),
         assigned_to: None,
         receiver_expr: receiver.map(str::to_string),
+        receiver_chain: None,
         access_mode,
     }
 }
@@ -92,7 +93,7 @@ fn schema_constants_remain_unchanged() {
     // store schema; the pins track the numbers this tree carries.
     assert_eq!(CURRENT_SCHEMA_VERSION, 41);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "126");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "127");
 }
 
 #[test]
@@ -191,6 +192,7 @@ fn hydrator_treats_pre_feature_and_ambiguous_matches_as_unrecorded_never_read() 
         enclosing_symbol: Some("src/worker.rs::update".to_string()),
         assigned_to: Some("a".to_string()),
         receiver_expr: None,
+        receiver_chain: None,
         access_mode: None,
     });
     ambiguous_ext.references.push(ExtractedReference {
@@ -200,6 +202,7 @@ fn hydrator_treats_pre_feature_and_ambiguous_matches_as_unrecorded_never_read() 
         enclosing_symbol: Some("src/worker.rs::update".to_string()),
         assigned_to: Some("b".to_string()),
         receiver_expr: None,
+        receiver_chain: None,
         access_mode: None,
     });
     assert_eq!(

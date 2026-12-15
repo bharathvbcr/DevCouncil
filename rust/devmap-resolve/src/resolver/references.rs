@@ -151,12 +151,27 @@ impl Resolver {
             }
             return None;
         }
-        let receiver_type = self.receiver_type_for(
-            &ext.file_path,
-            reference.enclosing_symbol.as_deref(),
-            receiver,
-            binding,
-        );
+        let receiver_chain = reference.receiver_chain.as_ref();
+        let is_type_qualifier_chain = receiver_chain.is_some_and(|chain| {
+            chain.kind == devmap_extract::model::ReceiverChainKind::TypeQualifier
+        });
+        let receiver_type = if is_type_qualifier_chain {
+            None
+        } else if let Some(chain) = receiver_chain {
+            self.resolve_structured_receiver_chain(
+                &ext.file_path,
+                reference.enclosing_symbol.as_deref(),
+                chain,
+                binding,
+            )
+        } else {
+            self.receiver_type_for(
+                &ext.file_path,
+                reference.enclosing_symbol.as_deref(),
+                receiver,
+                binding,
+            )
+        };
         // Python: a field/attribute read (`Engine(1).size`) or method value on
         // a class written at the reference, or of a typed receiver, through the
         // file's own class identity and the declared C3 bases — querying
@@ -530,6 +545,7 @@ impl Resolver {
                     .as_deref()
                     .is_some_and(|scope| self.scope_declares_local(&ext.file_path, scope, first));
             let chained_call = called.is_some()
+                || Self::chain_ends_with_method_call(reference.receiver_chain.as_ref())
                 || Self::is_chained_factory_receiver(ext, &reference.span, receiver);
             let answer = if !shadowed {
                 let use_at = reference

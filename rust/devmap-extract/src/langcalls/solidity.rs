@@ -78,6 +78,7 @@ pub fn extract_solidity_call(
         assigned_to: None,
         // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
         receiver_expr: None,
+        receiver_chain: None,
         access_mode: None,
     });
     calls.push(ExtractedCall {

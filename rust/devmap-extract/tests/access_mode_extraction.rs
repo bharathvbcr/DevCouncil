@@ -34,7 +34,7 @@ struct ExtractionV30Reader {
 /// v125 #425, v126 #424).
 #[test]
 fn extraction_schema_version_is_not_moved_by_access_mode() {
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "126");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "127");
 }
 
 #[test]
@@ -51,6 +51,7 @@ fn v30_reader_deserializes_payload_with_access_mode_without_error() {
             enclosing_symbol: Some("src/state.rs::Counter.inc".to_string()),
             assigned_to: None,
             receiver_expr: Some("self".to_string()),
+            receiver_chain: None,
             access_mode: Some(AccessMode::ReadWrite),
         },
         ExtractedReference {
@@ -63,6 +64,7 @@ fn v30_reader_deserializes_payload_with_access_mode_without_error() {
             enclosing_symbol: Some("src/state.rs::Counter.inc".to_string()),
             assigned_to: None,
             receiver_expr: Some("self".to_string()),
+            receiver_chain: None,
             access_mode: None,
         },
     ];

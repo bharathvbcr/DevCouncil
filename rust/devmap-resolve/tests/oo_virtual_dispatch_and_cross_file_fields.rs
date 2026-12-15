@@ -410,6 +410,7 @@ fn cross_file_field_typing_for_cpp_php_java_and_csharp() {
             enclosing_symbol: Some("lib/holder.rb::Holder".to_string()),
             assigned_to: Some("engine".to_string()),
             receiver_expr: None,
+            receiver_chain: None,
             access_mode: None,
         });
     let mut rb_resolver = Resolver::new();

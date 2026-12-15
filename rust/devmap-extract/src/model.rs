@@ -1518,6 +1518,11 @@ pub struct ExtractedReference {
     /// import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receiver_expr: Option<String>,
+    /// Structured receiver chain matching `ExtractedCall::receiver_chain`, used
+    /// when a member or destructured value originates from a typed receiver
+    /// chain (such as a JS/TS destructured call result).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_chain: Option<ReceiverChain>,
     /// Optional read/write access semantics for value-position references.
     /// Omitted when `None` so pre-feature payloads and older v30 readers remain
     /// fully compatible without bumping `EXTRACTION_SCHEMA_VERSION`.
@@ -4251,6 +4256,7 @@ mod go_interface_exemption_tests {
             enclosing_symbol: None,
             assigned_to: None,
             receiver_expr: None,
+            receiver_chain: None,
             access_mode: None,
         };
 

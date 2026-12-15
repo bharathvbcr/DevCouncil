@@ -46,6 +46,7 @@ pub fn extract_protobuf_call(
             enclosing_symbol: caller_symbol.clone(),
             assigned_to: None,
             receiver_expr: None,
+            receiver_chain: None,
             access_mode: None,
         });
         calls.push(ExtractedCall {
