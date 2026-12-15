@@ -53,9 +53,9 @@ test("committed DevCouncil docs match live code registries deterministically", (
   const reg = loadRegistry(REPO_ROOT);
   assert.equal(reg.goSubcommands.length, 29);
   assert.equal(reg.goToolSpecs.length, 9);
-  assert.equal(reg.devmapCommands.length, 62);
-  assert.equal(reg.devmapMcpTools.length, 32);
-  assert.equal(reg.schemas.storeSchema, 39);
+  assert.equal(reg.devmapCommands.length, 63);
+  assert.equal(reg.devmapMcpTools.length, 34);
+  assert.equal(reg.schemas.storeSchema, 42);
 
   const cliRef = first.results.find((r) => r.relPath === "docs/cli-reference.md").updated;
   assert.match(cliRef, /`devcouncil pr-gate`/);
@@ -67,8 +67,8 @@ test("committed DevCouncil docs match live code registries deterministically", (
   assert.match(cliRef, /`devmap breaking-check`/);
 
   const devmapReadme = first.results.find((r) => r.relPath === "docs/devmap/README.md").updated;
-  assert.match(devmapReadme, /Schema 39:/);
-  assert.match(devmapReadme, /32-Tool Repository-Aware Stdio MCP/);
+  assert.match(devmapReadme, /Schema 42:/);
+  assert.match(devmapReadme, /34-Tool Repository-Aware Stdio MCP/);
 });
 
 test("adding a dummy tool to TOOLS surfaces in generator diff", () => {
@@ -79,7 +79,7 @@ test("adding a dummy tool to TOOLS surfaces in generator diff", () => {
     const mcpSrc = fs.readFileSync(mcpPath, "utf8");
     const mutated = mcpSrc.replace(
       '    ToolDef {\n        name: "devmap_workspace_dead",',
-      '    ToolDef {\n        name: "devmap_dummy_probe",\n        ipc_cmd: "dummy_probe",\n        category: ToolCategory::Workspace,\n        blurb: "dummy",\n    },\n    ToolDef {\n        name: "devmap_workspace_dead",',
+      '    ToolDef {\n        name: "devmap_dummy_probe",\n        cmd: "dummy_probe",\n        category: ToolCategory::Workspace,\n        blurb: "dummy",\n        narrowing_params: &["limit"],\n        budget_note: None,\n    },\n    ToolDef {\n        name: "devmap_workspace_dead",',
     );
     assert.notEqual(mutated, mcpSrc, "expected TOOLS anchor to match");
     fs.writeFileSync(mcpPath, mutated, "utf8");
