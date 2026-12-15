@@ -77,35 +77,37 @@ type MCPResult struct {
 	RigorSkippedReason    string   `json:"rigor_skipped_reason,omitempty"`
 	// DegradedReasons names the checks that could not run or failed without
 	// blocking when Status is "degraded". Degraded is never passed.
-	DegradedReasons  []string     `json:"degraded_reasons,omitempty"`
-	BlockingGaps     []Gap        `json:"blocking_gaps"`
-	NextActions      []NextAction `json:"next_actions"`
-	AdvisoryActions  []NextAction `json:"advisory_actions"`
-	AllowedNextTools []string     `json:"allowed_next_tools"`
+	DegradedReasons  []string          `json:"degraded_reasons,omitempty"`
+	Structural       *StructuralReport `json:"structural,omitempty"`
+	BlockingGaps     []Gap             `json:"blocking_gaps"`
+	NextActions      []NextAction      `json:"next_actions"`
+	AdvisoryActions  []NextAction      `json:"advisory_actions"`
+	AllowedNextTools []string          `json:"allowed_next_tools"`
 }
 
 // TaskCLIResult is one task entry inside the CLI verify --json envelope.
 type TaskCLIResult struct {
-	TaskID                string       `json:"task_id"`
-	Status                string       `json:"status"`
-	GateMode              string       `json:"gate_mode"`
-	GateModeOrigin        string       `json:"gate_mode_origin,omitempty"`
-	GateModeError         string       `json:"gate_mode_error,omitempty"`
-	Difficulty            string       `json:"difficulty"`
-	DiffEmpty             bool         `json:"diff_empty"`
-	CoverageMeasured      bool         `json:"coverage_measured"`
-	CoverageSkippedReason string       `json:"coverage_skipped_reason,omitempty"`
-	CompilerActive        bool         `json:"compiler_active"`
-	VerificationMode      string       `json:"verification_mode"`
-	VerificationSkipped   bool         `json:"verification_skipped"`
-	RigorApplied          []string     `json:"rigor_applied"`
-	RigorSkippedReason    string       `json:"rigor_skipped_reason,omitempty"`
-	DegradedReasons       []string     `json:"degraded_reasons,omitempty"`
-	GapCount              int          `json:"gap_count"`
-	BlockingGapCount      int          `json:"blocking_gap_count"`
-	Gaps                  []Gap        `json:"gaps"`
-	NextActions           []NextAction `json:"next_actions"`
-	AdvisoryActions       []NextAction `json:"advisory_actions"`
+	TaskID                string            `json:"task_id"`
+	Status                string            `json:"status"`
+	GateMode              string            `json:"gate_mode"`
+	GateModeOrigin        string            `json:"gate_mode_origin,omitempty"`
+	GateModeError         string            `json:"gate_mode_error,omitempty"`
+	Difficulty            string            `json:"difficulty"`
+	DiffEmpty             bool              `json:"diff_empty"`
+	CoverageMeasured      bool              `json:"coverage_measured"`
+	CoverageSkippedReason string            `json:"coverage_skipped_reason,omitempty"`
+	CompilerActive        bool              `json:"compiler_active"`
+	VerificationMode      string            `json:"verification_mode"`
+	VerificationSkipped   bool              `json:"verification_skipped"`
+	RigorApplied          []string          `json:"rigor_applied"`
+	RigorSkippedReason    string            `json:"rigor_skipped_reason,omitempty"`
+	DegradedReasons       []string          `json:"degraded_reasons,omitempty"`
+	Structural            *StructuralReport `json:"structural,omitempty"`
+	GapCount              int               `json:"gap_count"`
+	BlockingGapCount      int               `json:"blocking_gap_count"`
+	Gaps                  []Gap             `json:"gaps"`
+	NextActions           []NextAction      `json:"next_actions"`
+	AdvisoryActions       []NextAction      `json:"advisory_actions"`
 	// NotRun is set only on an entry with status "not_run": a task a
 	// multi-task run reached after judging others, which it could not judge.
 	NotRun *NotRun `json:"not_run,omitempty"`
@@ -314,15 +316,19 @@ type Input struct {
 	// StrengthDerived (failing closed into DegradedReasons on incomplete walks).
 	DevMapCone *DevMapConeEvidence
 
-	// DevMap is an optional DevMap client used by Run to execute one
-	// diff-scoped `devmap diagnostics` query when DevMapDiagnostics is nil.
-	DevMap *devmap.Client
 	// DevMapDiagnostics carries a pre-fetched diagnostics envelope (or test
 	// fixture) evaluated by EvaluateStructuralDiagnostics.
 	DevMapDiagnostics *devmap.Diagnostics
 	// DevMapDiagnosticsErr records an error fetching DevMapDiagnostics so Run
 	// fails closed into DegradedReasons instead of treating absence as clean.
 	DevMapDiagnosticsErr error
+	// DevMap is an optional DevMap client used to run multi-query structural
+	// diagnostics (dead symbols, clusters, unwired files, clones, graph_intel)
+	// scoped to changed or planned files. Nil skips the structural pass.
+	DevMap StructuralClient
+	// StructuralAdvisory forces structural diagnostic gaps to non-blocking
+	// advisory findings even under enforce mode.
+	StructuralAdvisory bool
 
 	// RunCommand executes one verification command. Nil means commands are
 	// skipped with reason "command runner unavailable".

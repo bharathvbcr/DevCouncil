@@ -24,10 +24,8 @@ const (
 	// source, the call edges between the hits and the tests that reach them.
 	// It walks no fixed depth, so Depth must be zero for it.
 	QueryAskEvidence QueryKind = "ask_evidence"
-	// QueryDiagnostics returns the unified, diff-scoped structural diagnostics
-	// envelope (`devmap diagnostics`) over a single index generation. It takes
-	// no traversal depth, so Depth must be zero for it.
-	QueryDiagnostics QueryKind = "diagnostics"
+	// QuerySlicePR is the host-contract capability name for `devmap slice-pr`.
+	QuerySlicePR QueryKind = "slice_pr"
 
 	// Extended DevMap query kinds routed through Client.Advanced and the warm
 	// MCP session (with bounded CLI fallback).
@@ -44,6 +42,11 @@ const (
 	maxPreviewContentBytes = 512 << 10
 	maxCypherLimit         = 500
 	maxDocDriftTargets     = 64
+
+	// QueryDiagnostics returns the unified, diff-scoped structural diagnostics
+	// envelope (`devmap diagnostics`) over a single index generation. It takes
+	// no traversal depth, so Depth must be zero for it.
+	QueryDiagnostics QueryKind = "diagnostics"
 )
 
 // AdvancedQuery is the bounded, typed subset of devmap's graph API exposed to
@@ -110,8 +113,9 @@ type AdvancedResult struct {
 func ValidateAdvancedQuery(q AdvancedQuery) error {
 	switch {
 	case q.Kind == QueryAskEvidence || q.Kind == QueryDiagnostics:
-		// ask_evidence and diagnostics do not walk a caller-specified depth;
-		// accepting a non-zero depth the producer ignores would mislead callers.
+		// ask ranks by PageRank over the whole graph; it takes no depth, and
+		// a depth the producer would ignore is a bound the caller believes in
+		// and nothing enforces.
 		if q.Depth != 0 {
 			return fmt.Errorf("%s takes no depth, got %d", q.Kind, q.Depth)
 		}
@@ -193,15 +197,6 @@ func ValidateAdvancedQuery(q AdvancedQuery) error {
 				return fmt.Errorf("affected targets must be 1..4096 bytes each")
 			}
 		}
-	case QueryDiagnostics:
-		if len(q.Targets) > 256 {
-			return fmt.Errorf("diagnostics accepts at most 256 path targets, got %d", len(q.Targets))
-		}
-		for _, target := range q.Targets {
-			if target == "" || len(target) > 4096 {
-				return fmt.Errorf("diagnostics targets must be 1..4096 bytes each")
-			}
-		}
 	case QueryBlast:
 		since, at := strings.TrimSpace(q.Since), strings.TrimSpace(q.At)
 		if since == "" && at == "" {
@@ -258,6 +253,15 @@ func ValidateAdvancedQuery(q AdvancedQuery) error {
 		}
 		if q.Content == "" {
 			return fmt.Errorf("preview requires content")
+		}
+	case QueryDiagnostics:
+		if len(q.Targets) > 256 {
+			return fmt.Errorf("diagnostics accepts at most 256 path targets, got %d", len(q.Targets))
+		}
+		for _, target := range q.Targets {
+			if target == "" || len(target) > 4096 {
+				return fmt.Errorf("diagnostics targets must be 1..4096 bytes each")
+			}
 		}
 	default:
 		return fmt.Errorf("unsupported advanced query %q", q.Kind)
@@ -484,6 +488,12 @@ func validateAdvancedEnvelope(kind QueryKind, data json.RawMessage) error {
 		if err := validateCountedEnvelope(kind, "blast_radius.layers", blast["layers"]); err != nil {
 			return err
 		}
+	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
+		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview:
+		// Extended kinds return structured JSON objects whose per-kind shapes
+		// vary (e.g. routes, findings, rows, symbols, found). Top-level object
+		// decoding above already verified a valid JSON object.
+		return nil
 	case QueryDiagnostics:
 		if err := validateCountedEnvelope(kind, "dead", top["dead"]); err != nil {
 			return err
@@ -496,12 +506,6 @@ func validateAdvancedEnvelope(kind QueryKind, data json.RawMessage) error {
 			return fmt.Errorf("devmap diagnostics clones is malformed: %w", err)
 		}
 		return validateCountedEnvelope(kind, "clones.groups", clones["groups"])
-	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
-		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview:
-		// Extended kinds return structured JSON objects whose per-kind shapes
-		// vary (e.g. routes, findings, rows, symbols, found). Top-level object
-		// decoding above already verified a valid JSON object.
-		return nil
 	default:
 		return fmt.Errorf("unsupported advanced query %q", kind)
 	}

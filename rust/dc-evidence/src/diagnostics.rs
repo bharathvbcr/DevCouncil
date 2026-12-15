@@ -407,7 +407,9 @@ mod tests {
                 fact: FACT_UNWIRED_FILE_COUNT.into(),
                 required: true,
                 predicate: Predicate::Equals { value: json!(0) },
+                subsystem_ids: vec![],
             }],
+            subsystem_ids: vec![],
         };
         let contract_bytes = serde_json::to_vec(&contract).unwrap();
         let contract_sha = sha256(&contract_bytes);
@@ -463,6 +465,7 @@ mod tests {
                 human_actions: vec![],
                 recoveries: vec![],
                 locator_hits: vec![],
+                subsystem_ids: vec![],
             })
             .unwrap()
         };
