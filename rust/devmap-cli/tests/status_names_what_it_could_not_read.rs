@@ -81,11 +81,7 @@ fn plant_escaping_source(root: &Path, link_name: &str) -> PathBuf {
 fn write_a_corpus_with_two_holes(root: &Path) -> PathBuf {
     std::fs::write(root.join("lib.py"), "def helper():\n    return 42\n").unwrap();
     let outside = plant_escaping_source(root, "app.py");
-    std::fs::write(
-        root.join("svc.proto"),
-        "syntax = \"proto3\";\nmessage Ping { string id = 1; }\n",
-    )
-    .unwrap();
+    std::fs::write(root.join("svc.vb"), "Class Ping\nEnd Class\n").unwrap();
     outside
 }
 
@@ -133,8 +129,8 @@ fn status_names_the_refused_and_the_unparsed_paths() {
     let recovered = &gaps["pattern_recovered"];
     assert_eq!(recovered["total"], 1, "{status}");
     assert_eq!(
-        recovered["paths"][0]["path"], "svc.proto",
-        "a `.proto` has no linked grammar here, so its declarations are \
+        recovered["paths"][0]["path"], "svc.vb",
+        "a `.vb` has no linked grammar here, so its declarations are \
          recovered by pattern and it contributes no calls: {status}"
     );
 

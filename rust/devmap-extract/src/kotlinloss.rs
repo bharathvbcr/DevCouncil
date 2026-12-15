@@ -576,6 +576,7 @@ struct Staged {
     kotlin_call_type_args: Vec<crate::model::KotlinCallTypeArg>,
     jvm_decls: Vec<JvmDeclFact>,
     local_extents: Vec<LocalExtent>,
+    clone_blocks: Vec<crate::model::ExtractedCloneBlock>,
     diagnostics: Vec<String>,
 }
 
@@ -620,6 +621,7 @@ impl Staged {
             kotlin_call_type_args: Vec::new(),
             jvm_decls: Vec::new(),
             local_extents: Vec::new(),
+            clone_blocks: Vec::new(),
             diagnostics: inner.diagnostics,
         };
         for mut symbol in inner.symbols {
@@ -680,6 +682,10 @@ impl Staged {
             extent.extent = shift_range(&extent.extent)?;
             staged.local_extents.push(extent);
         }
+        for mut block in inner.clone_blocks {
+            block.span = shift_span(&block.span)?;
+            staged.clone_blocks.push(block);
+        }
         // Field by field, so a refusal names what leaked.
         fn leak<T: serde::Serialize>(label: &str, items: &[T]) -> Result<(), String> {
             for item in items {
@@ -706,6 +712,7 @@ impl Staged {
         leak("kotlin call type args", &staged.kotlin_call_type_args)?;
         leak("jvm decls", &staged.jvm_decls)?;
         leak("local extents", &staged.local_extents)?;
+        leak("clone blocks", &staged.clone_blocks)?;
         Ok(staged)
     }
 
@@ -720,8 +727,8 @@ impl Staged {
     /// considered:
     ///
     /// * `symbols`, `calls`, `references`, `local_bindings`, `scope_receivers`,
-    ///   `jvm_decls` and `local_extents` have spans or start bytes and are
-    ///   replaced by span;
+    ///   `jvm_decls`, `local_extents` and `clone_blocks` have spans or start
+    ///   bytes and are replaced by span;
     /// * `wiring` and `scope_locals` are keyed by names, never emitted inside a
     ///   region, and contributed by the re-parse for a recovered one;
     /// * `exports` is derived from `symbols`;
@@ -760,6 +767,7 @@ impl Staged {
         extraction
             .local_extents
             .retain(|extent| extent.extent.start_byte < start || extent.extent.end_byte > end);
+        extraction.clone_blocks.retain(|block| !inside(&block.span));
         extraction.symbols.extend(self.symbols);
         extraction.calls.extend(self.calls);
         extraction.references.extend(self.references);
@@ -776,6 +784,7 @@ impl Staged {
             .extend(self.kotlin_call_type_args);
         extraction.jvm_decls.extend(self.jvm_decls);
         extraction.local_extents.extend(self.local_extents);
+        extraction.clone_blocks.extend(self.clone_blocks);
         extraction.diagnostics.extend(self.diagnostics);
     }
 }

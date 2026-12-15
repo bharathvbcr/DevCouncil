@@ -222,7 +222,10 @@ impl KindTable {
             ) {
                 f |= flag::INVOCATION;
             }
-            if kind == "enum_entry" {
+            if matches!(
+                kind,
+                "enum_entry" | "message_name" | "enum_name" | "service_name" | "rpc_name"
+            ) {
                 f |= flag::ENUM_ENTRY;
             }
             if matches!(kind, "variable_declaration" | "parameter") {
@@ -294,7 +297,15 @@ impl KindTable {
         let has_cpp_using_climb =
             matches!(lang, "cpp" | "cuda" | "objc") && (has_using || has_ns_alias);
 
-        let has_enum_entry = ts_lang.id_for_node_kind("enum_entry", true) != 0;
+        let has_enum_entry = [
+            "enum_entry",
+            "message_name",
+            "enum_name",
+            "service_name",
+            "rpc_name",
+        ]
+        .iter()
+        .any(|k| ts_lang.id_for_node_kind(k, true) != 0);
         let has_var_decl_or_param = ts_lang.id_for_node_kind("variable_declaration", true) != 0
             || ts_lang.id_for_node_kind("parameter", true) != 0;
         let has_constructor_signature =
@@ -470,6 +481,8 @@ pub(crate) fn kind_table_for(lang: &str) -> Option<&'static KindTable> {
         "nix" => cached_table!("nix"),
         "shell" => cached_table!("shell"),
         "sql" => cached_table!("sql"),
+        "protobuf" => cached_table!("protobuf"),
+        "powershell" => cached_table!("powershell"),
         _ => return None,
     })
 }

@@ -118,6 +118,11 @@ fn maybe_push_name_reference_inner(
         || defining
         || is_inside_import_or_export(node)
         || is_call_callee(node)
+        || (lang == "protobuf"
+            && bounded_parent(node).is_some_and(|parent| {
+                parent.kind() == "message_or_enum_type"
+                    && bounded_parent(parent).is_some_and(|grand| grand.kind() == "rpc")
+            }))
         || rust_macro_member_name(node, lang)
         // Last: a declaration's own name is refused above and never pays for
         // the extra ancestor walk.
@@ -182,6 +187,7 @@ fn maybe_push_name_reference_inner(
                 ),
                 assigned_to: None,
                 receiver_expr: Some(receiver),
+                access_mode: Some(AccessMode::Read),
             });
             return;
         }
@@ -224,7 +230,102 @@ fn maybe_push_name_reference_inner(
         // The object half of a member access, so the resolver can tell
         // `cfg.enabled` from a bare local named `enabled`.
         receiver_expr,
+        access_mode: classify_access_mode(node, ref_kind),
     });
+}
+
+/// Classify whether a value-position `ReferenceKind::Name` occurrence is a
+/// read, a write, or a read-write access. Non-value references (types,
+/// heritage, qualifiers) return `None` (unrecorded).
+pub(super) fn classify_access_mode(node: Node, kind: ReferenceKind) -> Option<AccessMode> {
+    if kind != ReferenceKind::Name {
+        return None;
+    }
+    let mut expr = lift_member_access_expr(node);
+    for _ in 0..8 {
+        let Some(parent) = bounded_parent(expr) else {
+            break;
+        };
+        if parent.kind() == "parenthesized_expression" {
+            expr = parent;
+            continue;
+        }
+        if matches!(
+            parent.kind(),
+            "augmented_assignment" | "augmented_assignment_expression" | "compound_assignment_expr"
+        ) && field_contains(parent, "left", expr)
+        {
+            return Some(AccessMode::ReadWrite);
+        }
+        if matches!(
+            parent.kind(),
+            "update_expression" | "inc_statement" | "dec_statement"
+        ) {
+            return Some(AccessMode::ReadWrite);
+        }
+        if matches!(
+            parent.kind(),
+            "assignment" | "assignment_expression" | "assignment_statement"
+        ) && field_contains(parent, "left", expr)
+        {
+            return Some(AccessMode::Write);
+        }
+        // Go `a.x, b.y = 1, 2` wraps the LHS targets in an `expression_list`
+        // under `assignment_statement`'s `left` field.
+        if parent.kind() == "expression_list" {
+            expr = parent;
+            continue;
+        }
+        break;
+    }
+    Some(AccessMode::Read)
+}
+
+/// When `node` is the member identifier of a member-access expression
+/// (`self.count`, `obj.prop`, `cfg.enabled`), return that enclosing
+/// member-access node so assignment-LHS checks apply to the field access itself
+/// rather than an intermediate receiver (`a` in `a.b = 1` stays a read).
+fn lift_member_access_expr(node: Node) -> Node {
+    let Some(parent) = bounded_parent(node) else {
+        return node;
+    };
+    if parent.kind() == "navigation_suffix"
+        && parent
+            .child_by_field_name("suffix")
+            .is_some_and(|suffix| suffix.id() == node.id())
+    {
+        if let Some(nav) =
+            bounded_parent(parent).filter(|nav| nav.kind() == "navigation_expression")
+        {
+            return nav;
+        }
+    }
+    if parent.kind() == "navigation_expression" {
+        let count = parent.named_child_count();
+        if count >= 2
+            && parent
+                .named_child(u32::try_from(count - 1).unwrap_or(u32::MAX))
+                .is_some_and(|member| member.id() == node.id())
+        {
+            return parent;
+        }
+    }
+    let member_field = match parent.kind() {
+        "attribute" => Some("attribute"),
+        "member_expression" => Some("property"),
+        "selector_expression" | "field_expression" => Some("field"),
+        "scoped_identifier" => Some("name"),
+        _ => None,
+    };
+    if let Some(field) = member_field {
+        if parent
+            .child_by_field_name(field)
+            .is_some_and(|member| member.id() == node.id())
+        {
+            return parent;
+        }
+    }
+    node
 }
 
 /// `var t store.Tagged`: the type a Go `var` declaration writes with a package
@@ -281,6 +382,7 @@ fn push_go_qualified_var_type(
         enclosing_symbol: enclosing_symbol.clone(),
         assigned_to: Some(binding.clone()),
         receiver_expr: None,
+        access_mode: None,
     });
     references.push(ExtractedReference {
         name,
@@ -289,6 +391,7 @@ fn push_go_qualified_var_type(
         enclosing_symbol,
         assigned_to: Some(binding),
         receiver_expr: None,
+        access_mode: None,
     });
     true
 }
@@ -932,7 +1035,15 @@ fn is_defining_name_fallback(node: Node) -> bool {
     }) {
         return false;
     }
-    if c_declarator_declaration(node).is_some() || is_objc_declaring_identifier(node) {
+    if c_declarator_declaration(node).is_some()
+        || is_objc_declaring_identifier(node)
+        || bounded_parent(node).is_some_and(|parent| {
+            matches!(
+                parent.kind(),
+                "message_name" | "enum_name" | "service_name" | "rpc_name"
+            )
+        })
+    {
         return true;
     }
     // `struct render_state *state` names the type in the same `name` field that
