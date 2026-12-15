@@ -1,3 +1,5 @@
+. ./helper.ps1
+
 function Get-Widget {
     param([string]$Name)
     return $Name
