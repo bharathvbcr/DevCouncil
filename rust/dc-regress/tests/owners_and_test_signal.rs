@@ -8,9 +8,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+#[cfg(unix)]
+use dc_regress::blast::OWNER_PATH_CHUNK_SIZE;
 use dc_regress::blast::{
     blast_change_with_program, owners_for_paths_with_program, TestSignal, OWNER_COMMIT_CAP,
-    OWNER_PATH_CHUNK_SIZE,
 };
 use dc_regress::change::{ChangeSet, ChangeStatus, ChangedRange, FileChange};
 use dc_regress::{
