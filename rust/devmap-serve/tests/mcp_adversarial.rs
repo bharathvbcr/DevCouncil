@@ -364,7 +364,8 @@ async fn every_published_default_is_the_default_that_is_applied() {
             | "devmap_clones"
             | "devmap_bloat"
             | "devmap_intel"
-            | "devmap_architecture" => json!({}),
+            | "devmap_architecture"
+            | "devmap_arch_check" => json!({}),
             "devmap_diagnostics" => json!({"check": "dead_symbols"}),
             "devmap_search" => json!({"query": "helper"}),
             "devmap_dependencies" | "devmap_impact" => json!({"target": "core.py"}),
