@@ -21,12 +21,13 @@ const (
 	DegradedDiagnosticsGraphIntelIncomplete   = "diagnostics_graph_intel_incomplete"
 )
 
-// StructuralEvalResult holds the canonical gaps and fail-closed degraded
-// signals produced from one DevMap diagnostics envelope.
+// StructuralEvalResult holds the canonical gaps, fail-closed degraded
+// signals, and summary report produced from one DevMap diagnostics envelope.
 type StructuralEvalResult struct {
 	Gaps            []Gap
 	Degraded        []RangeDegraded
 	DegradedReasons []string
+	Report          StructuralReport
 }
 
 // EvaluateStructuralDiagnostics converts a DevMap diagnostics envelope into
@@ -57,17 +58,24 @@ func EvaluateStructuralDiagnostics(
 	}
 	enforce := mode == "enforce"
 
-	var out StructuralEvalResult
+	scopeSet := normalizeScopePaths(scopePaths)
+	out := StructuralEvalResult{
+		Report: StructuralReport{
+			ScopedFiles: len(scopeSet),
+		},
+	}
 	addDegraded := func(code, detail string) {
 		out.Degraded = append(out.Degraded, RangeDegraded{
 			Code:   code,
 			Detail: detail,
 		})
+		reason := code
 		if detail != "" {
-			out.DegradedReasons = append(out.DegradedReasons, code+": "+detail)
-		} else {
-			out.DegradedReasons = append(out.DegradedReasons, code)
+			reason = code + ": " + detail
 		}
+		out.DegradedReasons = append(out.DegradedReasons, reason)
+		out.Report.Degraded = true
+		out.Report.DegradedReasons = append(out.Report.DegradedReasons, reason)
 	}
 
 	if diagErr != nil {
@@ -82,7 +90,12 @@ func EvaluateStructuralDiagnostics(
 		return out
 	}
 
-	scopeSet := normalizeScopePaths(scopePaths)
+	out.Report.Available = true
+	if diag.GenerationID != nil {
+		out.Report.GenerationID = *diag.GenerationID
+	}
+	out.Report.Excluded = diag.Dead.Excluded
+
 	inScope := func(p string) bool {
 		if len(scopeSet) == 0 {
 			return true
@@ -159,6 +172,7 @@ func EvaluateStructuralDiagnostics(
 		if !inScope(p) {
 			continue
 		}
+		out.Report.UnwiredFiles++
 		out.Gaps = append(out.Gaps, Gap{
 			ID:             StableGapID(taskID, "UNWIRED-"+p),
 			Severity:       "high",
@@ -177,6 +191,7 @@ func EvaluateStructuralDiagnostics(
 		if sym.IsExempt || !inScope(sym.FilePath) {
 			continue
 		}
+		out.Report.DeadSymbols++
 		confident := sym.Confidence > 0.4
 		severity := "medium"
 		if confident {
@@ -225,6 +240,7 @@ func EvaluateStructuralDiagnostics(
 		if matchedFile == "" {
 			continue
 		}
+		out.Report.StrandedClusters++
 		confident := cluster.Confidence > 0.4
 		severity := "medium"
 		if confident {
@@ -263,6 +279,7 @@ func EvaluateStructuralDiagnostics(
 		if matchedFile == "" {
 			continue
 		}
+		out.Report.DuplicateGroups++
 		evidence := []string{
 			matchedFile,
 			fmt.Sprintf("clone_kind:%s", strings.ToLower(group.Kind)),
@@ -294,6 +311,7 @@ func EvaluateStructuralDiagnostics(
 		if matchedFile == "" {
 			continue
 		}
+		out.Report.StructuralBloat++
 		out.Gaps = append(out.Gaps, Gap{
 			ID:             StableGapID(taskID, "BLOAT-CYCLE-"+matchedFile+"-"+strings.Join(cycle.Nodes, ",")),
 			Severity:       "medium",
@@ -310,6 +328,7 @@ func EvaluateStructuralDiagnostics(
 		if !inScope(node.Path) {
 			continue
 		}
+		out.Report.StructuralBloat++
 		out.Gaps = append(out.Gaps, Gap{
 			ID:             StableGapID(taskID, "BLOAT-GOD-"+node.ID),
 			Severity:       "low",
@@ -326,6 +345,7 @@ func EvaluateStructuralDiagnostics(
 		if !inScope(spot.Path) {
 			continue
 		}
+		out.Report.StructuralBloat++
 		out.Gaps = append(out.Gaps, Gap{
 			ID:             StableGapID(taskID, "BLOAT-HOTSPOT-"+spot.Path),
 			Severity:       "low",
