@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "repository": "DevCouncil",
+  "entries": [
+    {
+      "study_id": "devmap-build-lsp",
+      "repository": "DevCouncil",
+      "flag_name": "devmap build --lsp",
+      "flag_kind": "cli_flag",
+      "status": "grandfathered",
+      "hypothesis_summary": "Running an opt-in language-server pass on sites left unresolved by tree-sitter syntax resolution increases call-graph edge recall without unacceptable latency or memory overhead.",
+      "owning_loop": "devmap-resolve",
+      "study_path": "docs/research/devmap-build-lsp.md",
+      "legacy": true,
+      "aliases": [
+        "DEVMAP_EXP_LSP"
+      ],
+      "migration_notes": "Public CLI flags (--lsp, --lsp-timeout, --lsp-memory-mb, --lsp-max-files) remain backward-compatible while grandfathered. Do not promote to default-on until a committed precision/recall/cost evaluation justifies adoption."
+    },
+    {
+      "study_id": "lappi-verify-advisory",
+      "repository": "DevCouncil",
+      "flag_name": "DEVCOUNCIL_LAPPI_ASK",
+      "flag_kind": "env",
+      "status": "grandfathered",
+      "hypothesis_summary": "An advisory, non-blocking Lappi defect-class model check over redacted diffs surfaces actionable defect hints during verification without altering blocking gate verdicts.",
+      "owning_loop": "devcouncil-verify",
+      "study_path": "docs/research/lappi-verify-advisory.md",
+      "legacy": true,
+      "aliases": [
+        "DEVCOUNCIL_LAPPI_COLLECT"
+      ],
+      "migration_notes": "DEVCOUNCIL_LAPPI_ASK and DEVCOUNCIL_LAPPI_COLLECT remain backward-compatible and off by default while grandfathered. Future Lappi-backed verification experiments should use DEVMAP_EXP_* or migrate once calibration and evaluation records are committed."
+    }
+  ]
+}

@@ -71,6 +71,9 @@ jobs:
       - name: Script tests
         run: npm run test:scripts
 
+      - name: Research ledger contract
+        run: npm run check:research-ledger
+
       - name: dcverify wire bindings
         run: npm run check:dcverify-wire
 
