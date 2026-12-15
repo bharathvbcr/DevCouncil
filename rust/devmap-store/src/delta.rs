@@ -673,24 +673,6 @@ impl DeltaStore {
                 "INSERT INTO delta_edges (path, source_symbol, target_symbol, edge_kind, confidence)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
-            let mut ins_file_sub = if wrote_extraction {
-                Some(tx.prepare(
-                    "INSERT OR REPLACE INTO delta_file_subsystems
-                        (path, subsystem_id, layer_name, is_entry_point, symbol_count)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )?)
-            } else {
-                None
-            };
-            let mut ins_sub_edge = if wrote_extraction {
-                Some(tx.prepare(
-                    "INSERT INTO delta_subsystem_edges
-                        (path, source_subsystem, target_subsystem, source_file, target_file)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )?)
-            } else {
-                None
-            };
 
             for op in prepared {
                 match op {
@@ -730,17 +712,7 @@ impl DeltaStore {
                                 i64::from(edge.confidence.min(100)),
                             ])?;
                         }
-                        if let (Some(ins_file_sub), Some(ins_sub_edge)) =
-                            (ins_file_sub.as_mut(), ins_sub_edge.as_mut())
-                        {
-                            write_delta_architecture_rows(
-                                ins_file_sub,
-                                ins_sub_edge,
-                                rel_path,
-                                extraction,
-                                edges,
-                            )?;
-                        }
+                        insert_file_architecture(&tx, rel_path, extraction, edges)?;
                     }
                     PreparedOp::Tombstone {
                         rel_path,
@@ -907,25 +879,7 @@ impl DeltaStore {
             )?;
         }
         tx.execute_batch(DELTA_ARCH_DDL)?;
-        {
-            let mut ins_file_sub = tx.prepare(
-                "INSERT OR REPLACE INTO delta_file_subsystems
-                    (path, subsystem_id, layer_name, is_entry_point, symbol_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            let mut ins_sub_edge = tx.prepare(
-                "INSERT INTO delta_subsystem_edges
-                    (path, source_subsystem, target_subsystem, source_file, target_file)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?;
-            write_delta_architecture_rows(
-                &mut ins_file_sub,
-                &mut ins_sub_edge,
-                rel_path,
-                extraction,
-                edges,
-            )?;
-        }
+        insert_file_architecture(&tx, rel_path, extraction, edges)?;
         tx.execute(
             "CREATE TABLE IF NOT EXISTS delta_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
             [],
@@ -1171,11 +1125,42 @@ impl DeltaStore {
             dirty_paths,
         })
     }
+
+    /// Read all `References` edges recorded in `delta_edges`.
+    pub fn reference_edges(&self) -> Result<Vec<DeltaEdgeRecord>> {
+        tag_damage(&self.path, self.reference_edges_untagged())
+    }
+
+    fn reference_edges_untagged(&self) -> Result<Vec<DeltaEdgeRecord>> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
+        let mut stmt = conn.prepare(
+            "SELECT path, source_symbol, target_symbol, edge_kind, confidence
+             FROM delta_edges
+             WHERE edge_kind = 'References'
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(DeltaEdgeRecord {
+                path: row.get(0)?,
+                source_symbol: row.get(1)?,
+                target_symbol: row.get(2)?,
+                edge_kind: row.get(3)?,
+                confidence: u8::try_from(row.get::<_, i64>(4)?.clamp(0, 100)).unwrap_or(0),
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
 }
 
-fn write_delta_architecture_rows(
-    ins_file_sub: &mut rusqlite::Statement<'_>,
-    ins_sub_edge: &mut rusqlite::Statement<'_>,
+/// Record one live file's subsystem row and the subsystem edges its imports
+/// imply, so a stacked architecture query sees the lane's edits. Every delta
+/// writer that upserts an extraction calls this; the rows cascade away with
+/// the file's `delta_files` row. The caller has run [`DELTA_ARCH_DDL`].
+fn insert_file_architecture(
+    conn: &Connection,
     rel_path: &str,
     extraction: &Extraction,
     edges: &[DeltaEdgeRecord],
@@ -1183,13 +1168,18 @@ fn write_delta_architecture_rows(
     let subsystem_id = crate::architecture::subsystem_id_for_path(rel_path);
     let (layer_name, _) = crate::architecture::infer_layer(&subsystem_id, &[rel_path]);
     let is_entry_point = crate::architecture::is_entry_point_extraction(extraction);
-    ins_file_sub.execute(params![
-        rel_path,
-        subsystem_id,
-        layer_name,
-        is_entry_point as i32,
-        extraction.symbols.len() as i64,
-    ])?;
+    conn.execute(
+        "INSERT OR REPLACE INTO delta_file_subsystems
+                (path, subsystem_id, layer_name, is_entry_point, symbol_count)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            rel_path,
+            subsystem_id,
+            layer_name,
+            is_entry_point as i32,
+            extraction.symbols.len() as i64,
+        ],
+    )?;
     let mut seen_sub_edges = std::collections::BTreeSet::new();
     for edge in edges {
         if edge.edge_kind == "Imports" {
@@ -1208,13 +1198,18 @@ fn write_delta_architecture_rows(
                 if target_subsystem != subsystem_id
                     && seen_sub_edges.insert((target_subsystem.clone(), target_file.clone()))
                 {
-                    ins_sub_edge.execute(params![
-                        rel_path,
-                        subsystem_id,
-                        target_subsystem,
-                        rel_path,
-                        target_file,
-                    ])?;
+                    conn.execute(
+                        "INSERT INTO delta_subsystem_edges
+                                (path, source_subsystem, target_subsystem, source_file, target_file)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            rel_path,
+                            subsystem_id,
+                            target_subsystem,
+                            rel_path,
+                            target_file,
+                        ],
+                    )?;
                 }
             }
         }

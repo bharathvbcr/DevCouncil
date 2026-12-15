@@ -13,12 +13,11 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
-/// v35's four normalized architecture tables (dropping tables also drops their indexes).
+/// v39's three generation-scoped package boundary tables.
 #[allow(dead_code)]
-pub const REDUCE_V35_TO_V34: &str = "DROP TABLE IF EXISTS generation_layers;
-     DROP TABLE IF EXISTS generation_subsystems;
-     DROP TABLE IF EXISTS generation_file_subsystems;
-     DROP TABLE IF EXISTS generation_subsystem_edges;";
+pub const REDUCE_V39_TO_V38: &str = "DROP TABLE IF EXISTS generation_package_deps;
+DROP TABLE IF EXISTS generation_package_members;
+DROP TABLE IF EXISTS generation_packages;";
 
 /// v34's `payload_routes` table.
 #[allow(dead_code)]

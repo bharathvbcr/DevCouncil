@@ -108,6 +108,12 @@ const IGNORED_FIELDS: &[&str] = &[
     "diagnostics",
     "content_hash",
     "source_code",
+    // #307's sub-function clone blocks are AST-shape fingerprints, like the
+    // `body_signature` and `declaration_hash` stripped above: the
+    // parenthesised twin has an extra node around the cast, so its hashes and node
+    // count differ by construction, and a block near the size floor exists in
+    // one spelling only. Equal facts, not equal shapes, is the contract here.
+    "clone_blocks",
 ];
 
 fn strip(value: &mut serde_json::Value) {

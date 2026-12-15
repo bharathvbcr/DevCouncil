@@ -463,9 +463,9 @@ mod tests {
     use devmap_resolve::Resolver;
 
     #[test]
-    fn fresh_v31_and_migrated_v30_stores_persist_architecture_tables() {
+    fn fresh_v36_and_migrated_v35_stores_persist_architecture_tables() {
         let dir = std::env::temp_dir().join(format!(
-            "devmap-arch-v31-{}-{}",
+            "devmap-arch-v36-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -489,9 +489,9 @@ mod tests {
         let resolution = resolver.resolve_all(&extractions).expect("resolve");
         let analysis = analyze(&extractions, &resolution);
 
-        // 1. Fresh v31 store
+        // 1. Fresh v36 store
         let fresh_path = dir.join("fresh.sqlite");
-        let fresh = Store::open(&fresh_path).expect("open fresh v31 store");
+        let fresh = Store::open(&fresh_path).expect("open fresh v36 store");
         let gen_id = fresh
             .save_generation(&extractions, &resolution, &analysis)
             .expect("save generation");
@@ -508,23 +508,23 @@ mod tests {
         assert_eq!(arch.edges[0].target_subsystem, "store");
         assert!(arch.edges[0].edge_count >= 1);
 
-        // 2. Simulate a v34 store (drop v35 tables + stamp user_version = 34),
-        //    then reopen to migrate v34 -> v35 and verify schema & writes.
-        let v34_path = dir.join("migrated.sqlite");
+        // 2. Simulate a v35 store (drop v36 tables + stamp user_version = 35),
+        //    then reopen to migrate v35 -> v36 and verify schema & writes.
+        let v30_path = dir.join("migrated.sqlite");
         {
-            let seed = Store::open(&v34_path).expect("seed");
+            let seed = Store::open(&v30_path).expect("seed");
             drop(seed);
-            let conn = rusqlite::Connection::open(&v34_path).unwrap();
+            let conn = rusqlite::Connection::open(&v30_path).unwrap();
             conn.execute_batch(
                 "DROP TABLE generation_layers;
                  DROP TABLE generation_subsystems;
                  DROP TABLE generation_file_subsystems;
                  DROP TABLE generation_subsystem_edges;
-                 PRAGMA user_version = 34;",
+                 PRAGMA user_version = 35;",
             )
             .unwrap();
         }
-        let migrated = Store::open(&v34_path).expect("migrate v34 to v35");
+        let migrated = Store::open(&v30_path).expect("migrate v35 to v36");
         migrated
             .save_generation(&extractions, &resolution, &analysis)
             .expect("save after migration");

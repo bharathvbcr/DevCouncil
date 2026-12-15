@@ -13,7 +13,7 @@ use devmap_store::{DeltaArchitectureOverrides, DeltaEdgeRecord, DeltaSymbolRecor
 use serde::{Deserialize, Serialize};
 
 use crate::engine::BYTES_PER_TOKEN;
-use crate::model::{IndexState, RecoveryAction, ResolutionAvailability, SourceFreshness};
+use crate::model::{ResolutionAvailability, SourceFreshness};
 
 /// Default token budget for `devmap architecture` / `devmap_architecture`.
 pub const DEFAULT_ARCHITECTURE_BUDGET: u32 = 2_000;
@@ -71,10 +71,6 @@ pub struct ArchitectureEdge {
 /// envelope fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchitectureReport {
-    #[serde(default)]
-    pub index_state: IndexState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery_action: Option<RecoveryAction>,
     pub generation_id: u32,
     pub layers: Vec<ArchitectureLayer>,
     pub subsystems: Vec<ArchitectureSubsystem>,
@@ -96,8 +92,6 @@ impl ArchitectureReport {
     /// Unavailable report when no persisted generation exists.
     pub fn unavailable(reason: impl Into<String>) -> Self {
         Self {
-            index_state: IndexState::Ready,
-            recovery_action: None,
             generation_id: 0,
             layers: Vec::new(),
             subsystems: Vec::new(),
@@ -597,8 +591,6 @@ pub fn build_architecture_report(
     let truncated = hidden > 0 || edges_truncated;
 
     ArchitectureReport {
-        index_state: IndexState::Ready,
-        recovery_action: None,
         generation_id: arch.generation_id,
         total_layers: layers.len() as u32,
         layers,

@@ -308,7 +308,7 @@ fn retention_pruning_removes_superseded_snapshots_and_summaries() {
 
 #[test]
 fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 35);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 39);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
     assert!(Store::schema_is_migratable(30));
     assert!(Store::schema_is_migratable(32));
@@ -325,7 +325,7 @@ fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
             .unwrap();
         assert_eq!(floor, 30);
 
-        conn.execute_batch(v27_shape::REDUCE_V35_TO_V34).unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V39_TO_V38).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V34_TO_V33).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V33_TO_V32).unwrap();
         conn.execute_batch("PRAGMA user_version = 32;").unwrap();
@@ -337,11 +337,11 @@ fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
         .expect("read-only open of unmigrated v32 store must report UnsupportedSchema");
     assert_eq!(
         Store::unsupported_schema_versions(&ro_err),
-        Some((32, devmap_store::schema::CURRENT_SCHEMA_VERSION))
+        Some((32, CURRENT_SCHEMA_VERSION))
     );
 
-    // Read-write open migrates v32 -> current schema cleanly and preserves full queryability.
-    let rw = Store::open(&db).expect("v32 migrates to current schema");
+    // Read-write open migrates v32 -> v33 -> v34 -> v35 -> v36 -> v37 -> v38 -> v39 cleanly and preserves full queryability.
+    let rw = Store::open(&db).expect("v32 migrates to v39");
     let edges = rw.generation_edges().unwrap().expect("fallback edges");
     assert!(!edges.is_empty());
     let status = rw.status(&db.to_string_lossy()).unwrap();
