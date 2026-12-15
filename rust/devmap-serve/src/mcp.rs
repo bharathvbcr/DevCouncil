@@ -1629,6 +1629,9 @@ struct ToolManifestEntry {
     profiles: Vec<String>,
     #[allow(dead_code)]
     key_params: Vec<String>,
+    #[allow(dead_code)]
+    #[serde(default)]
+    narrowing_params: Vec<String>,
 }
 
 fn tool_manifest() -> &'static ToolManifest {
@@ -8297,6 +8300,38 @@ pub fn entry() -> i32 {
                 assert!(
                     props.contains_key(param),
                     "tool {} inputSchema missing manifest key_param '{param}'",
+                    entry.name
+                );
+            }
+            assert!(
+                !entry.narrowing_params.is_empty(),
+                "manifest tool {} must declare at least one narrowing_param",
+                entry.name
+            );
+            for param in &entry.narrowing_params {
+                assert!(
+                    props.contains_key(param),
+                    "tool {} inputSchema missing manifest narrowing_param '{param}'",
+                    entry.name
+                );
+            }
+            let budget_spec = devmap_wire_budget::lookup_tool(&entry.name).unwrap_or_else(|| {
+                panic!(
+                    "devmap_wire_budget::lookup_tool missing manifest tool {}",
+                    entry.name
+                )
+            });
+            assert_eq!(
+                budget_spec.narrowing_params, entry.narrowing_params,
+                "wire-budget narrowing_params must match manifest for {}",
+                entry.name
+            );
+            if let Some(rest) = entry.name.strip_prefix("devmap_") {
+                let alias = format!("waylode_codeintel_{rest}");
+                assert_eq!(
+                    devmap_wire_budget::lookup_tool(&alias),
+                    Some(budget_spec),
+                    "waylode alias {alias} must resolve to {}",
                     entry.name
                 );
             }

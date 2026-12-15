@@ -12,4 +12,5 @@ description = "Shared wire-size response budgeter and tool capability registry f
 workspace = true
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true

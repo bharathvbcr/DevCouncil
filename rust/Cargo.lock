@@ -618,6 +618,7 @@ dependencies = [
 name = "devmap-wire-budget"
 version = "0.2.5"
 dependencies = [
+ "serde",
  "serde_json",
 ]
 

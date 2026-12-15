@@ -16,7 +16,9 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::sync::OnceLock;
 
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 /// Room the JSON-RPC response envelope around a tool result takes: `jsonrpc`,
@@ -51,196 +53,89 @@ const MARKER_SLACK_BYTES: usize = 512;
 pub const MARKER_ENTRIES: usize = 64;
 const MARKER_ENTRY_BYTES: usize = 96;
 
-/// Declarative narrowing-parameter specification for one MCP tool or CLI
-/// command.
-///
-/// Single source of truth for both `result_truncation.retry_guidance` and hard
-/// oversized-result refusals, so no surface can cite a parameter (such as
-/// `budget` on `devmap_cypher` or `devmap_blast`) that the tool does not
-/// accept.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ToolBudgetSpec {
-    /// Canonical tool or CLI command name.
-    pub name: &'static str,
-    /// Narrowing parameters or CLI flags accepted by this tool/command.
-    pub narrowing_params: &'static [&'static str],
-    /// Optional extra explanation for fan-out or special sizing behavior.
-    pub note: Option<&'static str>,
+/// Declares which top-level array(s) own a tool envelope's top-level
+/// `shown`, `returned`, and `hidden` counts.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum CountOwner {
+    /// A single primary array (e.g. `"items"` or `"subsystems"`).
+    Primary(String),
+    /// Multiple arrays whose lengths sum to top-level `shown`
+    /// (e.g. `["unused_exports", "active_exports"]`).
+    Sum(Vec<String>),
 }
 
-/// Declarative registry of DevMap MCP tools and CLI commands and their real
-/// narrowing parameters.
-pub const TOOL_SPECS: &[ToolBudgetSpec] = &[
-    // --- DevMap MCP tools ---
-    ToolBudgetSpec {
-        name: "devmap_status",
-        narrowing_params: &["summary"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_search",
-        narrowing_params: &["budget", "paths", "languages", "kinds"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_ask",
-        narrowing_params: &["budget", "paths", "languages", "min_confidence"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_ask_evidence",
-        narrowing_params: &["budget", "paths", "languages", "min_confidence"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_dependencies",
-        narrowing_params: &["budget", "min_confidence", "min_rung"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_impact",
-        narrowing_params: &["budget", "depth", "min_rung"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_trace",
-        narrowing_params: &["budget", "depth", "min_rung"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_neighbors",
-        narrowing_params: &["budget", "targets", "depth", "min_confidence", "min_rung"],
-        note: Some(
-            "devmap_neighbors spends its budget once per target and once per direction, so the \
-             number you passed was multiplied by up to 32; lower `budget`, or ask about fewer \
-             targets.",
-        ),
-    },
-    ToolBudgetSpec {
-        name: "devmap_dead_symbols",
-        narrowing_params: &["budget"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_skeleton",
-        narrowing_params: &["budget"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_clones",
-        narrowing_params: &["budget", "kind", "min_nodes", "path"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_preview",
-        narrowing_params: &["budget", "min_confidence"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_explore",
-        narrowing_params: &[
-            "budget",
-            "limit",
-            "depth",
-            "paths",
-            "languages",
-            "kinds",
-            "min_confidence",
-        ],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_literals",
-        narrowing_params: &["budget", "exact"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_doc_drift",
-        narrowing_params: &["budget", "paths", "exclude"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_affected_tests",
-        narrowing_params: &["budget", "targets", "depth", "min_confidence"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_suspects",
-        narrowing_params: &["depth"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_blast",
-        narrowing_params: &["depth"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_routes",
-        narrowing_params: &["budget", "filter"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_api_impact",
-        narrowing_params: &["route"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_cypher",
-        narrowing_params: &["limit"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_workspace_search",
-        narrowing_params: &["budget"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_workspace_links",
-        narrowing_params: &["limit"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_federate_impact",
-        narrowing_params: &["limit", "source_repo"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_workspace_clones",
-        narrowing_params: &["limit", "min_nodes", "kind", "cross_repo_only"],
-        note: None,
-    },
-    ToolBudgetSpec {
-        name: "devmap_workspace_dead",
-        narrowing_params: &["limit", "source_repo"],
-        note: None,
-    },
-    // --- DevMap CLI commands ---
-    ToolBudgetSpec {
+/// Declarative narrowing-parameter and count-ownership specification for one
+/// MCP tool or CLI command.
+///
+/// MCP entries are loaded at compile time from `protocols/devmap/tools.v1.json`
+/// so `result_truncation.retry_guidance`, hard oversized-result refusals, and
+/// multi-array count updates stay in sync with the canonical MCP catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolBudgetSpec {
+    /// Canonical tool or CLI command name.
+    pub name: String,
+    /// Narrowing parameters or CLI flags accepted by this tool/command.
+    pub narrowing_params: Vec<String>,
+    /// Optional extra explanation for fan-out or special sizing behavior.
+    pub note: Option<String>,
+    /// Optional count-ownership policy for multi-array envelopes.
+    pub count_owner: Option<CountOwner>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolManifest {
+    tools: Vec<ToolManifestEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolManifestEntry {
+    name: String,
+    #[serde(default)]
+    narrowing_params: Vec<String>,
+    #[serde(default)]
+    budget_note: Option<String>,
+    #[serde(default)]
+    count_owner: Option<CountOwner>,
+}
+
+struct CliToolSpec {
+    name: &'static str,
+    narrowing_params: &'static [&'static str],
+    note: Option<&'static str>,
+}
+
+/// Declarative registry of DevMap CLI commands and their narrowing flags.
+///
+/// MCP tools are loaded directly from `protocols/devmap/tools.v1.json` and
+/// combined with these CLI entries in [`tool_specs`].
+const CLI_TOOL_SPECS: &[CliToolSpec] = &[
+    CliToolSpec {
         name: "status",
         narrowing_params: &["--summary", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "routes",
         narrowing_params: &["--filter", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "workspace links",
         narrowing_params: &["--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "blast",
         narrowing_params: &["--depth", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "suspects",
         narrowing_params: &["--depth", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "search",
         narrowing_params: &[
             "--budget",
@@ -251,7 +146,7 @@ pub const TOOL_SPECS: &[ToolBudgetSpec] = &[
         ],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "explore",
         narrowing_params: &[
             "--budget",
@@ -264,12 +159,12 @@ pub const TOOL_SPECS: &[ToolBudgetSpec] = &[
         ],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "cypher",
         narrowing_params: &["--limit", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "impact",
         narrowing_params: &[
             "--budget",
@@ -279,17 +174,17 @@ pub const TOOL_SPECS: &[ToolBudgetSpec] = &[
         ],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "dependencies",
         narrowing_params: &["--budget", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "trace",
         narrowing_params: &["--budget", "--depth", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "neighbors",
         narrowing_params: &[
             "--budget",
@@ -299,7 +194,7 @@ pub const TOOL_SPECS: &[ToolBudgetSpec] = &[
         ],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "dead",
         narrowing_params: &[
             "--budget",
@@ -310,27 +205,27 @@ pub const TOOL_SPECS: &[ToolBudgetSpec] = &[
         ],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "clones",
         narrowing_params: &["--budget", "--path", "--exclude", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "preview",
         narrowing_params: &["--budget", "--min-confidence", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "literals",
         narrowing_params: &["--budget", "--exact", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "doc-drift",
         narrowing_params: &["--budget", "--path", "--exclude", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "affected-tests",
         narrowing_params: &[
             "--budget",
@@ -340,67 +235,102 @@ pub const TOOL_SPECS: &[ToolBudgetSpec] = &[
         ],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "ask",
         narrowing_params: &["--budget", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "skeleton",
         narrowing_params: &["--budget", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "api-impact",
         narrowing_params: &["--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "workspace search",
         narrowing_params: &["--budget", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "federate impact",
         narrowing_params: &["--limit", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "access",
         narrowing_params: &["--depth", "--budget", "--limit", "--max-json-bytes"],
         note: None,
     },
-    ToolBudgetSpec {
+    CliToolSpec {
         name: "writers",
         narrowing_params: &["--depth", "--budget", "--limit", "--max-json-bytes"],
         note: None,
     },
 ];
 
-/// Look up a tool or CLI command in [`TOOL_SPECS`].
+/// Return all registered tool and CLI budget specs (MCP tools parsed once from
+/// `protocols/devmap/tools.v1.json`, followed by [`CLI_TOOL_SPECS`]).
+pub fn tool_specs() -> &'static [ToolBudgetSpec] {
+    static SPECS: OnceLock<Vec<ToolBudgetSpec>> = OnceLock::new();
+    SPECS.get_or_init(|| {
+        let manifest: ToolManifest =
+            serde_json::from_str(include_str!("../../../protocols/devmap/tools.v1.json"))
+                .expect("protocols/devmap/tools.v1.json must be valid JSON");
+        let mut specs: Vec<ToolBudgetSpec> = manifest
+            .tools
+            .into_iter()
+            .map(|entry| ToolBudgetSpec {
+                name: entry.name,
+                narrowing_params: entry.narrowing_params,
+                note: entry.budget_note,
+                count_owner: entry.count_owner,
+            })
+            .collect();
+        specs.extend(CLI_TOOL_SPECS.iter().map(|cli| {
+            ToolBudgetSpec {
+                name: cli.name.to_string(),
+                narrowing_params: cli
+                    .narrowing_params
+                    .iter()
+                    .map(|p| (*p).to_string())
+                    .collect(),
+                note: cli.note.map(str::to_string),
+                count_owner: None,
+            }
+        }));
+        specs
+    })
+}
+
+/// Look up a tool or CLI command in [`tool_specs`].
 ///
 /// Recognizes `waylode_codeintel_*` aliases by normalizing them to their
 /// `devmap_*` counterparts, and strips a leading `"devmap "` prefix for CLI
 /// command names.
 pub fn lookup_tool(name: &str) -> Option<&'static ToolBudgetSpec> {
-    if let Some(spec) = TOOL_SPECS.iter().find(|spec| spec.name == name) {
+    let specs = tool_specs();
+    if let Some(spec) = specs.iter().find(|spec| spec.name == name) {
         return Some(spec);
     }
     if let Some(rest) = name.strip_prefix("waylode_codeintel_") {
         let canonical = format!("devmap_{rest}");
-        if let Some(spec) = TOOL_SPECS.iter().find(|spec| spec.name == canonical) {
+        if let Some(spec) = specs.iter().find(|spec| spec.name == canonical) {
             return Some(spec);
         }
     }
     if let Some(rest) = name.strip_prefix("devmap ") {
-        if let Some(spec) = TOOL_SPECS.iter().find(|spec| spec.name == rest) {
+        if let Some(spec) = specs.iter().find(|spec| spec.name == rest) {
             return Some(spec);
         }
     }
     None
 }
 
-/// Human-readable retry guidance derived from [`TOOL_SPECS`] for `tool`.
+/// Human-readable retry guidance derived from [`tool_specs`] for `tool`.
 pub fn retry_guidance(tool: Option<&str>) -> String {
     if let Some(spec) = tool.and_then(lookup_tool) {
         let params = spec
@@ -409,7 +339,7 @@ pub fn retry_guidance(tool: Option<&str>) -> String {
             .map(|p| format!("`{p}`"))
             .collect::<Vec<_>>()
             .join(", ");
-        match (params.is_empty(), spec.note) {
+        match (params.is_empty(), spec.note.as_deref()) {
             (false, Some(note)) => format!("{note} Narrow the request using {params}."),
             (false, None) => format!("Narrow the request using {params}."),
             (true, Some(note)) => note.to_string(),
@@ -422,7 +352,7 @@ pub fn retry_guidance(tool: Option<&str>) -> String {
 
 /// Format a hard refusal for a response that exceeds `limit` bytes and cannot
 /// be shortened, citing the tool's real narrowing parameters from
-/// [`TOOL_SPECS`].
+/// [`tool_specs`].
 pub fn format_oversized_refusal(tool: &str, measured: usize, limit: usize) -> String {
     let guidance = retry_guidance(Some(tool));
     format!(
@@ -678,6 +608,9 @@ fn truncate(
     limit: usize,
     measure: fn(&Value) -> usize,
 ) -> Result<Value, Refusal> {
+    let count_owner = tool
+        .and_then(lookup_tool)
+        .and_then(|spec| spec.count_owner.as_ref());
     let mut cuts = Cuts::default();
     let mut paged_left_alone = false;
     for _ in 0..MAX_ROUNDS {
@@ -697,7 +630,7 @@ fn truncate(
                 if need == 0 {
                     break;
                 }
-                let removed = cut_list(&mut payload, &pointer, need, floor, &mut cuts);
+                let removed = cut_list(&mut payload, &pointer, need, floor, count_owner, &mut cuts);
                 cut_any |= removed > 0;
                 need = need.saturating_sub(removed);
             }
@@ -845,13 +778,15 @@ fn cuttable_lists(root: &Value, min_len: usize, floor: usize) -> (Vec<String>, b
 
 /// Cut the list at `pointer` to the longest prefix that removes at least
 /// `overshoot` bytes (or down to `floor` elements), and bring its parent's
-/// counts (`shown`, `returned`, `hidden`) and flags into line. Returns the
-/// bytes removed.
+/// counts (`shown`, `returned`, `hidden`, `{key}_shown`, `{key}_hidden`) and
+/// truncation flags (`truncated`, `{key}_truncated`) into line according to
+/// `count_owner`. Returns the bytes removed.
 fn cut_list(
     root: &mut Value,
     pointer: &str,
     overshoot: usize,
     floor: usize,
+    count_owner: Option<&CountOwner>,
     cuts: &mut Cuts,
 ) -> usize {
     let Some(Value::Array(items)) = root.pointer_mut(pointer) else {
@@ -881,28 +816,85 @@ fn cut_list(
     if keep == before {
         return removed_bytes;
     }
-    for count in ["shown", "returned"] {
-        if parent.get(count).is_some_and(Value::is_number) {
-            parent.insert(count.into(), json!(keep));
-        }
+    let dropped = (before - keep) as u64;
+
+    // Update prefixed counters for secondary/named arrays (e.g. `edges_shown`,
+    // `edges_hidden`, `god_nodes_shown`, numeric `dead_clusters_truncated`, or
+    // boolean `edges_truncated`).
+    let key_shown = format!("{key}_shown");
+    let key_hidden = format!("{key}_hidden");
+    let key_total = format!("{key}_total");
+    let key_truncated = format!("{key}_truncated");
+    let has_prefixed_counts = parent.get(&key_shown).is_some_and(Value::is_number)
+        || parent.get(&key_hidden).is_some_and(Value::is_number)
+        || parent.get(&key_total).is_some_and(Value::is_number);
+
+    if parent.get(&key_shown).is_some_and(Value::is_number) {
+        parent.insert(key_shown, json!(keep));
     }
-    // Keep `shown + hidden == total` when the parent carries a numeric `hidden`
-    // count. Prefer `total.saturating_sub(keep)` so multi-round cuts stay exact;
-    // fall back to adding the newly dropped count if `total` is absent.
-    if parent.get("hidden").is_some_and(Value::is_number) {
-        let new_hidden = if let Some(total) = parent.get("total").and_then(Value::as_u64) {
+    if parent.get(&key_hidden).is_some_and(Value::is_number) {
+        let new_key_hidden = if let Some(total) = parent.get(&key_total).and_then(Value::as_u64) {
             total.saturating_sub(keep as u64)
         } else {
-            let prev_hidden = parent.get("hidden").and_then(Value::as_u64).unwrap_or(0);
-            prev_hidden.saturating_add((before - keep) as u64)
+            let prev_hidden = parent.get(&key_hidden).and_then(Value::as_u64).unwrap_or(0);
+            prev_hidden.saturating_add(dropped)
         };
-        parent.insert("hidden".into(), json!(new_hidden));
+        parent.insert(key_hidden, json!(new_key_hidden));
     }
-    // Flags that already say "more exists" say it now, whatever they said.
-    for flag in ["truncated".to_string(), format!("{key}_truncated")] {
-        if parent.get(&flag).is_some_and(Value::is_boolean) {
-            parent.insert(flag, json!(true));
+    if let Some(existing) = parent.get(&key_truncated) {
+        if existing.is_boolean() {
+            parent.insert(key_truncated, json!(true));
+        } else if let Some(prev) = existing.as_u64() {
+            parent.insert(key_truncated, json!(prev.saturating_add(dropped)));
         }
+    }
+
+    // Update top-level `shown`, `returned`, and `hidden` only when this array
+    // owns them according to `count_owner` (or, for nested sub-envelopes and
+    // unowned tools, when the array does not carry its own prefixed counters).
+    let new_shown: Option<usize> = if !parent_pointer.is_empty() {
+        (!has_prefixed_counts).then_some(keep)
+    } else {
+        match count_owner {
+            Some(CountOwner::Primary(primary)) => (key == *primary).then_some(keep),
+            Some(CountOwner::Sum(keys)) => keys.iter().any(|k| k == &key).then(|| {
+                keys.iter()
+                    .map(|k| {
+                        parent
+                            .get(k.as_str())
+                            .and_then(Value::as_array)
+                            .map_or(0, Vec::len)
+                    })
+                    .sum()
+            }),
+            None => (!has_prefixed_counts).then_some(keep),
+        }
+    };
+
+    if let Some(shown_val) = new_shown {
+        for count in ["shown", "returned"] {
+            if parent.get(count).is_some_and(Value::is_number) {
+                parent.insert(count.into(), json!(shown_val));
+            }
+        }
+        // Keep `shown + hidden == total` when the parent carries a numeric
+        // `hidden` count. Prefer `total.saturating_sub(shown_val)` so
+        // multi-round cuts stay exact; fall back to adding the newly dropped
+        // count if `total` is absent.
+        if parent.get("hidden").is_some_and(Value::is_number) {
+            let new_hidden = if let Some(total) = parent.get("total").and_then(Value::as_u64) {
+                total.saturating_sub(shown_val as u64)
+            } else {
+                let prev_hidden = parent.get("hidden").and_then(Value::as_u64).unwrap_or(0);
+                prev_hidden.saturating_add(dropped)
+            };
+            parent.insert("hidden".into(), json!(new_hidden));
+        }
+    }
+
+    // Flags that already say "more exists" say it now, whatever they said.
+    if parent.get("truncated").is_some_and(Value::is_boolean) {
+        parent.insert("truncated".into(), json!(true));
     }
     // A cursor says where the next page starts, and the rows this cut dropped
     // are the next page's first, so a numeric cursor naming the last row of the
@@ -1138,6 +1130,208 @@ mod tests {
                     Err(message) => assert!(message.contains("budget"), "{message}"),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn dead_symbols_trimming_secondary_array_preserves_primary_counts() {
+        let payload = json!({
+            "items": rows(5, 80),
+            "shown": 5,
+            "hidden": 0,
+            "total": 5,
+            "truncated": false,
+            "dead_clusters": rows(40, 1000),
+            "dead_clusters_truncated": 2,
+        });
+        let fitted = fit_for_tool(Some("devmap_dead_symbols"), true, payload, 15_000)
+            .unwrap()
+            .structured
+            .unwrap();
+        let kept_clusters = fitted["dead_clusters"].as_array().unwrap().len() as u64;
+        assert!(kept_clusters < 40, "expected dead_clusters to be trimmed");
+        assert_eq!(fitted["items"].as_array().unwrap().len(), 5);
+        assert_eq!(fitted["shown"].as_u64().unwrap(), 5);
+        assert_eq!(fitted["hidden"].as_u64().unwrap(), 0);
+        assert_eq!(fitted["total"].as_u64().unwrap(), 5);
+        assert_eq!(
+            fitted["dead_clusters_truncated"].as_u64().unwrap(),
+            2 + (40 - kept_clusters)
+        );
+        assert_eq!(fitted["truncated"], true);
+    }
+
+    #[test]
+    fn workspace_dead_trimming_recomputes_summed_shown() {
+        let payload = json!({
+            "unused_exports": rows(6, 100),
+            "active_exports": rows(40, 1000),
+            "shown": 46,
+            "total": 46,
+            "truncated": false,
+            "unavailable": [],
+        });
+        let fitted = fit_for_tool(Some("devmap_workspace_dead"), true, payload, 15_000)
+            .unwrap()
+            .structured
+            .unwrap();
+        let kept_unused = fitted["unused_exports"].as_array().unwrap().len() as u64;
+        let kept_active = fitted["active_exports"].as_array().unwrap().len() as u64;
+        assert!(kept_active < 40, "expected active_exports to be trimmed");
+        assert_eq!(
+            fitted["shown"].as_u64().unwrap(),
+            kept_unused + kept_active,
+            "shown must equal unused_exports.len() + active_exports.len(): {fitted}"
+        );
+        assert_eq!(fitted["total"].as_u64().unwrap(), 46);
+        assert_eq!(fitted["truncated"], true);
+    }
+
+    #[test]
+    fn architecture_trimming_edges_updates_prefixed_counts_only() {
+        let payload = json!({
+            "layers": [{"name": "core", "rank": 0}],
+            "subsystems": rows(4, 80),
+            "edges": rows(40, 1000),
+            "shown": 4,
+            "hidden": 1,
+            "total": 5,
+            "truncated": false,
+            "edges_shown": 40,
+            "edges_hidden": 10,
+            "edges_total": 50,
+            "edges_truncated": false,
+        });
+        let fitted = fit_for_tool(Some("devmap_architecture"), true, payload, 15_000)
+            .unwrap()
+            .structured
+            .unwrap();
+        let kept_edges = fitted["edges"].as_array().unwrap().len() as u64;
+        assert!(kept_edges < 40, "expected edges to be trimmed");
+        // Primary subsystem counts must be untouched.
+        assert_eq!(fitted["subsystems"].as_array().unwrap().len(), 4);
+        assert_eq!(fitted["shown"].as_u64().unwrap(), 4);
+        assert_eq!(fitted["hidden"].as_u64().unwrap(), 1);
+        assert_eq!(fitted["total"].as_u64().unwrap(), 5);
+        // Prefixed edge counts must be updated.
+        assert_eq!(fitted["edges_shown"].as_u64().unwrap(), kept_edges);
+        assert_eq!(fitted["edges_hidden"].as_u64().unwrap(), 50 - kept_edges);
+        assert_eq!(fitted["edges_truncated"], true);
+        assert_eq!(fitted["truncated"], true);
+    }
+
+    #[test]
+    fn diagnostics_graph_health_updates_prefixed_counts() {
+        let payload = json!({
+            "check": "graph_health",
+            "available": true,
+            "god_nodes": rows(40, 1000),
+            "god_nodes_shown": 40,
+            "god_nodes_total": 50,
+            "god_nodes_truncated": false,
+            "circular_imports": rows(3, 80),
+            "circular_imports_shown": 3,
+            "circular_imports_total": 3,
+            "circular_imports_truncated": false,
+        });
+        let fitted = fit_for_tool(Some("devmap_diagnostics"), true, payload, 15_000)
+            .unwrap()
+            .structured
+            .unwrap();
+        let kept_god = fitted["god_nodes"].as_array().unwrap().len() as u64;
+        assert!(kept_god < 40, "expected god_nodes to be trimmed");
+        assert_eq!(fitted["god_nodes_shown"].as_u64().unwrap(), kept_god);
+        assert_eq!(fitted["god_nodes_truncated"], true);
+        assert_eq!(fitted["circular_imports_shown"].as_u64().unwrap(), 3);
+        assert_eq!(fitted["circular_imports_truncated"], false);
+    }
+
+    #[test]
+    fn diagnostics_clones_nested_envelope_updates_its_own_counts() {
+        let payload = json!({
+            "check": "clones",
+            "groups": {
+                "items": rows(40, 1000),
+                "shown": 40,
+                "hidden": 5,
+                "total": 45,
+                "truncated": true,
+            },
+        });
+        let fitted = fit_for_tool(Some("devmap_diagnostics"), true, payload, 15_000)
+            .unwrap()
+            .structured
+            .unwrap();
+        let kept = fitted["groups"]["items"].as_array().unwrap().len() as u64;
+        assert!(kept < 40, "expected nested groups.items to be trimmed");
+        assert_eq!(fitted["groups"]["shown"].as_u64().unwrap(), kept);
+        assert_eq!(fitted["groups"]["hidden"].as_u64().unwrap(), 45 - kept);
+    }
+
+    #[test]
+    fn workspace_dead_trimming_non_owner_array_preserves_shown() {
+        let payload = json!({
+            "unused_exports": rows(2, 80),
+            "active_exports": rows(3, 80),
+            "shown": 5,
+            "total": 5,
+            "truncated": false,
+            "unavailable": rows(40, 1000),
+        });
+        let fitted = fit_for_tool(Some("devmap_workspace_dead"), true, payload, 15_000)
+            .unwrap()
+            .structured
+            .unwrap();
+        let kept_unavail = fitted["unavailable"].as_array().unwrap().len();
+        assert!(kept_unavail < 40, "expected unavailable to be trimmed");
+        assert_eq!(fitted["shown"].as_u64().unwrap(), 5);
+    }
+
+    #[test]
+    fn untyped_tool_falls_back_safely_with_prefixed_counts() {
+        let payload = json!({
+            "subsystems": rows(3, 80),
+            "edges": rows(40, 1000),
+            "shown": 3,
+            "hidden": 0,
+            "total": 3,
+            "truncated": false,
+            "edges_shown": 40,
+            "edges_hidden": 0,
+            "edges_total": 40,
+            "edges_truncated": false,
+        });
+        let fitted = fit_for_tool(None, true, payload, 15_000)
+            .unwrap()
+            .structured
+            .unwrap();
+        let kept_edges = fitted["edges"].as_array().unwrap().len() as u64;
+        assert!(kept_edges < 40);
+        assert_eq!(fitted["shown"].as_u64().unwrap(), 3);
+        assert_eq!(fitted["hidden"].as_u64().unwrap(), 0);
+        assert_eq!(fitted["edges_shown"].as_u64().unwrap(), kept_edges);
+        assert_eq!(fitted["edges_hidden"].as_u64().unwrap(), 40 - kept_edges);
+        assert_eq!(fitted["edges_truncated"], true);
+    }
+
+    #[test]
+    fn manifest_resolves_all_previously_missing_mcp_tools_and_aliases() {
+        for (tool, expected_param) in [
+            ("devmap_bloat", "`min_nodes`"),
+            ("devmap_intel", "`kind`"),
+            ("devmap_diagnostics", "`check`"),
+            ("devmap_arch_check", "`since`"),
+            ("devmap_architecture", "`subsystem`"),
+            ("devmap_semantic_conflicts", "`limit`"),
+            ("waylode_codeintel_architecture", "`subsystem`"),
+            ("waylode_codeintel_diagnostics", "`check`"),
+        ] {
+            assert!(lookup_tool(tool).is_some(), "missing tool {tool}");
+            let guidance = retry_guidance(Some(tool));
+            assert!(
+                guidance.contains(expected_param),
+                "expected {expected_param} in guidance for {tool}: {guidance}"
+            );
         }
     }
 }
