@@ -364,8 +364,8 @@ async fn every_published_default_is_the_default_that_is_applied() {
             | "devmap_clones"
             | "devmap_bloat"
             | "devmap_intel"
+            | "devmap_diagnostics"
             | "devmap_architecture" => json!({}),
-            "devmap_diagnostics" => json!({"check": "dead_symbols"}),
             "devmap_search" => json!({"query": "helper"}),
             "devmap_dependencies" | "devmap_impact" => json!({"target": "core.py"}),
             "devmap_trace" => json!({"from": "helper"}),
@@ -376,6 +376,7 @@ async fn every_published_default_is_the_default_that_is_applied() {
             "devmap_explore" => json!({"query": "helper"}),
             "devmap_literals" => json!({"query": "session."}),
             "devmap_doc_drift" => json!({}),
+            "devmap_arch_check" => json!({}),
             "devmap_affected_tests" => json!({"targets": ["helper"]}),
             // Same base shapes as `mcp_protocol` / `mcp_spec_conformance`: ask
             // needs a query; skeleton needs a path the corpus may or may not

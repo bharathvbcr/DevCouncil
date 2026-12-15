@@ -113,9 +113,9 @@
     {
       "name": "devmap_diagnostics",
       "ipc_cmd": "diagnostics",
-      "cli": "devmap dead | devmap clones | devmap intel",
+      "cli": "devmap diagnostics",
       "profiles": ["all", "core"],
-      "key_params": ["check", "budget", "kind", "min_nodes", "path"]
+      "key_params": ["budget", "path", "paths", "no_churn", "check", "kind", "min_nodes"]
     },
     {
       "name": "devmap_preview",
@@ -216,20 +216,6 @@
       "key_params": ["symbol", "source_repo", "limit"]
     },
     {
-      "name": "devmap_workspace_clones",
-      "ipc_cmd": "workspace_clones",
-      "cli": "devmap federate clones",
-      "profiles": ["all"],
-      "key_params": ["kind", "min_nodes", "cross_repo_only", "limit"]
-    },
-    {
-      "name": "devmap_workspace_dead",
-      "ipc_cmd": "workspace_dead",
-      "cli": "devmap federate dead",
-      "profiles": ["all"],
-      "key_params": ["source_repo", "limit"]
-    },
-    {
       "name": "devmap_architecture",
       "ipc_cmd": "architecture",
       "cli": "devmap architecture",
@@ -242,6 +228,20 @@
       "cli": "devmap mcp --tools all",
       "profiles": ["all"],
       "key_params": ["target_a", "target_b", "base_ref", "limit"]
+    },
+    {
+      "name": "devmap_workspace_clones",
+      "ipc_cmd": "workspace_clones",
+      "cli": "devmap federate clones",
+      "profiles": ["all"],
+      "key_params": ["kind", "min_nodes", "cross_repo_only", "limit"]
+    },
+    {
+      "name": "devmap_workspace_dead",
+      "ipc_cmd": "workspace_dead",
+      "cli": "devmap federate dead",
+      "profiles": ["all"],
+      "key_params": ["source_repo", "limit"]
     }
   ]
 }

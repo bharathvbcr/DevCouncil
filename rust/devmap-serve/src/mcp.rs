@@ -2258,24 +2258,36 @@ Filter by subsystem prefix, layer name, hierarchy depth, and token budget.",
             }),
         ),
         "diagnostics" => (
-            "Unified structural health facade: dead symbols (with dead clusters and exclusions), \
-filtered clones, or `code_graph.json` health panels (`god_nodes`, `circular_imports`, `hotspots`, \
-and provenance flags). Select one check via `check`. Clone-only parameters (`kind`, `min_nodes`, \
-`path`) are accepted only when `check` is `clones` and rejected otherwise. Always pass `repo_path`.",
+            "Broad live four-panel structural health sweep (`dead`, `unwired`, `clones`, \
+`graph_intel`) from SQLite, matching `devmap diagnostics`. Omit `check` for the combined report \
+with optional `budget`, `path`/`paths`, and `no_churn`; or pass legacy `check` (`dead_symbols`, \
+`clones`, `graph_health`) for a single live panel. Use `devmap_diagnostics` for a broad health \
+sweep; use dedicated single-domain tools for deeper filtering: `devmap_dead_symbols` (language/\
+kind/confidence filters), `devmap_clones` (near/block/cross-file/test filters), or `devmap_intel` \
+(single graph-intel section). Clone-only parameters (`kind`, `min_nodes`) require `check: \"clones\"`. \
+Always pass `repo_path`.",
             json!({
                 "type": "object",
                 "properties": {
                     "check": {"type": "string", "enum": ["dead_symbols", "clones", "graph_health"],
-                        "description": "Which diagnostic check to run: `dead_symbols`, `clones`, or `graph_health`."},
+                        "description": "Optional legacy single-check mode: `dead_symbols`, `clones`, or `graph_health`. Omit to run the live four-panel report (`dead`, `unwired`, `clones`, `graph_intel`)."},
                     "budget": budget_prop(2000),
+                    "path": singular_filter_prop(
+                        "One repository-relative file or directory prefix (or absolute path under the indexed root). Same as a single entry of `paths`."),
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+                        "minItems": 1,
+                        "maxItems": devmap_query::MAX_SCOPE_PATHS,
+                        "description": "Scope findings to one or more repository-relative files or directories (or absolute paths under the indexed root). Omit for generation-wide diagnostics."
+                    },
+                    "no_churn": {"type": "boolean", "default": false,
+                        "description": "Skip git-log churn computation when running the combined diagnostics report (`hotspots_computed` will be false)."},
                     "kind": {"type": "string", "enum": ["exact", "structural"],
                         "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones`."},
                     "min_nodes": {"type": "integer", "minimum": 1,
-                        "description": "Clone-only filter: ignore groups whose members are smaller than this AST node count. Rejected unless `check` is `clones`."},
-                    "path": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "Clone-only filter: repository-relative file or directory (or absolute path under the indexed root). Rejected unless `check` is `clones`."}
+                        "description": "Clone-only filter: ignore groups whose members are smaller than this AST node count. Rejected unless `check` is `clones`."}
                 },
-                "required": ["check"],
                 "additionalProperties": false
             }),
         ),
@@ -2962,8 +2974,22 @@ Candidate list to verify, not a delete list.",
         "diagnostics" => json!({
             "type": "object",
             "properties": {
+                "schema_version": {"type": "integer",
+                    "description": "Schema version of the combined four-panel diagnostics envelope when `check` is omitted."},
+                "generation_id": {"type": ["integer", "null"]},
+                "source_freshness": {"type": "object"},
+                "resolution": {"type": ["string", "object"]},
+                "scoped_paths": {"type": "array", "items": {"type": "string"}},
+                "dead": {"type": "object",
+                    "description": "Dead-symbol panel when `check` is omitted."},
+                "unwired": {"type": "object",
+                    "description": "Unwired-file candidates panel when `check` is omitted."},
+                "clones": {"type": "object",
+                    "description": "Clone groups panel when `check` is omitted."},
+                "graph_intel": {"type": "object",
+                    "description": "Graph intelligence panel when `check` is omitted."},
                 "check": {"type": "string",
-                    "description": "Which diagnostic check ran: `dead_symbols`, `clones`, or `graph_health`."},
+                    "description": "Which legacy single check ran (`dead_symbols`, `clones`, or `graph_health`). Omitted for the combined four-panel report."},
                 "items": {"type": "array",
                     "description": "Dead-symbol rows when `check` is `dead_symbols`."},
                 "dead_clusters": {"type": "array",
@@ -2976,7 +3002,7 @@ Candidate list to verify, not a delete list.",
                 "signed_symbols": {"type": "integer"},
                 "unsigned_symbols": {"type": "integer"},
                 "available": {"type": "boolean",
-                    "description": "Whether `code_graph.json` health panels were loaded when `check` is `graph_health`."},
+                    "description": "Whether live graph-health panels were computed when `check` is `graph_health`."},
                 "reason": {"type": ["string", "null"]},
                 "path": {"type": ["string", "null"]},
                 "god_nodes": {"type": "array"},
@@ -2997,7 +3023,6 @@ Candidate list to verify, not a delete list.",
                 "hotspots_truncated": {"type": "boolean"},
                 "hotspots_churn_truncated": {"type": "boolean"}
             },
-            "required": ["check"],
             "additionalProperties": true
         }),
         "bloat" => json!({
@@ -3854,6 +3879,10 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
         {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }
+    } else if cmd == "diagnostics" {
+        if let Err(reason) = fold_one_alias(&mut object, "path", "paths") {
+            return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
+        }
     }
 
     object.insert("cmd".to_string(), Value::String(cmd.to_string()));
@@ -4180,10 +4209,13 @@ devmap_architecture (layers, subsystems).\n\
 - Impact: devmap_impact (callers), devmap_neighbors (batch callers+callees), \
 devmap_affected_tests (tests), devmap_preview (unsaved edit).\n\
 - Diff/audit: devmap_blast (diff/line impact), devmap_suspects (regression commits), \
-devmap_dead_symbols, devmap_clones, devmap_diagnostics, devmap_bloat, devmap_intel, \
+devmap_diagnostics (broad live sweep: dead, unwired, clones, graph intel) vs single-domain \
+filters: devmap_dead_symbols (lang/kind/confidence), devmap_clones (near/block/cross-file), \
+devmap_intel (one graph-intel section); devmap_bloat, devmap_arch_check (arch rules), \
 devmap_semantic_conflicts (branch/worktree overlap), devmap_doc_drift, devmap_cypher.\n\
 - Routes: devmap_routes, devmap_api_impact.\n\
-- Workspace: devmap_workspace_search, devmap_workspace_links, devmap_federate_impact.\n\
+- Workspace: devmap_workspace_search, devmap_workspace_links, devmap_federate_impact, \
+devmap_workspace_clones, devmap_workspace_dead.\n\
 Check truncated and walk_incomplete before reading empty results as absence; if empty or \
 missing, inspect devmap_status and read source files directly.";
 
@@ -4193,8 +4225,10 @@ absolute repo_path on every call and verify repository.root (Cursor shares one p
 tabs).\n\
 Core tools: devmap_search (name), devmap_ask_evidence (behavior+source+tests), devmap_explore \
 (symbol+neighborhood), devmap_impact (callers), devmap_trace (call paths), devmap_affected_tests \
-(tests), devmap_architecture (layers, subsystems), devmap_dead_symbols (unused code), \
-devmap_clones (duplicate bodies), devmap_diagnostics (dead code, clones, graph health).\n\
+(tests), devmap_architecture (layers, subsystems), devmap_diagnostics (broad live sweep: dead, \
+unwired, clones, graph intel) vs single-domain filters: devmap_dead_symbols (filtered unused code), \
+devmap_clones (near/block/cross-file clones), or devmap_intel (full profile/CLI for one graph-intel \
+section).\n\
 Check truncated and walk_incomplete before treating empty results as absence; if answers are \
 empty or missing, inspect devmap_status and read source files directly.";
 
@@ -8300,6 +8334,77 @@ pub fn entry() -> i32 {
                     entry.name
                 );
             }
+        }
+    }
+
+    #[test]
+    fn instructions_cover_all_registered_tools_and_diagnostics_routing() {
+        for &(tool_name, _) in super::TOOLS {
+            assert!(
+                super::INSTRUCTIONS_ALL.contains(tool_name),
+                "INSTRUCTIONS_ALL must mention registered tool '{tool_name}'"
+            );
+        }
+        for &tool_name in super::CORE_TOOL_NAMES {
+            assert!(
+                super::INSTRUCTIONS_CORE.contains(tool_name),
+                "INSTRUCTIONS_CORE must mention core tool '{tool_name}'"
+            );
+        }
+        let (diag_desc, _) = super::describe("diagnostics");
+        for (label, text) in [
+            ("INSTRUCTIONS_ALL", super::INSTRUCTIONS_ALL),
+            ("INSTRUCTIONS_CORE", super::INSTRUCTIONS_CORE),
+            ("devmap_diagnostics description", diag_desc),
+        ] {
+            for tool_name in [
+                "devmap_diagnostics",
+                "devmap_dead_symbols",
+                "devmap_clones",
+                "devmap_intel",
+            ] {
+                assert!(
+                    text.contains(tool_name),
+                    "{label} must reference '{tool_name}' for routing guidance"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostics_to_ipc_command_supports_optional_check_paths_and_no_churn() {
+        let cmd = super::to_ipc_command(
+            "devmap_diagnostics",
+            Some(&json!({"budget": 3000, "path": "src/a.rs", "no_churn": true})),
+        )
+        .expect("omitted check with path and no_churn must parse");
+        match cmd {
+            crate::protocol::IpcCommand::Diagnostics {
+                check,
+                budget,
+                paths,
+                no_churn,
+                ..
+            } => {
+                assert_eq!(check, None);
+                assert_eq!(budget, 3000);
+                assert_eq!(paths, vec!["src/a.rs".to_string()]);
+                assert!(no_churn);
+            }
+            other => panic!("expected Diagnostics, got {other:?}"),
+        }
+
+        let cmd = super::to_ipc_command(
+            "devmap_diagnostics",
+            Some(&json!({"paths": ["src/a.rs", "src/b.rs"]})),
+        )
+        .expect("omitted check with multiple paths must parse");
+        match cmd {
+            crate::protocol::IpcCommand::Diagnostics { check, paths, .. } => {
+                assert_eq!(check, None);
+                assert_eq!(paths, vec!["src/a.rs".to_string(), "src/b.rs".to_string()]);
+            }
+            other => panic!("expected Diagnostics, got {other:?}"),
         }
     }
 

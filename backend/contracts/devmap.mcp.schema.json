@@ -1051,7 +1051,7 @@
             "type": "integer"
           },
           "check": {
-            "description": "Which diagnostic check to run: `dead_symbols`, `clones`, or `graph_health`.",
+            "description": "Optional legacy single-check mode: `dead_symbols`, `clones`, or `graph_health`. Omit to run the live four-panel report (`dead`, `unwired`, `clones`, `graph_intel`).",
             "enum": [
               "dead_symbols",
               "clones",
@@ -1072,11 +1072,27 @@
             "minimum": 1,
             "type": "integer"
           },
+          "no_churn": {
+            "default": false,
+            "description": "Skip git-log churn computation when running the combined diagnostics report (`hotspots_computed` will be false).",
+            "type": "boolean"
+          },
           "path": {
-            "description": "Clone-only filter: repository-relative file or directory (or absolute path under the indexed root). Rejected unless `check` is `clones`.",
+            "description": "One repository-relative file or directory prefix (or absolute path under the indexed root). Same as a single entry of `paths`.",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
+          },
+          "paths": {
+            "description": "Scope findings to one or more repository-relative files or directories (or absolute paths under the indexed root). Omit for generation-wide diagnostics.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
           },
           "repo_path": {
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
@@ -1086,7 +1102,6 @@
           }
         },
         "required": [
-          "check",
           "repo_path"
         ],
         "type": "object"

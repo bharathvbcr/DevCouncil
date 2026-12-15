@@ -472,15 +472,39 @@ def compute_score(items, scale, offset):
         .arg("--db")
         .arg(&db)
         .arg("build")
-        .arg("--manifest")
         .arg(&dir)
         .output()
-        .expect("devmap build --manifest runs");
+        .expect("devmap build runs");
     assert!(
         built.status.success(),
-        "devmap build --manifest must succeed: {}",
+        "devmap build must succeed: {}",
         String::from_utf8_lossy(&built.stderr)
     );
+    assert!(
+        !devmap_query::paths::code_graph_path(&dir).exists(),
+        "test must prove devmap_diagnostics works on fresh SQLite without code_graph.json"
+    );
+
+    // Run CLI `devmap diagnostics --json` for parity comparison with omitted `check`.
+    let cli_diag_out = Command::new(devmap())
+        .arg("--db")
+        .arg(&db)
+        .arg("--json")
+        .arg("diagnostics")
+        .arg("--budget")
+        .arg("2000")
+        .arg("--path")
+        .arg("src/dup_a.py")
+        .arg("--no-churn")
+        .output()
+        .expect("devmap diagnostics --json runs");
+    assert!(
+        cli_diag_out.status.success(),
+        "devmap diagnostics --json must succeed: {}",
+        String::from_utf8_lossy(&cli_diag_out.stderr)
+    );
+    let cli_diag: Value =
+        serde_json::from_slice(&cli_diag_out.stdout).expect("CLI diagnostics JSON parses");
 
     let mut server = Server::spawn(&db, &[("DEVMAP_MCP_TOOLS", "core")]);
     server.request(
@@ -494,13 +518,57 @@ def compute_score(items, scale, offset):
         "initialize",
     );
 
-    // 1. dead_symbols via devmap_diagnostics in core mode.
+    // 0. Omitted `check` returns live four-panel report matching `devmap diagnostics`.
+    let combined_reply = server.request(
+        json!(10),
+        "tools/call",
+        json!({
+            "name": "devmap_diagnostics",
+            "arguments": {
+                "budget": 2000,
+                "paths": ["src/dup_a.py"],
+                "no_churn": true
+            }
+        }),
+        "devmap_diagnostics live four-panel report",
+    );
+    assert_eq!(
+        combined_reply["result"]["isError"],
+        json!(false),
+        "{combined_reply}"
+    );
+    let combined_sc = &combined_reply["result"]["structuredContent"];
+    assert!(combined_sc.get("check").is_none(), "{combined_sc}");
+    assert_eq!(combined_sc["dead"], cli_diag["dead"], "{combined_sc}");
+    assert_eq!(combined_sc["unwired"], cli_diag["unwired"], "{combined_sc}");
+    assert_eq!(combined_sc["clones"], cli_diag["clones"], "{combined_sc}");
+    assert_eq!(
+        combined_sc["graph_intel"], cli_diag["graph_intel"],
+        "{combined_sc}"
+    );
+    assert_eq!(
+        combined_sc["scoped_paths"],
+        json!(["src/dup_a.py"]),
+        "{combined_sc}"
+    );
+    assert_eq!(
+        combined_sc["graph_intel"]["hotspots_computed"],
+        json!(false),
+        "{combined_sc}"
+    );
+    assert!(
+        devmap_serve::mcp::structured_content_violation("devmap_diagnostics", combined_sc)
+            .is_none(),
+        "{combined_sc}"
+    );
+
+    // 1. dead_symbols via devmap_diagnostics in core mode (with `path` accepted).
     let dead_reply = server.request(
         json!(2),
         "tools/call",
         json!({
             "name": "devmap_diagnostics",
-            "arguments": {"check": "dead_symbols", "budget": 2000}
+            "arguments": {"check": "dead_symbols", "budget": 2000, "path": "src/dup_a.py"}
         }),
         "devmap_diagnostics dead_symbols",
     );
@@ -548,13 +616,14 @@ def compute_score(items, scale, offset):
         "{clones_sc}"
     );
 
-    // 3. graph_health via devmap_diagnostics in core mode.
+    // 3. graph_health via devmap_diagnostics in core mode — live SQLite without code_graph.json,
+    //    honoring `budget` and `path`.
     let health_reply = server.request(
         json!(4),
         "tools/call",
         json!({
             "name": "devmap_diagnostics",
-            "arguments": {"check": "graph_health"}
+            "arguments": {"check": "graph_health", "budget": 2000, "path": "src/dup_a.py"}
         }),
         "devmap_diagnostics graph_health",
     );
@@ -566,6 +635,7 @@ def compute_score(items, scale, offset):
     let health_sc = &health_reply["result"]["structuredContent"];
     assert_eq!(health_sc["check"], json!("graph_health"), "{health_sc}");
     assert_eq!(health_sc["available"], json!(true), "{health_sc}");
+    assert_eq!(health_sc["path"], json!("src/dup_a.py"), "{health_sc}");
     assert!(health_sc["god_nodes"].is_array(), "{health_sc}");
     assert_eq!(health_sc["god_nodes_computed"], json!(true), "{health_sc}");
     assert!(health_sc["circular_imports"].is_array(), "{health_sc}");
@@ -591,7 +661,7 @@ def compute_score(items, scale, offset):
         "{health_sc}"
     );
 
-    // 4. Strict validation: clone-only filters rejected when check != "clones".
+    // 4. Strict validation: clone-only filters (`kind`, `min_nodes`) rejected when check != "clones".
     let bad_reply = server.request(
         json!(5),
         "tools/call",
@@ -608,11 +678,26 @@ def compute_score(items, scale, offset):
         "tools/call",
         json!({
             "name": "devmap_diagnostics",
-            "arguments": {"check": "graph_health", "path": "src/dup_a.py"}
+            "arguments": {"check": "graph_health", "min_nodes": 5}
         }),
         "devmap_diagnostics rejects clone-only params for graph_health",
     );
     assert_eq!(bad_health["result"]["isError"], json!(true), "{bad_health}");
+
+    let bad_combined = server.request(
+        json!(7),
+        "tools/call",
+        json!({
+            "name": "devmap_diagnostics",
+            "arguments": {"kind": "exact"}
+        }),
+        "devmap_diagnostics rejects clone-only params when check is omitted",
+    );
+    assert_eq!(
+        bad_combined["result"]["isError"],
+        json!(true),
+        "{bad_combined}"
+    );
 
     server.shutdown();
 }
