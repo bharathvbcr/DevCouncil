@@ -106,6 +106,9 @@ type CLIRunner struct {
 	DevMapBin         string
 	DCVerifyBin       string
 	DCRedactBin       string
+	DCGrepBin         string
+	DCStoreBin        string
+	ManviBin          string
 	BuildIndex        bool
 	Timeout           time.Duration
 	InitialFetchDepth int
