@@ -105,6 +105,15 @@ func NewServer(cfg ServerConfig) *Server {
 		jobTimeout = DefaultJobTimeout
 	}
 
+	if cfg.GitHub != nil {
+		if _, already := cfg.GitHub.(*ScrubbingGitHubClient); !already {
+			cfg.GitHub = &ScrubbingGitHubClient{
+				Inner:    cfg.GitHub,
+				Scrubber: cfg.Scrubber,
+			}
+		}
+	}
+
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:        cfg,
@@ -710,6 +719,7 @@ func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report
 
 	rendered, err := prgate.RenderScrubbed(ctx, report, s.cfg.Scrubber)
 	var summary string
+	var annotations []CheckRunAnnotation
 	if err != nil {
 		// Fail closed if egress scrubbing itself fails: never leak unscrubbed output
 		// and never report success when egress scrubbing failed.
@@ -717,13 +727,9 @@ func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report
 		title = "DevCouncil PR Gate: egress scrubbing failed (failing closed)"
 		summary = "Egress redaction failed while rendering the PR Gate summary; failing closed."
 	} else {
-		summary = rendered.Markdown
-		if len(summary) > MaxCheckRunSummaryBytes {
-			summary = summary[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
-		}
+		summary = enforceMaxSummaryBytes(rendered.Markdown)
+		annotations = buildCheckAnnotations(report)
 	}
-
-	annotations := buildCheckAnnotations(report)
 
 	return CheckRunRequest{
 		Name:       CheckRunName,
