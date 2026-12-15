@@ -270,9 +270,7 @@ fn resolve_contained_file(repo_root: &Path, rel_path: &str) -> Result<(PathBuf, 
     }
     let clean_rel = canonical_file
         .strip_prefix(&canonical_root)
-        .map_err(|_| {
-            format!("path_outside_repo_root: '{rel_path}' escapes repository root")
-        })?
+        .map_err(|_| format!("path_outside_repo_root: '{rel_path}' escapes repository root"))?
         .to_string_lossy()
         .replace('\\', "/");
 
@@ -502,7 +500,8 @@ pub fn replace_symbol_body(
     let (canonical_file, rel_path) = resolve_contained_file(&repo_root, file)?;
     policy.check_write(&rel_path)?;
 
-    let (source, extraction) = read_and_verify_file(&canonical_file, &rel_path, content_hash, store)?;
+    let (source, extraction) =
+        read_and_verify_file(&canonical_file, &rel_path, content_hash, store)?;
     let sym = resolve_unique_symbol(&extraction, symbol, &source)?;
     let prev_hash = self::content_hash(source.as_bytes());
 
@@ -542,7 +541,8 @@ pub fn insert_after_symbol(
     let (canonical_file, rel_path) = resolve_contained_file(&repo_root, file)?;
     policy.check_write(&rel_path)?;
 
-    let (source, extraction) = read_and_verify_file(&canonical_file, &rel_path, content_hash, store)?;
+    let (source, extraction) =
+        read_and_verify_file(&canonical_file, &rel_path, content_hash, store)?;
     let sym = resolve_unique_symbol(&extraction, symbol, &source)?;
     let prev_hash = self::content_hash(source.as_bytes());
 
@@ -587,7 +587,8 @@ pub fn safe_delete_symbol(
     let (canonical_file, rel_path) = resolve_contained_file(&repo_root, file)?;
     policy.check_write(&rel_path)?;
 
-    let (source, extraction) = read_and_verify_file(&canonical_file, &rel_path, content_hash, store)?;
+    let (source, extraction) =
+        read_and_verify_file(&canonical_file, &rel_path, content_hash, store)?;
     let sym = resolve_unique_symbol(&extraction, symbol, &source)?;
     let prev_hash = self::content_hash(source.as_bytes());
 
@@ -699,13 +700,13 @@ pub fn rename_symbol(
         hash_map.insert(norm_k, v.clone());
     }
     if let Some(h) = content_hash {
-        hash_map.entry(def_rel.clone()).or_insert_with(|| h.to_string());
+        hash_map
+            .entry(def_rel.clone())
+            .or_insert_with(|| h.to_string());
     }
 
     let def_expected_hash = hash_map.get(&def_rel).ok_or_else(|| {
-        format!(
-            "missing_content_hash: content_hash is required for defining file '{def_rel}'"
-        )
+        format!("missing_content_hash: content_hash is required for defining file '{def_rel}'")
     })?;
     let (def_source, def_extraction) =
         read_and_verify_file(&def_canonical, &def_rel, def_expected_hash, store)?;
@@ -1051,9 +1052,12 @@ mod tests {
 
     #[test]
     fn safe_delete_blocks_live_callers_and_allows_unreferenced_symbol() {
-        let core_src = "def live_helper(x):\n    return x + 1\n\ndef unused_helper(x):\n    return x - 1\n";
-        let caller_src = "from core import live_helper\n\ndef entry(x):\n    return live_helper(x)\n";
-        let (root, store) = build_temp_workspace(&[("core.py", core_src), ("caller.py", caller_src)]);
+        let core_src =
+            "def live_helper(x):\n    return x + 1\n\ndef unused_helper(x):\n    return x - 1\n";
+        let caller_src =
+            "from core import live_helper\n\ndef entry(x):\n    return live_helper(x)\n";
+        let (root, store) =
+            build_temp_workspace(&[("core.py", core_src), ("caller.py", caller_src)]);
         let allow_all = WritePolicy::new(vec!["**".into()], vec![]);
         let hash = content_hash(core_src.as_bytes());
 
@@ -1094,8 +1098,10 @@ mod tests {
     #[test]
     fn multi_file_rename_refuses_atomically_on_partial_failure_and_succeeds_when_valid() {
         let core_src = "def compute_total(rows):\n    return sum(rows)\n";
-        let caller_src = "from core import compute_total\n\ndef run(rows):\n    return compute_total(rows)\n";
-        let (root, store) = build_temp_workspace(&[("core.py", core_src), ("caller.py", caller_src)]);
+        let caller_src =
+            "from core import compute_total\n\ndef run(rows):\n    return compute_total(rows)\n";
+        let (root, store) =
+            build_temp_workspace(&[("core.py", core_src), ("caller.py", caller_src)]);
         let core_hash = content_hash(core_src.as_bytes());
         let caller_hash = content_hash(caller_src.as_bytes());
 
@@ -1116,8 +1122,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("write_policy_denied"), "unexpected: {err}");
-        assert_eq!(std::fs::read_to_string(root.join("core.py")).unwrap(), core_src);
-        assert_eq!(std::fs::read_to_string(root.join("caller.py")).unwrap(), caller_src);
+        assert_eq!(
+            std::fs::read_to_string(root.join("core.py")).unwrap(),
+            core_src
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("caller.py")).unwrap(),
+            caller_src
+        );
 
         // 2. Missing caller.py hash -> atomic refusal, neither file modified.
         let allow_all = WritePolicy::new(vec!["**".into()], vec![]);
@@ -1135,8 +1147,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("missing_content_hash"), "unexpected: {err}");
-        assert_eq!(std::fs::read_to_string(root.join("core.py")).unwrap(), core_src);
-        assert_eq!(std::fs::read_to_string(root.join("caller.py")).unwrap(), caller_src);
+        assert_eq!(
+            std::fs::read_to_string(root.join("core.py")).unwrap(),
+            core_src
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("caller.py")).unwrap(),
+            caller_src
+        );
 
         // 3. Full valid hashes + policy -> both files updated cleanly.
         let res = rename_symbol(
@@ -1170,15 +1188,27 @@ mod tests {
             match name {
                 "devmap_replace_symbol_body" | "devmap_insert_after_symbol" => {
                     assert_eq!(ann["readOnlyHint"], json!(false), "{name} readOnlyHint");
-                    assert_eq!(ann["destructiveHint"], json!(false), "{name} destructiveHint");
+                    assert_eq!(
+                        ann["destructiveHint"],
+                        json!(false),
+                        "{name} destructiveHint"
+                    );
                 }
                 "devmap_rename_symbol" | "devmap_safe_delete_symbol" => {
                     assert_eq!(ann["readOnlyHint"], json!(false), "{name} readOnlyHint");
-                    assert_eq!(ann["destructiveHint"], json!(true), "{name} destructiveHint");
+                    assert_eq!(
+                        ann["destructiveHint"],
+                        json!(true),
+                        "{name} destructiveHint"
+                    );
                 }
                 _ => {
                     assert_eq!(ann["readOnlyHint"], json!(true), "{name} readOnlyHint");
-                    assert_eq!(ann["destructiveHint"], json!(false), "{name} destructiveHint");
+                    assert_eq!(
+                        ann["destructiveHint"],
+                        json!(false),
+                        "{name} destructiveHint"
+                    );
                 }
             }
         }

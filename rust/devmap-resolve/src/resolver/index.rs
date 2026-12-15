@@ -1605,6 +1605,15 @@ impl Resolver {
                             }
                         }
                     }
+                    // C# `using` directives (namespaces, `using static`, and
+                    // aliases) are resolved semantically via `CSharpIndex` in
+                    // `csharp_using.rs`; populating the generic flat
+                    // `import_bindings` table with a namespace name or alias
+                    // pointing at `targets[0]` would intercept C# type/call
+                    // resolution before `csharp_using.rs` runs.
+                    if ext.language == "csharp" {
+                        continue;
+                    }
                     let local = alias.map(str::to_string).unwrap_or_else(|| {
                         Self::import_local_name(&ext.language, &imp.module_specifier)
                     });

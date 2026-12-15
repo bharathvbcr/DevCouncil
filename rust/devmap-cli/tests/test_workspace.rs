@@ -46,6 +46,7 @@ fn build_repo(root: &Path, files: &[(&str, &str)]) {
                 discovery_refusals: None,
                 over_limit: None,
                 package_manifests: None,
+                architecture: None,
                 verify_every_row: false,
             },
         )
@@ -923,6 +924,216 @@ fn cli_workspace_sync_and_check_freshness_flags() {
         "--check-freshness",
     ]);
     assert_eq!(full_list["repos"][0]["healthy"], false, "{full_list:#}");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cli_federate_clones_supports_near_blocks_and_include_tests() {
+    let base = scratch("cli-federate-clones-near-blocks");
+    let repo_a = base.join("svc-a");
+    let repo_b = base.join("svc-b");
+
+    let near_a = r#"def process_orders(orders, tax_rate, discount):
+    subtotal = 0
+    for order in orders:
+        if order.active:
+            subtotal += order.price * order.qty
+            subtotal -= discount
+        else:
+            subtotal -= order.fee
+    tax = subtotal * tax_rate
+    final_total = subtotal + tax
+    return final_total
+"#;
+    let near_b = r#"def process_invoices(orders, tax_rate, discount):
+    subtotal = 0
+    for order in orders:
+        if order.active:
+            subtotal += order.price * order.qty
+            subtotal -= discount
+        else:
+            subtotal -= order.fee
+    tax = subtotal * tax_rate
+    audit_log(subtotal, tax)
+    final_total = subtotal + tax
+    return final_total
+"#;
+    let shared_loop = r#"    for row in rows:
+        if row.active:
+            total += row.amount * rate
+            total += row.bonus * rate
+        else:
+            total -= row.penalty * rate
+"#;
+    let handler_a = format!(
+        "def handle_alpha(rows, rate, cfg):\n    prefix = cfg.get('a')\n    total = 0\n{shared_loop}    return f'{{prefix}}:{{total}}'\n"
+    );
+    let handler_b = format!(
+        "def handle_beta(rows, rate, sink):\n    sink.start()\n    total = 0\n{shared_loop}    sink.emit(total)\n    sink.flush()\n    return total\n"
+    );
+    let test_helper = r#"def assert_totals(rows, expected, tolerance):
+    total = 0
+    for row in rows:
+        if row.active:
+            total += row.amount * row.qty
+        else:
+            total -= row.penalty
+    diff = abs(total - expected)
+    assert diff <= tolerance
+    return total
+"#;
+
+    build_repo(
+        &repo_a,
+        &[
+            ("src/lib.py", &format!("{near_a}\n{handler_a}\n")),
+            ("tests/helper_test.py", test_helper),
+        ],
+    );
+    build_repo(
+        &repo_b,
+        &[
+            ("src/lib.py", &format!("{near_b}\n{handler_b}\n")),
+            ("tests/helper_test.py", test_helper),
+        ],
+    );
+
+    let ws_path = base.join("workspace.json");
+    std::fs::write(
+        &ws_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 1,
+            "repos": [
+                {"name": "svc-a", "root": repo_a},
+                {"name": "svc-b", "root": repo_b},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_devmap");
+
+    // 1. `--kind near --cross-repo-only` returns real Near groups in JSON and prints `sim=` in text.
+    let near_json = std::process::Command::new(bin)
+        .args([
+            "--json",
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--kind",
+            "near",
+            "--cross-repo-only",
+        ])
+        .output()
+        .expect("run federate clones --kind near --json");
+    assert!(
+        near_json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&near_json.stderr)
+    );
+    let parsed_near: serde_json::Value = serde_json::from_slice(&near_json.stdout).unwrap();
+    let near_groups = parsed_near["groups"].as_array().unwrap();
+    assert!(
+        !near_groups.is_empty()
+            && near_groups
+                .iter()
+                .all(|g| g["kind"] == "Near" && g["similarity"].is_number()),
+        "expected Near clone groups with similarity: {parsed_near}"
+    );
+
+    let near_human = std::process::Command::new(bin)
+        .args([
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--kind",
+            "near",
+            "--cross-repo-only",
+        ])
+        .output()
+        .expect("run federate clones --kind near");
+    assert!(near_human.status.success());
+    let near_text = String::from_utf8_lossy(&near_human.stdout);
+    assert!(
+        near_text.contains("sim=") && near_text.contains("process_orders"),
+        "expected similarity percentage in human output: {near_text}"
+    );
+
+    // 2. `--granularity blocks --cross-repo-only` prints `[block]` and `block=` in text.
+    let blocks_human = std::process::Command::new(bin)
+        .args([
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--granularity",
+            "blocks",
+            "--cross-repo-only",
+        ])
+        .output()
+        .expect("run federate clones --granularity blocks");
+    assert!(blocks_human.status.success());
+    let blocks_text = String::from_utf8_lossy(&blocks_human.stdout);
+    assert!(
+        blocks_text.contains("[block]") && blocks_text.contains("block="),
+        "expected block label and block kind in human output: {blocks_text}"
+    );
+
+    // 3. Default excludes tests; `--include-tests` includes them.
+    let no_tests = std::process::Command::new(bin)
+        .args([
+            "--json",
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--kind",
+            "exact",
+        ])
+        .output()
+        .unwrap();
+    assert!(no_tests.status.success());
+    assert!(
+        !String::from_utf8_lossy(&no_tests.stdout).contains("assert_totals"),
+        "test helper should be excluded by default"
+    );
+
+    let with_tests = std::process::Command::new(bin)
+        .args([
+            "--json",
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--kind",
+            "exact",
+            "--include-tests",
+        ])
+        .output()
+        .unwrap();
+    assert!(with_tests.status.success());
+    assert!(
+        String::from_utf8_lossy(&with_tests.stdout).contains("assert_totals"),
+        "test helper should be included with --include-tests"
+    );
+
+    // 4. Invalid `--min-similarity` fails cleanly.
+    let bad_sim = std::process::Command::new(bin)
+        .args([
+            "federate",
+            "clones",
+            "--workspace",
+            ws_path.to_str().unwrap(),
+            "--min-similarity",
+            "0.0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_sim.status.success(), "min_similarity=0.0 must fail");
 
     let _ = std::fs::remove_dir_all(&base);
 }

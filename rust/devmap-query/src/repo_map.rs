@@ -356,7 +356,8 @@ pub fn build_repo_map(
             .map(|text| compute_line_starts(&text))
         });
         if let Some(starts) = line_starts.as_deref() {
-            let (start_line, end_line) = byte_span_to_lines(starts, sym.span.start_byte, sym.span.end_byte);
+            let (start_line, end_line) =
+                byte_span_to_lines(starts, sym.span.start_byte, sym.span.end_byte);
             item.start_line = start_line;
             item.end_line = end_line;
             item.lines_from_bytes = false;
@@ -413,9 +414,9 @@ fn byte_span_to_lines(starts: &[usize], start_byte: usize, end_byte: usize) -> (
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use devmap_extract::model::{ExtractedSymbol, Span};
     use devmap_store::StoredEdge;
+    use std::sync::Arc;
 
     fn make_symbol(file: &str, name: &str, start: usize, end: usize, sig: &str) -> ExtractedSymbol {
         ExtractedSymbol {
@@ -434,6 +435,7 @@ mod tests {
             declaration_hash: None,
             return_type: None,
             php_namespace: None,
+            is_test_scoped: false,
         }
     }
 
@@ -478,17 +480,39 @@ mod tests {
             make_extraction(
                 "src/a.rs",
                 "rust",
-                vec![make_symbol("src/a.rs", "caller_a", 0, 20, "pub fn caller_a()")],
+                vec![make_symbol(
+                    "src/a.rs",
+                    "caller_a",
+                    0,
+                    20,
+                    "pub fn caller_a()",
+                )],
             ),
             make_extraction(
                 "src/b.rs",
                 "rust",
-                vec![make_symbol("src/b.rs", "caller_b", 0, 20, "pub fn caller_b()")],
+                vec![make_symbol(
+                    "src/b.rs",
+                    "caller_b",
+                    0,
+                    20,
+                    "pub fn caller_b()",
+                )],
             ),
         ];
         let stored_edges = vec![
-            make_edge("src/a.rs", "src/a.rs::caller_a", "src/core.rs", "src/core.rs::hub"),
-            make_edge("src/b.rs", "src/b.rs::caller_b", "src/core.rs", "src/core.rs::hub"),
+            make_edge(
+                "src/a.rs",
+                "src/a.rs::caller_a",
+                "src/core.rs",
+                "src/core.rs::hub",
+            ),
+            make_edge(
+                "src/b.rs",
+                "src/b.rs::caller_b",
+                "src/core.rs",
+                "src/core.rs::hub",
+            ),
         ];
         let edges = GenerationEdges::build(Arc::new(stored_edges), None).expect("build edges");
 
@@ -538,12 +562,24 @@ mod tests {
             make_extraction(
                 "src/alpha.rs",
                 "rust",
-                vec![make_symbol("src/alpha.rs", "alpha_fn", 0, 20, "pub fn alpha_fn()")],
+                vec![make_symbol(
+                    "src/alpha.rs",
+                    "alpha_fn",
+                    0,
+                    20,
+                    "pub fn alpha_fn()",
+                )],
             ),
             make_extraction(
                 "src/beta.rs",
                 "rust",
-                vec![make_symbol("src/beta.rs", "beta_fn", 0, 20, "pub fn beta_fn()")],
+                vec![make_symbol(
+                    "src/beta.rs",
+                    "beta_fn",
+                    0,
+                    20,
+                    "pub fn beta_fn()",
+                )],
             ),
         ];
 
@@ -570,7 +606,13 @@ mod tests {
         let exts = vec![make_extraction(
             ".env.local",
             "dotenv",
-            vec![make_symbol(".env.local", "API_KEY", 0, 20, "API_KEY=supersecret")],
+            vec![make_symbol(
+                ".env.local",
+                "API_KEY",
+                0,
+                20,
+                "API_KEY=supersecret",
+            )],
         )];
 
         let report = build_repo_map(

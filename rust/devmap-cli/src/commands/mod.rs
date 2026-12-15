@@ -53,6 +53,7 @@ pub(crate) mod routes;
 pub(crate) mod savings;
 pub(crate) mod search;
 pub(crate) mod seed;
+pub(crate) mod semantic_conflicts;
 pub(crate) mod serve;
 pub(crate) mod session_report;
 pub(crate) mod shape_check;
@@ -163,6 +164,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::LeanTcb(args) => lean_tcb::run(cli, args),
         Commands::ApiImpact(args) => api_impact::run(cli, args),
         Commands::BreakingCheck(args) => breaking_check::run(cli, args),
+        Commands::SemanticConflicts(args) => semantic_conflicts::run(cli, args),
         Commands::Html(args) => html::run(cli, args),
         Commands::Hook(args) => hook::run(cli, args),
         Commands::Logs(args) => logs::run(cli, args),
