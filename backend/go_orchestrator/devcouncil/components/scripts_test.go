@@ -144,13 +144,125 @@ func TestBootstrapWithoutGoSaysSoAndNamesTheCargoRoute(t *testing.T) {
 	if !ok || exit.ExitCode() != 1 {
 		t.Fatalf("err = %v:\n%s", err, out)
 	}
-	if !strings.Contains(string(out), "go is required") || !strings.Contains(string(out), "cargo install --git") {
-		t.Fatalf("output:\n%s", out)
+	text := string(out)
+	if !strings.Contains(text, "go is required") || !strings.Contains(text, "cargo install --git") {
+		t.Fatalf("output:\n%s", text)
 	}
-	// The route it names is pinned to this checkout's release, never the
-	// default branch.
-	if want := "--tag v" + version.Version + " "; !strings.Contains(string(out), want) {
-		t.Fatalf("the cargo route is not pinned (%q):\n%s", want, out)
+	// Never emit stale releases/latest.
+	if strings.Contains(text, "releases/latest") {
+		t.Fatalf("bootstrap must never emit releases/latest:\n%s", text)
+	}
+
+	// Check whether v<version.Version> is actually a published git tag in this checkout.
+	tagName := "v" + version.Version
+	tagCheck := exec.Command("git", "-C", root, "rev-parse", "--verify", "--quiet", "refs/tags/"+tagName)
+	tagExists := tagCheck.Run() == nil
+
+	if tagExists {
+		if want := "--tag " + tagName + " "; !strings.Contains(text, want) {
+			t.Fatalf("published tag %s exists but output did not pin it (%q):\n%s", tagName, want, text)
+		}
+		if want := "releases/download/" + tagName + "/devmap-cli-installer.sh"; !strings.Contains(text, want) {
+			t.Fatalf("published tag %s installer URL not pinned (%q):\n%s", tagName, want, text)
+		}
+	} else {
+		// Unpublished version: must NEVER emit --tag v<Version>; must emit --rev <40-char-sha>.
+		if bad := "--tag " + tagName; strings.Contains(text, bad) {
+			t.Fatalf("bootstrap emitted unpublished tag %q:\n%s", bad, text)
+		}
+		headOut, headErr := exec.Command("git", "-C", root, "rev-parse", "HEAD").Output()
+		if headErr != nil {
+			t.Fatalf("git rev-parse HEAD: %v", headErr)
+		}
+		headSHA := strings.TrimSpace(string(headOut))
+		if want := "--rev " + headSHA + " "; !strings.Contains(text, want) {
+			t.Fatalf("unreleased checkout did not emit commit-pinned fallback (%q):\n%s", want, text)
+		}
+	}
+}
+
+func TestBootstrapWithoutGoHonoursLocalReleaseManifest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix bootstrap")
+	}
+	root := repoRoot(t)
+	manifestPath := filepath.Join(t.TempDir(), "release-compat.json")
+	manifestJSON := `{
+  "schema_version": 1,
+  "tag": "v0.2.3",
+  "version": "0.2.3",
+  "commit": "0123456789abcdef0123456789abcdef01234567"
+}
+`
+	if err := os.WriteFile(manifestPath, []byte(manifestJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command("/bin/sh", filepath.Join(root, "scripts", "install.sh"), "devmap")
+	cmd.Env = []string{
+		"PATH=" + t.TempDir(),
+		"DEVCOUNCIL_RELEASE_MANIFEST=" + manifestPath,
+	}
+	out, err := cmd.CombinedOutput()
+	exit, ok := err.(*exec.ExitError)
+	if !ok || exit.ExitCode() != 1 {
+		t.Fatalf("err = %v:\n%s", err, out)
+	}
+	text := string(out)
+	if !strings.Contains(text, "releases/download/v0.2.3/devmap-cli-installer.sh") {
+		t.Fatalf("expected tag-pinned installer URL from manifest:\n%s", text)
+	}
+	if !strings.Contains(text, "--tag v0.2.3 --locked") {
+		t.Fatalf("expected --tag v0.2.3 from manifest:\n%s", text)
+	}
+	if strings.Contains(text, "releases/latest") {
+		t.Fatalf("manifest route must not emit releases/latest:\n%s", text)
+	}
+}
+
+func TestBootstrapWithoutGoRejectsInvalidManifest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix bootstrap")
+	}
+	root := repoRoot(t)
+	cmd := exec.Command("/bin/sh", filepath.Join(root, "scripts", "install.sh"), "devmap")
+	cmd.Env = []string{
+		"PATH=" + t.TempDir(),
+		"DEVCOUNCIL_RELEASE_MANIFEST=" + filepath.Join(t.TempDir(), "missing.json"),
+	}
+	out, err := cmd.CombinedOutput()
+	exit, ok := err.(*exec.ExitError)
+	if !ok || exit.ExitCode() != 1 {
+		t.Fatalf("err = %v:\n%s", err, out)
+	}
+	text := string(out)
+	if !strings.Contains(text, "DEVCOUNCIL_RELEASE_MANIFEST not found") {
+		t.Fatalf("expected missing manifest error:\n%s", text)
+	}
+	if strings.Contains(text, "--tag v"+version.Version) {
+		t.Fatalf("must not fall back to unpublished tag on missing manifest:\n%s", text)
+	}
+}
+
+func TestBootstrapPowerShellUsesManifestAndNeverReleasesLatest(t *testing.T) {
+	root := repoRoot(t)
+	raw, err := os.ReadFile(filepath.Join(root, "scripts", "install.ps1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if strings.Contains(text, "releases/latest") {
+		t.Fatalf("scripts/install.ps1 must not reference releases/latest")
+	}
+	for _, want := range []string{
+		"DEVCOUNCIL_RELEASE_MANIFEST",
+		"release-compat.json",
+		"releases/download/$ResolvedTag/devmap-cli-installer.ps1",
+		"--rev $ResolvedCommit",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("scripts/install.ps1 missing %q", want)
+		}
 	}
 }
 

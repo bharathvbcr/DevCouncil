@@ -1,0 +1,114 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/bharathvbcr/DevCouncil/protocols/release-compat/v1.schema.json",
+  "title": "DevCouncil Release Compatibility Manifest v1",
+  "description": "Published as release-compat.json on every DevCouncil GitHub Release. Drives tag, commit, binary set, and schema parity verification across DevCouncil, Manvi, and Waylode/GitPulse.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "schema_version",
+    "tag",
+    "version",
+    "commit",
+    "generated_at",
+    "schemas",
+    "analysis_binaries",
+    "companion_binaries",
+    "installers",
+    "archives"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "tag": {
+      "type": "string",
+      "pattern": "^v(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$"
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "generated_at": {
+      "type": "string",
+      "minLength": 1
+    },
+    "schemas": {
+      "type": "object",
+      "required": ["devmap_store", "dc_store"],
+      "properties": {
+        "devmap_store": {
+          "type": "object",
+          "required": ["current_schema_version", "min_reader_schema_version"],
+          "properties": {
+            "current_schema_version": { "type": "integer", "minimum": 1 },
+            "min_reader_schema_version": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "dc_store": {
+          "type": "object",
+          "required": ["schema_version", "workbench_schema"],
+          "properties": {
+            "schema_version": { "type": "integer", "minimum": 1 },
+            "workbench_schema": { "type": "integer", "minimum": 1 }
+          }
+        }
+      }
+    },
+    "analysis_binaries": {
+      "type": "array",
+      "items": { "type": "string" },
+      "allOf": [
+        { "contains": { "const": "devmap" } },
+        { "contains": { "const": "dcstore" } },
+        { "contains": { "const": "dcverify" } },
+        { "contains": { "const": "dcgrep" } },
+        { "contains": { "const": "dcredact" } }
+      ]
+    },
+    "companion_binaries": {
+      "type": "array",
+      "items": { "type": "string" },
+      "allOf": [
+        { "contains": { "const": "dcstore" } },
+        { "contains": { "const": "dcverify" } },
+        { "contains": { "const": "dcgrep" } },
+        { "contains": { "const": "dcredact" } }
+      ]
+    },
+    "installers": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name", "sha256"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    },
+    "archives": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name", "sha256"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "target": { "type": "string" },
+          "format": { "type": "string" },
+          "binaries": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        }
+      }
+    }
+  }
+}

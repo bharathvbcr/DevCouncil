@@ -680,6 +680,19 @@ jobs:
         # Second look, after the flattened download. A missing zip must
         # fail the release loudly — never publish a partial set of platforms.
         run: go -C backend/go_orchestrator run ./cmd/dcrelease --artifacts artifacts
+      - name: Generate release-compat.json manifest
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/release-compat.mjs \
+            --tag "$RELEASE_TAG" \
+            --commit "$RELEASE_COMMIT" \
+            --artifacts artifacts \
+            --out artifacts/release-compat.json
+          node scripts/release-compat.mjs --check artifacts/release-compat.json --tag "$RELEASE_TAG"
       - name: Publish GitHub Release notes and archives
         # Notes come from docs/releases/vX.Y.Z.md via --notes-file. They must
         # not travel through GITHUB_ENV (48 KB cap). cargo-dist's
