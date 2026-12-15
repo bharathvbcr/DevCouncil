@@ -35,6 +35,7 @@ pub const STATUS_KEYS: &[&str] = &[
     "edge_resolution_source",
     "edge_confidence_mismatches",
     "resolution_rate",
+    "artifacts",
 ];
 
 /// Canonical JSON Schema for the `devmap_status` output payload.
@@ -62,6 +63,11 @@ pub fn status_output_schema() -> Value {
                 "description": "The same per-language attribution rate `devmap build` \
             prints, persisted on the generation. Includes `by_language`. Null when no generation \
             exists or the summary predates the field — unexplained is not zero."},
+            "artifacts": {"type": "object",
+                "description": "Currency of on-disk architectural artifacts (`repo_map.json`, \
+            `code_graph.json`) relative to `generation_id`, read from `<db>.artifacts.json`. Includes \
+            `current`, `written_from_generation`, `store_generation`, `lag_generations`, `reason`, \
+            `outputs`, and `output_generations`."},
             "candidate_roots": {"type": "array",
                 "description": "MCP roots that currently hold a DevMap store. Present so a \
             shared process can name every repository it could have answered from."},
@@ -363,6 +369,15 @@ pub fn build_status_payload(
             .map(|source| source.label()),
         "edge_confidence_mismatches": store.edge_confidence_mismatches()?,
         "resolution_rate": store.latest_resolution_rate()?,
+        "artifacts": devmap_query::ArtifactCurrency::of(
+            store
+                .path()
+                .and_then(|db| {
+                    devmap_query::ArtifactStamp::read(&devmap_query::artifact_stamp_path(db))
+                })
+                .as_ref(),
+            status.latest_generation,
+        ),
     }))
 }
 
@@ -401,5 +416,6 @@ pub fn unavailable_status_payload(reason: impl Into<String>) -> Value {
         "edge_resolution_source": Value::Null,
         "edge_confidence_mismatches": Value::Null,
         "resolution_rate": Value::Null,
+        "artifacts": devmap_query::ArtifactCurrency::of(None, None),
     })
 }

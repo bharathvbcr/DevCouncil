@@ -75,6 +75,8 @@ pub struct DependenciesArgs {
     pub min_confidence: f32,
     #[serde(default)]
     pub min_rung: Option<String>,
+    #[serde(default)]
+    pub access_modes: Option<Vec<String>>,
 }
 
 /// Canonical arguments for `devmap_impact`.
@@ -89,6 +91,8 @@ pub struct ImpactArgs {
     pub min_confidence: f32,
     #[serde(default)]
     pub min_rung: Option<String>,
+    #[serde(default)]
+    pub access_modes: Option<Vec<String>>,
     #[serde(default)]
     pub layers: bool,
 }
@@ -121,6 +125,8 @@ pub struct NeighborsArgs {
     pub min_confidence: f32,
     #[serde(default)]
     pub min_rung: Option<String>,
+    #[serde(default)]
+    pub access_modes: Option<Vec<String>>,
 }
 
 /// Canonical arguments for `devmap_dead_symbols`.
@@ -128,6 +134,20 @@ pub struct NeighborsArgs {
 pub struct DeadSymbolsArgs {
     #[serde(default = "default_budget")]
     pub budget: u32,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub min_confidence: f32,
 }
 
 /// Canonical arguments for `devmap_clones`.
@@ -141,6 +161,14 @@ pub struct ClonesArgs {
     pub min_nodes: Option<usize>,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub include_tests: bool,
+    #[serde(default)]
+    pub cross_file_only: bool,
+    #[serde(default)]
+    pub min_similarity: Option<f32>,
+    #[serde(default)]
+    pub granularity: Option<String>,
 }
 
 /// Canonical arguments for `devmap_preview`.
@@ -225,6 +253,25 @@ pub fn validate_impact_args(layers: bool, min_rung: Option<&str>) -> Result<(), 
         return Err(
             "impact cannot take both layers and min_rung: the distance bands are walked \
              without a rung floor, so the two halves of the answer would describe \
+             different graphs"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Refuses combining `layers: true` with `access_modes` on `devmap_impact`.
+///
+/// The distance-band walk takes no access-mode filter, so honouring both would
+/// return edges cut to an access mode beside bands that were not.
+pub fn validate_impact_access_modes(
+    layers: bool,
+    access_modes: Option<&[String]>,
+) -> Result<(), String> {
+    if layers && access_modes.is_some() {
+        return Err(
+            "impact cannot take both layers and access_modes: the distance bands are walked \
+             without an access-mode filter, so the two halves of the answer would describe \
              different graphs"
                 .to_string(),
         );

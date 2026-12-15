@@ -41,6 +41,7 @@ fn manifest_for(extractions: Vec<devmap_extract::model::Extraction>) -> serde_js
             name: format!("community-{index}"),
             members: vec![ext.file_path.clone()],
             cohesion_score: 1.0,
+            ..Default::default()
         })
         .collect();
     let analysis = AnalysisSummary {

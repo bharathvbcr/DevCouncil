@@ -5,10 +5,11 @@
 use serde_json::{json, Value};
 
 use crate::{
-    shared_command_for_tool, ASK_DEFAULT_MIN_CONFIDENCE, CLONE_KINDS, DEFAULT_BUDGET,
-    DEFAULT_DEPTH, DEFAULT_EXPLORE_LIMIT, EXPLORE_DEFAULT_BUDGET, MAX_ARG_CHARS, MAX_EXPLORE_LIMIT,
-    MAX_FILTER_CHARS, MAX_NEIGHBOR_TARGETS, MAX_SCOPE_KINDS, MAX_SCOPE_LANGUAGES, MAX_SCOPE_PATHS,
-    MAX_TOKEN_BUDGET, MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
+    shared_command_for_tool, ASK_DEFAULT_MIN_CONFIDENCE, CLONE_GRANULARITIES, CLONE_KINDS,
+    DEFAULT_BUDGET, DEFAULT_DEPTH, DEFAULT_EXPLORE_LIMIT, DEFAULT_NEAR_MIN_SIMILARITY,
+    EXPLORE_DEFAULT_BUDGET, MAX_ARG_CHARS, MAX_EXPLORE_LIMIT, MAX_FILTER_CHARS,
+    MAX_NEIGHBOR_TARGETS, MAX_SCOPE_KINDS, MAX_SCOPE_LANGUAGES, MAX_SCOPE_PATHS, MAX_TOKEN_BUDGET,
+    MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
 };
 
 /// Standard token-budget property for single-budget tools.
@@ -86,6 +87,31 @@ pub fn rung_prop() -> Value {
     fan-out). Omit for no floor. Prefer this to a float `min_confidence`: the rung is the boundary \
     the resolver states. The answer's `rungs` histogram counts the population before the cut, so \
     `filtered_out` says how much this narrowed it. Any other name is refused, never ignored."
+    })
+}
+
+/// The `access_modes` property: filter edges by symbol access mode.
+///
+/// Read from [`devmap_query::AccessMode::ALL`] rather than restated so the
+/// schema enum and `parse_access_modes` never drift. No `default`: absent means
+/// unfiltered and omits `access_accounting` for byte-compatible responses.
+pub fn access_modes_prop() -> Value {
+    let names: Vec<&str> = devmap_query::AccessMode::ALL
+        .iter()
+        .map(|mode| mode.label())
+        .collect();
+    json!({
+        "type": "array",
+        "items": {
+            "type": "string",
+            "enum": names
+        },
+        "minItems": 1,
+        "maxItems": devmap_query::AccessMode::ALL.len(),
+        "description": "Filter edges to matching symbol access modes (`read`, `write`, \
+    `read_write`, `unrecorded`). Omit for unfiltered edges. When set, the response attaches \
+    `access_accounting` with pre-filter counts and keeps `unrecorded` sites strictly distinct from \
+    `read` (propagating `walk_incomplete` when unrecorded sites or caps prevent complete coverage)."
     })
 }
 
@@ -212,19 +238,22 @@ scope echoes the filters that were applied, and total counts only matches that p
             }),
         ),
         "ask_evidence" => (
-            "The `devmap_ask` answer shaped for reading, so the first reads are already done. \
-Three quarters of `budget` go to the hits, in `devmap_ask`'s order; a hit whose lines an earlier \
-hit already prints costs only its lead, so the pack holds every hit `devmap_ask` would at that \
-budget and sometimes more. A quarter goes to `related_tests`: test files that reach the implementation hits over \
-inbound call edges (depth 3), nearest first. The hits are grouped into `files` in rank \
-order. Each unit has a `role`: `test` when its file is a test path or a test runner invokes it (`#[test]`, \
-pytest `test_*`, JUnit `@Test`), else `implementation`; a file is `test` when its path is or all its \
-units are. Each file lists its `units` in line order: \
-the hit with its verbatim source, `qualified_name`, `calls` / `called_by` naming other hits joined \
-by admitted call edges at the same `min_confidence`, and `contained_in` when its lines are already \
-shown by an enclosing hit. Use it for a behaviour question in unfamiliar code; use `devmap_search` \
-for a known name. Pass `path`/`paths` or `language`/`languages` to rank within one subtree or language; \
-`related_tests` is then restricted to it too, and `scope.related_tests_outside_scope` counts what that left out.",
+            "Plain-language behaviour query packed with verbatim source excerpts and related \
+tests, so the first reads are already done. Prefer `devmap_ask_evidence` over `devmap_ask` when \
+exploring unfamiliar behaviour and you want code + tests in one round trip; use `devmap_ask` when \
+you only need lightweight ranked symbol pointers without source bodies, and `devmap_search` for a \
+known name. Three quarters of `budget` go to the hits, in `devmap_ask`'s order; a hit whose lines \
+an earlier hit already prints costs only its lead, so the pack holds every hit `devmap_ask` would \
+at that budget and sometimes more. A quarter goes to `related_tests`: test files that reach the \
+implementation hits over inbound call edges (depth 3), nearest first. The hits are grouped into \
+`files` in rank order. Each unit has a `role`: `test` when its file is a test path or a test \
+runner invokes it (`#[test]`, pytest `test_*`, JUnit `@Test`), else `implementation`; a file is \
+`test` when its path is or all its units are. Each file lists its `units` in line order: the hit \
+with its verbatim source, `qualified_name`, `calls` / `called_by` naming other hits joined by \
+admitted call edges at the same `min_confidence`, and `contained_in` when its lines are already \
+shown by an enclosing hit. Pass `path`/`paths` or `language`/`languages` to rank within one subtree or language; \
+`related_tests` is then restricted to it too, and `scope.related_tests_outside_scope` counts what \
+that left out.",
             json!({
                 "type": "object",
                 "properties": {
@@ -245,8 +274,11 @@ for a known name. Pass `path`/`paths` or `language`/`languages` to rank within o
             }),
         ),
         "deps" => (
-            "What the target depends on — its outbound edges. Accepts a file path or a \
-symbol name. An empty list is complete: read `note` for the inbound edges it left out.",
+            "Direct outbound edges (imports, calls, references) from one file path or symbol \
+name. Use `devmap_dependencies` for immediate outbound dependencies; use `devmap_trace` instead \
+for multi-hop forward call paths or paths between two symbols (`from` -> `to`), and \
+`devmap_neighbors` for both callers and callees across multiple targets. An empty list is \
+complete: read `note` for the inbound edges it left out.",
             json!({
                 "type": "object",
                 "properties": {
@@ -254,21 +286,24 @@ symbol name. An empty list is complete: read `note` for the inbound edges it lef
                         "description": "File path, symbol name, or `file::symbol` to disambiguate a common name."},
                     "budget": budget_prop(DEFAULT_BUDGET),
                     "min_confidence": confidence_prop(),
-                    "min_rung": rung_prop()
+                    "min_rung": rung_prop(),
+                    "access_modes": access_modes_prop()
                 },
                 "required": ["target"],
                 "additionalProperties": false
             }),
         ),
         "impact" => (
-            "Blast radius: what reaches the target, walked in reverse to a depth cap. Use \
-before deleting or changing a symbol. `items` mixes every hop; pass layers=true to get \
-`blast_radius` banded by distance, where depth 1 is the direct callers. `unresolved_namesakes` \
-lists call sites that name the target but were not bound to it (untyped receiver, module \
-loaded by file path) — candidates to verify, not callers. A result carrying walk_incomplete \
-is a partial blast radius, not a complete one. `layers` and `min_rung` are refused together: the \
-distance bands are walked without a rung floor, so honouring both would return two halves that \
-describe different graphs.",
+            "Reverse inbound blast radius for one known symbol or file, walked to a depth cap. \
+Use before deleting or changing a known symbol. Use `devmap_blast` instead for a git diff \
+(`since`) or file line range (`at`), `devmap_neighbors` for batch callers+callees across up to 16 \
+targets, and `devmap_explore` when searching by name and you also want source definitions and \
+callees. `items` mixes every hop; pass layers=true to get `blast_radius` banded by distance, \
+where depth 1 is the direct callers. `unresolved_namesakes` lists call sites that name the target \
+but were not bound to it (untyped receiver, module loaded by file path) — candidates to verify, \
+not callers. A result carrying walk_incomplete is a partial blast radius, not a complete one. \
+`layers` is refused together with `min_rung` or `access_modes`: the distance bands are walked \
+without those filters, so honouring both would return two halves that describe different graphs.",
             json!({
                 "type": "object",
                 "properties": {
@@ -278,6 +313,7 @@ describe different graphs.",
                     "depth": depth_prop(DEFAULT_DEPTH as u32),
                     "min_confidence": confidence_prop(),
                     "min_rung": rung_prop(),
+                    "access_modes": access_modes_prop(),
                     "layers": {"type": "boolean", "default": false,
                         "description": "Also band the reached symbols by hop distance \
             (`blast_radius.layers`). The budget is split between the bands and the edge list."}
@@ -287,8 +323,10 @@ describe different graphs.",
             }),
         ),
         "trace" => (
-            "Forward call paths from a symbol, or the paths between two symbols when 'to' \
-is supplied.",
+            "Multi-hop forward call paths from a symbol, or connecting call paths between two \
+symbols when `to` is supplied. Use `devmap_dependencies` instead for direct outbound edges \
+(including imports and references) of a file or symbol, and `devmap_impact` for reverse (inbound) \
+callers.",
             json!({
                 "type": "object",
                 "properties": {
@@ -306,9 +344,11 @@ is supplied.",
             }),
         ),
         "neighbors" => (
-            "Callers and callees for up to 16 targets in one exchange. Prefer this over \
-separate dependencies+impact calls: it is one round trip and it detects when the index moved \
-underneath the answer.",
+            "Batch callers and callees for up to 16 known symbols or files in one exchange. \
+Prefer this over separate `devmap_dependencies` + `devmap_impact` calls: it is one round trip and \
+it detects when the index moved underneath the answer. Use `devmap_impact` instead for a layered \
+reverse blast radius of one target, `devmap_blast` for a git diff or line range, and \
+`devmap_explore` when searching by name and you also want source definitions.",
             json!({
                 "type": "object",
                 "properties": {
@@ -322,7 +362,8 @@ underneath the answer.",
                     "budget": fan_out_budget_prop(DEFAULT_BUDGET),
                     "depth": depth_prop(DEFAULT_DEPTH as u32),
                     "min_confidence": confidence_prop(),
-                    "min_rung": rung_prop()
+                    "min_rung": rung_prop(),
+                    "access_modes": access_modes_prop()
                 },
                 "required": ["targets"],
                 "additionalProperties": false
@@ -347,21 +388,38 @@ cannot see a subsystem whose functions only call each other; `dead_clusters` is 
 pass that can — groups of symbols reached by nothing outside the group. An empty \
 `dead_clusters` is a finding (the pass ran and found none); an absent one means it was not \
 measured, and `dead_clusters_incomplete` says why when the pass refused. \
-`dead_clusters_truncated` counts clusters the producer's cap left out. Always pass `repo_path`.",
+`dead_clusters_truncated` counts clusters the producer's cap left out. `unreachable_files` lists \
+files wholly inside abandoned cycles (present alongside `dead_clusters`, absent when refused or \
+not measured). `unwired_candidates` lists production code files with no inbound production wiring, \
+with `unwired_excluded` reporting how many files each gate excluded and `unwired_incomplete` \
+explaining when the unwired scan is absent or dropped on a dirty stacked worktree. Pass `path`, \
+`language`, `kind` (or `paths`, `languages`, `kinds`) and `min_confidence` to filter results.",
             json!({
                 "type": "object",
-                "properties": {"budget": budget_prop(DEFAULT_BUDGET)},
+                "properties": {
+                    "budget": budget_prop(DEFAULT_BUDGET),
+                    "path": singular_filter_prop(
+                        "One repository-relative path prefix. Same as a single entry of paths."),
+                    "paths": scope_paths_prop("the dead-code query"),
+                    "language": singular_filter_prop(
+                        "One language, as the index labels it. Same as a single entry of languages."),
+                    "languages": scope_languages_prop("the dead-code query"),
+                    "kind": singular_filter_prop(
+                        "One symbol kind, ignoring case. Same as a single entry of kinds."),
+                    "kinds": scope_kinds_prop(),
+                    "min_confidence": confidence_prop()
+                },
                 "additionalProperties": false
             }),
         ),
         "clones" => (
-            "Duplicate and structurally similar code groups.",
+            "Duplicate, structurally similar, and near-duplicate code groups across symbols and sub-function AST blocks.",
             json!({
                 "type": "object",
                 "properties": {
                     "budget": budget_prop(DEFAULT_BUDGET),
                     "kind": {"type": "string", "enum": CLONE_KINDS,
-                        "description": "Restrict to one clone kind. Omit for both."},
+                        "description": "Restrict to one clone kind. Omit for all."},
                     "min_nodes": {"type": "integer", "minimum": 1,
                         "description": "Ignore groups whose members are smaller than this AST node count."},
                     "path": {"type": "string", "minLength": 1, "maxLength": MAX_ARG_CHARS,
@@ -369,7 +427,16 @@ measured, and `dead_clusters_incomplete` says why when the pass refused. \
 indexed root is read as the relative path it denotes): only the groups holding a symbol from it, each \
 with every member listed. Omit for the whole corpus. Refused, never answered empty: a path naming the \
 whole repository, a `..` component, an absolute path outside the root, and a path no indexed file is \
-under."}
+under."},
+                    "include_tests": {"type": "boolean", "default": false,
+                        "description": "Include test files and test fixtures (excluded by default)."},
+                    "cross_file_only": {"type": "boolean", "default": false,
+                        "description": "Return only clone groups whose members span at least two distinct files."},
+                    "min_similarity": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0,
+                        "default": DEFAULT_NEAR_MIN_SIMILARITY,
+                        "description": "Minimum AST shingle Jaccard similarity in (0.0, 1.0] for Type-3 `near` clone groups."},
+                    "granularity": {"type": "string", "enum": CLONE_GRANULARITIES, "default": "symbols",
+                        "description": "Report whole-symbol groups (`symbols`), non-subsumed sub-function compound AST block groups (`blocks`), or both (`all`)."}
                 },
                 "additionalProperties": false
             }),
@@ -393,7 +460,16 @@ writes nothing.",
             }),
         ),
         "explore" => (
-            "Definitions matching a name, each with its source, its callers, its callees and a layered blast radius — the whole neighbourhood in one call. Pass path, language and kind (or paths, languages and kinds) to narrow a common name. scope echoes the filters, and definitions.total counts only matches that pass them. Name search does not find string literals; use devmap_literals for those. Prefer this over search followed by dependencies and impact: it is one round trip, and the budget division across the four parts is reported in `budget`.",
+            "Definitions matching a name, each with its source, its callers, its callees and a \
+layered blast radius — the whole neighbourhood in one call. Pass path, language and kind (or \
+paths, languages and kinds) to narrow a common name. scope echoes the filters, and \
+definitions.total counts only matches that pass them. Name search does not find string literals; \
+use devmap_literals for those. Prefer `devmap_explore` over `devmap_search` followed by \
+`devmap_dependencies` and `devmap_impact` when starting from a symbol name: it is one round trip, \
+and the budget division across the four parts is reported in `budget`. Use `devmap_impact` \
+instead for deeper inbound-only blast radius of a known target, `devmap_neighbors` for batch \
+callers+callees across multiple known targets without source, and `devmap_blast` for a git diff \
+or line range.",
             json!({
                 "type": "object",
                 "properties": {

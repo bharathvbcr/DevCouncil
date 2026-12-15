@@ -196,6 +196,44 @@ pub struct ProjectManifests {
     /// Every Composer manifest (`composer.json`) this pass read, with its
     /// PSR-4 and PSR-0 namespace-prefix-to-directory mappings.
     pub composer_manifests: Vec<crate::composer::ComposerManifest>,
+    /// Checked-in protocol and schema contract artifacts (`protocols/`,
+    /// `.proto`, OpenAPI, and JSON Schema files) that act as structural
+    /// cross-language boundary nodes in `devmap-resolve`.
+    pub contracts: Vec<crate::contracts::ContractArtifact>,
+    /// Workspace executable binaries indexed from `Cargo.toml` (`[[bin]]`,
+    /// default `src/main.rs`, auto-discovered `src/bin/`) and Go `cmd/` entry
+    /// packages. Sorted and deduplicated.
+    pub workspace_binaries: Vec<WorkspaceBinary>,
+    /// Deterministic asset-bundle output -> producing source entry mappings
+    /// collected from workspace build manifests (`package.json` scripts and
+    /// referenced local bundle scripts). Sorted and deduplicated.
+    pub asset_bundles: Vec<AssetBundleMapping>,
+}
+
+/// One workspace executable binary declared by a Cargo manifest or Go `cmd/`
+/// entry package.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WorkspaceBinary {
+    /// Executable name as invoked (e.g. `"devmap"`, `"dc-verify"`, `"devcouncil"`).
+    pub name: String,
+    /// Repo-relative path to the binary's entry-point source file
+    /// (e.g. `"rust/devmap-cli/src/main.rs"`).
+    pub root_file: String,
+    /// Ecosystem that declared the binary (`"cargo"` or `"go"`).
+    pub ecosystem: String,
+}
+
+/// One deterministic build mapping from a generated/embedded asset output path
+/// to its producing source entry file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AssetBundleMapping {
+    /// Repo-relative output path (e.g. `"rust/devmap-query/assets/code-map.js.bundle"`).
+    pub output_path: String,
+    /// Repo-relative producing entry source file
+    /// (e.g. `"rust/devmap-query/assets/code-map/src/page/entry.ts"`).
+    pub entry_file: String,
+    /// Repo-relative manifest or build script that declared the mapping.
+    pub declared_in: String,
 }
 
 /// One `settings.gradle(.kts)`: the directory it sits in and the module
@@ -610,8 +648,11 @@ struct Found {
     gradle_modules: Vec<GradleSettings>,
     csharp_projects: Vec<crate::csproj::CSharpProjectManifest>,
     composer_manifests: Vec<crate::composer::ComposerManifest>,
+    contracts: Vec<crate::contracts::ContractArtifact>,
     ts_configs: Vec<String>,
     package_manifests: Vec<(String, crate::workspaces::PackageManifest)>,
+    workspace_binaries: Vec<WorkspaceBinary>,
+    asset_bundles: Vec<AssetBundleMapping>,
     examined: BTreeSet<String>,
     refusals: Vec<(String, DiscoverySkipReason)>,
     /// A walk error about the pass as a whole: the root, or nothing at all.
@@ -648,7 +689,9 @@ fn visit_manifest_entry(root: &Path, entry: &ignore::DirEntry, found: &std::sync
     let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
         return;
     };
-    if !is_resolution_input_name(file_name) {
+    let is_manifest = is_resolution_input_name(file_name);
+    let maybe_contract = crate::contracts::is_potential_contract_file_name(file_name);
+    if !is_manifest && !maybe_contract {
         return;
     }
     let is_go_mod = file_name == "go.mod";
@@ -674,6 +717,28 @@ fn visit_manifest_entry(root: &Path, entry: &ignore::DirEntry, found: &std::sync
         return;
     };
     let rel_str = rel_str.replace('\\', "/");
+    let is_contract = maybe_contract && crate::contracts::is_contract_artifact_path(&rel_str);
+    if !is_manifest && !is_contract {
+        return;
+    }
+    if is_contract && !is_manifest {
+        let read = read_manifest(root, &rel_str, crate::MAX_SOURCE_BYTES);
+        let mut found = crate::recover_lock(found);
+        found.examined.insert(rel_str.clone());
+        match read {
+            ManifestRead::Read(source) => {
+                let ids = crate::contracts::parse_contract_ids(&rel_str, &source);
+                found
+                    .contracts
+                    .push(crate::contracts::ContractArtifact { path: rel_str, ids });
+            }
+            ManifestRead::Absent | ManifestRead::Skipped => {}
+            ManifestRead::Refused(reason) => found
+                .refusals
+                .push((rel_str, DiscoverySkipReason::Unreadable { reason })),
+        }
+        return;
+    }
     if is_python_manifest {
         visit_python_manifest(root, &rel_str, found);
         return;
@@ -769,6 +834,9 @@ fn visit_manifest_entry(root: &Path, entry: &ignore::DirEntry, found: &std::sync
                         if let Some(package) = manifest.package {
                             found.rust_crates.push(package);
                         }
+                        found
+                            .workspace_binaries
+                            .extend(collect_cargo_workspace_binaries(root, &dir, &source));
                     }
                     // A manifest that does not say what its crate is takes the
                     // crate's name with it, and every `use <name>::…` would be
@@ -824,12 +892,17 @@ fn visit_manifest_entry(root: &Path, entry: &ignore::DirEntry, found: &std::sync
         let mut found = crate::recover_lock(found);
         found.examined.insert(rel_str.clone());
         match read {
-            ManifestRead::Read(source) => match crate::workspaces::parse_package_json(&source) {
-                Ok(manifest) => found.package_manifests.push((rel_str, manifest)),
-                Err(reason) => found
-                    .refusals
-                    .push((rel_str, DiscoverySkipReason::Unreadable { reason })),
-            },
+            ManifestRead::Read(source) => {
+                found
+                    .asset_bundles
+                    .extend(collect_package_json_asset_bundles(root, &rel_str, &source));
+                match crate::workspaces::parse_package_json(&source) {
+                    Ok(manifest) => found.package_manifests.push((rel_str, manifest)),
+                    Err(reason) => found
+                        .refusals
+                        .push((rel_str, DiscoverySkipReason::Unreadable { reason })),
+                }
+            }
             ManifestRead::Absent | ManifestRead::Skipped => {}
             ManifestRead::Refused(reason) => found
                 .refusals
@@ -1082,8 +1155,11 @@ fn collect_project_manifests_with(
         mut gradle_modules,
         mut csharp_projects,
         mut composer_manifests,
+        mut contracts,
         mut ts_configs,
         mut package_manifests,
+        mut workspace_binaries,
+        mut asset_bundles,
         mut examined,
         mut refusals,
         fatal,
@@ -1132,6 +1208,8 @@ fn collect_project_manifests_with(
             .then_with(|| left.path.cmp(&right.path))
     });
     composer_manifests.sort_by(|left, right| left.dir.cmp(&right.dir));
+    contracts.sort();
+    contracts.dedup();
     let ts = crate::tsconfig::build_ts_projects(root, &ts_configs);
     examined.extend(ts.examined);
     refusals.extend(
@@ -1140,6 +1218,11 @@ fn collect_project_manifests_with(
             .map(|(path, reason)| (path, DiscoverySkipReason::Unreadable { reason })),
     );
     refusals.sort_by(|left, right| left.0.cmp(&right.0));
+    workspace_binaries.extend(collect_go_cmd_binaries(root, &modules));
+    workspace_binaries.sort();
+    workspace_binaries.dedup();
+    asset_bundles.sort();
+    asset_bundles.dedup();
     Ok(ProjectManifests {
         go_modules: modules,
         ts_projects: ts.projects,
@@ -1152,7 +1235,367 @@ fn collect_project_manifests_with(
         gradle_modules,
         csharp_projects,
         composer_manifests,
+        contracts,
+        workspace_binaries,
+        asset_bundles,
     })
+}
+
+fn join_rel(dir: &str, rel: &str) -> String {
+    if dir.is_empty() {
+        rel.to_string()
+    } else {
+        format!("{dir}/{rel}")
+    }
+}
+
+/// Index workspace binaries declared by one `Cargo.toml` at repo-relative `dir`.
+fn collect_cargo_workspace_binaries(root: &Path, dir: &str, source: &str) -> Vec<WorkspaceBinary> {
+    let Ok(manifest) = source.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    let Some(package) = manifest.get("package").and_then(toml::Value::as_table) else {
+        return Vec::new();
+    };
+    let Some(pkg_name) = package.get("name").and_then(toml::Value::as_str) else {
+        return Vec::new();
+    };
+    let autobins = package
+        .get("autobins")
+        .and_then(toml::Value::as_bool)
+        .unwrap_or(true);
+
+    let mut out = Vec::new();
+    let mut explicit_paths = BTreeSet::new();
+    let mut explicit_names = BTreeSet::new();
+
+    if let Some(bins) = manifest.get("bin").and_then(toml::Value::as_array) {
+        for bin in bins.iter().filter_map(toml::Value::as_table) {
+            let Some(name) = bin.get("name").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let resolved_path = if let Some(path_val) = bin.get("path") {
+                cargo_target_path(dir, "bin.path", path_val).ok()
+            } else {
+                let candidate_bin = join_rel(dir, &format!("src/bin/{name}.rs"));
+                let candidate_bin_main = join_rel(dir, &format!("src/bin/{name}/main.rs"));
+                let candidate_main = join_rel(dir, "src/main.rs");
+                if root.join(&candidate_bin).is_file() {
+                    Some(candidate_bin)
+                } else if root.join(&candidate_bin_main).is_file() {
+                    Some(candidate_bin_main)
+                } else if name == pkg_name && root.join(&candidate_main).is_file() {
+                    Some(candidate_main)
+                } else {
+                    None
+                }
+            };
+            if let Some(root_file) = resolved_path {
+                if root.join(&root_file).is_file() {
+                    explicit_paths.insert(root_file.clone());
+                    explicit_names.insert(name.to_string());
+                    out.push(WorkspaceBinary {
+                        name: name.to_string(),
+                        root_file,
+                        ecosystem: "cargo".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    if autobins {
+        let default_main = join_rel(dir, "src/main.rs");
+        if !explicit_paths.contains(&default_main)
+            && !explicit_names.contains(pkg_name)
+            && root.join(&default_main).is_file()
+        {
+            out.push(WorkspaceBinary {
+                name: pkg_name.to_string(),
+                root_file: default_main,
+                ecosystem: "cargo".to_string(),
+            });
+        }
+
+        let src_bin_rel = join_rel(dir, "src/bin");
+        let src_bin_dir = root.join(&src_bin_rel);
+        if let Ok(entries) = fs::read_dir(&src_bin_dir) {
+            let mut entries: Vec<_> = entries.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                if file_type.is_file() {
+                    if let Some(stem) = fname.strip_suffix(".rs") {
+                        let root_file = format!("{src_bin_rel}/{fname}");
+                        if !explicit_paths.contains(&root_file) && !explicit_names.contains(stem) {
+                            out.push(WorkspaceBinary {
+                                name: stem.to_string(),
+                                root_file,
+                                ecosystem: "cargo".to_string(),
+                            });
+                        }
+                    }
+                } else if file_type.is_dir() {
+                    let root_file = format!("{src_bin_rel}/{fname}/main.rs");
+                    if root.join(&root_file).is_file()
+                        && !explicit_paths.contains(&root_file)
+                        && !explicit_names.contains(&fname)
+                    {
+                        out.push(WorkspaceBinary {
+                            name: fname,
+                            root_file,
+                            ecosystem: "cargo".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if !out.iter().any(|b| b.name == pkg_name) {
+        let norm_pkg: String = pkg_name
+            .chars()
+            .filter(|c| *c != '-' && *c != '_')
+            .collect();
+        let matching: Vec<&WorkspaceBinary> = out
+            .iter()
+            .filter(|b| {
+                let norm_bin: String = b.name.chars().filter(|c| *c != '-' && *c != '_').collect();
+                !norm_pkg.is_empty() && norm_bin == norm_pkg
+            })
+            .collect();
+        if matching.len() == 1 {
+            out.push(WorkspaceBinary {
+                name: pkg_name.to_string(),
+                root_file: matching[0].root_file.clone(),
+                ecosystem: "cargo".to_string(),
+            });
+        }
+    }
+
+    out
+}
+
+/// Index Go `cmd/<bin>` entry packages for every collected `go.mod`.
+fn collect_go_cmd_binaries(root: &Path, modules: &[GoModule]) -> Vec<WorkspaceBinary> {
+    let mut out = Vec::new();
+    for module in modules {
+        let cmd_rel = join_rel(&module.dir, "cmd");
+        let cmd_dir = root.join(&cmd_rel);
+        let Ok(entries) = fs::read_dir(&cmd_dir) else {
+            continue;
+        };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let Some(bin_name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if bin_name.starts_with('.') || bin_name.starts_with('_') {
+                continue;
+            }
+            let pkg_rel = format!("{cmd_rel}/{bin_name}");
+            let main_go = format!("{pkg_rel}/main.go");
+            if root.join(&main_go).is_file() {
+                out.push(WorkspaceBinary {
+                    name: bin_name,
+                    root_file: main_go,
+                    ecosystem: "go".to_string(),
+                });
+                continue;
+            }
+            // Fallback: deterministic first non-test `.go` file declaring `package main`.
+            if let Ok(files) = fs::read_dir(root.join(&pkg_rel)) {
+                let mut go_files: Vec<String> = files
+                    .flatten()
+                    .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+                    .filter_map(|f| f.file_name().to_str().map(str::to_string))
+                    .filter(|name| name.ends_with(".go") && !name.ends_with("_test.go"))
+                    .collect();
+                go_files.sort();
+                for go_file in go_files {
+                    let rel = format!("{pkg_rel}/{go_file}");
+                    if let ManifestRead::Read(text) =
+                        read_manifest(root, &rel, crate::MAX_SOURCE_BYTES)
+                    {
+                        if text.lines().any(|line| line.trim() == "package main") {
+                            out.push(WorkspaceBinary {
+                                name: bin_name.clone(),
+                                root_file: rel,
+                                ecosystem: "go".to_string(),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extract deterministic asset-bundle output -> source-entry mappings from a
+/// `package.json`'s `"scripts"` entries and any local build scripts they invoke.
+fn collect_package_json_asset_bundles(
+    root: &Path,
+    rel_path: &str,
+    source: &str,
+) -> Vec<AssetBundleMapping> {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(source) else {
+        return Vec::new();
+    };
+    let Some(scripts) = json.get("scripts").and_then(serde_json::Value::as_object) else {
+        return Vec::new();
+    };
+    let pkg_dir = rel_path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+
+    let mut out = Vec::new();
+    let mut visited_scripts = BTreeSet::new();
+
+    for script_cmd in scripts.values().filter_map(serde_json::Value::as_str) {
+        let tokens: Vec<&str> = script_cmd.split_whitespace().collect();
+        // 1. Direct bundler invocation: `bun build <entry> ... --outfile=<out>` or `esbuild <entry> ... --outfile=<out>`
+        if let Some((entry_raw, out_raw)) = parse_inline_bundler_cmd(&tokens) {
+            if let (Ok(Some(entry_file)), Ok(Some(output_path))) = (
+                crate::pyproject::anchor(pkg_dir, entry_raw),
+                crate::pyproject::anchor(pkg_dir, out_raw),
+            ) {
+                if root.join(&entry_file).is_file() {
+                    out.push(AssetBundleMapping {
+                        output_path,
+                        entry_file,
+                        declared_in: rel_path.to_string(),
+                    });
+                }
+            }
+        }
+
+        // 2. Local build script invocation: `node <script.mjs> ...` or `bun <script.ts> ...`
+        for pair in tokens.windows(2) {
+            if matches!(pair[0], "node" | "bun") {
+                let candidate = pair[1].trim_matches(|c| c == '"' || c == '\'');
+                if matches!(
+                    candidate.rsplit('.').next(),
+                    Some("js" | "mjs" | "cjs" | "ts")
+                ) {
+                    if let Ok(Some(script_rel)) = crate::pyproject::anchor(pkg_dir, candidate) {
+                        if visited_scripts.insert(script_rel.clone()) {
+                            if let ManifestRead::Read(script_src) =
+                                read_manifest(root, &script_rel, crate::MAX_SOURCE_BYTES)
+                            {
+                                out.extend(parse_bundle_script_constants(
+                                    root,
+                                    pkg_dir,
+                                    &script_rel,
+                                    &script_src,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_inline_bundler_cmd<'a>(tokens: &[&'a str]) -> Option<(&'a str, &'a str)> {
+    let mut entry = None;
+    let mut outfile = None;
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok == "bun" && tokens.get(i + 1) == Some(&"build") {
+            if let Some(&arg) = tokens.get(i + 2) {
+                if !arg.starts_with('-') {
+                    entry = Some(arg.trim_matches(|c| c == '"' || c == '\''));
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if tok == "esbuild" || tok.ends_with("/esbuild") {
+            if let Some(&arg) = tokens.get(i + 1) {
+                if !arg.starts_with('-') {
+                    entry = Some(arg.trim_matches(|c| c == '"' || c == '\''));
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = tok.strip_prefix("--outfile=") {
+            outfile = Some(rest.trim_matches(|c| c == '"' || c == '\''));
+        } else if tok == "--outfile" {
+            if let Some(&arg) = tokens.get(i + 1) {
+                outfile = Some(arg.trim_matches(|c| c == '"' || c == '\''));
+            }
+        }
+        i += 1;
+    }
+    match (entry, outfile) {
+        (Some(e), Some(o)) if !e.is_empty() && !o.is_empty() => Some((e, o)),
+        _ => None,
+    }
+}
+
+/// Extract deterministic `(ENTRY, BUNDLE|OUTFILE|OUTPUT)` string-literal pairs
+/// from a local build script (such as `scripts/code-map-bundle.mjs`).
+fn parse_bundle_script_constants(
+    root: &Path,
+    pkg_dir: &str,
+    script_rel: &str,
+    source: &str,
+) -> Vec<AssetBundleMapping> {
+    static CONST_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = CONST_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?:export\s+)?const\s+(ENTRY|BUNDLE|OUTFILE|OUTPUT)\s*=\s*["']([^"']+)["']"#,
+        )
+        .expect("static bundle const regex")
+    });
+
+    let mut entries = Vec::new();
+    let mut outputs = Vec::new();
+    for caps in re.captures_iter(source) {
+        let name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+        let val = caps.get(2).map(|m| m.as_str().trim()).unwrap_or("");
+        if val.is_empty() {
+            continue;
+        }
+        if name == "ENTRY" {
+            entries.push(val);
+        } else {
+            outputs.push(val);
+        }
+    }
+    if entries.len() != 1 || outputs.len() != 1 {
+        return Vec::new();
+    }
+    let (Ok(Some(entry_file)), Ok(Some(output_path))) = (
+        crate::pyproject::anchor(pkg_dir, entries[0]),
+        crate::pyproject::anchor(pkg_dir, outputs[0]),
+    ) else {
+        return Vec::new();
+    };
+    if !root.join(&entry_file).is_file() {
+        return Vec::new();
+    }
+    vec![AssetBundleMapping {
+        output_path,
+        entry_file,
+        declared_in: script_rel.to_string(),
+    }]
 }
 
 /// Directories (repo-relative, `/`-separated) that hold an indexed `.go` file
@@ -1477,5 +1920,109 @@ mod parse_guard_tests {
             Some(("example.com/e".to_string(), "./local/e".to_string())),
             "positive control: a well-formed replace still parses"
         );
+    }
+
+    #[test]
+    fn collect_project_manifests_indexes_cargo_go_binaries_and_asset_bundles() {
+        let root =
+            std::env::temp_dir().join(format!("devmap-seams-manifest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("rust/cli/src")).unwrap();
+        fs::create_dir_all(root.join("rust/dc-verify/src/bin")).unwrap();
+        fs::create_dir_all(root.join("go/cmd/myctl")).unwrap();
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        fs::create_dir_all(root.join("web/src")).unwrap();
+
+        fs::write(
+            root.join("rust/cli/Cargo.toml"),
+            "[package]\nname = \"cli-pkg\"\n[[bin]]\nname = \"mycli\"\npath = \"src/main.rs\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("rust/cli/src/main.rs"), "fn main() {}\n").unwrap();
+
+        fs::write(
+            root.join("rust/dc-verify/Cargo.toml"),
+            "[package]\nname = \"dc-verify\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("rust/dc-verify/src/bin/dcverify.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("rust/dc-verify/src/bin/dcjsoncheck.rs"),
+            "fn main() {}\n",
+        )
+        .unwrap();
+
+        fs::write(root.join("go/go.mod"), "module example.com/app\n").unwrap();
+        fs::write(
+            root.join("go/cmd/myctl/main.go"),
+            "package main\nfunc main() {}\n",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("package.json"),
+            r#"{"scripts": {"build:ui": "node scripts/bundle.mjs build"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("scripts/bundle.mjs"),
+            "export const ENTRY = \"web/src/entry.ts\";\nexport const BUNDLE = \"web/dist/app.bundle.js\";\n",
+        )
+        .unwrap();
+        fs::write(root.join("web/src/entry.ts"), "export const x = 1;\n").unwrap();
+
+        let manifests = collect_project_manifests(&root).unwrap();
+
+        assert!(
+            manifests
+                .workspace_binaries
+                .iter()
+                .any(|b| b.name == "mycli"
+                    && b.root_file == "rust/cli/src/main.rs"
+                    && b.ecosystem == "cargo"),
+            "expected explicit [[bin]] mycli, got {:?}",
+            manifests.workspace_binaries
+        );
+        assert!(
+            manifests.workspace_binaries.iter().any(
+                |b| b.name == "dcverify" && b.root_file == "rust/dc-verify/src/bin/dcverify.rs"
+            ),
+            "expected src/bin/dcverify.rs, got {:?}",
+            manifests.workspace_binaries
+        );
+        assert!(
+            manifests
+                .workspace_binaries
+                .iter()
+                .any(|b| b.name == "dc-verify"
+                    && b.root_file == "rust/dc-verify/src/bin/dcverify.rs"),
+            "expected normalized package-name alias dc-verify -> dcverify.rs, got {:?}",
+            manifests.workspace_binaries
+        );
+        assert!(
+            manifests
+                .workspace_binaries
+                .iter()
+                .any(|b| b.name == "myctl"
+                    && b.root_file == "go/cmd/myctl/main.go"
+                    && b.ecosystem == "go"),
+            "expected Go cmd/myctl binary, got {:?}",
+            manifests.workspace_binaries
+        );
+        assert!(
+            manifests
+                .asset_bundles
+                .iter()
+                .any(|m| m.output_path == "web/dist/app.bundle.js"
+                    && m.entry_file == "web/src/entry.ts"),
+            "expected package.json bundle mapping, got {:?}",
+            manifests.asset_bundles
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

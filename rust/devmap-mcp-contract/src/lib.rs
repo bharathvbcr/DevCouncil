@@ -13,13 +13,13 @@ pub mod schemas;
 pub mod status;
 
 pub use args::{
-    validate_impact_args, AffectedTestsArgs, AskEvidenceArgs, ClonesArgs, DeadSymbolsArgs,
-    DependenciesArgs, ExploreArgs, ImpactArgs, NeighborsArgs, PreviewArgs, SearchArgs, StatusArgs,
-    TraceArgs,
+    validate_impact_access_modes, validate_impact_args, AffectedTestsArgs, AskEvidenceArgs,
+    ClonesArgs, DeadSymbolsArgs, DependenciesArgs, ExploreArgs, ImpactArgs, NeighborsArgs,
+    PreviewArgs, SearchArgs, StatusArgs, TraceArgs,
 };
 pub use schemas::{
-    budget_prop, confidence_prop, confidence_prop_defaulting, depth_prop, fan_out_budget_prop,
-    rung_prop, scope_kinds_prop, scope_languages_prop, scope_paths_prop,
+    access_modes_prop, budget_prop, confidence_prop, confidence_prop_defaulting, depth_prop,
+    fan_out_budget_prop, rung_prop, scope_kinds_prop, scope_languages_prop, scope_paths_prop,
     shared_tool_description_and_schema, singular_filter_prop, singular_kind_prop, tool_description,
     tool_input_schema,
 };
@@ -95,7 +95,11 @@ pub const ASK_DEFAULT_MIN_CONFIDENCE: f32 = devmap_query::params::ASK_DEFAULT_MI
 /// Default `min_confidence` for `devmap_preview`.
 pub const PREVIEW_CALLER_MIN_CONFIDENCE: f32 = devmap_query::PREVIEW_CALLER_MIN_CONFIDENCE;
 /// Allowed clone kinds for `devmap_clones.kind`.
-pub const CLONE_KINDS: &[&str] = &["exact", "structural"];
+pub const CLONE_KINDS: &[&str] = &["exact", "structural", "near"];
+/// Default minimum AST shingle Jaccard similarity for Type-3 `near` clone groups.
+pub const DEFAULT_NEAR_MIN_SIMILARITY: f32 = devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY;
+/// Allowed granularities for `devmap_clones.granularity`.
+pub const CLONE_GRANULARITIES: &[&str] = &["symbols", "blocks", "all"];
 
 /// Canonical command tag for a shared tool name, if it is one of [`SHARED_TOOLS`].
 pub fn shared_command_for_tool(tool_name: &str) -> Option<&'static str> {
@@ -146,6 +150,10 @@ mod tests {
         assert_eq!(impact["properties"]["layers"]["default"], json!(false));
         assert!(impact["properties"]["min_rung"].is_object());
         assert!(impact["properties"]["min_confidence"].is_object());
+        assert!(impact["properties"]["access_modes"].is_object());
+
+        let deps = tool_input_schema("devmap_dependencies").unwrap();
+        assert!(deps["properties"]["access_modes"].is_object());
 
         let search = tool_input_schema("devmap_search").unwrap();
         assert_eq!(search["properties"]["semantic"]["default"], json!(false));
@@ -154,16 +162,39 @@ mod tests {
             json!(devmap_query::params::SYMBOL_KIND_LABELS)
         );
 
+        let dead = tool_input_schema("devmap_dead_symbols").unwrap();
+        assert!(dead["properties"]["paths"].is_object());
+        assert!(dead["properties"]["languages"].is_object());
+        assert!(dead["properties"]["kinds"].is_object());
+        assert!(dead["properties"]["min_confidence"].is_object());
+
         let clones = tool_input_schema("devmap_clones").unwrap();
         assert_eq!(
             clones["properties"]["kind"]["enum"],
-            json!(["exact", "structural"])
+            json!(["exact", "structural", "near"])
         );
         assert_eq!(clones["properties"]["min_nodes"]["minimum"], json!(1));
         assert!(clones["properties"]["path"].is_object());
+        assert_eq!(
+            clones["properties"]["include_tests"]["default"],
+            json!(false)
+        );
+        assert_eq!(
+            clones["properties"]["cross_file_only"]["default"],
+            json!(false)
+        );
+        assert_eq!(
+            clones["properties"]["min_similarity"]["default"],
+            json!(DEFAULT_NEAR_MIN_SIMILARITY)
+        );
+        assert_eq!(
+            clones["properties"]["granularity"]["default"],
+            json!("symbols")
+        );
 
         let neighbors = tool_input_schema("devmap_neighbors").unwrap();
         assert!(neighbors["properties"]["min_rung"].is_object());
+        assert!(neighbors["properties"]["access_modes"].is_object());
 
         let preview = tool_input_schema("devmap_preview").unwrap();
         assert_eq!(
