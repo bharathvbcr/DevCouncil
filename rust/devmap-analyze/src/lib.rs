@@ -30,10 +30,10 @@ pub use arch::{
     SUBSYSTEM_CYCLE_EDGE_CAP,
 };
 pub use bloat::{
-    analyze_bloat, symbol_sizes_from_extractions, BloatSummary, BloatThresholds, GodFile,
-    OversizedSymbol, SymbolSizeRecord, DEFAULT_MIN_BODY_NODES, DEFAULT_MIN_EXPORTED_SYMBOLS,
-    DEFAULT_MIN_FILE_BODY_NODES, DEFAULT_MIN_FILE_BYTES, DEFAULT_MIN_FILE_SYMBOLS,
-    DEFAULT_MIN_SYMBOL_BYTES,
+    analyze_bloat, analyze_bloat_with_context, symbol_sizes_from_extractions, BloatOptions,
+    BloatSummary, BloatThresholds, GodFile, OversizedSymbol, SymbolSizeRecord,
+    DEFAULT_MIN_BODY_NODES, DEFAULT_MIN_EXPORTED_SYMBOLS, DEFAULT_MIN_FILE_BODY_NODES,
+    DEFAULT_MIN_FILE_BYTES, DEFAULT_MIN_FILE_SYMBOLS, DEFAULT_MIN_SYMBOL_BYTES,
 };
 pub use clones::{
     block_candidates_from_extractions, candidates_from_extractions, clone_coverage,

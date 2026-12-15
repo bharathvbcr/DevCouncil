@@ -3904,6 +3904,9 @@ impl StackedStore {
         for path in dirty_paths {
             if let Some(ext) = self.overlay.added_extractions.get(path) {
                 for sym in &ext.symbols {
+                    if sym.kind == devmap_extract::model::SymbolKind::File {
+                        continue;
+                    }
                     records.push(devmap_analyze::SymbolSizeRecord {
                         file_path: path.clone(),
                         symbol_name: sym.name.clone(),

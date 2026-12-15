@@ -980,6 +980,9 @@ pub enum IpcCommand {
         /// Optional repository-relative file or directory prefix.
         #[serde(default)]
         path: Option<String>,
+        /// Whether to include test paths in the bloat report (default: false).
+        #[serde(default)]
+        include_tests: bool,
     },
     /// Hardened graph intelligence: god nodes, circular imports, and churn hotspots.
     Intel {
@@ -1679,6 +1682,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             min_nodes,
             min_bytes,
             path,
+            include_tests: _,
         } => {
             if *min_nodes == Some(0) {
                 return Err("min_nodes must be at least 1".to_string());
@@ -2815,11 +2819,13 @@ pub(crate) fn dispatch_with_stacked(
             min_nodes,
             min_bytes,
             path,
+            include_tests,
         } => Ok(serde_json::to_value(engine.bloat(
             budget,
             min_nodes,
             min_bytes,
             path.as_deref(),
+            include_tests,
         )?)?),
         IpcCommand::Intel { budget, kind, path } => {
             let wanted = kind
