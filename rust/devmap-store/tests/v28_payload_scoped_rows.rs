@@ -76,6 +76,16 @@ fn commit_extractions(
             GenerationWriteOpts {
                 affected_paths: affected.iter().map(|path| path.to_string()).collect(),
                 deleted_paths: deleted.iter().map(|path| path.to_string()).collect(),
+                architecture: if !affected.is_empty() || !deleted.is_empty() {
+                    Some(devmap_store::derive_generation_architecture(
+                        0,
+                        extractions,
+                        &resolution,
+                        &analysis,
+                    ))
+                } else {
+                    None
+                },
                 ..GenerationWriteOpts::default()
             },
         )

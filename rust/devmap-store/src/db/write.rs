@@ -1473,6 +1473,21 @@ impl Store {
                 unreplaceable[0]
             )));
         }
+        // A differential write that carries forward untouched files may pass only
+        // the freshly re-extracted slice (or an empty slice on delete-only drains).
+        // Deriving v36 architecture tables from that partial slice would silently
+        // wipe untouched layers, subsystems, and cross-subsystem edges. Require
+        // callers to supply the precomputed whole-tree architecture snapshot via
+        // `GenerationWriteOpts::architecture` whenever `!full_rewrite && !carry.is_empty()`.
+        if !full_rewrite && !carry.is_empty() && opts.architecture.is_none() {
+            return Err(refusal(format!(
+                "differential write carries forward {} untouched file(s) without a precomputed \
+                 whole-tree architecture snapshot (GenerationWriteOpts::architecture is None); \
+                 compute architecture with derive_generation_architecture over the full merged \
+                 extractions before calling save_generation",
+                carry.len()
+            )));
+        }
 
         // Membership is a validity range, so carrying a file forward is writing
         // nothing: its open row in `file_rows` already says it is a member of
@@ -2441,12 +2456,16 @@ impl Store {
         // v36: normalized architectural layers, subsystems, file membership,
         // and cross-subsystem edges so live queries never read `analysis_json`.
         let (arch_layer_ranks, arch_subsystem_layers) = {
-            let arch = crate::architecture::derive_generation_architecture(
-                gen_id,
-                extractions,
-                resolution,
-                analysis,
-            );
+            let mut arch = match opts.architecture {
+                Some(arch) => arch,
+                None => crate::architecture::derive_generation_architecture(
+                    gen_id,
+                    extractions,
+                    resolution,
+                    analysis,
+                ),
+            };
+            arch.generation_id = gen_id;
             let layer_ranks: std::collections::BTreeMap<String, i32> = arch
                 .layers
                 .iter()

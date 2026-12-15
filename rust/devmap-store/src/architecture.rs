@@ -538,4 +538,227 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn differential_write_persists_precomputed_architecture_stamped_with_committed_gen_id() {
+        let store = Store::open_in_memory().expect("open store");
+        let cold_store = Store::open_in_memory().expect("open cold store");
+
+        let api_v1 = extract_file(
+            "api/handler.ts",
+            "import { query } from '../store/db';\nimport { check } from '../auth/session';\nexport function handle() {\n  return check() + query();\n}\n",
+        );
+        let store_db = extract_file("store/db.ts", "export function query() {\n  return 1;\n}\n");
+        let auth_session = extract_file(
+            "auth/session.ts",
+            "export function check() {\n  return 2;\n}\n",
+        );
+        let initial = vec![api_v1, store_db.clone(), auth_session.clone()];
+        let mut r1 = Resolver::new();
+        r1.index_extractions(&initial);
+        let res1 = r1.resolve_all(&initial).expect("resolve initial");
+        let ana1 = analyze(&initial, &res1);
+        let gen1 = store
+            .save_generation(&initial, &res1, &ana1)
+            .expect("cold save");
+        assert_eq!(gen1, 1);
+
+        // 1. Differential single-file edit passing only the partial `&fresh` slice
+        //    plus a precomputed whole-tree architecture stamped with placeholder ID 999.
+        let api_v2 = extract_file(
+            "api/handler.ts",
+            "import { query } from '../store/db';\nimport { check } from '../auth/session';\nexport function handle() {\n  return check() + query() + 1;\n}\n",
+        );
+        let merged_edit = vec![api_v2.clone(), store_db.clone(), auth_session.clone()];
+        let mut r2 = Resolver::new();
+        r2.index_extractions(&merged_edit);
+        let res2 = r2.resolve_all(&merged_edit).expect("resolve edit");
+        let ana2 = analyze(&merged_edit, &res2);
+        let precomputed_edit =
+            super::derive_generation_architecture(999, &merged_edit, &res2, &ana2);
+
+        let gen2 = store
+            .save_generation_with_opts(
+                std::slice::from_ref(&api_v2),
+                &res2,
+                &ana2,
+                crate::GenerationWriteOpts {
+                    affected_paths: vec!["api/handler.ts".into()],
+                    architecture: Some(precomputed_edit),
+                    ..Default::default()
+                },
+            )
+            .expect("differential edit with precomputed architecture");
+        assert_eq!(gen2, 2);
+
+        cold_store
+            .save_generation(&merged_edit, &res2, &ana2)
+            .expect("cold edit");
+        let actual_edit = store
+            .latest_architecture()
+            .expect("read edit arch")
+            .expect("some edit arch");
+        let expected_edit = cold_store
+            .latest_architecture()
+            .expect("read cold edit arch")
+            .expect("some cold edit arch");
+        assert_eq!(
+            actual_edit.generation_id, gen2,
+            "committed gen_id must replace caller placeholder generation_id"
+        );
+        assert_eq!(actual_edit.layers, expected_edit.layers);
+        assert_eq!(actual_edit.subsystems, expected_edit.subsystems);
+        assert_eq!(actual_edit.files, expected_edit.files);
+        assert_eq!(actual_edit.edges, expected_edit.edges);
+
+        // 2. Differential delete-only write passing an empty `extractions` slice
+        //    plus the precomputed whole-tree architecture of the remaining files.
+        let remaining = vec![api_v2, store_db];
+        let mut r3 = Resolver::new();
+        r3.index_extractions(&remaining);
+        let res3 = r3.resolve_all(&remaining).expect("resolve delete");
+        let ana3 = analyze(&remaining, &res3);
+        let precomputed_delete = super::derive_generation_architecture(0, &remaining, &res3, &ana3);
+
+        let gen3 = store
+            .save_generation_with_opts(
+                &[],
+                &res3,
+                &ana3,
+                crate::GenerationWriteOpts {
+                    deleted_paths: vec!["auth/session.ts".into()],
+                    architecture: Some(precomputed_delete),
+                    ..Default::default()
+                },
+            )
+            .expect("differential delete-only with precomputed architecture");
+        assert_eq!(gen3, 3);
+
+        let cold_delete = Store::open_in_memory().expect("open cold delete store");
+        cold_delete
+            .save_generation(&remaining, &res3, &ana3)
+            .expect("cold delete");
+        let actual_delete = store
+            .latest_architecture()
+            .expect("read delete arch")
+            .expect("some delete arch");
+        let expected_delete = cold_delete
+            .latest_architecture()
+            .expect("read cold delete arch")
+            .expect("some cold delete arch");
+        assert_eq!(actual_delete.generation_id, gen3);
+        assert_eq!(actual_delete.layers, expected_delete.layers);
+        assert_eq!(actual_delete.subsystems, expected_delete.subsystems);
+        assert_eq!(actual_delete.files, expected_delete.files);
+        assert_eq!(actual_delete.edges, expected_delete.edges);
+        assert_eq!(actual_delete.subsystems.len(), 2);
+        assert_eq!(actual_delete.edges.len(), 1);
+    }
+
+    #[test]
+    fn differential_write_without_architecture_is_refused_when_carrying_files() {
+        let store = Store::open_in_memory().expect("open store");
+        let api_v1 = extract_file(
+            "api/handler.ts",
+            "import { query } from '../store/db';\nexport function handle() {\n  return query();\n}\n",
+        );
+        let store_db = extract_file("store/db.ts", "export function query() {\n  return 1;\n}\n");
+        let initial = vec![api_v1, store_db.clone()];
+        let mut r1 = Resolver::new();
+        r1.index_extractions(&initial);
+        let res1 = r1.resolve_all(&initial).expect("resolve initial");
+        let ana1 = analyze(&initial, &res1);
+        let gen1 = store
+            .save_generation(&initial, &res1, &ana1)
+            .expect("cold save");
+        let arch_before = store
+            .latest_architecture()
+            .expect("read before")
+            .expect("some before");
+
+        // 1. Differential edit with non-empty `carry` (`store/db.ts`) and `architecture: None`
+        //    must be refused instead of persisting truncated architecture tables.
+        let api_v2 = extract_file(
+            "api/handler.ts",
+            "import { query } from '../store/db';\nexport function handle() {\n  return query() + 1;\n}\n",
+        );
+        let merged = vec![api_v2.clone(), store_db];
+        let mut r2 = Resolver::new();
+        r2.index_extractions(&merged);
+        let res2 = r2.resolve_all(&merged).expect("resolve edit");
+        let ana2 = analyze(&merged, &res2);
+        let edit_err = store
+            .save_generation_with_opts(
+                std::slice::from_ref(&api_v2),
+                &res2,
+                &ana2,
+                crate::GenerationWriteOpts {
+                    affected_paths: vec!["api/handler.ts".into()],
+                    architecture: None,
+                    ..Default::default()
+                },
+            )
+            .expect_err("differential edit without architecture must be refused")
+            .to_string();
+        assert!(
+            edit_err.contains("GenerationWriteOpts::architecture")
+                && edit_err.contains("architecture"),
+            "refusal should name the missing architecture snapshot: {edit_err}"
+        );
+        assert_eq!(store.latest_generation_id().unwrap(), Some(gen1));
+        assert_eq!(
+            store.latest_architecture().unwrap().unwrap().subsystems,
+            arch_before.subsystems
+        );
+
+        // 2. Differential delete-only with non-empty `carry` (`store/db.ts`) and `architecture: None`
+        //    must also be refused.
+        let delete_err = store
+            .save_generation_with_opts(
+                &[],
+                &res2,
+                &ana2,
+                crate::GenerationWriteOpts {
+                    deleted_paths: vec!["api/handler.ts".into()],
+                    architecture: None,
+                    ..Default::default()
+                },
+            )
+            .expect_err("differential delete-only without architecture must be refused")
+            .to_string();
+        assert!(
+            delete_err.contains("GenerationWriteOpts::architecture"),
+            "refusal should name the missing architecture snapshot: {delete_err}"
+        );
+        assert_eq!(store.latest_generation_id().unwrap(), Some(gen1));
+
+        // 3. Differential write where `carry` is empty (every prior file is affected or deleted)
+        //    succeeds with `architecture: None` by deriving from `extractions`.
+        let only_api = vec![api_v2];
+        let mut r3 = Resolver::new();
+        r3.index_extractions(&only_api);
+        let res3 = r3.resolve_all(&only_api).expect("resolve only_api");
+        let ana3 = analyze(&only_api, &res3);
+        let gen2 = store
+            .save_generation_with_opts(
+                &only_api,
+                &res3,
+                &ana3,
+                crate::GenerationWriteOpts {
+                    affected_paths: vec!["api/handler.ts".into()],
+                    deleted_paths: vec!["store/db.ts".into()],
+                    architecture: None,
+                    ..Default::default()
+                },
+            )
+            .expect("differential write with empty carry may derive architecture from extractions");
+        assert_eq!(gen2, 2);
+        let arch_after = store
+            .latest_architecture()
+            .expect("read after")
+            .expect("some after");
+        assert_eq!(arch_after.generation_id, gen2);
+        assert_eq!(arch_after.files.len(), 1);
+        assert_eq!(arch_after.files[0].file_path, "api/handler.ts");
+    }
 }

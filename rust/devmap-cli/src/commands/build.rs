@@ -1114,6 +1114,12 @@ fn run_build(
     } else {
         Vec::new()
     };
+    let architecture = devmap_store::architecture::derive_generation_architecture(
+        0,
+        &extractions,
+        &resolution,
+        &analysis,
+    );
     let opts = GenerationWriteOpts {
         affected_paths: match split_csv(affected_flag) {
             // `--full` overrides both: an empty list is the
@@ -1137,6 +1143,7 @@ fn run_build(
         discovery_refusals: Some(discovery_inventory.refusals),
         over_limit: Some(discovery_inventory.over_limit),
         package_manifests: Some(package_manifests),
+        architecture: Some(architecture),
         verify_every_row: *verify_rows,
     };
     let head_sha =

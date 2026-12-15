@@ -21,7 +21,8 @@ pub mod summary_snapshot;
 pub use payload_codec::{compress_json_frame, inflate_json_frame};
 
 pub use architecture::{
-    StoredArchitecture, StoredFileSubsystem, StoredLayer, StoredSubsystem, StoredSubsystemEdge,
+    derive_generation_architecture, StoredArchitecture, StoredFileSubsystem, StoredLayer,
+    StoredSubsystem, StoredSubsystemEdge,
 };
 pub use delta::{
     DeltaArchitectureOverrides, DeltaBatchOp, DeltaBusy, DeltaDamaged, DeltaEdgeRecord,

@@ -46,6 +46,7 @@ fn build_repo(root: &Path, files: &[(&str, &str)]) {
                 discovery_refusals: None,
                 over_limit: None,
                 package_manifests: None,
+                architecture: None,
                 verify_every_row: false,
             },
         )
