@@ -52,6 +52,7 @@ fn only_a_slots_own_key_is_a_receiver_slot() {
         enclosing_symbol: None,
         assigned_to: Some(assigned_to.to_string()),
         receiver_expr: None,
+        access_mode: None,
     };
     assert!(!is_receiver_slot(&reference("self.upgrade")));
     assert!(!is_receiver_slot(&reference("upgrade")));
