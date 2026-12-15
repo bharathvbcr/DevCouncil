@@ -157,6 +157,7 @@ pub fn semantic_snapshots(
         scope: None,
         recovery: None,
         access_accounting: None,
+        delta_basis: None,
     }
 }
 

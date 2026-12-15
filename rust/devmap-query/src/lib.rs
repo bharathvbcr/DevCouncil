@@ -19,6 +19,7 @@ pub mod cas;
 pub mod code_graph;
 pub mod contract;
 pub mod cypher;
+pub mod delta;
 pub mod diff_check;
 pub mod digest;
 pub mod doc_drift;
@@ -109,10 +110,10 @@ pub use engine::{
     graph_core_for_store_cancellable, hotspot_tokens, import_cycle_tokens, is_test_path,
     link_candidates, oversized_symbol_tokens, parse_clone_granularity, parse_clone_kind,
     parse_graph_intel_kind, resolved_edge_from_stored, traversal_starts,
-    traversed_resolution_edges, workspace_search, CloneQueryOptions, InvalidParameter,
-    PathOutsideRepoRoot, QueryEngine, StoreQueryEngine, BYTES_PER_TOKEN,
-    EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH, MAX_NEIGHBOR_TARGETS, MAX_TOKEN_BUDGET,
-    MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
+    traversed_resolution_edges, workspace_search, CloneQueryOptions, DeadQueryOptions,
+    DiagnosticsOptions, InvalidParameter, PathOutsideRepoRoot, QueryEngine, StoreQueryEngine,
+    BYTES_PER_TOKEN, EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH, MAX_NEIGHBOR_TARGETS,
+    MAX_TOKEN_BUDGET, MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
 };
 pub use escape::{html_escape, render_symbol_label};
 pub use evidence::{EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit};

@@ -69,7 +69,7 @@ pub struct CloneGroupOptions<'a> {
     pub min_similarity: f32,
     pub include_near: bool,
     pub cross_file_only: bool,
-    pub under: Option<&'a str>,
+    pub under: &'a [&'a str],
 }
 
 impl Default for CloneGroupOptions<'_> {
@@ -78,7 +78,7 @@ impl Default for CloneGroupOptions<'_> {
             min_similarity: DEFAULT_NEAR_MIN_SIMILARITY,
             include_near: true,
             cross_file_only: false,
-            under: None,
+            under: &[],
         }
     }
 }
@@ -128,6 +128,10 @@ pub struct CloneGroup {
     /// Whether this group describes duplicated sub-function AST blocks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_block: bool,
+    /// Present only in baseline delta mode (`--delta`), classifying newly
+    /// created (`new`) or member-expanded (`expanded`) clone groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_status: Option<crate::model::DeltaStatus>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -612,11 +616,13 @@ pub fn group_clones_with_options(
                 continue;
             }
         }
-        if let Some(under) = options.under {
-            let touches_under = raw
-                .member_indices
-                .iter()
-                .any(|&mi| path_is_under(&candidates[mi].file_path, under));
+        if !options.under.is_empty() {
+            let touches_under = raw.member_indices.iter().any(|&mi| {
+                options
+                    .under
+                    .iter()
+                    .any(|prefix| path_is_under(&candidates[mi].file_path, prefix))
+            });
             if !touches_under {
                 continue;
             }
@@ -756,6 +762,7 @@ fn build_group(
         members_omitted,
         similarity,
         is_block,
+        delta_status: None,
     }
 }
 
@@ -1342,5 +1349,46 @@ def process_invoices(orders, tax_rate, discount):
         );
         assert_eq!(dup_summary.groups.len(), 1);
         assert_eq!(dup_summary.groups[0].kind, CloneKind::Exact);
+    }
+
+    #[test]
+    fn group_clones_with_options_supports_multiple_path_prefixes() {
+        let mk = |file_path: &str, symbol_name: &str, exact: u64| CloneCandidate {
+            file_path: file_path.to_string(),
+            symbol_name: symbol_name.to_string(),
+            qualified_name: format!("{file_path}::{symbol_name}"),
+            kind: devmap_extract::SymbolKind::Function,
+            span_start: 1,
+            span_end: 50,
+            exact,
+            structural: exact,
+            nodes: 20,
+            sketch: None,
+            is_block: false,
+            block_kind: None,
+        };
+        let candidates = vec![
+            mk("src/a/one.py", "f1", 100),
+            mk("src/x/other.py", "f2", 100),
+            mk("src/b/one.py", "g1", 200),
+            mk("src/y/other.py", "g2", 200),
+            mk("src/c/one.py", "h1", 300),
+            mk("src/z/other.py", "h2", 300),
+        ];
+        let options = CloneGroupOptions {
+            under: &["src/a", "src/c/one.py"],
+            ..Default::default()
+        };
+        let summary = group_clones_with_options(&candidates, 0, options);
+        let sigs: Vec<u64> = summary.groups.iter().map(|g| g.signature).collect();
+        assert_eq!(
+            sigs.len(),
+            2,
+            "expected groups matching src/a or src/c/one.py: {:?}",
+            summary.groups
+        );
+        assert!(sigs.contains(&100));
+        assert!(sigs.contains(&300));
+        assert!(!sigs.contains(&200));
     }
 }

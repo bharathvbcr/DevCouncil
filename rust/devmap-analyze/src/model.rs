@@ -1,5 +1,16 @@
 use serde::{Deserialize, Serialize};
 
+/// Classification of a finding when baseline delta mode (`--delta`) compares
+/// the current generation against a persisted `--since` base generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaStatus {
+    /// Finding did not exist in the base generation.
+    New,
+    /// Existing clone group gained at least one new member since the base generation.
+    Expanded,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeadSymbolReport {
     pub symbol_name: String,
@@ -15,6 +26,10 @@ pub struct DeadSymbolReport {
     /// name, which is the work the row was supposed to save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<DeadEvidence>,
+    /// Present only in baseline delta mode (`--delta`), classifying newly
+    /// introduced dead symbols.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_status: Option<DeltaStatus>,
 }
 
 impl DeadEvidence {
@@ -433,6 +448,7 @@ mod disclosure_tests {
                     is_exempt: false,
                     exemption_reason: None,
                     evidence: None,
+                    delta_status: None,
                 })
                 .collect(),
             communities: Vec::new(),

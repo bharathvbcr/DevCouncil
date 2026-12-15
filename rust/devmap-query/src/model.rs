@@ -94,6 +94,43 @@ pub enum ResolutionAvailability {
     Unavailable { reason: String },
 }
 
+/// Diff-scoping mode for `--since <REV>` queries across `dead`, `clones`, and
+/// `diagnostics`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaMode {
+    /// Scope findings to files changed in `<since>..HEAD` (legacy findings in
+    /// touched files are still included).
+    Touched,
+    /// Compare HEAD generation against the persisted generation for `<since>`
+    /// and report only newly introduced or expanded regressions.
+    Delta,
+}
+
+/// Provenance and completeness disclosure for `--since` / `--delta` queries.
+///
+/// When `delta_incomplete` is `Some`, callers must fail closed rather than
+/// treating an empty finding list as a clean pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaBasis {
+    /// Requested `--since` revision expression.
+    pub since: String,
+    /// Active diff mode (`touched` or `delta`).
+    pub mode: DeltaMode,
+    /// Resolved commit SHA for `since`, when git resolved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    /// Persisted generation ID matching `base_sha`, when present in the store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_generation_id: Option<u32>,
+    /// Persisted generation ID of HEAD (current snapshot), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_generation_id: Option<u32>,
+    /// Structured reason when delta comparison could not complete (fail-closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_incomplete: Option<String>,
+}
+
 /// Whole-tree source freshness attached to a query envelope.
 ///
 /// Status is the surface that *runs* the check. Queries carry the last
@@ -385,6 +422,10 @@ pub struct Response<T> {
     /// byte-compatible responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_accounting: Option<crate::access::AccessAccounting>,
+    /// Baseline comparison provenance when `--since` / `--delta` is active.
+    /// Omitted when `None` so non-delta envelopes stay byte-compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_basis: Option<DeltaBasis>,
 }
 
 impl<T> Response<T> {
@@ -701,6 +742,9 @@ pub struct CloneReport {
     /// Symbols with none: below the size floor, a kind with no comparable body,
     /// or a file no grammar parsed.
     pub unsigned_symbols: usize,
+    /// Baseline comparison provenance when `--since` / `--delta` is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_basis: Option<DeltaBasis>,
 }
 
 /// A bloat-diagnostics report (oversized symbols and god files) with explicit
@@ -795,6 +839,9 @@ pub struct DiagnosticsReport {
     pub unwired: UnwiredReport,
     pub clones: CloneReport,
     pub graph_intel: DiagnosticsGraphIntel,
+    /// Baseline comparison provenance when `--since` / `--delta` is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_basis: Option<DeltaBasis>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -350,6 +350,12 @@ pub const BUILD_HISTORY_RETENTION: usize = 500;
 /// and matches the Python incumbent's `retain_generations = 2`.
 pub const GENERATION_RETENTION: usize = 2;
 
+/// Maximum number of extra baseline-branch generations pinned alongside the
+/// rolling [`GENERATION_RETENTION`] window so `--since <base> --delta` can
+/// compare HEAD against recent base-branch commits without unbounded SQLite
+/// growth.
+pub const MAX_PINNED_BASELINE_GENERATIONS: usize = 4;
+
 /// v7: record the absolute root a generation was built from.
 ///
 /// Node paths are stored repo-relative. Without the root, a query process

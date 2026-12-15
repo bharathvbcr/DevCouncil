@@ -1238,7 +1238,9 @@ fn run_build(
     // deleting rows returns pages to the freelist, not to the
     // filesystem, so a pruned database otherwise never shrinks.
     progress.timed("persist:prune_generations", || {
-        store.prune_generations_except_latest(GENERATION_RETENTION)
+        let pinned_owned = devmap_store::resolve_base_branch_head_shas(path);
+        let pinned_refs: Vec<&str> = pinned_owned.iter().map(String::as_str).collect();
+        store.prune_generations_keeping(GENERATION_RETENTION, &pinned_refs)
     })?;
     // After the generations go, drop cached extractions none of the
     // survivors reference (SC7). Order matters: this reads

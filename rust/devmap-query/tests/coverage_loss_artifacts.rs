@@ -273,6 +273,7 @@ fn dead_symbol_candidates_rank_by_confidence_before_truncating() {
             is_exempt: false,
             exemption_reason: Some("only_ambiguous_callers".to_string()),
             evidence: None,
+            delta_status: None,
         })
         .collect();
     dead_symbols.extend((0..5).map(|i| DeadSymbolReport {
@@ -284,6 +285,7 @@ fn dead_symbol_candidates_rank_by_confidence_before_truncating() {
         is_exempt: false,
         exemption_reason: None,
         evidence: None,
+        delta_status: None,
     }));
     // An exempt finding must stay out of the list and out of both histograms.
     dead_symbols.push(DeadSymbolReport {
@@ -293,6 +295,7 @@ fn dead_symbol_candidates_rank_by_confidence_before_truncating() {
         is_exempt: true,
         exemption_reason: Some("Exported or exempt".to_string()),
         evidence: None,
+        delta_status: None,
     });
 
     let analysis = AnalysisSummary {

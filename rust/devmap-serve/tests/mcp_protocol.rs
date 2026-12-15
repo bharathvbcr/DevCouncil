@@ -1203,3 +1203,75 @@ fn overlapping_tool_descriptions_explicitly_cross_route() {
     assert!(desc("devmap_trace").contains("devmap_dependencies"));
     assert!(desc("devmap_dependencies").contains("devmap_trace"));
 }
+
+#[tokio::test]
+async fn devmap_diagnostics_supports_full_dead_and_clone_filters_and_rejects_cross_mode_params() {
+    let store = corpus();
+
+    // Dead-symbols filters work over devmap_diagnostics.
+    let dead_ok = call(
+        &store,
+        "devmap_diagnostics",
+        json!({
+            "check": "dead_symbols",
+            "paths": ["core.py"],
+            "languages": ["python"],
+            "kinds": ["function"],
+            "min_confidence": 0.5
+        }),
+    )
+    .await;
+    assert_ne!(
+        dead_ok["result"]["isError"],
+        json!(true),
+        "dead_symbols diagnostics with full filters must succeed: {dead_ok}"
+    );
+    assert_eq!(
+        dead_ok["result"]["structuredContent"]["check"],
+        json!("dead_symbols")
+    );
+
+    // Clones filters work over devmap_diagnostics (including near, multi-path, granularity).
+    let clones_ok = call(
+        &store,
+        "devmap_diagnostics",
+        json!({
+            "check": "clones",
+            "kind": "near",
+            "paths": ["core.py"],
+            "include_tests": true,
+            "cross_file_only": false,
+            "min_similarity": 0.7,
+            "granularity": "all"
+        }),
+    )
+    .await;
+    assert_ne!(
+        clones_ok["result"]["isError"],
+        json!(true),
+        "clones diagnostics with full filters must succeed: {clones_ok}"
+    );
+    assert_eq!(
+        clones_ok["result"]["structuredContent"]["check"],
+        json!("clones")
+    );
+
+    // Cross-mode parameter mismatches are rejected cleanly.
+    for bad_args in [
+        json!({"check": "dead_symbols", "include_tests": true}),
+        json!({"check": "dead_symbols", "granularity": "blocks"}),
+        json!({"check": "clones", "languages": ["python"]}),
+        json!({"check": "clones", "kinds": ["function"]}),
+        json!({"check": "clones", "min_confidence": 0.9}),
+        json!({"check": "graph_health", "since": "HEAD"}),
+        json!({"check": "dead_symbols", "delta": true}),
+        json!({"check": "clones", "delta": true}),
+    ] {
+        let reply = call(&store, "devmap_diagnostics", bad_args.clone()).await;
+        assert_eq!(
+            reply["result"]["isError"],
+            json!(true),
+            "expected cross-mode / invalid diagnostics args to be rejected for {bad_args}: {reply}"
+        );
+    }
+}

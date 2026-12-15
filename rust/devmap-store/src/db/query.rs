@@ -2313,6 +2313,22 @@ impl Store {
         self.dead_page_filtered(limit, None)
     }
 
+    /// Resolve the most recent persisted generation whose `head_sha` matches
+    /// `head_sha` exactly. Returns `Ok(None)` when no persisted generation
+    /// matches.
+    pub fn generation_id_for_head_sha(&self, head_sha: &str) -> Result<Option<u32>> {
+        if head_sha.is_empty() {
+            return Ok(None);
+        }
+        let conn = lock_conn(&self.conn)?;
+        conn.query_row(
+            "SELECT id FROM generations WHERE head_sha = ?1 ORDER BY id DESC LIMIT 1",
+            params![head_sha],
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
     /// [`Self::dead_page`] narrowed in SQL by optional `paths`, `languages`,
     /// `kinds`, and `min_confidence` filters. `paths` and `languages` also
     /// filter `dead_clusters.unreachable_files` and `unwired.paths` against
@@ -2330,16 +2346,46 @@ impl Store {
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
-        let analysis = Self::analysis_disclosure_in(&snapshot, generation)?;
-        let mut dead_clusters = Self::dead_clusters_in(&snapshot, generation)?;
-        let mut unwired = Self::unwired_in(&snapshot, generation)?;
+        Self::dead_page_in(&snapshot, generation, limit, active_filter).map(Some)
+    }
+
+    /// [`Self::dead_page_filtered`] pinned to a caller-selected `generation`.
+    ///
+    /// Returns `Ok(None)` when `generation` is not persisted in this store
+    /// (pruned or never written), rather than an empty page.
+    pub fn dead_page_filtered_for_generation(
+        &self,
+        generation: u32,
+        limit: usize,
+        filter: Option<&DeadFilter>,
+    ) -> Result<Option<DeadPage>> {
+        if let Some(f) = filter {
+            checked_min_confidence(f.min_confidence)?;
+        }
+        let active_filter = filter.filter(|f| !f.is_empty());
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        Self::dead_page_in(&snapshot, generation, limit, active_filter).map(Some)
+    }
+
+    fn dead_page_in(
+        snapshot: &Connection,
+        generation: u32,
+        limit: usize,
+        active_filter: Option<&DeadFilter>,
+    ) -> Result<DeadPage> {
+        let analysis = Self::analysis_disclosure_in(snapshot, generation)?;
+        let mut dead_clusters = Self::dead_clusters_in(snapshot, generation)?;
+        let mut unwired = Self::unwired_in(snapshot, generation)?;
         if let Some(f) = active_filter {
             if !f.paths.is_empty() || !f.languages.is_empty() {
                 let lang_paths = if f.languages.is_empty() {
                     None
                 } else {
                     Some(Self::file_paths_in_languages(
-                        &snapshot,
+                        snapshot,
                         generation,
                         &f.languages,
                     )?)
@@ -2360,15 +2406,15 @@ impl Store {
                 }
             }
         }
-        Ok(Some(DeadPage {
+        Ok(DeadPage {
             generation,
             analysis,
             dead_clusters,
             unwired,
-            rows: Self::dead_symbols_page_in(&snapshot, generation, limit, active_filter)?,
-            total_non_exempt: Self::count_dead_non_exempt_in(&snapshot, generation, active_filter)?,
-            excluded: Self::dead_excluded_in(&snapshot, generation, active_filter)?,
-        }))
+            rows: Self::dead_symbols_page_in(snapshot, generation, limit, active_filter)?,
+            total_non_exempt: Self::count_dead_non_exempt_in(snapshot, generation, active_filter)?,
+            excluded: Self::dead_excluded_in(snapshot, generation, active_filter)?,
+        })
     }
 
     fn file_paths_in_languages(
@@ -2431,6 +2477,7 @@ impl Store {
                 is_exempt: row.get::<_, i64>(3)? != 0,
                 exemption_reason: row.get(4)?,
                 evidence: dead_evidence_from(row, 5)?,
+                delta_status: None,
             })
         })?;
         rows.collect()
@@ -2530,6 +2577,7 @@ impl Store {
                 is_exempt: row.get::<_, i64>(3)? != 0,
                 exemption_reason: row.get(4)?,
                 evidence: dead_evidence_from(row, 5)?,
+                delta_status: None,
             })
         })?;
         rows.collect()
@@ -2605,6 +2653,7 @@ impl Store {
                 is_exempt: row.get::<_, i64>(3)? != 0,
                 exemption_reason: row.get(4)?,
                 evidence: dead_evidence_from(row, 5)?,
+                delta_status: None,
             })
         })?;
         rows.collect()
@@ -2639,6 +2688,29 @@ impl Store {
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok((Vec::new(), 0));
         };
+        Self::clone_candidates_in(&snapshot, gen, excluded_paths)
+    }
+
+    /// Rebuild clone candidates from a caller-selected persisted `generation`.
+    ///
+    /// Returns `Ok(None)` when `generation` is not present in this store.
+    pub fn clone_candidates_for_generation(
+        &self,
+        generation: u32,
+    ) -> Result<Option<(Vec<CloneCandidate>, usize)>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        Self::clone_candidates_in(&snapshot, generation, &std::collections::HashSet::new())
+            .map(Some)
+    }
+
+    fn clone_candidates_in(
+        snapshot: &Connection,
+        gen: u32,
+        excluded_paths: &std::collections::HashSet<&str>,
+    ) -> Result<(Vec<CloneCandidate>, usize)> {
         let mut stmt = snapshot.prepare(
             "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
                     n.body_exact, n.body_structural, n.body_nodes, n.body_sketch
@@ -2714,6 +2786,23 @@ impl Store {
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(Vec::new());
         };
+        Self::clone_block_candidates_in(&snapshot, gen)
+    }
+
+    /// Reads compound sub-function AST block signatures for a caller-selected
+    /// persisted `generation`. Returns `Ok(None)` when `generation` is absent.
+    pub fn clone_block_candidates_for_generation(
+        &self,
+        generation: u32,
+    ) -> Result<Option<Vec<CloneCandidate>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        Self::clone_block_candidates_in(&snapshot, generation).map(Some)
+    }
+
+    fn clone_block_candidates_in(snapshot: &Connection, gen: u32) -> Result<Vec<CloneCandidate>> {
         let mut stmt = snapshot.prepare(
             "SELECT p.path, b.owner_name, b.owner_qualified_name, b.block_kind,
                     b.span_start, b.span_end, b.body_exact, b.body_structural,

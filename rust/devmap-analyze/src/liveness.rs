@@ -4228,6 +4228,7 @@ pub fn analyze_liveness_with_coverage(
                         .to_string(),
                     ),
                     evidence: Some(DeadEvidence::none()),
+                    delta_status: None,
                 });
             } else if !is_exported && unspared && unresolved_names.contains(sym.name.as_str()) {
                 pending.push((report_idx, ext.file_path.as_str(), sym));
@@ -4238,6 +4239,7 @@ pub fn analyze_liveness_with_coverage(
                     is_exempt: false,
                     exemption_reason: Some(UNRESOLVED_NAMESAKE_REASON.to_string()),
                     evidence: Some(DeadEvidence::none()),
+                    delta_status: None,
                 });
             } else if let Some(reason) = dispatch_reason {
                 pending.push((report_idx, ext.file_path.as_str(), sym));
@@ -4248,6 +4250,7 @@ pub fn analyze_liveness_with_coverage(
                     is_exempt: false,
                     exemption_reason: Some(reason),
                     evidence: Some(DeadEvidence::none()),
+                    delta_status: None,
                 });
             } else if !is_exported && unspared {
                 let confidence = cap(0.9);
@@ -4262,6 +4265,7 @@ pub fn analyze_liveness_with_coverage(
                             &own_file_note,
                         )),
                         evidence: Some(DeadEvidence::none()),
+                        delta_status: None,
                     });
                 } else {
                     reports.push(DeadSymbolReport {
@@ -4280,6 +4284,7 @@ pub fn analyze_liveness_with_coverage(
                             ))
                         },
                         evidence: None,
+                        delta_status: None,
                     });
                 }
             } else if let Some(proof) = module_private {
@@ -4291,6 +4296,7 @@ pub fn analyze_liveness_with_coverage(
                     is_exempt: false,
                     exemption_reason: Some(exported_unreferenced_reason(proof)),
                     evidence: Some(DeadEvidence::none()),
+                    delta_status: None,
                 });
             } else {
                 reports.push(DeadSymbolReport {
@@ -4319,6 +4325,7 @@ pub fn analyze_liveness_with_coverage(
                             })
                     },
                     evidence: None,
+                    delta_status: None,
                 });
             }
 
@@ -4474,6 +4481,7 @@ pub fn analyze_liveness_with_coverage(
                             .to_string(),
                         ),
                         evidence: Some(DeadEvidence::none()),
+                        delta_status: None,
                     }
                 } else if !cand.sym.is_exported && unresolved_names.contains(cand.sym.name.as_str())
                 {
@@ -4485,6 +4493,7 @@ pub fn analyze_liveness_with_coverage(
                         is_exempt: false,
                         exemption_reason: Some(UNRESOLVED_NAMESAKE_REASON.to_string()),
                         evidence: Some(DeadEvidence::none()),
+                        delta_status: None,
                     }
                 } else if let Some(reason) = dispatch_reason {
                     pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
@@ -4495,6 +4504,7 @@ pub fn analyze_liveness_with_coverage(
                         is_exempt: false,
                         exemption_reason: Some(reason),
                         evidence: Some(DeadEvidence::none()),
+                        delta_status: None,
                     }
                 } else if let Some(proof) = cand.module_private {
                     pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
@@ -4505,6 +4515,7 @@ pub fn analyze_liveness_with_coverage(
                         is_exempt: false,
                         exemption_reason: Some(exported_unreferenced_reason(proof)),
                         evidence: Some(DeadEvidence::none()),
+                        delta_status: None,
                     }
                 } else {
                     let confidence = cap(TRANSITIVE_DEAD_CONFIDENCE).min(upstream_cap);
@@ -4521,6 +4532,7 @@ pub fn analyze_liveness_with_coverage(
                         is_exempt: false,
                         exemption_reason: Some(reason),
                         evidence: Some(DeadEvidence::none()),
+                        delta_status: None,
                     }
                 };
 

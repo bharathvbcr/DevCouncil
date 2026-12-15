@@ -412,6 +412,50 @@ pub fn current_git_head(root: &Path) -> anyhow::Result<String> {
     run_git_head_with_deadline("git", root)
 }
 
+/// Default base-branch refs retained as pinned baseline generations when
+/// pruning after a build.
+const DEFAULT_BASELINE_REFS: &[&str] = &["origin/main", "main", "origin/master", "master"];
+
+/// Resolve commit SHAs for common base branches (`origin/main`, `main`,
+/// `origin/master`, `master`) in `root`, deduplicated and bounded by
+/// [`crate::schema::MAX_PINNED_BASELINE_GENERATIONS`].
+///
+/// Best-effort: returns an empty list when `root` is not a git repository or
+/// none of the refs exist, so non-git fixtures and offline builds are never
+/// slowed down or failed.
+pub fn resolve_base_branch_head_shas(root: &Path) -> Vec<String> {
+    use devmap_extract::subprocess::{git, run_bounded, Bounds};
+
+    let mut shas = Vec::new();
+    for rev in DEFAULT_BASELINE_REFS {
+        if shas.len() >= crate::schema::MAX_PINNED_BASELINE_GENERATIONS {
+            break;
+        }
+        let Ok(mut command) = git(root, ["rev-parse", "--verify", "--quiet", rev]) else {
+            continue;
+        };
+        let bounds = Bounds {
+            deadline: GIT_HEAD_DEADLINE,
+            stdout_cap: 4096,
+            stderr_cap: 4096,
+        };
+        let Ok(captured) = run_bounded(&mut command, bounds) else {
+            continue;
+        };
+        if !captured.status.success() {
+            continue;
+        }
+        let sha = captured.stdout_lossy().trim().to_string();
+        if (7..=64).contains(&sha.len())
+            && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            && !shas.contains(&sha)
+        {
+            shas.push(sha);
+        }
+    }
+    shas
+}
+
 /// Whether a pending-queue entry is a control token rather than a path.
 ///
 /// The daemon's git-HEAD sentinel is `"\0devmap:git-head-changed"`. A leading
