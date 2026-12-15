@@ -2687,6 +2687,7 @@ impl Store {
             };
             let (span_start, span_end) = checked_span(&path, &name, start, end)?;
             candidates.push(CloneCandidate {
+                repo: None,
                 file_path: path,
                 symbol_name: name,
                 qualified_name: qn,
@@ -2756,6 +2757,7 @@ impl Store {
             ) = row?;
             let (span_start, span_end) = checked_span(&path, &owner_name, start, end)?;
             candidates.push(CloneCandidate {
+                repo: None,
                 file_path: path,
                 symbol_name: owner_name,
                 qualified_name: owner_qn,
