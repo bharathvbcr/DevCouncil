@@ -45,6 +45,8 @@ mod a_walk_names_only_the_gaps_it_touches;
 #[cfg(feature = "parse")]
 mod a_wrapped_callback_is_a_function;
 #[cfg(feature = "parse")]
+mod access_hydration;
+#[cfg(feature = "parse")]
 mod affected_counts_inline_tests;
 #[cfg(feature = "parse")]
 mod ambiguous_impact_seeds;
@@ -63,6 +65,8 @@ mod ask_scope;
 mod attack2_exit_close;
 #[cfg(feature = "parse")]
 mod attack3_verdict_pin;
+#[cfg(feature = "parse")]
+mod bloat_and_graph_intel;
 mod common;
 #[cfg(feature = "parse")]
 mod containment_louvain_dag_layers;
@@ -119,6 +123,8 @@ mod neighbors_adversarial;
 #[cfg(feature = "parse")]
 mod neighbors_composition;
 #[cfg(feature = "parse")]
+mod package_anchored_subsystems;
+#[cfg(feature = "parse")]
 mod paired_reads_are_one_generation;
 #[cfg(feature = "parse")]
 mod persisted_engine_answers;
@@ -172,6 +178,8 @@ mod stateful_stacked_store;
 mod stored_edge_resolution_is_read_not_guessed;
 #[cfg(feature = "parse")]
 mod stored_edges_keep_the_confidence_their_evidence_earned;
+#[cfg(feature = "parse")]
+mod subsystem_boundary_surfaces;
 mod subsystem_handoff_paths_are_computed;
 #[cfg(feature = "parse")]
 mod subsystem_neighbours_are_computed;

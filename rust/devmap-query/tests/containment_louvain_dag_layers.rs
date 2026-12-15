@@ -187,6 +187,7 @@ fn code_graph_and_viz_carry_hierarchy_and_layers_on_file_symbol_and_route_nodes(
             level: 0,
             parent_id: Some(3),
             child_ids: Vec::new(),
+            ..Default::default()
         },
         CommunityReport {
             community_id: 2,
@@ -196,6 +197,7 @@ fn code_graph_and_viz_carry_hierarchy_and_layers_on_file_symbol_and_route_nodes(
             level: 0,
             parent_id: Some(3),
             child_ids: Vec::new(),
+            ..Default::default()
         },
         CommunityReport {
             community_id: 3,
@@ -209,6 +211,7 @@ fn code_graph_and_viz_carry_hierarchy_and_layers_on_file_symbol_and_route_nodes(
             level: 1,
             parent_id: None,
             child_ids: vec![1, 2],
+            ..Default::default()
         },
     ];
 
@@ -385,7 +388,11 @@ fn legacy_analysis_summary_renders_through_manifest_and_code_graph() {
         generate_manifest_with_edges(&extractions, &summary, freshness(), &[], None);
     let manifest: Value = serde_json::from_str(&manifest_json).expect("manifest JSON");
     assert_eq!(manifest["subsystems"][0]["area"], "pkg");
-    assert_eq!(manifest["subsystems"][0]["layer"], "foundation");
+    assert_eq!(
+        manifest["subsystems"][0]["architectural_layer"],
+        "foundation"
+    );
+    assert_eq!(manifest["files"][0]["layer"], "foundation");
 
     let graph = build_code_graph_value(&extractions, &summary, &[], &freshness(), None)
         .expect("code graph builds");
