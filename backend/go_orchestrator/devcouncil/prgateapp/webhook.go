@@ -48,6 +48,23 @@ type PullRequestEvent struct {
 	Installation InstallationRef `json:"installation"`
 }
 
+// MergeGroupEvent is the subset of GitHub's `merge_group` webhook payload
+// consumed by the PR Gate GitHub App for GitHub Merge Queues.
+type MergeGroupEvent struct {
+	Action       string          `json:"action"`
+	MergeGroup   MergeGroupBody  `json:"merge_group"`
+	Repository   RepositoryBody  `json:"repository"`
+	Installation InstallationRef `json:"installation"`
+}
+
+// MergeGroupBody carries the synthetic merge-queue commit SHAs and base ref.
+type MergeGroupBody struct {
+	HeadSHA string `json:"head_sha"`
+	HeadRef string `json:"head_ref,omitempty"`
+	BaseSHA string `json:"base_sha"`
+	BaseRef string `json:"base_ref,omitempty"`
+}
+
 // PullRequestBody carries the PR base and head commits.
 type PullRequestBody struct {
 	Number int          `json:"number"`
@@ -56,36 +73,25 @@ type PullRequestBody struct {
 	Head   GitCommitRef `json:"head"`
 }
 
-// MergeGroupEvent is the subset of GitHub's `merge_group` webhook payload
-// consumed by the PR Gate GitHub App.
-type MergeGroupEvent struct {
-	Action       string          `json:"action"`
-	MergeGroup   MergeGroupBody  `json:"merge_group"`
-	Repository   RepositoryBody  `json:"repository"`
-	Installation InstallationRef `json:"installation"`
-}
-
-// MergeGroupBody carries the merge queue group base/head refs and commits.
-type MergeGroupBody struct {
-	HeadSHA string `json:"head_sha"`
-	HeadRef string `json:"head_ref"`
-	BaseSHA string `json:"base_sha"`
-	BaseRef string `json:"base_ref"`
-}
-
-// GitCommitRef identifies a commit SHA, branch ref, and its repository.
+// GitCommitRef identifies a commit SHA, optional branch ref, and its repository.
 type GitCommitRef struct {
 	SHA  string          `json:"sha"`
 	Ref  string          `json:"ref,omitempty"`
 	Repo *RepositoryBody `json:"repo,omitempty"`
 }
 
-// normalizeBaseBranch strips an optional `refs/heads/` prefix from a Git ref
-// so `merge_group.base_ref` and `pull_request.base.ref` map to the same branch
-// name for GitHub REST API `base` filtering.
-func normalizeBaseBranch(ref string) string {
-	ref = strings.TrimSpace(ref)
-	return strings.TrimPrefix(ref, "refs/heads/")
+// IsCrossRepository reports whether the PR head originates from a fork
+// repository distinct from the base repository.
+func (e PullRequestEvent) IsCrossRepository() bool {
+	if e.PullRequest.Head.Repo == nil {
+		return false
+	}
+	if e.PullRequest.Head.Repo.ID != 0 && e.Repository.ID != 0 {
+		return e.PullRequest.Head.Repo.ID != e.Repository.ID
+	}
+	headFull := strings.TrimSpace(e.PullRequest.Head.Repo.FullName)
+	baseFull := strings.TrimSpace(e.Repository.FullName)
+	return headFull != "" && baseFull != "" && !strings.EqualFold(headFull, baseFull)
 }
 
 // RepositoryBody identifies the target repository and its visibility.
