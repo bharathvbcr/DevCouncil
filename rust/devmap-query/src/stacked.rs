@@ -7144,7 +7144,7 @@ mod tests {
 
     #[cfg(feature = "parse")]
     fn make_tree_writable(dir: &Path) {
-        make_tree_writable_best_effort(dir);
+        make_dirs_writable_best_effort(dir);
     }
 
     /// The shared cache entry a lane was admitted from: the one place a test

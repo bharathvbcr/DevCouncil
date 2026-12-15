@@ -1106,6 +1106,7 @@ fn test_incremental_store() -> anyhow::Result<()> {
         over_limit: None,
         package_manifests: None,
         verify_every_row: false,
+        compact_sketch_16bit: false,
     };
 
     let gen2 = store.save_generation_with_opts(&exts2, &resolution2, &analysis2, opts)?;

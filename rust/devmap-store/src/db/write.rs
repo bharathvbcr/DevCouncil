@@ -718,6 +718,7 @@ impl Store {
     }
 
     #[cfg(feature = "parse")]
+    #[allow(clippy::too_many_arguments)]
     fn write_payload_rows(
         tx: &Connection,
         payload_id: i64,

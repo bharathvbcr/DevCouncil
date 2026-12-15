@@ -2065,7 +2065,7 @@ CREATE INDEX IF NOT EXISTS idx_generation_package_deps_target
 "#;
 
 /// v40: compact store — normalize `payload_literals` into `payload_literals_norm`
-/// + `literal_symbols`, replace `edge_rows` + `generation_edges` with compact v2
+/// and `literal_symbols`, replace `edge_rows` and `generation_edges` with compact v2
 /// CSR blobs in `generation_edge_snapshots`, recreate `nodes_fts` and `ask_fts`
 /// as contentless FTS5 (`content='', contentless_delete=1, detail=full`),
 /// normalize `payload_clone_blocks` (`clone_block_owners`, `clone_block_kinds`),

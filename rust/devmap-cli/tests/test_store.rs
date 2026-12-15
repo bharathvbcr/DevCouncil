@@ -82,6 +82,7 @@ fn test_deletion_reconciliation_and_incremental_write() -> anyhow::Result<()> {
             over_limit: None,
             package_manifests: None,
             verify_every_row: false,
+            compact_sketch_16bit: false,
         },
     )?;
     assert_eq!(gen2, 2);

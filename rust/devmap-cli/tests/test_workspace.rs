@@ -47,6 +47,7 @@ fn build_repo(root: &Path, files: &[(&str, &str)]) {
                 over_limit: None,
                 package_manifests: None,
                 verify_every_row: false,
+                compact_sketch_16bit: false,
             },
         )
         .unwrap();
