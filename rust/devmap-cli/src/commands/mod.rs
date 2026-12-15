@@ -52,6 +52,7 @@ pub(crate) mod routes;
 pub(crate) mod savings;
 pub(crate) mod search;
 pub(crate) mod seed;
+pub(crate) mod semantic_conflicts;
 pub(crate) mod serve;
 pub(crate) mod session_report;
 pub(crate) mod shape_check;
@@ -127,6 +128,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Literals(args) => literals::run(cli, args),
         Commands::DocDrift(args) => doc_drift::run(cli, args),
         Commands::ArchCheck(args) => arch_check::run(cli, args),
+        Commands::SemanticConflicts(args) => semantic_conflicts::run(cli, args),
         Commands::Affected(args) => affected::run(cli, args),
         Commands::Preview(args) => preview::run(cli, args),
         Commands::Access(args) => access::run(cli, args),

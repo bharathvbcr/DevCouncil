@@ -8236,6 +8236,98 @@ pub fn entry() -> i32 {
             wt_sc["caller_callee_linked_nodes"].as_u64().unwrap_or(0) >= 1,
             "expected caller/callee conflict for worktree pair: {wt_sc}"
         );
+
+        // 4. Ephemeral AST overlay: shared unindexed file + new file calling modified indexed symbol
+        let wt_c = root.join("wt-c");
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-c-br",
+                wt_c.to_str().unwrap(),
+                "main",
+            ],
+        );
+        std::fs::write(
+            wt_c.join("src/new_caller.rs"),
+            "use crate::callee::helper;\n\npub fn new_entry() -> i32 {\n    helper() + 5\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt_a.join("src/shared_new.rs"),
+            "pub fn dup_symbol() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt_c.join("src/shared_new.rs"),
+            "pub fn dup_symbol() -> i32 { 2 }\n",
+        )
+        .unwrap();
+
+        let ephemeral_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_semantic_conflicts",
+                "arguments": {
+                    "target_a": wt_a.to_str().unwrap(),
+                    "target_b": wt_c.to_str().unwrap()
+                }
+            }
+        })
+        .to_string();
+        let ephemeral_reply = handle_line(&slot, &ephemeral_frame)
+            .await
+            .expect("ephemeral reply");
+        assert_eq!(
+            ephemeral_reply["result"]["isError"],
+            json!(false),
+            "ephemeral call failed: {ephemeral_reply}"
+        );
+        let eph_sc = &ephemeral_reply["result"]["structuredContent"];
+        assert_eq!(eph_sc["has_conflicts"], json!(true));
+        assert!(
+            eph_sc["direct_dirty_node_overlap"].as_u64().unwrap_or(0) >= 1,
+            "expected direct conflict for shared new file: {eph_sc}"
+        );
+        assert!(
+            eph_sc["caller_callee_linked_nodes"].as_u64().unwrap_or(0) >= 1,
+            "expected 1-hop link from new_caller.rs to helper(): {eph_sc}"
+        );
+
+        // 5. Explicit base_ref differing from stored CSR head sets degraded_reason
+        let stale_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_semantic_conflicts",
+                "arguments": {
+                    "target_a": "branch-a",
+                    "target_b": "branch-b",
+                    "base_ref": "branch-a"
+                }
+            }
+        })
+        .to_string();
+        let stale_reply = handle_line(&slot, &stale_frame)
+            .await
+            .expect("stale base reply");
+        assert_eq!(
+            stale_reply["result"]["isError"],
+            json!(false),
+            "stale base call failed: {stale_reply}"
+        );
+        let stale_sc = &stale_reply["result"]["structuredContent"];
+        assert!(
+            stale_sc["degraded_reason"]
+                .as_str()
+                .is_some_and(|s| s.contains("differs from indexed CSR head")),
+            "expected non-empty degraded_reason for base_ref mismatch: {stale_sc}"
+        );
     }
 
     #[test]

@@ -82,6 +82,71 @@ impl SemanticConflictsReport {
             truncated: false,
         }
     }
+
+    /// Merge ephemeral (unindexed-file) direct conflicts, 1-hop caller/callee links,
+    /// and degradation notes into this report while preserving schema invariants.
+    pub fn merge_ephemeral(
+        &mut self,
+        extra_direct: BTreeSet<SemanticSymbolRef>,
+        extra_links: BTreeSet<SemanticSymbolLink>,
+        degraded_reasons: Vec<String>,
+        limit: usize,
+    ) {
+        let cap = limit.clamp(1, MAX_SEMANTIC_CONFLICTS_LIMIT);
+
+        if !extra_direct.is_empty() {
+            let mut direct_set: BTreeSet<SemanticSymbolRef> =
+                self.direct_symbols.iter().cloned().collect();
+            let before = direct_set.len();
+            direct_set.extend(extra_direct);
+            let added = direct_set.len().saturating_sub(before);
+            self.direct_dirty_node_overlap = self.direct_dirty_node_overlap.saturating_add(added);
+            if direct_set.len() > cap {
+                self.diagnostics_truncated = true;
+            }
+            self.direct_symbols = direct_set.into_iter().take(cap).collect();
+        }
+
+        if !extra_links.is_empty() {
+            let mut link_set: BTreeSet<SemanticSymbolLink> =
+                self.caller_callee_links.iter().cloned().collect();
+            let before = link_set.len();
+            link_set.extend(extra_links);
+            let added = link_set.len().saturating_sub(before);
+            self.caller_callee_linked_nodes = self.caller_callee_linked_nodes.saturating_add(added);
+            if link_set.len() > cap {
+                self.diagnostics_truncated = true;
+            }
+            self.caller_callee_links = link_set.into_iter().take(cap).collect();
+        }
+
+        if !degraded_reasons.is_empty() {
+            let mut all_reasons: Vec<String> = Vec::new();
+            if let Some(existing) = self.degraded_reason.take() {
+                if !existing.is_empty() {
+                    all_reasons.push(existing);
+                }
+            }
+            for reason in degraded_reasons {
+                if !reason.is_empty() && !all_reasons.contains(&reason) {
+                    all_reasons.push(reason);
+                }
+            }
+            if !all_reasons.is_empty() {
+                self.degraded_reason = Some(all_reasons.join("; "));
+            }
+        }
+
+        self.has_conflicts =
+            self.direct_dirty_node_overlap > 0 || self.caller_callee_linked_nodes > 0;
+        self.relation = if self.direct_dirty_node_overlap > 0 {
+            Some("same_csr_node".to_string())
+        } else if self.caller_callee_linked_nodes > 0 {
+            Some("caller_callee_1hop".to_string())
+        } else {
+            None
+        };
+    }
 }
 
 /// Inclusive 1-based line range on the old (base) side of a `--unified=0` diff.
@@ -257,6 +322,7 @@ pub fn resolve_hunk_touched_symbols<'a>(
 pub struct CsrDigestLookup {
     by_file_and_name: HashMap<(u64, u64), Vec<u32>>,
     by_name_zero_file: HashMap<u64, Vec<u32>>,
+    by_name: HashMap<u64, Vec<u32>>,
     by_file_hash: HashMap<u64, Vec<u32>>,
 }
 
@@ -264,10 +330,14 @@ impl CsrDigestLookup {
     pub fn from_reader(reader: &CsrGraphReader) -> Self {
         let mut by_file_and_name: HashMap<(u64, u64), Vec<u32>> = HashMap::new();
         let mut by_name_zero_file: HashMap<u64, Vec<u32>> = HashMap::new();
+        let mut by_name: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut by_file_hash: HashMap<u64, Vec<u32>> = HashMap::new();
         for idx in 0..reader.node_count() {
             let node_id = idx as u32;
             if let Some(rec) = reader.node(node_id) {
+                if rec.name_hash != 0 {
+                    by_name.entry(rec.name_hash).or_default().push(rec.node_id);
+                }
                 if rec.file_path_hash != 0 {
                     by_file_hash
                         .entry(rec.file_path_hash)
@@ -290,6 +360,7 @@ impl CsrDigestLookup {
         Self {
             by_file_and_name,
             by_name_zero_file,
+            by_name,
             by_file_hash,
         }
     }
@@ -306,6 +377,22 @@ impl CsrDigestLookup {
                 ids.extend(list.iter().copied());
             }
             if let Some(list) = self.by_name_zero_file.get(&s_hash) {
+                ids.extend(list.iter().copied());
+            }
+        }
+        ids
+    }
+
+    /// Match CSR nodes by symbol name hash across all indexed files (used for ephemeral
+    /// AST call targets whose defining file path is not yet known).
+    pub fn matching_nodes_by_name(&self, symbol_names: &[String]) -> BTreeSet<u32> {
+        let mut ids = BTreeSet::new();
+        for sym in symbol_names {
+            if sym.is_empty() {
+                continue;
+            }
+            let s_hash = IncrementalDigestEngine::hash_bytes(sym.as_bytes());
+            if let Some(list) = self.by_name.get(&s_hash) {
                 ids.extend(list.iter().copied());
             }
         }

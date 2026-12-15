@@ -6273,6 +6273,233 @@ fn sha256_str_hex(text: &str) -> String {
 }
 
 const MAX_CONFLICT_DELTA_FILES: usize = 10_000;
+#[cfg(feature = "parse")]
+const MAX_EPHEMERAL_PARSE_FILES: usize = 64;
+#[cfg(feature = "parse")]
+const MAX_EPHEMERAL_FILE_BYTES: usize = 256 * 1024;
+#[cfg(feature = "parse")]
+const MAX_EPHEMERAL_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct EphemeralCall {
+    caller_symbol: String,
+    callee_candidates: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct UnindexedFileInfo {
+    symbols: BTreeSet<String>,
+    calls: Vec<EphemeralCall>,
+}
+
+struct TargetDirtyState {
+    dirty: RoaringBitmap,
+    node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef>,
+    unindexed_files: BTreeMap<String, UnindexedFileInfo>,
+    truncated: bool,
+    degraded_reasons: Vec<String>,
+}
+
+#[cfg(feature = "parse")]
+enum UnindexedReadOutcome {
+    Content(String),
+    ExceededByteBudget,
+    Skipped,
+}
+
+#[cfg(feature = "parse")]
+fn read_unindexed_file_content(
+    repo_root: &Path,
+    target: &str,
+    is_worktree: bool,
+    rel_path: &str,
+    remaining_budget: usize,
+) -> UnindexedReadOutcome {
+    if is_worktree {
+        let abs_path = Path::new(target).join(rel_path);
+        let Ok(meta) = fs::symlink_metadata(&abs_path) else {
+            return UnindexedReadOutcome::Skipped;
+        };
+        if !meta.is_file() {
+            return UnindexedReadOutcome::Skipped;
+        }
+        let len = meta.len() as usize;
+        if len > MAX_EPHEMERAL_FILE_BYTES || len > remaining_budget {
+            return UnindexedReadOutcome::ExceededByteBudget;
+        }
+        let Ok(bytes) = fs::read(&abs_path) else {
+            return UnindexedReadOutcome::Skipped;
+        };
+        match String::from_utf8(bytes) {
+            Ok(s) => UnindexedReadOutcome::Content(s),
+            Err(_) => UnindexedReadOutcome::Skipped,
+        }
+    } else {
+        let spec = format!("{target}:{rel_path}");
+        if let Ok(size_bytes) = run_git_checked(repo_root, &["cat-file", "-s", &spec]) {
+            if let Ok(size_str) = std::str::from_utf8(&size_bytes) {
+                if let Ok(len) = size_str.trim().parse::<usize>() {
+                    if len > MAX_EPHEMERAL_FILE_BYTES || len > remaining_budget {
+                        return UnindexedReadOutcome::ExceededByteBudget;
+                    }
+                }
+            }
+        }
+        let Ok(bytes) = run_git_checked(repo_root, &["show", &spec]) else {
+            return UnindexedReadOutcome::Skipped;
+        };
+        if bytes.len() > MAX_EPHEMERAL_FILE_BYTES || bytes.len() > remaining_budget {
+            return UnindexedReadOutcome::ExceededByteBudget;
+        }
+        match String::from_utf8(bytes) {
+            Ok(s) => UnindexedReadOutcome::Content(s),
+            Err(_) => UnindexedReadOutcome::Skipped,
+        }
+    }
+}
+
+#[cfg(feature = "parse")]
+fn ephemeral_callee_candidates(call: &devmap_extract::model::ExtractedCall) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    let callee = call.callee_name.trim();
+    if !callee.is_empty() {
+        push_unique(callee.to_string());
+        if let Some(tail) = callee.rsplit("::").next() {
+            push_unique(tail.to_string());
+        }
+        if let Some(tail) = callee.rsplit('.').next() {
+            push_unique(tail.to_string());
+        }
+    }
+    if let Some(recv) = call
+        .receiver_expr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !callee.is_empty() {
+            push_unique(format!("{recv}::{callee}"));
+            push_unique(format!("{recv}.{callee}"));
+        }
+    }
+    out
+}
+
+#[cfg(feature = "parse")]
+fn extract_unindexed_file_info(rel_path: &str, source: &str) -> UnindexedFileInfo {
+    let extraction = devmap_extract::extract_file(rel_path, source);
+    let mut info = UnindexedFileInfo::default();
+    for sym in &extraction.symbols {
+        if sym.kind == SymbolKind::File {
+            continue;
+        }
+        let name = if !sym.qualified_name.is_empty() {
+            sym.qualified_name.clone()
+        } else {
+            sym.name.clone()
+        };
+        if !name.is_empty() {
+            info.symbols.insert(name);
+        }
+    }
+    for call in &extraction.calls {
+        let callee_candidates = ephemeral_callee_candidates(call);
+        if callee_candidates.is_empty() {
+            continue;
+        }
+        let caller_symbol = call
+            .caller_symbol
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(rel_path)
+            .to_string();
+        info.calls.push(EphemeralCall {
+            caller_symbol,
+            callee_candidates,
+        });
+    }
+    info
+}
+
+fn match_ephemeral_calls_against_dirty_csr(
+    unindexed_files: &BTreeMap<String, UnindexedFileInfo>,
+    other_dirty_bits: &RoaringBitmap,
+    other_dirty_syms: &HashMap<u32, crate::overlay::SemanticSymbolRef>,
+    lookup: &crate::overlay::CsrDigestLookup,
+    out_links: &mut BTreeSet<crate::overlay::SemanticSymbolLink>,
+) {
+    if unindexed_files.is_empty() || other_dirty_bits.is_empty() {
+        return;
+    }
+    let dirty_files: BTreeSet<&str> = other_dirty_syms
+        .values()
+        .map(|s| s.file_path.as_str())
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    for (caller_file, info) in unindexed_files {
+        for call in &info.calls {
+            if call.callee_candidates.is_empty() {
+                continue;
+            }
+            let mut matched_nodes: BTreeSet<u32> = BTreeSet::new();
+
+            for nid in lookup.matching_nodes_by_name(&call.callee_candidates) {
+                if other_dirty_bits.contains(nid) {
+                    matched_nodes.insert(nid);
+                }
+            }
+
+            for dirty_file in &dirty_files {
+                let mut scoped = Vec::with_capacity(call.callee_candidates.len() * 2);
+                for cand in &call.callee_candidates {
+                    scoped.push(cand.clone());
+                    scoped.push(format!("{dirty_file}::{cand}"));
+                }
+                for nid in lookup.matching_nodes(dirty_file, &scoped) {
+                    if other_dirty_bits.contains(nid) {
+                        matched_nodes.insert(nid);
+                    }
+                }
+            }
+
+            for (&nid, sym_ref) in other_dirty_syms {
+                if !other_dirty_bits.contains(nid) || matched_nodes.contains(&nid) {
+                    continue;
+                }
+                let qn = sym_ref.qualified_name.as_str();
+                if call.callee_candidates.iter().any(|cand| {
+                    qn == cand
+                        || qn
+                            .strip_suffix(cand.as_str())
+                            .is_some_and(|prefix| prefix.ends_with("::") || prefix.ends_with('.'))
+                }) {
+                    matched_nodes.insert(nid);
+                }
+            }
+
+            for nid in matched_nodes {
+                let callee = other_dirty_syms.get(&nid).cloned().unwrap_or_else(|| {
+                    crate::overlay::SemanticSymbolRef {
+                        file_path: String::new(),
+                        qualified_name: format!("node#{nid}"),
+                    }
+                });
+                out_links.insert(crate::overlay::SemanticSymbolLink {
+                    caller_file: caller_file.clone(),
+                    caller_symbol: call.caller_symbol.clone(),
+                    callee_file: callee.file_path,
+                    callee_symbol: callee.qualified_name,
+                });
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConflictDeltaKind {
@@ -6377,11 +6604,7 @@ fn collect_target_dirty_nodes(
     lookup: &crate::overlay::CsrDigestLookup,
     base_ref: &str,
     target: &str,
-) -> Result<(
-    RoaringBitmap,
-    HashMap<u32, crate::overlay::SemanticSymbolRef>,
-    bool,
-)> {
+) -> Result<TargetDirtyState> {
     let target_path = Path::new(target);
     let is_worktree = target_path.is_dir();
     let git_dir = if is_worktree { target_path } else { repo_root };
@@ -6433,6 +6656,18 @@ fn collect_target_dirty_nodes(
 
     let mut dirty = RoaringBitmap::new();
     let mut node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef> = HashMap::new();
+    let mut unindexed_files: BTreeMap<String, UnindexedFileInfo> = BTreeMap::new();
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    #[cfg(feature = "parse")]
+    let mut parsed_files = 0usize;
+    #[cfg(feature = "parse")]
+    let mut parsed_bytes = 0usize;
+    #[cfg(feature = "parse")]
+    let mut budget_exceeded = false;
+    #[cfg(feature = "parse")]
+    let mut skipped_unparseable = 0usize;
+    #[cfg(not(feature = "parse"))]
+    let mut saw_unindexed_without_parse = false;
 
     for (rel_path, kind) in deltas {
         let rows = store
@@ -6441,8 +6676,53 @@ fn collect_target_dirty_nodes(
             .flatten()
             .map(|page| page.rows)
             .unwrap_or_default();
-        if kind == ConflictDeltaKind::Deleted || rows.is_empty() {
+        if kind == ConflictDeltaKind::Deleted {
             insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            continue;
+        }
+        if rows.is_empty() {
+            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            #[cfg(feature = "parse")]
+            let info = {
+                if devmap_extract::languages::detect_language(Path::new(&rel_path)) == "generic" {
+                    skipped_unparseable += 1;
+                    UnindexedFileInfo::default()
+                } else if parsed_files >= MAX_EPHEMERAL_PARSE_FILES
+                    || parsed_bytes >= MAX_EPHEMERAL_TOTAL_BYTES
+                {
+                    budget_exceeded = true;
+                    UnindexedFileInfo::default()
+                } else {
+                    let remaining = MAX_EPHEMERAL_TOTAL_BYTES.saturating_sub(parsed_bytes);
+                    match read_unindexed_file_content(
+                        repo_root,
+                        target,
+                        is_worktree,
+                        &rel_path,
+                        remaining,
+                    ) {
+                        UnindexedReadOutcome::Content(source) => {
+                            parsed_files += 1;
+                            parsed_bytes = parsed_bytes.saturating_add(source.len());
+                            extract_unindexed_file_info(&rel_path, &source)
+                        }
+                        UnindexedReadOutcome::ExceededByteBudget => {
+                            budget_exceeded = true;
+                            UnindexedFileInfo::default()
+                        }
+                        UnindexedReadOutcome::Skipped => {
+                            skipped_unparseable += 1;
+                            UnindexedFileInfo::default()
+                        }
+                    }
+                }
+            };
+            #[cfg(not(feature = "parse"))]
+            let info = {
+                saw_unindexed_without_parse = true;
+                UnindexedFileInfo::default()
+            };
+            unindexed_files.insert(rel_path, info);
             continue;
         }
 
@@ -6520,7 +6800,35 @@ fn collect_target_dirty_nodes(
         }
     }
 
-    Ok((dirty, node_symbols, truncated))
+    #[cfg(feature = "parse")]
+    {
+        if budget_exceeded {
+            degraded_reasons.push(format!(
+                "ephemeral AST overlay truncated for '{target}' (limit: {MAX_EPHEMERAL_PARSE_FILES} files, {MAX_EPHEMERAL_FILE_BYTES} B/file, {MAX_EPHEMERAL_TOTAL_BYTES} B total); remaining unindexed files checked by path overlap only"
+            ));
+        }
+        if skipped_unparseable > 0 {
+            degraded_reasons.push(format!(
+                "skipped ephemeral AST parsing for {skipped_unparseable} non-parseable unindexed file(s) in '{target}'; checked by path overlap only"
+            ));
+        }
+    }
+    #[cfg(not(feature = "parse"))]
+    {
+        if saw_unindexed_without_parse {
+            degraded_reasons.push(format!(
+                "ephemeral AST parsing unavailable (built without `parse` feature) for unindexed files in '{target}'; checked by path overlap only"
+            ));
+        }
+    }
+
+    Ok(TargetDirtyState {
+        dirty,
+        node_symbols,
+        unindexed_files,
+        truncated,
+        degraded_reasons,
+    })
 }
 
 /// Cross-branch and multi-worktree semantic conflict query against the shared base CSR graph.
@@ -6529,7 +6837,8 @@ fn collect_target_dirty_nodes(
 /// worktree directory path. Diffs each target against the base snapshot's `head_sha`
 /// (or explicit `base_ref`), intersects `--unified=0` diff hunks with innermost indexed
 /// symbol spans (falling back to file-wide marking only for deleted files or hunks outside
-/// indexed symbols), and checks direct overlap plus 1-hop CSR caller/callee adjacency.
+/// indexed symbols), parses unindexed added/modified files ephemerally in memory within a
+/// bounded file/byte budget, and checks direct overlap plus 1-hop CSR caller/callee adjacency.
 pub fn query_semantic_conflicts(
     repo_root: &Path,
     store: &Store,
@@ -6538,24 +6847,44 @@ pub fn query_semantic_conflicts(
     base_ref: Option<&str>,
     limit: usize,
 ) -> Result<crate::overlay::SemanticConflictsReport> {
-    let resolved_base = base_ref
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            store
-                .latest_generation_head_sha()
-                .ok()
-                .flatten()
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
+    let stored_head_sha = store
+        .latest_generation_head_sha()
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty());
+
+    let mut degraded_reasons: Vec<String> = Vec::new();
+    let explicit_base = base_ref.map(str::trim).filter(|s| !s.is_empty());
+
+    let resolved_base = if let Some(raw_base) = explicit_base {
+        let verify_spec = format!("{raw_base}^{{commit}}");
+        let out = run_git_checked(repo_root, &["rev-parse", "--verify", &verify_spec])
+            .with_context(|| format!("base revision not found: {raw_base}"))?;
+        let commit_sha = String::from_utf8(out)
+            .context("git rev-parse returned non-UTF-8 commit hash")?
+            .trim()
+            .to_string();
+        if stored_head_sha.as_deref() != Some(commit_sha.as_str()) {
+            let reason = match stored_head_sha.as_deref() {
+                Some(stored) => format!(
+                    "explicit base_ref '{raw_base}' ({commit_sha}) differs from indexed CSR head ({stored}); rebuild index with `devmap build` for exact freshness"
+                ),
+                None => format!(
+                    "explicit base_ref '{raw_base}' ({commit_sha}) could not be verified against indexed CSR head (no stored head_sha)"
+                ),
+            };
+            degraded_reasons.push(reason);
+        }
+        Some(commit_sha)
+    } else {
+        stored_head_sha.or_else(|| {
             run_git_checked(repo_root, &["rev-parse", "HEAD"])
                 .ok()
                 .and_then(|b| String::from_utf8(b).ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-        });
+        })
+    };
 
     let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
         return Ok(crate::overlay::SemanticConflictsReport::degraded(
@@ -6576,23 +6905,66 @@ pub fn query_semantic_conflicts(
     };
 
     let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
-    let (bits_a, syms_a, trunc_a) =
-        collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a)?;
-    let (bits_b, syms_b, trunc_b) =
-        collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_b)?;
+    let state_a = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a)?;
+    let state_b = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_b)?;
 
-    Ok(crate::overlay::compare_dirty_bitmaps_with_csr(
+    let mut report = crate::overlay::compare_dirty_bitmaps_with_csr(
         target_a,
         target_b,
         Some(base_sha),
-        &bits_a,
-        &syms_a,
-        &bits_b,
-        &syms_b,
+        &state_a.dirty,
+        &state_a.node_symbols,
+        &state_b.dirty,
+        &state_b.node_symbols,
         &csr_reader,
         limit,
-        trunc_a || trunc_b,
-    ))
+        state_a.truncated || state_b.truncated,
+    );
+
+    // Intersect unindexed file paths between target_a and target_b.
+    let mut extra_direct: BTreeSet<crate::overlay::SemanticSymbolRef> = BTreeSet::new();
+    for (rel_path, info_a) in &state_a.unindexed_files {
+        if let Some(info_b) = state_b.unindexed_files.get(rel_path) {
+            let mut matched_symbol = false;
+            for sym in info_a.symbols.intersection(&info_b.symbols) {
+                matched_symbol = true;
+                extra_direct.insert(crate::overlay::SemanticSymbolRef {
+                    file_path: rel_path.clone(),
+                    qualified_name: sym.clone(),
+                });
+            }
+            if !matched_symbol {
+                extra_direct.insert(crate::overlay::SemanticSymbolRef {
+                    file_path: rel_path.clone(),
+                    qualified_name: rel_path.clone(),
+                });
+            }
+        }
+    }
+
+    // Match extracted outgoing calls from unindexed files against the other target's
+    // dirty indexed CSR nodes in both directions.
+    let mut extra_links: BTreeSet<crate::overlay::SemanticSymbolLink> = BTreeSet::new();
+    match_ephemeral_calls_against_dirty_csr(
+        &state_a.unindexed_files,
+        &state_b.dirty,
+        &state_b.node_symbols,
+        &lookup,
+        &mut extra_links,
+    );
+    match_ephemeral_calls_against_dirty_csr(
+        &state_b.unindexed_files,
+        &state_a.dirty,
+        &state_a.node_symbols,
+        &lookup,
+        &mut extra_links,
+    );
+
+    degraded_reasons.extend(state_a.degraded_reasons);
+    degraded_reasons.extend(state_b.degraded_reasons);
+
+    report.merge_ephemeral(extra_direct, extra_links, degraded_reasons, limit);
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -13853,6 +14225,247 @@ pub fn entry() -> i32 {
                 l.caller_symbol.ends_with("entry") && l.callee_symbol.ends_with("helper")
             }),
             "expected entry -> helper link for worktrees, got: {wt_report:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_new_file_calling_modified_indexed_symbol_reports_1hop_link() {
+        let root = temp_repo_dir("sem-new-caller");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let callee_src = "\
+pub fn helper() -> i32 {
+    1
+}
+
+pub fn unrelated() -> i32 {
+    99
+}
+";
+        let existing_caller_src = "\
+use crate::callee::helper;
+
+pub fn baseline() -> i32 {
+    helper()
+}
+";
+        fs::write(anchor.join("src/callee.rs"), callee_src).unwrap();
+        fs::write(anchor.join("src/existing.rs"), existing_caller_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/callee.rs", "src/existing.rs"]);
+
+        // Branch A adds a brand-new unindexed file calling helper()
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        fs::write(
+            anchor.join("src/new_caller.rs"),
+            "use crate::callee::helper;\n\npub fn new_entry() -> i32 {\n    helper() + 42\n}\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["add", "src/new_caller.rs"]);
+        run_git_ok(&anchor, &["commit", "-m", "add new caller"]);
+
+        // Branch B edits helper() in indexed src/callee.rs
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        fs::write(
+            anchor.join("src/callee.rs"),
+            callee_src.replace("1\n}", "10\n}"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit helper"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report =
+            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
+                .unwrap();
+
+        assert!(report.csr_graph_available);
+        assert!(
+            report.has_conflicts,
+            "new file calling modified indexed symbol must report conflict: {report:?}"
+        );
+        assert!(
+            report.caller_callee_linked_nodes >= 1,
+            "expected >= 1 caller_callee_linked_nodes, got: {report:?}"
+        );
+        assert!(
+            report.caller_callee_links.iter().any(|l| {
+                l.caller_file == "src/new_caller.rs"
+                    && l.caller_symbol.ends_with("new_entry")
+                    && l.callee_file == "src/callee.rs"
+                    && l.callee_symbol.ends_with("helper")
+            }),
+            "expected new_entry -> helper link, got: {report:?}"
+        );
+        assert_eq!(report.degraded_reason, None);
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_shared_unindexed_file_reports_direct_conflict_with_symbols() {
+        let root = temp_repo_dir("sem-shared-new");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "pub fn base_fn() -> i32 { 1 }\n";
+        fs::write(anchor.join("src/lib.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/lib.rs"]);
+
+        let lane_a = add_lane(&anchor, &root, "lane-a");
+        let lane_b = add_lane(&anchor, &root, "lane-b");
+        fs::write(
+            lane_a.join("src/new_util.rs"),
+            "pub fn shared_util() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            lane_b.join("src/new_util.rs"),
+            "pub fn shared_util() -> i32 { 2 }\n",
+        )
+        .unwrap();
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report = query_semantic_conflicts(
+            &anchor,
+            &store,
+            lane_a.to_str().unwrap(),
+            lane_b.to_str().unwrap(),
+            None,
+            16,
+        )
+        .unwrap();
+
+        assert!(report.csr_graph_available);
+        assert!(
+            report.has_conflicts,
+            "shared unindexed file must report conflict: {report:?}"
+        );
+        assert!(report.direct_dirty_node_overlap >= 1);
+        assert!(
+            report.direct_symbols.iter().any(|s| {
+                s.file_path == "src/new_util.rs" && s.qualified_name.ends_with("shared_util")
+            }),
+            "expected extracted symbol shared_util in direct_symbols: {report:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_explicit_base_ref_mismatch_sets_degraded_reason() {
+        let root = temp_repo_dir("sem-base-mismatch");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::write(anchor.join("src/lib.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/lib.rs"]);
+
+        // Advance main by one commit without rebuilding the index.
+        fs::write(anchor.join("src/lib.rs"), "pub fn alpha() -> i32 { 2 }\n").unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "advance main"]);
+
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        fs::write(anchor.join("src/lib.rs"), "pub fn alpha() -> i32 { 3 }\n").unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit a"]);
+
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        fs::write(anchor.join("src/lib.rs"), "pub fn alpha() -> i32 { 4 }\n").unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit b"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report =
+            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
+                .unwrap();
+
+        assert!(report.csr_graph_available);
+        assert!(
+            report
+                .degraded_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("differs from indexed CSR head")),
+            "explicit base_ref mismatch must set degraded_reason: {report:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_ephemeral_parse_cap_degrades_cleanly_and_catches_shared_paths() {
+        let root = temp_repo_dir("sem-ephemeral-cap");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::write(anchor.join("src/lib.rs"), "pub fn base_fn() -> i32 { 1 }\n").unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/lib.rs"]);
+
+        let lane_a = add_lane(&anchor, &root, "lane-a");
+        let lane_b = add_lane(&anchor, &root, "lane-b");
+        for idx in 0..=MAX_EPHEMERAL_PARSE_FILES {
+            fs::write(
+                lane_a.join(format!("src/a_{idx:03}.rs")),
+                format!("pub fn f_{idx}() -> i32 {{ {idx} }}\n"),
+            )
+            .unwrap();
+        }
+        // Add a shared unindexed file that sorts after the 64 parsed files.
+        fs::write(
+            lane_a.join("src/z_shared.rs"),
+            "pub fn over_cap_shared() -> i32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            lane_b.join("src/z_shared.rs"),
+            "pub fn over_cap_shared() -> i32 { 2 }\n",
+        )
+        .unwrap();
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report = query_semantic_conflicts(
+            &anchor,
+            &store,
+            lane_a.to_str().unwrap(),
+            lane_b.to_str().unwrap(),
+            None,
+            16,
+        )
+        .unwrap();
+
+        assert!(report.csr_graph_available);
+        assert!(
+            report
+                .degraded_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("ephemeral AST overlay truncated")),
+            "exceeding ephemeral parse cap must set degraded_reason: {report:?}"
+        );
+        assert!(
+            report.has_conflicts,
+            "shared path beyond ephemeral parse cap must still be caught: {report:?}"
+        );
+        assert!(
+            report
+                .direct_symbols
+                .iter()
+                .any(|s| s.file_path == "src/z_shared.rs"),
+            "expected src/z_shared.rs in direct_symbols: {report:?}"
         );
 
         let _ = remove_readonly_tree(&root);

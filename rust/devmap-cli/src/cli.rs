@@ -627,6 +627,9 @@ pub(crate) enum Commands {
     /// rules (`.devcouncil/boundaries.toml`), and diff structural coupling
     /// across retained generations.
     ArchCheck(commands::arch_check::Args),
+    /// Compare two git branches/revisions or worktree directory paths for
+    /// semantic conflicts (direct symbol overlaps and 1-hop caller/callee links).
+    SemanticConflicts(commands::semantic_conflicts::Args),
     /// Test files reachable through the inbound blast radius of some targets.
     ///
     /// Ranked nearest-first: a budget-trimmed list keeps the tests closest to
@@ -1318,6 +1321,23 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             }
             Ok(())
         }
+        Commands::SemanticConflicts(commands::semantic_conflicts::Args {
+            target_a,
+            target_b,
+            limit,
+            ..
+        }) => {
+            if target_a.trim().is_empty() || target_b.trim().is_empty() {
+                return Err("semantic-conflicts requires non-empty target_a and target_b".into());
+            }
+            if *limit < 1 || *limit > devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT {
+                return Err(format!(
+                    "--limit must be between 1 and {}, got {limit}",
+                    devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1371,6 +1391,7 @@ impl Commands {
             Commands::Literals(_) => "literals",
             Commands::DocDrift(_) => "doc_drift",
             Commands::ArchCheck(_) => "arch_check",
+            Commands::SemanticConflicts(_) => "semantic_conflicts",
             Commands::Affected(_) => "affected",
             Commands::Preview(_) => "preview",
             Commands::Access(_) => "access",
@@ -1483,6 +1504,11 @@ mod tests {
             ),
             (&["devmap", "doc-drift"], "doc_drift", "devmap_doc_drift"),
             (&["devmap", "arch-check"], "arch_check", "devmap_arch_check"),
+            (
+                &["devmap", "semantic-conflicts", "main", "HEAD"],
+                "semantic_conflicts",
+                "devmap_semantic_conflicts",
+            ),
             (
                 &["devmap", "affected", "foo"],
                 "affected",
@@ -1648,5 +1674,49 @@ mod tests {
             }
             _ => panic!("expected Commands::Neighbors"),
         }
+    }
+
+    #[test]
+    fn semantic_conflicts_cli_flags_and_validation() {
+        let parsed = Cli::try_parse_from([
+            "devmap",
+            "semantic-conflicts",
+            "main",
+            "feature-a",
+            "--base-ref",
+            "HEAD~1",
+            "--limit",
+            "32",
+            "--strict",
+            "--json",
+        ])
+        .expect("parse semantic-conflicts");
+        assert!(parsed.json);
+        assert!(validate_limits(&parsed.command).is_ok());
+        match &parsed.command {
+            Commands::SemanticConflicts(args) => {
+                assert_eq!(args.target_a, "main");
+                assert_eq!(args.target_b, "feature-a");
+                assert_eq!(args.base_ref.as_deref(), Some("HEAD~1"));
+                assert_eq!(args.limit, 32);
+                assert!(args.strict);
+            }
+            _ => panic!("expected Commands::SemanticConflicts"),
+        }
+
+        let bad_limit = Cli::try_parse_from([
+            "devmap",
+            "semantic-conflicts",
+            "main",
+            "HEAD",
+            "--limit",
+            "0",
+        ])
+        .expect("parse with limit=0");
+        assert!(validate_limits(&bad_limit.command).is_err());
+
+        let blank_target = Cli::try_parse_from(["devmap", "semantic-conflicts", "   ", "HEAD"])
+            .expect("parse with blank target");
+        assert!(validate_limits(&blank_target.command).is_err());
     }
 }

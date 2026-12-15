@@ -133,6 +133,9 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
             "Architecture check",
             "Checking subsystem cycles and boundaries",
         ),
+        Commands::SemanticConflicts(_) => {
+            ("Semantic conflicts", "Checking cross-branch symbol overlap")
+        }
         Commands::LeanTcb(_) => ("Lean TCB audit", "Auditing proof boundaries"),
         Commands::ApiImpact(_) => ("API impact", "Tracing the API ripples"),
         Commands::BreakingCheck(_) => ("Breaking check", "Checking symbol and route contracts"),
