@@ -1,5 +1,5 @@
 use crate::cli::Cli;
-use crate::output::{emit_truncation, open_for_read, WIDEN_BUDGET};
+use crate::output::{emit_honesty_summary, emit_truncation, open_for_read, WIDEN_BUDGET};
 
 #[derive(clap::Args)]
 #[group(id = "Preview")]
@@ -49,13 +49,13 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
-        emit_preview(&report);
+        emit_preview(&report, cli.verbose);
         store.warn_incomplete()?;
     }
     Ok(())
 }
 
-fn emit_preview(report: &devmap_query::PreviewReport) {
+fn emit_preview(report: &devmap_query::PreviewReport, verbose: bool) {
     outln!("{}  parse={}", report.file_path, report.parse_status);
     if report.compared_against == "nothing" {
         outln!("note: no file at this path; every symbol reads as added");
@@ -101,8 +101,23 @@ fn emit_preview(report: &devmap_query::PreviewReport) {
             caller.confidence
         );
     }
+    let honesty = report.broken_callers.effective_honesty();
+    let has_unresolved_namesakes = report
+        .broken_callers
+        .unresolved_namesakes
+        .as_ref()
+        .is_some_and(|ns| {
+            !ns.sites.is_empty() || ns.sites_omitted > 0 || ns.names_not_checked > 0 || ns.truncated
+        });
     if report.broken_callers.total == 0 {
-        outln!("no calls from other files are affected");
+        if honesty.is_empty() && !has_unresolved_namesakes {
+            outln!("no calls from other files are affected");
+        } else {
+            outln!(
+                "no confident resolved calls from other files are affected \
+                 (coverage is incomplete; see warnings below)"
+            );
+        }
     }
     if report.ambiguous_callers > 0 {
         outln!(
@@ -119,4 +134,34 @@ fn emit_preview(report: &devmap_query::PreviewReport) {
         report.broken_callers.truncated,
         Some(WIDEN_BUDGET),
     );
+    emit_honesty_summary(&honesty, verbose);
+    if let Some(namesakes) = &report.broken_callers.unresolved_namesakes {
+        if !namesakes.sites.is_empty()
+            || namesakes.sites_omitted > 0
+            || namesakes.names_not_checked > 0
+        {
+            outln!(
+                "unresolved namesake candidates (not confirmed callers): {} shown{}{}",
+                namesakes.sites.len(),
+                if namesakes.sites_omitted > 0 {
+                    format!(", {} omitted by budget", namesakes.sites_omitted)
+                } else {
+                    String::new()
+                },
+                if namesakes.names_not_checked > 0 {
+                    format!(", {} name(s) not checked", namesakes.names_not_checked)
+                } else {
+                    String::new()
+                },
+            );
+            for site in &namesakes.sites {
+                outln!(
+                    "  candidate  {}  ->  {}  [{}]",
+                    site.source_symbol,
+                    site.callee_name,
+                    site.classification
+                );
+            }
+        }
+    }
 }

@@ -2498,7 +2498,8 @@ and baseline delta comparison (`since`, `delta`) on `dead_symbols` and `clones`.
         "preview" => (
             "Speculative edit preview: given replacement content for a file, report which \
 callers the edit would break before it is written. Reads the index and the supplied content; \
-writes nothing.",
+writes nothing. Inspect `broken_callers.walk_incomplete`, `broken_callers.honesty`, and \
+`broken_callers.unresolved_namesakes` before treating zero callers as safe.",
             json!({
                 "type": "object",
                 "properties": {
