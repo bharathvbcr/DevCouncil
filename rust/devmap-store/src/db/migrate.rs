@@ -13,7 +13,7 @@ use crate::schema::{
     MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V31_TO_V32,
     MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34, MIGRATION_V34_TO_V35, MIGRATION_V35_TO_V36,
     MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
-    MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41,
+    MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41, MIGRATION_V41_TO_V42,
     MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
     MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
     READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
@@ -537,6 +537,15 @@ impl Store {
     /// The v41 rung: create `generation_summary_snapshots` ([`MIGRATION_V40_TO_V41`]).
     fn migrate_to_v41(conn: &Connection) -> Result<()> {
         conn.execute_batch(MIGRATION_V40_TO_V41)?;
+        Ok(())
+    }
+
+    /// The v42 rung: add nullable test-reachability columns on
+    /// `generation_dead_symbols` ([`MIGRATION_V41_TO_V42`]).
+    fn migrate_to_v42(conn: &Connection) -> Result<()> {
+        if !Self::has_column(conn, "generation_dead_symbols", "test_reachability")? {
+            conn.execute_batch(MIGRATION_V41_TO_V42)?;
+        }
         Ok(())
     }
 
@@ -1090,6 +1099,7 @@ impl Store {
             Self::migrate_to_v39(tx)?;
             Self::migrate_to_v40(tx)?;
             Self::migrate_to_v41(tx)?;
+            Self::migrate_to_v42(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1572,6 +1582,11 @@ impl Store {
             Self::migrate_to_v41(conn)?;
             conn.execute("PRAGMA user_version = 41", [])?;
             version = 41;
+        }
+        if version == 41 {
+            Self::migrate_to_v42(conn)?;
+            conn.execute("PRAGMA user_version = 42", [])?;
+            version = 42;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

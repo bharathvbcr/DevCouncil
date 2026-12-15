@@ -1893,6 +1893,12 @@ pub const EXPORTED_NOT_EXAMINED_REASON: &str =
 pub const FILE_EXEMPT_REASON: &str =
     "exempt with its file — the file is outside the dead-code population";
 
+/// Why an uncalled symbol carrying the AST test-scope marker (e.g. inside a
+/// Rust `#[cfg(test)]` module/item or nested inside a test-harness function)
+/// is exempted from production dead-code reporting.
+pub const TEST_SCOPE_EXEMPT_REASON: &str =
+    "Test-scoped symbol (#[cfg(test)] or test harness) — excluded from production dead code candidates";
+
 /// The stable token for a stored exemption reason, for counting.
 ///
 /// Reasons are sentences, and several embed a name (`implements interface
@@ -3352,7 +3358,293 @@ fn ambiguous_ledger_rows(
     })
 }
 
-fn called_and_ambiguous_symbols(resolution: &ResolutionResult) -> CallIndex {
+/// Corpus-wide index of test-scoped files and symbols, shared by liveness and
+/// dead-cluster passes so both separate production reachability from test
+/// reachability identically.
+pub(crate) struct TestScopeIndex {
+    pub(crate) test_files: HashSet<String>,
+    pub(crate) test_symbols: HashSet<String>,
+    pub(crate) test_harness_entries: HashSet<String>,
+}
+
+impl TestScopeIndex {
+    pub(crate) fn from_extractions(extractions: &[Extraction]) -> Self {
+        let mut test_files = HashSet::new();
+        let mut test_symbols = HashSet::new();
+        let mut test_harness_entries = HashSet::new();
+
+        for ext in extractions {
+            let is_test_file = ext.wiring.iter().any(|w| w.kind == WiringKind::TestFile);
+            if is_test_file {
+                test_files.insert(ext.file_path.clone());
+                for sym in &ext.symbols {
+                    test_symbols.insert(sym.qualified_name.clone());
+                }
+            }
+            for w in &ext.wiring {
+                if w.kind == WiringKind::RuntimeEntryPoint
+                    && devmap_extract::wiring::is_test_harness_reason(&w.details)
+                {
+                    test_symbols.insert(w.target_symbol.clone());
+                    test_harness_entries.insert(w.target_symbol.clone());
+                }
+            }
+            for sym in &ext.symbols {
+                if sym.is_test_scoped {
+                    test_symbols.insert(sym.qualified_name.clone());
+                }
+            }
+        }
+
+        Self {
+            test_files,
+            test_symbols,
+            test_harness_entries,
+        }
+    }
+
+    pub(crate) fn is_test_source(&self, source_file: &str, source_symbol: &str) -> bool {
+        self.test_files.contains(source_file) || self.test_symbols.contains(source_symbol)
+    }
+}
+
+/// Pass-2 test reachability graph over test-scoped edges and production-dead
+/// nodes, bounded by `DEAD_CLUSTER_MAX_NODES`.
+pub(crate) struct TestReachabilityGraph {
+    id_of: HashMap<String, u32>,
+    rev_adj: Vec<Vec<u32>>,
+    is_test_node: Vec<bool>,
+    is_test_entry: Vec<bool>,
+    reached: Vec<bool>,
+}
+
+impl TestReachabilityGraph {
+    pub(crate) fn build(
+        resolution: &ResolutionResult,
+        test_scope: &TestScopeIndex,
+        dead_prod_qualified: &HashSet<&str>,
+        dead_prod_by_file_name: &HashMap<(&str, &str), Vec<&str>>,
+    ) -> Self {
+        let max_nodes = crate::dead_clusters::DEAD_CLUSTER_MAX_NODES;
+        let mut id_of: HashMap<String, u32> = HashMap::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut is_test_node: Vec<bool> = Vec::new();
+        let mut edges: Vec<(u32, u32)> = Vec::new();
+
+        let intern = |name: &str,
+                      is_test: bool,
+                      id_of: &mut HashMap<String, u32>,
+                      names: &mut Vec<String>,
+                      is_test_node: &mut Vec<bool>|
+         -> Option<u32> {
+            if let Some(&existing) = id_of.get(name) {
+                if is_test {
+                    is_test_node[existing as usize] = true;
+                }
+                return Some(existing);
+            }
+            if names.len() >= max_nodes {
+                return None;
+            }
+            let id = names.len() as u32;
+            names.push(name.to_string());
+            is_test_node.push(is_test);
+            id_of.insert(name.to_string(), id);
+            Some(id)
+        };
+
+        for edge in &resolution.edges {
+            if matches!(
+                edge.edge_kind,
+                EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf | EdgeKind::Imports
+            ) {
+                continue;
+            }
+            if is_ambiguous_edge(edge)
+                || matches!(
+                    edge.resolution.as_deref(),
+                    Some(Resolution::Unresolved { .. })
+                )
+            {
+                continue;
+            }
+
+            let src_is_test = test_scope.is_test_source(&edge.source_file, &edge.source_symbol);
+            let src_is_dead =
+                !src_is_test && dead_prod_qualified.contains(edge.source_symbol.as_str());
+            if !src_is_test && !src_is_dead {
+                continue;
+            }
+
+            let tgt_is_test = test_scope.is_test_source(&edge.target_file, &edge.target_symbol);
+            let mut targets: Vec<(&str, bool)> = Vec::new();
+            if tgt_is_test {
+                targets.push((edge.target_symbol.as_str(), true));
+            } else {
+                if dead_prod_qualified.contains(edge.target_symbol.as_str()) {
+                    targets.push((edge.target_symbol.as_str(), false));
+                }
+                if let Some(short_name) = edge.target_symbol.rsplit("::").next() {
+                    if let Some(qnames) =
+                        dead_prod_by_file_name.get(&(edge.target_file.as_str(), short_name))
+                    {
+                        for &qname in qnames {
+                            if qname != edge.target_symbol.as_str() {
+                                targets.push((qname, false));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if targets.is_empty() {
+                continue;
+            }
+
+            let Some(src_id) = intern(
+                edge.source_symbol.as_str(),
+                src_is_test,
+                &mut id_of,
+                &mut names,
+                &mut is_test_node,
+            ) else {
+                break;
+            };
+            for (tgt_name, t_is_test) in targets {
+                let Some(tgt_id) = intern(
+                    tgt_name,
+                    t_is_test,
+                    &mut id_of,
+                    &mut names,
+                    &mut is_test_node,
+                ) else {
+                    break;
+                };
+                if src_id != tgt_id {
+                    edges.push((src_id, tgt_id));
+                }
+            }
+        }
+
+        let n = names.len();
+        let mut fwd_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut rev_adj: Vec<Vec<u32>> = vec![Vec::new(); n];
+        let mut has_test_predecessor = vec![false; n];
+        for &(src, tgt) in &edges {
+            fwd_adj[src as usize].push(tgt);
+            rev_adj[tgt as usize].push(src);
+            if is_test_node[src as usize] {
+                has_test_predecessor[tgt as usize] = true;
+            }
+        }
+        for adj in &mut fwd_adj {
+            adj.sort_unstable();
+            adj.dedup();
+        }
+        for adj in &mut rev_adj {
+            adj.sort_unstable();
+            adj.dedup();
+        }
+
+        let mut is_test_entry = vec![false; n];
+        for (i, name) in names.iter().enumerate() {
+            if is_test_node[i]
+                && (test_scope.test_harness_entries.contains(name) || !has_test_predecessor[i])
+            {
+                is_test_entry[i] = true;
+            }
+        }
+
+        // Forward BFS from all test-scoped nodes.
+        let mut reached = vec![false; n];
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        for (i, &is_test) in is_test_node.iter().enumerate() {
+            if is_test {
+                reached[i] = true;
+                queue.push_back(i as u32);
+            }
+        }
+        let mut steps = 0usize;
+        while let Some(u) = queue.pop_front() {
+            if steps >= max_nodes {
+                break;
+            }
+            steps += 1;
+            for &v in &fwd_adj[u as usize] {
+                if !reached[v as usize] {
+                    reached[v as usize] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+
+        Self {
+            id_of,
+            rev_adj,
+            is_test_node,
+            is_test_entry,
+            reached,
+        }
+    }
+
+    pub(crate) fn classify_targets(&self, target_names: &[&str]) -> (TestReachability, u32) {
+        let mut seeds: Vec<u32> = Vec::new();
+        for &name in target_names {
+            if let Some(&id) = self.id_of.get(name) {
+                if self.reached[id as usize] {
+                    seeds.push(id);
+                }
+            }
+        }
+        if seeds.is_empty() {
+            return (TestReachability::Unreferenced, 0);
+        }
+
+        let max_steps = crate::dead_clusters::DEAD_CLUSTER_MAX_NODES;
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut queue: VecDeque<u32> = VecDeque::new();
+        for id in seeds {
+            if visited.insert(id) {
+                queue.push_back(id);
+            }
+        }
+
+        let mut entry_count: u32 = 0;
+        let mut direct_test_callers: HashSet<u32> = HashSet::new();
+        let mut steps = 0usize;
+        while let Some(u) = queue.pop_front() {
+            if steps >= max_steps {
+                break;
+            }
+            steps += 1;
+            if self.is_test_entry[u as usize] {
+                entry_count = entry_count.saturating_add(1);
+            }
+            for &pred in &self.rev_adj[u as usize] {
+                if !self.is_test_node[u as usize] && self.is_test_node[pred as usize] {
+                    direct_test_callers.insert(pred);
+                }
+                if visited.insert(pred) {
+                    queue.push_back(pred);
+                }
+            }
+        }
+
+        let count = if entry_count > 0 {
+            entry_count
+        } else {
+            u32::try_from(direct_test_callers.len())
+                .unwrap_or(u32::MAX)
+                .max(1)
+        };
+        (TestReachability::TestedOnly, count)
+    }
+}
+
+fn called_and_ambiguous_symbols(
+    resolution: &ResolutionResult,
+    test_scope: &TestScopeIndex,
+) -> CallIndex {
     // File-scoped called symbols: (target_file, symbol_name_or_qualified_name)
     let mut called_symbols: HashSet<(String, String)> = HashSet::new();
     let mut ambiguous_symbols: HashSet<(String, String)> = HashSet::new();
@@ -3366,6 +3658,11 @@ fn called_and_ambiguous_symbols(resolution: &ResolutionResult) -> CallIndex {
             edge.edge_kind,
             EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf
         ) {
+            continue;
+        }
+        // Pass 1 (production reachability): edges originating from test-scoped
+        // files or symbols do not establish production liveness.
+        if test_scope.is_test_source(&edge.source_file, &edge.source_symbol) {
             continue;
         }
         // An ambiguous or explicitly unresolved edge is evidence that a
@@ -3391,7 +3688,10 @@ fn called_and_ambiguous_symbols(resolution: &ResolutionResult) -> CallIndex {
         }
     }
 
-    for (_, candidates) in ambiguous_ledger_rows(resolution) {
+    for (row, candidates) in ambiguous_ledger_rows(resolution) {
+        if test_scope.is_test_source(&row.source_file, &row.source_symbol) {
+            continue;
+        }
         for (file, symbol) in candidates {
             record_ambiguous(&mut ambiguous_symbols, file, symbol);
         }
@@ -3399,6 +3699,9 @@ fn called_and_ambiguous_symbols(resolution: &ResolutionResult) -> CallIndex {
 
     for u in &resolution.unresolved {
         if u.kind != UnresolvedKind::Call {
+            continue;
+        }
+        if test_scope.is_test_source(&u.source_file, &u.source_symbol) {
             continue;
         }
         if let Resolution::Unresolved { ref reason } = *u.resolution {
@@ -3671,6 +3974,10 @@ fn symbol_exemption_index(
             let reason: Option<String> = wired
                 .get(sym.qualified_name.as_str())
                 .map(|details| (*details).to_string())
+                .or_else(|| {
+                    sym.is_test_scoped
+                        .then(|| TEST_SCOPE_EXEMPT_REASON.to_string())
+                })
                 .or_else(|| python_contracts.get(&sym.qualified_name).cloned())
                 // An explicit declaration in a manifest, ahead of every
                 // inference below it: `pip` writes the launcher that calls this
@@ -3916,7 +4223,8 @@ pub fn exempt_symbol_names(
     extractions: &[Extraction],
     resolution: &ResolutionResult,
 ) -> std::collections::BTreeSet<String> {
-    let (called, ambiguous) = called_and_ambiguous_symbols(resolution);
+    let test_scope = TestScopeIndex::from_extractions(extractions);
+    let (called, ambiguous) = called_and_ambiguous_symbols(resolution, &test_scope);
     symbol_exemption_index(extractions, resolution, &called, &ambiguous)
         .into_keys()
         .map(|(_, qualified_name)| qualified_name)
@@ -4145,10 +4453,16 @@ pub(crate) fn peeled_dead_symbol_names(
         .peeled_dead_names
 }
 
-fn implicit_override_called_symbols(resolution: &ResolutionResult) -> HashSet<(String, String)> {
+fn implicit_override_called_symbols(
+    resolution: &ResolutionResult,
+    test_scope: &TestScopeIndex,
+) -> HashSet<(String, String)> {
     let mut called = HashSet::new();
     for u in &resolution.unresolved {
         if u.kind != UnresolvedKind::Call {
+            continue;
+        }
+        if test_scope.is_test_source(&u.source_file, &u.source_symbol) {
             continue;
         }
         if let Resolution::Unresolved { ref reason } = *u.resolution {
@@ -4192,7 +4506,8 @@ pub fn analyze_liveness_with_coverage(
     // per-file component to recompute.
     let unresolved_names = unresolved_namesake_names(resolution);
 
-    let (called_symbols, ambiguous_symbols) = called_and_ambiguous_symbols(resolution);
+    let test_scope = TestScopeIndex::from_extractions(extractions);
+    let (called_symbols, ambiguous_symbols) = called_and_ambiguous_symbols(resolution, &test_scope);
     // The exemptions, computed ahead of the cascade rather than inside it, so
     // `dead_clusters` can read the same set. See `symbol_exemption_index`: the
     // cluster pass seeded its live set from `is_exported` and wiring alone and
@@ -4211,6 +4526,9 @@ pub fn analyze_liveness_with_coverage(
 
     let dispatch_only = dispatch_only_symbols(resolution);
     let mut reports = Vec::new();
+    // Non-exempt dead symbol reports awaiting Pass-2 test reachability
+    // classification: `(report_idx, file_path, qualified_name, short_name)`.
+    let mut non_exempt_targets: Vec<(usize, &str, &str, &str)> = Vec::new();
     // Unconfirmed rows awaiting their site evidence, by report index. Filled
     // in one pass over the edges and the ledger after the loop, so the cost is
     // proportional to the rows that need it rather than to the corpus.
@@ -4354,6 +4672,8 @@ pub fn analyze_liveness_with_coverage(
                     ),
                     evidence: Some(DeadEvidence::none()),
                     delta_status: None,
+                    test_reachability: None,
+                    test_caller_count: None,
                 });
             } else if !is_exported && unspared && unresolved_names.contains(sym.name.as_str()) {
                 pending.push((report_idx, ext.file_path.as_str(), sym));
@@ -4365,6 +4685,8 @@ pub fn analyze_liveness_with_coverage(
                     exemption_reason: Some(UNRESOLVED_NAMESAKE_REASON.to_string()),
                     evidence: Some(DeadEvidence::none()),
                     delta_status: None,
+                    test_reachability: None,
+                    test_caller_count: None,
                 });
             } else if let Some(reason) = dispatch_reason {
                 pending.push((report_idx, ext.file_path.as_str(), sym));
@@ -4376,6 +4698,8 @@ pub fn analyze_liveness_with_coverage(
                     exemption_reason: Some(reason),
                     evidence: Some(DeadEvidence::none()),
                     delta_status: None,
+                    test_reachability: None,
+                    test_caller_count: None,
                 });
             } else if !is_exported && unspared {
                 let confidence = cap(0.9);
@@ -4394,6 +4718,8 @@ pub fn analyze_liveness_with_coverage(
                         )),
                         evidence: Some(DeadEvidence::none()),
                         delta_status: None,
+                        test_reachability: None,
+                        test_caller_count: None,
                     });
                 } else {
                     reports.push(DeadSymbolReport {
@@ -4413,6 +4739,8 @@ pub fn analyze_liveness_with_coverage(
                         },
                         evidence: None,
                         delta_status: None,
+                        test_reachability: None,
+                        test_caller_count: None,
                     });
                 }
             } else if let Some(proof) = module_private {
@@ -4425,6 +4753,8 @@ pub fn analyze_liveness_with_coverage(
                     exemption_reason: Some(exported_unreferenced_reason(proof)),
                     evidence: Some(DeadEvidence::none()),
                     delta_status: None,
+                    test_reachability: None,
+                    test_caller_count: None,
                 });
             } else {
                 reports.push(DeadSymbolReport {
@@ -4454,12 +4784,20 @@ pub fn analyze_liveness_with_coverage(
                     },
                     evidence: None,
                     delta_status: None,
+                    test_reachability: None,
+                    test_caller_count: None,
                 });
             }
 
-            if !guards.file_is_call_blind {
-                if let Some(report) = reports.get(report_idx) {
-                    if !report.is_exempt {
+            if let Some(report) = reports.get(report_idx) {
+                if !report.is_exempt {
+                    non_exempt_targets.push((
+                        report_idx,
+                        ext.file_path.as_str(),
+                        sym.qualified_name.as_str(),
+                        sym.name.as_str(),
+                    ));
+                    if !guards.file_is_call_blind {
                         dead_confidence.insert(sym.qualified_name.clone(), report.confidence);
                         if let Some(variants) =
                             cfg_variants_by_canonical.get(sym.qualified_name.as_str())
@@ -4482,7 +4820,7 @@ pub fn analyze_liveness_with_coverage(
         && !peel_candidates.is_empty()
         && peel_candidates.len() <= crate::dead_clusters::DEAD_CLUSTER_MAX_NODES
     {
-        let implicit_override = implicit_override_called_symbols(resolution);
+        let implicit_override = implicit_override_called_symbols(resolution, &test_scope);
         let mut by_qualified: HashMap<&str, usize> = HashMap::with_capacity(peel_candidates.len());
         let mut by_file_name: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
         for (idx, cand) in peel_candidates.iter().enumerate() {
@@ -4499,6 +4837,9 @@ pub fn analyze_liveness_with_coverage(
                 edge.edge_kind,
                 EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf | EdgeKind::Imports
             ) {
+                continue;
+            }
+            if test_scope.is_test_source(&edge.source_file, &edge.source_symbol) {
                 continue;
             }
             if is_ambiguous_edge(edge)
@@ -4610,6 +4951,8 @@ pub fn analyze_liveness_with_coverage(
                         ),
                         evidence: Some(DeadEvidence::none()),
                         delta_status: None,
+                        test_reachability: None,
+                        test_caller_count: None,
                     }
                 } else if !cand.sym.is_exported && unresolved_names.contains(cand.sym.name.as_str())
                 {
@@ -4622,6 +4965,8 @@ pub fn analyze_liveness_with_coverage(
                         exemption_reason: Some(UNRESOLVED_NAMESAKE_REASON.to_string()),
                         evidence: Some(DeadEvidence::none()),
                         delta_status: None,
+                        test_reachability: None,
+                        test_caller_count: None,
                     }
                 } else if let Some(reason) = dispatch_reason {
                     pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
@@ -4633,6 +4978,8 @@ pub fn analyze_liveness_with_coverage(
                         exemption_reason: Some(reason),
                         evidence: Some(DeadEvidence::none()),
                         delta_status: None,
+                        test_reachability: None,
+                        test_caller_count: None,
                     }
                 } else if let Some(proof) = cand.module_private {
                     pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
@@ -4644,6 +4991,8 @@ pub fn analyze_liveness_with_coverage(
                         exemption_reason: Some(exported_unreferenced_reason(proof)),
                         evidence: Some(DeadEvidence::none()),
                         delta_status: None,
+                        test_reachability: None,
+                        test_caller_count: None,
                     }
                 } else {
                     let confidence = cap(TRANSITIVE_DEAD_CONFIDENCE).min(upstream_cap);
@@ -4661,11 +5010,19 @@ pub fn analyze_liveness_with_coverage(
                         exemption_reason: Some(reason),
                         evidence: Some(DeadEvidence::none()),
                         delta_status: None,
+                        test_reachability: None,
+                        test_caller_count: None,
                     }
                 };
 
                 let published_conf = report.confidence;
                 reports.push(report);
+                non_exempt_targets.push((
+                    report_idx,
+                    cand.ext.file_path.as_str(),
+                    cand.sym.qualified_name.as_str(),
+                    cand.sym.name.as_str(),
+                ));
 
                 dead_confidence.insert(cand.sym.qualified_name.clone(), published_conf);
                 worklist.push_back(cand.sym.qualified_name.clone());
@@ -4682,6 +5039,42 @@ pub fn analyze_liveness_with_coverage(
     }
 
     attach_site_evidence(extractions, resolution, &mut reports, &pending);
+
+    // Pass 2 (test reachability): classify every production-unreachable
+    // non-exempt symbol as `unreferenced` or `tested_only` with its exact
+    // count of distinct test entry callers.
+    if !non_exempt_targets.is_empty() {
+        let mut dead_prod_qualified: HashSet<&str> =
+            HashSet::with_capacity(non_exempt_targets.len());
+        let mut dead_prod_by_file_name: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+        for &(_, file_path, qname, short_name) in &non_exempt_targets {
+            dead_prod_qualified.insert(qname);
+            dead_prod_by_file_name
+                .entry((file_path, short_name))
+                .or_default()
+                .push(qname);
+            if let Some(variants) = cfg_variants_by_canonical.get(qname) {
+                for &variant in variants {
+                    dead_prod_qualified.insert(variant);
+                }
+            }
+        }
+        let test_graph = TestReachabilityGraph::build(
+            resolution,
+            &test_scope,
+            &dead_prod_qualified,
+            &dead_prod_by_file_name,
+        );
+        for &(report_idx, _, qname, _) in &non_exempt_targets {
+            let mut targets = vec![qname];
+            if let Some(variants) = cfg_variants_by_canonical.get(qname) {
+                targets.extend(variants.iter().copied());
+            }
+            let (reachability, count) = test_graph.classify_targets(&targets);
+            reports[report_idx].test_reachability = Some(reachability);
+            reports[report_idx].test_caller_count = Some(count);
+        }
+    }
 
     let peeled_dead_names: BTreeSet<String> = dead_confidence.into_keys().collect();
 
@@ -4748,6 +5141,7 @@ mod tests {
             declaration_hash: None,
             return_type: None,
             php_namespace: None,
+            is_test_scoped: false,
         }
     }
 

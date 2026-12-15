@@ -1322,9 +1322,10 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
     // v35 (#275, breaking-check cache), v36 (#295, normalized architecture
     // tables), v37 (#307, sub-function clone blocks), v38 (build_history
     // structural summaries), v39 (package boundaries), v40 (#408, HTTP client
-    // route sites) and v41 (#417, generation summary snapshots) each raised
-    // the store schema; the reader floor stays at v30.
-    assert_eq!(version, 41);
+    // route sites), v41 (#417, generation summary snapshots) and v42 (#522,
+    // dead-symbol test reachability) each raised the store schema; the reader
+    // floor stays at v30.
+    assert_eq!(version, 42);
     assert_eq!(floor, 30);
 
     let _ = fs::remove_dir_all(&dir);

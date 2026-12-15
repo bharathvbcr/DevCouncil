@@ -2435,8 +2435,9 @@ impl Store {
             tx.execute(
                 "INSERT INTO generation_dead_symbols
                  (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
-                  exemption_reason, evidence_sites, evidence_path, evidence_byte)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                  exemption_reason, evidence_sites, evidence_path, evidence_byte,
+                  test_reachability, test_caller_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     gen_id,
                     ordinal,
@@ -2448,6 +2449,8 @@ impl Store {
                     evidence.map(|evidence| evidence.sites),
                     evidence.and_then(|evidence| evidence.first_path.as_deref()),
                     evidence.and_then(|evidence| evidence.first_byte),
+                    dead.test_reachability.map(|r| r.as_str()),
+                    dead.test_caller_count,
                 ],
             )?;
         }

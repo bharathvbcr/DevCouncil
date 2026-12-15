@@ -13361,6 +13361,8 @@ mod attack_hook_trust {
                     exemption_reason: None,
                     evidence: None,
                     delta_status: None,
+                    test_reachability: None,
+                    test_caller_count: None,
                 });
         }
         store

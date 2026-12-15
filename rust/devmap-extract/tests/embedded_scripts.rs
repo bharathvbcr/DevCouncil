@@ -1178,7 +1178,9 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // read references for mutated module globals) and fixes Swift `target`
     // writes and Go/C-family compound operators (stamped 124 on its branch).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "128",
+    // v129 adds AST-level `is_test_scoped` tagging for test files, Rust
+    // `#[cfg(test)]` items and test-harness entry points (stamped 124 on its branch).
+        EXTRACTION_SCHEMA_VERSION, "129",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

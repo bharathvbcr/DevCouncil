@@ -798,6 +798,8 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             exemption_reason: None,
             evidence: None,
             delta_status: None,
+            test_reachability: None,
+            test_caller_count: None,
         },
         DeadSymbolReport {
             symbol_name: "ambiguous".into(),
@@ -807,6 +809,8 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             exemption_reason: Some("only_ambiguous_callers".into()),
             evidence: None,
             delta_status: None,
+            test_reachability: None,
+            test_caller_count: None,
         },
         DeadSymbolReport {
             symbol_name: "namesake".into(),
@@ -821,6 +825,8 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             ),
             evidence: None,
             delta_status: None,
+            test_reachability: None,
+            test_caller_count: None,
         },
         DeadSymbolReport {
             symbol_name: "exempt".into(),
@@ -830,6 +836,8 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             exemption_reason: Some("exported".into()),
             evidence: None,
             delta_status: None,
+            test_reachability: None,
+            test_caller_count: None,
         },
     ];
 

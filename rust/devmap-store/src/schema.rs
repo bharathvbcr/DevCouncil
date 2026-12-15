@@ -2135,7 +2135,17 @@ CREATE TABLE IF NOT EXISTS generation_summary_snapshots (
 ) WITHOUT ROWID;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 41;
+/// v42: two nullable columns on `generation_dead_symbols` carrying the Pass-2
+/// dual-graph test reachability classification (`unreferenced` / `tested_only`)
+/// and exact count of distinct test entry callers. Additive nullable columns
+/// that v30 readers never select, so `MIN_READER_SCHEMA_VERSION` stays 30.
+/// (Its branch stamped 40; the merge takes 42.)
+pub const MIGRATION_V41_TO_V42: &str = r#"
+ALTER TABLE generation_dead_symbols ADD COLUMN test_reachability TEXT;
+ALTER TABLE generation_dead_symbols ADD COLUMN test_caller_count INTEGER;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 42;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2190,6 +2200,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (39, 30),
     (40, 30),
     (41, 30),
+    (42, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2294,6 +2305,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V39_TO_V40_BYTES_COLUMN,
     // v41 adds `generation_summary_snapshots` for precomputed symbol, file, and ledger summaries.
     MIGRATION_V40_TO_V41,
+    // v42 adds nullable test-reachability columns on `generation_dead_symbols`.
+    MIGRATION_V41_TO_V42,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

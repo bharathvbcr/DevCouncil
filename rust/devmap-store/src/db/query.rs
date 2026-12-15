@@ -2461,7 +2461,8 @@ impl Store {
     ) -> Result<Vec<DeadSymbolReport>> {
         let mut sql = String::from(
             "SELECT d.symbol_name, d.file_path, d.confidence, d.is_exempt, d.exemption_reason,
-                    d.evidence_sites, d.evidence_path, d.evidence_byte
+                    d.evidence_sites, d.evidence_path, d.evidence_byte,
+                    d.test_reachability, d.test_caller_count
              FROM generation_dead_symbols d",
         );
         let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(i64::from(gen))];
@@ -2470,6 +2471,8 @@ impl Store {
         params.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
         let mut stmt = snapshot.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+            let reach: Option<String> = row.get(8)?;
+            let callers: Option<i64> = row.get(9)?;
             Ok(DeadSymbolReport {
                 symbol_name: row.get(0)?,
                 file_path: row.get(1)?,
@@ -2478,6 +2481,10 @@ impl Store {
                 exemption_reason: row.get(4)?,
                 evidence: dead_evidence_from(row, 5)?,
                 delta_status: None,
+                test_reachability: reach
+                    .as_deref()
+                    .and_then(devmap_analyze::TestReachability::from_str_opt),
+                test_caller_count: callers.and_then(|c| u32::try_from(c).ok()),
             })
         })?;
         rows.collect()
@@ -2561,7 +2568,8 @@ impl Store {
         };
         let mut stmt = snapshot.prepare(
             "SELECT symbol_name, file_path, confidence, is_exempt, exemption_reason,
-                    evidence_sites, evidence_path, evidence_byte
+                    evidence_sites, evidence_path, evidence_byte,
+                    test_reachability, test_caller_count
              FROM generation_dead_symbols
              WHERE generation_id = ?1
                AND file_path = ?2
@@ -2570,6 +2578,8 @@ impl Store {
              LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![gen, path, limit as i64], |row| {
+            let reach: Option<String> = row.get(8)?;
+            let callers: Option<i64> = row.get(9)?;
             Ok(DeadSymbolReport {
                 symbol_name: row.get(0)?,
                 file_path: row.get(1)?,
@@ -2578,6 +2588,10 @@ impl Store {
                 exemption_reason: row.get(4)?,
                 evidence: dead_evidence_from(row, 5)?,
                 delta_status: None,
+                test_reachability: reach
+                    .as_deref()
+                    .and_then(devmap_analyze::TestReachability::from_str_opt),
+                test_caller_count: callers.and_then(|c| u32::try_from(c).ok()),
             })
         })?;
         rows.collect()
@@ -2640,12 +2654,15 @@ impl Store {
     fn dead_symbols_in(snapshot: &Connection, gen: u32) -> Result<Vec<DeadSymbolReport>> {
         let mut stmt = snapshot.prepare(
             "SELECT symbol_name, file_path, confidence, is_exempt, exemption_reason,
-                    evidence_sites, evidence_path, evidence_byte
+                    evidence_sites, evidence_path, evidence_byte,
+                    test_reachability, test_caller_count
              FROM generation_dead_symbols
              WHERE generation_id = ?1
              ORDER BY is_exempt, confidence DESC, file_path, symbol_name, ordinal",
         )?;
         let rows = stmt.query_map(params![gen], |row| {
+            let reach: Option<String> = row.get(8)?;
+            let callers: Option<i64> = row.get(9)?;
             Ok(DeadSymbolReport {
                 symbol_name: row.get(0)?,
                 file_path: row.get(1)?,
@@ -2654,6 +2671,10 @@ impl Store {
                 exemption_reason: row.get(4)?,
                 evidence: dead_evidence_from(row, 5)?,
                 delta_status: None,
+                test_reachability: reach
+                    .as_deref()
+                    .and_then(devmap_analyze::TestReachability::from_str_opt),
+                test_caller_count: callers.and_then(|c| u32::try_from(c).ok()),
             })
         })?;
         rows.collect()

@@ -1108,7 +1108,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// assignment operators (`+=`, `-=`, etc.). A v127 payload omits those
 /// references and misclassifies Swift writes and Go compound assignments.
 /// (Its branch stamped 124; the merge takes 128.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "128";
+///
+/// v129 adds AST-level `ExtractedSymbol::is_test_scoped` tagging for symbols
+/// inside test files (`WiringKind::TestFile`), Rust `#[cfg(test)]` modules and
+/// items (excluding `#[cfg(not(test))]`), and test-harness entry points
+/// (`is_test_harness_reason`). A v128 payload lacks `is_test_scoped` on inline
+/// test helpers and test-scoped symbols.
+/// (Its branch stamped 124; the merge takes 129.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "129";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
