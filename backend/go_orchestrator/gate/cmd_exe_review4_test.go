@@ -26,11 +26,14 @@ func TestUnreadableOnlyIsNotAttachedWhenAnotherClauseNamesCmd(t *testing.T) {
 		t.Errorf("gate: %q = %+v; want a refusal without %s", line, d, policy.DegradedUnreadableOnly)
 	}
 
+	root := t.TempDir()
 	scope := &dc.Task{ID: "host", AllowedCommands: []string{"*", "gsudo *"}}
-	served := policy.CommandGate{HardRules: true, Root: t.TempDir()}.EvaluateCommand(line, scope)
+	served := policy.CommandGate{HardRules: true, Root: root}.EvaluateCommand(line, scope)
 	unreadable := served.Blocked() && served.Severity == policy.Hard && policy.IsUnreadableRule(served.Rule)
-	refusal, err := EvaluateRedirects(line, "host", false, func(target string) (policy.Decision, error) {
+	refusal, err := EvaluateRedirectsOpsInRoot(line, root, "host", false, func(target string, _ dc.Operation) (policy.Decision, error) {
 		return policy.Decision{Action: policy.Allow, Target: target}, nil
+	}, func(siblingRoot, target string, op dc.Operation) (policy.Decision, error) {
+		return EvaluateSiblingHardRules(siblingRoot, target, op, true, nil, nil), nil
 	})
 	if err != nil {
 		t.Fatal(err)

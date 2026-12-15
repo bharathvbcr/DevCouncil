@@ -23,16 +23,18 @@ import (
 const (
 	// DefaultGitHubAPIBase is the production GitHub REST API origin.
 	DefaultGitHubAPIBase = "https://api.github.com"
-	// CheckRunName is the GitHub Checks API check name posted by this App.
+	// CheckRunName is the GitHub Checks API check name posted by this App for PR Gate.
 	CheckRunName = "devcouncil/pr-gate"
-	// DedupCheckRunName is the pre-CI cross-PR overlap and patch-ID dedup check.
-	DedupCheckRunName = "devcouncil/pr-dedup"
-	// VerifyCheckRunName is the Manvi verification attestation check run.
+	// VerifyCheckRunName is the GitHub Checks API check name posted for Manvi verification.
 	VerifyCheckRunName = "devcouncil/verify"
+	// DedupCheckRunName is the GitHub Checks API check name posted for pre-CI PR dedup/collision checks.
+	DedupCheckRunName = "devcouncil/pr-dedup"
 	// MaxCheckRunAnnotations matches GitHub's per-request Checks API ceiling.
 	MaxCheckRunAnnotations = 50
 	// MaxCheckRunSummaryBytes stays safely below GitHub's 65,535-byte summary cap.
 	MaxCheckRunSummaryBytes = 60_000
+	// MaxGitHubListResponseBytes bounds REST list responses from GitHub.
+	MaxGitHubListResponseBytes = 4 << 20
 )
 
 // CheckRunAnnotation is one GitHub Checks API file annotation.
@@ -68,8 +70,10 @@ type CheckRunResponse struct {
 	HTMLURL string `json:"html_url,omitempty"`
 }
 
-// PullRequestSummary holds the open-PR metadata returned by GitHub's pulls API.
-type PullRequestSummary struct {
+// OpenPullRequest is the subset of GitHub's `GET /repos/{owner}/{repo}/pulls`
+// item needed for pre-CI sibling deduplication, collision checks, and merge
+// group constituent PR resolution.
+type OpenPullRequest struct {
 	Number  int          `json:"number"`
 	Title   string       `json:"title,omitempty"`
 	State   string       `json:"state,omitempty"`
@@ -79,7 +83,11 @@ type PullRequestSummary struct {
 	Head    GitCommitRef `json:"head"`
 }
 
-// PullRequestFile holds one changed file entry from GitHub's PR files API.
+// PullRequestSummary is a backwards-compatible alias for OpenPullRequest.
+type PullRequestSummary = OpenPullRequest
+
+// PullRequestFile is the subset of GitHub's `GET /repos/{owner}/{repo}/pulls/{pull_number}/files`
+// item needed to detect overlapping edited paths and compute canonical patch-IDs.
 type PullRequestFile struct {
 	SHA              string `json:"sha,omitempty"`
 	Filename         string `json:"filename"`
@@ -91,16 +99,15 @@ type PullRequestFile struct {
 	Patch            string `json:"patch,omitempty"`
 }
 
-// GitHubClient abstracts GitHub App token exchange, Checks API publishing,
-// and pull request read inspection so unit tests can inject a mock or
-// `httptest` server.
+// GitHubClient abstracts GitHub App token exchange, Pull Requests read APIs,
+// and Checks API publishing so unit tests can inject a mock or `httptest` server.
 type GitHubClient interface {
 	CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
 	CreateCheckRun(ctx context.Context, token, owner, repo string, req CheckRunRequest) (*CheckRunResponse, error)
 	UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error)
-	ListOpenPullRequests(ctx context.Context, token, owner, repo, baseRef string) ([]PullRequestSummary, error)
-	ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int) ([]PullRequestFile, error)
-	ListCommitPullRequests(ctx context.Context, token, owner, repo, commitSHA string) ([]PullRequestSummary, error)
+	ListOpenPullRequests(ctx context.Context, token, owner, repo, baseBranch string, limit int) ([]OpenPullRequest, error)
+	ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, error)
+	ListCommitPullRequests(ctx context.Context, token, owner, repo, commitSHA string) ([]OpenPullRequest, error)
 }
 
 // ParseRSAPrivateKeyPEM decodes a PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8
@@ -306,31 +313,42 @@ func (c *HTTPGitHubClient) doCheckRunRequest(ctx context.Context, method, endpoi
 	return &out, nil
 }
 
-// ListOpenPullRequests returns open pull requests on `owner/repo`, optionally
-// filtered to those targeting `baseRef`.
-func (c *HTTPGitHubClient) ListOpenPullRequests(ctx context.Context, token, owner, repo, baseRef string) ([]PullRequestSummary, error) {
+// ListOpenPullRequests returns up to `limit` open pull requests for `owner/repo`
+// targeting `baseBranch` (if non-empty), ordered by most recently updated.
+func (c *HTTPGitHubClient) ListOpenPullRequests(ctx context.Context, token, owner, repo, baseBranch string, limit int) ([]OpenPullRequest, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, errors.New("installation token is empty")
 	}
 	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
 		return nil, errors.New("owner and repo are required")
 	}
+	if limit <= 0 {
+		limit = MaxSiblingPRs
+	}
+	if limit > 100 {
+		limit = 100
+	}
 	q := url.Values{}
 	q.Set("state", "open")
-	q.Set("per_page", "100")
-	if base := normalizeBranchRef(baseRef); base != "" {
+	q.Set("sort", "updated")
+	q.Set("direction", "desc")
+	q.Set("per_page", fmt.Sprintf("%d", limit))
+	if base := normalizeBranchRef(baseBranch); base != "" {
 		q.Set("base", base)
 	}
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls?%s", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), q.Encode())
-	var out []PullRequestSummary
-	if err := c.doGETJSON(ctx, endpoint, token, &out); err != nil {
+	var out []OpenPullRequest
+	if err := c.doGetJSON(ctx, endpoint, token, &out); err != nil {
 		return nil, fmt.Errorf("list open pull requests: %w", err)
+	}
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
 }
 
-// ListPullRequestFiles returns the changed files and diff patches for a pull request.
-func (c *HTTPGitHubClient) ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int) ([]PullRequestFile, error) {
+// ListPullRequestFiles returns up to `limit` changed files for `pullNumber` in `owner/repo`.
+func (c *HTTPGitHubClient) ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, errors.New("installation token is empty")
 	}
@@ -340,16 +358,26 @@ func (c *HTTPGitHubClient) ListPullRequestFiles(ctx context.Context, token, owne
 	if pullNumber <= 0 {
 		return nil, fmt.Errorf("invalid pull request number: %d", pullNumber)
 	}
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/files?per_page=100", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber)
+	if limit <= 0 {
+		limit = MaxPRFilesPerPR
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/files?per_page=%d",
+		c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber, limit)
 	var out []PullRequestFile
-	if err := c.doGETJSON(ctx, endpoint, token, &out); err != nil {
+	if err := c.doGetJSON(ctx, endpoint, token, &out); err != nil {
 		return nil, fmt.Errorf("list pull request #%d files: %w", pullNumber, err)
+	}
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
 }
 
 // ListCommitPullRequests returns pull requests associated with a commit SHA.
-func (c *HTTPGitHubClient) ListCommitPullRequests(ctx context.Context, token, owner, repo, commitSHA string) ([]PullRequestSummary, error) {
+func (c *HTTPGitHubClient) ListCommitPullRequests(ctx context.Context, token, owner, repo, commitSHA string) ([]OpenPullRequest, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, errors.New("installation token is empty")
 	}
@@ -361,14 +389,14 @@ func (c *HTTPGitHubClient) ListCommitPullRequests(ctx context.Context, token, ow
 		return nil, errors.New("commit SHA is empty")
 	}
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/commits/%s/pulls", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(sha))
-	var out []PullRequestSummary
-	if err := c.doGETJSON(ctx, endpoint, token, &out); err != nil {
+	var out []OpenPullRequest
+	if err := c.doGetJSON(ctx, endpoint, token, &out); err != nil {
 		return nil, fmt.Errorf("list commit %s pull requests: %w", sha, err)
 	}
 	return out, nil
 }
 
-func (c *HTTPGitHubClient) doGETJSON(ctx context.Context, endpoint, token string, dst any) error {
+func (c *HTTPGitHubClient) doGetJSON(ctx context.Context, endpoint, token string, dst any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return err
@@ -384,20 +412,20 @@ func (c *HTTPGitHubClient) doGETJSON(ctx context.Context, endpoint, token string
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxGitHubListResponseBytes))
 	if err != nil {
-		return fmt.Errorf("read response: %w", err)
+		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("github GET failed (HTTP %d)", resp.StatusCode)
+		return fmt.Errorf("github API failed (HTTP %d)", resp.StatusCode)
 	}
 	if err := json.Unmarshal(body, dst); err != nil {
-		return fmt.Errorf("decode response: %w", err)
+		return fmt.Errorf("decode github API response: %w", err)
 	}
 	return nil
 }
 
 func normalizeBranchRef(ref string) string {
-	ref = strings.TrimSpace(ref)
-	return strings.TrimPrefix(ref, "refs/heads/")
+	trimmed := strings.TrimSpace(ref)
+	return strings.TrimPrefix(trimmed, "refs/heads/")
 }

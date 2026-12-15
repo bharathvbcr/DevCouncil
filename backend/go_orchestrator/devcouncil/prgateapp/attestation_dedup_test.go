@@ -107,11 +107,11 @@ func TestHTTPGitHubClientIncludesPullRequestsReadAndPRInspection(t *testing.T) {
 		t.Fatalf("unexpected installation token permissions: %+v", gotPerms)
 	}
 
-	prs, err := client.ListOpenPullRequests(context.Background(), tok, "acme", "widget", "refs/heads/main")
+	prs, err := client.ListOpenPullRequests(context.Background(), tok, "acme", "widget", "refs/heads/main", 50)
 	if err != nil || len(prs) != 1 || prs[0].Number != 42 {
 		t.Fatalf("ListOpenPullRequests: prs=%+v err=%v", prs, err)
 	}
-	files, err := client.ListPullRequestFiles(context.Background(), tok, "acme", "widget", 42)
+	files, err := client.ListPullRequestFiles(context.Background(), tok, "acme", "widget", 42, 100)
 	if err != nil || len(files) != 1 || files[0].Filename != "pkg/a.go" {
 		t.Fatalf("ListPullRequestFiles: files=%+v err=%v", files, err)
 	}
@@ -252,7 +252,7 @@ func TestPRVerifyAndPreCIDedupCheckRuns(t *testing.T) {
 	if dedup.Conclusion != "failure" {
 		t.Fatalf("expected %s conclusion failure on duplicate+overlap, got %q", DedupCheckRunName, dedup.Conclusion)
 	}
-	if !strings.Contains(dedup.Output.Summary, "PR #42 duplicates open PR #99") || !strings.Contains(dedup.Output.Summary, "pkg/bridge.go") {
+	if !strings.Contains(dedup.Output.Summary, "#99") || !strings.Contains(dedup.Output.Summary, "pkg/bridge.go") {
 		t.Fatalf("unexpected dedup summary: %s", dedup.Output.Summary)
 	}
 

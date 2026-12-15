@@ -48,16 +48,8 @@ type PullRequestEvent struct {
 	Installation InstallationRef `json:"installation"`
 }
 
-// PullRequestBody carries the PR base and head commits.
-type PullRequestBody struct {
-	Number int          `json:"number"`
-	State  string       `json:"state"`
-	Base   GitCommitRef `json:"base"`
-	Head   GitCommitRef `json:"head"`
-}
-
 // MergeGroupEvent is the subset of GitHub's `merge_group` webhook payload
-// consumed by the PR Gate GitHub App (`checks_requested`).
+// consumed by the PR Gate GitHub App (`checks_requested`) for GitHub Merge Queues.
 type MergeGroupEvent struct {
 	Action       string          `json:"action"`
 	MergeGroup   MergeGroupBody  `json:"merge_group"`
@@ -65,12 +57,13 @@ type MergeGroupEvent struct {
 	Installation InstallationRef `json:"installation"`
 }
 
-// MergeGroupBody carries the merge queue group's base/head refs and commits.
+// MergeGroupBody carries the synthetic merge-queue commit SHAs, base ref, and
+// optional head commit / constituent pull requests metadata.
 type MergeGroupBody struct {
 	HeadSHA      string            `json:"head_sha"`
-	HeadRef      string            `json:"head_ref"`
+	HeadRef      string            `json:"head_ref,omitempty"`
 	BaseSHA      string            `json:"base_sha"`
-	BaseRef      string            `json:"base_ref"`
+	BaseRef      string            `json:"base_ref,omitempty"`
 	HeadCommit   *MergeGroupCommit `json:"head_commit,omitempty"`
 	PullRequests []PullRequestBody `json:"pull_requests,omitempty"`
 }
@@ -82,11 +75,33 @@ type MergeGroupCommit struct {
 	Message string `json:"message,omitempty"`
 }
 
-// GitCommitRef identifies a commit SHA, branch ref, and its repository.
+// PullRequestBody carries the PR base and head commits.
+type PullRequestBody struct {
+	Number int          `json:"number"`
+	State  string       `json:"state"`
+	Base   GitCommitRef `json:"base"`
+	Head   GitCommitRef `json:"head"`
+}
+
+// GitCommitRef identifies a commit SHA, optional branch ref, and its repository.
 type GitCommitRef struct {
-	Ref  string          `json:"ref,omitempty"`
 	SHA  string          `json:"sha"`
+	Ref  string          `json:"ref,omitempty"`
 	Repo *RepositoryBody `json:"repo,omitempty"`
+}
+
+// IsCrossRepository reports whether the PR head originates from a fork
+// repository distinct from the base repository.
+func (e PullRequestEvent) IsCrossRepository() bool {
+	if e.PullRequest.Head.Repo == nil {
+		return false
+	}
+	if e.PullRequest.Head.Repo.ID != 0 && e.Repository.ID != 0 {
+		return e.PullRequest.Head.Repo.ID != e.Repository.ID
+	}
+	headFull := strings.TrimSpace(e.PullRequest.Head.Repo.FullName)
+	baseFull := strings.TrimSpace(e.Repository.FullName)
+	return headFull != "" && baseFull != "" && !strings.EqualFold(headFull, baseFull)
 }
 
 // RepositoryBody identifies the target repository and its visibility.
