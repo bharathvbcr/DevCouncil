@@ -26,9 +26,15 @@ var allowedVerificationKeys = map[string]struct{}{
 	"verification.rigor.stub_detection":                   {},
 	"verification.rigor.enforce_coverage_on_hard":         {},
 	"verification.rigor.reviewer_required_on_hard":        {},
-	"verification.rigor.acceptance_samples_on_hard":       {},
-	"verification.rigor.extra_repair_attempts_on_hard":    {},
 	"verification.rigor.min_added_lines_per_planned_file": {},
+}
+
+// retiredVerificationKeys were accepted once and are now refused with a
+// migration hint: devcouncil/verify is a single-shot verifier, so it neither
+// re-executes acceptance samples nor owns a repair loop.
+var retiredVerificationKeys = map[string]string{
+	"verification.rigor.acceptance_samples_on_hard":    "retired; devcouncil/verify is a single-shot verifier and does not run multi-sample acceptance re-execution, remove this key from .devcouncil/config.yaml",
+	"verification.rigor.extra_repair_attempts_on_hard": "retired; devcouncil/verify is a single-shot verifier and does not own a repair loop, remove this key from .devcouncil/config.yaml",
 }
 
 var allowedExecutionKeys = map[string]struct{}{
@@ -73,10 +79,6 @@ type ParsedVerificationLayer struct {
 	RigorEnforceCoverageOnHardSet       bool
 	RigorReviewerRequiredOnHard         bool
 	RigorReviewerRequiredOnHardSet      bool
-	RigorAcceptanceSamplesOnHard        int
-	RigorAcceptanceSamplesOnHardSet     bool
-	RigorExtraRepairAttemptsOnHard      int
-	RigorExtraRepairAttemptsOnHardSet   bool
 	RigorMinAddedLinesPerPlannedFile    int
 	RigorMinAddedLinesPerPlannedFileSet bool
 
@@ -170,7 +172,9 @@ func ParseVerificationLayer(path string, layer flags.ConfigLayer) (ParsedVerific
 				recordErr(k, fmt.Sprintf("%s must be a mapping, not a scalar or empty section", formatKey(k, line)))
 			}
 		case strings.HasPrefix(k, "verification."):
-			if _, ok := allowedVerificationKeys[k]; !ok {
+			if why, retired := retiredVerificationKeys[k]; retired {
+				recordErr(k, fmt.Sprintf("retired verification config key %s: %s", formatKey(k, line), why))
+			} else if _, ok := allowedVerificationKeys[k]; !ok {
 				recordErr(k, fmt.Sprintf("unknown verification config key %s", formatKey(k, line)))
 			} else if isList {
 				recordErr(k, fmt.Sprintf("%s must be a scalar, not a block list", formatKey(k, line)))
@@ -321,6 +325,12 @@ func ParseVerificationLayer(path string, layer flags.ConfigLayer) (ParsedVerific
 	if v, ok, err := parseModeKey("verification.rigor.stub_detection"); err != nil {
 		return out, err
 	} else if ok {
+		if v == "off" || v == "never" {
+			return out, fmt.Errorf(
+				"%s:%d: verification.rigor.stub_detection cannot be set to %q because stub_detection is a hard-safety gate that runs unconditionally; set it to \"always\" or remove the key",
+				path, layer.Lines["verification.rigor.stub_detection"], v,
+			)
+		}
 		out.RigorStubDetection = v
 		out.RigorStubDetectionSet = true
 	}
@@ -335,18 +345,6 @@ func ParseVerificationLayer(path string, layer flags.ConfigLayer) (ParsedVerific
 	} else if ok {
 		out.RigorReviewerRequiredOnHard = v
 		out.RigorReviewerRequiredOnHardSet = true
-	}
-	if v, ok, err := parseIntKey("verification.rigor.acceptance_samples_on_hard", 0); err != nil {
-		return out, err
-	} else if ok {
-		out.RigorAcceptanceSamplesOnHard = v
-		out.RigorAcceptanceSamplesOnHardSet = true
-	}
-	if v, ok, err := parseIntKey("verification.rigor.extra_repair_attempts_on_hard", 0); err != nil {
-		return out, err
-	} else if ok {
-		out.RigorExtraRepairAttemptsOnHard = v
-		out.RigorExtraRepairAttemptsOnHardSet = true
 	}
 	if v, ok, err := parseIntKey("verification.rigor.min_added_lines_per_planned_file", 0); err != nil {
 		return out, err
