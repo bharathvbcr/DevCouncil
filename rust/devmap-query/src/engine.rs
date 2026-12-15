@@ -3130,14 +3130,21 @@ impl<'a> StoreQueryEngine<'a> {
             .iter()
             .map(|(symbol, _)| symbol.clone())
             .collect();
+        let mut node_conf: BTreeMap<String, f32> = walk
+            .seeds
+            .iter()
+            .map(|(symbol, _)| (symbol.clone(), 1.0_f32))
+            .collect();
         let mut frontier: Vec<String> = visited.iter().cloned().collect();
         let mut checked = 0usize;
         for depth in 1..=depth_cap {
             self.cancel.check()?;
             let mut members: BTreeSet<(String, String)> = BTreeSet::new();
             let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut band_confidences: BTreeMap<String, f32> = BTreeMap::new();
             let mut lowest: Option<f32> = None;
             for node in &frontier {
+                let parent_conf = node_conf.get(node).copied().unwrap_or(1.0);
                 for id in index.into_target_symbol(node).iter().copied() {
                     self.cancel.check_every(checked)?;
                     checked = checked.wrapping_add(1);
@@ -3145,7 +3152,16 @@ impl<'a> StoreQueryEngine<'a> {
                         continue;
                     }
                     let source_symbol = index.source_symbol(id);
-                    if visited.contains(source_symbol) || seen.contains(source_symbol) {
+                    if visited.contains(source_symbol) {
+                        continue;
+                    }
+                    let edge_conf = index.confidence(id);
+                    let path_conf = parent_conf.min(edge_conf);
+                    if seen.contains(source_symbol) {
+                        band_confidences
+                            .entry(source_symbol.to_string())
+                            .and_modify(|c| *c = c.max(path_conf))
+                            .or_insert(path_conf);
                         continue;
                     }
                     // The cap is a *withholding*, recorded as one. A radius
@@ -3162,10 +3178,10 @@ impl<'a> StoreQueryEngine<'a> {
                     // reached symbol to the wrong one puts the wrong test in
                     // the answer.
                     members.insert((source_symbol.to_string(), index.source_file(id).to_string()));
-                    let confidence = index.confidence(id);
+                    band_confidences.insert(source_symbol.to_string(), path_conf);
                     lowest = Some(match lowest {
-                        Some(current) => current.min(confidence),
-                        None => confidence,
+                        Some(current) => current.min(edge_conf),
+                        None => edge_conf,
                     });
                 }
             }
@@ -3175,9 +3191,13 @@ impl<'a> StoreQueryEngine<'a> {
             walk.total_impacted = walk
                 .total_impacted
                 .saturating_add(u32::try_from(seen.len()).unwrap_or(u32::MAX));
+            for (sym, conf) in &band_confidences {
+                node_conf.insert(sym.clone(), *conf);
+            }
             walk.bands.push(BlastBand {
                 depth,
                 members,
+                node_confidences: band_confidences,
                 lowest_confidence: lowest,
                 node_count: u32::try_from(seen.len()).unwrap_or(u32::MAX),
             });

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
 	"strings"
@@ -66,9 +67,10 @@ type BlastSeed struct {
 
 // BlastImpact is one symbol the walk reached.
 type BlastImpact struct {
-	Distance      int    `json:"distance"`
-	FilePath      string `json:"file_path"`
-	QualifiedName string `json:"qualified_name"`
+	Distance      int     `json:"distance"`
+	FilePath      string  `json:"file_path"`
+	QualifiedName string  `json:"qualified_name"`
+	Confidence    float64 `json:"confidence"`
 }
 
 // BlastTest is one test-bearing file the walk reached.
@@ -133,9 +135,14 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 				Kind string `json:"kind"`
 			} `json:"status"`
 		} `json:"changed_files"`
-		Seeds        *[]BlastSeed   `json:"seeds"`
-		Impacted     *[]BlastImpact `json:"impacted"`
-		Tests        *[]BlastTest   `json:"tests"`
+		Seeds    *[]BlastSeed `json:"seeds"`
+		Impacted *[]struct {
+			Distance      int      `json:"distance"`
+			FilePath      string   `json:"file_path"`
+			QualifiedName string   `json:"qualified_name"`
+			Confidence    *float64 `json:"confidence"`
+		} `json:"impacted"`
+		Tests *[]BlastTest `json:"tests"`
 		Unattributed *[]struct {
 			Path   string `json:"path"`
 			Reason *struct {
@@ -168,7 +175,31 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		return nil, fmt.Errorf("devmap blast lacks required field(s) %s; its completeness cannot be qualified", strings.Join(missing, ", "))
 	}
 
-	b := &Blast{Change: *w.Change, Complete: *w.Complete, Seeds: *w.Seeds, Impacted: *w.Impacted, Tests: *w.Tests}
+	b := &Blast{
+		Change:   *w.Change,
+		Complete: *w.Complete,
+		Seeds:    *w.Seeds,
+		Impacted: make([]BlastImpact, 0, len(*w.Impacted)),
+		Tests:    *w.Tests,
+	}
+	for i, imp := range *w.Impacted {
+		if err := checkRepoPath(imp.FilePath); err != nil || imp.QualifiedName == "" || imp.Distance < 0 {
+			return nil, fmt.Errorf("devmap blast impacted[%d] is not an identified symbol: %+v", i, imp)
+		}
+		if imp.Confidence == nil {
+			return nil, fmt.Errorf("devmap blast impacted[%d] (%s) lacks required confidence", i, imp.QualifiedName)
+		}
+		c := *imp.Confidence
+		if math.IsNaN(c) || math.IsInf(c, 0) || c < 0 || c > 1 {
+			return nil, fmt.Errorf("devmap blast impacted[%d] (%s) confidence %v is outside [0, 1]", i, imp.QualifiedName, c)
+		}
+		b.Impacted = append(b.Impacted, BlastImpact{
+			Distance:      imp.Distance,
+			FilePath:      imp.FilePath,
+			QualifiedName: imp.QualifiedName,
+			Confidence:    c,
+		})
+	}
 	for i, f := range *w.ChangedFiles {
 		if err := checkRepoPath(f.Path); err != nil {
 			return nil, fmt.Errorf("devmap blast changed_files[%d]: %w", i, err)

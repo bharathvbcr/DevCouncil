@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use devmap_resolve::model::ResolvedEdge;
 use serde::{Deserialize, Serialize};
 
@@ -856,6 +858,9 @@ pub struct BlastLayer {
     /// the band is empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lowest_confidence: Option<f32>,
+    /// Per-node path confidence for sampled nodes in this band, in `0.0..=1.0`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_confidences: BTreeMap<String, f32>,
     /// Sampled nodes first reached by an edge that is not interface dispatch.
     /// Empty, and omitted, when this radius contains no dispatch edge — a
     /// direct-only answer keeps the wire form it had before these fields.

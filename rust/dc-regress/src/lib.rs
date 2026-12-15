@@ -706,8 +706,12 @@ pub trait CodeGraph {
     }
 }
 
+fn default_cone_confidence() -> f32 {
+    1.0
+}
+
 /// One symbol in the cone, with how far it sits from the symptom.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConeEntry {
     pub qualified_name: String,
     pub file_path: String,
@@ -715,6 +719,9 @@ pub struct ConeEntry {
     /// itself, and a change to its own body is the most suspicious thing
     /// there is.
     pub distance: u32,
+    /// Resolution confidence of the path reaching this symbol, in `0.0..=1.0`.
+    #[serde(default = "default_cone_confidence")]
+    pub confidence: f32,
 }
 
 /// The answer.

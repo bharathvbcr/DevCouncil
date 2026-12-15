@@ -202,13 +202,29 @@ pub struct UnattributedChange {
     pub reason: UnattributedReason,
 }
 
+fn deserialize_confidence<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = f32::deserialize(deserializer)?;
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(serde::de::Error::custom(format!(
+            "confidence must be finite and within 0.0..=1.0, got {value}"
+        )));
+    }
+    Ok(value)
+}
+
 /// A symbol the walk reached from the seeds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImpactedSymbol {
     pub qualified_name: String,
     pub file_path: String,
     /// Inbound call edges from the nearest seed. Zero is a seed itself.
     pub distance: u32,
+    /// Resolution confidence of the inbound path reaching this symbol, in `0.0..=1.0`.
+    #[serde(deserialize_with = "deserialize_confidence")]
+    pub confidence: f32,
 }
 
 /// A file the walk reached, rolled up from its symbols.
@@ -1122,26 +1138,35 @@ fn push_all(
 /// A seed is at distance zero and is already reported in `seeds`; repeating it
 /// here would double every count a reader takes from `impacted`.
 fn roll_up_symbols(reached: Vec<ConeEntry>, seeds: &BTreeSet<&str>) -> Vec<ImpactedSymbol> {
-    let mut nearest: BTreeMap<String, (String, u32)> = BTreeMap::new();
+    let mut nearest: BTreeMap<String, (String, u32, f32)> = BTreeMap::new();
     for entry in reached {
         if seeds.contains(entry.qualified_name.as_str()) {
             continue;
         }
+        let confidence = if entry.confidence.is_finite() {
+            entry.confidence.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         nearest
             .entry(entry.qualified_name)
             .and_modify(|held| {
                 if entry.distance < held.1 {
                     held.1 = entry.distance;
+                    held.2 = confidence;
+                } else if entry.distance == held.1 && confidence > held.2 {
+                    held.2 = confidence;
                 }
             })
-            .or_insert((entry.file_path, entry.distance));
+            .or_insert((entry.file_path, entry.distance, confidence));
     }
     let mut out: Vec<ImpactedSymbol> = nearest
         .into_iter()
-        .map(|(qualified_name, (file_path, distance))| ImpactedSymbol {
+        .map(|(qualified_name, (file_path, distance, confidence))| ImpactedSymbol {
             qualified_name,
             file_path,
             distance,
+            confidence,
         })
         .collect();
     out.sort_by(|a, b| {
@@ -1500,10 +1525,50 @@ mod tests {
     }
 
     fn reached(name: &str, file: &str, distance: u32) -> ConeEntry {
+        reached_with_confidence(name, file, distance, 1.0)
+    }
+
+    fn reached_with_confidence(name: &str, file: &str, distance: u32, confidence: f32) -> ConeEntry {
         ConeEntry {
             qualified_name: name.into(),
             file_path: file.into(),
             distance,
+            confidence,
+        }
+    }
+
+    #[test]
+    fn impacted_symbol_carries_per_row_confidence_and_rejects_missing_or_out_of_range() {
+        let rolled = roll_up_symbols(
+            vec![
+                reached_with_confidence("b.rs::caller", "b.rs", 1, 0.45),
+                reached_with_confidence("b.rs::caller", "b.rs", 1, 0.85),
+                reached_with_confidence("c.rs::weak", "c.rs", 1, 0.4),
+            ],
+            &BTreeSet::new(),
+        );
+        assert_eq!(rolled.len(), 2);
+        assert!((rolled[0].confidence - 0.85).abs() < 1e-6);
+        assert!((rolled[1].confidence - 0.4).abs() < 1e-6);
+
+        let wire = serde_json::to_string(&rolled[0]).expect("serialize ImpactedSymbol");
+        let parsed: ImpactedSymbol =
+            serde_json::from_str(&wire).expect("deserialize valid ImpactedSymbol");
+        assert!((parsed.confidence - 0.85).abs() < 1e-6);
+
+        // Missing confidence must fail deserialization.
+        let missing = r#"{"qualified_name":"b.rs::caller","file_path":"b.rs","distance":1}"#;
+        assert!(serde_json::from_str::<ImpactedSymbol>(missing).is_err());
+
+        // Out-of-range confidence values must fail deserialization.
+        for bad in ["-0.1", "1.1", "null"] {
+            let raw = format!(
+                r#"{{"qualified_name":"b.rs::caller","file_path":"b.rs","distance":1,"confidence":{bad}}}"#
+            );
+            assert!(
+                serde_json::from_str::<ImpactedSymbol>(&raw).is_err(),
+                "expected confidence {bad} to fail deserialization"
+            );
         }
     }
 

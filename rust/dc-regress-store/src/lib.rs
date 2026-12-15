@@ -36,7 +36,7 @@
 //! *not* what was indexed. That is exactly the case the basis check exists to
 //! catch, and it surfaces as a `BlobMismatch` rather than as a wrong answer.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use dc_regress::history::HistoryRefusal;
@@ -325,19 +325,37 @@ fn file_of(node_id: &str) -> Option<&str> {
 /// A file node has no span, so reporting one as an impacted *symbol* puts a
 /// thing that cannot be looked at into a list of things to look at, and
 /// `roll_up_files` counts it among its own file's symbols.
-fn fold_band(nodes: &[String], distance: u32, nearest: &mut HashMap<String, (String, u32)>) {
+fn fold_band(
+    nodes: &[String],
+    distance: u32,
+    node_confidences: &BTreeMap<String, f32>,
+    fallback_confidence: f32,
+    nearest: &mut HashMap<String, (String, u32, f32)>,
+) {
     for node in nodes {
         let Some(file) = file_of(node) else {
             continue;
+        };
+        let conf = node_confidences
+            .get(node)
+            .copied()
+            .unwrap_or(fallback_confidence);
+        let conf = if conf.is_finite() {
+            conf.clamp(0.0, 1.0)
+        } else {
+            0.0
         };
         nearest
             .entry(node.clone())
             .and_modify(|held| {
                 if distance < held.1 {
                     held.1 = distance;
+                    held.2 = conf;
+                } else if distance == held.1 && conf > held.2 {
+                    held.2 = conf;
                 }
             })
-            .or_insert((file.to_string(), distance));
+            .or_insert((file.to_string(), distance, conf));
     }
 }
 
@@ -423,25 +441,27 @@ impl CodeGraph for StoreGraph<'_> {
         // assigned here by breadth-first search from the seed. BFS rather than
         // any cheaper pass because the first time a symbol is reached is its
         // shortest route, and the ranking reads that distance directly.
-        let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut adjacency: HashMap<&str, Vec<(&str, f32)>> = HashMap::new();
         for edge in &traced.items {
             adjacency
                 .entry(edge.source_symbol.as_str())
                 .or_default()
-                .push(edge.target_symbol.as_str());
+                .push((edge.target_symbol.as_str(), edge.confidence.0));
         }
 
         let mut entries = Vec::new();
         let mut seen: HashMap<&str, u32> = HashMap::new();
-        let mut queue: std::collections::VecDeque<(&str, u32)> = std::collections::VecDeque::new();
+        let mut queue: std::collections::VecDeque<(&str, u32, f32)> =
+            std::collections::VecDeque::new();
         seen.insert(symbol, 0);
-        queue.push_back((symbol, 0));
-        while let Some((node, distance)) = queue.pop_front() {
+        queue.push_back((symbol, 0, 1.0));
+        while let Some((node, distance, conf)) = queue.pop_front() {
             if let Some(file) = file_of(node) {
                 entries.push(ConeEntry {
                     qualified_name: node.to_string(),
                     file_path: file.to_string(),
                     distance,
+                    confidence: conf,
                 });
             }
             // A node id with no `::` names a file rather than a symbol in one.
@@ -450,12 +470,12 @@ impl CodeGraph for StoreGraph<'_> {
             if distance >= depth {
                 continue;
             }
-            for next in adjacency.get(node).into_iter().flatten() {
+            for (next, edge_conf) in adjacency.get(node).into_iter().flatten() {
                 if seen.contains_key(*next) {
                     continue;
                 }
                 seen.insert(next, distance + 1);
-                queue.push_back((next, distance + 1));
+                queue.push_back((next, distance + 1, conf.min(*edge_conf)));
             }
         }
 
@@ -473,7 +493,7 @@ impl CodeGraph for StoreGraph<'_> {
             return (Vec::new(), WalkCompleteness::Complete);
         }
         let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
-        let mut nearest: HashMap<String, (String, u32)> = HashMap::new();
+        let mut nearest: HashMap<String, (String, u32, f32)> = HashMap::new();
         let mut collector = WalkReasonCollector::default();
         let mut unmatched: BTreeSet<String> = BTreeSet::new();
         let mut omitted_nodes: usize = 0;
@@ -517,7 +537,13 @@ impl CodeGraph for StoreGraph<'_> {
                     // count is right there, so read it rather than trusting the
                     // list's length.
                     omitted_nodes = omitted_nodes.saturating_add(layer.nodes_omitted as usize);
-                    fold_band(&layer.nodes, layer.depth as u32, &mut nearest);
+                    fold_band(
+                        &layer.nodes,
+                        layer.depth as u32,
+                        &layer.node_confidences,
+                        layer.lowest_confidence.unwrap_or(1.0),
+                        &mut nearest,
+                    );
                 }
             }
         }
@@ -532,10 +558,11 @@ impl CodeGraph for StoreGraph<'_> {
 
         let mut entries: Vec<ConeEntry> = nearest
             .into_iter()
-            .map(|(qualified_name, (file_path, distance))| ConeEntry {
+            .map(|(qualified_name, (file_path, distance, confidence))| ConeEntry {
                 qualified_name,
                 file_path,
                 distance,
+                confidence,
             })
             .collect();
         // A total order, so two runs over one index produce one report.
@@ -682,10 +709,10 @@ mod tests {
     use super::{file_of, fold_band};
     use std::collections::HashMap;
 
-    fn band(nodes: &[&str], distance: u32) -> HashMap<String, (String, u32)> {
+    fn band(nodes: &[&str], distance: u32) -> HashMap<String, (String, u32, f32)> {
         let mut nearest = HashMap::new();
         let owned: Vec<String> = nodes.iter().map(|n| n.to_string()).collect();
-        fold_band(&owned, distance, &mut nearest);
+        fold_band(&owned, distance, &std::collections::BTreeMap::new(), 1.0, &mut nearest);
         nearest
     }
 
@@ -716,11 +743,12 @@ mod tests {
     #[test]
     fn a_symbol_reached_twice_keeps_its_shortest_distance() {
         let mut nearest = HashMap::new();
-        fold_band(&["a.rs::x".to_string()], 3, &mut nearest);
-        fold_band(&["a.rs::x".to_string()], 1, &mut nearest);
+        let confs = std::collections::BTreeMap::new();
+        fold_band(&["a.rs::x".to_string()], 3, &confs, 1.0, &mut nearest);
+        fold_band(&["a.rs::x".to_string()], 1, &confs, 1.0, &mut nearest);
         assert_eq!(nearest["a.rs::x"].1, 1);
         // And a later, longer route must not push it back out.
-        fold_band(&["a.rs::x".to_string()], 5, &mut nearest);
+        fold_band(&["a.rs::x".to_string()], 5, &confs, 1.0, &mut nearest);
         assert_eq!(nearest["a.rs::x"].1, 1);
     }
 

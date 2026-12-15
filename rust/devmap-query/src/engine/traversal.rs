@@ -649,6 +649,7 @@ pub(super) fn symbol_not_indexed_reason(target: &str, candidates: &[String]) -> 
 pub(super) struct BlastBand {
     pub(super) depth: usize,
     pub(super) members: BTreeSet<(String, String)>,
+    pub(super) node_confidences: BTreeMap<String, f32>,
     pub(super) lowest_confidence: Option<f32>,
     pub(super) node_count: u32,
 }
@@ -711,6 +712,15 @@ impl BlastWalk {
                     .take(BLAST_LAYER_NODE_SAMPLE)
                     .map(|(symbol, _)| symbol.clone())
                     .collect();
+                let node_confidences: BTreeMap<String, f32> = nodes
+                    .iter()
+                    .filter_map(|sym| {
+                        band.node_confidences
+                            .get(sym)
+                            .copied()
+                            .map(|c| (sym.clone(), c))
+                    })
+                    .collect();
                 BlastLayer {
                     depth: band.depth,
                     nodes_omitted: band
@@ -719,6 +729,7 @@ impl BlastWalk {
                     nodes,
                     node_count: band.node_count,
                     lowest_confidence: band.lowest_confidence,
+                    node_confidences,
                     direct: Vec::new(),
                     dispatch: Vec::new(),
                 }
@@ -964,6 +975,7 @@ pub(super) fn blast_radius_from_edges(
                 nodes,
                 node_count,
                 lowest_confidence: lowest,
+                node_confidences: BTreeMap::new(),
                 direct,
                 dispatch,
             }

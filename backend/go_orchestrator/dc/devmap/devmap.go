@@ -517,6 +517,8 @@ type Result[T any] struct {
 	Stale bool
 	// Degraded names why an answer is less than it appears.
 	Degraded []string
+	// Index is the post-query Status observed when qualifying this answer.
+	Index *Status
 }
 
 // Clean reports whether the answer is complete and current.
@@ -1207,6 +1209,103 @@ func (c *Client) Build(ctx context.Context, timeout time.Duration) (*BuildReport
 	return report, nil
 }
 
+// SeedOptions configures `devmap seed`.
+type SeedOptions struct {
+	// From is an optional registered checkout of the same repository to seed
+	// from; when empty, devmap defaults to the worktree's main checkout.
+	From string
+	// Stacked provisions a zero-copy stacked worktree (`stack_lease.json` +
+	// `delta.sqlite`) instead of a standalone writable `devmap.sqlite`.
+	Stacked bool
+	// SyncDelta synchronizes uncommitted/diverged git paths into an existing
+	// stacked `delta.sqlite`.
+	SyncDelta bool
+	// Timeout bounds the seed invocation (defaults to 2 minutes).
+	Timeout time.Duration
+}
+
+// SeedReport is the JSON output of `devmap --json seed`.
+type SeedReport struct {
+	Mode              string `json:"mode,omitempty"`
+	Method            string `json:"method,omitempty"`
+	Root              string `json:"root,omitempty"`
+	Source            string `json:"source,omitempty"`
+	DBPath            string `json:"db_path,omitempty"`
+	GenerationID      int    `json:"generation_id,omitempty"`
+	SyncedFiles       int    `json:"synced_files,omitempty"`
+	DeletedFiles      int    `json:"deleted_files,omitempty"`
+	RetiredStaleLease bool   `json:"retired_stale_lease,omitempty"`
+	ElapsedMS         int64  `json:"elapsed_ms,omitempty"`
+}
+
+func validateSeedSourcePath(p string) error {
+	if p == "" {
+		return errors.New("seed source path is empty")
+	}
+	if strings.HasPrefix(p, "-") {
+		return fmt.Errorf("seed source path %q must not start with '-'", p)
+	}
+	if strings.ContainsAny(p, "\x00\r\n") {
+		return fmt.Errorf("seed source path %q contains control characters", p)
+	}
+	return nil
+}
+
+// Seed runs `devmap --json seed` to provision or synchronize a linked
+// worktree's index from a registered donor checkout without copying another
+// worktree's sqlite file directly.
+func (c *Client) Seed(ctx context.Context, opts SeedOptions) (*SeedReport, error) {
+	if opts.From != "" {
+		if err := validateSeedSourcePath(opts.From); err != nil {
+			return nil, err
+		}
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 2 * time.Minute
+	}
+	args := []string{"seed"}
+	if opts.From != "" {
+		args = append(args, "--from", opts.From)
+	}
+	if opts.Stacked {
+		args = append(args, "--stacked")
+	}
+	if opts.SyncDelta {
+		args = append(args, "--sync-delta")
+	}
+	args = append(args, ".")
+	var report SeedReport
+	if _, err := c.decode(ctx, &report, timeout, args...); err != nil {
+		return nil, err
+	}
+	return &report, nil
+}
+
+// BuildSeedFrom runs `devmap --json build --seed-from <seedFrom> .` to stage a
+// linked worktree's store from a donor checkout, run an incremental build, and
+// atomically publish `devmap.sqlite`.
+func (c *Client) BuildSeedFrom(ctx context.Context, seedFrom string, timeout time.Duration) (*BuildReport, error) {
+	if err := validateSeedSourcePath(seedFrom); err != nil {
+		return nil, err
+	}
+	if err := c.Probe(ctx); err != nil {
+		return nil, err
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+	var stats map[string]any
+	stream, err := c.decode(ctx, &stats, timeout, "build", "--seed-from", seedFrom, ".")
+	if err != nil {
+		return nil, err
+	}
+	report := &BuildReport{Stats: stats, Notices: readNotices(stream)}
+	report.Notices.Merge(refusalsOf(stats))
+	c.checkAgainstIndex(ctx, report)
+	return report, nil
+}
+
 // checkAgainstIndex compares what the build says it analysed against what the
 // index it just wrote actually holds.
 //
@@ -1371,6 +1470,7 @@ func runQuery[T any, W any](ctx context.Context, c *Client,
 			fmt.Sprintf("index freshness unknown: %v", err))
 		return result, nil
 	}
+	result.Index = status
 	if !status.IsFresh {
 		result.Stale = true
 		result.Degraded = append(result.Degraded,
