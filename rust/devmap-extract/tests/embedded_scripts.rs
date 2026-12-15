@@ -1164,8 +1164,12 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // v123 extends manifest-based `ModulePrivateScope` wiring annotations to
     // Python (`pyproject.toml`), C/C++ (`CMakeLists.txt`), and C# (`.csproj`;
     // stamped 119 on its branch).
+    // v124 makes bare assignment targets language-aware (emitting write,
+    // read-write, and read references for mutated module globals in
+    // explicit-declaration languages and Python `global`/`nonlocal` scopes)
+    // and fixes Swift `target` writes and Go/C-family compound operators.
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "123",
+        EXTRACTION_SCHEMA_VERSION, "124",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

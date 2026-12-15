@@ -1071,7 +1071,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `IsPackable != true`), and recognizes `CMakeLists.txt` and `*.csproj` as
 /// config manifests. A v122 row for those manifests lacks `ModulePrivateScope`
 /// wiring annotations. (Its branch stamped 119; the merge takes 123.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "123";
+/// v124 makes bare assignment targets language-aware so explicit-declaration
+/// languages (Go, Rust, TypeScript, etc.) and Python `global`/`nonlocal`
+/// scopes emit write, read-write, and subsequent read references for mutated
+/// module variables instead of treating them as shadowing locals, and fixes
+/// `classify_access_mode` for Swift `target` writes and Go/C-family compound
+/// assignment operators (`+=`, `-=`, etc.). A v123 payload omits those
+/// references and misclassifies Swift writes and Go compound assignments.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "124";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

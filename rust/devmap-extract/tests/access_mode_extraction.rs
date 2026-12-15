@@ -30,10 +30,10 @@ struct ExtractionV30Reader {
 
 /// `access_mode` is an optional, skip-if-none field, so adding it moved no
 /// extraction schema number; the pin tracks the number the other extractor
-/// changes in this tree set (v121 #332, v122 #355, v123 #370).
+/// changes in this tree set (v121 #332, v122 #355, v123 #370, v124).
 #[test]
 fn extraction_schema_version_is_not_moved_by_access_mode() {
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "123");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "124");
 }
 
 #[test]
@@ -238,4 +238,246 @@ class State {
         .map(|r| r.access_mode)
         .collect();
     assert_eq!(ts_counter_modes, vec![Some(AccessMode::ReadWrite)]);
+}
+
+#[test]
+fn explicit_declaration_languages_emit_write_read_write_and_read_for_module_globals() {
+    let modes_for =
+        |ext: &devmap_extract::model::Extraction, name: &str| -> Vec<Option<AccessMode>> {
+            ext.references
+                .iter()
+                .filter(|r| r.name == name && r.kind == ReferenceKind::Name)
+                .map(|r| r.access_mode)
+                .collect()
+        };
+
+    // Go: package-level var mutated with `=`, `+=`, and subsequently read.
+    let go_src = r#"
+package main
+
+var globalCount = 0
+
+func bump() int {
+	globalCount = 10
+	globalCount += 5
+	return globalCount
+}
+"#;
+    let go_ext = extract_file("main.go", go_src);
+    assert_eq!(
+        modes_for(&go_ext, "globalCount"),
+        vec![
+            Some(AccessMode::Write),
+            Some(AccessMode::ReadWrite),
+            Some(AccessMode::Read),
+        ],
+        "Go bare global assignment, compound assignment, and subsequent read must all be emitted"
+    );
+
+    // Rust: module-level static mutated with `=`, `+=`, and subsequently read.
+    let rust_src = r#"
+static mut GLOBAL_COUNT: i32 = 0;
+
+unsafe fn bump() -> i32 {
+    GLOBAL_COUNT = 10;
+    GLOBAL_COUNT += 5;
+    GLOBAL_COUNT
+}
+"#;
+    let rust_ext = extract_file("src/globals.rs", rust_src);
+    assert_eq!(
+        modes_for(&rust_ext, "GLOBAL_COUNT"),
+        vec![
+            Some(AccessMode::Write),
+            Some(AccessMode::ReadWrite),
+            Some(AccessMode::Read),
+        ],
+        "Rust bare static assignment, compound assignment, and subsequent read must all be emitted"
+    );
+
+    // TypeScript: module-level let mutated with `=`, `+=`, and subsequently read.
+    let ts_src = r#"
+let globalCount = 0;
+
+export function bump(): number {
+    globalCount = 10;
+    globalCount += 5;
+    return globalCount;
+}
+"#;
+    let ts_ext = extract_file("src/globals.ts", ts_src);
+    assert_eq!(
+        modes_for(&ts_ext, "globalCount"),
+        vec![
+            Some(AccessMode::Write),
+            Some(AccessMode::ReadWrite),
+            Some(AccessMode::Read),
+        ],
+        "TypeScript bare global assignment, compound assignment, and subsequent read must all be emitted"
+    );
+}
+
+#[test]
+fn python_global_and_nonlocal_emit_mutations_while_local_assignment_still_shadows() {
+    let modes_for = |ext: &devmap_extract::model::Extraction,
+                     name: &str,
+                     enclosing: &str|
+     -> Vec<Option<AccessMode>> {
+        ext.references
+            .iter()
+            .filter(|r| {
+                r.name == name
+                    && r.kind == ReferenceKind::Name
+                    && r.enclosing_symbol.as_deref() == Some(enclosing)
+            })
+            .map(|r| r.access_mode)
+            .collect()
+    };
+
+    let py_src = r#"
+GLOBAL_COUNT = 0
+
+def mutate_global():
+    global GLOBAL_COUNT
+    GLOBAL_COUNT = 10
+    GLOBAL_COUNT += 1
+    return GLOBAL_COUNT
+
+def shadow_local():
+    GLOBAL_COUNT = 42
+    return GLOBAL_COUNT
+
+def outer():
+    shared = 0
+    def inner():
+        nonlocal shared
+        shared = 1
+        shared += 2
+        return shared
+    return inner
+"#;
+    let py_ext = extract_file("globals.py", py_src);
+
+    // Module-level `GLOBAL_COUNT = 0` must not emit a self-reference.
+    let module_refs: Vec<_> = py_ext
+        .references
+        .iter()
+        .filter(|r| {
+            r.name == "GLOBAL_COUNT"
+                && r.kind == ReferenceKind::Name
+                && r.enclosing_symbol.as_deref() == Some("globals.py")
+        })
+        .collect();
+    assert!(
+        module_refs.is_empty(),
+        "module-level `GLOBAL_COUNT = 0` must stay defining with no self-reference: {module_refs:?}"
+    );
+
+    // Inside `mutate_global`: `global GLOBAL_COUNT` directive is skipped;
+    // `= 10` is Write, `+= 1` is ReadWrite, `return GLOBAL_COUNT` is Read.
+    assert_eq!(
+        modes_for(&py_ext, "GLOBAL_COUNT", "globals.py::mutate_global"),
+        vec![
+            Some(AccessMode::Write),
+            Some(AccessMode::ReadWrite),
+            Some(AccessMode::Read),
+        ],
+        "Python `global` target must emit Write, ReadWrite, and Read without a false read on `global`"
+    );
+
+    // Inside `shadow_local`: without `global`, assignment binds a local and
+    // shadows the subsequent read.
+    assert_eq!(
+        modes_for(&py_ext, "GLOBAL_COUNT", "globals.py::shadow_local"),
+        vec![],
+        "Python assignment without `global` must remain a shadowing local"
+    );
+
+    // Inside `inner`: `nonlocal shared` directive is skipped; mutations and
+    // read are emitted.
+    let inner_refs: Vec<Option<AccessMode>> = py_ext
+        .references
+        .iter()
+        .filter(|r| r.name == "shared" && r.kind == ReferenceKind::Name)
+        .map(|r| r.access_mode)
+        .collect();
+    assert_eq!(
+        inner_refs,
+        vec![
+            Some(AccessMode::Write),
+            Some(AccessMode::ReadWrite),
+            Some(AccessMode::Read),
+        ],
+        "Python `nonlocal` target must emit Write, ReadWrite, and Read without a false read on `nonlocal`"
+    );
+}
+
+#[test]
+fn swift_property_writes_and_go_compound_assignments_classify_access_mode() {
+    let modes_for =
+        |ext: &devmap_extract::model::Extraction, name: &str| -> Vec<Option<AccessMode>> {
+            ext.references
+                .iter()
+                .filter(|r| r.name == name && r.kind == ReferenceKind::Name)
+                .map(|r| r.access_mode)
+                .collect()
+        };
+
+    // Swift: `assignment` uses `target` wrapping `directly_assignable_expression`.
+    let swift_src = r#"
+class Counter {
+    var count: Int = 0
+    var total: Int = 0
+
+    func update() -> Int {
+        self.count = 10
+        self.total += 1
+        return self.count
+    }
+}
+"#;
+    let swift_ext = extract_file("Counter.swift", swift_src);
+    assert_eq!(
+        modes_for(&swift_ext, "count"),
+        vec![Some(AccessMode::Write), Some(AccessMode::Read)],
+        "Swift `self.count = 10` must be Write and `return self.count` must be Read"
+    );
+    assert_eq!(
+        modes_for(&swift_ext, "total"),
+        vec![Some(AccessMode::ReadWrite)],
+        "Swift `self.total += 1` must be ReadWrite"
+    );
+
+    // Go: `assignment_statement` handles both `=` (including multi-target) and `+=`.
+    let go_src = r#"
+package counter
+
+type Counter struct {
+	count int
+	total int
+	other int
+}
+
+func (c *Counter) Update() int {
+	c.count, c.other = 10, 20
+	c.total += 1
+	return c.count
+}
+"#;
+    let go_ext = extract_file("counter.go", go_src);
+    assert_eq!(
+        modes_for(&go_ext, "count"),
+        vec![Some(AccessMode::Write), Some(AccessMode::Read)],
+        "Go multi-target `c.count, c.other = 10, 20` must classify `count` as Write and return as Read"
+    );
+    assert_eq!(
+        modes_for(&go_ext, "other"),
+        vec![Some(AccessMode::Write)],
+        "Go multi-target `c.count, c.other = 10, 20` must classify `other` as Write"
+    );
+    assert_eq!(
+        modes_for(&go_ext, "total"),
+        vec![Some(AccessMode::ReadWrite)],
+        "Go compound `c.total += 1` must be ReadWrite"
+    );
 }
