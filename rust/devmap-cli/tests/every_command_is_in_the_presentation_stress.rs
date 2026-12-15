@@ -20,6 +20,10 @@ const EXEMPT: &[(&str, &str)] = &[
         "a long-running IPC daemon, not a one-shot presentation",
     ),
     (
+        "serve-rpc",
+        "a long-running framed stdio RPC server, not a one-shot presentation",
+    ),
+    (
         "mcp",
         "speaks MCP on stdio; the script covers `mcp --print-config`",
     ),

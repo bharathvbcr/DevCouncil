@@ -246,7 +246,9 @@ def main():
             ["suspects", "needle", "--since", "HEAD"], ["blast", "--since", "HEAD"],
             ["diagnostics"],
             ["slice-pr", "--since", "HEAD"],
-            ["literals", "needle"], ["doc-drift"], ["arch-check"], ["version"], ["logs"],
+            ["literals", "needle"], ["doc-drift"], ["arch-check"], ["architecture"], ["bloat"],
+            ["breaking-check", "--base", "HEAD"], ["diff-check", "--since", "HEAD"], ["intel"],
+            ["version"], ["logs"],
             # Offline forms only: `cache push`/`pull` need a relay and a token.
             ["cache", "status"],
             ["federate", "status", "--workspace", str(federate_manifest)],
