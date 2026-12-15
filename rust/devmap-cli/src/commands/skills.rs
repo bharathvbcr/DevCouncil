@@ -39,8 +39,12 @@ pub(crate) enum SkillsAction {
         /// Install the skill library on stdin instead of DevMap's five:
         /// `{"skills": [{"name", "content"}]}`. DevCouncil passes its embedded
         /// domain skills this way, so one installer writes the receipt.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "refresh")]
         library_stdin: bool,
+        /// Refresh only DevMap skills already recorded in `.devcouncil-skills.json`,
+        /// skipping `.claude/skills` when an enabled Claude plugin already ships them.
+        #[arg(long)]
+        refresh: bool,
     },
 }
 
@@ -52,18 +56,24 @@ fn run_skills(cli: &Cli, action: &SkillsAction) -> anyhow::Result<()> {
             dry_run,
             check,
             library_stdin,
+            refresh,
         } => {
-            let dests: Vec<&str> = if destinations.is_empty() {
-                skills::DEFAULT_DESTINATIONS.to_vec()
+            let report = if *refresh {
+                let dests: Vec<&str> = destinations.iter().map(String::as_str).collect();
+                skills::refresh_devmap_skills(project_root, &dests, *dry_run, *check)?
             } else {
-                destinations.iter().map(String::as_str).collect()
-            };
-            let report = if *library_stdin {
-                let bytes = hook::read_stdin_limited(skills::MAX_LIBRARY_BYTES)?;
-                let library = skills::parse_library(&bytes)?;
-                skills::install_skills(project_root, &dests, &library, *dry_run, *check)?
-            } else {
-                skills::install_devmap_skills(project_root, &dests, *dry_run, *check)?
+                let dests: Vec<&str> = if destinations.is_empty() {
+                    skills::DEFAULT_DESTINATIONS.to_vec()
+                } else {
+                    destinations.iter().map(String::as_str).collect()
+                };
+                if *library_stdin {
+                    let bytes = hook::read_stdin_limited(skills::MAX_LIBRARY_BYTES)?;
+                    let library = skills::parse_library(&bytes)?;
+                    skills::install_skills(project_root, &dests, &library, *dry_run, *check)?
+                } else {
+                    skills::install_devmap_skills(project_root, &dests, *dry_run, *check)?
+                }
             };
             if cli.json {
                 emit_json(
@@ -73,6 +83,8 @@ fn run_skills(cli: &Cli, action: &SkillsAction) -> anyhow::Result<()> {
                         "differing": report.differing.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
                         "receipt": report.receipt.display().to_string(),
                         "check_ok": report.check_ok,
+                        "matched": report.matched,
+                        "notes": report.notes,
                         "dry_run": dry_run,
                         "check": check,
                     }),
@@ -89,18 +101,27 @@ fn run_skills(cli: &Cli, action: &SkillsAction) -> anyhow::Result<()> {
                         outln!("  {}", path.display());
                     }
                 }
+                for note in &report.notes {
+                    outln!("note: {note}");
+                }
             } else if *check {
                 outln!(
                     "skills install --check: {} (receipt {})",
                     if report.check_ok { "ok" } else { "drift" },
                     report.receipt.display()
                 );
+                for note in &report.notes {
+                    outln!("note: {note}");
+                }
             } else {
                 outln!(
                     "skills install: wrote {} file(s); receipt {}",
                     report.written.len(),
                     report.receipt.display()
                 );
+                for note in &report.notes {
+                    outln!("note: {note}");
+                }
             }
             // Printed first, then refused: the report names what differs.
             if *check && !report.check_ok {

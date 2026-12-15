@@ -514,7 +514,7 @@ fn c_field(node: Node, source: &str) -> Option<FieldType> {
 
 /// Whether a C/C++/CUDA type node names no nominal user type: builtins,
 /// `auto`, anonymous aggregates, or a deref-transparent wrapper around one.
-fn c_type_is_refused(ty: Node, source: &str) -> bool {
+pub(crate) fn c_type_is_refused(ty: Node, source: &str) -> bool {
     match ty.kind() {
         "primitive_type" | "sized_type_specifier" | "placeholder_type_specifier" => true,
         "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {

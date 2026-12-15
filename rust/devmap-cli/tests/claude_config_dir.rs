@@ -429,3 +429,185 @@ fn an_enabled_plugin_with_the_old_matcher_is_outdated() {
         "{text}"
     );
 }
+
+#[test]
+fn project_mcp_json_without_hooks_is_warned_about_and_fails_on_warnings() {
+    let home = scratch("proj-mcp-missing-home");
+    let cwd = scratch("proj-mcp-missing-cwd");
+    let profile = home.join("profile");
+    fs::create_dir_all(&profile).unwrap();
+    let project_mcp = cwd.join(".mcp.json");
+    register_mcp(&project_mcp);
+
+    let payload = doctor(&home, &cwd, Some(profile.to_str().unwrap()));
+    let text = warning(&payload).expect("project .mcp.json without hooks should warn");
+    assert!(text.contains(profile.to_str().unwrap()), "{text}");
+    assert!(text.contains(project_mcp.to_str().unwrap()), "{text}");
+    assert!(text.contains("SessionStart"), "{text}");
+    assert!(text.contains("UserPromptSubmit"), "{text}");
+    assert!(text.contains("SessionEnd"), "{text}");
+
+    // `devmap doctor --fail-on-warnings` must exit non-zero when hooks are missing.
+    let out = Command::new(env!("CARGO_BIN_EXE_devmap"))
+        .args(["--json", "doctor", "--fail-on-warnings"])
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", &profile)
+        .env_remove("DEVMAP_HOME")
+        .output()
+        .expect("doctor --fail-on-warnings runs");
+    assert!(
+        !out.status.success(),
+        "doctor --fail-on-warnings should fail when profile_hooks_warning is active"
+    );
+}
+
+#[test]
+fn project_mcp_json_with_hooks_clears_warning() {
+    let home = scratch("proj-mcp-ok-home");
+    let cwd = scratch("proj-mcp-ok-cwd");
+    let profile = home.join("profile");
+    fs::create_dir_all(&profile).unwrap();
+    register_mcp(&cwd.join(".mcp.json"));
+    fs::create_dir_all(cwd.join(".claude")).unwrap();
+    fs::write(
+        cwd.join(".claude/settings.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-start"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"/abs/devmap hook user-prompt-submit"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"/abs/devmap hook session-end"}]}]}}"#,
+    )
+    .unwrap();
+
+    let payload = doctor(&home, &cwd, Some(profile.to_str().unwrap()));
+    assert_eq!(warning(&payload), None);
+}
+
+#[test]
+fn project_mcp_json_rejected_by_disabled_mcpjson_servers_is_not_warned_about() {
+    for scope in ["profile", "project", "project-local"] {
+        let home = scratch("proj-mcp-rejected-home");
+        let cwd = scratch("proj-mcp-rejected-cwd");
+        let profile = home.join("profile");
+        fs::create_dir_all(&profile).unwrap();
+        register_mcp(&cwd.join(".mcp.json"));
+        let settings_path = match scope {
+            "profile" => profile.join("settings.json"),
+            "project" => cwd.join(".claude/settings.json"),
+            _ => cwd.join(".claude/settings.local.json"),
+        };
+        fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        fs::write(&settings_path, r#"{"disabledMcpjsonServers":["devmap"]}"#).unwrap();
+
+        let payload = doctor(&home, &cwd, Some(profile.to_str().unwrap()));
+        assert_eq!(warning(&payload), None, "{scope}");
+    }
+}
+
+#[test]
+fn malformed_project_mcp_json_is_reported_unchecked() {
+    let home = scratch("proj-mcp-bad-home");
+    let cwd = scratch("proj-mcp-bad-cwd");
+    let profile = home.join("profile");
+    fs::create_dir_all(&profile).unwrap();
+    let project_mcp = cwd.join(".mcp.json");
+    fs::write(&project_mcp, "{not json").unwrap();
+
+    let payload = doctor(&home, &cwd, Some(profile.to_str().unwrap()));
+    let text = warning(&payload).expect("malformed .mcp.json should be reported unchecked");
+    assert!(text.contains("unchecked"), "{text}");
+    assert!(text.contains(project_mcp.to_str().unwrap()), "{text}");
+}
+
+#[test]
+fn enabled_plugin_without_global_config_checks_hooks_and_reports_plugin_mcp_path() {
+    let home = scratch("plugin-only-home");
+    let cwd = scratch("plugin-only-cwd");
+    let profile = home.join("profile");
+    let bundle = profile.join("plugins/cache/devmap-local/devmap/0.0.1");
+    fs::create_dir_all(bundle.join("hooks")).unwrap();
+    let plugin_mcp = bundle.join(".mcp.json");
+    register_mcp(&plugin_mcp);
+    fs::write(
+        profile.join("plugins/installed_plugins.json"),
+        json!({"version": 2, "plugins": {"devmap@devmap-local": [
+            {"scope": "user", "installPath": bundle}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        profile.join("settings.json"),
+        r#"{"enabledPlugins":{"devmap@devmap-local":true}}"#,
+    )
+    .unwrap();
+
+    // Missing hooks: warns and reports the plugin's .mcp.json path.
+    let payload = doctor(&home, &cwd, Some(profile.to_str().unwrap()));
+    let text = warning(&payload).expect("plugin-only install without hooks should warn");
+    assert!(text.contains(plugin_mcp.to_str().unwrap()), "{text}");
+    assert!(text.contains("SessionStart"), "{text}");
+    assert!(text.contains("UserPromptSubmit"), "{text}");
+    assert!(text.contains("SessionEnd"), "{text}");
+
+    // Adding all three hooks in plugin hooks.json clears the warning.
+    fs::write(
+        bundle.join("hooks/hooks.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"devmap hook session-start"}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"devmap hook user-prompt-submit"}]}],"SessionEnd":[{"hooks":[{"type":"command","command":"devmap hook session-end"}]}]}}"#,
+    )
+    .unwrap();
+    let payload = doctor(&home, &cwd, Some(profile.to_str().unwrap()));
+    assert_eq!(warning(&payload), None);
+}
+
+#[test]
+fn disabled_plugin_without_global_config_is_not_warned_about() {
+    let home = scratch("plugin-disabled-home");
+    let cwd = scratch("plugin-disabled-cwd");
+    let profile = home.join("profile");
+    let bundle = profile.join("plugins/cache/devmap-local/devmap/0.0.1");
+    fs::create_dir_all(&bundle).unwrap();
+    register_mcp(&bundle.join(".mcp.json"));
+    fs::write(
+        profile.join("plugins/installed_plugins.json"),
+        json!({"version": 2, "plugins": {"devmap@devmap-local": [
+            {"scope": "user", "installPath": bundle}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        profile.join("settings.json"),
+        r#"{"enabledPlugins":{"devmap@devmap-local":false}}"#,
+    )
+    .unwrap();
+
+    let payload = doctor(&home, &cwd, Some(profile.to_str().unwrap()));
+    assert_eq!(warning(&payload), None);
+}
+
+#[test]
+fn enabled_plugin_with_malformed_mcp_json_is_reported_unchecked() {
+    let home = scratch("plugin-bad-mcp-home");
+    let cwd = scratch("plugin-bad-mcp-cwd");
+    let profile = home.join("profile");
+    let bundle = profile.join("plugins/cache/devmap-local/devmap/0.0.1");
+    fs::create_dir_all(&bundle).unwrap();
+    let plugin_mcp = bundle.join(".mcp.json");
+    fs::write(&plugin_mcp, "{not json").unwrap();
+    fs::write(
+        profile.join("plugins/installed_plugins.json"),
+        json!({"version": 2, "plugins": {"devmap@devmap-local": [
+            {"scope": "user", "installPath": bundle}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        profile.join("settings.json"),
+        r#"{"enabledPlugins":{"devmap@devmap-local":true}}"#,
+    )
+    .unwrap();
+
+    let payload = doctor(&home, &cwd, Some(profile.to_str().unwrap()));
+    let text = warning(&payload).expect("malformed plugin .mcp.json should be reported unchecked");
+    assert!(text.contains("unchecked"), "{text}");
+    assert!(text.contains(plugin_mcp.to_str().unwrap()), "{text}");
+}

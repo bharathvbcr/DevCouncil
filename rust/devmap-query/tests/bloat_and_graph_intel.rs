@@ -78,9 +78,10 @@ fn build_fixture() -> (
 #[test]
 fn bloat_query_reads_v30_payload_nodes_with_denominators_and_path_scoping() {
     // `payload_nodes.body_nodes` arrived in v30 (#304); the store schema
-    // bumps merged beside it in wave 2 brought the pin to v37, and wave 3's
-    // #373 (v38) and #353 (v39) to v39.
-    assert_eq!(CURRENT_SCHEMA_VERSION, 39);
+    // bumps merged beside it in wave 2 brought the pin to v37, wave 3's
+    // #373 (v38) and #353 (v39) to v39, and wave 4's #408 (v40) and #417
+    // (v41) to v41.
+    assert_eq!(CURRENT_SCHEMA_VERSION, 41);
     let (store, _, _, _) = build_fixture();
     let engine = StoreQueryEngine::new(&store);
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"strconv"
 	"strings"
@@ -221,6 +222,8 @@ type SecondaryJudgeGap struct {
 }
 
 // ParseSecondaryJudgeOutput parses model output adhering to SecondaryJudgeResponse.
+// It requires the all_passed field, rejects unknown fields, rejects trailing data,
+// and rejects contradictory payloads where all_passed is true with blocking_gaps.
 func ParseSecondaryJudgeOutput(rawOutput string) (*SecondaryJudgeResponse, error) {
 	text := strings.TrimSpace(rawOutput)
 	// Strip markdown code fences if wrapped
@@ -233,12 +236,38 @@ func ParseSecondaryJudgeOutput(rawOutput string) (*SecondaryJudgeResponse, error
 		}
 		text = strings.TrimSpace(text)
 	}
+	if text == "" {
+		return nil, fmt.Errorf("parsing secondary judge response: empty output")
+	}
 
-	var resp SecondaryJudgeResponse
-	if err := json.Unmarshal([]byte(text), &resp); err != nil {
+	type wireResponse struct {
+		AllPassed    *bool               `json:"all_passed"`
+		Summary      string              `json:"summary"`
+		BlockingGaps []SecondaryJudgeGap `json:"blocking_gaps"`
+	}
+
+	dec := json.NewDecoder(strings.NewReader(text))
+	dec.DisallowUnknownFields()
+	var wire wireResponse
+	if err := dec.Decode(&wire); err != nil {
 		return nil, fmt.Errorf("parsing secondary judge response: %w", err)
 	}
-	return &resp, nil
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, fmt.Errorf("parsing secondary judge response: trailing data after JSON object")
+	}
+	if wire.AllPassed == nil {
+		return nil, fmt.Errorf("parsing secondary judge response: missing required field all_passed")
+	}
+	if *wire.AllPassed && len(wire.BlockingGaps) > 0 {
+		return nil, fmt.Errorf("parsing secondary judge response: all_passed is true with %d blocking_gaps", len(wire.BlockingGaps))
+	}
+
+	return &SecondaryJudgeResponse{
+		AllPassed:    *wire.AllPassed,
+		Summary:      wire.Summary,
+		BlockingGaps: wire.BlockingGaps,
+	}, nil
 }
 
 // OpWorkReviewPR is Manvi's serve operation for multi-persona Ed25519-signed reviews.
@@ -412,6 +441,23 @@ func ExecuteSecondaryJudgeVerification(
 			Blocking:              true,
 			File:                  filePtr,
 			Line:                  linePtr,
+			AcceptanceCriterionID: &acID,
+		})
+	}
+	if record.Verdict != dc.VerdictPassed && len(gaps) == 0 {
+		evidence := []string{fmt.Sprintf("manvi %s recorded verdict %q without open blocker findings", OpWorkReviewPR, record.Verdict)}
+		if detail := strings.TrimSpace(resp.Summary); detail != "" {
+			evidence = append(evidence, detail)
+		}
+		gaps = append(gaps, Gap{
+			ID:                    fmt.Sprintf("GAP-JUDGE-%s-VERDICT", acID),
+			Severity:              "blocking",
+			GapType:               "review_blocker",
+			TaskID:                params.TaskID,
+			Description:           "Delegated review verification failed without structured blocking findings.",
+			Evidence:              evidence,
+			RecommendedFix:        "Inspect the review findings and resolve the failed review evaluation.",
+			Blocking:              true,
 			AcceptanceCriterionID: &acID,
 		})
 	}

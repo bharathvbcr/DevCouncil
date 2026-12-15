@@ -82,3 +82,50 @@ func TestNeedsAttentionAndDuplicateSkillsAreDrifted(t *testing.T) {
 		}
 	}
 }
+
+func TestWithheldSkillsInstallReceiptIsCleanWhenNoDuplicatesRemain(t *testing.T) {
+	pluginSkills := "/home/user/.claude/plugins/cache/devmap/0.2.6/skills"
+	note := "claude: project skills withheld because the enabled Dev Map plugin ships all 5 skills at " + pluginSkills
+	for _, mode := range []Mode{ModeCheck, ModeDryRun, ModeApply} {
+		receipt := &Receipt{Files: map[string]string{}}
+		foldReport(receipt, "/repo", mode, &devmap.IntegrateReport{
+			Host:           "claude",
+			Guides:         []devmap.Guide{{Path: "/repo/CLAUDE.md", Disposition: "unchanged"}},
+			SkillsWithheld: pluginSkills,
+			Notes:          []string{note},
+			CheckOK:        true,
+		})
+		if receipt.SkillsWithheld != pluginSkills {
+			t.Errorf("%v: SkillsWithheld = %q, want %q", mode, receipt.SkillsWithheld, pluginSkills)
+		}
+		if len(receipt.Drifted()) != 0 {
+			t.Errorf("%v: withheld skills without duplicates must not drift, got %v", mode, receipt.Drifted())
+		}
+		if len(receipt.Notes) != 1 || receipt.Notes[0] != note {
+			t.Errorf("%v: notes = %v, want [%q]", mode, receipt.Notes, note)
+		}
+	}
+}
+
+func TestWithheldSkillsInstallReceiptFlagsLeftoverDuplicatesAsNeedsAttention(t *testing.T) {
+	pluginSkills := "/home/user/.claude/plugins/cache/devmap/0.2.6/skills"
+	for _, mode := range []Mode{ModeCheck, ModeDryRun, ModeApply} {
+		receipt := &Receipt{Files: map[string]string{}}
+		foldReport(receipt, "/repo", mode, &devmap.IntegrateReport{
+			Host:            "claude",
+			SkillsWithheld:  pluginSkills,
+			SkillsDuplicate: []string{"/repo/.claude/skills/devmap/SKILL.md"},
+			Notes:           []string{"claude: 1 project skill file(s) from an earlier install are still listed"},
+			CheckOK:         false,
+		})
+		if receipt.SkillsWithheld != pluginSkills {
+			t.Errorf("%v: SkillsWithheld = %q, want %q", mode, receipt.SkillsWithheld, pluginSkills)
+		}
+		if got := receipt.Files[".claude/skills/devmap/SKILL.md"]; got != "needs_attention" {
+			t.Errorf("%v: duplicate skill state = %q, want needs_attention", mode, got)
+		}
+		if drifted := receipt.Drifted(); len(drifted) != 1 || drifted[0] != ".claude/skills/devmap/SKILL.md" {
+			t.Errorf("%v: drifted = %v, want [.claude/skills/devmap/SKILL.md]", mode, drifted)
+		}
+	}
+}

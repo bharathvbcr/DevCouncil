@@ -104,6 +104,42 @@ func TestParseSecondaryJudgeOutput(t *testing.T) {
 	if !resp2.AllPassed {
 		t.Fatalf("failed to parse markdown fence: %+v", resp2)
 	}
+
+	// Explicit all_passed: false with empty blocking_gaps parses cleanly so
+	// downstream signing can record VerdictFailed.
+	failedNoGaps := `{"all_passed": false, "blocking_gaps": []}`
+	resp3, err := verify.ParseSecondaryJudgeOutput(failedNoGaps)
+	if err != nil {
+		t.Fatalf("unexpected error parsing failed response with empty blocking_gaps: %v", err)
+	}
+	if resp3.AllPassed || len(resp3.BlockingGaps) != 0 {
+		t.Fatalf("unexpected response content: %+v", resp3)
+	}
+}
+
+func TestParseSecondaryJudgeOutputRejectsInvalidPayloads(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{"empty JSON object", `{}`, "missing required field all_passed"},
+		{"null all_passed", `{"all_passed": null}`, "missing required field all_passed"},
+		{"missing all_passed", `{"summary": "ok", "blocking_gaps": []}`, "missing required field all_passed"},
+		{"unknown field", `{"all_passed": true, "extra": 1}`, "unknown field"},
+		{"trailing data", `{"all_passed": true} {"all_passed": false}`, "trailing data"},
+		{"empty string", `   `, "empty output"},
+		{"contradictory passed with gaps", `{"all_passed": true, "blocking_gaps": [{"description": "missing check"}]}`, "all_passed is true with 1 blocking_gaps"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if resp, err := verify.ParseSecondaryJudgeOutput(tc.input); err == nil {
+				t.Fatalf("expected error for %s, got response %+v", tc.name, resp)
+			} else if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.want)
+			}
+		})
+	}
 }
 
 func setupDelegatedReviewFixture(t *testing.T) (
@@ -185,6 +221,7 @@ func makeManviSignedRecord(
 			{ID: "security-auditor-1", Persona: "security-auditor", Model: "claude", Status: dc.ReviewerCompleted},
 			{ID: "correctness-reviewer-1", Persona: "correctness-reviewer", Model: "claude", Status: dc.ReviewerCompleted},
 		},
+		Verdict: dc.VerdictPassed,
 	}
 	if mutate != nil {
 		mutate(&rec)
@@ -287,6 +324,7 @@ func TestExecuteSecondaryJudgeVerificationDelegatesToManvi(t *testing.T) {
 	t.Run("anchored open blockers map to blocking Gaps", func(t *testing.T) {
 		invoker := func(_ context.Context, _ verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
 			rec := makeManviSignedRecord(t, priv, keyID, params, func(r *dc.ReviewRecord) {
+				r.Verdict = dc.VerdictFailed
 				r.Findings = []dc.ReviewFinding{
 					{
 						ID:         "f-1",
@@ -319,6 +357,74 @@ func TestExecuteSecondaryJudgeVerificationDelegatesToManvi(t *testing.T) {
 		}
 		if gaps[0].GapType != "review_blocker" || !gaps[0].Blocking || gaps[0].File == nil || *gaps[0].File != "src/buffer.go" || gaps[0].Line == nil || *gaps[0].Line != 42 {
 			t.Fatalf("unexpected gap: %+v", gaps[0])
+		}
+	})
+
+	t.Run("failed verdict without open blockers emits blocking gap and blocks judgeReview", func(t *testing.T) {
+		invoker := func(_ context.Context, _ verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
+			rec := makeManviSignedRecord(t, priv, keyID, params, func(r *dc.ReviewRecord) {
+				r.Verdict = dc.VerdictFailed
+				r.Findings = nil
+			})
+			return &verify.ManviReviewResponse{
+				OK:           true,
+				ReviewRecord: rec,
+				Summary:      "Does not satisfy spec",
+			}, nil
+		}
+
+		record, gaps, err := verify.ExecuteSecondaryJudgeVerification(context.Background(), nil, params, invoker)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if record == nil || record.Verdict != dc.VerdictFailed {
+			t.Fatalf("expected failed verdict record, got %+v", record)
+		}
+		if len(gaps) != 1 || !gaps[0].Blocking || gaps[0].GapType != "review_blocker" {
+			t.Fatalf("expected 1 blocking review_blocker gap, got %+v", gaps)
+		}
+
+		in := verify.Input{
+			Task: &store.Task{
+				ID:                     params.TaskID,
+				RequirementIDs:         []string{"REQ-1"},
+				AcceptanceCriterionIDs: []string{criterion.ID},
+				PlannedFiles:           []dc.PlannedFile{{Path: "src/a.go", AllowedChange: dc.ChangeModify}},
+			},
+			GateMode:     "enforce",
+			ChangedFiles: []string{"src/a.go"},
+			DiffContent:  "diff --git a/src/a.go b/src/a.go\n",
+			WorkPresent:  true,
+			Commands:     []string{"go test ./..."},
+			RunCommand:   func(string) verify.CommandOutcome { return verify.CommandOutcome{ExitCode: 0} },
+			Requirements: store.LinkedRequirements{Requirements: []dc.Requirement{{
+				ID:                 "REQ-1",
+				Priority:           dc.PriorityHigh,
+				Source:             dc.SourceUser,
+				AcceptanceCriteria: []dc.AcceptanceCriterion{criterion},
+			}}},
+			Reviews: verify.ReviewEvidence{
+				Subject: params.SubjectHash,
+				ByCriterion: map[string][]store.StoredReview{
+					criterion.ID: {{
+						ID:          1,
+						SubjectHash: record.SubjectHash,
+						RecordedAt:  "2026-12-15T00:00:00Z",
+						Record:      *record,
+					}},
+				},
+				Root:    root,
+				Signers: signers,
+			},
+		}
+		vGaps, meta := verify.Run(context.Background(), in)
+		status, _ := verify.StatusFromGaps(vGaps, meta.GateMode)
+		if status != "blocked" {
+			t.Fatalf("judgeReview status = %q, want blocked; gaps=%+v", status, vGaps)
+		}
+		unproven := gapsOfType(vGaps, "llm_review_unproven")
+		if len(unproven) != 1 || !strings.Contains(strings.Join(unproven[0].Evidence, " | "), `recorded verdict "failed"`) {
+			t.Fatalf("expected llm_review_unproven naming failed verdict, got %+v", vGaps)
 		}
 	})
 
@@ -397,6 +503,35 @@ func TestExecuteSecondaryJudgeVerificationFailsClosed(t *testing.T) {
 				return &verify.ManviReviewResponse{OK: true, ReviewRecord: rec}, nil
 			},
 			wantErr: "harness",
+		},
+		{
+			name: "missing verdict rejected",
+			invoker: func(context.Context, verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
+				rec := makeManviSignedRecord(t, priv, keyID, params, func(r *dc.ReviewRecord) {
+					r.Verdict = ""
+				})
+				return &verify.ManviReviewResponse{OK: true, ReviewRecord: rec}, nil
+			},
+			wantErr: "verdict",
+		},
+		{
+			name: "passed verdict with open blocker rejected",
+			invoker: func(context.Context, verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
+				rec := makeManviSignedRecord(t, priv, keyID, params, func(r *dc.ReviewRecord) {
+					r.Verdict = dc.VerdictPassed
+					r.Findings = []dc.ReviewFinding{
+						{
+							ID:         "f-1",
+							Severity:   dc.SeverityBlocker,
+							Summary:    "Open blocker under passed verdict",
+							Location:   "src/a.go:10",
+							Resolution: dc.ResolutionOpen,
+						},
+					}
+				})
+				return &verify.ManviReviewResponse{OK: true, ReviewRecord: rec}, nil
+			},
+			wantErr: "verdict is passed",
 		},
 		{
 			name: "untrusted signature rejected",
