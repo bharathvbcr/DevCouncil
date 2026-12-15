@@ -155,3 +155,100 @@ fn rust_extraction_records_current_qualifier_facts_version() {
     const { assert!(RUST_MACRO_FACTS_VERSION >= 3) };
     assert_eq!(facts_version, Some(RUST_MACRO_FACTS_VERSION));
 }
+
+#[test]
+fn rust_scoped_path_prefixes_reclassify_as_type_qualifier_without_assigned_to() {
+    let source = r#"
+pub struct CheckMenuItem;
+
+impl crate::sealed::Sealed for CheckMenuItem {}
+
+pub fn exercise() {
+    crate::handlers::alpha::cmd_alpha_f3();
+    let x: std::sync::mpsc::Receiver<()> = make_rx();
+    let _ = x;
+    Zzrecv::zzpp();
+}
+"#;
+    let ext = extract_file("src/lib.rs", source);
+
+    // Intermediate segments in `crate::handlers::alpha::cmd_alpha_f3()` must be
+    // `TypeQualifier` (not `Name`), with `assigned_to: None` and `access_mode: None`.
+    for seg in ["handlers", "alpha"] {
+        let seg_refs: Vec<_> = ext.references.iter().filter(|r| r.name == seg).collect();
+        assert!(
+            !seg_refs.is_empty(),
+            "expected reference for intermediate segment `{seg}`; got {:?}",
+            ext.references
+        );
+        assert!(
+            seg_refs
+                .iter()
+                .all(|r| r.kind == ReferenceKind::TypeQualifier
+                    && r.assigned_to.is_none()
+                    && r.access_mode.is_none()),
+            "intermediate segment `{seg}` must be TypeQualifier with assigned_to=None and access_mode=None; got {seg_refs:?}"
+        );
+    }
+    assert!(
+        ext.calls.iter().any(|c| c.callee_name == "cmd_alpha_f3"),
+        "terminal callee `cmd_alpha_f3` must still be extracted as a call; got {:?}",
+        ext.calls
+    );
+
+    // Intermediate segment `sealed` in `impl crate::sealed::Sealed for CheckMenuItem {}`
+    // must be `TypeQualifier`, while `Sealed` stays `HeritageInterface`.
+    let sealed_refs: Vec<_> = ext
+        .references
+        .iter()
+        .filter(|r| r.name == "sealed")
+        .collect();
+    assert!(
+        !sealed_refs.is_empty()
+            && sealed_refs
+                .iter()
+                .all(|r| r.kind == ReferenceKind::TypeQualifier && r.assigned_to.is_none()),
+        "intermediate segment `sealed` must be TypeQualifier with assigned_to=None; got {sealed_refs:?}"
+    );
+    assert!(
+        ext.references.iter().any(|r| {
+            r.name == "Sealed"
+                && r.kind == ReferenceKind::HeritageInterface
+                && r.receiver_expr.as_deref() == Some("crate::sealed")
+        }),
+        "terminal trait `Sealed` must stay HeritageInterface with receiver crate::sealed; got {:?}",
+        ext.references
+    );
+
+    // Intermediate segments `sync` and `mpsc` in `let x: std::sync::mpsc::Receiver<()>`
+    // must be `TypeQualifier` with `assigned_to: None` so they do not bind `@mod` and
+    // poison the full-path `std::sync::mpsc` `TypeQualifier` (which keeps `assigned_to: Some("x")`).
+    for seg in ["sync", "mpsc"] {
+        let seg_refs: Vec<_> = ext.references.iter().filter(|r| r.name == seg).collect();
+        assert!(
+            !seg_refs.is_empty()
+                && seg_refs
+                    .iter()
+                    .all(|r| r.kind == ReferenceKind::TypeQualifier && r.assigned_to.is_none()),
+            "intermediate segment `{seg}` in `let x: std::sync::mpsc::Receiver<()>` must be TypeQualifier with assigned_to=None; got {seg_refs:?}"
+        );
+    }
+    assert!(
+        ext.references.iter().any(|r| {
+            r.name == "std::sync::mpsc"
+                && r.kind == ReferenceKind::TypeQualifier
+                && r.assigned_to.as_deref() == Some("x")
+        }),
+        "full-path TypeQualifier `std::sync::mpsc` must keep assigned_to=Some(\"x\"); got {:?}",
+        ext.references
+    );
+
+    // Bare path head `Zzrecv` in `Zzrecv::zzpp()` must stay `ReferenceKind::Name`.
+    assert!(
+        ext.references
+            .iter()
+            .any(|r| r.name == "Zzrecv" && r.kind == ReferenceKind::Name),
+        "bare path head `Zzrecv` in `Zzrecv::zzpp()` must remain ReferenceKind::Name; got {:?}",
+        ext.references
+    );
+}

@@ -279,3 +279,35 @@ fn real_devcouncil_files_emit_zero_fabricated_display_or_receiver_edges() {
         "watcher.rs must emit zero References edges to jvm_tables.rs::Receiver: {receiver_edges:?}"
     );
 }
+
+#[test]
+fn rust_accuracy_runner_emits_zero_unresolved_rows_for_scoped_path_prefixes() {
+    use devmap_resolve::model::UnresolvedClass;
+
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let rust_root = manifest_dir.parent().expect("rust/ workspace root");
+    let runner_path = rust_root.join("testdata/accuracy/rust/callers/src/runner.rs");
+    let runner = std::fs::read_to_string(&runner_path).expect("read runner.rs");
+
+    let result = resolve(&[("callers/src/runner.rs", &runner)]);
+
+    let prefix_unresolved: Vec<_> = result
+        .unresolved
+        .iter()
+        .filter(|u| {
+            u.source_file == "callers/src/runner.rs"
+                && matches!(
+                    u.callee_name.as_str(),
+                    "handlers" | "alpha" | "beta" | "gamma" | "delta"
+                )
+                && matches!(
+                    u.class,
+                    UnresolvedClass::ModulePath | UnresolvedClass::External { .. }
+                )
+        })
+        .collect();
+    assert!(
+        prefix_unresolved.is_empty(),
+        "intermediate scoped-path prefixes in runner.rs must produce zero module_path or external unresolved rows: {prefix_unresolved:?}"
+    );
+}

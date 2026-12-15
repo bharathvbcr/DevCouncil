@@ -1092,7 +1092,15 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// constructor references and keeps `super.m()` / `Interface.super.m()` calls
 /// with a `super` receiver. A v125 Java row has none of those calls. (Its
 /// branch did not bump; the merge takes 126.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "126";
+///
+/// v127 reclassifies intermediate Rust `scoped_identifier` path-prefix
+/// segments (inside the `path` field of an enclosing `scoped_identifier` or
+/// `scoped_type_identifier`) from `ReferenceKind::Name` to
+/// `ReferenceKind::TypeQualifier` with `assigned_to: None`, preventing
+/// spurious `module_path` and `external` unresolved rows without affecting
+/// bare path heads, terminal segments, or full-path `TypeQualifier` records.
+/// A v126 Rust row still emits those intermediate segments as `Name`.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "127";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

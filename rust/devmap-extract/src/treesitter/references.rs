@@ -88,6 +88,20 @@ fn maybe_push_name_reference_inner(
     if ref_kind == ReferenceKind::Type && lang == "java" && java_type_segment_is_qualifier(node) {
         ref_kind = ReferenceKind::TypeQualifier;
     }
+    // Intermediate segments of a Rust scoped path (`handlers` and `alpha` of
+    // `crate::handlers::alpha::cmd_alpha_f3()`, `sealed` of
+    // `impl crate::sealed::Sealed for T`, `sync` and `mpsc` of
+    // `std::sync::mpsc::Receiver<()>`) qualify a later segment rather than
+    // naming a standalone value reference. Recording them as `TypeQualifier`
+    // lets `devmap-resolve` skip them instead of logging spurious `module_path`
+    // or `external` unresolved rows while preserving bare path heads (such as
+    // `Zzrecv` in `Zzrecv::zzpp()`) and terminal segments.
+    if ref_kind == ReferenceKind::Name
+        && lang == "rust"
+        && rust_scoped_path_segment_is_qualifier(node)
+    {
+        ref_kind = ReferenceKind::TypeQualifier;
+    }
     // Python annotations and `isinstance`/`issubclass` type arguments are
     // ordinary `identifier` nodes. Promote them to Type so resolve can see the
     // class the same way it sees a Rust/Go type annotation.
@@ -210,7 +224,11 @@ fn maybe_push_name_reference_inner(
         span: node_span(node),
         enclosing_symbol: enclosing_emitted_symbol_for(node, source, lang, file_symbol_name),
         assigned_to: rust_let_bound_from_field_use(node, source)
-            .or_else(|| rust_let_bound_from_type_annotation(node, source))
+            .or_else(|| {
+                (ref_kind != ReferenceKind::TypeQualifier)
+                    .then(|| rust_let_bound_from_type_annotation(node, source))
+                    .flatten()
+            })
             .or_else(|| {
                 (lang == "swift" && ref_kind == ReferenceKind::Name && receiver_expr.is_some())
                     .then(|| crate::langcalls::swift::swift_assignment_binding(node, source))
@@ -1284,4 +1302,34 @@ fn java_type_segment_is_qualifier(node: Node) -> bool {
         }
     }
     false
+}
+
+/// Whether a Rust identifier is an intermediate qualifier segment of a scoped
+/// path: `node` is the `name` child of a `scoped_identifier` that itself sits
+/// in the `path` field of an enclosing `scoped_identifier` or
+/// `scoped_type_identifier`.
+///
+/// Bare path heads (e.g. `Zzrecv` in `Zzrecv::zzpp()`, which sit in the `path`
+/// field directly) and terminal segments (e.g. `cmd_alpha_f3` in
+/// `crate::handlers::alpha::cmd_alpha_f3()`) return `false`.
+fn rust_scoped_path_segment_is_qualifier(node: Node) -> bool {
+    let Some(parent) = bounded_parent(node) else {
+        return false;
+    };
+    if parent.kind() != "scoped_identifier" {
+        return false;
+    }
+    if !parent
+        .child_by_field_name("name")
+        .is_some_and(|name| name.id() == node.id())
+    {
+        return false;
+    }
+    let Some(grand) = bounded_parent(parent) else {
+        return false;
+    };
+    matches!(grand.kind(), "scoped_identifier" | "scoped_type_identifier")
+        && grand
+            .child_by_field_name("path")
+            .is_some_and(|path| path.id() == parent.id())
 }
