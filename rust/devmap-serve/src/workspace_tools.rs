@@ -49,9 +49,20 @@ fn question(command: &IpcCommand) -> Option<WorkspaceQuestion> {
             include_tests: *include_tests,
             limit: *limit,
         }),
-        IpcCommand::WorkspaceDead { source_repo, limit } => Some(WorkspaceQuestion::Dead {
+        IpcCommand::WorkspaceDead {
+            source_repo,
+            limit,
+            paths,
+            languages,
+            kinds,
+            min_confidence,
+        } => Some(WorkspaceQuestion::Dead {
             source_repo: source_repo.clone(),
             limit: *limit,
+            paths: paths.clone(),
+            languages: languages.clone(),
+            kinds: kinds.clone(),
+            min_confidence: *min_confidence,
         }),
         _ => None,
     }
