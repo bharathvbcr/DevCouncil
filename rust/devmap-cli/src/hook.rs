@@ -463,6 +463,10 @@ fn run_hook_inner(
                 let stem = session_log::session_file_stem(&session);
                 let _ = claim_once(&marker_dir(root), &format!("{MARKER_PREFIX}start.{stem}"));
             }
+            record_session_start_attribution_capability(
+                &selection.roots,
+                session_log::host_session_id_from_env().is_some(),
+            );
             let stdout = session_start_sync(executable, &selection)?;
             Ok(HookOutcome {
                 exit_code: 0,
@@ -1060,11 +1064,11 @@ fn is_unsafe_root(root: &Path) -> bool {
 /// An index nothing queries costs build time and saves nothing: the tool
 /// names are the adoption lever, and the caveat is what keeps an empty answer
 /// from being read as proof of absence.
-const DEVMAP_DIRECTIVE: &str = "Ask DevMap before reading files: \
-     `devmap impact <name> --depth 1 --no-tests` (callers), `devmap search <name>`, \
-     `devmap ask --evidence \"<question>\"` (files, source, tests); MCP: devmap_search, \
-     devmap_impact, devmap_ask_evidence. Check truncated/walk_incomplete before \
-     treating an empty list as \"does not exist\".";
+const DEVMAP_DIRECTIVE: &str = "Ask DevMap before reading files or grepping: \
+     run `devmap impact <name> --depth 1 --no-tests` (callers; `--depth 2` for 2-hop), \
+     `devmap search <name>`, or `devmap ask --evidence \"<question>\"` via Bash first \
+     (MCP: devmap_impact, devmap_search, devmap_ask_evidence). Check truncated/walk_incomplete \
+     before treating an empty list as \"does not exist\".";
 
 /// Longest per-repository clause. Bounds one repository's contribution so a
 /// pathological status payload cannot crowd out the directive or the notes.
@@ -1552,6 +1556,18 @@ fn session_started_at(dir: &Path, stem: &str) -> Option<SystemTime> {
                 .ok()
         })
         .min()
+}
+
+/// Record attribution capability beside each resolved root's store when
+/// `SessionStart` inherits a recognized host session environment variable.
+fn record_session_start_attribution_capability(roots: &[PathBuf], host_session_present: bool) {
+    if !host_session_present {
+        return;
+    }
+    for root in roots {
+        let db = state_dir(root).join("codeintel").join("devmap.sqlite");
+        let _ = session_log::record_attribution_capability(&db);
+    }
 }
 
 /// Remind a session that has made no DevMap query, on the human's turn.
@@ -11149,6 +11165,36 @@ mod tests {
     }
 
     #[test]
+    fn fresh_repo_emits_prompt_nudge_after_startup_attribution_capability() {
+        let root = scratch("prompt-fresh-bootstrap");
+        store_bearing(&root);
+        let db = store_db(&root);
+        assert!(!session_log::attribution_seen(&db));
+        assert!(prompt(&root, "fresh-1").stdout.is_none());
+
+        // SessionStart without a recognized host session env var stays silent.
+        record_session_start_attribution_capability(std::slice::from_ref(&root), false);
+        assert!(!session_log::attribution_seen(&db));
+        assert!(prompt(&root, "fresh-1").stdout.is_none());
+
+        // SessionStart (or MCP initialize) with a recognized host session env
+        // var records capability without recording a fake query.
+        record_session_start_attribution_capability(std::slice::from_ref(&root), true);
+        assert!(session_log::attribution_seen(&db));
+        assert!(!session_log::session_has_queried(&db, "fresh-1"));
+
+        let first = prompt(&root, "fresh-1");
+        assert_eq!(first.exit_code, 0);
+        let text = nudge_text(&first).expect("fresh repo must nudge after startup capability");
+        assert!(text.contains("devmap_search"), "{text}");
+
+        // Once the session queries DevMap, subsequent prompts go silent.
+        session_log::append_query(&db, Some("fresh-1"), "devmap_search", None, None, None, 1);
+        assert!(prompt(&root, "fresh-1").stdout.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_prompt_nudge_is_bounded_per_session_and_needs_an_id() {
         let root = scratch("prompt-bound");
         store_bearing(&root);
@@ -12801,6 +12847,30 @@ mod attack_hook_trust {
         assert!(
             text.contains("Ask DevMap before reading files"),
             "an unrefused root that ran out of time must keep the directive: {text}"
+        );
+    }
+
+    #[test]
+    fn session_start_directive_covers_grepping_bash_first_and_stays_compact() {
+        assert!(
+            DEVMAP_DIRECTIVE.starts_with("Ask DevMap before reading files or grepping:"),
+            "directive must explicitly cover grepping before reading files: {DEVMAP_DIRECTIVE}"
+        );
+        for required in [
+            "devmap impact <name> --depth 1 --no-tests",
+            "--depth 2",
+            "via Bash first",
+            "truncated/walk_incomplete",
+        ] {
+            assert!(
+                DEVMAP_DIRECTIVE.contains(required),
+                "directive omits {required}: {DEVMAP_DIRECTIVE}"
+            );
+        }
+        assert!(
+            DEVMAP_DIRECTIVE.len() < 360,
+            "directive grew too large ({} bytes): {DEVMAP_DIRECTIVE}",
+            DEVMAP_DIRECTIVE.len()
         );
     }
 

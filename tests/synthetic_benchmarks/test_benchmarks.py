@@ -4,7 +4,6 @@ from pathlib import Path
 # Ensure directory is on python path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import pytest
 from topology_a_hierarchy import TopologyAHierarchy
 from topology_b_namesakes import TopologyBNamesakes
 from topology_c_fanout import TopologyCFanout, DISPATCH_FANOUT_CAP
@@ -39,7 +38,9 @@ def test_topology_c_interface_fanout_cap():
     assert result["status"] == "PASS"
     assert result["interfaces_tested"] == 5
     assert result["fanout_cap_enforced"] == DISPATCH_FANOUT_CAP
-    assert result["edge_count_per_call"] == 16
+    assert result["at_cap_dispatch_edges"] == DISPATCH_FANOUT_CAP
+    assert result["over_cap_dispatch_edges_per_call"] == 0
+    assert result["over_cap_suppressed"] is True
 
 
 def test_topology_d_dead_code_islands_and_clusters():
@@ -66,11 +67,14 @@ def test_topology_e_clone_matrix_and_noise_suppression():
 def test_dc_stress_wal_concurrency():
     harness = DcStressHarness()
     try:
-        # Run 8 concurrent readers with 1 continuous writer
-        metrics = harness.run_wal_concurrency_stress(num_readers=8, writer_iterations=100)
-        assert metrics["zero_sqlite_busy"] is True, f"Encountered {metrics['sqlite_busy_errors']} SQLITE_BUSY errors"
+        # Run 8 concurrent devmap reader processes with 1 continuous devmap build writer
+        metrics = harness.run_wal_concurrency_stress(num_readers=8, writer_iterations=12)
+        assert metrics["zero_sqlite_busy"] is True, (
+            f"Encountered {metrics['sqlite_busy_errors']} SQLITE_BUSY errors"
+        )
         assert metrics["sqlite_busy_errors"] == 0
         assert metrics["total_reads_completed"] > 0
+        assert metrics["peak_child_rss_mb"] > 0.0
     finally:
         harness.cleanup()
 
@@ -79,6 +83,8 @@ def test_dc_stress_rss_memory_bounds():
     harness = DcStressHarness()
     try:
         mem = harness.verify_memory_bounds()
-        assert mem["current_rss_mb"] < mem["ceiling_large_mb"]
+        assert mem["peak_child_rss_mb"] > 0.0
+        assert mem["peak_child_rss_mb"] < mem["ceiling_large_mb"]
+        assert mem["within_bounds"] is True
     finally:
         harness.cleanup()

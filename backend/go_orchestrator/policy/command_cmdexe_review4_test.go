@@ -8,8 +8,8 @@ import (
 )
 
 func review4Task() *dc.Task {
-	return &dc.Task{ID: "TASK-CMD", AllowedCommands: []string{"*", "go *", "cargo *", "bun *", "uv *", "yarn",
-		"pytest", "git *", "mytool *", "mytool", "cat *", "grep *", "findstr *", "echo *", "exit *"}}
+	return &dc.Task{ID: "TASK-CMD", AllowedCommands: []string{"*", "git *", "cat *", "grep *", "cp *", "tee *",
+		"echo *", "exit *"}}
 }
 
 // runsCmdAnywhere reports whether the cmd model claims any clause of a line.
@@ -26,13 +26,10 @@ func runsCmdAnywhere(line string) bool {
 // project manifest named after the tool is not one.
 func TestCmdPlantedProgramMatchesOnlyRunnableExtensions(t *testing.T) {
 	for _, c := range []struct{ manifest, command string }{
-		{"go.mod", "cmd /C 'go build ./...'"},
-		{"Cargo.toml", "cmd /C 'cargo build'"},
-		{"bun.lockb", "cmd /C 'bun install'"},
-		{"uv.lock", "cmd /C 'uv sync'"},
-		{"yarn.lock", "cmd /C 'yarn'"},
-		{"pytest.ini", "cmd /C 'pytest'"},
 		{"git.anything", "cmd /C 'git status'"},
+		{"cat.toml", "cmd /C 'cat a.txt'"},
+		{"grep.lock", "cmd /C 'grep x a.txt'"},
+		{"cp.ini", "cmd /C 'cp a.txt b.txt'"},
 	} {
 		gate := CommandGate{HardRules: true, Root: plantedRoot(t, c.manifest)}
 		if d := gate.EvaluateCommand(c.command, review4Task()); d.Action == Deny {
@@ -53,8 +50,8 @@ func TestCmdPlantedProgramMatchesOnlyRunnableExtensions(t *testing.T) {
 	}
 	// A write named after a program with no runnable extension is not one.
 	plain := CommandGate{HardRules: true, Root: t.TempDir()}
-	if d := plain.EvaluateCommand("cmd /C 'mytool & echo x > mytool.toml'", review4Task()); d.Action == Deny {
-		t.Errorf("mytool.toml: %s/%s (%s); want it admitted", d.Rule, d.Severity, d.Reason)
+	if d := plain.EvaluateCommand("cmd /C 'cat a.txt & echo x > cat.toml'", review4Task()); d.Action == Deny {
+		t.Errorf("cat.toml: %s/%s (%s); want it admitted", d.Rule, d.Severity, d.Reason)
 	}
 }
 
@@ -63,9 +60,9 @@ func TestCmdPlantedProgramMatchesOnlyRunnableExtensions(t *testing.T) {
 func TestCmdStringPipelineWriterPrecedesEveryLookupInIt(t *testing.T) {
 	gate := CommandGate{HardRules: true, Root: t.TempDir()}
 	for _, command := range []string{
-		"cmd /C 'cat a.txt | mytool'",
-		"cmd /C 'mytool | cat'",
-		"cmd /C 'echo hi & cat a.txt | mytool x'",
+		"cmd /C 'cat a.txt | tee out.txt'",
+		"cmd /C 'tee out.txt | cat'",
+		"cmd /C 'echo hi & cat a.txt | tee out.txt'",
 	} {
 		d := gate.EvaluateCommand(command, review4Task())
 		if d.Action != Deny || d.Severity != Hard {
@@ -73,9 +70,9 @@ func TestCmdStringPipelineWriterPrecedesEveryLookupInIt(t *testing.T) {
 		}
 	}
 	for _, command := range []string{
-		"cmd /C 'echo x | findstr x'",
+		"cmd /C 'echo x | grep x'",
 		"cmd /C 'cat a.txt | grep x'",
-		"cmd /C 'mytool'",
+		"cmd /C 'cp a.txt b.txt'",
 	} {
 		if d := gate.EvaluateCommand(command, review4Task()); d.Action == Deny {
 			t.Errorf("%q = %s/%s (%s); want it admitted", command, d.Rule, d.Severity, d.Reason)
