@@ -21,6 +21,19 @@ func TestClientSeedDecodesReportAndValidatesFrom(t *testing.T) {
 	if rep.Mode != "cow" || rep.Method != "reflink" || rep.DBPath != "/tmp/wt/.devmap/devmap.sqlite" {
 		t.Errorf("unexpected seed report: %+v", rep)
 	}
+	rebasedClient := fake(t, map[string]string{
+		"seed": `{"mode":"stacked","synced_files":12,"rebased_to_standalone":"/tmp/wt/.devmap/devmap.sqlite","elapsed_ms":15}`,
+	})
+	rebasedRep, err := rebasedClient.Seed(context.Background(), SeedOptions{
+		Stacked: true,
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("stacked Seed failed: %v", err)
+	}
+	if rebasedRep.RebasedToStandalone != "/tmp/wt/.devmap/devmap.sqlite" {
+		t.Errorf("RebasedToStandalone = %q, want /tmp/wt/.devmap/devmap.sqlite", rebasedRep.RebasedToStandalone)
+	}
 	for _, bad := range []string{"-from", "--stacked", "bad\npath"} {
 		if _, err := c.Seed(context.Background(), SeedOptions{From: bad}); err == nil {
 			t.Errorf("Seed(From=%q) succeeded, expected error", bad)

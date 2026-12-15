@@ -1226,16 +1226,17 @@ type SeedOptions struct {
 
 // SeedReport is the JSON output of `devmap --json seed`.
 type SeedReport struct {
-	Mode              string `json:"mode,omitempty"`
-	Method            string `json:"method,omitempty"`
-	Root              string `json:"root,omitempty"`
-	Source            string `json:"source,omitempty"`
-	DBPath            string `json:"db_path,omitempty"`
-	GenerationID      int    `json:"generation_id,omitempty"`
-	SyncedFiles       int    `json:"synced_files,omitempty"`
-	DeletedFiles      int    `json:"deleted_files,omitempty"`
-	RetiredStaleLease bool   `json:"retired_stale_lease,omitempty"`
-	ElapsedMS         int64  `json:"elapsed_ms,omitempty"`
+	Mode                string `json:"mode,omitempty"`
+	Method              string `json:"method,omitempty"`
+	Root                string `json:"root,omitempty"`
+	Source              string `json:"source,omitempty"`
+	DBPath              string `json:"db_path,omitempty"`
+	GenerationID        int    `json:"generation_id,omitempty"`
+	SyncedFiles         int    `json:"synced_files,omitempty"`
+	DeletedFiles        int    `json:"deleted_files,omitempty"`
+	RetiredStaleLease   bool   `json:"retired_stale_lease,omitempty"`
+	RebasedToStandalone string `json:"rebased_to_standalone,omitempty"`
+	ElapsedMS           int64  `json:"elapsed_ms,omitempty"`
 }
 
 func validateSeedSourcePath(p string) error {

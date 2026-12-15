@@ -202,6 +202,10 @@ pub struct UnattributedChange {
     pub reason: UnattributedReason,
 }
 
+fn default_impacted_confidence() -> f32 {
+    1.0
+}
+
 fn deserialize_confidence<'de, D>(deserializer: D) -> Result<f32, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -223,7 +227,11 @@ pub struct ImpactedSymbol {
     /// Inbound call edges from the nearest seed. Zero is a seed itself.
     pub distance: u32,
     /// Resolution confidence of the inbound path reaching this symbol, in `0.0..=1.0`.
-    #[serde(deserialize_with = "deserialize_confidence")]
+    /// Defaults to `1.0` when omitted by legacy host-contract-v2 payloads.
+    #[serde(
+        default = "default_impacted_confidence",
+        deserialize_with = "deserialize_confidence"
+    )]
     pub confidence: f32,
 }
 
@@ -1162,12 +1170,14 @@ fn roll_up_symbols(reached: Vec<ConeEntry>, seeds: &BTreeSet<&str>) -> Vec<Impac
     }
     let mut out: Vec<ImpactedSymbol> = nearest
         .into_iter()
-        .map(|(qualified_name, (file_path, distance, confidence))| ImpactedSymbol {
-            qualified_name,
-            file_path,
-            distance,
-            confidence,
-        })
+        .map(
+            |(qualified_name, (file_path, distance, confidence))| ImpactedSymbol {
+                qualified_name,
+                file_path,
+                distance,
+                confidence,
+            },
+        )
         .collect();
     out.sort_by(|a, b| {
         a.distance
@@ -1528,7 +1538,12 @@ mod tests {
         reached_with_confidence(name, file, distance, 1.0)
     }
 
-    fn reached_with_confidence(name: &str, file: &str, distance: u32, confidence: f32) -> ConeEntry {
+    fn reached_with_confidence(
+        name: &str,
+        file: &str,
+        distance: u32,
+        confidence: f32,
+    ) -> ConeEntry {
         ConeEntry {
             qualified_name: name.into(),
             file_path: file.into(),
@@ -1556,11 +1571,13 @@ mod tests {
             serde_json::from_str(&wire).expect("deserialize valid ImpactedSymbol");
         assert!((parsed.confidence - 0.85).abs() < 1e-6);
 
-        // Missing confidence must fail deserialization.
-        let missing = r#"{"qualified_name":"b.rs::caller","file_path":"b.rs","distance":1}"#;
-        assert!(serde_json::from_str::<ImpactedSymbol>(missing).is_err());
+        // Omitted confidence defaults to 1.0 for host-contract-v2 compatibility.
+        let omitted = r#"{"qualified_name":"b.rs::caller","file_path":"b.rs","distance":1}"#;
+        let parsed_omitted: ImpactedSymbol =
+            serde_json::from_str(omitted).expect("omitted confidence defaults to 1.0");
+        assert!((parsed_omitted.confidence - 1.0).abs() < 1e-6);
 
-        // Out-of-range confidence values must fail deserialization.
+        // Out-of-range and null confidence values must fail deserialization.
         for bad in ["-0.1", "1.1", "null"] {
             let raw = format!(
                 r#"{{"qualified_name":"b.rs::caller","file_path":"b.rs","distance":1,"confidence":{bad}}}"#

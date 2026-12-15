@@ -50,10 +50,21 @@ pub(super) fn explore_definition_tokens(definition: &ExploreDefinition) -> u32 {
         .saturating_add(EXPLORE_DEFINITION_OVERHEAD_TOKENS)
 }
 
-/// Token cost of one blast-radius band: its listed node ids plus a small header.
+/// Token cost of one blast-radius band: its listed node ids, retained
+/// per-node confidence entries, plus a small header.
 pub(super) fn blast_layer_tokens(layer: &BlastLayer) -> u32 {
-    let bytes: usize = layer.nodes.iter().map(|node| node.len() + 1).sum();
-    u32::try_from(bytes / BYTES_PER_TOKEN as usize)
+    let node_bytes: usize = layer.nodes.iter().map(|node| node.len() + 1).sum();
+    let confidence_bytes: usize = if layer.node_confidences.is_empty() {
+        0
+    } else {
+        // `"node_confidences":{}` plus `"<id>":0.00,` per retained entry.
+        20 + layer
+            .node_confidences
+            .keys()
+            .map(|node| node.len() + 10)
+            .sum::<usize>()
+    };
+    u32::try_from((node_bytes + confidence_bytes) / BYTES_PER_TOKEN as usize)
         .unwrap_or(u32::MAX)
         .saturating_add(10)
 }

@@ -558,12 +558,14 @@ impl CodeGraph for StoreGraph<'_> {
 
         let mut entries: Vec<ConeEntry> = nearest
             .into_iter()
-            .map(|(qualified_name, (file_path, distance, confidence))| ConeEntry {
-                qualified_name,
-                file_path,
-                distance,
-                confidence,
-            })
+            .map(
+                |(qualified_name, (file_path, distance, confidence))| ConeEntry {
+                    qualified_name,
+                    file_path,
+                    distance,
+                    confidence,
+                },
+            )
             .collect();
         // A total order, so two runs over one index produce one report.
         entries.sort_by(|a, b| {
@@ -712,7 +714,13 @@ mod tests {
     fn band(nodes: &[&str], distance: u32) -> HashMap<String, (String, u32, f32)> {
         let mut nearest = HashMap::new();
         let owned: Vec<String> = nodes.iter().map(|n| n.to_string()).collect();
-        fold_band(&owned, distance, &std::collections::BTreeMap::new(), 1.0, &mut nearest);
+        fold_band(
+            &owned,
+            distance,
+            &std::collections::BTreeMap::new(),
+            1.0,
+            &mut nearest,
+        );
         nearest
     }
 

@@ -227,12 +227,21 @@ func TestBlastImpactedConfidenceValidation(t *testing.T) {
 			t.Fatalf("impacted = %+v", b.Impacted)
 		}
 	}
+	// Legacy host-contract-v2 producers omit per-row confidence; decode cleanly as 1.0.
+	omitted := strings.Replace(blastDoc(limitIncomplete, "[]"), `, "confidence": 0.85`, ``, 1)
+	b, err := DecodeBlast([]byte(omitted))
+	if err != nil {
+		t.Fatalf("omitted confidence should decode cleanly for v2 compatibility: %v", err)
+	}
+	if len(b.Impacted) != 1 || b.Impacted[0].Confidence != 1.0 {
+		t.Errorf("omitted confidence decoded as %+v, want Confidence=1.0", b.Impacted)
+	}
 	for name, mutate := range map[string]func(string) string{
-		"missing confidence": func(d string) string {
-			return strings.Replace(d, `, "confidence": 0.85`, ``, 1)
-		},
 		"null confidence": func(d string) string {
 			return strings.Replace(d, `"confidence": 0.85`, `"confidence": null`, 1)
+		},
+		"non-numeric confidence": func(d string) string {
+			return strings.Replace(d, `"confidence": 0.85`, `"confidence": "high"`, 1)
 		},
 		"negative confidence": func(d string) string {
 			return strings.Replace(d, `"confidence": 0.85`, `"confidence": -0.01`, 1)

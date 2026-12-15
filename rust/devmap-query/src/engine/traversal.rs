@@ -783,7 +783,9 @@ fn fit_bands(layers: &mut [BlastLayer], token_budget: u32) {
     for layer in layers {
         let before = layer.nodes.len();
         while blast_layer_tokens(layer) > remaining && !layer.nodes.is_empty() {
-            layer.nodes.pop();
+            if let Some(removed) = layer.nodes.pop() {
+                layer.node_confidences.remove(&removed);
+            }
         }
         if blast_layer_tokens(layer) > remaining {
             return;
@@ -793,6 +795,9 @@ fn fit_bands(layers: &mut [BlastLayer], token_budget: u32) {
             let kept: BTreeSet<&str> = layer.nodes.iter().map(String::as_str).collect();
             layer.direct.retain(|node| kept.contains(node.as_str()));
             layer.dispatch.retain(|node| kept.contains(node.as_str()));
+            layer
+                .node_confidences
+                .retain(|node, _| kept.contains(node.as_str()));
             layer.nodes_omitted = layer
                 .nodes_omitted
                 .saturating_add(u32::try_from(dropped).unwrap_or(u32::MAX));
@@ -1125,5 +1130,73 @@ mod tests {
         assert!(error.contains("src/f00.rs::run"), "{error}");
         assert!(error.contains("src/f19.rs::run"), "{error}");
         assert!(!error.contains("src/f20.rs::run"), "{error}");
+    }
+
+    #[test]
+    fn fit_bands_prunes_node_confidences_and_charges_them_to_budget() {
+        use super::{blast_layer_tokens, fit_bands};
+        use crate::model::BlastLayer;
+        use std::collections::BTreeMap;
+
+        let long_a = format!("pkg/{}/alpha", "a".repeat(80));
+        let long_b = format!("pkg/{}/beta", "b".repeat(80));
+        let long_c = format!("pkg/{}/gamma", "c".repeat(80));
+
+        let mut confs = BTreeMap::new();
+        confs.insert(long_a.clone(), 0.9);
+        confs.insert(long_b.clone(), 0.8);
+        confs.insert(long_c.clone(), 0.7);
+
+        let without_conf = BlastLayer {
+            depth: 1,
+            nodes: vec![long_a.clone()],
+            node_count: 1,
+            nodes_omitted: 0,
+            lowest_confidence: Some(0.9),
+            node_confidences: BTreeMap::new(),
+            direct: Vec::new(),
+            dispatch: Vec::new(),
+        };
+        let mut with_one_conf = without_conf.clone();
+        with_one_conf.node_confidences.insert(long_a.clone(), 0.9);
+        assert!(
+            blast_layer_tokens(&with_one_conf) > blast_layer_tokens(&without_conf),
+            "retained node_confidences must increase blast_layer_tokens"
+        );
+
+        // A budget that fits exactly one node + its confidence entry trims the
+        // other two nodes and prunes their confidence entries.
+        let one_node_budget = blast_layer_tokens(&with_one_conf);
+        let mut layers = vec![BlastLayer {
+            depth: 1,
+            nodes: vec![long_a.clone(), long_b.clone(), long_c.clone()],
+            node_count: 3,
+            nodes_omitted: 0,
+            lowest_confidence: Some(0.7),
+            node_confidences: confs.clone(),
+            direct: Vec::new(),
+            dispatch: Vec::new(),
+        }];
+        fit_bands(&mut layers, one_node_budget);
+        assert_eq!(layers[0].nodes, vec![long_a.clone()]);
+        assert_eq!(layers[0].nodes_omitted, 2);
+        assert_eq!(layers[0].node_confidences.len(), 1);
+        assert_eq!(layers[0].node_confidences.get(&long_a), Some(&0.9));
+        assert!(blast_layer_tokens(&layers[0]) <= one_node_budget);
+
+        // When no trimming occurs, all confidence entries are preserved.
+        let mut untrimmed = vec![BlastLayer {
+            depth: 1,
+            nodes: vec![long_a.clone(), long_b.clone(), long_c.clone()],
+            node_count: 3,
+            nodes_omitted: 0,
+            lowest_confidence: Some(0.7),
+            node_confidences: confs.clone(),
+            direct: Vec::new(),
+            dispatch: Vec::new(),
+        }];
+        fit_bands(&mut untrimmed, 10_000);
+        assert_eq!(untrimmed[0].nodes.len(), 3);
+        assert_eq!(untrimmed[0].node_confidences, confs);
     }
 }
