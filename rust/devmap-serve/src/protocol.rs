@@ -3342,7 +3342,7 @@ pub(crate) fn dispatch_with_stacked(
             base_ref,
             limit,
         } => {
-            let root = route_scan_root(store, None)?;
+            let root = route_scan_root(store, stacked)?;
             let report = devmap_query::query_semantic_conflicts(
                 &root,
                 store,
