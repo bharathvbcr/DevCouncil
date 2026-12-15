@@ -71,6 +71,9 @@ jobs:
       - name: Script tests
         run: npm run test:scripts
 
+      - name: Benchmark docs
+        run: npm run check:benchmark-docs
+
       - name: dcverify wire bindings
         run: npm run check:dcverify-wire
 
