@@ -230,7 +230,7 @@ fn the_session_start_hook_succeeds_and_says_so_on_an_unindexed_repository() {
     let out = Command::new(DEVMAP)
         .arg("--db")
         .arg(&db)
-        .arg("status")
+        .args(["--json", "status"])
         .output()
         .expect("devmap runs");
     let stdout = String::from_utf8_lossy(&out.stdout);

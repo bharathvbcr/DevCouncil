@@ -1,5 +1,5 @@
 use crate::cli::Cli;
-use crate::output::{open_for_read, ReadStore};
+use crate::output::{emit_text_footer, open_for_read, ReadStore, TextFooter};
 
 #[derive(clap::Args)]
 #[group(id = "Suspects")]
@@ -58,7 +58,10 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         read_store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
         emit_suspects(&report);
-        read_store.warn_incomplete()?;
+        emit_text_footer(
+            &TextFooter::freshness_and_lane(None, Some(&read_store)),
+            cli.verbose,
+        )?;
     }
     Ok(())
 }

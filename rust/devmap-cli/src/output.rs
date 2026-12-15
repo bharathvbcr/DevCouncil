@@ -52,6 +52,25 @@ impl ReadStore {
         Ok(())
     }
 
+    /// Compute the store's source-freshness verdict for query commands whose
+    /// report type does not embed a `SourceFreshness` field of its own.
+    pub(crate) fn source_freshness(&self) -> devmap_query::SourceFreshness {
+        match self {
+            Self::Plain(store) => {
+                devmap_query::SourceFreshness::from_store(store.query_source_freshness())
+            }
+            Self::Stacked(stacked) => {
+                if stacked.has_delta_changes() {
+                    stacked.delta_source_freshness()
+                } else {
+                    devmap_query::SourceFreshness::from_store(
+                        stacked.base_store().query_source_freshness(),
+                    )
+                }
+            }
+        }
+    }
+
     /// The store, for a command that reads the whole of it. A lane has none to
     /// give, and answering such a command from its base alone would be silent.
     pub(crate) fn require_plain(self) -> anyhow::Result<Store> {
@@ -221,7 +240,7 @@ pub(crate) fn emit_unavailable(reason: &str) {
 
 /// Escape terminal control characters (ANSI/OSC escapes, newlines, etc.) so
 /// repository-controlled paths or symbol names cannot inject terminal controls.
-fn sanitize_terminal_text(text: &str) -> String {
+pub(crate) fn sanitize_terminal_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         if ch.is_control() {
@@ -359,11 +378,185 @@ pub(crate) fn emit_source_freshness(freshness: &devmap_query::SourceFreshness) {
     }
 }
 
-pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>, verbose: bool) {
+/// Maximum number of unresolved namesake sites printed in compact text mode.
+const MAX_TEXT_NAMESAKE_SITES: usize = 10;
+
+/// Format `unresolved_namesakes` into bounded, terminal-sanitized text lines.
+///
+/// Quiet when no candidate sites were found and nothing was omitted, truncated,
+/// or left unchecked, so clean answers stay compact.
+pub(crate) fn unresolved_namesakes_lines(
+    namesakes: &devmap_query::UnresolvedNamesakes,
+    verbose: bool,
+) -> Vec<String> {
+    if namesakes.sites.is_empty()
+        && namesakes.sites_omitted == 0
+        && namesakes.names_not_checked == 0
+        && !namesakes.truncated
+    {
+        return Vec::new();
+    }
+    let names = namesakes
+        .names
+        .iter()
+        .map(|name| sanitize_terminal_text(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut lines = Vec::new();
+    let total_known = namesakes
+        .sites
+        .len()
+        .saturating_add(namesakes.sites_omitted);
+    let prefix = if namesakes.truncated { "at least " } else { "" };
+    if names.is_empty() {
+        lines.push(format!(
+            "unresolved namesakes (candidates to verify, not confirmed callers): {prefix}{total_known} site(s)"
+        ));
+    } else {
+        lines.push(format!(
+            "unresolved namesakes (candidates to verify, not confirmed callers): {prefix}{total_known} site(s) for [{names}]"
+        ));
+    }
+    let show_limit = if verbose {
+        namesakes.sites.len()
+    } else {
+        MAX_TEXT_NAMESAKE_SITES
+    };
+    for site in namesakes.sites.iter().take(show_limit) {
+        let source = sanitize_terminal_text(&symbol_id(&site.source_file, &site.source_symbol));
+        let callee = sanitize_terminal_text(&site.callee_name);
+        let classification = sanitize_terminal_text(&site.classification);
+        let call_expr = if site.withheld.is_some() {
+            format!("{callee} ({classification}; receiver withheld)")
+        } else if let Some(receiver) = site.receiver.as_deref().filter(|r| !r.is_empty()) {
+            format!(
+                "{}.{callee} ({classification})",
+                sanitize_terminal_text(receiver)
+            )
+        } else {
+            format!("{callee} ({classification})")
+        };
+        lines.push(format!("  {source} -> {call_expr}"));
+    }
+    let hidden_in_text = namesakes.sites.len().saturating_sub(show_limit);
+    let omitted = namesakes.sites_omitted.saturating_add(hidden_in_text);
+    let mut tail_parts = Vec::new();
+    if omitted > 0 {
+        tail_parts.push(format!("{omitted} more site(s) omitted"));
+    }
+    if namesakes.truncated {
+        tail_parts.push("ledger capped".to_string());
+    }
+    if namesakes.names_not_checked > 0 {
+        tail_parts.push(format!(
+            "{} name(s) not checked",
+            namesakes.names_not_checked
+        ));
+    }
+    if !tail_parts.is_empty() {
+        let hint = if !verbose && hidden_in_text > 0 {
+            " (use --verbose or --json for more)"
+        } else {
+            ""
+        };
+        lines.push(format!("  ... {}{hint}", tail_parts.join("; ")));
+    }
+    lines
+}
+
+pub(crate) fn emit_unresolved_namesakes(
+    namesakes: &devmap_query::UnresolvedNamesakes,
+    verbose: bool,
+) {
+    for line in unresolved_namesakes_lines(namesakes, verbose) {
+        outln!("{line}");
+    }
+}
+
+/// Shared text-mode footer for all CLI query commands.
+///
+/// Centralizes `unresolved_namesakes`, `honesty`, `note`, `recovery`,
+/// `source_freshness`, and stacked-lane `warn_incomplete` emission so every
+/// query command renders consistent honesty and staleness signals on both local
+/// and daemon paths.
+#[derive(Default)]
+pub(crate) struct TextFooter<'a> {
+    pub(crate) unresolved_namesakes: Option<&'a devmap_query::UnresolvedNamesakes>,
+    pub(crate) honesty: Option<devmap_query::HonestySummary>,
+    pub(crate) note: Option<&'a str>,
+    pub(crate) recovery: Option<&'a devmap_query::RecoveryHint>,
+    pub(crate) source_freshness: Option<&'a devmap_query::SourceFreshness>,
+    pub(crate) store: Option<&'a ReadStore>,
+}
+
+impl<'a> TextFooter<'a> {
+    /// Build a footer from a standard [`devmap_query::Response`].
+    pub(crate) fn from_response<T>(
+        resp: &'a devmap_query::Response<T>,
+        store: Option<&'a ReadStore>,
+    ) -> Self {
+        Self {
+            unresolved_namesakes: resp.unresolved_namesakes.as_ref(),
+            honesty: Some(resp.effective_honesty()),
+            note: resp.note.as_deref(),
+            recovery: resp.recovery.as_ref(),
+            source_freshness: Some(&resp.source_freshness),
+            store,
+        }
+    }
+
+    /// Build a freshness + stacked-lane footer when the command already printed
+    /// its own domain-specific body and caveats.
+    pub(crate) fn freshness_and_lane(
+        source_freshness: Option<&'a devmap_query::SourceFreshness>,
+        store: Option<&'a ReadStore>,
+    ) -> Self {
+        Self {
+            source_freshness,
+            store,
+            ..Self::default()
+        }
+    }
+}
+
+/// Emit the unified query text footer.
+pub(crate) fn emit_text_footer(footer: &TextFooter<'_>, verbose: bool) -> anyhow::Result<()> {
+    if let Some(namesakes) = footer.unresolved_namesakes {
+        emit_unresolved_namesakes(namesakes, verbose);
+    }
+    if let Some(honesty) = &footer.honesty {
+        emit_honesty_summary(honesty, verbose);
+    }
+    if let Some(note) = footer.note {
+        outln!("note: {note}");
+    }
+    if footer.recovery.is_some() {
+        emit_recovery(footer.recovery, footer.note);
+    }
+    if let Some(freshness) = footer.source_freshness {
+        emit_source_freshness(freshness);
+    } else if let Some(store) = footer.store {
+        let freshness = store.source_freshness();
+        emit_source_freshness(&freshness);
+    }
+    if let Some(store) = footer.store {
+        store.warn_incomplete()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn emit_search(
+    resp: &devmap_query::Response<devmap_query::SymbolHit>,
+    verbose: bool,
+    store: Option<&ReadStore>,
+) -> anyhow::Result<()> {
     if let ResolutionAvailability::Unavailable { reason } = &resp.resolution {
         emit_unavailable(reason);
         emit_recovery(resp.recovery.as_ref(), Some(reason));
-        return;
+        if let Some(store) = store {
+            store.warn_incomplete()?;
+        }
+        return Ok(());
     }
     emit_scope(resp.scope.as_ref());
     if resp.items.is_empty() {
@@ -387,12 +580,7 @@ pub(crate) fn emit_search(resp: &devmap_query::Response<devmap_query::SymbolHit>
         resp.truncated,
         Some(WIDEN_BUDGET),
     );
-    emit_honesty_summary(&resp.effective_honesty(), verbose);
-    if let Some(note) = &resp.note {
-        outln!("note: {note}");
-    }
-    emit_recovery(resp.recovery.as_ref(), resp.note.as_deref());
-    emit_source_freshness(&resp.source_freshness);
+    emit_text_footer(&TextFooter::from_response(resp, store), verbose)
 }
 
 /// One line naming what a scoped answer was ranked over, so a short list in
@@ -530,14 +718,20 @@ pub(crate) fn emit_walk_incomplete(reason: &str, verbose: bool) {
     );
 }
 
-pub(crate) fn emit_edges(
+/// Render the edge list, truncation line, rung/access accounting, and
+/// per-response honesty/namesake/note/recovery lines without emitting
+/// `source_freshness` or stacked-lane warnings.
+///
+/// Returns `true` when the response was available (and thus the caller should
+/// emit the command-level freshness footer).
+pub(crate) fn emit_edges_section(
     resp: &devmap_query::Response<devmap_resolve::ResolvedEdge>,
     verbose: bool,
-) {
+) -> bool {
     if let ResolutionAvailability::Unavailable { reason } = &resp.resolution {
         emit_unavailable(reason);
         emit_recovery(resp.recovery.as_ref(), Some(reason));
-        return;
+        return false;
     }
     if resp.items.is_empty() {
         outln!("(no edges)");
@@ -582,16 +776,34 @@ pub(crate) fn emit_edges(
             if accounting.truncated { ", truncated" } else { "" }
         );
     }
-    // Distinct from the truncation line, which describes the token budget. This
-    // one says the walk that produced `items` stopped before the graph ran out,
-    // so `total` is the size of a partial answer.
+    // Emit per-response namesakes, honesty, note, and recovery through the
+    // shared footer helper (leaving freshness and lane warnings to the caller
+    // so multi-section commands like `neighbors` emit freshness once).
+    if let Some(namesakes) = resp.unresolved_namesakes.as_ref() {
+        emit_unresolved_namesakes(namesakes, verbose);
+    }
     emit_honesty_summary(&resp.effective_honesty(), verbose);
-    // Information about a complete answer, not a defect in it: no `warning:`.
     if let Some(note) = &resp.note {
         outln!("note: {note}");
     }
     emit_recovery(resp.recovery.as_ref(), resp.note.as_deref());
-    emit_source_freshness(&resp.source_freshness);
+    true
+}
+
+pub(crate) fn emit_edges(
+    resp: &devmap_query::Response<devmap_resolve::ResolvedEdge>,
+    verbose: bool,
+    store: Option<&ReadStore>,
+) -> anyhow::Result<()> {
+    if emit_edges_section(resp, verbose) {
+        emit_text_footer(
+            &TextFooter::freshness_and_lane(Some(&resp.source_freshness), store),
+            verbose,
+        )?;
+    } else if let Some(store) = store {
+        store.warn_incomplete()?;
+    }
+    Ok(())
 }
 
 pub(crate) fn emit_blast_radius(radius: &devmap_query::BlastRadius, verbose: bool) {
@@ -913,5 +1125,74 @@ mod tests {
             sanitized.iter().all(|l| !l.chars().any(char::is_control)),
             "control bytes must be escaped in CLI recovery lines: {sanitized:?}"
         );
+    }
+
+    #[test]
+    fn unresolved_namesakes_lines_is_quiet_on_clean_absence_and_sanitizes_and_bounds_sites() {
+        let empty = devmap_query::UnresolvedNamesakes {
+            generation_id: 1,
+            names: vec!["target".into()],
+            names_not_checked: 0,
+            sites: Vec::new(),
+            sites_omitted: 0,
+            other_language_sites: 0,
+            truncated: false,
+        };
+        assert!(unresolved_namesakes_lines(&empty, false).is_empty());
+
+        let mut sites = Vec::new();
+        for i in 0..15 {
+            sites.push(devmap_query::UnresolvedSite {
+                source_file: format!("src/f{i}.py"),
+                source_symbol: format!("src/f{i}.py::caller_{i}\x1b[31m\n"),
+                callee_name: "target\x1b[0m".into(),
+                receiver: if i == 0 {
+                    Some("dyn_obj\x1b]0;osc\x07".into())
+                } else {
+                    None
+                },
+                classification: "untyped_receiver".into(),
+                withheld: if i == 1 {
+                    Some("secret_path".into())
+                } else {
+                    None
+                },
+            });
+        }
+        let populated = devmap_query::UnresolvedNamesakes {
+            generation_id: 1,
+            names: vec!["target\x1b[31m".into()],
+            names_not_checked: 2,
+            sites,
+            sites_omitted: 3,
+            other_language_sites: 0,
+            truncated: true,
+        };
+
+        let compact = unresolved_namesakes_lines(&populated, false);
+        assert_eq!(
+            compact.len(),
+            1 + MAX_TEXT_NAMESAKE_SITES + 1,
+            "{compact:?}"
+        );
+        assert!(
+            compact[0].contains("unresolved namesakes")
+                && compact[0].contains("at least 18 site(s)"),
+            "{compact:?}"
+        );
+        assert!(compact[1].contains("dyn_obj"), "{compact:?}");
+        assert!(compact[2].contains("receiver withheld"), "{compact:?}");
+        assert!(
+            compact.last().unwrap().contains("8 more site(s) omitted")
+                && compact.last().unwrap().contains("2 name(s) not checked"),
+            "{compact:?}"
+        );
+        assert!(
+            compact.iter().all(|l| !l.chars().any(char::is_control)),
+            "control characters must be escaped: {compact:?}"
+        );
+
+        let verbose = unresolved_namesakes_lines(&populated, true);
+        assert_eq!(verbose.len(), 1 + 15 + 1, "{verbose:?}");
     }
 }

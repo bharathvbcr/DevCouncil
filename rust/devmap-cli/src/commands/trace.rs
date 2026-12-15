@@ -58,7 +58,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 devmap_query::Response<devmap_resolve::ResolvedEdge>,
             >(value)
             {
-                emit_edges(&resp, cli.verbose);
+                emit_edges(&resp, cli.verbose, None)?;
                 return Ok(());
             }
         }
@@ -94,8 +94,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&resp)?)?;
     } else {
-        emit_edges(&resp, cli.verbose);
-        store.warn_incomplete()?;
+        emit_edges(&resp, cli.verbose, Some(&store))?;
     }
     Ok(())
 }
