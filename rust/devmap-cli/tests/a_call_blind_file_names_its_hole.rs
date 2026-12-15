@@ -1,7 +1,10 @@
 //! ft-37dcb404. A build's JSON names every file counted in
 //! `file_progress.extraction.failed`, with the parse outcome. A call site in
-//! HCL, HTML, or CSS — languages that do not extract calls — is an unresolved
-//! ledger row whose reason says so, and `extracts_calls` stays false. Impact
+//! HTML or CSS — languages that do not extract calls — is an unresolved ledger
+//! row whose reason says so, and `extracts_calls` stays false for them and for
+//! CFML, the remaining linked grammar with no call extractor. HCL was one of
+//! these until #192 gave it a call extractor; it is now the control beside
+//! shell: its function calls are real call sites, not call-blind rows. Impact
 //! and dead on a symbol whose caller file failed to parse name that file
 //! instead of answering with an empty caller list.
 //!
@@ -55,8 +58,9 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("kept.py"), "def kept():\n    return 1\n").unwrap();
-    // No linked grammar: a real parse failure, and the text names `kept`.
-    std::fs::write(root.join("caller.ps1"), "kept()\n").unwrap();
+    // No linked grammar (`.vb`; `.ps1` now parses with tree-sitter-powershell):
+    // a real parse failure, and the text names `kept`.
+    std::fs::write(root.join("caller.vb"), "kept()\n").unwrap();
     std::fs::write(
         root.join("main.tf"),
         "resource \"aws_s3_bucket\" \"b\" {\n  bucket = file(\"x\")\n}\n",
@@ -73,6 +77,7 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
     )
     .unwrap();
     // Call-blind files with no call syntax must not grow a call ledger row.
+    std::fs::write(root.join("quiet.cfm"), "<cfset probe = 1>\n").unwrap();
     std::fs::write(
         root.join("quiet.html"),
         "<!DOCTYPE html><html><body><p class=\"probe\">hello</p></body></html>\n",
@@ -99,7 +104,7 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
         .unwrap_or_else(|| panic!("extraction.failed missing: {build}"));
     assert!(
         failed_count >= 1,
-        "fixture must count caller.ps1 in extraction.failed, got {failed_count}: {build}"
+        "fixture must count caller.vb in extraction.failed, got {failed_count}: {build}"
     );
     let named = build.get("parse_failed_files").unwrap_or_else(|| {
         panic!("parse_failed_files absent while extraction.failed is {failed_count}: {build}")
@@ -117,9 +122,9 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
         .find(|row| {
             row["path"]
                 .as_str()
-                .is_some_and(|path| path.ends_with("caller.ps1"))
+                .is_some_and(|path| path.ends_with("caller.vb"))
         })
-        .unwrap_or_else(|| panic!("caller.ps1 is counted but not named: {named:?}"));
+        .unwrap_or_else(|| panic!("caller.vb is counted but not named: {named:?}"));
     assert_eq!(caller["outcome"].as_str(), Some("failed"), "{caller}");
     let reason = caller["reason"].as_str().unwrap_or("");
     assert!(
@@ -134,6 +139,7 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
         "broken.py",
         "quiet.html",
         "quiet.css",
+        "quiet.cfm",
     ] {
         assert!(
             named.iter().all(|row| {
@@ -145,7 +151,7 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
         );
     }
 
-    for language in ["html", "css", "hcl"] {
+    for language in ["html", "css", "cfml"] {
         let row = &build["resolution_rate"]["by_language"][language];
         assert_eq!(
             row["extracts_calls"], false,
@@ -174,15 +180,28 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
         blind("page.html", "kept"),
         "an HTML event-handler call must be a ledger row: {ledger:?}"
     );
+    // #192 gave HCL a call extractor: `file(...)` is a call site the resolver
+    // ranks like any other, so it must not be charged as a call-blind row.
+    assert_eq!(
+        build["resolution_rate"]["by_language"]["hcl"]["extracts_calls"], true,
+        "hcl has a call extractor since #192: {}",
+        build["resolution_rate"]["by_language"]["hcl"]
+    );
     assert!(
-        blind("main.tf", "file"),
-        "an HCL function_call must be a ledger row: {ledger:?}"
+        ledger
+            .iter()
+            .any(|(source, name, _)| source.ends_with("main.tf") && name == "file"),
+        "an HCL function_call is still a recorded call site: {ledger:?}"
+    );
+    assert!(
+        !blind("main.tf", "file"),
+        "an HCL function_call is no longer call-blind: {ledger:?}"
     );
     assert!(
         blind("site.css", "url"),
         "a CSS declaration call must be a ledger row: {ledger:?}"
     );
-    for quiet in ["quiet.html", "quiet.css"] {
+    for quiet in ["quiet.html", "quiet.css", "quiet.cfm"] {
         assert!(
             ledger.iter().all(|(source, _, reason)| {
                 !(source.ends_with(quiet) && reason.contains("extracts no calls"))
@@ -193,7 +212,7 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
     assert!(
         ledger
             .iter()
-            .all(|(source, _, _)| !source.ends_with("caller.ps1")),
+            .all(|(source, _, _)| !source.ends_with("caller.vb")),
         "a file that failed to parse publishes no call row: {ledger:?}"
     );
 
@@ -209,7 +228,7 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
     );
     let impact_walk = impact["walk_incomplete"].as_str().unwrap_or("");
     assert!(
-        impact_walk.contains("caller.ps1"),
+        impact_walk.contains("caller.vb"),
         "impact of kept must name the failed caller file, not an empty caller list: {impact}"
     );
     let items = impact["items"].as_array().cloned().unwrap_or_default();
@@ -217,7 +236,7 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
         items.iter().all(|edge| {
             !edge["source_file"]
                 .as_str()
-                .is_some_and(|path| path.ends_with("caller.ps1"))
+                .is_some_and(|path| path.ends_with("caller.vb"))
         }),
         "a failed parse must not be invented as a Calls edge: {items:?}"
     );
@@ -228,7 +247,7 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
     );
     let dead_walk = dead["walk_incomplete"].as_str().unwrap_or("");
     assert!(
-        dead_walk.contains("caller.ps1"),
+        dead_walk.contains("caller.vb"),
         "dead must name the failed caller file: {dead}"
     );
 
@@ -281,8 +300,8 @@ fn a_clean_build_names_an_empty_failure_list() {
 fn hostile_call_blind_inputs_stay_named_and_bounded() {
     let root = temp_root("hostile");
     std::fs::write(root.join("kept.py"), "def kept():\n    return 1\n").unwrap();
-    std::fs::write(root.join("调用.ps1"), "kept()\n").unwrap();
-    std::fs::write(root.join("odd name.ps1"), "kept()\n").unwrap();
+    std::fs::write(root.join("调用.vb"), "kept()\n").unwrap();
+    std::fs::write(root.join("odd name.vb"), "kept()\n").unwrap();
     std::fs::write(root.join("onlyvar.css"), ".a { color: var(--gap); }\n").unwrap();
     std::fs::write(
         root.join("click.html"),
@@ -337,7 +356,7 @@ fn hostile_call_blind_inputs_stay_named_and_bounded() {
     let named = build["parse_failed_files"]
         .as_array()
         .unwrap_or_else(|| panic!("parse_failed_files absent: {build}"));
-    for required in ["调用.ps1", "odd name.ps1"] {
+    for required in ["调用.vb", "odd name.vb"] {
         let row = named
             .iter()
             .find(|row| {
@@ -428,13 +447,24 @@ fn hostile_call_blind_inputs_stay_named_and_bounded() {
         capped_css_urls, 8_000,
         "the css scan cap is the ledger length"
     );
-    let capped_tf_calls = rows_for("capped.tf")
+    // HCL extracts calls since #192, so the call-blind scan cap no longer
+    // applies to it: all 8,001 sites are below the single-file call ceiling and
+    // must all be kept, none of them charged as call-blind. A silent cut at
+    // 8,000 would publish a prefix as the whole file.
+    let capped_tf_rows = rows_for("capped.tf");
+    assert!(
+        capped_tf_rows
+            .iter()
+            .all(|(_, reason)| !reason.contains("extracts no calls")),
+        "an HCL call site is not call-blind since #192"
+    );
+    let capped_tf_calls = capped_tf_rows
         .iter()
-        .filter(|(name, reason)| name == "file" && reason.contains("extracts no calls"))
+        .filter(|(name, _)| name == "file")
         .count();
     assert_eq!(
-        capped_tf_calls, 8_000,
-        "the hcl scan cap is the ledger length"
+        capped_tf_calls, 8_001,
+        "every HCL call site below the single-file ceiling is kept"
     );
     let gap_reason = |suffix: &str| -> String {
         let mut stmt = conn
@@ -455,10 +485,12 @@ fn hostile_call_blind_inputs_stay_named_and_bounded() {
         css_gap.contains("dropped"),
         "a capped stylesheet says the call list is a prefix: {css_gap}"
     );
+    // Nothing was dropped from the HCL file, so it carries no call-blind gap
+    // and no "dropped" note.
     let tf_gap = gap_reason("capped.tf");
     assert!(
-        tf_gap.contains("call sites dropped"),
-        "a capped HCL file says the call list is a prefix: {tf_gap}"
+        !tf_gap.contains("no call extractor") && !tf_gap.contains("dropped"),
+        "an HCL file whose calls were all kept is not a call-blind prefix: {tf_gap}"
     );
 
     let impact = json(
@@ -472,8 +504,8 @@ fn hostile_call_blind_inputs_stay_named_and_bounded() {
         ],
     );
     let walk = impact["walk_incomplete"].as_str().unwrap_or("");
-    assert!(walk.contains("调用.ps1"), "{impact}");
-    assert!(walk.contains("odd name.ps1"), "{impact}");
+    assert!(walk.contains("调用.vb"), "{impact}");
+    assert!(walk.contains("odd name.vb"), "{impact}");
     let _ = std::fs::remove_dir_all(&root);
 }
 

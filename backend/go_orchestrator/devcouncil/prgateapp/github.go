@@ -23,11 +23,11 @@ import (
 const (
 	// DefaultGitHubAPIBase is the production GitHub REST API origin.
 	DefaultGitHubAPIBase = "https://api.github.com"
-	// CheckRunName is the GitHub Checks API check name posted by this App.
+	// CheckRunName is the GitHub Checks API check name posted by this App for PR Gate.
 	CheckRunName = "devcouncil/pr-gate"
-	// VerifyCheckRunName is the GitHub Checks API check name for Manvi verification.
+	// VerifyCheckRunName is the GitHub Checks API check name posted for Manvi verification.
 	VerifyCheckRunName = "devcouncil/verify"
-	// DedupCheckRunName is the GitHub Checks API check name for cross-PR collision radar.
+	// DedupCheckRunName is the GitHub Checks API check name posted for pre-CI PR dedup/collision checks.
 	DedupCheckRunName = "devcouncil/pr-dedup"
 	// MaxCheckRunAnnotations matches GitHub's per-request Checks API ceiling.
 	MaxCheckRunAnnotations = 50
@@ -35,6 +35,8 @@ const (
 	MaxCheckRunSummaryBytes = 60_000
 	// MaxOpenPullRequestPages bounds open-PR bootstrap pagination per repository.
 	MaxOpenPullRequestPages = 10
+	// MaxGitHubListResponseBytes bounds REST list responses from GitHub.
+	MaxGitHubListResponseBytes = 4 << 20
 )
 
 // CheckRunAnnotation is one GitHub Checks API file annotation.
@@ -81,14 +83,32 @@ type PullRequestSummary struct {
 	UpdatedAt time.Time `json:"updated_at,omitempty"`
 }
 
-// GitHubClient abstracts GitHub App token exchange, Pull Requests API
-// bootstrap/sync, and Checks API publishing so unit tests can inject a mock or
-// `httptest` server.
+// OpenPullRequest is the subset of GitHub's `GET /repos/{owner}/{repo}/pulls`
+// item needed for pre-CI sibling deduplication and collision checks.
+type OpenPullRequest struct {
+	Number int          `json:"number"`
+	Title  string       `json:"title,omitempty"`
+	State  string       `json:"state,omitempty"`
+	Draft  bool         `json:"draft,omitempty"`
+	Base   GitCommitRef `json:"base"`
+	Head   GitCommitRef `json:"head"`
+}
+
+// PullRequestFile is the subset of GitHub's `GET /repos/{owner}/{repo}/pulls/{pull_number}/files`
+// item needed to detect overlapping edited paths before fetching sibling commits.
+type PullRequestFile struct {
+	Filename string `json:"filename"`
+	Status   string `json:"status,omitempty"`
+}
+
+// GitHubClient abstracts GitHub App token exchange, Pull Requests read APIs,
+// and Checks API publishing so unit tests can inject a mock or `httptest` server.
 type GitHubClient interface {
 	CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
 	CreateCheckRun(ctx context.Context, token, owner, repo string, req CheckRunRequest) (*CheckRunResponse, error)
 	UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error)
-	ListOpenPullRequests(ctx context.Context, token, owner, repo string) ([]PullRequestSummary, error)
+	ListOpenPullRequests(ctx context.Context, token, owner, repo, baseBranch string, limit int) ([]OpenPullRequest, error)
+	ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, error)
 	GetPullRequest(ctx context.Context, token, owner, repo string, number int) (*PullRequestSummary, error)
 }
 
@@ -180,7 +200,7 @@ func (c *HTTPGitHubClient) now() time.Time {
 }
 
 // CreateInstallationToken exchanges an RS256 App JWT for a repository-scoped
-// installation access token (`contents: read`, `pull_requests: read`, `checks: write`).
+// installation access token (`contents: read`, `checks: write`, `pull_requests: read`).
 func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error) {
 	if installationID <= 0 {
 		return "", fmt.Errorf("invalid GitHub installation ID: %d", installationID)
@@ -192,8 +212,8 @@ func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installa
 	reqBody := map[string]any{
 		"permissions": map[string]string{
 			"contents":      "read",
-			"pull_requests": "read",
 			"checks":        "write",
+			"pull_requests": "read",
 		},
 	}
 	if strings.TrimSpace(repoName) != "" {
@@ -319,52 +339,67 @@ func (item ghPullRequestAPIItem) toSummary() PullRequestSummary {
 	}
 }
 
-// ListOpenPullRequests fetches currently open pull requests for `owner/repo`
-// (bounded to MaxOpenPullRequestPages pages of 100 items) for index bootstrap.
-func (c *HTTPGitHubClient) ListOpenPullRequests(ctx context.Context, token, owner, repo string) ([]PullRequestSummary, error) {
+// ListOpenPullRequests returns up to `limit` open pull requests for `owner/repo`
+// targeting `baseBranch` (if non-empty), ordered by most recently updated.
+func (c *HTTPGitHubClient) ListOpenPullRequests(ctx context.Context, token, owner, repo, baseBranch string, limit int) ([]OpenPullRequest, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, errors.New("installation token is empty")
 	}
 	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
 		return nil, errors.New("owner and repo are required")
 	}
-	var all []PullRequestSummary
-	for page := 1; page <= MaxOpenPullRequestPages; page++ {
-		endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open&per_page=100&page=%d",
-			c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), page)
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Accept", "application/vnd.github+json")
-		req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-		req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
-
-		resp, err := c.httpClient().Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("list open pull requests: %w", err)
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		resp.Body.Close()
-		if readErr != nil {
-			return nil, fmt.Errorf("read open pull requests response: %w", readErr)
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("github list open pull requests failed (HTTP %d)", resp.StatusCode)
-		}
-		var items []ghPullRequestAPIItem
-		if err := json.Unmarshal(body, &items); err != nil {
-			return nil, fmt.Errorf("decode open pull requests response: %w", err)
-		}
-		for _, item := range items {
-			all = append(all, item.toSummary())
-		}
-		if len(items) < 100 {
-			break
-		}
+	if limit <= 0 {
+		limit = MaxSiblingPRs
 	}
-	return all, nil
+	if limit > 100 {
+		limit = 100
+	}
+	q := url.Values{}
+	q.Set("state", "open")
+	q.Set("sort", "updated")
+	q.Set("direction", "desc")
+	q.Set("per_page", fmt.Sprintf("%d", limit))
+	if base := normalizeBranchRef(baseBranch); base != "" {
+		q.Set("base", base)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls?%s", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), q.Encode())
+	var out []OpenPullRequest
+	if err := c.doGetJSON(ctx, endpoint, token, &out); err != nil {
+		return nil, fmt.Errorf("list open pull requests: %w", err)
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// ListPullRequestFiles returns up to `limit` changed files for `pullNumber` in `owner/repo`.
+func (c *HTTPGitHubClient) ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if pullNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", pullNumber)
+	}
+	if limit <= 0 {
+		limit = MaxPRFilesPerPR
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/files?per_page=%d",
+		c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber, limit)
+	var out []PullRequestFile
+	if err := c.doGetJSON(ctx, endpoint, token, &out); err != nil {
+		return nil, fmt.Errorf("list pull request #%d files: %w", pullNumber, err)
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 // GetPullRequest fetches a single pull request's authoritative state and head
@@ -381,9 +416,18 @@ func (c *HTTPGitHubClient) GetPullRequest(ctx context.Context, token, owner, rep
 	}
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d",
 		c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), number)
+	var item ghPullRequestAPIItem
+	if err := c.doGetJSON(ctx, endpoint, token, &item); err != nil {
+		return nil, fmt.Errorf("get pull request: %w", err)
+	}
+	summary := item.toSummary()
+	return &summary, nil
+}
+
+func (c *HTTPGitHubClient) doGetJSON(ctx context.Context, endpoint, token string, dst any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -392,21 +436,24 @@ func (c *HTTPGitHubClient) GetPullRequest(ctx context.Context, token, owner, rep
 
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("get pull request: %w", err)
+		return err
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxGitHubListResponseBytes))
 	if err != nil {
-		return nil, fmt.Errorf("read pull request response: %w", err)
+		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("github get pull request failed (HTTP %d)", resp.StatusCode)
+		return fmt.Errorf("github API failed (HTTP %d)", resp.StatusCode)
 	}
-	var item ghPullRequestAPIItem
-	if err := json.Unmarshal(body, &item); err != nil {
-		return nil, fmt.Errorf("decode pull request response: %w", err)
+	if err := json.Unmarshal(body, dst); err != nil {
+		return fmt.Errorf("decode github API response: %w", err)
 	}
-	summary := item.toSummary()
-	return &summary, nil
+	return nil
+}
+
+func normalizeBranchRef(ref string) string {
+	trimmed := strings.TrimSpace(ref)
+	return strings.TrimPrefix(trimmed, "refs/heads/")
 }

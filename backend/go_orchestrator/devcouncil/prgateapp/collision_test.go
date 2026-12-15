@@ -51,21 +51,21 @@ func (f *fakeDetailedRunner) RunDetailed(_ context.Context, req RunRequest) (Run
 type fakeVerifyRunner struct {
 	mu      sync.Mutex
 	calls   []RunRequest
-	reports map[string]VerifyReport
+	reports map[string]ManviVerifyReport
 	err     error
 }
 
-func (f *fakeVerifyRunner) Verify(_ context.Context, req RunRequest) (VerifyReport, error) {
+func (f *fakeVerifyRunner) Verify(_ context.Context, req RunRequest) (ManviVerifyReport, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, req)
 	if f.err != nil {
-		return VerifyReport{}, f.err
+		return ManviVerifyReport{}, f.err
 	}
 	if r, ok := f.reports[req.HeadSHA]; ok {
 		return r, nil
 	}
-	return VerifyReport{Passed: true, Summary: "Manvi verification passed."}, nil
+	return ManviVerifyReport{Passed: true, Summary: "Manvi verification passed."}, nil
 }
 
 func makeNumberedPRPayload(t *testing.T, action string, prNum int, baseRef, headSHA string, repoID, installID int64) []byte {
@@ -183,8 +183,8 @@ func TestHTTPGitHubClientRequestsPullRequestsReadAndListsPRs(t *testing.T) {
 	if gotPerms["pull_requests"] != "read" || gotPerms["contents"] != "read" || gotPerms["checks"] != "write" {
 		t.Fatalf("expected pull_requests:read + contents:read + checks:write, got %+v", gotPerms)
 	}
-	list, err := client.ListOpenPullRequests(context.Background(), tok, "acme", "widget")
-	if err != nil || len(list) != 1 || list[0].Number != 11 || list[0].BaseRef != "main" {
+	list, err := client.ListOpenPullRequests(context.Background(), tok, "acme", "widget", "", 100)
+	if err != nil || len(list) != 1 || list[0].Number != 11 || list[0].Base.Ref != "main" {
 		t.Fatalf("ListOpenPullRequests: err=%v list=%+v", err, list)
 	}
 	one, err := client.GetPullRequest(context.Background(), tok, "acme", "widget", 11)
@@ -342,7 +342,7 @@ func TestMergeGroupPostsAllThreeCheckRunsAndFailsClosed(t *testing.T) {
 	rep := passingReport()
 	rep.HeadSHA = mgHead
 	runner := &fakeDetailedRunner{outcomes: map[string]RunOutcome{mgHead: {Report: rep}}}
-	verifyRunner := &fakeVerifyRunner{reports: map[string]VerifyReport{mgHead: {Passed: true, Summary: "All checks verified."}}}
+	verifyRunner := &fakeVerifyRunner{reports: map[string]ManviVerifyReport{mgHead: {Passed: true, Summary: "All checks verified."}}}
 
 	srv := NewServer(ServerConfig{
 		WebhookSecret:  testSecret,

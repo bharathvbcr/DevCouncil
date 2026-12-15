@@ -784,6 +784,10 @@ enum DeadVerdict {
     Live,
     ExportedUnreferenced,
     Exempt,
+    /// Every caller is itself dead: reported since iterative dead peeling
+    /// (#300), and capped below the confident tier, which the confident-row
+    /// check above already enforces for anything not labelled truly dead.
+    TransitivelyDead,
 }
 
 fn load_dead(dir: &Path) -> Option<BTreeMap<String, DeadVerdict>> {
@@ -799,6 +803,7 @@ fn load_dead(dir: &Path) -> Option<BTreeMap<String, DeadVerdict>> {
             Some("live") => DeadVerdict::Live,
             Some("exported_unreferenced") => DeadVerdict::ExportedUnreferenced,
             Some("exempt") => DeadVerdict::Exempt,
+            Some("transitively_dead") => DeadVerdict::TransitivelyDead,
             other => panic!("{}: unknown dead verdict {other:?}", dir.display()),
         };
         let id = cols
@@ -866,6 +871,13 @@ fn check_dead(
             DeadVerdict::Exempt => {
                 if reported.contains_key(id) {
                     violations.push(format!("{fixture}: exempt {id} must never be a candidate"));
+                }
+            }
+            DeadVerdict::TransitivelyDead => {
+                if !reported.contains_key(id) {
+                    violations.push(format!(
+                        "{fixture}: transitively dead {id} is not reported — every caller of it is dead"
+                    ));
                 }
             }
             DeadVerdict::ExportedUnreferenced => {}

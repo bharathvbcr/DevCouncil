@@ -38,15 +38,39 @@ type fakeGitHub struct {
 	tokenToReturn string
 	tokenErr      error
 	checkErr      error
-	openPRs       []PullRequestSummary
+	openPRs       []OpenPullRequest
+	openPRsErr    error
+	prFiles       map[int][]PullRequestFile
+	prFilesErr    error
 	prByNumber    map[int]PullRequestSummary
 }
 
-func (f *fakeGitHub) ListOpenPullRequests(_ context.Context, _, _, _ string) ([]PullRequestSummary, error) {
+func (f *fakeGitHub) ListOpenPullRequests(_ context.Context, _, _, _, _ string, limit int) ([]OpenPullRequest, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := make([]PullRequestSummary, len(f.openPRs))
+	if f.openPRsErr != nil {
+		return nil, f.openPRsErr
+	}
+	out := make([]OpenPullRequest, len(f.openPRs))
 	copy(out, f.openPRs)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (f *fakeGitHub) ListPullRequestFiles(_ context.Context, _, _, _ string, pullNumber int, limit int) ([]PullRequestFile, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.prFilesErr != nil {
+		return nil, f.prFilesErr
+	}
+	files := f.prFiles[pullNumber]
+	out := make([]PullRequestFile, len(files))
+	copy(out, files)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
 	return out, nil
 }
 
@@ -100,6 +124,23 @@ func (f *fakeGitHub) finalCheckRuns() []CheckRunRequest {
 	defer f.mu.Unlock()
 	out := make([]CheckRunRequest, len(f.updateCalls))
 	copy(out, f.updateCalls)
+	return out
+}
+
+func (f *fakeGitHub) allCompletedCheckRuns() map[string]CheckRunRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]CheckRunRequest)
+	for _, c := range f.createCalls {
+		if c.Status == "completed" {
+			out[c.Name] = c
+		}
+	}
+	for _, u := range f.updateCalls {
+		if u.Status == "completed" {
+			out[u.Name] = u
+		}
+	}
 	return out
 }
 
@@ -304,8 +345,8 @@ func TestWebhookAsync202AcceptedAndDuplicateDeliveryReplayIgnored(t *testing.T) 
 		t.Fatalf("expected X-DevCouncil-Duplicate: true on replay, got %q", rec2.Header().Get("X-DevCouncil-Duplicate"))
 	}
 	waitIdle(t, srv)
-	if len(runner.calls) != 1 || len(gh.createCalls) != 1 || len(gh.finalCheckRuns()) != 1 {
-		t.Fatalf("expected 1 runner, 1 initial in_progress check, 1 final update; got runner=%d create=%d update=%d",
+	if len(runner.calls) != 1 || len(gh.createCalls) != 3 || len(gh.finalCheckRuns()) != 1 {
+		t.Fatalf("expected 1 runner, 3 creates (in_progress pr-gate + completed verify + completed pr-dedup), 1 final update; got runner=%d create=%d update=%d",
 			len(runner.calls), len(gh.createCalls), len(gh.finalCheckRuns()))
 	}
 	if gh.createCalls[0].Status != "in_progress" {
@@ -313,6 +354,16 @@ func TestWebhookAsync202AcceptedAndDuplicateDeliveryReplayIgnored(t *testing.T) 
 	}
 	if gh.finalCheckRuns()[0].Conclusion != "success" {
 		t.Fatalf("expected final conclusion success, got %q", gh.finalCheckRuns()[0].Conclusion)
+	}
+	completed := gh.allCompletedCheckRuns()
+	for _, wantName := range []string{CheckRunName, VerifyCheckRunName, DedupCheckRunName} {
+		cr, ok := completed[wantName]
+		if !ok {
+			t.Fatalf("expected completed check run %q, got keys %+v", wantName, completed)
+		}
+		if cr.Conclusion != "success" {
+			t.Fatalf("expected %q conclusion success, got %q", wantName, cr.Conclusion)
+		}
 	}
 }
 
