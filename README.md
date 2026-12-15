@@ -130,7 +130,7 @@ its own:
 | `devmap` | Code graph: callers, impact, affected tests, dead code, MCP server | Prebuilt (above) |
 | `devcouncil` (`dev`) | Go host: task MCP server, task leases, agent integration, specs and DAG workflows, `verify` orchestration, unified `search` | From source |
 | `dcstore` | SQLite task and workbench store: tasks, leases, evidence records, gaps | From source |
-| `dcverify` | Deterministic checks on an agent's diff: planned scope, stubs, test rigor, changed-line coverage | From source |
+| `dcverify` | Deterministic checks on an agent's diff: planned scope, stubs, test rigor, changed-line coverage ([120-PR A/B report](benchmarks/results/prgate/REPORT.md): 100% precision, 44% defect recall, 1.67% fail-closed degraded rate after bounded same-width parse repair, 4.34 ms median; subtle logic bugs remain outside static checks) | From source |
 | `dcgrep` | Ignore-aware text search with optional trigram index and BM25 ranking | From source |
 | `dcredact` | Credential redaction over a JSON-on-stdio contract, failing closed | From source |
 
@@ -145,7 +145,7 @@ collision radar.
 
 ## Philosophy
 
-DevCouncil is built around deterministic truth and modular engines before the edit: query impact first, keep uncertainty explicit (`truncated`, `walk_incomplete`, per-row `confidence`), never launder a degraded or overridden check into a clean pass, and keep every component usable on its own without a cloud key, turn loop, or GUI. Every local DevCouncil engine (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, `devcouncil pr-gate`, local `devmap federate`) and public OSS PR Gate is free and open source (`MIT OR Apache-2.0`) with zero sign-in (`Waylode Primary`); optional hosted infrastructure (`Waylode Labs` over `gitpulse-relay`) covers only private-repo hosted PR gates, remote R2 `devmap cache` storage, and cross-repo org federation. Read [DevCouncil's engineering philosophy](docs/PHILOSOPHY.md) and the cross-repo [stack boundaries](specs/003-stack-boundaries-and-non-overlap/spec.md).
+DevCouncil is built around deterministic truth and modular engines before the edit: query impact first, keep uncertainty explicit (`truncated`, `walk_incomplete`, per-row `confidence`), never launder a degraded or overridden check into a clean pass, and keep every component usable on its own without a cloud key, turn loop, or GUI. Every local DevCouncil engine (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, `devcouncil pr-gate`, local `devmap federate`) and public OSS PR Gate is free and open source (`MIT OR Apache-2.0`) with zero sign-in (`Waylode Primary`); optional hosted infrastructure (`Waylode Labs` over `gitpulse-relay`) covers only private-repo hosted PR gates, remote R2 `devmap cache` storage, and cross-repo org federation. PR Gate quality is measured and regression-gated in CI across 120 labeled pull requests in 3 repositories ([PR Gate A/B report](benchmarks/results/prgate/REPORT.md): `stub_ast_fallback` reduced from 20 to 2, degraded rate `15.00% -> 1.67%`, 0% false blocks, 44.00% deterministic defect recall). Read [DevCouncil's engineering philosophy](docs/PHILOSOPHY.md) and the cross-repo [stack boundaries](specs/003-stack-boundaries-and-non-overlap/spec.md).
 
 ## Documentation
 

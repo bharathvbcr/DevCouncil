@@ -48,6 +48,7 @@ pub(crate) mod flag {
     pub(crate) const CLOSURE_PARAMETERS: u32 = 1 << 21;
     pub(crate) const PAIR: u32 = 1 << 22;
     pub(crate) const BINDING_WRAPPER: u32 = 1 << 23;
+    pub(crate) const PROTO_DECL_NAME: u32 = 1 << 24;
 
     pub(crate) const NAME_REF_ANY: u32 = NAME_REF_TYPE | NAME_REF_NAME;
     pub(crate) const WALK_INTERESTING: u32 = EXTRACT_NODE | NAME_REF_ANY | HERITAGE;
@@ -228,6 +229,12 @@ impl KindTable {
             }
             if kind == "constructor_signature" {
                 f |= flag::CONSTRUCTOR_SIGNATURE;
+            }
+            if matches!(
+                kind,
+                "message_name" | "enum_name" | "service_name" | "rpc_name"
+            ) {
+                f |= flag::PROTO_DECL_NAME;
             }
             if matches!(
                 kind,

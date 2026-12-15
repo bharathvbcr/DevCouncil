@@ -915,6 +915,9 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
     if (direct_parent_flags & flag::INVOCATION) != 0 {
         return false;
     }
+    if (direct_parent_flags & flag::PROTO_DECL_NAME) != 0 {
+        return true;
+    }
     if table.is_c_family {
         if c_declarator_declaration(node).is_some() || is_objc_declaring_identifier(node) {
             return true;
