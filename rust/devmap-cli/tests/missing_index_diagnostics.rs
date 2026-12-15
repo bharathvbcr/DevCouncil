@@ -166,6 +166,25 @@ fn status_doctor_and_auto_rebuild_handle_dropped_declared_index() {
         "store_index_warning must name the index and advise `devmap build`: {doctor}"
     );
     assert!(
+        doctor["search_index_warning"].is_null(),
+        "missing declared B-tree index must not populate search_index_warning: {doctor}"
+    );
+    assert!(
+        doctor["search_index_damaged"].is_null(),
+        "missing declared B-tree index must not set search_index_damaged: {doctor}"
+    );
+    let diagnostics = doctor["diagnostics"]
+        .as_array()
+        .expect("doctor must emit canonical diagnostics array");
+    assert!(
+        diagnostics.iter().any(|d| d["code"] == "store_index"),
+        "diagnostics must include store_index entry: {doctor}"
+    );
+    assert!(
+        !diagnostics.iter().any(|d| d["code"] == "search_index"),
+        "diagnostics must not include search_index for missing declared index: {doctor}"
+    );
+    assert!(
         doctor["edge_confidence_mismatches"].is_null(),
         "edge_confidence_mismatches stays null when the store could not open: {doctor}"
     );

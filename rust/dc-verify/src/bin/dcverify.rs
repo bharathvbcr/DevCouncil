@@ -16,7 +16,7 @@ use dc_proc::cli::{collect_args, version_object, wants_version};
 use dc_verify::bounded::{MAX_CHECK_BYTES, decode_lossy, read_bounded};
 use dc_verify::rigor::{
     Finding, Severity, Strength, detect_lean_tcb_report_with_root, detect_runner_hijack_with,
-    detect_stubs_report, intersect_coverage, scan_secrets,
+    detect_stubs_report, intersect_coverage_strict, scan_secrets,
 };
 use dc_verify::wire_gen::{
     BinaryScanDegradedEntry, COMPONENT_ID, CheckResponse, ErrorResponse, HealthResponse, IDENTITY,
@@ -93,7 +93,7 @@ fn main() -> ExitCode {
     }
 }
 
-const KNOWN_FLAGS: &[&str] = &["planned", "coverage", "root"];
+const KNOWN_FLAGS: &[&str] = &["planned", "coverage", "root", "strict-coverage"];
 
 fn serve_rpc() -> ExitCode {
     let info = dc_proc::stdio_rpc::ServerInfo {
@@ -160,11 +160,18 @@ fn health_json() -> Result<String, String> {
     .map_err(|e| format!("serializing health response: {e}"))
 }
 
-type ParsedCheckFlags<'a> = (Vec<String>, Option<String>, Option<String>, Vec<&'a str>);
+struct ParsedCheckFlags<'a> {
+    planned: Vec<String>,
+    coverage_path: Option<String>,
+    strict_coverage: bool,
+    root: Option<String>,
+    positional: Vec<&'a str>,
+}
 
 fn parse_check_flags(args: &[String]) -> Result<ParsedCheckFlags<'_>, String> {
     let mut planned: Vec<String> = Vec::new();
     let mut coverage_path: Option<String> = None;
+    let mut strict_coverage = false;
     let mut root: Option<String> = None;
     let mut positional: Vec<&str> = Vec::new();
 
@@ -177,6 +184,11 @@ fn parse_check_flags(args: &[String]) -> Result<ParsedCheckFlags<'_>, String> {
                     "unknown flag --{name} (known: {})",
                     KNOWN_FLAGS.join(", ")
                 ));
+            }
+            if name == "strict-coverage" {
+                strict_coverage = true;
+                i += 1;
+                continue;
             }
             let value = args
                 .get(i + 1)
@@ -204,19 +216,26 @@ fn parse_check_flags(args: &[String]) -> Result<ParsedCheckFlags<'_>, String> {
             i += 1;
         }
     }
-    Ok((planned, coverage_path, root, positional))
+    Ok(ParsedCheckFlags {
+        planned,
+        coverage_path,
+        strict_coverage,
+        root,
+        positional,
+    })
 }
 
 fn run_check_args(args: &[String], raw: &[u8]) -> Result<String, String> {
-    let (planned, coverage_path, root, positional) = parse_check_flags(args)?;
-    if let Some(unexpected) = positional.first() {
+    let parsed = parse_check_flags(args)?;
+    if let Some(unexpected) = parsed.positional.first() {
         return Err(format!("unexpected positional argument {unexpected:?}"));
     }
     check_bytes(
         raw,
-        &planned,
-        coverage_path.as_deref(),
-        root.as_deref().map(std::path::Path::new),
+        &parsed.planned,
+        parsed.coverage_path.as_deref(),
+        parsed.strict_coverage,
+        parsed.root.as_deref().map(std::path::Path::new),
     )
 }
 
@@ -233,14 +252,15 @@ fn run(args: &[String]) -> Result<String, String> {
     if args.first().is_some_and(|arg| arg == "evidence-check") {
         return evidence_cli::run(&args[1..]);
     }
-    let (planned, coverage_path, root, positional) = parse_check_flags(args)?;
+    let parsed = parse_check_flags(args)?;
 
-    match positional.first().copied() {
+    match parsed.positional.first().copied() {
         Some("health") => health_json(),
         Some("check") | None => check(
-            &planned,
-            coverage_path.as_deref(),
-            root.as_deref().map(std::path::Path::new),
+            &parsed.planned,
+            parsed.coverage_path.as_deref(),
+            parsed.strict_coverage,
+            parsed.root.as_deref().map(std::path::Path::new),
         ),
         Some(other) => Err(format!(
             "unknown command {other:?} (check, health, evidence-check, serve-rpc, --version, -V, -v, version)"
@@ -251,16 +271,18 @@ fn run(args: &[String]) -> Result<String, String> {
 fn check(
     planned: &[String],
     coverage_path: Option<&str>,
+    strict_coverage: bool,
     root: Option<&std::path::Path>,
 ) -> Result<String, String> {
     let raw = read_bounded(std::io::stdin(), "the diff")?;
-    check_bytes(&raw, planned, coverage_path, root)
+    check_bytes(&raw, planned, coverage_path, strict_coverage, root)
 }
 
 fn check_bytes(
     raw: &[u8],
     planned: &[String],
     coverage_path: Option<&str>,
+    strict_coverage: bool,
     root: Option<&std::path::Path>,
 ) -> Result<String, String> {
     let diff = decode_lossy(raw);
@@ -345,16 +367,21 @@ fn check_bytes(
     // longer matches lands in coverage_unmeasured. Past the cap is an error,
     // and that error is named before the file is parsed — a parse error would
     // quote the body.
-    let measurements = match coverage_path {
-        None => Vec::new(),
+    let parsed_coverage = match coverage_path {
+        None => dc_verify::coverage::ParsedCoverage::default(),
         Some(path) => {
             let raw = read_capped_file(path)?;
             let text = decode_lossy(&raw);
-            dc_verify::coverage::parse_with_root(&text, root)
+            dc_verify::coverage::parse_with_root_report(&text, root)
                 .map_err(|e| format!("parsing the coverage file {path}: {e}"))?
         }
     };
-    let coverage = intersect_coverage(&files, &measurements);
+    let mut coverage = intersect_coverage_strict(
+        &files,
+        &parsed_coverage.files,
+        strict_coverage && coverage_path.is_some(),
+    );
+    coverage.warnings = parsed_coverage.warnings;
     // Unconditional, and never skipped: the measurement needs nothing but the
     // diff every other gate already read, so there is no state in which it
     // could not run and therefore no `substance_skipped_reason` to invent.
@@ -381,6 +408,7 @@ fn check_bytes(
         // ask about used to leave the reply with no trace, which reads exactly
         // like a file that was measured and clean.
         coverage_skipped_by_type: coverage.skipped_by_type,
+        coverage_warnings: coverage.warnings,
         substance: to_wire_substance(&substance),
         // Files the tree could not analyse, which took the weaker substring
         // checks.
@@ -482,6 +510,13 @@ fn scan_binary_paths(
         }
         match read_binary_post_image(root, spelled) {
             Ok(text) => {
+                if dc_verify::rigor::is_code_or_pth(spelled) {
+                    binary_degraded.push(BinaryScanDegradedEntry {
+                        path: spelled.clone(),
+                        reason: "binary-marked code or .pth file requires manual review"
+                            .to_string(),
+                    });
+                }
                 scan_binary_text(
                     root,
                     spelled,
@@ -499,7 +534,7 @@ fn scan_binary_paths(
     }
 }
 
-/// Secret-scans, and for a source file stub-scans, the bytes of one binary-marked path.
+/// Secret-scans, and for a source or `.pth` file stub- and hijack-scans, the bytes of one binary-marked path.
 fn scan_binary_text(
     root: Option<&Path>,
     path: &str,
@@ -508,11 +543,12 @@ fn scan_binary_text(
     degraded: &mut Vec<String>,
     lean_checked_files: &mut usize,
 ) {
+    let secret_options = dc_verify::rigor::secret_scan_options_for_path(path);
     let mut line_no = 0u32;
     for line in text.split_inclusive('\n') {
         line_no = line_no.saturating_add(1);
         let line = line.trim_end_matches(['\n', '\r']);
-        if let Some(secret) = dc_redact::find_secret(line) {
+        if let Some(secret) = dc_redact::find_secret_with_options(line, secret_options) {
             findings.push(Finding {
                 gate: "secret_scan",
                 severity: Severity::Blocking,
@@ -529,7 +565,7 @@ fn scan_binary_text(
         }
     }
     let is_lean = path.ends_with(".lean");
-    if dc_verify::stub_ast::Lang::for_path(path).is_none() && !is_lean {
+    if !dc_verify::rigor::is_code_or_pth(path) && !is_lean {
         return;
     }
     if text.len() > dc_verify::stub_ast::MAX_SOURCE_BYTES {

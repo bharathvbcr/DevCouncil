@@ -694,9 +694,6 @@ func EvaluateRedirectsOpsInRoot(command, root, taskID string, scopeBound bool, e
 	if unjudgeableRefusal.Refused {
 		return unjudgeableRefusal, nil
 	}
-	if opaque {
-		return opaqueRefusal, nil
-	}
 	// A sibling's files are another session's, never the caller's scope, so this
 	// does not depend on scopeBound. Policy records why it could not name them
 	// (git apply reads its targets from the patch); without this refusal that
@@ -730,6 +727,9 @@ func EvaluateRedirectsOpsInRoot(command, root, taskID string, scopeBound bool, e
 			},
 			Refused: true,
 		}, nil
+	}
+	if opaque {
+		return opaqueRefusal, nil
 	}
 	return RedirectRefusal{}, nil
 }

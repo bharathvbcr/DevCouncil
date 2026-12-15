@@ -27,7 +27,8 @@ cited DevCouncil path to a file that exists.
 | Task + lease store | **DevCouncil** — `rust/dc-store/src/schema.rs` owns the DDL; Manvi builds it through a symlink | `lease.schema.md` |
 | Code graph | **DevCouncil** — `rust/devmap-store/src/schema.rs` | *(crate API; the store's compatibility rule is `MIN_READER_SCHEMA_VERSION` there)* |
 | DevMap MCP tools | **DevCouncil** — `rust/devmap-serve/src/mcp.rs`, `rust/devmap-serve/src/protocol.rs` | `devmap.mcp.schema.json` |
-| Verification gates | **DevCouncil** — `rust/dc-verify/src/lib.rs`; Manvi runs it | `protocols/dcverify/stdio.v1.json`, `protocols/stdio-rpc/v1.schema.json` (`dc-stdio-rpc/1` via `dcverify serve-rpc`, plus one-shot CLI) |
+| Code search (`dcgrep`) | **DevCouncil** — `rust/dc-grep/src/schema.rs` | `dcgrep.schema.json` |
+| Verification gates | **DevCouncil** — `rust/dc-verify/src/lib.rs`; Manvi runs it | `protocols/dcverify/stdio.v2.json`, `protocols/stdio-rpc/v1.schema.json` (`dc-stdio-rpc/1` via `dcverify serve-rpc`, plus one-shot CLI) |
 | Stdio RPC transport | **DevCouncil** — `rust/dc-proc/src/stdio_rpc.rs`, `backend/go_orchestrator/dc/stdiorpc/client.go`; **GitPulse** — `GitPulse/src-tauri/src/stdio_rpc.rs` | `protocols/stdio-rpc/v1.schema.json` (`devmap`, `dcstore`, `dcverify`, `dcgrep` `serve-rpc`) |
 
 Owning an artifact means: the owner's source is authoritative, the owner's
@@ -95,6 +96,7 @@ contracts/
   verdict.cases.json               generated parity fixture, 65 cases
   event.schema.json                the ledger event
   lease.schema.md                  state.sqlite tables, as implemented
+  dcgrep.schema.json               dcgrep JSON-on-stdio wire protocol
   devmap.mcp.schema.json           DevMap MCP tool schemas and status fields
   CHECKSUMS                        sha256 of each contract file
   tools/

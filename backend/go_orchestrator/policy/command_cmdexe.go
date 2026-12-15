@@ -47,8 +47,10 @@ import (
 // .bat script splits its parameters), control and non-ASCII characters, a
 // command word cmd.exe reads as one of its built-ins or splits differently
 // (cd.., echo., type, set, start, …), a word in another case or with an
-// extension (the gate knows cp, not cp.exe), Windows writers the gate has no
-// model of (sort, expand, replace), and cmd itself inside the string.
+// extension (the gate knows cp, not cp.exe), any program outside the gate's
+// modelled allowlist (including Windows writers such as sort, expand, replace,
+// xcopy, robocopy, certutil, makecab, and unmodelled custom tools), and cmd
+// itself inside the string.
 //
 // cmd.exe looks in its working directory for a program before PATH, so the
 // model also refuses a string that writes a file cmd.exe could run
@@ -881,8 +883,12 @@ func cmdCommandWordUnmodelled(segment string) (RuleID, string) {
 	case cmdNameCollisions[name]:
 		return unmodelled("`%s` is a Windows program that writes files the gate's program of that name does not; "+
 			"run the step without cmd /C", name)
+	case name == "git" || pathWritingCommands[name] || readsOnlyCommands[name] || inertCommands[name]:
+		return "", ""
+	default:
+		return unmodelled("`%s` is not a modelled program for cmd /C, so the gate cannot verify what files it "+
+			"writes; run `%s` directly without cmd /C", name, name)
 	}
-	return "", ""
 }
 
 // cmdWordShape reports whether a command word is a bare lower-case program
