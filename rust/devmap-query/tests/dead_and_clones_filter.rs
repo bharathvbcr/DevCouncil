@@ -64,10 +64,13 @@ fn dead_symbols_filtered_scopes_rows_clusters_and_echoes_scope() {
     let filter = DeadQueryFilter {
         paths: vec!["frontend".to_string()],
         languages: vec!["rust".to_string()],
+        kinds: Vec::new(),
         min_confidence: 0.5,
         diff: None,
     };
-    let filtered = engine.dead_symbols_filtered(10_000, Some(&filter)).unwrap();
+    let filtered = engine
+        .dead_symbols_with_filter(10_000, Some(&filter))
+        .unwrap();
     assert!(
         filtered
             .items
@@ -94,6 +97,7 @@ fn dead_symbols_filtered_scopes_rows_clusters_and_echoes_scope() {
     let diff_filter = DeadQueryFilter {
         paths: Vec::new(),
         languages: Vec::new(),
+        kinds: Vec::new(),
         min_confidence: 0.0,
         diff: Some(DiffScope {
             since: "HEAD~1".to_string(),
@@ -102,7 +106,7 @@ fn dead_symbols_filtered_scopes_rows_clusters_and_echoes_scope() {
         }),
     };
     let diff_res = engine
-        .dead_symbols_filtered(10_000, Some(&diff_filter))
+        .dead_symbols_with_filter(10_000, Some(&diff_filter))
         .unwrap();
     assert!(
         diff_res
@@ -128,7 +132,9 @@ fn dead_symbols_filtered_refuses_invalid_min_confidence() {
             ..Default::default()
         };
         assert!(
-            engine.dead_symbols_filtered(10_000, Some(&filter)).is_err(),
+            engine
+                .dead_symbols_with_filter(10_000, Some(&filter))
+                .is_err(),
             "expected min_confidence={bad} to be refused"
         );
     }

@@ -8,16 +8,17 @@ use super::{
     FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
+use devmap_analyze::bloat::SymbolSizeRecord;
 use devmap_analyze::clones::CloneCandidate;
 use devmap_analyze::model::{
     AnalysisDisclosure, DeadEvidence, DeadSymbolReport, ExcludedPopulation,
 };
-use devmap_analyze::DeadClusterScan;
-use devmap_extract::model::{Extraction, SymbolKind};
+use devmap_analyze::{DeadClusterScan, UnwiredScan};
+use devmap_extract::model::{confidence_millis, Extraction, SymbolKind};
 use rusqlite::types::ToSql;
 use rusqlite::OptionalExtension;
 use rusqlite::{params, params_from_iter, Connection, Result};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 impl Store {
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
@@ -2092,105 +2093,140 @@ impl Store {
             .map_err(|error| refusal(format!("stored dead-cluster scan is invalid: {error}")))
     }
 
+    /// The unwired-file scan one generation's analysis recorded.
+    ///
+    /// `None` means no analysis row or a generation written before `unwired`
+    /// existed — never an empty scan. Read with its own `json_extract` so
+    /// unrelated query paths never pay to parse it.
+    fn unwired_in(snapshot: &Connection, generation: u32) -> Result<Option<UnwiredScan>> {
+        let raw: Option<String> = snapshot
+            .query_row(
+                "SELECT json_extract(analysis_json, '$.unwired')
+                 FROM generations WHERE id = ?1",
+                params![generation],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        serde_json::from_str::<UnwiredScan>(&raw)
+            .map(Some)
+            .map_err(|error| refusal(format!("stored unwired scan is invalid: {error}")))
+    }
+
     /// The dead-symbol rows and the analysis that qualifies them, against one
     /// generation. See [`DeadPage`].
     pub fn dead_page(&self, limit: usize) -> Result<Option<DeadPage>> {
-        self.dead_page_filtered(limit, &DeadFilter::default())
+        self.dead_page_filtered(limit, None)
     }
 
-    /// The dead-symbol rows and the analysis that qualifies them, with path,
-    /// language, confidence, and changed-file predicates pushed into SQLite
-    /// before `LIMIT`.
+    /// [`Self::dead_page`] narrowed in SQL by optional `paths`, `languages`,
+    /// `kinds`, `min_confidence`, and `changed_files` filters. `paths`,
+    /// `languages`, and `changed_files` also filter
+    /// `dead_clusters.unreachable_files` and `unwired.paths` against the same
+    /// snapshot.
     pub fn dead_page_filtered(
         &self,
         limit: usize,
-        filter: &DeadFilter,
+        filter: Option<&DeadFilter>,
     ) -> Result<Option<DeadPage>> {
-        let min_confidence = checked_min_confidence(filter.min_confidence)?;
+        if let Some(f) = filter {
+            checked_min_confidence(f.min_confidence)?;
+        }
+        let active_filter = filter.filter(|f| !f.is_empty());
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
         let analysis = Self::analysis_disclosure_in(&snapshot, generation)?;
-        let dead_clusters = Self::dead_clusters_in(&snapshot, generation)?;
-        if filter.changed_files.as_ref().is_some_and(Vec::is_empty) {
-            return Ok(Some(DeadPage {
-                generation,
-                analysis,
-                dead_clusters,
-                rows: Vec::new(),
-                total_non_exempt: 0,
-                excluded: ExcludedPopulation::default(),
-            }));
+        let mut dead_clusters = Self::dead_clusters_in(&snapshot, generation)?;
+        let mut unwired = Self::unwired_in(&snapshot, generation)?;
+        if let Some(f) = active_filter {
+            if f.changed_files.as_ref().is_some_and(Vec::is_empty) {
+                if let Some(ref mut scan) = dead_clusters {
+                    scan.unreachable_files.clear();
+                }
+                if let Some(ref mut scan) = unwired {
+                    scan.paths.clear();
+                }
+                return Ok(Some(DeadPage {
+                    generation,
+                    analysis,
+                    dead_clusters,
+                    unwired,
+                    rows: Vec::new(),
+                    total_non_exempt: 0,
+                    excluded: ExcludedPopulation::default(),
+                }));
+            }
+            if !f.paths.is_empty() || !f.languages.is_empty() || f.changed_files.is_some() {
+                let lang_paths = if f.languages.is_empty() {
+                    None
+                } else {
+                    Some(Self::file_paths_in_languages(
+                        &snapshot,
+                        generation,
+                        &f.languages,
+                    )?)
+                };
+                let changed_set: Option<HashSet<&str>> = f
+                    .changed_files
+                    .as_ref()
+                    .map(|files| files.iter().map(String::as_str).collect());
+                let matches_file = |path: &str| {
+                    let path_ok = f.paths.is_empty()
+                        || f.paths.iter().any(|prefix| path_under_prefix(path, prefix));
+                    let lang_ok = lang_paths
+                        .as_ref()
+                        .is_none_or(|admitted| admitted.contains(path));
+                    let diff_ok = changed_set
+                        .as_ref()
+                        .is_none_or(|changed| changed.contains(path));
+                    path_ok && lang_ok && diff_ok
+                };
+                if let Some(ref mut scan) = dead_clusters {
+                    scan.unreachable_files.retain(|p| matches_file(p));
+                }
+                if let Some(ref mut scan) = unwired {
+                    scan.paths.retain(|p| matches_file(p));
+                }
+            }
         }
-        let mut normalized_filter = filter.clone();
-        normalized_filter.min_confidence = min_confidence;
         Ok(Some(DeadPage {
             generation,
             analysis,
             dead_clusters,
-            rows: Self::dead_symbols_page_in(&snapshot, generation, limit, &normalized_filter)?,
-            total_non_exempt: Self::count_dead_non_exempt_in(
-                &snapshot,
-                generation,
-                &normalized_filter,
-            )?,
-            excluded: Self::dead_excluded_in(&snapshot, generation, &normalized_filter)?,
+            unwired,
+            rows: Self::dead_symbols_page_in(&snapshot, generation, limit, active_filter)?,
+            total_non_exempt: Self::count_dead_non_exempt_in(&snapshot, generation, active_filter)?,
+            excluded: Self::dead_excluded_in(&snapshot, generation, active_filter)?,
         }))
     }
 
-    /// Append path, language, changed-file, and optional confidence predicates
-    /// for `generation_dead_symbols d`.
-    fn append_dead_predicates(
-        sql: &mut String,
-        params: &mut Vec<Box<dyn ToSql>>,
-        filter: &DeadFilter,
-        include_min_confidence: bool,
-    ) {
-        if !filter.paths.is_empty() {
-            sql.push_str(" AND (");
-            for (index, path) in filter.paths.iter().enumerate() {
-                if index > 0 {
-                    sql.push_str(" OR ");
-                }
-                sql.push_str(
-                    "(d.file_path = ? OR substr(d.file_path, 1, length(?) + 1) = (? || '/'))",
-                );
-                params.push(Box::new(path.clone()));
-                params.push(Box::new(path.clone()));
-                params.push(Box::new(path.clone()));
-            }
-            sql.push(')');
+    fn file_paths_in_languages(
+        snapshot: &Connection,
+        gen: u32,
+        languages: &[String],
+    ) -> Result<HashSet<String>> {
+        let mut sql = String::from(
+            "SELECT p.path
+             FROM generation_files f
+             JOIN paths p ON p.id = f.file_id
+             WHERE f.generation_id = ?",
+        );
+        let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(i64::from(gen))];
+        append_languages(&mut sql, &mut params, languages);
+        let mut stmt = snapshot.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut set = HashSet::new();
+        for row in rows {
+            set.insert(row?);
         }
-        if !filter.languages.is_empty() {
-            sql.push_str(" AND lower(COALESCE(f.language, '')) IN (");
-            for (index, language) in filter.languages.iter().enumerate() {
-                if index > 0 {
-                    sql.push_str(", ");
-                }
-                sql.push('?');
-                params.push(Box::new(language.to_ascii_lowercase()));
-            }
-            sql.push(')');
-        }
-        if let Some(changed_files) = &filter.changed_files {
-            sql.push_str(" AND d.file_path IN (");
-            for (index, path) in changed_files.iter().enumerate() {
-                if index > 0 {
-                    sql.push_str(", ");
-                }
-                sql.push('?');
-                params.push(Box::new(path.clone()));
-            }
-            sql.push(')');
-        }
-        if include_min_confidence && filter.min_confidence > 0.0 {
-            sql.push_str(
-                " AND CAST(ROUND(d.confidence * 1000) AS INTEGER) \
-                 >= CAST(ROUND(? * 1000) AS INTEGER)",
-            );
-            params.push(Box::new(filter.min_confidence));
-        }
+        Ok(set)
     }
 
     /// The ranked head of the non-exempt dead rows.
@@ -2209,27 +2245,19 @@ impl Store {
         snapshot: &Connection,
         gen: u32,
         limit: usize,
-        filter: &DeadFilter,
+        filter: Option<&DeadFilter>,
     ) -> Result<Vec<DeadSymbolReport>> {
         let mut sql = String::from(
             "SELECT d.symbol_name, d.file_path, d.confidence, d.is_exempt, d.exemption_reason,
                     d.evidence_sites, d.evidence_path, d.evidence_byte
              FROM generation_dead_symbols d",
         );
-        if !filter.languages.is_empty() {
-            sql.push_str(
-                " LEFT JOIN paths p ON p.path = d.file_path
-                  LEFT JOIN generation_files f
-                         ON f.generation_id = d.generation_id AND f.file_id = p.id",
-            );
-        }
-        sql.push_str(" WHERE d.generation_id = ? AND d.is_exempt = 0");
-        let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(gen)];
-        Self::append_dead_predicates(&mut sql, &mut params, filter, true);
+        let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(i64::from(gen))];
+        append_dead_filter_clauses(&mut sql, &mut params, filter, false);
         sql.push_str(" ORDER BY d.confidence DESC, d.file_path, d.symbol_name, d.ordinal LIMIT ?");
         params.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
         let mut stmt = snapshot.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(params.iter().map(Box::as_ref)), |row| {
+        let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
             Ok(DeadSymbolReport {
                 symbol_name: row.get(0)?,
                 file_path: row.get(1)?,
@@ -2252,7 +2280,7 @@ impl Store {
     fn dead_excluded_in(
         snapshot: &Connection,
         gen: u32,
-        filter: &DeadFilter,
+        filter: Option<&DeadFilter>,
     ) -> Result<ExcludedPopulation> {
         let mut sql = String::from(
             "SELECT COALESCE(f.language, ''), d.exemption_reason, COUNT(*)
@@ -2262,11 +2290,15 @@ impl Store {
                     ON f.generation_id = d.generation_id AND f.file_id = p.id
              WHERE d.generation_id = ? AND d.is_exempt = 1",
         );
-        let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(gen)];
-        Self::append_dead_predicates(&mut sql, &mut params, filter, false);
+        let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(i64::from(gen))];
+        if let Some(f) = filter {
+            append_dead_paths(&mut sql, &mut params, &f.paths);
+            append_languages(&mut sql, &mut params, &f.languages);
+            append_dead_changed_files(&mut sql, &mut params, f.changed_files.as_deref());
+        }
         sql.push_str(" GROUP BY 1, 2");
         let mut stmt = snapshot.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(params.iter().map(Box::as_ref)), |row| {
+        let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
@@ -2284,24 +2316,14 @@ impl Store {
     fn count_dead_non_exempt_in(
         snapshot: &Connection,
         gen: u32,
-        filter: &DeadFilter,
+        filter: Option<&DeadFilter>,
     ) -> Result<usize> {
         let mut sql = String::from("SELECT COUNT(*) FROM generation_dead_symbols d");
-        if !filter.languages.is_empty() {
-            sql.push_str(
-                " LEFT JOIN paths p ON p.path = d.file_path
-                  LEFT JOIN generation_files f
-                         ON f.generation_id = d.generation_id AND f.file_id = p.id",
-            );
-        }
-        sql.push_str(" WHERE d.generation_id = ? AND d.is_exempt = 0");
-        let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(gen)];
-        Self::append_dead_predicates(&mut sql, &mut params, filter, true);
-        snapshot.query_row(
-            &sql,
-            params_from_iter(params.iter().map(Box::as_ref)),
-            |row| row.get::<_, i64>(0).map(|count| count as usize),
-        )
+        let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(i64::from(gen))];
+        append_dead_filter_clauses(&mut sql, &mut params, filter, false);
+        snapshot.query_row(&sql, params_from_iter(params.iter()), |row| {
+            row.get::<_, i64>(0).map(|count| count as usize)
+        })
     }
 
     pub fn latest_dead_symbols(&self) -> Result<Vec<DeadSymbolReport>> {
@@ -2310,6 +2332,90 @@ impl Store {
             return Ok(Vec::new());
         };
         Self::dead_symbols_in(&snapshot, gen)
+    }
+
+    /// Bounded, non-exempt dead-symbol lookup for a single repository-relative
+    /// file path in the latest generation.
+    ///
+    /// Used by latency-sensitive hooks (`PostToolUse`) to surface local dead
+    /// symbols for an edited file without scanning the full repository.
+    pub fn dead_symbols_for_file(&self, path: &str, limit: usize) -> Result<Vec<DeadSymbolReport>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT symbol_name, file_path, confidence, is_exempt, exemption_reason,
+                    evidence_sites, evidence_path, evidence_byte
+             FROM generation_dead_symbols
+             WHERE generation_id = ?1
+               AND file_path = ?2
+               AND is_exempt = 0
+             ORDER BY confidence DESC, symbol_name, ordinal
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![gen, path, limit as i64], |row| {
+            Ok(DeadSymbolReport {
+                symbol_name: row.get(0)?,
+                file_path: row.get(1)?,
+                confidence: row.get(2)?,
+                is_exempt: row.get::<_, i64>(3)? != 0,
+                exemption_reason: row.get(4)?,
+                evidence: dead_evidence_from(row, 5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Lightweight single-file check for whether any other file in the latest
+    /// generation has an inbound edge at or above `min_confidence` targeting
+    /// `path` (or, for Go files, targeting the file's synthetic `package:<dir>/`
+    /// node). Returns `Ok(None)` if `path` is not indexed in the latest
+    /// generation.
+    pub fn file_has_local_importer(&self, path: &str, min_confidence: f32) -> Result<Option<bool>> {
+        let min_confidence = checked_min_confidence(min_confidence)?;
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        let Some(file) = Self::file_in(&snapshot, gen, path)? else {
+            return Ok(None);
+        };
+        if Self::inbound_edge_count_in(&snapshot, gen, path, min_confidence)? > 0 {
+            return Ok(Some(true));
+        }
+        if file.language == "go" {
+            let dir = match path.rsplit_once('/') {
+                Some((d, _)) => d,
+                None => "",
+            };
+            // The resolver names the repository root's package `package:./<pkg>`
+            // (`parent_dir` of a root file is `.`), never `package:/<pkg>`.
+            let prefix = if dir.is_empty() {
+                "package:./%".to_string()
+            } else {
+                format!("package:{dir}/%")
+            };
+            let pkg_count: i64 = snapshot.query_row(
+                "SELECT COUNT(*)
+                 FROM generation_edges e
+                 JOIN paths sp ON sp.id = e.source_file_id
+                 JOIN paths tp ON tp.id = e.target_file_id
+                 WHERE e.generation_id = ?1
+                   AND tp.path LIKE ?2
+                   AND sp.path <> ?3
+                   AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?4 * 1000) AS INTEGER)",
+                params![gen, prefix, path, min_confidence],
+                |row| row.get(0),
+            )?;
+            if pkg_count > 0 {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(false))
     }
 
     /// Every dead-symbol row of a generation, exempt ones included.
@@ -2350,11 +2456,25 @@ impl Store {
     /// rows to their payloads' symbols: a range scan of `payload_nodes` per
     /// file, in the order the symbols were written.
     pub fn latest_clone_candidates(&self) -> Result<(Vec<CloneCandidate>, usize)> {
+        self.latest_clone_candidates_excluding(&std::collections::HashSet::new())
+    }
+
+    /// Rebuild clone candidates from the latest generation's symbol rows,
+    /// skipping any file path in `excluded_paths` for both candidate emission
+    /// and the `unsigned` denominator count.
+    ///
+    /// Used by `StackedStore::latest_clone_candidates` to exclude tombstoned
+    /// and modified base files before adding delta extractions so deleted or
+    /// edited files do not double-count `unsigned_symbols`.
+    pub fn latest_clone_candidates_excluding(
+        &self,
+        excluded_paths: &std::collections::HashSet<&str>,
+    ) -> Result<(Vec<CloneCandidate>, usize)> {
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok((Vec::new(), 0));
         };
-        Self::clone_candidates_in(&snapshot, gen)
+        Self::clone_candidates_in(&snapshot, gen, excluded_paths)
     }
 
     /// Rebuild clone candidates from the newest retained generation matching
@@ -2377,17 +2497,19 @@ impl Store {
         let Some(gen) = gen else {
             return Ok(None);
         };
-        let (candidates, _) = Self::clone_candidates_in(&snapshot, gen)?;
+        let empty = HashSet::new();
+        let (candidates, _) = Self::clone_candidates_in(&snapshot, gen, &empty)?;
         Ok(Some(candidates))
     }
 
     fn clone_candidates_in(
         snapshot: &Connection,
         gen: u32,
+        excluded_paths: &HashSet<&str>,
     ) -> Result<(Vec<CloneCandidate>, usize)> {
         let mut stmt = snapshot.prepare(
             "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
-                    n.body_exact, n.body_structural, n.body_nodes
+                    n.body_exact, n.body_structural, n.body_nodes, n.body_sketch
              FROM generations g
              JOIN file_rows r
                ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
@@ -2407,13 +2529,17 @@ impl Store {
                 row.get::<_, Option<i64>>(6)?,
                 row.get::<_, Option<i64>>(7)?,
                 row.get::<_, Option<i64>>(8)?,
+                row.get::<_, Option<Vec<u8>>>(9)?,
             ))
         })?;
 
         let mut candidates = Vec::new();
         let mut unsigned = 0usize;
         for row in rows {
-            let (path, name, qn, kind, start, end, exact, structural, nodes) = row?;
+            let (path, name, qn, kind, start, end, exact, structural, nodes, sketch_blob) = row?;
+            if excluded_paths.contains(path.as_str()) {
+                continue;
+            }
             // All three or none. A row missing any part carries no usable
             // signature, and half a signature must not be grouped on.
             let (Some(exact), Some(structural), Some(nodes)) = (exact, structural, nodes) else {
@@ -2439,9 +2565,140 @@ impl Store {
                 exact: exact as u64,
                 structural: structural as u64,
                 nodes: nodes.clamp(0, i64::from(u32::MAX)) as u32,
+                sketch: decode_sketch(sketch_blob),
+                is_block: false,
+                block_kind: None,
             });
         }
         Ok((candidates, unsigned))
+    }
+
+    /// Reads every compound sub-function AST block signature of the latest
+    /// generation from `payload_clone_blocks`. Available in read-only builds
+    /// without the `parse` feature.
+    pub fn latest_clone_block_candidates(&self) -> Result<Vec<CloneCandidate>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT p.path, b.owner_name, b.owner_qualified_name, b.block_kind,
+                    b.span_start, b.span_end, b.body_exact, b.body_structural,
+                    b.body_nodes, b.body_sketch
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN payload_clone_blocks b ON b.payload_id = r.payload_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE g.id = ?1
+             ORDER BY r.row_id, b.ord_in_file",
+        )?;
+        let rows = stmt.query_map(params![gen], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, i64>(8)?,
+                row.get::<_, Option<Vec<u8>>>(9)?,
+            ))
+        })?;
+
+        let mut candidates = Vec::new();
+        for row in rows {
+            let (
+                path,
+                owner_name,
+                owner_qn,
+                block_kind,
+                start,
+                end,
+                exact,
+                structural,
+                nodes,
+                sketch_blob,
+            ) = row?;
+            let (span_start, span_end) = checked_span(&path, &owner_name, start, end)?;
+            candidates.push(CloneCandidate {
+                file_path: path,
+                symbol_name: owner_name,
+                qualified_name: owner_qn,
+                span_start,
+                span_end,
+                kind: SymbolKind::Function,
+                exact: exact as u64,
+                structural: structural as u64,
+                nodes: nodes.clamp(0, i64::from(u32::MAX)) as u32,
+                sketch: decode_sketch(sketch_blob),
+                is_block: true,
+                block_kind: Some(block_kind),
+            });
+        }
+        Ok(candidates)
+    }
+
+    /// Read symbol spans, `body_nodes`, symbol kinds, and export flags from
+    /// `payload_nodes` for the latest generation (schema v30, no migration).
+    ///
+    /// Symbols whose `body_nodes` is `NULL` are retained with `body_nodes: None`
+    /// so file-level symbol/export counts and byte spans stay exact while
+    /// callers can report explicit unmeasured-symbol denominators. The second
+    /// tuple element counts rows whose persisted `kind` this binary does not
+    /// recognize so they are still accounted for in the unmeasured denominator.
+    pub fn latest_symbol_sizes(&self) -> Result<(Vec<SymbolSizeRecord>, usize)> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok((Vec::new(), 0));
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
+                    n.is_exported, n.body_nodes
+             FROM generations g
+             JOIN file_rows r
+               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+             JOIN payload_nodes n ON n.payload_id = r.payload_id
+             JOIN paths p ON p.id = r.file_id
+             WHERE g.id = ?1
+             ORDER BY r.row_id, n.ord_in_file",
+        )?;
+        let rows = stmt.query_map(params![gen], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<i64>>(7)?,
+            ))
+        })?;
+
+        let mut records = Vec::new();
+        let mut unrecognized = 0usize;
+        for row in rows {
+            let (path, name, qn, kind, start, end, is_exported, nodes) = row?;
+            let Some(kind) = SymbolKind::from_persisted(&kind) else {
+                unrecognized += 1;
+                continue;
+            };
+            let (span_start, span_end) = checked_span(&path, &name, start, end)?;
+            records.push(SymbolSizeRecord {
+                file_path: path,
+                symbol_name: name,
+                qualified_name: qn,
+                kind,
+                span_start,
+                span_end,
+                is_exported: is_exported != 0,
+                body_nodes: nodes.map(|v| v.clamp(0, i64::from(u32::MAX)) as u32),
+            });
+        }
+        Ok((records, unrecognized))
     }
 
     /// Count dead-symbol rows whose persisted confidence is at least `min`
@@ -2612,6 +2869,117 @@ impl Store {
     /// Called only when a search came back empty, so a query that matched
     /// nothing pays two `EXISTS` probes — both primary-key range lookups on
     /// `WITHOUT ROWID` tables — and a query that matched pays nothing.
+    /// Read normalized architectural layers, subsystems, file membership, and
+    /// cross-subsystem edges for the latest generation without reading
+    /// `generations.analysis_json`.
+    pub fn latest_architecture(&self) -> Result<Option<crate::architecture::StoredArchitecture>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::architecture_in(&snapshot, gen)?))
+    }
+
+    /// Read normalized architectural rows for one generation.
+    pub(crate) fn architecture_in(
+        snapshot: &Connection,
+        gen: u32,
+    ) -> Result<crate::architecture::StoredArchitecture> {
+        use crate::architecture::{
+            StoredArchitecture, StoredFileSubsystem, StoredLayer, StoredSubsystem,
+            StoredSubsystemEdge,
+        };
+
+        let mut layer_stmt = snapshot.prepare(
+            "SELECT layer_name, rank, subsystem_count, file_count
+             FROM generation_layers
+             WHERE generation_id = ?1
+             ORDER BY rank, layer_name",
+        )?;
+        let layers: Vec<StoredLayer> = layer_stmt
+            .query_map(params![gen], |row| {
+                Ok(StoredLayer {
+                    layer_name: row.get(0)?,
+                    rank: row.get(1)?,
+                    subsystem_count: row.get(2)?,
+                    file_count: row.get(3)?,
+                })
+            })?
+            .collect::<Result<_>>()?;
+
+        let mut sub_stmt = snapshot.prepare(
+            "SELECT subsystem_id, name, layer_name, parent_id, depth, summary,
+                    cohesion_score, file_count, symbol_count, entry_points_json
+             FROM generation_subsystems
+             WHERE generation_id = ?1
+             ORDER BY subsystem_id",
+        )?;
+        let subsystems: Vec<StoredSubsystem> = sub_stmt
+            .query_map(params![gen], |row| {
+                let ep_json: String = row.get(9)?;
+                let entry_points: Vec<String> = serde_json::from_str(&ep_json).unwrap_or_default();
+                Ok(StoredSubsystem {
+                    subsystem_id: row.get(0)?,
+                    name: row.get(1)?,
+                    layer_name: row.get(2)?,
+                    parent_id: row.get(3)?,
+                    depth: row.get(4)?,
+                    summary: row.get(5)?,
+                    cohesion_score: row.get::<_, f64>(6)? as f32,
+                    file_count: row.get(7)?,
+                    symbol_count: row.get(8)?,
+                    entry_points,
+                })
+            })?
+            .collect::<Result<_>>()?;
+
+        let mut file_stmt = snapshot.prepare(
+            "SELECT p.path, gfs.subsystem_id, gfs.layer_name, gfs.is_entry_point
+             FROM generation_file_subsystems gfs
+             JOIN paths p ON p.id = gfs.file_id
+             WHERE gfs.generation_id = ?1
+             ORDER BY p.path",
+        )?;
+        let files: Vec<StoredFileSubsystem> = file_stmt
+            .query_map(params![gen], |row| {
+                Ok(StoredFileSubsystem {
+                    file_path: row.get(0)?,
+                    subsystem_id: row.get(1)?,
+                    layer_name: row.get(2)?,
+                    is_entry_point: row.get::<_, i64>(3)? != 0,
+                })
+            })?
+            .collect::<Result<_>>()?;
+
+        let mut edge_stmt = snapshot.prepare(
+            "SELECT source_subsystem, target_subsystem, edge_count, sample_edges_json
+             FROM generation_subsystem_edges
+             WHERE generation_id = ?1
+             ORDER BY edge_count DESC, source_subsystem, target_subsystem",
+        )?;
+        let edges: Vec<StoredSubsystemEdge> = edge_stmt
+            .query_map(params![gen], |row| {
+                let samples_json: String = row.get(3)?;
+                let sample_edges: Vec<String> =
+                    serde_json::from_str(&samples_json).unwrap_or_default();
+                Ok(StoredSubsystemEdge {
+                    source_subsystem: row.get(0)?,
+                    target_subsystem: row.get(1)?,
+                    edge_count: row.get(2)?,
+                    sample_edges,
+                })
+            })?
+            .collect::<Result<_>>()?;
+
+        Ok(StoredArchitecture {
+            generation_id: gen,
+            layers,
+            subsystems,
+            files,
+            edges,
+        })
+    }
+
     fn require_searchable_index(conn: &Connection, gen: u32) -> Result<()> {
         let has_symbols: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM generation_nodes WHERE generation_id = ?1)",
@@ -3517,11 +3885,11 @@ mod dead_filter_tests {
         let page = store
             .dead_page_filtered(
                 5,
-                &DeadFilter {
+                Some(&DeadFilter {
                     changed_files: Some(vec!["feat/a.py".to_string()]),
                     min_confidence: 0.8,
                     ..Default::default()
-                },
+                }),
             )
             .unwrap()
             .expect("generation present");
@@ -3535,11 +3903,11 @@ mod dead_filter_tests {
         let page_go = store
             .dead_page_filtered(
                 5,
-                &DeadFilter {
+                Some(&DeadFilter {
                     paths: vec!["feat".to_string()],
                     languages: vec!["go".to_string()],
                     ..Default::default()
-                },
+                }),
             )
             .unwrap()
             .expect("generation present");
@@ -3552,10 +3920,10 @@ mod dead_filter_tests {
         let page_empty = store
             .dead_page_filtered(
                 5,
-                &DeadFilter {
+                Some(&DeadFilter {
                     changed_files: Some(Vec::new()),
                     ..Default::default()
-                },
+                }),
             )
             .unwrap()
             .expect("generation present");
@@ -3722,4 +4090,121 @@ mod docstrings_tests {
         assert_eq!(full.len(), 3);
         assert_eq!(full.get("c.py::c").map(String::as_str), Some("Doc C."));
     }
+}
+
+fn path_under_prefix(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || (path.len() > prefix.len()
+            && path.starts_with(prefix)
+            && path.as_bytes()[prefix.len()] == b'/')
+}
+
+fn append_dead_paths(sql: &mut String, params: &mut Vec<Box<dyn ToSql>>, paths: &[String]) {
+    if paths.is_empty() {
+        return;
+    }
+    sql.push_str(" AND (");
+    for (index, path) in paths.iter().enumerate() {
+        if index > 0 {
+            sql.push_str(" OR ");
+        }
+        sql.push_str("(d.file_path = ? OR substr(d.file_path, 1, length(?) + 1) = (? || '/'))");
+        params.push(Box::new(path.clone()));
+        params.push(Box::new(path.clone()));
+        params.push(Box::new(path.clone()));
+    }
+    sql.push(')');
+}
+
+fn append_dead_changed_files(
+    sql: &mut String,
+    params: &mut Vec<Box<dyn ToSql>>,
+    changed_files: Option<&[String]>,
+) {
+    let Some(changed_files) = changed_files else {
+        return;
+    };
+    if changed_files.is_empty() {
+        sql.push_str(" AND 1 = 0");
+        return;
+    }
+    sql.push_str(" AND d.file_path IN (");
+    for (index, path) in changed_files.iter().enumerate() {
+        if index > 0 {
+            sql.push_str(", ");
+        }
+        sql.push('?');
+        params.push(Box::new(path.clone()));
+    }
+    sql.push(')');
+}
+
+fn append_dead_filter_clauses(
+    sql: &mut String,
+    params: &mut Vec<Box<dyn ToSql>>,
+    filter: Option<&DeadFilter>,
+    is_exempt: bool,
+) {
+    let need_paths_join = filter.is_some_and(|f| !f.languages.is_empty() || !f.kinds.is_empty());
+    let need_files_join = filter.is_some_and(|f| !f.languages.is_empty());
+    if need_paths_join {
+        sql.push_str(" JOIN paths p ON p.path = d.file_path");
+    }
+    if need_files_join {
+        sql.push_str(
+            " JOIN generation_files f
+               ON f.generation_id = d.generation_id AND f.file_id = p.id",
+        );
+    }
+    sql.push_str(if is_exempt {
+        " WHERE d.generation_id = ? AND d.is_exempt = 1"
+    } else {
+        " WHERE d.generation_id = ? AND d.is_exempt = 0"
+    });
+    let Some(f) = filter else {
+        return;
+    };
+    append_dead_paths(sql, params, &f.paths);
+    append_languages(sql, params, &f.languages);
+    append_dead_changed_files(sql, params, f.changed_files.as_deref());
+    if !f.kinds.is_empty() {
+        sql.push_str(
+            " AND EXISTS (
+                  SELECT 1
+                    FROM generation_nodes n
+                   WHERE n.generation_id = d.generation_id
+                     AND n.file_id = p.id
+                     AND (n.qualified_name = (d.file_path || '::' || d.symbol_name)
+                          OR n.qualified_name = d.symbol_name
+                          OR n.name = d.symbol_name)
+                     AND n.kind IN (",
+        );
+        for (index, kind) in f.kinds.iter().enumerate() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            sql.push('?');
+            params.push(Box::new(kind.clone()));
+        }
+        sql.push_str("))");
+    }
+    if f.min_confidence > 0.0 {
+        sql.push_str(" AND ROUND(d.confidence * 1000) >= ?");
+        params.push(Box::new(confidence_millis(f.min_confidence)));
+    }
+}
+
+fn decode_sketch(
+    blob: Option<Vec<u8>>,
+) -> Option<[u32; devmap_extract::model::SHINGLE_SKETCH_LEN]> {
+    let bytes = blob?;
+    let expected = devmap_extract::model::SHINGLE_SKETCH_LEN * 4;
+    if bytes.len() != expected {
+        return None;
+    }
+    let mut out = [0u32; devmap_extract::model::SHINGLE_SKETCH_LEN];
+    for (slot, chunk) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+        *slot = u32::from_le_bytes(*chunk);
+    }
+    Some(out)
 }

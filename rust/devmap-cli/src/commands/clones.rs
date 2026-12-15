@@ -11,8 +11,8 @@ use crate::output::{
 pub(crate) struct Args {
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
-    /// Report only one kind. Both are reported by default.
-    #[arg(long, value_parser = ["exact", "structural"])]
+    /// Report only one kind. All kinds are reported by default.
+    #[arg(long, value_parser = ["exact", "structural", "near"])]
     pub(crate) kind: Option<String>,
     /// Drop groups whose smallest body is under this many parse nodes.
     /// Raises the floor for this query only; it cannot lower it below the
@@ -35,6 +35,18 @@ pub(crate) struct Args {
     /// Return only `new` and `expanded` clone groups. Requires `--since`.
     #[arg(long, default_value_t = false)]
     pub(crate) delta_only: bool,
+    /// Include test files and test fixtures (excluded by default).
+    #[arg(long, default_value_t = false)]
+    pub(crate) include_tests: bool,
+    /// Keep only clone groups whose members span at least two distinct files.
+    #[arg(long, default_value_t = false)]
+    pub(crate) cross_file_only: bool,
+    /// Minimum AST shingle Jaccard similarity in (0.0, 1.0] for `near` clones.
+    #[arg(long, default_value_t = devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY)]
+    pub(crate) min_similarity: f32,
+    /// Clone granularity: whole symbols, sub-function AST blocks, or both.
+    #[arg(long, value_parser = ["symbols", "blocks", "all"], default_value = "symbols")]
+    pub(crate) granularity: String,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -46,10 +58,24 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         languages,
         since,
         delta_only,
+        include_tests,
+        cross_file_only,
+        min_similarity,
+        granularity,
     } = args;
-    // `value_parser` has already rejected anything but the two names,
-    // so a `None` here can only be "no filter requested".
+    // `value_parser` has already rejected anything outside the allowed names.
     let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
+    let gran = devmap_query::parse_clone_granularity(granularity)
+        .unwrap_or(devmap_analyze::CloneGranularity::Symbols);
+    let options = devmap_query::CloneQueryOptions {
+        kind: wanted,
+        min_nodes: *min_nodes,
+        under: None,
+        include_tests: *include_tests,
+        cross_file_only: *cross_file_only,
+        min_similarity: *min_similarity,
+        granularity: gran,
+    };
     if let Some(rev) = since.as_deref() {
         let store = open_for_read(cli)?.require_plain()?;
         let cancel = devmap_query::Cancel::new();
@@ -64,7 +90,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             delta_only: *delta_only,
         };
         let engine = devmap_query::StoreQueryEngine::new(&store);
-        let report = engine.clones_filtered(*budget, wanted, *min_nodes, Some(&filter))?;
+        let report = engine.clones_with_options_and_filter(*budget, &options, Some(&filter))?;
         if cli.json {
             emit_store_answer(cli, &store, serde_json::to_value(&report)?)?;
         } else {
@@ -85,7 +111,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let active = (!filter.is_empty()).then_some(&filter);
     let report = store
         .engine()
-        .clones_filtered(*budget, wanted, *min_nodes, active)?;
+        .clones_with_options_and_filter(*budget, &options, active)?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
@@ -105,26 +131,48 @@ fn emit_clones(report: &devmap_query::CloneReport, verbose: bool) {
         let kind = match group.kind {
             devmap_analyze::CloneKind::Exact => "exact",
             devmap_analyze::CloneKind::Structural => "structural",
+            devmap_analyze::CloneKind::Near => "near",
         };
+        let scope = if group.is_block { " [block]" } else { "" };
         let delta_tag = match group.delta {
             Some(devmap_analyze::CloneDeltaStatus::New) => "  [new]",
             Some(devmap_analyze::CloneDeltaStatus::Expanded) => "  [expanded]",
             Some(devmap_analyze::CloneDeltaStatus::Unchanged) => "  [unchanged]",
             None => "",
         };
-        outln!(
-            "{kind}  {} members  {} nodes  #{:016x}{delta_tag}",
-            group.members.len(),
-            group.min_nodes,
-            group.signature
-        );
-        for member in &group.members {
+        if let Some(sim) = group.similarity {
             outln!(
-                "    {}:{}  {}",
-                member.file_path,
-                member.span_start,
-                member.symbol_name
+                "{kind}{scope}  {} members  {} nodes  {:.0}% sim  #{:016x}{delta_tag}",
+                group.members.len(),
+                group.min_nodes,
+                sim * 100.0,
+                group.signature
             );
+        } else {
+            outln!(
+                "{kind}{scope}  {} members  {} nodes  #{:016x}{delta_tag}",
+                group.members.len(),
+                group.min_nodes,
+                group.signature
+            );
+        }
+        for member in &group.members {
+            if let Some(block_kind) = member.block_kind.as_deref() {
+                outln!(
+                    "    {}:{}..{}  {} ({block_kind})",
+                    member.file_path,
+                    member.span_start,
+                    member.span_end,
+                    member.symbol_name
+                );
+            } else {
+                outln!(
+                    "    {}:{}  {}",
+                    member.file_path,
+                    member.span_start,
+                    member.symbol_name
+                );
+            }
         }
         if group.members_omitted > 0 {
             outln!("    ... {} more members not listed", group.members_omitted);

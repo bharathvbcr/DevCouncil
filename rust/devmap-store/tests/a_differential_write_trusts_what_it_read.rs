@@ -69,15 +69,18 @@ fn pipeline(
     (extractions, resolution, analysis)
 }
 
-/// A declarative language with no linked grammar, so extraction reports
-/// `Failed` and the inventory records a `parse_failed` gap.
+/// A language with no linked grammar holding nothing the pattern scanner can
+/// recover, so extraction reports `Failed` and the inventory records a
+/// `parse_failed` gap.
 ///
 /// Broken *content* is not enough: tree-sitter recovers from a syntax error into
-/// `Partial`, which is not a gap at all. The gap has to come from the language,
-/// and `the_file_node_alone_is_never_reported_as_a_recovery` in
-/// `devmap-extract` already pins this exact pairing.
-const UNREADABLE_PATH: &str = "scripts/manifest.psd1";
-const UNREADABLE: &str = "@{ ModuleVersion = '1.0' }\n";
+/// `Partial`, which is not a gap at all. The gap has to come from the language.
+/// This was a PowerShell data file until #192 linked `tree-sitter-powershell`
+/// (and `tree-sitter-proto`), which made `.psd1` and `.proto` parse; `.vb` is
+/// the grammarless fallback extension #192 itself moved its fixtures to, and
+/// `coverage_gap_inventory.rs` pins the same `.vb` pairing.
+const UNREADABLE_PATH: &str = "scripts/manifest.vb";
+const UNREADABLE: &str = "' nothing but a comment\n";
 
 /// Every gap the latest generation records, as `(label, path)`.
 ///
@@ -301,7 +304,7 @@ fn a_coverage_gap_in_an_untouched_file_survives_a_partial_extraction_write() {
 /// at once.
 ///
 /// The edit here changes which *kind* of gap the file has rather than removing
-/// it: `mod.proto` declaring a message is recovered by pattern
+/// it: `mod.vb` declaring a class is recovered by pattern
 /// (`pattern_recovered`), and the same path holding no declarations is a
 /// `parse_failed`. That is what makes the stale row visible -- a fresh gap of a
 /// different label cannot mask it, where a re-derived identical gap would.
@@ -312,15 +315,15 @@ fn a_gap_leaves_the_inventory_on_the_build_that_changed_the_file() {
     let store = Store::open(&db).unwrap();
 
     let cold_files = [
-        ("mod.proto", "message User {\n  string id = 1;\n}\n"),
+        ("mod.vb", "Class User\nEnd Class\n"),
         ("app.py", "def main():\n    return 1\n"),
     ];
     let (cold, resolution, analysis) = pipeline(&cold_files);
     assert!(
         devmap_analyze::extraction_gaps(&cold)
             .iter()
-            .any(|entry| entry.path == "mod.proto" && entry.gap.label() == "pattern_recovered"),
-        "fixture precondition: mod.proto must start as a `pattern_recovered` gap; \
+            .any(|entry| entry.path == "mod.vb" && entry.gap.label() == "pattern_recovered"),
+        "fixture precondition: mod.vb must start as a `pattern_recovered` gap; \
          got {:?}",
         devmap_analyze::extraction_gaps(&cold)
             .iter()
@@ -331,8 +334,8 @@ fn a_gap_leaves_the_inventory_on_the_build_that_changed_the_file() {
         .save_generation(&cold, &resolution, &analysis)
         .unwrap();
     assert!(
-        gaps(&store, &db).contains(&("pattern_recovered", "mod.proto".to_string())),
-        "fixture precondition: the cold generation must record mod.proto as \
+        gaps(&store, &db).contains(&("pattern_recovered", "mod.vb".to_string())),
+        "fixture precondition: the cold generation must record mod.vb as \
          `pattern_recovered`; got {:?}",
         gaps(&store, &db)
     );
@@ -340,15 +343,15 @@ fn a_gap_leaves_the_inventory_on_the_build_that_changed_the_file() {
     // The commit that empties it. The file is re-read and declared affected, so
     // this write's own extractions are the whole truth about it.
     let warm_files = [
-        ("mod.proto", "// every message moved out of this file\n"),
+        ("mod.vb", "' every class moved out of this file\n"),
         ("app.py", "def main():\n    return 1\n"),
     ];
     let (warm, resolution, analysis) = pipeline(&warm_files);
     assert!(
         devmap_analyze::extraction_gaps(&warm)
             .iter()
-            .all(|entry| entry.path != "mod.proto" || entry.gap.label() != "pattern_recovered"),
-        "fixture precondition: the edited mod.proto must no longer be a \
+            .all(|entry| entry.path != "mod.vb" || entry.gap.label() != "pattern_recovered"),
+        "fixture precondition: the edited mod.vb must no longer be a \
          `pattern_recovered` gap, or the carry-forward would not be the decision \
          under test; got {:?}",
         devmap_analyze::extraction_gaps(&warm)
@@ -362,15 +365,15 @@ fn a_gap_leaves_the_inventory_on_the_build_that_changed_the_file() {
             &resolution,
             &analysis,
             GenerationWriteOpts {
-                affected_paths: vec!["mod.proto".into()],
+                affected_paths: vec!["mod.vb".into()],
                 ..Default::default()
             },
         )
         .unwrap();
 
     assert!(
-        !gaps(&store, &db).contains(&("pattern_recovered", "mod.proto".to_string())),
-        "mod.proto declares nothing now and was declared affected, but the \
+        !gaps(&store, &db).contains(&("pattern_recovered", "mod.vb".to_string())),
+        "mod.vb declares nothing now and was declared affected, but the \
          generation still records the `pattern_recovered` gap of its previous \
          contents: the carry-forward copied a stale gap over a file this write had \
          re-read.\ngaps: {:?}",

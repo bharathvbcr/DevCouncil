@@ -59,6 +59,7 @@ pub fn extract_scala_call(
         assigned_to: scala_assignment_binding(node, source),
         // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
         receiver_expr: None,
+        access_mode: None,
     });
     calls.push(ExtractedCall {
         caller_symbol: enclosing,
