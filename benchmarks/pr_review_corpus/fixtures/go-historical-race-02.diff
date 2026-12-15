@@ -1,0 +1,15 @@
+diff --git a/scrape/target_cache.go b/scrape/target_cache.go
+index 1111111..2222222 100644
+--- a/scrape/target_cache.go
++++ b/scrape/target_cache.go
+@@ -18,8 +18,11 @@ type TargetCache struct {
+ func (c *TargetCache) Update(id string, label string) {
+-	c.mu.Lock()
+-	defer c.mu.Unlock()
+-	c.labels[id] = label
++	// Historical regression: unlocked concurrent map write
++	if c.labels == nil {
++		c.labels = make(map[string]string)
++	}
++	c.labels[id] = label
+ }
