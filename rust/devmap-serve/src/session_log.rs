@@ -60,6 +60,13 @@ pub fn classify(structured: &Value) -> Honesty {
 /// rather than guessed at.
 pub const HOST_SESSION_ENV: &str = "CLAUDE_CODE_SESSION_ID";
 
+/// Ordered list of runtime-verified host session environment variables.
+///
+/// Only variables verified against a live host belong here so DevMap never
+/// guesses at an unverified name. Claude Code exports `CLAUDE_CODE_SESSION_ID`;
+/// Codex is omitted until it exposes a verified host session variable.
+pub const HOST_SESSION_ENVS: &[&str] = &[HOST_SESSION_ENV];
+
 /// The `origin` a row carries when the query ran from the `devmap` command
 /// line. MCP rows carry no `origin` key, so a reader that predates the field
 /// sees them unchanged and a missing key means "MCP".
@@ -75,18 +82,30 @@ pub fn normalize_session_id(raw: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.chars().take(MAX_SESSION_ID_CHARS).collect())
 }
 
+/// Resolve the first non-empty host session identifier from [`HOST_SESSION_ENVS`]
+/// using `lookup`.
+pub fn resolve_host_session_id<F>(mut lookup: F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    HOST_SESSION_ENVS
+        .iter()
+        .find_map(|var| lookup(var).and_then(|raw| normalize_session_id(&raw)))
+}
+
+/// Read the host session identifier directly from the current process
+/// environment without caching.
+pub fn host_session_id_from_env() -> Option<String> {
+    resolve_host_session_id(|var| std::env::var(var).ok())
+}
+
 /// The host session this server process serves, read once.
 ///
 /// A stdio MCP server is spawned per host session, so the environment it was
 /// started with names that session for the life of the process.
 pub fn host_session_id() -> Option<&'static str> {
     static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    ID.get_or_init(|| {
-        std::env::var(HOST_SESSION_ENV)
-            .ok()
-            .and_then(|raw| normalize_session_id(&raw))
-    })
-    .as_deref()
+    ID.get_or_init(host_session_id_from_env).as_deref()
 }
 
 /// Filesystem-safe, collision-free name for a session.
@@ -196,14 +215,59 @@ fn store_anchor_path(db_path: &Path) -> Option<PathBuf> {
     lease.is_file().then_some(lease)
 }
 
-/// Whether any query has ever been attributed to a session beside this store.
+/// Marker recording that a host capable of session attribution has connected
+/// beside this store (via MCP `initialize` or `SessionStart`), without
+/// recording a fake query.
 ///
-/// The precondition for asking [`session_has_queried`] at all: where no server
-/// has ever attributed a query — a host that does not identify its sessions,
-/// or a server older than attribution — "no marker" means "cannot tell", not
-/// "has not queried".
+/// Kept directly under `sessions/` rather than `sessions/queried/` so
+/// [`session_has_queried`] and `queried/` pruning remain strictly about actual
+/// queries.
+pub fn attribution_capable_path(db_path: &Path) -> PathBuf {
+    sessions_dir(db_path).join("attribution.capable")
+}
+
+/// Whether a store anchor (`devmap.sqlite` or `stack_lease.json`) exists at
+/// `db_path`. Read-only; never creates directories or files.
+pub fn has_store_anchor(db_path: &Path) -> bool {
+    store_anchor_path(db_path).is_some()
+}
+
+/// Record that a host capable of session attribution has connected beside this
+/// store, without recording a fake query.
+///
+/// Returns `Ok(true)` when the capability marker is present or was created,
+/// and `Ok(false)` when no store anchor exists at `db_path` so unresolved
+/// workspaces never create stray state directories.
+pub fn record_attribution_capability(db_path: &Path) -> std::io::Result<bool> {
+    use devmap_extract::safe_fs::{Access, Creation};
+    let Some(anchor) = store_anchor_path(db_path) else {
+        return Ok(false);
+    };
+    devmap_extract::safe_fs::inspect_regular(&anchor)?;
+    let marker = attribution_capable_path(db_path);
+    if marker.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        return Ok(true);
+    }
+    match SafeFile::open(&marker, Access::Append, Creation::New) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether session attribution has been observed beside this store — either
+/// because a host capable of attribution recorded [`attribution_capable_path`]
+/// at startup or because a prior attributed query created `sessions/queried/`.
+///
+/// The precondition for asking [`session_has_queried`] at all: where no
+/// attribution-capable host or server has ever been seen beside this store — a
+/// host that does not identify its sessions, or a server older than
+/// attribution — "no marker" means "cannot tell", not "has not queried".
 pub fn attribution_seen(db_path: &Path) -> bool {
     queried_dir(db_path).is_dir()
+        || attribution_capable_path(db_path)
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file())
 }
 
 /// Whether this session has made at least one DevMap query against the store.
@@ -1024,5 +1088,86 @@ mod tests {
         let updated = unattributed_last_modified(&db).unwrap();
         assert!(updated > earlier, "expected {updated:?} > {earlier:?}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_attribution_capability_enables_attribution_without_fake_query() {
+        let (dir, db) = store_in("attr-capable");
+        assert!(!attribution_seen(&db));
+        assert!(!session_has_queried(&db, "s-1"));
+
+        assert!(record_attribution_capability(&db).unwrap());
+        assert!(attribution_seen(&db));
+        assert!(attribution_capable_path(&db).is_file());
+        assert!(
+            !session_has_queried(&db, "s-1"),
+            "capability marker must never count as an actual query"
+        );
+        assert!(
+            !queried_dir(&db).exists(),
+            "capability marker must not create sessions/queried/"
+        );
+        assert!(
+            !live_log_path(&db).exists(),
+            "capability marker must not create live.jsonl"
+        );
+        // Idempotent on repeat startup.
+        assert!(record_attribution_capability(&db).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_attribution_capability_skips_missing_store_and_refuses_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-session-log-cap-guard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let missing_db = dir.join("codeintel").join("devmap.sqlite");
+        assert!(!has_store_anchor(&missing_db));
+        assert!(!record_attribution_capability(&missing_db).unwrap());
+        assert!(!sessions_dir(&missing_db).exists());
+        assert!(!attribution_seen(&missing_db));
+
+        // Works beside a stacked worktree's stack_lease.json.
+        let wt_dir = dir.join("worktree");
+        fs::create_dir_all(&wt_dir).unwrap();
+        let wt_db = wt_dir.join("devmap.sqlite");
+        fs::write(wt_dir.join("stack_lease.json"), br#"{"base":"../base"}"#).unwrap();
+        assert!(has_store_anchor(&wt_db));
+        assert!(record_attribution_capability(&wt_db).unwrap());
+        assert!(attribution_seen(&wt_db));
+
+        #[cfg(unix)]
+        {
+            let linked_root = dir.join("linked");
+            let outside = dir.join("outside");
+            fs::create_dir_all(&linked_root).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            let linked_db = linked_root.join("devmap.sqlite");
+            fs::write(&linked_db, b"").unwrap();
+            std::os::unix::fs::symlink(&outside, sessions_dir(&linked_db)).unwrap();
+            assert!(record_attribution_capability(&linked_db).is_err());
+            assert!(!outside.join("attribution.capable").exists());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_host_session_id_normalizes_ordered_env_vars() {
+        assert_eq!(
+            resolve_host_session_id(|var| {
+                (var == HOST_SESSION_ENV).then(|| "  claude-sess-1  ".to_string())
+            })
+            .as_deref(),
+            Some("claude-sess-1")
+        );
+        assert_eq!(
+            resolve_host_session_id(|var| { (var == HOST_SESSION_ENV).then(|| "   ".to_string()) }),
+            None
+        );
+        assert_eq!(resolve_host_session_id(|_| None), None);
     }
 }

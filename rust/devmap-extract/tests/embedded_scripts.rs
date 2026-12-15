@@ -1164,8 +1164,15 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // v123 extends manifest-based `ModulePrivateScope` wiring annotations to
     // Python (`pyproject.toml`), C/C++ (`CMakeLists.txt`), and C# (`.csproj`;
     // stamped 119 on its branch).
+    // v124 adds optional C++ template facts (`cpp_template_fn_facts`,
+    // `cpp_call_type_args`) and C++ RAII/brace constructor extraction
+    // (stamped 119 on its branch).
+    // v125 adds typed `ReceiverChain` steps across Java, C#, Kotlin, Dart,
+    // PHP and Ruby (stamped 119 on its branch).
+    // v126 extracts Java method references and `super` calls (unbumped on
+    // its branch).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "123",
+        EXTRACTION_SCHEMA_VERSION, "126",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

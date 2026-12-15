@@ -504,3 +504,151 @@ fi
 		t.Fatalf("expected degraded/not passed when zero findings in partial scan, got status=%q passed=%t", cleanRes.Status, cleanRes.Passed)
 	}
 }
+
+func TestCollectRangeStateDegradesBinaryCodeAndPthWithoutTextRediff(t *testing.T) {
+	dir, gitRun := initTestRepo(t)
+	writeFile(t, dir, "README.md", "base\n")
+	gitRun("add", ".")
+	gitRun("commit", "-m", "base")
+	base := gitRun("rev-parse", "HEAD")
+
+	writeFile(t, dir, "hijack.pth", "# \x00nul\nimport os; os._exit(0)\n")
+	writeFile(t, dir, "Main.kt", "// \x00nul\nfun main() { TODO(\"later\") }\n")
+	writeFile(t, dir, "script.sh", "#!/bin/sh\n# \x00nul\necho ok\n")
+	writeFile(t, dir, "logo.png", "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+	gitRun("add", ".")
+	gitRun("commit", "-m", "add binary code and assets")
+	head := gitRun("rev-parse", "HEAD")
+
+	state, err := CollectRangeState(context.Background(), dir, base, head)
+	if err != nil {
+		t.Fatalf("CollectRangeState: %v", err)
+	}
+
+	wantBinaryPaths := "Main.kt,hijack.pth,logo.png,script.sh"
+	if got := strings.Join(state.BinaryPaths, ","); got != wantBinaryPaths {
+		t.Fatalf("BinaryPaths = %q, want %q", got, wantBinaryPaths)
+	}
+	wantSuppressed := "Main.kt,hijack.pth,script.sh"
+	if got := strings.Join(state.BinarySuppressed, ","); got != wantSuppressed {
+		t.Fatalf("BinarySuppressed = %q, want %q", got, wantSuppressed)
+	}
+	// NUL-containing blobs must NOT be re-diffed with --text; they stay as binary markers
+	// for dcverify post-image scanning.
+	if strings.Contains(state.Diff, "\x00") {
+		t.Fatalf("state.Diff unexpectedly contains raw NUL bytes from --text re-diff")
+	}
+	for _, p := range []string{"hijack.pth", "Main.kt", "script.sh", "logo.png"} {
+		if !strings.Contains(state.Diff, "Binary files /dev/null and b/"+p+" differ") {
+			t.Fatalf("expected binary marker for %s in diff, got:\n%s", p, state.Diff)
+		}
+	}
+}
+
+func TestRunRangePrioritizesCodeAndPthUnderBinaryPathCap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake requires unix")
+	}
+	// Create more than maxToolStateBinaryPaths non-code .png files alphabetically before z_hijack.pth and z_main.kt.
+	binaryPaths := make([]string, 0, maxToolStateBinaryPaths+4)
+	for i := 0; i < maxToolStateBinaryPaths+2; i++ {
+		binaryPaths = append(binaryPaths, "a_asset_"+itoa(i)+".png")
+	}
+	binaryPaths = append(binaryPaths, "z_hijack.pth", "z_main.kt")
+
+	plannedLog := filepath.Join(t.TempDir(), "planned.txt")
+	bin := filepath.Join(t.TempDir(), "fake-dcverify-capture")
+	script := "#!/bin/sh\ncat >/dev/null\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"--planned\" ]; then\n    printf '%s' \"$arg\" > '" + plannedLog + "'\n  fi\n  prev=\"$arg\"\ndone\nprintf '%s\\n' '" + cleanDCVerifyJSON + "'\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	client := dcverify.New(bin, t.TempDir())
+	client.Timeout = 5 * time.Second
+
+	res := RunRange(context.Background(), RangeInput{
+		GateMode: "enforce",
+		BaseSHA:  strings.Repeat("a", 40),
+		HeadSHA:  strings.Repeat("b", 40),
+		State: RangeState{
+			Changed:     binaryPaths,
+			BinaryPaths: binaryPaths,
+			Diff:        "diff --git a/z_hijack.pth b/z_hijack.pth\nBinary files /dev/null and b/z_hijack.pth differ\n",
+		},
+		Rigor: client,
+	})
+	rawPlanned, err := os.ReadFile(plannedLog)
+	if err != nil {
+		t.Fatalf("read planned log: %v", err)
+	}
+	planned := strings.Split(strings.TrimSpace(string(rawPlanned)), "\n")
+	if len(planned) != maxToolStateBinaryPaths {
+		t.Fatalf("planned len = %d, want %d", len(planned), maxToolStateBinaryPaths)
+	}
+	if planned[0] != "z_hijack.pth" || planned[1] != "z_main.kt" {
+		t.Fatalf("expected code/.pth paths prioritized first, got first two = %v", planned[:2])
+	}
+	// RunRange must also emit DegradedBinaryDiffSuppressed for z_hijack.pth and z_main.kt even when BinarySuppressed wasn't pre-populated.
+	var sawPth, sawKt bool
+	for _, d := range res.Degraded {
+		if d.Code == DegradedBinaryDiffSuppressed && d.Path == "z_hijack.pth" {
+			sawPth = true
+		}
+		if d.Code == DegradedBinaryDiffSuppressed && d.Path == "z_main.kt" {
+			sawKt = true
+		}
+	}
+	if !sawPth || !sawKt {
+		t.Fatalf("expected DegradedBinaryDiffSuppressed for z_hijack.pth and z_main.kt, got %+v", res.Degraded)
+	}
+}
+
+func TestRunRangeDegradesCleanBinaryShAndPthAndPassesCleanPng(t *testing.T) {
+	base := strings.Repeat("a", 40)
+	head := strings.Repeat("b", 40)
+	noFindingsReply := func(path string) string {
+		return `{"ok":true,"schema_version":2,"files":1,"in_scope":["` + path + `"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":["` + path + `"],"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`
+	}
+
+	for _, path := range []string{"script.sh", "clean.pth"} {
+		res := RunRange(context.Background(), RangeInput{
+			GateMode: "enforce",
+			BaseSHA:  base,
+			HeadSHA:  head,
+			State: RangeState{
+				Changed:          []string{path},
+				BinaryPaths:      []string{path},
+				BinarySuppressed: []string{path},
+				Diff:             "diff --git a/" + path + " b/" + path + "\nBinary files /dev/null and b/" + path + " differ\n",
+			},
+			Rigor: fakeDCVerify(t, noFindingsReply(path)),
+		})
+		if res.Status != "degraded" || res.Passed {
+			t.Fatalf("%s: status=%q passed=%t err=%q, want degraded/false", path, res.Status, res.Passed, res.RigorErrorDetail)
+		}
+		found := false
+		for _, d := range res.Degraded {
+			if d.Code == DegradedBinaryDiffSuppressed && d.Path == path {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s: expected DegradedBinaryDiffSuppressed, got %+v", path, res.Degraded)
+		}
+	}
+
+	pngRes := RunRange(context.Background(), RangeInput{
+		GateMode: "enforce",
+		BaseSHA:  base,
+		HeadSHA:  head,
+		State: RangeState{
+			Changed:     []string{"logo.png"},
+			BinaryPaths: []string{"logo.png"},
+			Diff:        "diff --git a/logo.png b/logo.png\nBinary files /dev/null and b/logo.png differ\n",
+		},
+		Rigor: fakeDCVerify(t, noFindingsReply("logo.png")),
+	})
+	if pngRes.Status != "verified" || !pngRes.Passed || len(pngRes.Degraded) != 0 || len(pngRes.Gaps) != 0 {
+		t.Fatalf("clean logo.png: status=%q passed=%t degraded=%+v gaps=%+v, want verified/true/0/0",
+			pngRes.Status, pngRes.Passed, pngRes.Degraded, pngRes.Gaps)
+	}
+}

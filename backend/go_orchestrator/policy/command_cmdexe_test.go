@@ -18,7 +18,7 @@ import (
 // gate's reading is refused.
 
 func cmdTestTask() *dc.Task {
-	return &dc.Task{ID: "TASK-CMD", AllowedCommands: []string{"echo *", "exit *", "exit", "mytool *", "git *", "cat *"}}
+	return &dc.Task{ID: "TASK-CMD", AllowedCommands: []string{"echo *", "exit *", "exit", "mytool *", "git *", "cat *", "cp *"}}
 }
 
 func TestCmdStringIsAdmittedWhenEveryCommandInItIs(t *testing.T) {
@@ -35,7 +35,9 @@ func TestCmdStringIsAdmittedWhenEveryCommandInItIs(t *testing.T) {
 		"cmd /C exit",
 		// POSIX quoting of the outer word is read the way sh reads it.
 		"cmd /C 'echo a'' & exit 3'",
-		"cmd /C 'mytool src/main.go x+y -o-'",
+		"cmd /C 'cat src/main.go'",
+		"cmd /C 'git status'",
+		"cmd /C 'cp a.txt b.txt'",
 	} {
 		d := gate.EvaluateCommand(command, cmdTestTask())
 		if d.Action == Deny {
@@ -50,9 +52,9 @@ func TestCmdStringAdmissionComesFromTheCommandsInIt(t *testing.T) {
 	gate := CommandGate{HardRules: true, Root: t.TempDir()}
 	task := &dc.Task{ID: "TASK-CMD", AllowedCommands: []string{"cmd *", "echo *"}}
 	for _, command := range []string{
-		"cmd /C 'othertool x'",
-		"cmd /C 'echo hi & othertool x'",
-		"cmd /C 'echo hi | othertool x'",
+		"cmd /C 'cat x'",
+		"cmd /C 'echo hi & cat x'",
+		"cmd /C 'echo hi | cat x'",
 	} {
 		d := gate.EvaluateCommand(command, task)
 		if d.Action != Deny || d.Rule != RuleCommandNotAllowed {
@@ -87,7 +89,7 @@ func TestCmdStringKeepsEachCommandsRefusal(t *testing.T) {
 		{"cmd /C 'mytool ../outside.txt'", RuleCommandOperandUnverifiable},
 		{"cmd /C 'echo hi & mytool .git/config'", RuleCommandOperandUnverifiable},
 		{"cmd /C 'cat .env'", RuleCommandSecretRead},
-		{"cmd /C 'devcouncil review record --file r.json'", RuleCommandHarnessOnly},
+		{"cmd /C 'devcouncil review record --file r.json'", RuleCommandOperandUnverifiable},
 	} {
 		d := gate.EvaluateCommand(c.command, cmdTestTask())
 		if d.Action != Deny || d.Rule != c.rule || d.Severity != Hard {
@@ -186,6 +188,11 @@ func TestCmdStringRefusesWhatItCannotReadFaithfully(t *testing.T) {
 		"cmd /C 'start mytool'",
 		"cmd /C 'call mytool'",
 		"cmd /C 'sort /O ../out in.txt'",
+		"cmd /C 'xcopy payload git.cmd'",
+		"cmd /C 'robocopy src dst file.txt'",
+		"cmd /C 'certutil -decode a.b64 git.cmd'",
+		"cmd /C 'makecab a.txt git.cmd'",
+		"cmd /C 'mytool src/main.go x+y -o-'",
 		"cmd /C 'del x'",
 		"cmd /C 'Mytool x'",
 		"cmd /C 'GIT status'",
@@ -241,6 +248,12 @@ func TestRedirectWritesReadInsideCmdString(t *testing.T) {
 		// though it used to be read here as an ordinary program writing out.
 		"cmd > out 2>&1",
 		"cmd /home/cfg/x > /kfile",
+		// Unmodelled programs inside cmd /C are refused and opaque.
+		"cmd /C 'xcopy payload git.cmd'",
+		"cmd /C 'robocopy src dst file.txt'",
+		"cmd /C 'certutil -decode a.b64 git.cmd'",
+		"cmd /C 'makecab a.txt git.cmd'",
+		"cmd /C 'mytool src/main.go'",
 	} {
 		set, err := RedirectWrites(command)
 		if err != nil {

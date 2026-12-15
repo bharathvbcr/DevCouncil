@@ -1,0 +1,212 @@
+{
+  "pins": {
+    "goreleaser": "6c40150d9d0b9c01294a51a69abe35f0a865f5f4",
+    "hono": "f6e5ce1473781ffa1fa245c78c4767a78988515c",
+    "pdm": "944a6f8fd09d10e149486675584bdafcf86343c3"
+  },
+  "repo_urls": {
+    "goreleaser": "https://github.com/goreleaser/goreleaser.git",
+    "hono": "https://github.com/honojs/hono.git",
+    "pdm": "https://github.com/pdm-project/pdm.git"
+  },
+  "tasks": [
+    {
+      "id": "goreleaser-mcp-meta-nil",
+      "repo": "goreleaser",
+      "kind": "edit",
+      "stratum": "discovery",
+      "order": 1,
+      "tuned": true,
+      "fix_commit": "8aa47687b4bfc8577d2e8517453e3056301333df",
+      "hidden_tests": [
+        "internal/pipe/mcp/mcp_test.go"
+      ],
+      "test_dir": ".",
+      "test_env": {
+        "GOTOOLCHAIN": "auto"
+      },
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "./internal/pipe/mcp/"
+      ],
+      "prompt": "Defect in GoReleaser's MCP registry publishing step. When an MCP registry server returns a 2xx JSON response whose metadata section is missing, null, or lacks the official registry status block, publishing panics with a nil pointer dereference instead of failing cleanly. It should return a non-retryable error without panicking and without recording a publish summary entry. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "goreleaser-git-no-remotes",
+      "repo": "goreleaser",
+      "kind": "edit",
+      "stratum": "discovery",
+      "order": 2,
+      "tuned": false,
+      "fix_commit": "7c6f42a370c344867ef6fbddd6677b9ad14c0d4a",
+      "hidden_tests": [
+        "internal/pipe/git/git_test.go"
+      ],
+      "test_dir": ".",
+      "test_env": {
+        "GOTOOLCHAIN": "auto"
+      },
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "-run",
+        "TestNoRemote",
+        "./internal/pipe/git/"
+      ],
+      "prompt": "Defect in GoReleaser's git metadata pipe. When a repository checkout has no git remotes configured (common in CI environments that fetch only a commit), resolving the remote URL causes the git pipe to fail with an error instead of succeeding. When the repository has no remotes, log a warning and leave the git remote URL empty while still failing on other git errors. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "goreleaser-winget-nonascii",
+      "repo": "goreleaser",
+      "kind": "edit",
+      "stratum": "discovery",
+      "order": 3,
+      "tuned": false,
+      "fix_commit": "c7b238fc71f78260cd5d64e7a5a64bab99bb4ccd",
+      "hidden_tests": [
+        "internal/pipe/winget/winget_test.go"
+      ],
+      "test_dir": ".",
+      "test_env": {
+        "GOTOOLCHAIN": "auto"
+      },
+      "test_cmd": [
+        "go",
+        "test",
+        "-count=1",
+        "./internal/pipe/winget/"
+      ],
+      "prompt": "Defect in GoReleaser's Windows package manager manifest generator. When a package identifier starts with a non-ASCII Unicode letter (for example an accented character), the default manifest folder path takes the first UTF-8 byte instead of the first character, producing a garbled directory name. The default path must use the lowercased first Unicode character of the package identifier while leaving ASCII identifiers unchanged. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "hono-etag-quoted-commas",
+      "repo": "hono",
+      "kind": "edit",
+      "stratum": "discovery",
+      "order": 4,
+      "tuned": true,
+      "fix_commit": "b3f127207b49a98be52d626c026f61054286e5c6",
+      "hidden_tests": [
+        "src/middleware/etag/index.test.ts"
+      ],
+      "test_dir": ".",
+      "test_cmd": [
+        "bun",
+        "test",
+        "src/middleware/etag/index.test.ts"
+      ],
+      "prompt": "Defect in Hono's conditional-request entity tag middleware. When an incoming If-None-Match header contains a quoted entity tag that itself includes a comma inside the quotes, splitting the header breaks the tag apart so a matching response does not return 304 Not Modified. Quoted entity tags containing commas must be parsed intact. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "hono-etag-retained-case",
+      "repo": "hono",
+      "kind": "edit",
+      "stratum": "discovery",
+      "order": 5,
+      "tuned": false,
+      "fix_commit": "c3053ccf14f1c4c70a0c2888eed6121b9f6c8f95",
+      "hidden_tests": [
+        "src/middleware/etag/index.test.ts"
+      ],
+      "test_dir": ".",
+      "test_cmd": [
+        "bun",
+        "test",
+        "src/middleware/etag/index.test.ts"
+      ],
+      "prompt": "Defect in Hono's conditional-request entity tag middleware. When a caller configures extra response headers to retain on 304 Not Modified responses using mixed or uppercase header names, those headers are dropped because header names are compared case-sensitively against lowercased response headers. Retained header matching must be case-insensitive. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "hono-cors-vary-origin",
+      "repo": "hono",
+      "kind": "edit",
+      "stratum": "discovery",
+      "order": 6,
+      "tuned": false,
+      "fix_commit": "8bf03c377a39226b3dbcbcadf3b342532e1dd0a8",
+      "hidden_tests": [
+        "src/middleware/cors/index.test.ts"
+      ],
+      "test_dir": ".",
+      "test_cmd": [
+        "bun",
+        "test",
+        "src/middleware/cors/index.test.ts"
+      ],
+      "prompt": "Defect in Hono's cross-origin resource sharing middleware. On OPTIONS preflight requests with a non-wildcard origin configuration, setting the Vary response header overwrites any previously added Vary values (such as Access-Control-Request-Headers or headers set by earlier middleware) instead of appending Origin to the existing Vary header. Append Origin to Vary on preflight responses so existing Vary values are preserved. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "pdm-empty-marker-pyspec",
+      "repo": "pdm",
+      "kind": "edit",
+      "stratum": "discovery",
+      "order": 7,
+      "tuned": true,
+      "fix_commit": "944a6f8fd09d10e149486675584bdafcf86343c3",
+      "hidden_tests": [
+        "tests/models/test_marker.py"
+      ],
+      "test_dir": ".",
+      "test_env": {
+        "PYTHONPATH": "src"
+      },
+      "test_cmd": [
+        "pytest",
+        "-q",
+        "tests/models/test_marker.py"
+      ],
+      "prompt": "Defect in PDM's environment marker handling. When splitting a Python version specifier out of an empty environment marker, the operation crashes or fails to return an empty marker paired with an unbounded Python specifier. Empty markers should be handled gracefully without error. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "pdm-ssl-context-cert",
+      "repo": "pdm",
+      "kind": "edit",
+      "stratum": "discovery",
+      "order": 8,
+      "tuned": false,
+      "fix_commit": "e787640ce8714704133216ddc7d22e22656399ca",
+      "hidden_tests": [
+        "tests/models/test_session.py"
+      ],
+      "test_dir": ".",
+      "test_env": {
+        "PYTHONPATH": "src"
+      },
+      "test_cmd": [
+        "pytest",
+        "-q",
+        "-k",
+        "not cached_responses and not cache_survives",
+        "tests/models/test_session.py"
+      ],
+      "prompt": "Defect in PDM's HTTP session transport setup for custom TLS configuration. Combining a custom CA certificate bundle with a client certificate raises a TypeError or mutates the shared module-level SSL context in place, and an empty client key string is not normalized to None. Build a fresh SSL context when configuring custom CA bundles and client certificates. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    },
+    {
+      "id": "pdm-uvx-update-check",
+      "repo": "pdm",
+      "kind": "edit",
+      "stratum": "discovery",
+      "order": 9,
+      "tuned": false,
+      "fix_commit": "626c6aa6edba5eacf89dc0694cf5c3e5a666cc39",
+      "hidden_tests": [
+        "tests/cli/test_utils.py"
+      ],
+      "test_dir": ".",
+      "test_env": {
+        "PYTHONPATH": "src"
+      },
+      "test_cmd": [
+        "pytest",
+        "-q",
+        "-k",
+        "uvx or uv_tool",
+        "tests/cli/test_utils.py"
+      ],
+      "prompt": "Defect in PDM's CLI self-update check. When PDM is invoked through uvx (running out of an ephemeral cache directory) or installed as a uv tool, the update checker still prompts for updates or suggests the wrong upgrade command. Running via uvx should skip update checks, and uv tool installations should be detected and given the appropriate upgrade suggestion. Find the cause in the source code and fix it. Keep the change focused on this defect. You may build and run tests; the result is graded by tests you cannot see."
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "devcouncil": {
+    "repo": "DevCouncil",
+    "language": "Rust/Go/Python/TypeScript",
+    "pin": "dbd0193a02f6443fc9733e0133169f06b978e4c6",
+    "author_owned": true,
+    "corpus": "corpus-W.txt",
+    "commit_queries": "commit-subjects.jsonl",
+    "stranger_queries": "stranger-labeled.jsonl",
+    "doc_comment_queries": "doc-comments.jsonl",
+    "runs_dir": "runs"
+  },
+  "third_party": [
+    {
+      "name": "goreleaser",
+      "language": "Go",
+      "url": "https://github.com/goreleaser/goreleaser.git",
+      "pin": "6c40150d9d0b9c01294a51a69abe35f0a865f5f4",
+      "corpus": "repos/goreleaser/corpus.txt",
+      "commit_queries": "repos/goreleaser/commit-subjects.jsonl",
+      "stranger_queries": "repos/goreleaser/stranger-labeled.jsonl",
+      "runs_dir": "repos/goreleaser/runs"
+    },
+    {
+      "name": "starship",
+      "language": "Rust",
+      "url": "https://github.com/starship/starship.git",
+      "pin": "ebcaaecd7431a014c6075414dc3c5c585a8b79ea",
+      "corpus": "repos/starship/corpus.txt",
+      "commit_queries": "repos/starship/commit-subjects.jsonl",
+      "stranger_queries": "repos/starship/stranger-labeled.jsonl",
+      "runs_dir": "repos/starship/runs"
+    },
+    {
+      "name": "hono",
+      "language": "TypeScript",
+      "url": "https://github.com/honojs/hono.git",
+      "pin": "f6e5ce1473781ffa1fa245c78c4767a78988515c",
+      "corpus": "repos/hono/corpus.txt",
+      "commit_queries": "repos/hono/commit-subjects.jsonl",
+      "stranger_queries": "repos/hono/stranger-labeled.jsonl",
+      "runs_dir": "repos/hono/runs"
+    },
+    {
+      "name": "pdm",
+      "language": "Python",
+      "url": "https://github.com/pdm-project/pdm.git",
+      "pin": "944a6f8fd09d10e149486675584bdafcf86343c3",
+      "corpus": "repos/pdm/corpus.txt",
+      "commit_queries": "repos/pdm/commit-subjects.jsonl",
+      "stranger_queries": "repos/pdm/stranger-labeled.jsonl",
+      "runs_dir": "repos/pdm/runs"
+    }
+  ]
+}
