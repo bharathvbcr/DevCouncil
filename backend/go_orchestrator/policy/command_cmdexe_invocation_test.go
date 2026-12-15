@@ -96,18 +96,33 @@ func TestCmdStringRefusesDoubleQuotes(t *testing.T) {
 	}
 }
 
-// Windows expand.exe and replace.exe write files; the gate has no model of
-// either, so inside a cmd string they are refused.
+// Unmodelled Windows writers and arbitrary custom tools inside cmd /C are
+// refused hard with RuleCommandOperandUnverifiable and marked opaque for
+// RedirectWrites/RedirectWritesInRoot, directing the caller to run them
+// directly without cmd /C.
 func TestCmdStringRefusesWindowsWriters(t *testing.T) {
-	gate := CommandGate{HardRules: true, Root: t.TempDir()}
-	task := &dc.Task{ID: "TASK-CMD", AllowedCommands: []string{"*", "expand *", "replace *"}}
+	root := t.TempDir()
+	gate := CommandGate{HardRules: true, Root: root}
+	task := &dc.Task{ID: "TASK-CMD", AllowedCommands: []string{"*", "expand *", "replace *",
+		"xcopy *", "robocopy *", "certutil *", "makecab *", "mytool *"}}
 	for _, command := range []string{
 		"cmd /C 'expand a.cab internal/other.go'",
 		"cmd /C 'replace a.txt src'",
+		"cmd /C 'xcopy payload git.cmd'",
+		"cmd /C 'robocopy src dst git.cmd'",
+		"cmd /C 'certutil -decode a.b64 git.cmd'",
+		"cmd /C 'makecab a.txt git.cmd'",
+		"cmd /C 'mytool src/main.go'",
 	} {
 		d := gate.EvaluateCommand(command, task)
-		if d.Action != Deny || d.Severity != Hard || !IsUnreadableRule(d.Rule) {
-			t.Errorf("%q = %s/%s/%s (%s); want a hard refusal", command, d.Action, d.Rule, d.Severity, d.Reason)
+		if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandOperandUnverifiable {
+			t.Errorf("%q = %s/%s/%s (%s); want hard %s", command, d.Action, d.Rule, d.Severity, d.Reason, RuleCommandOperandUnverifiable)
+		}
+		if !strings.Contains(d.Reason, "without cmd /C") {
+			t.Errorf("%q reason %q does not tell the caller to run without cmd /C", command, d.Reason)
+		}
+		if set, err := RedirectWritesInRoot(command, root); err != nil || !set.Opaque || set.OpaqueReason == "" {
+			t.Errorf("%q: %+v, %v; want RedirectWritesInRoot opaque with reason", command, set, err)
 		}
 	}
 }

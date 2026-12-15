@@ -1,12 +1,12 @@
 package com.fx.store;
 
-public class DataStore {
+public class DataStore extends BaseStore {
     public String fetch(String key) {
         return normalize(key);
     }
 
     private String normalize(String key) {
-        return key.trim();
+        return super.formatKey(key);
     }
 
     private String deadCleanup() {
