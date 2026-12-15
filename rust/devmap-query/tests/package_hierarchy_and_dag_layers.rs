@@ -402,18 +402,21 @@ fn graceful_fallback_when_repo_root_is_none() {
             name: "community-0".to_string(),
             members: vec!["pkg/core.py".to_string()],
             cohesion_score: 1.0,
+            ..Default::default()
         },
         CommunityReport {
             community_id: 1,
             name: "community-1".to_string(),
             members: vec!["pkg/sub/feature.py".to_string()],
             cohesion_score: 1.0,
+            ..Default::default()
         },
         CommunityReport {
             community_id: 2,
             name: "community-2".to_string(),
             members: vec!["other/util.py".to_string()],
             cohesion_score: 1.0,
+            ..Default::default()
         },
     ];
     let analysis = analysis_with_communities(&extractions, 0, communities);
