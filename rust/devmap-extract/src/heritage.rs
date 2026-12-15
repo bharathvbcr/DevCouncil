@@ -842,6 +842,7 @@ pub(crate) fn push_heritage_references(
                 assigned_to: None,
                 receiver_expr: go_embedding_qualifier(lang, clause, source)
                     .or_else(|| rust_impl_trait_qualifier(lang, clause, source)),
+                access_mode: None,
             });
         }
     }

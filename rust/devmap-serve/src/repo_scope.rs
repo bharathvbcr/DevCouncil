@@ -1456,9 +1456,10 @@ impl DamageMemory {
 /// Never falls back to another repository: a missing store or corrupt lease at
 /// the named root is a tool error naming that path.
 pub fn store_for_repo_path(raw: &str) -> Result<RepositoryRef, devmap_store::IndexError> {
-    let root = validate_repo_path(raw).map_err(|msg| {
+    let validated = validate_repo_path(raw).map_err(|msg| {
         devmap_store::IndexError::new(devmap_store::IndexState::Degraded, msg, None)
     })?;
+    let root = crate::root_resolve::resolve_worktree_root_for_store(&validated);
     let store_opt = crate::root_resolve::effective_store_for_root(&root).map_err(|msg| {
         devmap_store::IndexError::new(
             devmap_store::IndexState::Degraded,
@@ -2484,5 +2485,78 @@ mod tests {
             super::MCP_READER_MEMORY.cache_kib as usize,
             "pooled page cache budget across STORE_POOL_CAP matches single-handle MCP_READER_MEMORY"
         );
+    }
+
+    #[test]
+    fn store_for_repo_path_walks_up_to_worktree_root_and_stops_at_nested_git() {
+        let base =
+            std::env::temp_dir().join(format!("devmap-repo-scope-walkup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Monorepo with .git dir and store at root.
+        let repo = base.join("monorepo");
+        let pkg = repo.join("packages/api");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&pkg).unwrap();
+        let store = devmap_extract::paths::store_path(&repo);
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        std::fs::write(&store, b"sqlite").unwrap();
+
+        let resolved = super::store_for_repo_path(&pkg.to_string_lossy())
+            .expect("subdirectory inside indexed repo must resolve to worktree root");
+        assert_eq!(resolved.root, repo.canonicalize().unwrap());
+        assert_eq!(resolved.store, store.canonicalize().unwrap());
+
+        // Linked worktree (.git gitfile) with store at root.
+        let wt = base.join("linked-wt");
+        let wt_sub = wt.join("crates/core");
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            "gitdir: ../monorepo/.git/worktrees/linked\n",
+        )
+        .unwrap();
+        let wt_store = devmap_extract::paths::store_path(&wt);
+        std::fs::create_dir_all(wt_store.parent().unwrap()).unwrap();
+        std::fs::write(&wt_store, b"sqlite").unwrap();
+
+        let wt_resolved = super::store_for_repo_path(&wt_sub.to_string_lossy())
+            .expect("subdirectory inside gitfile worktree must resolve");
+        assert_eq!(wt_resolved.root, wt.canonicalize().unwrap());
+
+        // Unindexed worktree root: must fail naming the worktree root, never fall back.
+        let unindexed = base.join("unindexed");
+        let unindexed_sub = unindexed.join("sub/dir");
+        std::fs::create_dir_all(unindexed.join(".git")).unwrap();
+        std::fs::create_dir_all(&unindexed_sub).unwrap();
+        let err = super::store_for_repo_path(&unindexed_sub.to_string_lossy())
+            .expect_err("unindexed worktree must be rejected");
+        assert!(err.message.contains("no readable DevMap store"), "{err}");
+        assert!(
+            err.message
+                .contains(&unindexed.canonicalize().unwrap().display().to_string()),
+            "{err}"
+        );
+
+        // Nested inner repo with no store inside outer repo that has a store:
+        // must stop at inner .git and refuse, never climbing into outer.
+        let inner = repo.join("nested-inner");
+        let inner_sub = inner.join("src");
+        std::fs::create_dir_all(inner.join(".git")).unwrap();
+        std::fs::create_dir_all(&inner_sub).unwrap();
+        let nested_err = super::store_for_repo_path(&inner_sub.to_string_lossy())
+            .expect_err("nested repo without store must not climb to outer repo");
+        assert!(
+            nested_err.message.contains("no readable DevMap store"),
+            "{nested_err}"
+        );
+        assert!(
+            nested_err
+                .message
+                .contains(&inner.canonicalize().unwrap().display().to_string()),
+            "{nested_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
