@@ -1868,10 +1868,15 @@ fn reaches_end_of_chain() {
             dead_clusters: None,
             dead_clusters_truncated: 0,
             dead_clusters_incomplete: None,
+            unreachable_files: None,
+            unwired_candidates: None,
+            unwired_excluded: None,
+            unwired_incomplete: None,
             excluded: None,
             unresolved_namesakes: None,
             scope: None,
             recovery: None,
+            access_accounting: None,
         };
         collect_response_status(&truncated_resp, &mut token_status);
         assert_eq!(

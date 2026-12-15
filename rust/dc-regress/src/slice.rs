@@ -630,24 +630,20 @@ mod tests {
                 .unwrap_or_else(|| (Vec::new(), BlobIdentity::Unknown))
         }
 
-        fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, crate::WalkCompleteness) {
-            (self.callees.clone(), crate::WalkCompleteness::Complete)
+        fn cone(&self, _symbol: &str, _depth: u32) -> (Vec<ConeEntry>, crate::WalkStatus) {
+            (self.callees.clone(), crate::WalkStatus::complete())
         }
 
-        fn impacted(
-            &self,
-            _seeds: &[String],
-            _depth: u32,
-        ) -> (Vec<ConeEntry>, crate::WalkCompleteness) {
-            (self.callers.clone(), crate::WalkCompleteness::Complete)
+        fn impacted(&self, _seeds: &[String], _depth: u32) -> (Vec<ConeEntry>, crate::WalkStatus) {
+            (self.callers.clone(), crate::WalkStatus::complete())
         }
 
         fn affected_tests(
             &self,
             _seeds: &[String],
             _depth: u32,
-        ) -> (Vec<AffectedTestFile>, crate::WalkCompleteness) {
-            (Vec::new(), crate::WalkCompleteness::Complete)
+        ) -> (Vec<AffectedTestFile>, crate::WalkStatus) {
+            (Vec::new(), crate::WalkStatus::complete())
         }
 
         fn resolve_symptom(&self, _symptom: &str) -> Vec<String> {
