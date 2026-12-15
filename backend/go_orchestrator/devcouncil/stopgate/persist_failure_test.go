@@ -18,10 +18,11 @@ import (
 // reads, gap writes and schema setup all reach the real store; only the
 // verification run cannot be recorded.
 //
-// The client normally keeps one `dcstore serve` child and sends commands over
-// its stdin, where a wrapper cannot see them. So the wrapper also answers
-// `serve` the way a binary predating it does, with a JSON refusal, which moves
-// the client to one process per command (`dcstore --db <path> <command> ...`).
+// The client normally keeps one `dcstore serve-rpc` (or legacy `serve`) child
+// and sends commands over its stdin, where a wrapper cannot see them. So the
+// wrapper also answers `serve-rpc` and `serve` the way a binary predating them
+// does, with a JSON refusal, which moves the client to one process per command
+// (`dcstore --db <path> <command> ...`).
 func storeThatCannotRecordRuns(t *testing.T) *store.Client {
 	t.Helper()
 	testsupport.RequireShellFakes(t)
@@ -29,7 +30,7 @@ func storeThatCannotRecordRuns(t *testing.T) *store.Client {
 	dir := t.TempDir()
 	wrapper := filepath.Join(dir, "dcstore")
 	script := "#!/bin/sh\n" +
-		"if [ \"$3\" = serve ]; then echo '{\"ok\":false,\"error\":\"unknown command: serve\"}'; exit 2; fi\n" +
+		"if [ \"$3\" = serve ] || [ \"$3\" = serve-rpc ]; then echo '{\"ok\":false,\"error\":\"unknown command: '\"$3\"'\"}'; exit 2; fi\n" +
 		"if [ \"$3\" = gaps-replace ] || [ \"$3\" = run-record ]; then echo 'run recording refused by the test wrapper' >&2; exit 1; fi\n" +
 		"exec '" + real + "' \"$@\"\n"
 	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
