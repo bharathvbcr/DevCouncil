@@ -748,7 +748,8 @@ pub struct CloneReport {
 }
 
 /// A bloat-diagnostics report (oversized symbols and god files) with explicit
-/// measurement denominators so unmeasured files never read as clean.
+/// measurement denominators and churn provenance so unmeasured files never read
+/// as clean.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BloatReport {
     pub oversized_symbols: Response<devmap_analyze::OversizedSymbol>,
@@ -758,6 +759,9 @@ pub struct BloatReport {
     pub unmeasured_symbols: usize,
     pub total_files: usize,
     pub unmeasured_files: usize,
+    pub churn_computed: bool,
+    pub churn_unavailable_reason: String,
+    pub churn_truncated: bool,
 }
 
 /// Which section of [`GraphIntelReport`] a caller asked for.

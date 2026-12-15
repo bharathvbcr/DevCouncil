@@ -2899,6 +2899,7 @@ impl Store {
              JOIN payload_nodes n ON n.payload_id = r.payload_id
              JOIN paths p ON p.id = r.file_id
              WHERE g.id = ?1
+               AND n.kind != 'File'
              ORDER BY r.row_id, n.ord_in_file",
         )?;
         let rows = stmt.query_map(params![gen], |row| {
@@ -2925,6 +2926,9 @@ impl Store {
                 unrecognized += 1;
                 continue;
             };
+            if kind == SymbolKind::File {
+                continue;
+            }
             let (span_start, span_end) = checked_span(&path, &name, start, end)?;
             records.push(SymbolSizeRecord {
                 file_path: path,

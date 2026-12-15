@@ -2477,7 +2477,7 @@ Filter by subsystem prefix, layer name, hierarchy depth, and token budget.",
             }),
         ),
         "bloat" => (
-            "Oversized symbols and god files measured from persisted symbol spans and AST body_nodes.",
+            "Oversized symbols and god files ranked by composite risk score combining AST size, confidence-filtered coupling, and optional git churn.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2487,7 +2487,9 @@ Filter by subsystem prefix, layer name, hierarchy depth, and token budget.",
                     "min_bytes": {"type": "integer", "minimum": 1,
                         "description": "Override the minimum byte-span threshold for oversized symbols."},
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "Repository-relative file or directory (or absolute path under the indexed root) to narrow the report. Omit for the whole corpus."}
+                        "description": "Repository-relative file or directory (or absolute path under the indexed root) to narrow the report. Omit for the whole corpus."},
+                    "include_tests": {"type": "boolean",
+                        "description": "Include test paths in the bloat report (default: false)."}
                 },
                 "additionalProperties": false
             }),
@@ -3330,15 +3332,21 @@ Candidate list to verify, not a delete list.",
             "type": "object",
             "properties": {
                 "oversized_symbols": {"type": "object",
-                    "description": "A budgeted envelope of oversized symbols."},
+                    "description": "A budgeted envelope of oversized symbols ranked by composite bloat_score with fan_in, fan_out, and optional churn."},
                 "god_files": {"type": "object",
-                    "description": "A budgeted envelope of god files."},
+                    "description": "A budgeted envelope of god files ranked by composite bloat_score with fan_in, fan_out, and optional churn."},
                 "total_symbols": {"type": "integer"},
                 "measured_symbols": {"type": "integer"},
                 "unmeasured_symbols": {"type": "integer",
-                    "description": "Symbols with NULL body_nodes or unrecognized kind."},
+                    "description": "Callable symbols (Function/Method) with NULL body_nodes plus unrecognized kinds."},
                 "total_files": {"type": "integer"},
-                "unmeasured_files": {"type": "integer"}
+                "unmeasured_files": {"type": "integer"},
+                "churn_computed": {"type": "boolean",
+                    "description": "Whether git churn history was available and factored into bloat_score."},
+                "churn_unavailable_reason": {"type": "string",
+                    "description": "Reason git churn was unavailable when churn_computed is false."},
+                "churn_truncated": {"type": "boolean",
+                    "description": "Whether the git churn history window hit a truncation bound."}
             },
             "required": [
                 "oversized_symbols",
@@ -3347,7 +3355,10 @@ Candidate list to verify, not a delete list.",
                 "measured_symbols",
                 "unmeasured_symbols",
                 "total_files",
-                "unmeasured_files"
+                "unmeasured_files",
+                "churn_computed",
+                "churn_unavailable_reason",
+                "churn_truncated"
             ],
             "additionalProperties": true
         }),

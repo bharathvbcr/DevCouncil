@@ -4124,17 +4124,21 @@ impl<'a> StoreQueryEngine<'a> {
         })
     }
 
-    /// Store-backed bloat diagnostics: oversized symbols and god files.
+    /// Store-backed bloat diagnostics: oversized symbols and god files ranked
+    /// by composite risk score combining AST size, confidence-filtered graph
+    /// coupling (`Imports`/`Calls` at or above 0.4), and optional git churn.
     ///
     /// Reads symbol spans, `body_nodes`, kinds, and export flags directly from
     /// `payload_nodes` (schema v30) and reports explicit measurement
-    /// denominators so unmeasured files never read as clean.
+    /// denominators and churn provenance so unmeasured files never read as
+    /// clean.
     pub fn bloat(
         &self,
         token_budget: u32,
         min_nodes: Option<u32>,
         min_bytes: Option<usize>,
         under: Option<&str>,
+        include_tests: bool,
     ) -> anyhow::Result<BloatReport> {
         self.exit(|| {
             if min_nodes == Some(0) {
@@ -4162,16 +4166,19 @@ impl<'a> StoreQueryEngine<'a> {
                     unmeasured_symbols: 0,
                     total_files: 0,
                     unmeasured_files: 0,
+                    churn_computed: false,
+                    churn_unavailable_reason: reason.to_string(),
+                    churn_truncated: false,
                 });
             }
             self.cancel.check()?;
             let (mut records, unrecognized) = view.latest_symbol_sizes()?;
             self.cancel.check()?;
+            let repo_root = view.latest_repo_root()?;
             let scoped_unrecognized = match under {
                 None => unrecognized,
                 Some(raw) => {
-                    let root = view.latest_repo_root()?;
-                    let scope = clone_path_scope(raw, root.as_deref())
+                    let scope = clone_path_scope(raw, repo_root.as_deref())
                         .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
                     let indexed = records
                         .iter()
@@ -4196,6 +4203,33 @@ impl<'a> StoreQueryEngine<'a> {
                 }
             };
 
+            let mut edges = Vec::new();
+            if let Some((_, index)) = self.generation_edges_with_id()? {
+                for id in 0..index.len() as u32 {
+                    if id & 4095 == 0 {
+                        self.cancel.check()?;
+                    }
+                    // Matches `METRIC_FLOOR_MILLIS` (400) in `devmap_analyze::graph_intel`.
+                    if !index.admits(id, 0.4) {
+                        continue;
+                    }
+                    let stored = index.stored_edge(id);
+                    if stored.edge_kind != "Imports" && stored.edge_kind != "Calls" {
+                        continue;
+                    }
+                    edges.push(resolved_edge_from_stored(stored)?);
+                }
+            }
+            self.cancel.check()?;
+
+            let churn = match repo_root.as_deref() {
+                Some(root) => crate::inventory::churn(std::path::Path::new(root)),
+                None => devmap_analyze::FileChurn::unavailable(
+                    "no repository root was recorded for this generation, so no history was read",
+                ),
+            };
+            self.cancel.check()?;
+
             let mut thresholds = devmap_analyze::BloatThresholds::default();
             if let Some(nodes) = min_nodes {
                 thresholds.min_body_nodes = nodes;
@@ -4203,7 +4237,14 @@ impl<'a> StoreQueryEngine<'a> {
             if let Some(bytes) = min_bytes {
                 thresholds.min_symbol_bytes = bytes;
             }
-            let summary = devmap_analyze::analyze_bloat(&records, scoped_unrecognized, &thresholds);
+            let summary = devmap_analyze::analyze_bloat_with_context(
+                &records,
+                scoped_unrecognized,
+                &thresholds,
+                &edges,
+                &churn,
+                devmap_analyze::BloatOptions { include_tests },
+            );
 
             let (symbol_budget, file_budget) = if summary.god_files.is_empty() {
                 (token_budget, 1)
@@ -4227,6 +4268,9 @@ impl<'a> StoreQueryEngine<'a> {
                 unmeasured_symbols: summary.unmeasured_symbols,
                 total_files: summary.total_files,
                 unmeasured_files: summary.unmeasured_files,
+                churn_computed: summary.churn_computed,
+                churn_unavailable_reason: summary.churn_unavailable_reason,
+                churn_truncated: summary.churn_truncated,
             })
         })
     }
