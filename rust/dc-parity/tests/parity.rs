@@ -755,7 +755,54 @@ fn manvi_pin_checks_dc_verify_schema_and_flags_stale_pin() {
         let files = [
             (
                 "rust/devmap-store/src/schema.rs",
-                format!("pub const CURRENT_SCHEMA_VERSION: i32 = {};\n", owner.store),
+                format!(
+                    "pub const CURRENT_SCHEMA_VERSION: i32 = {};\npub const MIN_READER_SCHEMA_VERSION: i32 = {};\n",
+                    owner.store, owner.min_reader_store
+                ),
+            ),
+            (
+                "rust/devmap-query/src/code_graph.rs",
+                format!(
+                    "pub const CODE_GRAPH_SCHEMA_VERSION: u32 = {};\n",
+                    owner.code_graph
+                ),
+            ),
+            (
+                "rust/devmap-resolve/src/resolver/resolve_all.rs",
+                format!(
+                    "pub const RESOLUTION_REUSE_EPOCH: &str = \"{}\";\n",
+                    owner.resolution_reuse_epoch
+                ),
+            ),
+            (
+                "rust/devmap-query/src/contract.rs",
+                format!(
+                    "pub const HOST_CONTRACT_VERSION: u32 = {};\n",
+                    owner.host_contract
+                ),
+            ),
+            (
+                "rust/dc-evidence/src/lib.rs",
+                format!("pub const SCHEMA_VERSION: u32 = {};\n", owner.dc_evidence),
+            ),
+            (
+                "rust/dc-grep/src/lib.rs",
+                format!("pub const SCHEMA_VERSION: u32 = {};\n", owner.dc_grep),
+            ),
+            (
+                "rust/dc-grep/src/index.rs",
+                format!("pub const CACHE_SCHEMA: u32 = {};\n", owner.dc_grep_cache),
+            ),
+            (
+                "rust/dc-grep/src/lexical/store.rs",
+                format!("pub const SCHEMA: u32 = {};\n", owner.dc_grep_lexical_store),
+            ),
+            (
+                "rust/dc-grep/src/lexical/ingest.rs",
+                format!(
+                    "pub(crate) const ENCODED_SCHEMA: u32 = {};\n",
+                    owner.dc_grep_lexical_encoded
+                ),
             ),
             (
                 "rust/dc-store/src/lib.rs",
