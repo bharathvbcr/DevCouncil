@@ -644,3 +644,330 @@ fn composer_manifest_discovery_records_psr4_psr0_and_malformed_refusals() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn non_c_and_non_erlang_languages_do_not_bind_external_imports_by_unique_basename() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "kotlin",
+            &[
+                (
+                    "src/main/kotlin/app/App.kt",
+                    "package app\n\nimport ext.Repo\n\nfun run(r: Repo) = r.find()\n",
+                ),
+                (
+                    "unrelated/Repo.kt",
+                    "package other\n\nclass Repo {\n    fun find(): Int = 1\n}\n",
+                ),
+            ],
+        ),
+        (
+            "scala",
+            &[
+                (
+                    "src/main/scala/app/App.scala",
+                    "package app\n\nimport ext.Repo\n\nobject App\n",
+                ),
+                (
+                    "unrelated/Repo.scala",
+                    "package other\n\nclass Repo\n",
+                ),
+            ],
+        ),
+        (
+            "dart",
+            &[
+                (
+                    "lib/app.dart",
+                    "import 'package:ext/helper.dart';\nvoid main() {}\n",
+                ),
+                ("unrelated/helper.dart", "int help() => 1;\n"),
+            ],
+        ),
+        (
+            "php",
+            &[
+                (
+                    "src/App.php",
+                    "<?php\nnamespace App;\n\nuse Ext\\Repo;\nclass App {}\n",
+                ),
+                (
+                    "unrelated/Repo.php",
+                    "<?php\nnamespace Other;\nclass Repo {}\n",
+                ),
+            ],
+        ),
+        (
+            "ruby",
+            &[
+                ("bin/run.rb", "require 'ext/helper'\n"),
+                ("unrelated/helper.rb", "def help; 1; end\n"),
+            ],
+        ),
+        (
+            "lua",
+            &[
+                ("src/main.lua", "local u = require(\"ext.util\")\n"),
+                ("unrelated/util.lua", "return { f = function() return 1 end }\n"),
+            ],
+        ),
+        (
+            "luau",
+            &[
+                ("src/main.luau", "local u = require(\"ext.util\")\n"),
+                (
+                    "unrelated/util.luau",
+                    "return { f = function() return 1 end }\n",
+                ),
+            ],
+        ),
+        (
+            "r",
+            &[
+                ("R/main.R", "source(\"ext/helpers.R\")\n"),
+                ("unrelated/helpers.R", "help_fn <- function(x) x\n"),
+            ],
+        ),
+        (
+            "nix",
+            &[
+                ("default.nix", "let h = import <ext/helper.nix>; in h\n"),
+                ("unrelated/helper.nix", "{ x = 1; }\n"),
+            ],
+        ),
+        (
+            "pascal",
+            &[
+                (
+                    "src/App.pas",
+                    "unit App;\n\ninterface\n\nuses Ext.Helpers;\n\nimplementation\n\nend.\n",
+                ),
+                (
+                    "unrelated/Helpers.pas",
+                    "unit Helpers;\n\ninterface\n\nimplementation\n\nend.\n",
+                ),
+            ],
+        ),
+        (
+            "solidity",
+            &[
+                (
+                    "contracts/Token.sol",
+                    "pragma solidity ^0.8.0;\nimport \"@openzeppelin/contracts/Ownable.sol\";\ncontract Token {}\n",
+                ),
+                (
+                    "unrelated/Ownable.sol",
+                    "pragma solidity ^0.8.0;\ncontract Ownable {}\n",
+                ),
+            ],
+        ),
+        (
+            "cfml",
+            &[
+                ("index.cfm", "<cfinclude template=\"ext/header.cfm\">\n"),
+                ("unrelated/header.cfm", "<cfoutput>hi</cfoutput>\n"),
+            ],
+        ),
+    ];
+
+    for (lang, files) in cases {
+        let extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, source)| extract_file(path, source))
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+
+        let imports: Vec<_> = resolved
+            .edges
+            .iter()
+            .filter(|edge| edge.edge_kind == EdgeKind::Imports)
+            .collect();
+        assert!(
+            imports.is_empty(),
+            "{lang}: external import must not bind unrelated local file by basename, got {imports:?}"
+        );
+
+        let import_scoped_calls: Vec<_> = resolved
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.edge_kind == EdgeKind::Calls
+                    && edge.evidence.is_some_and(|ev| {
+                        ev.kind == devmap_resolve::model::ResolutionKind::ImportScoped
+                    })
+            })
+            .collect();
+        assert!(
+            import_scoped_calls.is_empty(),
+            "{lang}: external import must not create ImportScoped call edges, got {import_scoped_calls:?}"
+        );
+    }
+}
+
+type ImportConfidenceCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, &'a str);
+
+#[test]
+fn c_family_and_erlang_exact_matches_emit_import_scoped_deterministic() {
+    use devmap_extract::model::Confidence;
+    use devmap_resolve::model::ResolutionKind;
+
+    let cases: &[ImportConfidenceCase<'_>] = &[
+        (
+            "c",
+            &[
+                (
+                    "src/main.c",
+                    "#include \"util.h\"\nint main(void){return 0;}\n",
+                ),
+                ("src/util.h", "int helper(void);\n"),
+            ],
+            "src/main.c",
+            "src/util.h",
+        ),
+        (
+            "cpp",
+            &[
+                (
+                    "src/main.cpp",
+                    "#include \"core/widget.hpp\"\nint main(){return 0;}\n",
+                ),
+                ("include/core/widget.hpp", "class Widget {};\n"),
+            ],
+            "src/main.cpp",
+            "include/core/widget.hpp",
+        ),
+        (
+            "erlang",
+            &[
+                (
+                    "src/app.erl",
+                    "-module(app).\n-include(\"records.hrl\").\nrun() -> ok.\n",
+                ),
+                ("include/records.hrl", "-record(r, {a}).\n"),
+            ],
+            "src/app.erl",
+            "include/records.hrl",
+        ),
+    ];
+
+    for (lang, files, src, dst) in cases {
+        let extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, source)| extract_file(path, source))
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+
+        let edge = resolved
+            .edges
+            .iter()
+            .find(|e| {
+                e.edge_kind == EdgeKind::Imports && e.source_file == *src && e.target_file == *dst
+            })
+            .unwrap_or_else(|| panic!("{lang}: expected exact Imports edge {src} -> {dst}"));
+        assert_eq!(
+            edge.evidence.expect("resolved edge carries evidence").kind,
+            ResolutionKind::ImportScoped,
+            "{lang}: exact import match must emit ImportScoped"
+        );
+        assert_eq!(
+            edge.confidence,
+            Confidence::DETERMINISTIC,
+            "{lang}: exact import match must score at DETERMINISTIC"
+        );
+    }
+}
+
+#[test]
+fn c_family_and_erlang_basename_fallback_emits_unique_global_high_and_not_deterministic_bindings() {
+    use devmap_extract::model::Confidence;
+    use devmap_resolve::model::ResolutionKind;
+
+    let cases: &[ImportConfidenceCase<'_>] = &[
+        (
+            "c",
+            &[
+                (
+                    "app/main.c",
+                    "#include \"util.h\"\nint main(void){return 0;}\n",
+                ),
+                ("third_party/custom_inc/util.h", "int helper(void);\n"),
+            ],
+            "app/main.c",
+            "third_party/custom_inc/util.h",
+        ),
+        (
+            "cpp",
+            &[
+                (
+                    "app/main.cpp",
+                    "#include \"widget.hpp\"\nvoid run(Widget* w) { w->draw(); }\n",
+                ),
+                (
+                    "vendor/unconfigured/widget.hpp",
+                    "class Widget { public: void draw(); };\n",
+                ),
+            ],
+            "app/main.cpp",
+            "vendor/unconfigured/widget.hpp",
+        ),
+        (
+            "erlang",
+            &[
+                (
+                    "src/app.erl",
+                    "-module(app).\n-include_lib(\"mydep/include/records.hrl\").\nrun() -> ok.\n",
+                ),
+                ("deps/mydep/priv_headers/records.hrl", "-record(r, {a}).\n"),
+            ],
+            "src/app.erl",
+            "deps/mydep/priv_headers/records.hrl",
+        ),
+    ];
+
+    for (lang, files, src, dst) in cases {
+        let extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, source)| extract_file(path, source))
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+
+        let edge = resolved
+            .edges
+            .iter()
+            .find(|e| {
+                e.edge_kind == EdgeKind::Imports && e.source_file == *src && e.target_file == *dst
+            })
+            .unwrap_or_else(|| {
+                panic!("{lang}: expected basename-fallback Imports edge {src} -> {dst}")
+            });
+        assert_eq!(
+            edge.evidence.expect("resolved edge carries evidence").kind,
+            ResolutionKind::UniqueGlobal,
+            "{lang}: basename-fallback import must emit UniqueGlobal"
+        );
+        assert_eq!(
+            edge.confidence,
+            Confidence::HIGH,
+            "{lang}: basename-fallback import must score at HIGH, below DETERMINISTIC"
+        );
+
+        // Downstream calls in the C++ case must not be elevated to DETERMINISTIC
+        // through deterministic file_bindings / cstyle_included_files.
+        for call_edge in resolved
+            .edges
+            .iter()
+            .filter(|e| e.edge_kind == EdgeKind::Calls && e.source_file == *src)
+        {
+            assert!(
+                call_edge.confidence < Confidence::DETERMINISTIC,
+                "{lang}: basename-fallback include must not elevate downstream call to DETERMINISTIC, got {call_edge:?}"
+            );
+        }
+    }
+}

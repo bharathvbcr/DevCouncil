@@ -1106,8 +1106,16 @@ func Inspect(src Sources, opts Options) Result {
 		if missing := MissingArchives(opts.ArtifactsDir, required); len(missing) > 0 {
 			errs = append(errs, "required release installers missing: "+strings.Join(missing, ", "))
 		}
-		if identity != "" {
-			if missing := MissingArchives(opts.ArtifactsDir, RequiredStandaloneBundles("v"+identity)); len(missing) > 0 {
+		bundleTag := ""
+		if opts.Tag != "" {
+			if _, reason := ParseTag(opts.Tag); reason == "" {
+				bundleTag = opts.Tag
+			}
+		} else if identity != "" {
+			bundleTag = "v" + identity
+		}
+		if bundleTag != "" {
+			if missing := MissingArchives(opts.ArtifactsDir, RequiredStandaloneBundles(bundleTag)); len(missing) > 0 {
 				errs = append(errs, "required standalone bundles missing: "+strings.Join(missing, ", "))
 			}
 		}
