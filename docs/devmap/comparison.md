@@ -205,6 +205,15 @@ shows none. The difference was campaign conditions, not the release.
   were collected with three-to-five repetitions on one machine without A/A
   noise-floor calibration or SCIP-verified ground truth; do not quote them as
   population-level accuracy or noise-gated latency verdicts.
+- **The speed campaign is not an accuracy benchmark.** Population-level
+  precision, recall and incomplete-walk rates are in the separate
+  [multi-repo accuracy benchmark](../../benchmarks/results/accuracy/20261214-multirepo/REPORT.md)
+  (113 real breaking PRs and 55 `git bisect` regressions across `BurntSushi/ripgrep`,
+  `uber-go/zap`, and `colinhacks/zod`). On that external corpus,
+  blast-radius completeness is **refuted** (`devmap impact` 32.7% micro recall /
+  87.6% `walk_incomplete`; `devmap blast` 45.4% recall / 100% `complete: false`
+  vs `rg` 84.9% recall), while `devmap suspects` **passed** against `git blame`
+  recency (78.2% vs 40.0% Hit@1; 85.5% vs 81.8% Hit@5; 0.816 vs 0.566 MRR).
 - **Latency is not analysis.** Output scopes differ: DevMap `explore` returns a
   broader neighbourhood, GitNexus returns source, CodeGraph and Gortex return
   narrower traversals. Equal milliseconds are not equal answers.
@@ -213,7 +222,13 @@ shows none. The difference was campaign conditions, not the release.
   `benchmarks/competition_bench.py`; they are measured in the paired harness
   under [`benchmarks/agenttokens/`](../../benchmarks/agenttokens/README.md)
   (preregistered protocol in
-  [`benchmarks/agenttokens/PREREG.md`](../../benchmarks/agenttokens/PREREG.md)).
+  [`benchmarks/agenttokens/PREREG.md`](../../benchmarks/agenttokens/PREREG.md);
+  committed summaries for
+  [`cl-main`](../../benchmarks/agenttokens/results/cl-main/REPORT.md),
+  [`cl-trim-cold`](../../benchmarks/agenttokens/results/cl-trim-cold/REPORT.md) and
+  [`cl-trim2-cold`](../../benchmarks/agenttokens/results/cl-trim2-cold/REPORT.md):
+  no statistically detectable token or cost saving vs vanilla Claude Code on
+  caller questions).
 - **DevMap reports 106,217 unexplained call-attribution sites** on this corpus,
   the largest coverage warning any tool here volunteers about itself.
 

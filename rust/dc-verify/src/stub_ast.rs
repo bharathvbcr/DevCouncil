@@ -91,6 +91,18 @@ impl Lang {
             Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
         }
     }
+
+    /// Language key understood by [`dc_parse_repair::repair`], or `None` when
+    /// no same-width grammar-gap repair applies.
+    fn repair_lang(self) -> Option<&'static str> {
+        match self {
+            Lang::Rust => Some("rust"),
+            Lang::Go => Some("go"),
+            Lang::TypeScript => Some("typescript"),
+            Lang::Tsx => Some("tsx"),
+            _ => None,
+        }
+    }
 }
 
 /// One thing the tree showed. The caller attaches path and evidence.
@@ -245,40 +257,30 @@ fn analyze_capped(
         .set_language(&lang.grammar())
         .map_err(|_| Unparsed::NoTree)?;
     let deadline = std::time::Instant::now() + budget;
-    let mut over_budget = false;
-    let tree = {
-        // Polled by tree-sitter during the parse; returning Break cancels it.
-        let mut cancel = |_: &tree_sitter::ParseState| -> std::ops::ControlFlow<()> {
-            if std::time::Instant::now() >= deadline {
-                over_budget = true;
-                return std::ops::ControlFlow::Break(());
-            }
-            std::ops::ControlFlow::Continue(())
-        };
-        let options = tree_sitter::ParseOptions::new().progress_callback(&mut cancel);
-        let bytes = source.as_bytes();
-        parser.parse_with_options(
-            &mut |offset: usize, _| {
-                if offset < bytes.len() {
-                    &bytes[offset..]
-                } else {
-                    &[][..]
-                }
-            },
-            None,
-            Some(options),
-        )
-    };
+    let (tree, over_budget) = dc_parse_repair::parse_until(&mut parser, source, deadline);
     // A cancelled parse can hand back a partial tree describing a prefix of the
     // file; it is never read.
     if over_budget {
         return Err(Unparsed::OverBudget);
     }
-    let tree = tree.ok_or(Unparsed::NoTree)?;
-    let root = tree.root_node();
-    if root.has_error() {
-        return Err(Unparsed::SyntaxError);
+    let mut tree = tree.ok_or(Unparsed::NoTree)?;
+    if tree.root_node().has_error() {
+        let repaired = lang.repair_lang().and_then(|repair_lang| {
+            dc_parse_repair::repair(repair_lang, &mut parser, &tree, source, deadline)
+        });
+        match repaired {
+            Some(repaired) if !repaired.tree.root_node().has_error() => {
+                tree = repaired.tree;
+            }
+            _ => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(Unparsed::OverBudget);
+                }
+                return Err(Unparsed::SyntaxError);
+            }
+        }
     }
+    let root = tree.root_node();
     // The imports are read before the walk: the walk visits a call site before
     // a `use` that comes after it, and a `use` in a function or an inline
     // module names the macro for the whole file as far as this scan goes.
@@ -3033,5 +3035,199 @@ mod call_path_cap_tests {
             assert!(call.segments.len() <= MAX_CALL_PATH_SEGMENTS, "{hops} hops");
             assert_eq!(call.segments.first().map(String::as_str), Some("super"));
         }
+    }
+}
+
+#[cfg(test)]
+mod parse_repair_tests {
+    use super::*;
+
+    #[test]
+    fn rust_cfg_unix_in_struct_pattern_parses_cleanly() {
+        let src = "\
+struct Entry {
+    a: u32,
+    #[cfg(unix)]
+    b: u32,
+}
+
+pub fn read_entry(e: Entry) -> u32 {
+    let Entry {
+        a,
+        #[cfg(unix)]
+        b,
+    } = e;
+    #[cfg(unix)]
+    return a + b;
+    #[cfg(not(unix))]
+    return a;
+}
+";
+        let added: HashSet<u32> = (1..=17).collect();
+        let findings = analyze_outcome(Lang::Rust, src, &added)
+            .expect("valid Rust with #[cfg(unix)] in struct pattern must not degrade");
+        assert!(
+            findings.is_empty(),
+            "expected no findings, got {findings:?}"
+        );
+    }
+
+    #[test]
+    fn rust_cfg_unix_repair_preserves_exact_line_offsets_for_stubs() {
+        let src = "\
+struct Entry {
+    a: u32,
+    #[cfg(unix)]
+    b: u32,
+}
+
+pub fn read_entry(e: Entry) -> u32 {
+    let Entry {
+        a,
+        #[cfg(unix)]
+        b,
+    } = e;
+    let _ = a;
+    todo!(\"finish unix path\")
+}
+";
+        let added: HashSet<u32> = (7..=15).collect();
+        let findings = analyze_outcome(Lang::Rust, src, &added)
+            .expect("repaired file must still be analysed for stubs");
+        assert_eq!(
+            findings.len(),
+            1,
+            "expected 1 stub finding, got {findings:?}"
+        );
+        assert_eq!(findings[0].gate, "stub_detection");
+        assert_eq!(findings[0].severity, Severity::Blocking);
+        assert_eq!(findings[0].strength, Strength::Proven);
+        assert_eq!(
+            findings[0].line, 14,
+            "exact original line must be preserved"
+        );
+    }
+
+    #[test]
+    fn go_new_expr_parses_cleanly_and_preserves_stub_lines() {
+        let clean = "\
+package sample
+
+func makeVal() *int {
+    return new(42)
+}
+";
+        let added: HashSet<u32> = (1..=5).collect();
+        let findings = analyze_outcome(Lang::Go, clean, &added)
+            .expect("Go 1.26 new(expr) must parse cleanly after repair");
+        assert!(
+            findings.is_empty(),
+            "expected no findings, got {findings:?}"
+        );
+
+        let with_stub = "\
+package sample
+
+func makeVal() *int {
+    _ = new(42)
+    panic(\"not implemented\")
+}
+";
+        let findings = analyze_outcome(Lang::Go, with_stub, &(1..=6).collect())
+            .expect("repaired Go file must still be analysed for stubs");
+        assert_eq!(
+            findings.len(),
+            1,
+            "expected 1 stub finding, got {findings:?}"
+        );
+        assert_eq!(findings[0].line, 5, "exact original line must be preserved");
+    }
+
+    #[test]
+    fn typescript_grammar_quirks_parse_cleanly_and_detect_stubs() {
+        let clean = "\
+export type Mod = typeof import(\"./mod\");
+export type Pair = [object: string, value: number];
+export function run(x: Pair): string {
+    return x[0];
+}
+";
+        let findings = analyze_outcome(Lang::TypeScript, clean, &(1..=5).collect())
+            .expect("TypeScript grammar quirks must parse cleanly after repair");
+        assert!(
+            findings.is_empty(),
+            "expected no findings, got {findings:?}"
+        );
+
+        let with_stub = "\
+export type Mod = typeof import(\"./mod\");
+export function run(): string {
+    throw new Error(\"not implemented\");
+}
+";
+        let findings = analyze_outcome(Lang::TypeScript, with_stub, &(1..=4).collect())
+            .expect("repaired TypeScript file must still detect stubs");
+        assert_eq!(
+            findings.len(),
+            1,
+            "expected 1 stub finding, got {findings:?}"
+        );
+        assert_eq!(findings[0].line, 3, "exact original line must be preserved");
+    }
+
+    #[test]
+    fn genuine_rust_syntax_error_still_degrades_fail_closed() {
+        let broken = "\
+pub fn broken(x: u32 -> u32 {
+    x + 1
+}
+";
+        let err = analyze_outcome(Lang::Rust, broken, &(1..=3).collect())
+            .expect_err("genuine syntax error must degrade fail-closed");
+        assert_eq!(err, Unparsed::SyntaxError);
+    }
+
+    #[test]
+    fn adversarial_cfg_unix_plus_genuine_syntax_error_degrades_fail_closed() {
+        // Even though `#[cfg(unix)]` in the struct pattern reduces error count,
+        // the remaining real syntax error attempting to obscure a stub must
+        // keep the file fail-closed as Unparsed::SyntaxError.
+        let mixed = "\
+pub fn mixed(e: Entry) -> u32 {
+    let Entry { a, #[cfg(unix)] b } = e;
+    if a > 0 {
+        todo!()
+    // missing closing brace
+}
+";
+        let err = analyze_outcome(Lang::Rust, mixed, &(1..=6).collect())
+            .expect_err("partial repair with remaining syntax error must fail closed");
+        assert_eq!(err, Unparsed::SyntaxError);
+    }
+
+    #[test]
+    fn adversarial_malformed_cfg_attribute_hiding_stub_degrades_fail_closed() {
+        let malformed = "\
+pub fn hide(e: Entry) -> u32 {
+    let Entry { a, #[cfg(unix todo!()) b } = e;
+    a
+}
+";
+        let err = analyze_outcome(Lang::Rust, malformed, &(1..=4).collect())
+            .expect_err("malformed #[cfg(... attribute must not be blanked and must fail closed");
+        assert_eq!(err, Unparsed::SyntaxError);
+    }
+
+    #[test]
+    fn expired_parse_budget_returns_over_budget() {
+        let src = "pub fn f() -> u32 { let S { #[cfg(unix)] a } = s; a }\n";
+        let err = analyze_within(
+            Lang::Rust,
+            src,
+            &(1..=1).collect(),
+            std::time::Duration::ZERO,
+        )
+        .expect_err("zero budget must return OverBudget");
+        assert_eq!(err, Unparsed::OverBudget);
     }
 }
