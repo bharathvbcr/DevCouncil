@@ -16,7 +16,9 @@ use devmap_resolve::model::ResolvedEdge;
 use devmap_store::Store;
 use serde::{Deserialize, Serialize};
 
+use crate::cancel::Cancel;
 use crate::engine::resolved_edge_from_stored;
+use crate::query_view::QueryView;
 
 /// Default repo-relative path for declarative boundary rules.
 pub const DEFAULT_BOUNDARIES_CONFIG: &str = ".devcouncil/boundaries.toml";
@@ -86,13 +88,24 @@ pub fn arch_check_report(
     store: &Store,
     opts: &ArchCheckOptions,
 ) -> anyhow::Result<ArchCheckReport> {
+    arch_check_report_on_view(store, &Cancel::default(), opts)
+}
+
+/// Run an architectural check against a unified [`QueryView`] (plain store or
+/// stacked worktree overlay).
+pub(crate) fn arch_check_report_on_view(
+    view: &dyn QueryView,
+    cancel: &Cancel,
+    opts: &ArchCheckOptions,
+) -> anyhow::Result<ArchCheckReport> {
+    cancel.check()?;
     if let Some(conf) = opts.min_confidence {
         if !conf.is_finite() || !(0.0..=1.0).contains(&conf) {
             anyhow::bail!("min_confidence must be a finite number in 0.0..=1.0, got {conf}");
         }
     }
 
-    let Some(gen_id) = store.latest_generation_id()? else {
+    let Some(gen_id) = view.latest_generation_id()? else {
         let min_conf = opts
             .min_confidence
             .unwrap_or(DEFAULT_SUBSYSTEM_MIN_CONFIDENCE);
@@ -117,7 +130,7 @@ pub fn arch_check_report(
         });
     };
 
-    let repo_root = store.latest_generation_repo_root()?;
+    let repo_root = view.latest_repo_root()?;
     let (loaded_path, config) =
         load_boundary_config(repo_root.as_deref(), opts.config_path.as_deref())?;
 
@@ -133,12 +146,19 @@ pub fn arch_check_report(
         .min_confidence
         .or_else(|| config.as_ref().and_then(|c| c.defaults.min_confidence))
         .unwrap_or(DEFAULT_SUBSYSTEM_MIN_CONFIDENCE);
+    let min_confidence = devmap_store::checked_min_confidence(min_confidence)?;
 
-    let stored_edges = store.latest_edges(min_confidence)?;
-    let current_edges: Vec<ResolvedEdge> = stored_edges
-        .into_iter()
-        .map(resolved_edge_from_stored)
-        .collect::<anyhow::Result<_>>()?;
+    let mut current_edges = Vec::new();
+    if let Some((_, index)) = view.generation_edges_with_id(cancel)? {
+        for id in 0..index.len() as u32 {
+            cancel.check_every(id as usize + 1)?;
+            if !index.admits(id, min_confidence) {
+                continue;
+            }
+            current_edges.push(resolved_edge_from_stored(index.stored_edge(id))?);
+        }
+    }
+    cancel.check()?;
 
     let current_ctx = build_arch_context(store, None, granularity, default_layer_checks)?;
     let analysis = analyze_architecture_with_context(
@@ -150,12 +170,16 @@ pub fn arch_check_report(
     );
 
     let diff = if let Some(since_id) = opts.since_generation {
-        let retained = store.retained_generation_ids()?;
-        match store.edges_for_generation(since_id, min_confidence)? {
+        let retained = view.retained_generation_ids()?;
+        match view.edges_for_generation(since_id, min_confidence)? {
             Some(base_stored) => {
                 let base_edges: Vec<ResolvedEdge> = base_stored
                     .into_iter()
-                    .map(resolved_edge_from_stored)
+                    .enumerate()
+                    .map(|(idx, edge)| {
+                        cancel.check_every(idx + 1)?;
+                        resolved_edge_from_stored(edge)
+                    })
                     .collect::<anyhow::Result<_>>()?;
                 let baseline_ctx =
                     build_arch_context(store, Some(since_id), granularity, default_layer_checks)?;

@@ -13401,4 +13401,119 @@ mod attack_hook_trust {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn post_tool_diagnostics_on_stacked_lane_reflects_unwired_edits_immediately() {
+        let base = scratch("diag-stacked-unwired");
+        let main = base.join("main");
+        let lane = base.join("lane");
+        fs::create_dir_all(&main).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&main, &["init", "-b", "main"]);
+        git(&main, &["config", "user.email", "test@example.com"]);
+        git(&main, &["config", "user.name", "Test"]);
+
+        let app_src = "def run():\n    return 1\n\nif __name__ == \"__main__\":\n    run()\n";
+        let orphan_src = "def orphan_fn():\n    return 42\n";
+        fs::write(main.join("app.py"), app_src).unwrap();
+        fs::write(main.join("orphan.py"), orphan_src).unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-m", "init"]);
+        let head = git(&main, &["rev-parse", "HEAD"]);
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "lane-branch",
+                lane.to_str().unwrap(),
+            ],
+        );
+
+        {
+            let db = devmap_extract::paths::store_path(&main);
+            fs::create_dir_all(db.parent().unwrap()).unwrap();
+            let store = devmap_store::Store::open(&db).unwrap();
+            store.bind_repo_root(&main.canonicalize().unwrap()).unwrap();
+            let exts = vec![
+                devmap_extract::extract_file("app.py", app_src),
+                devmap_extract::extract_file("orphan.py", orphan_src),
+            ];
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&exts);
+            let res = resolver.resolve_all(&exts).unwrap();
+            let analysis = devmap_analyze::analyze(&exts, &res);
+            store
+                .save_generation_with_metadata(
+                    &exts,
+                    &res,
+                    &analysis,
+                    devmap_store::GenerationWriteOpts::default(),
+                    &head,
+                )
+                .unwrap();
+        }
+        devmap_query::provision_stacked_worktree(&main, &lane).unwrap();
+
+        // 1. Before wiring: orphan.py is reported as unwired on the clean stacked lane.
+        let orphan_payload = json!({"file_path": lane.join("orphan.py").to_str().unwrap()});
+        let before = compose_write_diagnostics(&lane, &orphan_payload, Duration::from_secs(5))
+            .expect("expected unwired warning for orphan.py before wiring");
+        assert!(
+            before.contains("unwired file: orphan.py"),
+            "expected unwired warning for orphan.py before wiring: {before}"
+        );
+
+        // 2. Wire orphan.py from app.py and add a brand-new unwired file in the
+        //    stacked worktree, then sync the lane's delta.
+        fs::write(
+            lane.join("app.py"),
+            "from orphan import orphan_fn\n\ndef run():\n    return orphan_fn()\n\nif __name__ == \"__main__\":\n    run()\n",
+        )
+        .unwrap();
+        fs::write(
+            lane.join("fresh_orphan.py"),
+            "def fresh_unused():\n    return 99\n",
+        )
+        .unwrap();
+        let mut stacked = devmap_query::StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+        drop(stacked);
+
+        // 3. orphan.py is now wired in the stacked overlay, so it must NOT emit
+        //    an unwired warning even though the base store still has it unwired.
+        let after_wired = compose_write_diagnostics(&lane, &orphan_payload, Duration::from_secs(5));
+        assert!(
+            after_wired
+                .as_deref()
+                .is_none_or(|text| !text.contains("unwired file: orphan.py")),
+            "wired stacked file must not emit stale base unwired warning: {after_wired:?}"
+        );
+
+        // 4. fresh_orphan.py exists only in the stacked overlay and must emit an
+        //    unwired warning immediately.
+        let fresh_payload = json!({"file_path": lane.join("fresh_orphan.py").to_str().unwrap()});
+        let after_added = compose_write_diagnostics(&lane, &fresh_payload, Duration::from_secs(5))
+            .expect("expected unwired warning for stacked fresh_orphan.py");
+        assert!(
+            after_added.contains("unwired file: fresh_orphan.py"),
+            "expected stacked unwired warning for fresh_orphan.py: {after_added}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
