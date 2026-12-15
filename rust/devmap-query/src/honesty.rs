@@ -42,6 +42,10 @@ pub enum HonestyCategory {
     ParseFailure,
     SearchScope,
     Overlay,
+    StaleStore,
+    UnexaminedRepo,
+    ManifestGap,
+    CrossRepoSkipped,
     Other,
 }
 
@@ -360,5 +364,18 @@ mod tests {
         );
         assert_eq!(multi.depth_only(), None);
         assert_eq!(multi.severity(), Some(HonestySeverity::Warning));
+    }
+
+    #[test]
+    fn federated_categories_serialize_in_snake_case() {
+        for (cat, expected) in [
+            (HonestyCategory::StaleStore, "\"stale_store\""),
+            (HonestyCategory::UnexaminedRepo, "\"unexamined_repo\""),
+            (HonestyCategory::ManifestGap, "\"manifest_gap\""),
+            (HonestyCategory::CrossRepoSkipped, "\"cross_repo_skipped\""),
+        ] {
+            let encoded = serde_json::to_string(&cat).expect("serialize category");
+            assert_eq!(encoded, expected);
+        }
     }
 }

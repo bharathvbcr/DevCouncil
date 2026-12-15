@@ -158,7 +158,9 @@ func argumentCommandWord(words []shellWord) int {
 // script, so neither reading can mistake a GNU script for it.
 func sedWrites(args []shellWord) ([]string, bool) {
 	inPlace, haveScript, endOfOptions := false, false, false
+	scriptOpaque := false
 	suffix := ""
+	var scripts []string
 	var operands []string
 	for k := 0; k < len(args); k++ {
 		w := args[k].text
@@ -178,13 +180,23 @@ func sedWrites(args []shellWord) ([]string, bool) {
 				if hasValue {
 					suffix = value
 				}
-			case "expression", "file":
+			case "expression":
 				haveScript = true
 				if !hasValue {
+					if k+1 < len(args) {
+						k++
+						value = args[k].text
+					}
+				}
+				scripts = append(scripts, value)
+			case "file":
+				haveScript = true
+				scriptOpaque = true
+				if !hasValue && k+1 < len(args) {
 					k++
 				}
 			case "line-length":
-				if !hasValue {
+				if !hasValue && k+1 < len(args) {
 					k++
 				}
 			}
@@ -205,35 +217,354 @@ func sedWrites(args []shellWord) ([]string, bool) {
 			case 'e', 'f', 'l':
 				// The option's argument is the rest of the cluster, or the
 				// next word when the cluster ends here.
-				if cluster[c] != 'l' {
-					haveScript = true
-				}
-				if c+1 == len(cluster) {
+				value := cluster[c+1:]
+				if value == "" && k+1 < len(args) {
 					k++
+					value = args[k].text
+				}
+				switch cluster[c] {
+				case 'e':
+					haveScript = true
+					scripts = append(scripts, value)
+				case 'f':
+					haveScript = true
+					scriptOpaque = true
 				}
 				c = len(cluster)
 			}
 		}
 	}
-	if !inPlace {
-		return nil, false
-	}
 	if !haveScript && len(operands) > 0 {
+		scripts = append(scripts, operands[0])
 		operands = operands[1:]
 	}
 	var targets []string
-	opaque := suffix != "" && unresolvableWord(suffix)
-	for _, file := range operands {
-		if file == "-" {
-			continue // standard input, which sed refuses to edit in place
-		}
-		if unresolvableWord(file) {
+	opaque := scriptOpaque
+	if inPlace {
+		if suffix != "" && unresolvableWord(suffix) {
 			opaque = true
-			continue
+		}
+		for _, file := range operands {
+			if file == "-" {
+				continue // standard input, which sed refuses to edit in place
+			}
+			if unresolvableWord(file) {
+				opaque = true
+				continue
+			}
+			targets = append(targets, file)
+			if suffix != "" && !unresolvableWord(suffix) {
+				targets = append(targets, sedBackupName(file, suffix))
+			}
+		}
+	}
+	for _, script := range scripts {
+		st, sop := sedScriptWrites(script)
+		targets = append(targets, st...)
+		opaque = opaque || sop
+	}
+	return targets, opaque
+}
+
+// sedScriptWrites scans an inline sed script for commands that write files
+// (w, W, s///w) or execute shell commands (GNU e, s///e). It returns any
+// literal write targets found and whether any write/execute directive is
+// opaque (ambiguous, unresolvable, or shell-executing).
+func sedScriptWrites(script string) ([]string, bool) {
+	var targets []string
+	opaque := false
+	n := len(script)
+	i := 0
+
+	skipSpaces := func() {
+		for i < n && (script[i] == ' ' || script[i] == '\t') {
+			i++
+		}
+	}
+
+	skipToEndOfLine := func() {
+		for i < n && script[i] != '\n' {
+			i++
+		}
+		if i < n && script[i] == '\n' {
+			i++
+		}
+	}
+
+	// skipTextBlock skips a/i/c text, following backslash-continued lines.
+	skipTextBlock := func() {
+		for {
+			for i < n && script[i] != '\n' {
+				if script[i] == '\\' && i+1 < n {
+					i += 2
+					continue
+				}
+				i++
+			}
+			if i >= n {
+				return
+			}
+			// If the line ended with an unescaped backslash, the next line is
+			// part of the same text block.
+			backslashes := 0
+			for j := i - 1; j >= 0 && script[j] == '\\'; j-- {
+				backslashes++
+			}
+			i++ // consume '\n'
+			if backslashes%2 == 0 {
+				return
+			}
+		}
+	}
+
+	// skipDelimited advances past a delimited sed pattern (regex or y/s part)
+	// starting immediately after the opening delimiter. When bracketClass is
+	// true, [...] character classes protect the delimiter inside them.
+	skipDelimited := func(delim byte, bracketClass bool) bool {
+		for i < n {
+			ch := script[i]
+			if ch == '\\' {
+				if i+1 >= n {
+					return false
+				}
+				i += 2
+				continue
+			}
+			if bracketClass && ch == '[' {
+				i++
+				if i < n && script[i] == '^' {
+					i++
+				}
+				if i < n && script[i] == ']' {
+					i++
+				}
+				closed := false
+				for i < n {
+					if script[i] == '[' && i+1 < n && (script[i+1] == ':' || script[i+1] == '.' || script[i+1] == '=') {
+						marker := script[i+1]
+						i += 2
+						for i+1 < n && !(script[i] == marker && script[i+1] == ']') {
+							i++
+						}
+						if i+1 < n {
+							i += 2
+						}
+						continue
+					}
+					if script[i] == ']' {
+						i++
+						closed = true
+						break
+					}
+					i++
+				}
+				if !closed {
+					return false
+				}
+				continue
+			}
+			if ch == delim {
+				i++
+				return true
+			}
+			if ch == '\n' {
+				return false
+			}
+			i++
+		}
+		return false
+	}
+
+	consumeWriteTarget := func() {
+		skipSpaces()
+		start := i
+		for i < n && script[i] != '\n' {
+			i++
+		}
+		file := strings.TrimRight(script[start:i], "\r")
+		if i < n && script[i] == '\n' {
+			i++
+		}
+		if file == "" || unresolvableWord(file) {
+			opaque = true
+			return
 		}
 		targets = append(targets, file)
-		if suffix != "" && !opaque {
-			targets = append(targets, sedBackupName(file, suffix))
+	}
+
+	// skipAddress skips one sed address (line number, $, /re/, \<delim>re<delim>,
+	// or GNU +N / ~N). Returns (matched, ok).
+	skipAddress := func() (bool, bool) {
+		skipSpaces()
+		if i >= n {
+			return false, true
+		}
+		ch := script[i]
+		switch {
+		case ch >= '0' && ch <= '9':
+			for i < n && script[i] >= '0' && script[i] <= '9' {
+				i++
+			}
+			if i < n && script[i] == '~' {
+				i++
+				for i < n && script[i] >= '0' && script[i] <= '9' {
+					i++
+				}
+			}
+			return true, true
+		case ch == '$':
+			i++
+			return true, true
+		case ch == '+' || ch == '~':
+			i++
+			for i < n && script[i] >= '0' && script[i] <= '9' {
+				i++
+			}
+			return true, true
+		case ch == '/':
+			i++
+			if !skipDelimited('/', true) {
+				return true, false
+			}
+			for i < n && (script[i] == 'I' || script[i] == 'M') {
+				i++
+			}
+			return true, true
+		case ch == '\\':
+			if i+1 >= n || script[i+1] == '\n' {
+				return true, false
+			}
+			delim := script[i+1]
+			i += 2
+			if !skipDelimited(delim, true) {
+				return true, false
+			}
+			for i < n && (script[i] == 'I' || script[i] == 'M') {
+				i++
+			}
+			return true, true
+		}
+		return false, true
+	}
+
+	for i < n {
+		skipSpaces()
+		if i >= n {
+			break
+		}
+		if script[i] == ';' || script[i] == '\n' || script[i] == '\r' || script[i] == '}' || script[i] == '{' {
+			i++
+			continue
+		}
+		if script[i] == '#' {
+			skipToEndOfLine()
+			continue
+		}
+
+		// Optional address or address range.
+		if matched, ok := skipAddress(); !ok {
+			opaque = true
+			break
+		} else if matched {
+			skipSpaces()
+			if i < n && script[i] == ',' {
+				i++
+				if _, ok2 := skipAddress(); !ok2 {
+					opaque = true
+					break
+				}
+			}
+		}
+
+		// Optional negation(s) and whitespace before the command.
+		for {
+			skipSpaces()
+			if i < n && script[i] == '!' {
+				i++
+				continue
+			}
+			break
+		}
+		if i >= n {
+			break
+		}
+		if script[i] == ';' || script[i] == '\n' || script[i] == '\r' || script[i] == '}' || script[i] == '{' {
+			i++
+			continue
+		}
+		if script[i] == '#' {
+			skipToEndOfLine()
+			continue
+		}
+
+		cmd := script[i]
+		i++
+		switch cmd {
+		case 'w', 'W':
+			consumeWriteTarget()
+		case 'e':
+			opaque = true
+			skipToEndOfLine()
+		case 's':
+			if i >= n || script[i] == '\n' || script[i] == '\\' {
+				opaque = true
+				skipToEndOfLine()
+				continue
+			}
+			delim := script[i]
+			i++
+			if !skipDelimited(delim, true) || !skipDelimited(delim, false) {
+				opaque = true
+				skipToEndOfLine()
+				continue
+			}
+			// Parse substitution flags until command terminator.
+		flagLoop:
+			for i < n {
+				f := script[i]
+				switch {
+				case f == ' ' || f == '\t' || f == 'g' || f == 'p' || f == 'i' || f == 'I' || f == 'm' || f == 'M' || (f >= '0' && f <= '9'):
+					i++
+				case f == 'e':
+					opaque = true
+					i++
+				case f == 'w':
+					i++
+					consumeWriteTarget()
+					break flagLoop
+				case f == ';' || f == '\n' || f == '\r' || f == '}' || f == '#':
+					break flagLoop
+				default:
+					opaque = true
+					skipToEndOfLine()
+					break flagLoop
+				}
+			}
+		case 'y':
+			if i >= n || script[i] == '\n' || script[i] == '\\' {
+				opaque = true
+				skipToEndOfLine()
+				continue
+			}
+			delim := script[i]
+			i++
+			if !skipDelimited(delim, false) || !skipDelimited(delim, false) {
+				opaque = true
+				skipToEndOfLine()
+			}
+		case 'a', 'i', 'c':
+			skipTextBlock()
+		case 'r', 'R':
+			skipToEndOfLine()
+		case ':', 'b', 't', 'T', 'q', 'Q', 'l', 'v':
+			for i < n && script[i] != ';' && script[i] != '\n' && script[i] != '\r' && script[i] != '}' && script[i] != '#' {
+				i++
+			}
+		case 'p', 'P', 'd', 'D', 'n', 'N', 'h', 'H', 'g', 'G', 'x', '=', 'z', 'F':
+			// Single-character non-writing command.
+		default:
+			opaque = true
+			skipToEndOfLine()
 		}
 	}
 	return targets, opaque

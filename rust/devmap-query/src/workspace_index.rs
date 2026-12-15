@@ -36,7 +36,7 @@ use crate::federate::{
 pub const WORKSPACE_INDEX_FILENAME: &str = "workspace_index.sqlite";
 
 /// Current SQLite `PRAGMA user_version` for `workspace_index.sqlite`.
-pub const WORKSPACE_INDEX_SCHEMA_VERSION: i32 = 1;
+pub const WORKSPACE_INDEX_SCHEMA_VERSION: i32 = 2;
 
 /// Maximum parallel worker threads used when refreshing changed repositories.
 const MAX_SYNC_WORKERS: usize = 8;
@@ -318,9 +318,15 @@ CREATE TABLE IF NOT EXISTS symbol_refs (
 );
 CREATE INDEX IF NOT EXISTS idx_symbol_refs_repo_bare
     ON symbol_refs(repo_name, bare_name);
+
+CREATE TABLE IF NOT EXISTS repo_providers (
+    repo_name TEXT PRIMARY KEY,
+    provided_json TEXT NOT NULL
+);
 "#;
 
 const DROP_ALL_SQL: &str = r#"
+DROP TABLE IF EXISTS repo_providers;
 DROP TABLE IF EXISTS symbol_refs;
 DROP TABLE IF EXISTS entry_name_refs;
 DROP TABLE IF EXISTS metal_entry_points;
@@ -528,6 +534,22 @@ impl WorkspaceIndexReader {
         } else {
             None
         }
+    }
+
+    /// Cached provider declarations (Go modules, Rust crates, Python packages,
+    /// root `package.json`, and manifest refusals) for `repo_name`.
+    pub(crate) fn repo_provided(
+        &self,
+        repo_name: &str,
+    ) -> Option<crate::engine::workspace::Provided> {
+        let json: String = self
+            .conn
+            .prepare_cached("SELECT provided_json FROM repo_providers WHERE repo_name = ?1")
+            .ok()?
+            .query_row(params![repo_name], |row| row.get(0))
+            .optional()
+            .ok()??;
+        serde_json::from_str(&json).ok()
     }
 
     /// Metal entry points cached for `repo_name`: `(file_path, name, qualified_name)`.
@@ -816,6 +838,7 @@ fn decode_import_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedFileImpo
 struct RepoSnapshot {
     repo_name: String,
     stamp: RepoStamp,
+    provided: crate::engine::workspace::Provided,
     definitions: Vec<DefRow>,
     imports: Vec<ImportRow>,
     reexports: Vec<ReexportRow>,
@@ -883,6 +906,7 @@ fn build_repo_snapshot(
     db_path: String,
     generation_id: u32,
     pending_count: usize,
+    provided: crate::engine::workspace::Provided,
     extractions: Vec<Extraction>,
 ) -> RepoSnapshot {
     let mut definitions = Vec::new();
@@ -1041,6 +1065,7 @@ fn build_repo_snapshot(
             pending_count,
             dynamic_import_count,
         },
+        provided,
         definitions,
         imports,
         reexports,
@@ -1051,6 +1076,10 @@ fn build_repo_snapshot(
 }
 
 fn delete_repo_rows(tx: &rusqlite::Transaction<'_>, repo_name: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM repo_providers WHERE repo_name = ?1",
+        params![repo_name],
+    )?;
     tx.execute(
         "DELETE FROM repo_import_names WHERE repo_name = ?1",
         params![repo_name],
@@ -1213,6 +1242,14 @@ fn write_repo_snapshot(conn: &mut Connection, snapshot: &RepoSnapshot) -> Result
         }
     }
 
+    let provided_json = serde_json::to_string(&snapshot.provided)
+        .context("failed to serialize cached repo providers")?;
+    tx.execute(
+        "INSERT OR REPLACE INTO repo_providers (repo_name, provided_json)
+         VALUES (?1, ?2)",
+        params![&snapshot.repo_name, &provided_json],
+    )?;
+
     tx.execute(
         "INSERT OR REPLACE INTO repo_stamps
          (repo_name, root_path, db_path, generation_id, pending_count, dynamic_import_count, synced_at_ms)
@@ -1344,14 +1381,20 @@ pub fn sync_workspace_index(workspace: &OpenedWorkspace) -> Result<WorkspaceSync
                     let outcome = match workspace.open_entry_with(entry, Freshness::GenerationOnly)
                     {
                         Ok(opened) => match workspace.read_extractions(&opened) {
-                            Ok(extractions) => Ok(build_repo_snapshot(
-                                opened.spec.name.clone(),
-                                opened.resolved_root.display().to_string(),
-                                opened.db_path.display().to_string(),
-                                opened.latest_generation,
-                                opened.pending_count,
-                                extractions,
-                            )),
+                            Ok(extractions) => {
+                                let provided = crate::engine::workspace::provided_modules(
+                                    &opened.resolved_root,
+                                );
+                                Ok(build_repo_snapshot(
+                                    opened.spec.name.clone(),
+                                    opened.resolved_root.display().to_string(),
+                                    opened.db_path.display().to_string(),
+                                    opened.latest_generation,
+                                    opened.pending_count,
+                                    provided,
+                                    extractions,
+                                ))
+                            }
                             Err(unread) => {
                                 let reason = match unread {
                                     crate::federate::ExtractionsUnread::Failed(err) => {
@@ -1417,4 +1460,181 @@ pub fn sync_workspace_index(workspace: &OpenedWorkspace) -> Result<WorkspaceSync
         synced_repos,
         unchanged_repos,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::link_candidates;
+    use crate::engine::workspace::LIVE_PROVIDED_MODULES_CALLS;
+    use crate::federate::{federate_impact_in, FederateOptions};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-ws-providers-{tag}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap_or(dir)
+    }
+
+    fn build_indexed_repo(root: &Path, files: &[(&str, &str)]) {
+        std::fs::create_dir_all(root).unwrap();
+        for (rel, body) in files {
+            let full = root.join(rel);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, body).unwrap();
+        }
+        let db_path = devmap_extract::paths::store_path(root);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = devmap_store::Store::open(&db_path).unwrap();
+        let extractions = devmap_extract::extract_tree(root).unwrap();
+        let resolution = devmap_resolve::Resolver::new()
+            .resolve_all(&extractions)
+            .unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        store
+            .save_generation_with_opts(
+                &extractions,
+                &resolution,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(root.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn synced_workspace_uses_cached_providers_and_falls_back_on_schema_mismatch() {
+        let base = scratch_dir("cached-providers");
+        let provider = base.join("provider");
+        let consumer = base.join("consumer");
+
+        build_indexed_repo(
+            &provider,
+            &[
+                ("go.mod", "module example.dev/provider\n\ngo 1.22\n"),
+                (
+                    "api.go",
+                    "package provider\n\nfunc SharedFn() int { return 7 }\n",
+                ),
+                ("package.json", r#"{"name": "provider-pkg"}"#),
+            ],
+        );
+        build_indexed_repo(
+            &consumer,
+            &[
+                ("go.mod", "module example.dev/consumer\n\ngo 1.22\n"),
+                (
+                    "main.go",
+                    "package main\n\nimport \"example.dev/provider\"\n\nfunc Run() int { return provider.SharedFn() }\n",
+                ),
+            ],
+        );
+
+        let manifest = base.join("workspace.json");
+        let registry = serde_json::json!({
+            "version": 1,
+            "repos": [
+                { "name": "provider", "root": provider.display().to_string() },
+                { "name": "consumer", "root": consumer.display().to_string() },
+            ]
+        });
+        std::fs::write(&manifest, serde_json::to_string_pretty(&registry).unwrap()).unwrap();
+
+        let ws = OpenedWorkspace::from_manifest(
+            &manifest,
+            &FederateOptions {
+                allow_external_roots: true,
+                registry_owner: None,
+            },
+            Freshness::GenerationOnly,
+        )
+        .unwrap();
+        let report = sync_workspace_index(&ws).unwrap();
+        assert_eq!(report.repos_synced, 2);
+
+        // Verify schema version is 2 and `repo_providers` is populated.
+        let reader = WorkspaceIndexReader::open_read_only(&manifest).expect("open cache");
+        let cached_provider = reader
+            .repo_provided("provider")
+            .expect("provider cached in repo_providers");
+        assert!(cached_provider
+            .declared
+            .iter()
+            .any(|d| d.prefix == "example.dev/provider"));
+        assert!(cached_provider
+            .declared
+            .iter()
+            .any(|d| d.prefix == "provider-pkg"));
+        drop(reader);
+
+        // Synced `workspace links` and `federate impact` must execute zero live
+        // `provided_modules` calls for repositories with matching stamps.
+        let before_links = LIVE_PROVIDED_MODULES_CALLS.with(|c| c.get());
+        let links = link_candidates(&ws).unwrap();
+        let after_links = LIVE_PROVIDED_MODULES_CALLS.with(|c| c.get());
+        assert_eq!(
+            after_links, before_links,
+            "synced link_candidates must not run live provided_modules"
+        );
+        assert!(
+            links
+                .links
+                .iter()
+                .any(|l| l.from_repo == "consumer" && l.to_repo == "provider"),
+            "expected consumer -> provider link: {:?}",
+            links.links
+        );
+
+        let before_impact = LIVE_PROVIDED_MODULES_CALLS.with(|c| c.get());
+        let impact = federate_impact_in(&ws, "SharedFn", None, 100).unwrap();
+        let after_impact = LIVE_PROVIDED_MODULES_CALLS.with(|c| c.get());
+        assert_eq!(
+            after_impact, before_impact,
+            "synced federate_impact_in must not run live provided_modules"
+        );
+        assert!(
+            impact.hits.iter().any(|h| h.repo == "consumer"),
+            "expected consumer impact hit: {:?}",
+            impact.hits
+        );
+
+        // Downgrading `PRAGMA user_version` to 1 (schema mismatch) must
+        // transparently fall back to live `provided_modules` without failing.
+        let cache_path = workspace_index_path(&manifest);
+        {
+            let conn = Connection::open(&cache_path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        }
+        assert!(WorkspaceIndexReader::open_read_only(&manifest).is_none());
+
+        let before_fallback = LIVE_PROVIDED_MODULES_CALLS.with(|c| c.get());
+        let fallback_links = link_candidates(&ws).unwrap();
+        let after_fallback = LIVE_PROVIDED_MODULES_CALLS.with(|c| c.get());
+        assert!(
+            after_fallback > before_fallback,
+            "schema-mismatched cache must fall back to live provided_modules"
+        );
+        assert_eq!(fallback_links.links.len(), links.links.len());
+
+        // Re-syncing cleanly rebuilds the v1 cache to v2.
+        let rebuilt = sync_workspace_index(&ws).unwrap();
+        assert_eq!(rebuilt.repos_synced, 2);
+        assert!(WorkspaceIndexReader::open_read_only(&manifest).is_some());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

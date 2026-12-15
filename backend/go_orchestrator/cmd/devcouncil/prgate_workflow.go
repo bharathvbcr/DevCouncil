@@ -46,6 +46,15 @@ type prGateEvalOptions struct {
 
 	StrictUnattributed   bool
 	FullSuiteVerifiedSHA string
+
+	// EnforceCoverage and MinCoverageRatio come from trusted CLI flags (never
+	// the PR tree) and turn on strict diff-coverage enforcement.
+	EnforceCoverage  bool
+	MinCoverageRatio float64
+
+	// CheckCollisions compares blast seeds against branch symbol claims in
+	// refs/notes/waylode-claims on local remote-tracking heads.
+	CheckCollisions bool
 }
 
 func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.Report, int) {
@@ -150,14 +159,16 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	}
 
 	rangeRes := verify.RunRange(ctx, verify.RangeInput{
-		Root:         opts.Root,
-		BaseSHA:      mergeBaseSHA,
-		HeadSHA:      headSHA,
-		GateMode:     opts.Mode,
-		State:        state,
-		GitErr:       rangeGitErr,
-		Rigor:        rigorClient,
-		CoveragePath: opts.CoveragePath,
+		Root:             opts.Root,
+		BaseSHA:          mergeBaseSHA,
+		HeadSHA:          headSHA,
+		GateMode:         opts.Mode,
+		State:            state,
+		GitErr:           rangeGitErr,
+		Rigor:            rigorClient,
+		CoveragePath:     opts.CoveragePath,
+		EnforceCoverage:  opts.EnforceCoverage,
+		MinCoverageRatio: opts.MinCoverageRatio,
 	})
 	if dcverifyErr != nil && rangeRes.RigorError {
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
@@ -237,6 +248,12 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		}
 	}
 
+	var collisions *prgate.CollisionCheckResult
+	if opts.CheckCollisions {
+		res := prgate.CheckRemoteClaimCollisions(ctx, git, blast, headSHA, opts.BaseSHA)
+		collisions = &res
+	}
+
 	repoMap, _ := repomap.LoadForRoot(opts.Root)
 	sarifInputs := prgate.LoadSARIFInputs(opts.SARIFInputs)
 
@@ -264,6 +281,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		StrictUnattributed:   opts.StrictUnattributed,
 		FullSuiteVerifiedSHA: opts.FullSuiteVerifiedSHA,
 		SARIFInputs:          sarifInputs,
+		Collisions:           collisions,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
@@ -544,6 +562,8 @@ func runPRGateAction(args []string) int {
 		// Same default as `pr-gate --access-provenance`: the advisory
 		// adapter never changes the exit code.
 		AccessProvenance: true,
+		// Same default as `pr-gate --check-collisions`.
+		CheckCollisions: true,
 	})
 
 	outcome := rep.Outcome
