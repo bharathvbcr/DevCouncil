@@ -118,6 +118,7 @@ fn no_always_empty_field_ships_without_provenance() {
         ("package_managers", "package_managers_computed"),
         ("test_commands", "test_commands_computed"),
         ("import_blind_files", "import_blind_files_computed"),
+        ("auxiliary_areas", "auxiliary_areas_computed"),
     ] {
         assert!(
             map.get(field).is_some(),
