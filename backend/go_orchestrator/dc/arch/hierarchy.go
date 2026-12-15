@@ -103,6 +103,14 @@ func (h *HierarchyAdapter) Client() *devmap.Client {
 	return h.client
 }
 
+// Areas returns the architectural areas from the underlying DevMap graph, if any.
+func (h *HierarchyAdapter) Areas() []repomap.AreaSummary {
+	if h == nil || h.graph == nil {
+		return nil
+	}
+	return h.graph.Areas()
+}
+
 // AreaForPath implements policy.SubsystemMap. It resolves a repository-relative
 // path to its hierarchical subsystem identifier.
 func (h *HierarchyAdapter) AreaForPath(p string) (string, bool) {

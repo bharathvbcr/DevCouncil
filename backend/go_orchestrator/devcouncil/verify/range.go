@@ -8,8 +8,10 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/arch"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
@@ -63,6 +65,7 @@ const (
 	DegradedStubASTFallback         = "stub_ast_degraded"
 	DegradedBinarySecretScanSkipped = "binary_secret_scan_skipped"
 	DegradedArchitectureBoundary    = "architecture_boundary_degraded"
+	DegradedDevMapConeIncomplete    = "devmap_cone_incomplete"
 )
 
 // RangeDegraded is one structured degradation observed during range verification.
@@ -101,6 +104,8 @@ type RangeInput struct {
 	GitErr                error
 	Rigor                 *dcverify.Client
 	CoveragePath          string
+	DevMap                *devmap.Client
+	PlannedFiles          []dc.PlannedFile
 	DevMapCone            *DevMapConeEvidence
 	Hierarchy             *arch.HierarchyAdapter
 	AllowedSubsystems     []string
@@ -780,16 +785,23 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			}
 			binaryPlanned = binaryPlanned[:maxToolStateBinaryPaths]
 		}
-		coneEvidence := in.DevMapCone
-		if coneEvidence == nil && (in.Hierarchy != nil || len(in.AllowedSubsystems) > 0 || len(in.ProtectedLayers) > 0) {
-			coneEvidence = BuildDevMapConeEvidence(
-				ctx,
-				in.Hierarchy,
-				in.State.Changed,
-				in.AllowedSubsystems,
-				in.ProtectedLayers,
-				in.AllowedDependencyCone,
-			)
+		devMapCone := in.DevMapCone
+		if devMapCone == nil {
+			var symCone, archCone *DevMapConeEvidence
+			if in.DevMap != nil {
+				symCone = CollectDevMapCone(ctx, in.DevMap, in.Root, in.State.Changed, in.PlannedFiles, in.BaseSHA)
+			}
+			if in.Hierarchy != nil || len(in.AllowedSubsystems) > 0 || len(in.ProtectedLayers) > 0 {
+				archCone = BuildDevMapConeEvidence(
+					ctx,
+					in.Hierarchy,
+					in.State.Changed,
+					in.AllowedSubsystems,
+					in.ProtectedLayers,
+					in.AllowedDependencyCone,
+				)
+			}
+			devMapCone = mergeDevMapConeEvidence(symCone, archCone)
 		}
 		inner := Input{
 			Root:         in.Root,
@@ -800,15 +812,20 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			DiffEmpty:    in.State.Empty,
 			Rigor:        in.Rigor,
 			CoveragePath: in.CoveragePath,
-			DevMapCone:   coneEvidence,
+			DevMapCone:   devMapCone,
 		}
 		if inner.DevMapCone != nil {
 			cone := VerifyDevMapCone(taskID, *inner.DevMapCone)
 			gaps = append(gaps, cone.Gaps...)
 			meta.DegradedReasons = append(meta.DegradedReasons, cone.DegradedReasons...)
+			degradedCode := DegradedDevMapConeIncomplete
+			if len(in.AllowedSubsystems) > 0 || len(in.ProtectedLayers) > 0 ||
+				len(inner.DevMapCone.AllowedSubsystems) > 0 || len(inner.DevMapCone.ProtectedLayerViolations) > 0 {
+				degradedCode = DegradedArchitectureBoundary
+			}
 			for _, reason := range cone.DegradedReasons {
 				res.Degraded = append(res.Degraded, RangeDegraded{
-					Code:   DegradedArchitectureBoundary,
+					Code:   degradedCode,
 					Detail: reason,
 				})
 			}

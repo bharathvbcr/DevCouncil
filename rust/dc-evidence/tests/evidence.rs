@@ -750,10 +750,76 @@ fn additive_side_fields_default_when_absent() {
     assert!(parsed.outcome.is_none());
     assert!(parsed.policy_sha256.is_none());
     assert!(parsed.interventions.is_empty());
+    assert!(parsed.subsystem_ids.is_empty());
     assert_eq!(
         verify(CONTRACT, &bytes, &expected(), &inputs())
             .unwrap()
             .verdict,
         Verdict::Passed
     );
+}
+
+#[test]
+fn subsystem_ids_are_optional_validated_and_preserve_deny_unknown_fields() {
+    // Legacy v1 contract without subsystem_ids parses cleanly with empty default.
+    let legacy_contract = parse_contract(CONTRACT).expect("legacy v1 contract must parse");
+    assert!(legacy_contract.subsystem_ids.is_empty());
+    assert!(
+        legacy_contract
+            .criteria
+            .iter()
+            .all(|c| c.subsystem_ids.is_empty())
+    );
+
+    // Contract and Criterion with subsystem_ids parse and round-trip cleanly.
+    let mut contract_val: serde_json::Value = serde_json::from_slice(CONTRACT).unwrap();
+    contract_val["subsystem_ids"] =
+        serde_json::json!(["backend/go_orchestrator/devcouncil/verify"]);
+    contract_val["criteria"][0]["subsystem_ids"] =
+        serde_json::json!(["backend/go_orchestrator/devcouncil/prgate"]);
+    let contract_bytes = serde_json::to_vec(&contract_val).unwrap();
+    let parsed_contract = parse_contract(&contract_bytes).expect("contract with subsystem_ids");
+    assert_eq!(
+        parsed_contract.subsystem_ids,
+        vec!["backend/go_orchestrator/devcouncil/verify"]
+    );
+    assert_eq!(
+        parsed_contract.criteria[0].subsystem_ids,
+        vec!["backend/go_orchestrator/devcouncil/prgate"]
+    );
+
+    // Bundle with subsystem_ids parses and verifies cleanly against the updated contract.
+    let mut bundle_val: serde_json::Value = serde_json::from_slice(BUNDLE).unwrap();
+    bundle_val["contract_sha256"] = serde_json::json!(sha256(&contract_bytes));
+    bundle_val["subsystem_ids"] = serde_json::json!([
+        "backend/go_orchestrator/devcouncil/verify",
+        "backend/go_orchestrator/repomap"
+    ]);
+    let bundle_bytes = serde_json::to_vec(&bundle_val).unwrap();
+    let parsed_bundle = parse_bundle(&bundle_bytes).expect("bundle with subsystem_ids");
+    assert_eq!(
+        parsed_bundle.subsystem_ids,
+        vec![
+            "backend/go_orchestrator/devcouncil/verify",
+            "backend/go_orchestrator/repomap"
+        ]
+    );
+    let mut exp = expected();
+    exp.contract_sha256 = sha256(&contract_bytes);
+    let report = verify(&contract_bytes, &bundle_bytes, &exp, &inputs()).unwrap();
+    assert_eq!(report.verdict, Verdict::Passed);
+
+    // Unknown fields outside the schema are still rejected.
+    let mut bad_bundle = bundle_val.clone();
+    bad_bundle["unexpected_subsystem_field"] = serde_json::json!(true);
+    assert!(parse_bundle(&serde_json::to_vec(&bad_bundle).unwrap()).is_err());
+
+    let mut bad_contract = contract_val.clone();
+    bad_contract["unexpected_contract_field"] = serde_json::json!(true);
+    assert!(parse_contract(&serde_json::to_vec(&bad_contract).unwrap()).is_err());
+
+    // Invalid subsystem_ids (empty string or control chars) are rejected.
+    let mut empty_id_bundle = bundle_val;
+    empty_id_bundle["subsystem_ids"] = serde_json::json!([""]);
+    assert!(parse_bundle(&serde_json::to_vec(&empty_id_bundle).unwrap()).is_err());
 }

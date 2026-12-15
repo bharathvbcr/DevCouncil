@@ -811,6 +811,58 @@ type DevMapConeVerdict struct {
 	DegradedReasons []string
 }
 
+func mergeStringSets(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, s := range b {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// mergeDevMapConeEvidence combines symbol-cone evidence (from CollectDevMapCone)
+// with architectural-boundary evidence (from BuildDevMapConeEvidence).
+func mergeDevMapConeEvidence(sym, archEv *DevMapConeEvidence) *DevMapConeEvidence {
+	if sym == nil {
+		return archEv
+	}
+	if archEv == nil {
+		return sym
+	}
+	genDigest := archEv.GenerationDigest
+	if genDigest == "" {
+		genDigest = sym.GenerationDigest
+	}
+	violations := append([]ProtectedBoundaryViolation(nil), sym.ProtectedLayerViolations...)
+	violations = append(violations, archEv.ProtectedLayerViolations...)
+	return &DevMapConeEvidence{
+		WalkIncomplete:           sym.WalkIncomplete || archEv.WalkIncomplete,
+		PartialParseFiles:        mergeStringSets(sym.PartialParseFiles, archEv.PartialParseFiles),
+		Truncated:                sym.Truncated || archEv.Truncated,
+		OutOfConeTouches:         mergeStringSets(sym.OutOfConeTouches, archEv.OutOfConeTouches),
+		GenerationDigest:         genDigest,
+		TouchedSubsystems:        mergeStringSets(sym.TouchedSubsystems, archEv.TouchedSubsystems),
+		AllowedSubsystems:        mergeStringSets(sym.AllowedSubsystems, archEv.AllowedSubsystems),
+		AllowedDependencyCone:    sym.AllowedDependencyCone || archEv.AllowedDependencyCone,
+		OutOfScopeSubsystems:     mergeStringSets(sym.OutOfScopeSubsystems, archEv.OutOfScopeSubsystems),
+		ProtectedLayerViolations: violations,
+		DegradedReasons:          mergeStringSets(sym.DegradedReasons, archEv.DegradedReasons),
+	}
+}
+
 // BuildDevMapConeEvidence queries the shared DevMap hierarchy adapter to
 // produce DevMapConeEvidence for a set of changed files and declared
 // architectural boundaries. When architectural bounds are declared but the
