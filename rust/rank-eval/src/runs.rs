@@ -127,6 +127,200 @@ pub fn dcgrep_rank(
         .unwrap_or_default())
 }
 
+/// Summary telemetry collected while running a DevMap retrieval arm.
+#[derive(Debug, Default, Clone)]
+pub struct RunTelemetry {
+    pub latencies_ms: Vec<f64>,
+    pub tokens_used: Vec<u64>,
+    pub focal_counts: Vec<usize>,
+    pub neighbor_counts: Vec<usize>,
+    pub budget_exhausted: usize,
+    pub csr_used: usize,
+}
+
+impl RunTelemetry {
+    pub fn print_summary(&self, arm: &str) {
+        if self.latencies_ms.is_empty() {
+            return;
+        }
+        let mut sorted = self.latencies_ms.clone();
+        sorted.sort_by(f64::total_cmp);
+        let p50 = sorted[(sorted.len() - 1) / 2];
+        let p95 = sorted[((sorted.len() - 1) as f64 * 0.95).round() as usize];
+        let mean_ms = sorted.iter().sum::<f64>() / sorted.len() as f64;
+        if self.tokens_used.is_empty() {
+            eprintln!(
+                "rank-eval {arm}: n={} latency mean={mean_ms:.1}ms p50={p50:.1}ms p95={p95:.1}ms",
+                sorted.len()
+            );
+        } else {
+            let mean_tok =
+                self.tokens_used.iter().sum::<u64>() as f64 / self.tokens_used.len() as f64;
+            let mean_focal = self.focal_counts.iter().sum::<usize>() as f64
+                / self.focal_counts.len().max(1) as f64;
+            let mean_nbr = self.neighbor_counts.iter().sum::<usize>() as f64
+                / self.neighbor_counts.len().max(1) as f64;
+            eprintln!(
+                "rank-eval {arm}: n={} latency mean={mean_ms:.1}ms p50={p50:.1}ms p95={p95:.1}ms tokens_mean={mean_tok:.0} focal_mean={mean_focal:.1} neighbors_mean={mean_nbr:.1} budget_exhausted={} csr_used={}",
+                sorted.len(),
+                self.budget_exhausted,
+                self.csr_used,
+            );
+        }
+    }
+}
+
+fn push_unique(out: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, path: &str) {
+    if !path.is_empty() && seen.insert(path.to_string()) {
+        out.push(path.to_string());
+    }
+}
+
+/// Extract ordered deduplicated file paths from `devmap ask --json` or `devmap ask --evidence --json`.
+pub fn parse_devmap_ask_paths(v: &Value, evidence: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if evidence {
+        if let Some(files) = v["files"].as_array() {
+            for f in files {
+                if let Some(p) = f["file_path"].as_str() {
+                    push_unique(&mut out, &mut seen, p);
+                }
+            }
+        }
+    } else if let Some(items) = v["items"].as_array() {
+        for item in items {
+            if let Some(p) = item["file_path"].as_str() {
+                push_unique(&mut out, &mut seen, p);
+            }
+        }
+    }
+    out
+}
+
+/// Extract ordered deduplicated file paths from `devmap context-pack --json`
+/// (focal symbols first in rank order, followed by neighbor skeletons in hop/rank order).
+pub fn parse_context_pack_paths(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(focal) = v["focal"].as_array() {
+        for sym in focal {
+            if let Some(p) = sym["file_path"].as_str() {
+                push_unique(&mut out, &mut seen, p);
+            }
+        }
+    }
+    if let Some(neighbors) = v["neighbors"].as_array() {
+        for sym in neighbors {
+            if let Some(p) = sym["file_path"].as_str() {
+                push_unique(&mut out, &mut seen, p);
+            }
+        }
+    }
+    out
+}
+
+/// Run `devmap ask` (or `devmap ask --evidence`) for one query and return ranked file paths.
+pub fn devmap_ask_rank(
+    bin: &Path,
+    db: &Path,
+    query: &str,
+    budget: u32,
+    evidence: bool,
+    telemetry: &mut RunTelemetry,
+) -> Result<Vec<String>, String> {
+    let started = std::time::Instant::now();
+    let mut cmd = Command::new(bin);
+    cmd.args(["--no-daemon", "--no-freshness-walk", "--json", "--db"])
+        .arg(db)
+        .arg("ask")
+        .arg(query)
+        .args(["--budget", &budget.to_string()]);
+    if evidence {
+        cmd.arg("--evidence");
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("{}: {e}", bin.display()))?;
+    telemetry
+        .latencies_ms
+        .push(started.elapsed().as_secs_f64() * 1000.0);
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "devmap ask failed for {query:?} (exit {:?}): {stderr}",
+            out.status.code()
+        ));
+    }
+    let v: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("devmap ask JSON for {query:?}: {e}"))?;
+    Ok(parse_devmap_ask_paths(&v, evidence))
+}
+
+/// Run `devmap context-pack` with `DEVMAP_EXP_CONTEXT_PACK=1` for one query and return ranked file paths.
+#[allow(clippy::too_many_arguments)]
+pub fn devmap_context_pack_rank(
+    bin: &Path,
+    db: &Path,
+    query: &str,
+    budget: u32,
+    max_hops: u32,
+    max_nodes: usize,
+    focal_count: usize,
+    min_confidence: f32,
+    telemetry: &mut RunTelemetry,
+) -> Result<Vec<String>, String> {
+    let started = std::time::Instant::now();
+    let out = Command::new(bin)
+        .env("DEVMAP_EXP_CONTEXT_PACK", "1")
+        .args(["--no-daemon", "--no-freshness-walk", "--json", "--db"])
+        .arg(db)
+        .arg("context-pack")
+        .arg(query)
+        .args([
+            "--budget",
+            &budget.to_string(),
+            "--max-hops",
+            &max_hops.to_string(),
+            "--max-nodes",
+            &max_nodes.to_string(),
+            "--focal-count",
+            &focal_count.to_string(),
+            "--min-confidence",
+            &format!("{min_confidence}"),
+        ])
+        .output()
+        .map_err(|e| format!("{}: {e}", bin.display()))?;
+    telemetry
+        .latencies_ms
+        .push(started.elapsed().as_secs_f64() * 1000.0);
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "devmap context-pack failed for {query:?} (exit {:?}): {stderr}",
+            out.status.code()
+        ));
+    }
+    let v: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("devmap context-pack JSON for {query:?}: {e}"))?;
+    if let Some(toks) = v["tokens_used"].as_u64() {
+        telemetry.tokens_used.push(toks);
+    }
+    telemetry
+        .focal_counts
+        .push(v["focal"].as_array().map_or(0, Vec::len));
+    telemetry
+        .neighbor_counts
+        .push(v["neighbors"].as_array().map_or(0, Vec::len));
+    if v["omissions"]["budget_exhausted"] == json!(true) {
+        telemetry.budget_exhausted += 1;
+    }
+    if v["omissions"]["csr_used"] == json!(true) {
+        telemetry.csr_used += 1;
+    }
+    Ok(parse_context_pack_paths(&v))
+}
+
 /// Extract ranked, deduplicated repo-relative file paths from `devmap ask --evidence --json` stdout.
 pub fn parse_devmap_ask_evidence(stdout: &[u8]) -> Result<Vec<String>, String> {
     let v: Value = serde_json::from_slice(stdout)
@@ -189,6 +383,48 @@ pub fn devmap_ask(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_devmap_ask_and_context_pack_dedup_in_rank_order() {
+        let ask_val = json!({
+            "items": [
+                {"file_path": "a.rs"},
+                {"file_path": "a.rs"},
+                {"file_path": "b.rs"}
+            ]
+        });
+        assert_eq!(
+            parse_devmap_ask_paths(&ask_val, false),
+            vec!["a.rs", "b.rs"]
+        );
+
+        let evidence_val = json!({
+            "files": [
+                {"file_path": "x.rs"},
+                {"file_path": "y.rs"}
+            ]
+        });
+        assert_eq!(
+            parse_devmap_ask_paths(&evidence_val, true),
+            vec!["x.rs", "y.rs"]
+        );
+
+        let pack_val = json!({
+            "focal": [
+                {"file_path": "focal1.rs"},
+                {"file_path": "focal1.rs"},
+                {"file_path": "focal2.rs"}
+            ],
+            "neighbors": [
+                {"file_path": "focal2.rs"},
+                {"file_path": "nbr1.rs"}
+            ]
+        });
+        assert_eq!(
+            parse_context_pack_paths(&pack_val),
+            vec!["focal1.rs", "focal2.rs", "nbr1.rs"]
+        );
+    }
 
     #[test]
     fn parse_devmap_ask_evidence_extracts_ranked_files_and_deduplicates() {
