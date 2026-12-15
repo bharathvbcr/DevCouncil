@@ -1381,6 +1381,15 @@ pub(super) fn extract_treesitter_before_deadline(
                 crate::clonesig::stamp_declaration_hashes(&mut symbols, root, source);
                 crate::returns::stamp_return_types(&mut symbols, root, source);
 
+                let (inline_suppressions, suppression_warnings) =
+                    crate::wiring::extract_inline_suppressions(path, source, &symbols);
+                wiring.extend(
+                    inline_suppressions
+                        .iter()
+                        .map(crate::model::InlineSuppression::to_wiring_annotation),
+                );
+                diagnostics.extend(suppression_warnings);
+
                 let rust_implicit_calls = if lang == "rust" {
                     rust_collect_implicit_calls(root, source, &file_symbol_name)
                 } else {

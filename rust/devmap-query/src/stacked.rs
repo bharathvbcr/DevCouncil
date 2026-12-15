@@ -2876,6 +2876,85 @@ impl StackedStore {
         Ok(self.base.latest_extraction_for_path(&normalized)?)
     }
 
+    /// Decode inline `devmap: allow(...)` suppressions for the requested
+    /// repository-relative paths, merging base store payloads with delta
+    /// overlay extractions and respecting tombstones.
+    pub fn latest_inline_suppressions_for_paths(
+        &self,
+        paths: &[String],
+    ) -> Result<Vec<devmap_extract::model::InlineSuppression>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut base_paths = Vec::new();
+        for raw in paths {
+            let Ok(normalized) = normalize_rel_path(raw) else {
+                continue;
+            };
+            let p = Path::new(&normalized);
+            if self.overlay.is_file_tombstoned(p) {
+                continue;
+            }
+            if self.overlay.modified_files.contains_key(p)
+                || self.overlay.added_extractions.contains_key(&normalized)
+            {
+                if let Some(ext) = self.overlay.added_extractions.get(&normalized) {
+                    for ann in &ext.wiring {
+                        if let Some(sup) =
+                            devmap_extract::model::InlineSuppression::from_wiring_annotation(
+                                &normalized,
+                                ann,
+                            )
+                        {
+                            out.push(sup);
+                        }
+                    }
+                }
+            } else {
+                base_paths.push(normalized);
+            }
+        }
+        if !base_paths.is_empty() {
+            out.extend(
+                self.base
+                    .latest_inline_suppressions_for_paths(&base_paths)?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Collect all inline `devmap: allow(...)` suppressions across base +
+    /// delta overlay (used by `--audit-suppressions`).
+    pub fn all_latest_inline_suppressions_until(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(Vec<devmap_extract::model::InlineSuppression>, bool)> {
+        let (base_sups, completed) = self.base.all_latest_inline_suppressions_until(stop)?;
+        let mut out: Vec<devmap_extract::model::InlineSuppression> = base_sups
+            .into_iter()
+            .filter(|sup| {
+                let p = Path::new(&sup.file_path);
+                !self.overlay.is_file_tombstoned(p)
+                    && !self.overlay.modified_files.contains_key(p)
+                    && !self.overlay.added_extractions.contains_key(&sup.file_path)
+            })
+            .collect();
+        for (path, ext) in &self.overlay.added_extractions {
+            if self.overlay.is_file_tombstoned(Path::new(path)) {
+                continue;
+            }
+            for ann in &ext.wiring {
+                if let Some(sup) =
+                    devmap_extract::model::InlineSuppression::from_wiring_annotation(path, ann)
+                {
+                    out.push(sup);
+                }
+            }
+        }
+        Ok((out, completed))
+    }
+
     /// `References` edges persisted in `delta.sqlite`'s `delta_edges` table,
     /// filtered to live (non-tombstoned) files and symbols.
     pub(crate) fn delta_reference_edges(&self) -> Result<Vec<DeltaEdgeRecord>> {

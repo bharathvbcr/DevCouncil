@@ -1,7 +1,9 @@
 use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
-use crate::output::{emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDGET};
+use crate::output::{
+    emit_suppressions, emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDGET,
+};
 
 #[derive(clap::Args)]
 #[group(id = "Bloat")]
@@ -17,6 +19,15 @@ pub(crate) struct Args {
     /// Narrow the report to a repository-relative file or directory.
     #[arg(long)]
     pub(crate) path: Option<String>,
+    /// Explicit repository-relative path to a TOML suppression allowlist file.
+    #[arg(long = "suppressions", value_name = "PATH")]
+    pub(crate) suppressions: Option<String>,
+    /// Include suppressed findings and their reasons in the output.
+    #[arg(long, default_value_t = false)]
+    pub(crate) include_suppressed: bool,
+    /// Audit inline and allowlist suppressions, reporting unmatched or expired rules.
+    #[arg(long, default_value_t = false)]
+    pub(crate) audit_suppressions: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -25,11 +36,23 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         min_nodes,
         min_bytes,
         path,
+        suppressions,
+        include_suppressed,
+        audit_suppressions,
     } = args;
     let store = open_for_read(cli)?;
-    let report = store
-        .engine()
-        .bloat(*budget, *min_nodes, *min_bytes, path.as_deref())?;
+    let sup_opts = devmap_query::SuppressionOptions {
+        suppressions_path: suppressions.as_deref(),
+        include_suppressed: *include_suppressed,
+        audit_suppressions: *audit_suppressions,
+    };
+    let report = store.engine().bloat_with_suppressions(
+        *budget,
+        *min_nodes,
+        *min_bytes,
+        path.as_deref(),
+        &sup_opts,
+    )?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
@@ -97,5 +120,10 @@ fn emit_bloat(report: &devmap_query::BloatReport) {
         report.total_symbols,
         report.total_files,
         report.unmeasured_files,
+    );
+    emit_suppressions(
+        report.suppressed_count,
+        report.suppressed_items.as_deref(),
+        report.stale_suppressions.as_deref(),
     );
 }

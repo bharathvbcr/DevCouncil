@@ -2159,7 +2159,13 @@ explaining when the unwired scan is absent or dropped on a dirty stacked worktre
                     "kind": singular_filter_prop(
                         "One symbol kind, ignoring case. Same as a single entry of kinds."),
                     "kinds": scope_kinds_prop(),
-                    "min_confidence": confidence_prop()
+                    "min_confidence": confidence_prop(),
+                    "suppressions_path": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Explicit repository-relative path to a TOML suppression allowlist file. Defaults to .devmap/suppressions.toml (falling back to .devcouncil/suppressions.toml)."},
+                    "include_suppressed": {"type": "boolean", "default": false,
+                        "description": "Include suppressed findings and their reasons in `suppressed_items`."},
+                    "audit_suppressions": {"type": "boolean", "default": false,
+                        "description": "Report unmatched or expired inline directives and allowlist rules in `stale_suppressions`."}
                 },
                 "additionalProperties": false
             }),
@@ -2204,7 +2210,13 @@ under."},
                         "default": devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
                         "description": "Minimum AST shingle Jaccard similarity in (0.0, 1.0] for Type-3 `near` clone groups."},
                     "granularity": {"type": "string", "enum": ["symbols", "blocks", "all"], "default": "symbols",
-                        "description": "Report whole-symbol groups (`symbols`), non-subsumed sub-function compound AST block groups (`blocks`), or both (`all`)."}
+                        "description": "Report whole-symbol groups (`symbols`), non-subsumed sub-function compound AST block groups (`blocks`), or both (`all`)."},
+                    "suppressions_path": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Explicit repository-relative path to a TOML suppression allowlist file. Defaults to .devmap/suppressions.toml (falling back to .devcouncil/suppressions.toml)."},
+                    "include_suppressed": {"type": "boolean", "default": false,
+                        "description": "Include suppressed findings and their reasons in `suppressed_items`."},
+                    "audit_suppressions": {"type": "boolean", "default": false,
+                        "description": "Report unmatched or expired inline directives and allowlist rules in `stale_suppressions`."}
                 },
                 "additionalProperties": false
             }),
@@ -2238,7 +2250,13 @@ Filter by subsystem prefix, layer name, hierarchy depth, and token budget.",
                     "min_bytes": {"type": "integer", "minimum": 1,
                         "description": "Override the minimum byte-span threshold for oversized symbols."},
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "Repository-relative file or directory (or absolute path under the indexed root) to narrow the report. Omit for the whole corpus."}
+                        "description": "Repository-relative file or directory (or absolute path under the indexed root) to narrow the report. Omit for the whole corpus."},
+                    "suppressions_path": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Explicit repository-relative path to a TOML suppression allowlist file. Defaults to .devmap/suppressions.toml (falling back to .devcouncil/suppressions.toml)."},
+                    "include_suppressed": {"type": "boolean", "default": false,
+                        "description": "Include suppressed findings and their reasons in `suppressed_items`."},
+                    "audit_suppressions": {"type": "boolean", "default": false,
+                        "description": "Report unmatched or expired inline directives and allowlist rules in `stale_suppressions`."}
                 },
                 "additionalProperties": false
             }),
@@ -2273,7 +2291,13 @@ and provenance flags). Select one check via `check`. Clone-only parameters (`kin
                     "min_nodes": {"type": "integer", "minimum": 1,
                         "description": "Clone-only filter: ignore groups whose members are smaller than this AST node count. Rejected unless `check` is `clones`."},
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "Clone-only filter: repository-relative file or directory (or absolute path under the indexed root). Rejected unless `check` is `clones`."}
+                        "description": "Clone-only filter: repository-relative file or directory (or absolute path under the indexed root). Rejected unless `check` is `clones`."},
+                    "suppressions_path": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Explicit repository-relative path to a TOML suppression allowlist file. Defaults to .devmap/suppressions.toml (falling back to .devcouncil/suppressions.toml)."},
+                    "include_suppressed": {"type": "boolean", "default": false,
+                        "description": "Include suppressed findings and their reasons in `suppressed_items`."},
+                    "audit_suppressions": {"type": "boolean", "default": false,
+                        "description": "Report unmatched or expired inline directives and allowlist rules in `stale_suppressions`."}
                 },
                 "required": ["check"],
                 "additionalProperties": false
@@ -2929,7 +2953,13 @@ Candidate list to verify, not a delete list.",
         compared."},
                 "unsigned_symbols": {"type": "integer",
                     "description": "Symbols that could not be compared at all. `groups` empty \
-        with this large means 'we could not look', not 'there is no duplication'."}
+        with this large means 'we could not look', not 'there is no duplication'."},
+                "suppressed_count": {"type": "integer", "minimum": 0,
+                    "description": "Count of clone groups hidden by active suppressions."},
+                "suppressed_items": {"type": "array",
+                    "description": "Suppressed clone groups with reasons. Present when `include_suppressed` is true."},
+                "stale_suppressions": {"type": "array",
+                    "description": "Unmatched or expired suppression rules. Present when `audit_suppressions` is true."}
             },
             "required": ["groups", "signed_symbols", "unsigned_symbols"],
             "additionalProperties": true
@@ -2995,7 +3025,13 @@ Candidate list to verify, not a delete list.",
                 "hotspots_shown": {"type": "integer"},
                 "hotspots_total": {"type": "integer"},
                 "hotspots_truncated": {"type": "boolean"},
-                "hotspots_churn_truncated": {"type": "boolean"}
+                "hotspots_churn_truncated": {"type": "boolean"},
+                "suppressed_count": {"type": "integer", "minimum": 0,
+                    "description": "Count of findings hidden by active suppressions."},
+                "suppressed_items": {"type": "array",
+                    "description": "Suppressed findings with reasons. Present when `include_suppressed` is true."},
+                "stale_suppressions": {"type": "array",
+                    "description": "Unmatched or expired suppression rules. Present when `audit_suppressions` is true."}
             },
             "required": ["check"],
             "additionalProperties": true
@@ -3012,7 +3048,13 @@ Candidate list to verify, not a delete list.",
                 "unmeasured_symbols": {"type": "integer",
                     "description": "Symbols with NULL body_nodes or unrecognized kind."},
                 "total_files": {"type": "integer"},
-                "unmeasured_files": {"type": "integer"}
+                "unmeasured_files": {"type": "integer"},
+                "suppressed_count": {"type": "integer", "minimum": 0,
+                    "description": "Count of bloat findings hidden by active suppressions."},
+                "suppressed_items": {"type": "array",
+                    "description": "Suppressed bloat findings with reasons. Present when `include_suppressed` is true."},
+                "stale_suppressions": {"type": "array",
+                    "description": "Unmatched or expired suppression rules. Present when `audit_suppressions` is true."}
             },
             "required": [
                 "oversized_symbols",

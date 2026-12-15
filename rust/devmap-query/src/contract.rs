@@ -406,6 +406,28 @@ pub fn with_dead_symbol_envelope_fields(mut schema: Value) -> Value {
                 "description": "Why `unwired_candidates` is absent (generation predates persisted unwired scans, or dropped on a dirty stacked worktree). Never read an absent `unwired_candidates` as 'nothing is unwired'."
             }),
         );
+        properties.insert(
+            "suppressed_count".into(),
+            json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Count of diagnostic findings hidden by active inline directives or allowlist rules."
+            }),
+        );
+        properties.insert(
+            "suppressed_items".into(),
+            json!({
+                "type": "array",
+                "description": "Suppressed findings with their kind, location, source, reason, and optional expiry. Present when `include_suppressed` is true."
+            }),
+        );
+        properties.insert(
+            "stale_suppressions".into(),
+            json!({
+                "type": "array",
+                "description": "Unmatched or expired inline directives and allowlist rules. Present when `audit_suppressions` is true."
+            }),
+        );
     }
     schema
 }

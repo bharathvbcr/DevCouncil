@@ -157,6 +157,9 @@ pub fn semantic_snapshots(
         scope: None,
         recovery: None,
         access_accounting: None,
+        suppressed_count: None,
+        suppressed_items: None,
+        stale_suppressions: None,
     }
 }
 

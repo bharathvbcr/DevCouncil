@@ -48,6 +48,7 @@ pub mod scope;
 pub mod snapshots;
 pub mod stacked;
 pub mod stat_memo;
+pub mod suppressions;
 
 pub mod ask;
 pub mod semantic;
@@ -178,6 +179,11 @@ pub use rung::{
 pub use scope::{
     missing_kind_message, NameQueryFilter, ResolvedScope, ScopeReport, SymbolScope,
     MAX_SCOPE_KINDS, MAX_SCOPE_LANGUAGES, MAX_SCOPE_PATHS,
+};
+pub use suppressions::{
+    resolve_suppressions_file_path, today_iso_date, validate_rule_path, AllowlistConfig,
+    AllowlistRule, StaleReason, StaleSuppression, SuppressedItem, SuppressionMatcher,
+    SuppressionOptions, SuppressionSource, DEFAULT_SUPPRESSIONS_CONFIG, LEGACY_SUPPRESSIONS_CONFIG,
 };
 
 /// Human-readable JSON type label (`"null"`, `"boolean"`, `"number"`, `"string"`,

@@ -3717,6 +3717,78 @@ impl Store {
         }
         Ok(true)
     }
+
+    /// Decode inline `devmap: allow(...)` suppressions (`WiringKind::Suppress`)
+    /// only for the requested repository-relative file paths in the latest
+    /// generation. Keeps non-audit diagnostic queries O(answer) instead of
+    /// scanning the entire corpus.
+    pub fn latest_inline_suppressions_for_paths(
+        &self,
+        paths: &[String],
+    ) -> Result<Vec<devmap_extract::model::InlineSuppression>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[derive(serde::Deserialize)]
+        struct WiringOnly {
+            #[serde(default)]
+            wiring: Vec<devmap_extract::model::WiringAnnotation>,
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare(
+            "SELECT fp.extraction_json
+               FROM file_rows r
+               JOIN paths p ON p.id = r.file_id
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+              WHERE p.path = ?1
+                AND r.valid_from <= ?2 AND (r.valid_to IS NULL OR ?2 < r.valid_to)
+              LIMIT 1",
+        )?;
+        let mut out = Vec::new();
+        for path in paths {
+            let mut rows = stmt.query(params![path, gen_id])?;
+            let Some(row) = rows.next()? else {
+                continue;
+            };
+            let doc = crate::payload_codec::decode_value(row.get_ref(0)?, path)?;
+            let wiring_only: WiringOnly = serde_json::from_str(doc.as_ref()).map_err(|error| {
+                refusal(format!(
+                    "stored extraction for {path} is invalid JSON: {error}"
+                ))
+            })?;
+            for ann in &wiring_only.wiring {
+                if let Some(sup) =
+                    devmap_extract::model::InlineSuppression::from_wiring_annotation(path, ann)
+                {
+                    out.push(sup);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Stream all inline `devmap: allow(...)` suppressions across the latest
+    /// generation (used by `--audit-suppressions` to detect stale directives in
+    /// files that currently have zero findings).
+    pub fn all_latest_inline_suppressions_until(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(Vec<devmap_extract::model::InlineSuppression>, bool)> {
+        let mut out = Vec::new();
+        let completed = self.for_each_latest_file_wiring_until(stop, |path, _, _, _, wiring| {
+            for ann in wiring {
+                if let Some(sup) =
+                    devmap_extract::model::InlineSuppression::from_wiring_annotation(path, ann)
+                {
+                    out.push(sup);
+                }
+            }
+        })?;
+        Ok((out, completed))
+    }
 }
 
 /// The evidence columns of one dead row, starting at `first` (sites, path, byte).

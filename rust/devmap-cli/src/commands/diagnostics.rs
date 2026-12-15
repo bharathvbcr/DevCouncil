@@ -2,7 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read, WIDEN_BUDGET,
+    emit_suppressions, emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read,
+    WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -17,13 +18,30 @@ pub(crate) struct Args {
     /// Skip git-log churn computation (hotspots_computed will be false).
     #[arg(long, default_value_t = false)]
     pub(crate) no_churn: bool,
+    /// Explicit repository-relative path to a TOML suppression allowlist file.
+    #[arg(long = "suppressions", value_name = "PATH")]
+    pub(crate) suppressions: Option<String>,
+    /// Include suppressed findings and their reasons in the output.
+    #[arg(long, default_value_t = false)]
+    pub(crate) include_suppressed: bool,
+    /// Audit inline and allowlist suppressions, reporting unmatched or expired rules.
+    #[arg(long, default_value_t = false)]
+    pub(crate) audit_suppressions: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let store = open_for_read(cli)?;
-    let report = store
-        .engine()
-        .diagnostics(args.budget, &args.paths, !args.no_churn)?;
+    let sup_opts = devmap_query::SuppressionOptions {
+        suppressions_path: args.suppressions.as_deref(),
+        include_suppressed: args.include_suppressed,
+        audit_suppressions: args.audit_suppressions,
+    };
+    let report = store.engine().diagnostics_with_suppressions(
+        args.budget,
+        &args.paths,
+        !args.no_churn,
+        &sup_opts,
+    )?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
@@ -137,4 +155,9 @@ fn emit_diagnostics(report: &devmap_query::DiagnosticsReport, verbose: bool) {
     if let Some(reason) = gi.incomplete_reason.as_ref() {
         outln!("  graph intel incomplete: {reason}");
     }
+    emit_suppressions(
+        report.suppressed_count,
+        report.suppressed_items.as_deref(),
+        report.stale_suppressions.as_deref(),
+    );
 }

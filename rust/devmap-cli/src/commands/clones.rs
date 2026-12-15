@@ -2,8 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_source_freshness, emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read,
-    WIDEN_BUDGET,
+    emit_source_freshness, emit_suppressions, emit_truncation, emit_unavailable,
+    emit_walk_incomplete, open_for_read, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -36,6 +36,15 @@ pub(crate) struct Args {
     /// Clone granularity: whole symbols, sub-function AST blocks, or both.
     #[arg(long, value_parser = ["symbols", "blocks", "all"], default_value = "symbols")]
     pub(crate) granularity: String,
+    /// Explicit repository-relative path to a TOML suppression allowlist file.
+    #[arg(long = "suppressions", value_name = "PATH")]
+    pub(crate) suppressions: Option<String>,
+    /// Include suppressed findings and their reasons in the output.
+    #[arg(long, default_value_t = false)]
+    pub(crate) include_suppressed: bool,
+    /// Audit inline and allowlist suppressions, reporting unmatched or expired rules.
+    #[arg(long, default_value_t = false)]
+    pub(crate) audit_suppressions: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -48,6 +57,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         cross_file_only,
         min_similarity,
         granularity,
+        suppressions,
+        include_suppressed,
+        audit_suppressions,
     } = args;
     // `--path` is checked by the engine (`devmap_query::clone_path_scope`),
     // which also knows the indexed root an absolute path must lie under.
@@ -64,6 +76,11 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         cross_file_only: *cross_file_only,
         min_similarity: *min_similarity,
         granularity: gran,
+        suppressions: devmap_query::SuppressionOptions {
+            suppressions_path: suppressions.as_deref(),
+            include_suppressed: *include_suppressed,
+            audit_suppressions: *audit_suppressions,
+        },
     };
     let report = store.engine().clones_with_options(*budget, &options)?;
     if cli.json {
@@ -143,4 +160,9 @@ fn emit_clones(report: &devmap_query::CloneReport, verbose: bool) {
         emit_walk_incomplete(reason, verbose);
     }
     emit_source_freshness(&report.groups.source_freshness);
+    emit_suppressions(
+        report.suppressed_count,
+        report.suppressed_items.as_deref(),
+        report.stale_suppressions.as_deref(),
+    );
 }

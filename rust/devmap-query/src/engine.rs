@@ -3256,14 +3256,32 @@ impl<'a> StoreQueryEngine<'a> {
         filter: Option<&crate::scope::NameQueryFilter>,
         min_confidence: f32,
     ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
+        self.dead_symbols_with_suppressions(
+            token_budget,
+            filter,
+            min_confidence,
+            &crate::suppressions::SuppressionOptions::default(),
+        )
+    }
+
+    /// [`Self::dead_symbols_filtered`] with explicit suppression allowlist,
+    /// suppressed-item disclosure, and stale-suppression auditing options.
+    pub fn dead_symbols_with_suppressions(
+        &self,
+        token_budget: u32,
+        filter: Option<&crate::scope::NameQueryFilter>,
+        min_confidence: f32,
+        suppressions: &crate::suppressions::SuppressionOptions<'_>,
+    ) -> anyhow::Result<Response<devmap_analyze::DeadSymbolReport>> {
         self.exit(|| {
             devmap_store::checked_min_confidence(min_confidence)?;
+            let repo_root = self.latest_repo_root()?;
+            let allowlist = crate::suppressions::AllowlistConfig::load(
+                repo_root.as_deref(),
+                suppressions.suppressions_path,
+            )?;
             let dead_filter = match filter {
                 Some(f) => {
-                    let repo_root = self
-                        .stacked
-                        .map(|s| s.worktree_root().to_string_lossy().into_owned())
-                        .or_else(|| self.store.latest_repo_root().ok().flatten());
                     let mut paths = Vec::with_capacity(f.paths().len());
                     for raw in f.paths() {
                         let rel = crate::scope::relative_to_root(raw, repo_root.as_deref())?;
@@ -3284,20 +3302,12 @@ impl<'a> StoreQueryEngine<'a> {
                 }),
                 None => None,
             };
-            // One snapshot. This resolved the generation three times — an existence
-            // check, the analysis, then the rows — so the coverage disclosure could
-            // describe a different generation than the findings it was attached to.
-            // That combination is what promotes a row from "look at this" to "safe
-            // to delete": a disclosure saying the corpus was fully covered, over
-            // rows from a generation where it was not.
-            //
-            // Bounded by the answer, not by the corpus. The exempt filter and the
-            // cut both run in SQL now; this used to materialise every dead row of
-            // the generation and drop almost all of them here — 80,000 read to show
-            // 66 on the benchmark corpus. One more row than the budget can seat is
-            // read on purpose, so `budget_take` still sees something it cannot fit
-            // and reports `truncated` for the right reason.
-            let limit = (token_budget / DEAD_SYMBOL_TOKENS) as usize + 1;
+            let base_limit = (token_budget / DEAD_SYMBOL_TOKENS) as usize + 1;
+            let limit = if suppressions.audit_suppressions {
+                base_limit.max(8192)
+            } else {
+                base_limit
+            };
             self.cancel.check()?;
             let page = if let Some(stacked) = self.stacked {
                 stacked.dead_page_filtered(limit, dead_filter.as_ref(), &self.cancel)?
@@ -3309,32 +3319,44 @@ impl<'a> StoreQueryEngine<'a> {
                     reason: "no persisted generation is available".to_string(),
                 }));
             };
-            let mut rows = page.rows;
+            let mut candidate_paths: BTreeSet<String> = page
+                .rows
+                .iter()
+                .map(|r| r.file_path.clone())
+                .collect();
+            if let Some(scan) = page.unwired.as_ref() {
+                for p in &scan.paths {
+                    candidate_paths.insert(p.clone());
+                }
+            }
+            let unique_paths: Vec<String> = candidate_paths.into_iter().collect();
+            let mut matcher = self.build_suppression_matcher(
+                allowlist,
+                suppressions.audit_suppressions,
+                &unique_paths,
+            )?;
+
+            let mut rows = Vec::with_capacity(page.rows.len());
+            let mut suppressed_dead_rows = 0usize;
+            for row in page.rows {
+                if matcher.check_dead(&row) {
+                    suppressed_dead_rows += 1;
+                } else {
+                    rows.push(row);
+                }
+            }
             self.locate_dead_evidence(&mut rows)?;
             let mut response = budget_take(rows, token_budget, |_| DEAD_SYMBOL_TOKENS);
             response.excluded = Some(page.excluded);
-            // `budget_take` counts the page it was handed, and the page is now a
-            // bounded read — so the generation-wide count has to be restored as the
-            // denominator, exactly as `explore` does for definitions. Without this
-            // a capped list would report itself as the whole truth.
-            response.total = u32::try_from(page.total_non_exempt)
+            response.total = u32::try_from(page.total_non_exempt.saturating_sub(suppressed_dead_rows))
                 .unwrap_or(u32::MAX)
                 .max(response.shown);
             response.hidden = response.total.saturating_sub(response.shown);
             response.truncated = response.hidden > 0;
             response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
             self.note_failed_parses(&mut response)?;
-            // The other half of the answer, and until now the half nothing could
-            // see. A one-hop inbound-edge join structurally cannot report a
-            // subsystem whose functions call each other, so a `dead` answer without
-            // the component pass is not a shorter list — it is a list missing an
-            // entire class of finding. `DeadClusterScan::clusters` is capped at
-            // `DEAD_CLUSTER_CAP` by the producer, so this needs no budget of its
-            // own; what the cap dropped travels beside it.
             if let Some(scan) = page.dead_clusters {
                 if scan.refused_oversized_graph {
-                    // The one outcome an `Option<Vec<_>>` cannot hold. Leaving the
-                    // empty list here would say the walk ran and found nothing.
                     response.dead_clusters_incomplete = Some(format!(
                         "the call graph exceeded {} distinct symbols, so no \
                      component scan ran for this generation",
@@ -3356,15 +3378,61 @@ impl<'a> StoreQueryEngine<'a> {
                 response.unwired_incomplete = Some(reason);
             } else if let Some(scan) = page.unwired {
                 response.unwired_excluded = Some(scan.excluded());
-                response.unwired_candidates = Some(scan.paths);
+                let filtered_unwired: Vec<String> = scan
+                    .paths
+                    .into_iter()
+                    .filter(|p| !matcher.check_unwired(p))
+                    .collect();
+                response.unwired_candidates = Some(filtered_unwired);
             } else {
                 response.unwired_incomplete = Some(
                     "unwired scan was not recorded for this generation; run `devmap build` to compute it"
                         .to_string(),
                 );
             }
+            response.suppressed_count = Some(matcher.suppressed_count());
+            if suppressions.include_suppressed {
+                response.suppressed_items = Some(matcher.suppressed_items());
+            }
+            if suppressions.audit_suppressions {
+                response.stale_suppressions = Some(matcher.stale_suppressions(
+                    &[
+                        devmap_extract::model::SuppressionKind::Dead,
+                        devmap_extract::model::SuppressionKind::Unwired,
+                    ],
+                    true,
+                ));
+            }
             Ok(response)
         })
+    }
+
+    fn build_suppression_matcher(
+        &self,
+        allowlist: crate::suppressions::AllowlistConfig,
+        audit_all: bool,
+        candidate_paths: &[String],
+    ) -> anyhow::Result<crate::suppressions::SuppressionMatcher> {
+        let inline = if audit_all {
+            let mut stop = || self.cancel.is_cancelled();
+            let (sups, completed) = if let Some(stacked) = self.stacked {
+                stacked.all_latest_inline_suppressions_until(&mut stop)?
+            } else {
+                self.store.all_latest_inline_suppressions_until(&mut stop)?
+            };
+            if !completed {
+                self.cancel.check()?;
+            }
+            sups
+        } else if let Some(stacked) = self.stacked {
+            stacked.latest_inline_suppressions_for_paths(candidate_paths)?
+        } else {
+            self.store
+                .latest_inline_suppressions_for_paths(candidate_paths)?
+        };
+        Ok(crate::suppressions::SuppressionMatcher::new(
+            inline, allowlist,
+        ))
     }
 
     /// Turn each unconfirmed row's first-site byte into a line, so a reader
@@ -3500,8 +3568,16 @@ impl<'a> StoreQueryEngine<'a> {
                     }),
                     signed_symbols: 0,
                     unsigned_symbols: 0,
+                    suppressed_count: 0,
+                    suppressed_items: None,
+                    stale_suppressions: None,
                 });
             }
+            let repo_root = self.latest_repo_root()?;
+            let allowlist = crate::suppressions::AllowlistConfig::load(
+                repo_root.as_deref(),
+                options.suppressions.suppressions_path,
+            )?;
             // Both the candidate read and the grouping cover every signed symbol of
             // the generation before the budget cuts anything.
             self.cancel.check()?;
@@ -3569,7 +3645,7 @@ impl<'a> StoreQueryEngine<'a> {
                     under: under.as_deref(),
                 },
             );
-            let matching: Vec<_> = summary
+            let matching_raw: Vec<_> = summary
                 .groups
                 .into_iter()
                 .filter(|group| options.kind.is_none_or(|wanted| group.kind == wanted))
@@ -3580,10 +3656,42 @@ impl<'a> StoreQueryEngine<'a> {
                     devmap_analyze::CloneGranularity::All => true,
                 })
                 .collect();
+            let candidate_paths: Vec<String> = matching_raw
+                .iter()
+                .flat_map(|g| g.members.iter().map(|m| m.file_path.clone()))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let mut matcher = self.build_suppression_matcher(
+                allowlist,
+                options.suppressions.audit_suppressions,
+                &candidate_paths,
+            )?;
+            let matching: Vec<_> = matching_raw
+                .into_iter()
+                .filter(|group| !matcher.check_clone(group))
+                .collect();
+            let suppressed_count = matcher.suppressed_count();
+            let suppressed_items = if options.suppressions.include_suppressed {
+                Some(matcher.suppressed_items())
+            } else {
+                None
+            };
+            let stale_suppressions = if options.suppressions.audit_suppressions {
+                Some(
+                    matcher
+                        .stale_suppressions(&[devmap_extract::model::SuppressionKind::Clone], true),
+                )
+            } else {
+                None
+            };
             Ok(CloneReport {
                 groups: budget_take(matching, token_budget, clone_group_tokens),
                 signed_symbols: summary.signed_symbols,
                 unsigned_symbols: summary.unsigned_symbols,
+                suppressed_count,
+                suppressed_items,
+                stale_suppressions,
             })
         })
     }
@@ -3599,6 +3707,25 @@ impl<'a> StoreQueryEngine<'a> {
         min_nodes: Option<u32>,
         min_bytes: Option<usize>,
         under: Option<&str>,
+    ) -> anyhow::Result<BloatReport> {
+        self.bloat_with_suppressions(
+            token_budget,
+            min_nodes,
+            min_bytes,
+            under,
+            &crate::suppressions::SuppressionOptions::default(),
+        )
+    }
+
+    /// [`Self::bloat`] with explicit suppression allowlist, suppressed-item
+    /// disclosure, and stale-suppression auditing options.
+    pub fn bloat_with_suppressions(
+        &self,
+        token_budget: u32,
+        min_nodes: Option<u32>,
+        min_bytes: Option<usize>,
+        under: Option<&str>,
+        suppressions: &crate::suppressions::SuppressionOptions<'_>,
     ) -> anyhow::Result<BloatReport> {
         self.exit(|| {
             if min_nodes == Some(0) {
@@ -3625,8 +3752,16 @@ impl<'a> StoreQueryEngine<'a> {
                     unmeasured_symbols: 0,
                     total_files: 0,
                     unmeasured_files: 0,
+                    suppressed_count: 0,
+                    suppressed_items: None,
+                    stale_suppressions: None,
                 });
             }
+            let repo_root = self.latest_repo_root()?;
+            let allowlist = crate::suppressions::AllowlistConfig::load(
+                repo_root.as_deref(),
+                suppressions.suppressions_path,
+            )?;
             self.cancel.check()?;
             let (mut records, unrecognized) = if let Some(stacked) = self.stacked {
                 stacked.latest_symbol_sizes()?
@@ -3671,10 +3806,33 @@ impl<'a> StoreQueryEngine<'a> {
                 thresholds.min_symbol_bytes = bytes;
             }
             let summary = devmap_analyze::analyze_bloat(&records, scoped_unrecognized, &thresholds);
+            let candidate_paths: Vec<String> = summary
+                .oversized_symbols
+                .iter()
+                .map(|s| s.file_path.clone())
+                .chain(summary.god_files.iter().map(|f| f.file_path.clone()))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let mut matcher = self.build_suppression_matcher(
+                allowlist,
+                suppressions.audit_suppressions,
+                &candidate_paths,
+            )?;
+            let oversized_symbols: Vec<_> = summary
+                .oversized_symbols
+                .into_iter()
+                .filter(|sym| !matcher.check_oversized_symbol(sym))
+                .collect();
+            let god_files: Vec<_> = summary
+                .god_files
+                .into_iter()
+                .filter(|file| !matcher.check_god_file(file))
+                .collect();
 
-            let (symbol_budget, file_budget) = if summary.god_files.is_empty() {
+            let (symbol_budget, file_budget) = if god_files.is_empty() {
                 (token_budget, 1)
-            } else if summary.oversized_symbols.is_empty() {
+            } else if oversized_symbols.is_empty() {
                 (1, token_budget)
             } else {
                 let sym = ((u64::from(token_budget) * 60) / 100).max(1) as u32;
@@ -3682,18 +3840,36 @@ impl<'a> StoreQueryEngine<'a> {
                 (sym, file)
             };
 
+            let suppressed_count = matcher.suppressed_count();
+            let suppressed_items = if suppressions.include_suppressed {
+                Some(matcher.suppressed_items())
+            } else {
+                None
+            };
+            let stale_suppressions = if suppressions.audit_suppressions {
+                Some(
+                    matcher
+                        .stale_suppressions(&[devmap_extract::model::SuppressionKind::Bloat], true),
+                )
+            } else {
+                None
+            };
+
             Ok(BloatReport {
                 oversized_symbols: budget_take(
-                    summary.oversized_symbols,
+                    oversized_symbols,
                     symbol_budget,
                     oversized_symbol_tokens,
                 ),
-                god_files: budget_take(summary.god_files, file_budget, god_file_tokens),
+                god_files: budget_take(god_files, file_budget, god_file_tokens),
                 total_symbols: summary.total_symbols,
                 measured_symbols: summary.measured_symbols,
                 unmeasured_symbols: summary.unmeasured_symbols,
                 total_files: summary.total_files,
                 unmeasured_files: summary.unmeasured_files,
+                suppressed_count,
+                suppressed_items,
+                stale_suppressions,
             })
         })
     }
@@ -3898,6 +4074,23 @@ impl<'a> StoreQueryEngine<'a> {
         paths: &[String],
         include_churn: bool,
     ) -> anyhow::Result<DiagnosticsReport> {
+        self.diagnostics_with_suppressions(
+            token_budget,
+            paths,
+            include_churn,
+            &crate::suppressions::SuppressionOptions::default(),
+        )
+    }
+
+    /// [`Self::diagnostics`] with explicit suppression allowlist, suppressed-item
+    /// disclosure, and stale-suppression auditing options.
+    pub fn diagnostics_with_suppressions(
+        &self,
+        token_budget: u32,
+        paths: &[String],
+        include_churn: bool,
+        suppressions: &crate::suppressions::SuppressionOptions<'_>,
+    ) -> anyhow::Result<DiagnosticsReport> {
         self.exit(|| {
             self.cancel.check()?;
             let freshness = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
@@ -3928,6 +4121,9 @@ impl<'a> StoreQueryEngine<'a> {
                         }),
                         signed_symbols: 0,
                         unsigned_symbols: 0,
+                        suppressed_count: 0,
+                        suppressed_items: None,
+                        stale_suppressions: None,
                     },
                     graph_intel: DiagnosticsGraphIntel {
                         hotspots_computed: false,
@@ -3935,10 +4131,17 @@ impl<'a> StoreQueryEngine<'a> {
                         incomplete_reason: Some(reason),
                         ..DiagnosticsGraphIntel::default()
                     },
+                    suppressed_count: 0,
+                    suppressed_items: None,
+                    stale_suppressions: None,
                 });
             };
 
             let repo_root = self.latest_repo_root()?;
+            let allowlist = crate::suppressions::AllowlistConfig::load(
+                repo_root.as_deref(),
+                suppressions.suppressions_path,
+            )?;
             let scoped_paths = normalize_diagnostic_scopes(paths, repo_root.as_deref())?;
             let in_scope = |file_path: &str| -> bool {
                 scoped_paths.is_empty()
@@ -3947,15 +4150,31 @@ impl<'a> StoreQueryEngine<'a> {
                         .any(|scope| devmap_analyze::path_is_under(file_path, scope))
             };
 
+            // Load extractions up front so inline suppressions can be evaluated
+            // uniformly across dead symbols, unwired candidates, and clones.
+            self.cancel.check()?;
+            let extractions = latest_extractions_cancellable(self.store, &self.cancel)?;
+            let inline_suppressions: Vec<devmap_extract::model::InlineSuppression> = extractions
+                .iter()
+                .flat_map(|ext| {
+                    ext.wiring.iter().filter_map(|ann| {
+                        devmap_extract::model::InlineSuppression::from_wiring_annotation(
+                            &ext.file_path,
+                            ann,
+                        )
+                    })
+                })
+                .collect();
+            let mut matcher =
+                crate::suppressions::SuppressionMatcher::new(inline_suppressions, allowlist);
+
             // Split token budget across dead symbols and clones so neither
             // starves the other.
             let dead_budget = (token_budget / 2).max(DEAD_SYMBOL_TOKENS);
             let clone_budget = token_budget.saturating_sub(dead_budget).max(128);
 
             // 1. Dead symbols + abandoned clusters + excluded population.
-            // When scoped, read a generous page before filtering so legacy
-            // dead symbols outside the diff do not starve changed files.
-            let dead_limit = if scoped_paths.is_empty() {
+            let dead_limit = if scoped_paths.is_empty() && !suppressions.audit_suppressions {
                 (dead_budget / DEAD_SYMBOL_TOKENS) as usize + 1
             } else {
                 ((dead_budget / DEAD_SYMBOL_TOKENS) as usize)
@@ -3975,19 +4194,26 @@ impl<'a> StoreQueryEngine<'a> {
                 Some(page) => {
                     let page_truncated_before_scope =
                         !scoped_paths.is_empty() && page.total_non_exempt > page.rows.len();
-                    let mut rows: Vec<_> = page
-                        .rows
-                        .into_iter()
-                        .filter(|row| in_scope(&row.file_path))
-                        .collect();
+                    let mut rows = Vec::new();
+                    let mut suppressed_dead_rows = 0usize;
+                    for row in page.rows.into_iter().filter(|row| in_scope(&row.file_path)) {
+                        if matcher.check_dead(&row) {
+                            suppressed_dead_rows += 1;
+                        } else {
+                            rows.push(row);
+                        }
+                    }
                     self.locate_dead_evidence(&mut rows)?;
                     let mut response = budget_take(rows, dead_budget, |_| DEAD_SYMBOL_TOKENS);
                     response.source_freshness = freshness.clone();
                     response.excluded = Some(page.excluded);
+                    response.suppressed_count = Some(suppressed_dead_rows);
                     if scoped_paths.is_empty() {
-                        response.total = u32::try_from(page.total_non_exempt)
-                            .unwrap_or(u32::MAX)
-                            .max(response.shown);
+                        response.total = u32::try_from(
+                            page.total_non_exempt.saturating_sub(suppressed_dead_rows),
+                        )
+                        .unwrap_or(u32::MAX)
+                        .max(response.shown);
                         response.hidden = response.total.saturating_sub(response.shown);
                         response.truncated = response.hidden > 0;
                     }
@@ -4039,25 +4265,30 @@ impl<'a> StoreQueryEngine<'a> {
             };
             self.cancel.check()?;
             let summary = devmap_analyze::group_clones(&candidates, unsigned);
-            let matching_clones: Vec<_> = summary
-                .groups
-                .into_iter()
-                .filter(|group| {
-                    scoped_paths.is_empty()
-                        || group.members.iter().any(|member| in_scope(&member.file_path))
-                })
-                .collect();
+            let mut matching_clones = Vec::new();
+            let mut suppressed_clones = 0usize;
+            for group in summary.groups.into_iter().filter(|group| {
+                scoped_paths.is_empty()
+                    || group.members.iter().any(|member| in_scope(&member.file_path))
+            }) {
+                if matcher.check_clone(&group) {
+                    suppressed_clones += 1;
+                } else {
+                    matching_clones.push(group);
+                }
+            }
             let mut clone_groups = budget_take(matching_clones, clone_budget, clone_group_tokens);
             clone_groups.source_freshness = freshness.clone();
             let clones = CloneReport {
                 groups: clone_groups,
                 signed_symbols: summary.signed_symbols,
                 unsigned_symbols: summary.unsigned_symbols,
+                suppressed_count: suppressed_clones,
+                suppressed_items: None,
+                stale_suppressions: None,
             };
 
-            // 3. Extractions + edges for unwired_candidates and graph_intel.
-            self.cancel.check()?;
-            let extractions = latest_extractions_cancellable(self.store, &self.cancel)?;
+            // 3. Edges for unwired_candidates and graph_intel.
             self.cancel.check()?;
             let edges = self
                 .store
@@ -4072,12 +4303,17 @@ impl<'a> StoreQueryEngine<'a> {
             self.cancel.check()?;
 
             let unwired_scan = devmap_analyze::unwired_candidates(&extractions, &edges);
-            let unwired_total = unwired_scan.paths.len();
-            let unwired_paths: Vec<String> = unwired_scan
-                .paths
-                .into_iter()
-                .filter(|path| in_scope(path))
-                .collect();
+            let unwired_scan_total = unwired_scan.paths.len();
+            let mut unwired_paths = Vec::new();
+            let mut suppressed_unwired = 0usize;
+            for path in unwired_scan.paths.into_iter().filter(|path| in_scope(path)) {
+                if matcher.check_unwired(&path) {
+                    suppressed_unwired += 1;
+                } else {
+                    unwired_paths.push(path);
+                }
+            }
+            let unwired_total = unwired_scan_total.saturating_sub(suppressed_unwired);
             let mut unwired = UnwiredReport {
                 paths: unwired_paths,
                 total: unwired_total,
@@ -4150,6 +4386,25 @@ impl<'a> StoreQueryEngine<'a> {
                 graph_intel.incomplete_reason = Some(torn);
             }
 
+            let suppressed_count = matcher.suppressed_count();
+            let suppressed_items = if suppressions.include_suppressed {
+                Some(matcher.suppressed_items())
+            } else {
+                None
+            };
+            let stale_suppressions = if suppressions.audit_suppressions {
+                Some(matcher.stale_suppressions(
+                    &[
+                        devmap_extract::model::SuppressionKind::Dead,
+                        devmap_extract::model::SuppressionKind::Unwired,
+                        devmap_extract::model::SuppressionKind::Clone,
+                    ],
+                    true,
+                ))
+            } else {
+                None
+            };
+
             Ok(DiagnosticsReport {
                 schema_version: DIAGNOSTICS_SCHEMA_VERSION,
                 generation_id: Some(gen_before),
@@ -4160,6 +4415,9 @@ impl<'a> StoreQueryEngine<'a> {
                 unwired,
                 clones,
                 graph_intel,
+                suppressed_count,
+                suppressed_items,
+                stale_suppressions,
             })
         })
     }
@@ -5523,6 +5781,9 @@ impl<'a> StoreQueryEngine<'a> {
                 scope: None,
                 recovery: None,
                 access_accounting: None,
+                suppressed_count: None,
+                suppressed_items: None,
+                stale_suppressions: None,
             };
 
             // `Skipped` is here for the same reason `Failed` is, and the reason is
@@ -5851,6 +6112,7 @@ pub struct CloneQueryOptions<'a> {
     pub cross_file_only: bool,
     pub min_similarity: f32,
     pub granularity: devmap_analyze::CloneGranularity,
+    pub suppressions: crate::suppressions::SuppressionOptions<'a>,
 }
 
 impl Default for CloneQueryOptions<'_> {
@@ -5863,6 +6125,7 @@ impl Default for CloneQueryOptions<'_> {
             cross_file_only: false,
             min_similarity: devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
             granularity: devmap_analyze::CloneGranularity::Symbols,
+            suppressions: crate::suppressions::SuppressionOptions::default(),
         }
     }
 }

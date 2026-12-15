@@ -719,6 +719,12 @@ pub enum IpcCommand {
         kinds: Vec<String>,
         #[serde(default)]
         min_confidence: f32,
+        #[serde(default)]
+        suppressions_path: Option<String>,
+        #[serde(default)]
+        include_suppressed: bool,
+        #[serde(default)]
+        audit_suppressions: bool,
     },
     /// Definitions in one file as signature plus span — never the body.
     Skeleton {
@@ -938,6 +944,12 @@ pub enum IpcCommand {
         min_similarity: Option<f32>,
         #[serde(default)]
         granularity: Option<String>,
+        #[serde(default)]
+        suppressions_path: Option<String>,
+        #[serde(default)]
+        include_suppressed: bool,
+        #[serde(default)]
+        audit_suppressions: bool,
     },
     /// Ephemeral credential handoff from Waylode's AccountService over the
     /// local domain socket. Secrets are held strictly in memory inside
@@ -980,6 +992,12 @@ pub enum IpcCommand {
         /// Optional repository-relative file or directory prefix.
         #[serde(default)]
         path: Option<String>,
+        #[serde(default)]
+        suppressions_path: Option<String>,
+        #[serde(default)]
+        include_suppressed: bool,
+        #[serde(default)]
+        audit_suppressions: bool,
     },
     /// Hardened graph intelligence: god nodes, circular imports, and churn hotspots.
     Intel {
@@ -1010,6 +1028,12 @@ pub enum IpcCommand {
         /// Clone-only filter: repository-relative file or directory.
         #[serde(default)]
         path: Option<String>,
+        #[serde(default)]
+        suppressions_path: Option<String>,
+        #[serde(default)]
+        include_suppressed: bool,
+        #[serde(default)]
+        audit_suppressions: bool,
     },
     /// Compare two branches or worktree paths for hunk-scoped direct and
     /// 1-hop caller/callee semantic conflicts against the shared base CSR graph.
@@ -1025,6 +1049,31 @@ pub enum IpcCommand {
 
 fn default_semantic_conflicts_limit() -> usize {
     devmap_query::DEFAULT_SEMANTIC_CONFLICTS_LIMIT
+}
+
+fn validate_suppressions_path(path: Option<&str>) -> Result<(), String> {
+    let Some(raw) = path else {
+        return Ok(());
+    };
+    if raw.len() > MAX_QUERY_BYTES {
+        return Err(format!(
+            "suppressions_path exceeds {MAX_QUERY_BYTES} bytes: {} bytes",
+            raw.len()
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("suppressions_path must not be empty".to_string());
+    }
+    if std::path::Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "suppressions_path '{raw}' must not contain '..' traversal components"
+        ));
+    }
+    Ok(())
 }
 
 fn default_preview_confidence() -> f32 {
@@ -1498,8 +1547,12 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
         IpcCommand::Dead {
             budget,
             min_confidence,
+            suppressions_path,
             ..
-        } => ("", *budget, 1, Some(*min_confidence)),
+        } => {
+            validate_suppressions_path(suppressions_path.as_deref())?;
+            ("", *budget, 1, Some(*min_confidence))
+        }
         IpcCommand::Skeleton { file, budget } => (file.as_str(), *budget, 1, None),
         IpcCommand::Explore {
             query,
@@ -1609,8 +1662,10 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             path,
             min_similarity,
             granularity,
+            suppressions_path,
             ..
         } => {
+            validate_suppressions_path(suppressions_path.as_deref())?;
             // Asks the parser rather than re-listing the names: a new kind
             // added later must not be accepted here and then silently ignored
             // by the filter, which is how a caller ends up reading an
@@ -1679,7 +1734,10 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             min_nodes,
             min_bytes,
             path,
+            suppressions_path,
+            ..
         } => {
+            validate_suppressions_path(suppressions_path.as_deref())?;
             if *min_nodes == Some(0) {
                 return Err("min_nodes must be at least 1".to_string());
             }
@@ -1714,48 +1772,53 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             kind,
             min_nodes,
             path,
-        } => match check.as_str() {
-            "dead_symbols" | "graph_health" => {
-                let mut rejected = Vec::new();
-                if kind.is_some() {
-                    rejected.push("kind");
-                }
-                if *min_nodes > 0 {
-                    rejected.push("min_nodes");
-                }
-                if path.is_some() {
-                    rejected.push("path");
-                }
-                if !rejected.is_empty() {
-                    return Err(format!(
-                        "clone-only parameter{} ({}) cannot be used when check is '{check}'",
-                        if rejected.len() == 1 { "" } else { "s" },
-                        rejected.join(", ")
-                    ));
-                }
-                ("", *budget, 1, None)
-            }
-            "clones" => {
-                if let Some(kind) = kind {
-                    if devmap_query::parse_clone_kind(kind).is_none() {
+            suppressions_path,
+            ..
+        } => {
+            validate_suppressions_path(suppressions_path.as_deref())?;
+            match check.as_str() {
+                "dead_symbols" | "graph_health" => {
+                    let mut rejected = Vec::new();
+                    if kind.is_some() {
+                        rejected.push("kind");
+                    }
+                    if *min_nodes > 0 {
+                        rejected.push("min_nodes");
+                    }
+                    if path.is_some() {
+                        rejected.push("path");
+                    }
+                    if !rejected.is_empty() {
                         return Err(format!(
-                            "clone kind must be 'exact' or 'structural', got '{kind}'"
+                            "clone-only parameter{} ({}) cannot be used when check is '{check}'",
+                            if rejected.len() == 1 { "" } else { "s" },
+                            rejected.join(", ")
                         ));
                     }
+                    ("", *budget, 1, None)
                 }
-                if let Some(path) = path.as_deref() {
-                    if !std::path::Path::new(path).is_absolute() {
-                        devmap_query::clone_path_scope(path, None)?;
+                "clones" => {
+                    if let Some(kind) = kind {
+                        if devmap_query::parse_clone_kind(kind).is_none() {
+                            return Err(format!(
+                                "clone kind must be 'exact' or 'structural', got '{kind}'"
+                            ));
+                        }
                     }
+                    if let Some(path) = path.as_deref() {
+                        if !std::path::Path::new(path).is_absolute() {
+                            devmap_query::clone_path_scope(path, None)?;
+                        }
+                    }
+                    (path.as_deref().unwrap_or(""), *budget, 1, None)
                 }
-                (path.as_deref().unwrap_or(""), *budget, 1, None)
+                other => {
+                    return Err(format!(
+                            "diagnostics check must be 'dead_symbols', 'clones', or 'graph_health', got '{other}'"
+                        ));
+                }
             }
-            other => {
-                return Err(format!(
-                        "diagnostics check must be 'dead_symbols', 'clones', or 'graph_health', got '{other}'"
-                    ));
-            }
-        },
+        }
         IpcCommand::SemanticConflicts {
             target_a,
             target_b,
@@ -2533,14 +2596,25 @@ pub(crate) fn dispatch_with_stacked(
             languages,
             kinds,
             min_confidence,
+            suppressions_path,
+            include_suppressed,
+            audit_suppressions,
         } => {
             let filter = devmap_query::NameQueryFilter::new(&paths, &languages, &kinds)
                 .map_err(anyhow::Error::msg)?;
-            Ok(serde_json::to_value(engine.dead_symbols_filtered(
-                budget,
-                filter.as_ref(),
-                min_confidence,
-            )?)?)
+            let sup_opts = devmap_query::SuppressionOptions {
+                suppressions_path: suppressions_path.as_deref(),
+                include_suppressed,
+                audit_suppressions,
+            };
+            Ok(serde_json::to_value(
+                engine.dead_symbols_with_suppressions(
+                    budget,
+                    filter.as_ref(),
+                    min_confidence,
+                    &sup_opts,
+                )?,
+            )?)
         }
         IpcCommand::Skeleton { file, budget } => {
             Ok(serde_json::to_value(engine.skeleton(&file, budget)?)?)
@@ -2771,6 +2845,9 @@ pub(crate) fn dispatch_with_stacked(
             cross_file_only,
             min_similarity,
             granularity,
+            suppressions_path,
+            include_suppressed,
+            audit_suppressions,
         } => {
             let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
             let gran = granularity
@@ -2786,6 +2863,11 @@ pub(crate) fn dispatch_with_stacked(
                 min_similarity: min_similarity
                     .unwrap_or(devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY),
                 granularity: gran,
+                suppressions: devmap_query::SuppressionOptions {
+                    suppressions_path: suppressions_path.as_deref(),
+                    include_suppressed,
+                    audit_suppressions,
+                },
             };
             Ok(serde_json::to_value(
                 engine.clones_with_options(budget, &options)?,
@@ -2815,12 +2897,23 @@ pub(crate) fn dispatch_with_stacked(
             min_nodes,
             min_bytes,
             path,
-        } => Ok(serde_json::to_value(engine.bloat(
-            budget,
-            min_nodes,
-            min_bytes,
-            path.as_deref(),
-        )?)?),
+            suppressions_path,
+            include_suppressed,
+            audit_suppressions,
+        } => {
+            let sup_opts = devmap_query::SuppressionOptions {
+                suppressions_path: suppressions_path.as_deref(),
+                include_suppressed,
+                audit_suppressions,
+            };
+            Ok(serde_json::to_value(engine.bloat_with_suppressions(
+                budget,
+                min_nodes,
+                min_bytes,
+                path.as_deref(),
+                &sup_opts,
+            )?)?)
+        }
         IpcCommand::Intel { budget, kind, path } => {
             let wanted = kind
                 .as_deref()
@@ -2837,32 +2930,47 @@ pub(crate) fn dispatch_with_stacked(
             kind,
             min_nodes,
             path,
-        } => match check.as_str() {
-            "dead_symbols" => {
-                let mut payload = serde_json::to_value(engine.dead_symbols(budget)?)?;
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("check".to_string(), json!("dead_symbols"));
+            suppressions_path,
+            include_suppressed,
+            audit_suppressions,
+        } => {
+            let sup_opts = devmap_query::SuppressionOptions {
+                suppressions_path: suppressions_path.as_deref(),
+                include_suppressed,
+                audit_suppressions,
+            };
+            match check.as_str() {
+                "dead_symbols" => {
+                    let mut payload = serde_json::to_value(
+                        engine.dead_symbols_with_suppressions(budget, None, 0.0, &sup_opts)?,
+                    )?;
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("check".to_string(), json!("dead_symbols"));
+                    }
+                    Ok(payload)
                 }
-                Ok(payload)
-            }
-            "clones" => {
-                let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
-                let mut payload = serde_json::to_value(engine.clones(
-                    budget,
-                    wanted,
-                    min_nodes,
-                    path.as_deref(),
-                )?)?;
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("check".to_string(), json!("clones"));
+                "clones" => {
+                    let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
+                    let options = devmap_query::CloneQueryOptions {
+                        kind: wanted,
+                        min_nodes,
+                        under: path.as_deref(),
+                        suppressions: sup_opts,
+                        ..devmap_query::CloneQueryOptions::default()
+                    };
+                    let mut payload =
+                        serde_json::to_value(engine.clones_with_options(budget, &options)?)?;
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("check".to_string(), json!("clones"));
+                    }
+                    Ok(payload)
                 }
-                Ok(payload)
+                "graph_health" => load_graph_health_from_store(store),
+                other => anyhow::bail!(
+                    "diagnostics check must be 'dead_symbols', 'clones', or 'graph_health', got '{other}'"
+                ),
             }
-            "graph_health" => load_graph_health_from_store(store),
-            other => anyhow::bail!(
-                "diagnostics check must be 'dead_symbols', 'clones', or 'graph_health', got '{other}'"
-            ),
-        },
+        }
         IpcCommand::SemanticConflicts {
             target_a,
             target_b,

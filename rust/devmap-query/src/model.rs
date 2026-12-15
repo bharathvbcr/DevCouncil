@@ -385,6 +385,20 @@ pub struct Response<T> {
     /// byte-compatible responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_accounting: Option<crate::access::AccessAccounting>,
+    /// Number of findings suppressed by inline directives or the TOML
+    /// allowlist. Always populated (`Some(n)`) on diagnostic queries (`dead`)
+    /// so a suppressed tree never reads as an unexamined or clean tree; `None`
+    /// and omitted on non-diagnostic queries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed_count: Option<usize>,
+    /// Detailed list of suppressed findings when `--include-suppressed` /
+    /// `include_suppressed: true` is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed_items: Option<Vec<crate::suppressions::SuppressedItem>>,
+    /// Unmatched or expired inline directives and allowlist entries when
+    /// `--audit-suppressions` / `audit_suppressions: true` is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_suppressions: Option<Vec<crate::suppressions::StaleSuppression>>,
 }
 
 impl<T> Response<T> {
@@ -701,6 +715,15 @@ pub struct CloneReport {
     /// Symbols with none: below the size floor, a kind with no comparable body,
     /// or a file no grammar parsed.
     pub unsigned_symbols: usize,
+    /// Number of clone groups suppressed by inline directives or the TOML allowlist.
+    #[serde(default)]
+    pub suppressed_count: usize,
+    /// Detailed list of suppressed clone groups when `include_suppressed` is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed_items: Option<Vec<crate::suppressions::SuppressedItem>>,
+    /// Unmatched or expired suppressions when `audit_suppressions` is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_suppressions: Option<Vec<crate::suppressions::StaleSuppression>>,
 }
 
 /// A bloat-diagnostics report (oversized symbols and god files) with explicit
@@ -714,6 +737,15 @@ pub struct BloatReport {
     pub unmeasured_symbols: usize,
     pub total_files: usize,
     pub unmeasured_files: usize,
+    /// Number of bloat findings suppressed by inline directives or the TOML allowlist.
+    #[serde(default)]
+    pub suppressed_count: usize,
+    /// Detailed list of suppressed bloat findings when `include_suppressed` is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed_items: Option<Vec<crate::suppressions::SuppressedItem>>,
+    /// Unmatched or expired suppressions when `audit_suppressions` is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_suppressions: Option<Vec<crate::suppressions::StaleSuppression>>,
 }
 
 /// Which section of [`GraphIntelReport`] a caller asked for.
@@ -795,6 +827,15 @@ pub struct DiagnosticsReport {
     pub unwired: UnwiredReport,
     pub clones: CloneReport,
     pub graph_intel: DiagnosticsGraphIntel,
+    /// Total findings suppressed across diagnostics sections.
+    #[serde(default)]
+    pub suppressed_count: usize,
+    /// Detailed list of suppressed findings when `include_suppressed` is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed_items: Option<Vec<crate::suppressions::SuppressedItem>>,
+    /// Unmatched or expired suppressions when `audit_suppressions` is requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_suppressions: Option<Vec<crate::suppressions::StaleSuppression>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

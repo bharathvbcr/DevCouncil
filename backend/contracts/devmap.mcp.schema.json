@@ -754,12 +754,22 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "audit_suppressions": {
+            "default": false,
+            "description": "Report unmatched or expired inline directives and allowlist rules in `stale_suppressions`.",
+            "type": "boolean"
+          },
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
             "maximum": 100000,
             "minimum": 1,
             "type": "integer"
+          },
+          "include_suppressed": {
+            "default": false,
+            "description": "Include suppressed findings and their reasons in `suppressed_items`.",
+            "type": "boolean"
           },
           "kind": {
             "description": "One symbol kind, ignoring case. Same as a single entry of kinds.",
@@ -846,6 +856,12 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
+          },
+          "suppressions_path": {
+            "description": "Explicit repository-relative path to a TOML suppression allowlist file. Defaults to .devmap/suppressions.toml (falling back to .devcouncil/suppressions.toml).",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
           }
         },
         "required": [
@@ -890,6 +906,11 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "audit_suppressions": {
+            "default": false,
+            "description": "Report unmatched or expired inline directives and allowlist rules in `stale_suppressions`.",
+            "type": "boolean"
+          },
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
@@ -911,6 +932,11 @@
               "all"
             ],
             "type": "string"
+          },
+          "include_suppressed": {
+            "default": false,
+            "description": "Include suppressed findings and their reasons in `suppressed_items`.",
+            "type": "boolean"
           },
           "include_tests": {
             "default": false,
@@ -949,6 +975,12 @@
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
+          },
+          "suppressions_path": {
+            "description": "Explicit repository-relative path to a TOML suppression allowlist file. Defaults to .devmap/suppressions.toml (falling back to .devcouncil/suppressions.toml).",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
           }
         },
         "required": [
@@ -962,12 +994,22 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "audit_suppressions": {
+            "default": false,
+            "description": "Report unmatched or expired inline directives and allowlist rules in `stale_suppressions`.",
+            "type": "boolean"
+          },
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
             "maximum": 100000,
             "minimum": 1,
             "type": "integer"
+          },
+          "include_suppressed": {
+            "default": false,
+            "description": "Include suppressed findings and their reasons in `suppressed_items`.",
+            "type": "boolean"
           },
           "min_bytes": {
             "description": "Override the minimum byte-span threshold for oversized symbols.",
@@ -987,6 +1029,12 @@
           },
           "repo_path": {
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "suppressions_path": {
+            "description": "Explicit repository-relative path to a TOML suppression allowlist file. Defaults to .devmap/suppressions.toml (falling back to .devcouncil/suppressions.toml).",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
@@ -1043,6 +1091,11 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "audit_suppressions": {
+            "default": false,
+            "description": "Report unmatched or expired inline directives and allowlist rules in `stale_suppressions`.",
+            "type": "boolean"
+          },
           "budget": {
             "default": 2000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
@@ -1058,6 +1111,11 @@
               "graph_health"
             ],
             "type": "string"
+          },
+          "include_suppressed": {
+            "default": false,
+            "description": "Include suppressed findings and their reasons in `suppressed_items`.",
+            "type": "boolean"
           },
           "kind": {
             "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones`.",
@@ -1080,6 +1138,12 @@
           },
           "repo_path": {
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "suppressions_path": {
+            "description": "Explicit repository-relative path to a TOML suppression allowlist file. Defaults to .devmap/suppressions.toml (falling back to .devcouncil/suppressions.toml).",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"

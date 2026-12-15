@@ -1769,6 +1769,121 @@ pub enum WiringKind {
     /// is a fact about who *can* call, which only ever widens what is
     /// examined.
     ModulePrivateScope,
+    /// An explicit inline suppression directive (`devmap: allow(<kind>, reason="...")`).
+    ///
+    /// Stored in `Extraction::wiring` so it persists with the extraction
+    /// without altering build-time liveness exemptions (it is absent from
+    /// `FILE_SCOPED_EXEMPT_KINDS`). Filtering, suppressed-count disclosure, and
+    /// stale-directive auditing happen at query time in `devmap-query`.
+    Suppress,
+}
+
+/// Diagnostic category targeted by an inline suppression directive or TOML
+/// allowlist rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuppressionKind {
+    Dead,
+    Unwired,
+    Clone,
+    Bloat,
+}
+
+impl SuppressionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dead => "dead",
+            Self::Unwired => "unwired",
+            Self::Clone => "clone",
+            Self::Bloat => "bloat",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "dead" => Some(Self::Dead),
+            "unwired" => Some(Self::Unwired),
+            "clone" => Some(Self::Clone),
+            "bloat" => Some(Self::Bloat),
+            _ => None,
+        }
+    }
+}
+
+/// A parsed `devmap: allow(<kind>, reason="<text>")` directive attached to
+/// either a specific symbol or the enclosing file header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineSuppression {
+    pub kind: SuppressionKind,
+    pub file_path: String,
+    /// `Some(qualified_name)` when symbol-scoped, `None` when file-header scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_symbol: Option<String>,
+    /// Short symbol name (e.g. `plugin_entry`) when symbol-scoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol_name: Option<String>,
+    pub reason: String,
+    /// 1-based line number of the directive comment in `file_path`.
+    pub line: u32,
+    /// Optional ISO-8601 expiry date (`YYYY-MM-DD`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct InlineSuppressionWire {
+    kind: SuppressionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    symbol_name: Option<String>,
+    reason: String,
+    line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires: Option<String>,
+}
+
+impl InlineSuppression {
+    /// Encode as a [`WiringAnnotation`] of kind [`WiringKind::Suppress`].
+    pub fn to_wiring_annotation(&self) -> WiringAnnotation {
+        let target_symbol = self
+            .target_symbol
+            .clone()
+            .unwrap_or_else(|| self.file_path.clone());
+        let wire = InlineSuppressionWire {
+            kind: self.kind,
+            symbol_name: self.symbol_name.clone(),
+            reason: self.reason.clone(),
+            line: self.line,
+            expires: self.expires.clone(),
+        };
+        let details = serde_json::to_string(&wire).unwrap_or_default();
+        WiringAnnotation {
+            kind: WiringKind::Suppress,
+            target_symbol,
+            details,
+        }
+    }
+
+    /// Decode a [`WiringAnnotation`] of kind [`WiringKind::Suppress`].
+    pub fn from_wiring_annotation(file_path: &str, annotation: &WiringAnnotation) -> Option<Self> {
+        if annotation.kind != WiringKind::Suppress {
+            return None;
+        }
+        let wire: InlineSuppressionWire = serde_json::from_str(&annotation.details).ok()?;
+        let target_symbol = if annotation.target_symbol == file_path {
+            None
+        } else {
+            Some(annotation.target_symbol.clone())
+        };
+        Some(Self {
+            kind: wire.kind,
+            file_path: file_path.to_string(),
+            target_symbol,
+            symbol_name: wire.symbol_name,
+            reason: wire.reason,
+            line: wire.line,
+            expires: wire.expires,
+        })
+    }
 }
 
 /// Whether a file can be the subject of a liveness verdict at all, and if not,

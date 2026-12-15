@@ -1971,6 +1971,533 @@ pub fn extract_wiring_annotations(path: &str, source: &str) -> Vec<WiringAnnotat
 /// ignores — silently, and only for the files that use it.
 pub const ALLOW_UNWIRED: &str = "devcouncil: allow-unwired";
 
+/// Prefix for structured symbol- or file-scoped inline suppression directives:
+/// `devmap: allow(<kind>, reason="<text>")`.
+pub const DEVMAP_DIRECTIVE_PREFIX: &str = "devmap:";
+
+/// Validate an ISO-8601 calendar date (`YYYY-MM-DD`).
+pub fn is_valid_iso_date(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Ok(year) = raw[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = raw[5..7].parse::<u8>() else {
+        return false;
+    };
+    let Ok(day) = raw[8..10].parse::<u8>() else {
+        return false;
+    };
+    if year < 1970 || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return false,
+    };
+    day <= max_day
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultiLineState {
+    Normal,
+    BlockComment,
+    TripleDoubleQuote,
+    TripleSingleQuote,
+    Backtick,
+    RustRawString(usize),
+}
+
+fn is_comment_line_prefix(trimmed: &str) -> Option<&str> {
+    if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("///") {
+        return Some(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix("//!") {
+        return Some(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix("//") {
+        return Some(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix("/*") {
+        return Some(rest.trim_end_matches("*/"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("<!--") {
+        return Some(rest.trim_end_matches("-->"));
+    }
+    if let Some(rest) = trimmed.strip_prefix("--") {
+        return Some(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        return Some(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix(';') {
+        return Some(rest);
+    }
+    if let Some(rest) = trimmed.strip_prefix('%') {
+        return Some(rest);
+    }
+    None
+}
+
+fn is_intervening_attachable_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    is_comment_line_prefix(trimmed).is_some()
+        || trimmed.starts_with('*')
+        || trimmed.starts_with("*/")
+        || trimmed.starts_with("#[")
+        || trimmed.starts_with("@")
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+}
+
+fn is_header_preamble_line(trimmed: &str, in_block_comment: bool) -> bool {
+    trimmed.is_empty()
+        || in_block_comment
+        || trimmed.starts_with("#!")
+        || trimmed.starts_with("#![")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with("*/")
+        || is_comment_line_prefix(trimmed).is_some()
+}
+
+fn update_multiline_state(line: &str, mut state: MultiLineState) -> MultiLineState {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match state {
+            MultiLineState::Normal => {
+                // Stop scanning once a line comment starts.
+                if (bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/'))
+                    || (bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-'))
+                {
+                    break;
+                }
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = MultiLineState::BlockComment;
+                    i += 2;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    state = MultiLineState::TripleDoubleQuote;
+                    i += 3;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"'''") {
+                    state = MultiLineState::TripleSingleQuote;
+                    i += 3;
+                    continue;
+                }
+                if bytes[i] == b'`' {
+                    state = MultiLineState::Backtick;
+                    i += 1;
+                    continue;
+                }
+                // Rust raw string literal: r#"..."# (or br#"..."#)
+                if bytes[i] == b'r'
+                    && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+                {
+                    let mut j = i + 1;
+                    while j < bytes.len() && bytes[j] == b'#' {
+                        j += 1;
+                    }
+                    let hashes = j - (i + 1);
+                    if hashes > 0 && bytes.get(j) == Some(&b'"') {
+                        state = MultiLineState::RustRawString(hashes);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                // Skip single-line quoted strings so delimiters inside them don't flip state.
+                if bytes[i] == b'"' || bytes[i] == b'\'' {
+                    let quote = bytes[i];
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == quote {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+            MultiLineState::BlockComment => {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    state = MultiLineState::Normal;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            MultiLineState::TripleDoubleQuote => {
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    state = MultiLineState::Normal;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            MultiLineState::TripleSingleQuote => {
+                if bytes[i..].starts_with(b"'''") {
+                    state = MultiLineState::Normal;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            MultiLineState::Backtick => {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                } else if bytes[i] == b'`' {
+                    state = MultiLineState::Normal;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            MultiLineState::RustRawString(hashes) => {
+                if bytes[i] == b'"'
+                    && i + 1 + hashes <= bytes.len()
+                    && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
+                {
+                    state = MultiLineState::Normal;
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    state
+}
+
+#[derive(Debug)]
+struct ParsedDirective {
+    kind: crate::model::SuppressionKind,
+    reason: String,
+    expires: Option<String>,
+}
+
+fn find_devmap_allow_tail(comment_text: &str) -> Option<&str> {
+    let idx = comment_text.find(DEVMAP_DIRECTIVE_PREFIX)?;
+    let after_prefix = comment_text[idx + DEVMAP_DIRECTIVE_PREFIX.len()..].trim_start();
+    let after_allow = after_prefix.strip_prefix("allow")?;
+    // Avoid matching unrelated words like `allowed` or `allowlist`.
+    if after_allow
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some(after_allow)
+}
+
+fn parse_devmap_allow_args(after_allow: &str) -> Result<ParsedDirective, String> {
+    let trimmed = after_allow.trim_start();
+    let Some(rest) = trimmed.strip_prefix('(') else {
+        return Err("expected '(' after 'devmap: allow'".to_string());
+    };
+    // Find matching closing ')' respecting quoted strings.
+    let mut close_idx = None;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in rest.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+        } else if ch == ')' {
+            close_idx = Some(idx);
+            break;
+        }
+    }
+    let Some(close_idx) = close_idx else {
+        return Err("unclosed '(' in 'devmap: allow(...)' directive".to_string());
+    };
+    let inside = rest[..close_idx].trim();
+    if inside.is_empty() {
+        return Err("empty 'devmap: allow()' directive; expected kind and reason".to_string());
+    }
+
+    // Split top-level comma-separated arguments (respecting quotes).
+    let mut parts: Vec<&str> = Vec::new();
+    let mut start = 0;
+    in_quote = None;
+    escaped = false;
+    for (idx, ch) in inside.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+        } else if ch == ',' {
+            parts.push(inside[start..idx].trim());
+            start = idx + 1;
+        }
+    }
+    parts.push(inside[start..].trim());
+
+    let kind_raw = parts[0];
+    let Some(kind) = crate::model::SuppressionKind::parse(kind_raw) else {
+        return Err(format!(
+            "unknown suppression kind '{kind_raw}'; expected one of dead, unwired, clone, bloat"
+        ));
+    };
+
+    let mut reason: Option<String> = None;
+    let mut expires: Option<String> = None;
+    for part in &parts[1..] {
+        if part.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = part.split_once('=') else {
+            return Err(format!(
+                "expected key=\"value\" argument in devmap directive, got '{part}'"
+            ));
+        };
+        let key = k.trim();
+        let val_raw = v.trim();
+        let unquoted = unquote_directive_value(val_raw).ok_or_else(|| {
+            format!("value for '{key}' must be a quoted string in devmap directive")
+        })?;
+        match key {
+            "reason" => {
+                if unquoted.trim().is_empty() {
+                    return Err("suppression directive requires a non-empty reason".to_string());
+                }
+                reason = Some(unquoted);
+            }
+            "expires" => {
+                if !is_valid_iso_date(&unquoted) {
+                    return Err(format!(
+                        "invalid expires date '{unquoted}'; expected ISO-8601 YYYY-MM-DD"
+                    ));
+                }
+                expires = Some(unquoted);
+            }
+            other => {
+                return Err(format!(
+                    "unknown key '{other}' in devmap directive; supported keys are reason, expires"
+                ));
+            }
+        }
+    }
+
+    let Some(reason) = reason else {
+        return Err("suppression directive omits required reason=\"...\"".to_string());
+    };
+    Ok(ParsedDirective {
+        kind,
+        reason,
+        expires,
+    })
+}
+
+fn unquote_directive_value(raw: &str) -> Option<String> {
+    let mut chars = raw.chars();
+    let quote = chars.next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let last = chars.next_back()?;
+    if last != quote {
+        return None;
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    if escaped {
+        return None;
+    }
+    Some(out)
+}
+
+/// Extract structured `devmap: allow(<kind>, reason="<text>")` inline directives
+/// from `source`, attaching each valid directive to the next symbol span or to
+/// the file header.
+///
+/// Directives inside string literals or unrelated mid-function comments are
+/// ignored. Malformed directives (such as missing or empty `reason`, unknown
+/// kind, or invalid `expires` date) are rejected and returned as explicit parse
+/// warnings in the second tuple element.
+pub fn extract_inline_suppressions(
+    path: &str,
+    source: &str,
+    symbols: &[crate::model::ExtractedSymbol],
+) -> (Vec<crate::model::InlineSuppression>, Vec<String>) {
+    if !source.contains(DEVMAP_DIRECTIVE_PREFIX) {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut non_file_symbols: Vec<&crate::model::ExtractedSymbol> = symbols
+        .iter()
+        .filter(|sym| sym.kind != crate::model::SymbolKind::File)
+        .collect();
+    non_file_symbols.sort_by(|a, b| {
+        a.span
+            .start_byte
+            .cmp(&b.span.start_byte)
+            .then_with(|| b.span.end_byte.cmp(&a.span.end_byte))
+    });
+
+    let mut suppressions = Vec::new();
+    let mut warnings = Vec::new();
+    let mut state = MultiLineState::Normal;
+    let mut in_file_header = true;
+    let mut byte_offset = 0usize;
+
+    for (line_idx, raw_line) in source.split_inclusive('\n').enumerate() {
+        let line_start = byte_offset;
+        let line_end = byte_offset + raw_line.len();
+        byte_offset = line_end;
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim();
+        let line_no = (line_idx + 1) as u32;
+
+        let was_block_comment = state == MultiLineState::BlockComment;
+        let comment_text: Option<&str> = match state {
+            MultiLineState::Normal => is_comment_line_prefix(trimmed),
+            MultiLineState::BlockComment => {
+                Some(trimmed.trim_start_matches('*').trim_end_matches("*/"))
+            }
+            MultiLineState::TripleDoubleQuote
+            | MultiLineState::TripleSingleQuote
+            | MultiLineState::Backtick
+            | MultiLineState::RustRawString(_) => None,
+        };
+
+        if let Some(text) = comment_text {
+            if let Some(after_allow) = find_devmap_allow_tail(text) {
+                match parse_devmap_allow_args(after_allow) {
+                    Ok(parsed) => {
+                        // `unwired` is always a file-level diagnostic.
+                        if parsed.kind == crate::model::SuppressionKind::Unwired {
+                            if in_file_header
+                                || next_attached_symbol(source, line_end, &non_file_symbols)
+                                    .is_some()
+                            {
+                                suppressions.push(crate::model::InlineSuppression {
+                                    kind: parsed.kind,
+                                    file_path: path.to_string(),
+                                    target_symbol: None,
+                                    symbol_name: None,
+                                    reason: parsed.reason,
+                                    line: line_no,
+                                    expires: parsed.expires,
+                                });
+                            }
+                        } else if let Some(sym) =
+                            next_attached_symbol(source, line_end, &non_file_symbols)
+                        {
+                            // Attach to the immediately following symbol.
+                            suppressions.push(crate::model::InlineSuppression {
+                                kind: parsed.kind,
+                                file_path: path.to_string(),
+                                target_symbol: Some(sym.qualified_name.clone()),
+                                symbol_name: Some(sym.name.clone()),
+                                reason: parsed.reason,
+                                line: line_no,
+                                expires: parsed.expires,
+                            });
+                        } else if in_file_header {
+                            // File-header directive (e.g. separated by a blank line
+                            // or before imports/package clauses).
+                            suppressions.push(crate::model::InlineSuppression {
+                                kind: parsed.kind,
+                                file_path: path.to_string(),
+                                target_symbol: None,
+                                symbol_name: None,
+                                reason: parsed.reason,
+                                line: line_no,
+                                expires: parsed.expires,
+                            });
+                        }
+                        // Otherwise: mid-function or detached comment — ignored.
+                    }
+                    Err(err) => {
+                        warnings.push(format!(
+                            "warning: malformed devmap directive at {path}:{line_no}: {err}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        if in_file_header && !is_header_preamble_line(trimmed, was_block_comment) {
+            in_file_header = false;
+        }
+        // Check if this line starts a symbol span directly (even without code before it).
+        let _ = line_start;
+        state = update_multiline_state(line, state);
+    }
+
+    (suppressions, warnings)
+}
+
+fn next_attached_symbol<'a>(
+    source: &str,
+    directive_line_end: usize,
+    sorted_symbols: &[&'a crate::model::ExtractedSymbol],
+) -> Option<&'a crate::model::ExtractedSymbol> {
+    let sym = sorted_symbols
+        .iter()
+        .copied()
+        .find(|sym| sym.span.start_byte >= directive_line_end)?;
+    let between = source.get(directive_line_end..sym.span.start_byte)?;
+    for raw_line in between.lines() {
+        let trimmed = raw_line.trim();
+        if !is_intervening_attachable_line(trimmed) {
+            return None;
+        }
+    }
+    // Also reject when the directive is separated from the symbol by a trailing
+    // blank line (e.g. "\n\nfn foo()"). `str::lines()` keeps empty lines, so
+    // the loop above already returns `None` for any blank line.
+    Some(sym)
+}
+
 /// Suffixes whose source is worth scanning for dynamic references.
 ///
 /// Mirrors `_CODE_CONFIG_SUFFIXES`. Config formats are in the list because
@@ -3381,5 +3908,152 @@ mod test_path_conformance {
             .map(|(path, expected)| format!("{path} (expected {expected})"))
             .collect();
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+}
+
+#[cfg(test)]
+mod inline_suppression_tests {
+    use super::extract_inline_suppressions;
+    use crate::model::{ExtractedSymbol, Span, SuppressionKind, SymbolKind};
+
+    fn make_symbol(file: &str, name: &str, source: &str, needle: &str) -> ExtractedSymbol {
+        let start = source.find(needle).expect("needle in source");
+        let end = start + needle.len();
+        ExtractedSymbol {
+            name: name.to_string(),
+            qualified_name: format!("{file}::{name}"),
+            kind: SymbolKind::Function,
+            span: Span {
+                start_byte: start,
+                end_byte: end,
+            },
+            is_exported: false,
+            docstring: None,
+            signature: None,
+            parent_symbol: Some(file.to_string()),
+            body_signature: None,
+            declaration_hash: None,
+            return_type: None,
+            php_namespace: None,
+        }
+    }
+
+    #[test]
+    fn attaches_symbol_scoped_directive_to_next_symbol_only() {
+        let src = "\
+// devmap: allow(dead, reason=\"plugin entry\")
+fn plugin_entry() {}
+
+fn sibling_dead() {}
+";
+        let syms = vec![
+            make_symbol("src/mod.rs", "plugin_entry", src, "fn plugin_entry() {}"),
+            make_symbol("src/mod.rs", "sibling_dead", src, "fn sibling_dead() {}"),
+        ];
+        let (sups, warns) = extract_inline_suppressions("src/mod.rs", src, &syms);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1);
+        assert_eq!(sups[0].kind, SuppressionKind::Dead);
+        assert_eq!(
+            sups[0].target_symbol.as_deref(),
+            Some("src/mod.rs::plugin_entry")
+        );
+        assert_eq!(sups[0].symbol_name.as_deref(), Some("plugin_entry"));
+        assert_eq!(sups[0].reason, "plugin entry");
+        assert_eq!(sups[0].line, 1);
+    }
+
+    #[test]
+    fn attaches_through_attributes_and_doc_comments() {
+        let src = "\
+// devmap: allow(bloat, reason=\"dispatch table\", expires=\"2027-01-15\")
+#[inline]
+/// Doc comment
+fn big_dispatch() {}
+";
+        let syms = vec![make_symbol(
+            "src/mod.rs",
+            "big_dispatch",
+            src,
+            "fn big_dispatch() {}",
+        )];
+        let (sups, warns) = extract_inline_suppressions("src/mod.rs", src, &syms);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1);
+        assert_eq!(sups[0].kind, SuppressionKind::Bloat);
+        assert_eq!(
+            sups[0].target_symbol.as_deref(),
+            Some("src/mod.rs::big_dispatch")
+        );
+        assert_eq!(sups[0].expires.as_deref(), Some("2027-01-15"));
+    }
+
+    #[test]
+    fn file_header_directive_targets_file_when_separated_from_symbols() {
+        let src = "\
+// devmap: allow(dead, reason=\"generated bindings\")
+
+fn a() {}
+fn b() {}
+";
+        let syms = vec![
+            make_symbol("src/gen.rs", "a", src, "fn a() {}"),
+            make_symbol("src/gen.rs", "b", src, "fn b() {}"),
+        ];
+        let (sups, warns) = extract_inline_suppressions("src/gen.rs", src, &syms);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(sups.len(), 1);
+        assert_eq!(sups[0].target_symbol, None);
+        assert_eq!(sups[0].reason, "generated bindings");
+    }
+
+    #[test]
+    fn rejects_missing_or_empty_reason_and_unknown_kind_with_warnings() {
+        let src = "\
+// devmap: allow(dead)
+fn a() {}
+// devmap: allow(clone, reason=\"   \")
+fn b() {}
+// devmap: allow(bogus, reason=\"nope\")
+fn c() {}
+// devmap: allow(dead, reason=\"ok\", expires=\"2026-02-30\")
+fn d() {}
+";
+        let syms = vec![
+            make_symbol("src/x.rs", "a", src, "fn a() {}"),
+            make_symbol("src/x.rs", "b", src, "fn b() {}"),
+            make_symbol("src/x.rs", "c", src, "fn c() {}"),
+            make_symbol("src/x.rs", "d", src, "fn d() {}"),
+        ];
+        let (sups, warns) = extract_inline_suppressions("src/x.rs", src, &syms);
+        assert!(sups.is_empty(), "{sups:?}");
+        assert_eq!(warns.len(), 4, "{warns:?}");
+        assert!(warns[0].contains("reason"));
+        assert!(warns[1].contains("non-empty reason"));
+        assert!(warns[2].contains("unknown suppression kind"));
+        assert!(warns[3].contains("invalid expires date"));
+    }
+
+    #[test]
+    fn ignores_string_literals_and_mid_function_comments() {
+        let src = "\
+fn live() {
+    let s = \"// devmap: allow(dead, reason=\\\"in string\\\")\";
+    let raw = r#\"
+    // devmap: allow(dead, reason=\"in raw string\")
+    \"#;
+    // devmap: allow(dead, reason=\"mid-function note\")
+    let _x = s.len() + raw.len();
+}
+
+fn dead_sibling() {}
+";
+        let syms = vec![
+            make_symbol("src/x.rs", "live", src, "fn live()"),
+            make_symbol("src/x.rs", "dead_sibling", src, "fn dead_sibling() {}"),
+        ];
+        let (sups, warns) = extract_inline_suppressions("src/x.rs", src, &syms);
+        assert!(warns.is_empty(), "{warns:?}");
+        assert!(sups.is_empty(), "{sups:?}");
     }
 }

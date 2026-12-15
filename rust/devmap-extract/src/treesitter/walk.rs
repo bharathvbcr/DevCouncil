@@ -37,9 +37,21 @@ pub(super) fn unparsed_extraction(
         calls: Vec::new(),
         exports: Vec::new(),
         references: Vec::new(),
-        diagnostics: Vec::new(),
+        diagnostics: {
+            let (_, warnings) = crate::wiring::extract_inline_suppressions(path, source, &[]);
+            warnings
+        },
         routes: Vec::new(),
-        wiring: extract_wiring_annotations(path, source),
+        wiring: {
+            let mut w = extract_wiring_annotations(path, source);
+            let (inline, _) = crate::wiring::extract_inline_suppressions(path, source, &[]);
+            w.extend(
+                inline
+                    .iter()
+                    .map(crate::model::InlineSuppression::to_wiring_annotation),
+            );
+            w
+        },
         go_package: None,
         jvm_package: None,
         scope_receivers: Vec::new(),

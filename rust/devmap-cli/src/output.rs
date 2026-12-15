@@ -636,6 +636,81 @@ pub(crate) fn emit_blast_radius(radius: &devmap_query::BlastRadius, verbose: boo
     emit_honesty_summary(&radius.layers.effective_honesty(), verbose);
 }
 
+/// Render suppression summary, disclosed suppressed items, and stale-rule audit
+/// findings for diagnostic commands (`dead`, `clones`, `bloat`, `diagnostics`).
+///
+/// Emits nothing when zero items were suppressed and neither disclosure nor
+/// auditing was requested, preserving existing human-readable output verbatim.
+pub(crate) fn emit_suppressions(
+    suppressed_count: usize,
+    suppressed_items: Option<&[devmap_query::SuppressedItem]>,
+    stale_suppressions: Option<&[devmap_query::StaleSuppression]>,
+) {
+    if suppressed_count > 0 || suppressed_items.is_some() {
+        outln!("\nsuppressed: {suppressed_count} item(s)");
+    }
+    if let Some(items) = suppressed_items {
+        for item in items {
+            let target = match (&item.symbol_name, &item.signature) {
+                (Some(sym), _) => format!("{}::{sym}", item.file_path),
+                (None, Some(sig)) => format!("{}  {sig}", item.file_path),
+                (None, None) => item.file_path.clone(),
+            };
+            let source_kind = match item.source {
+                devmap_query::SuppressionSource::Inline => "inline",
+                devmap_query::SuppressionSource::Allowlist => "allowlist",
+            };
+            let source = match item.source_location.as_deref() {
+                Some(loc) => format!("{source_kind} {loc}"),
+                None => source_kind.to_string(),
+            };
+            outln!(
+                "  [{}] {target}  ({source}): {}",
+                item.kind.as_str(),
+                item.reason
+            );
+        }
+    }
+    if let Some(stale) = stale_suppressions {
+        if stale.is_empty() {
+            outln!("\nstale suppressions: none");
+        } else {
+            outln!("\nstale suppressions: {} rule(s)", stale.len());
+            for entry in stale {
+                let why = match entry.stale_reason {
+                    devmap_query::StaleReason::Expired => "expired",
+                    devmap_query::StaleReason::Unmatched => "unmatched",
+                };
+                let source_kind = match entry.source {
+                    devmap_query::SuppressionSource::Inline => "inline",
+                    devmap_query::SuppressionSource::Allowlist => "allowlist",
+                };
+                let source = match entry.source_location.as_deref() {
+                    Some(loc) => format!("{source_kind} {loc}"),
+                    None => source_kind.to_string(),
+                };
+                let target = match (&entry.file_path, &entry.symbol, &entry.signature) {
+                    (Some(p), Some(s), _) => format!(" {p}::{s}"),
+                    (Some(p), None, _) => format!(" {p}"),
+                    (None, Some(s), _) => format!(" {s}"),
+                    (None, None, Some(sig)) => format!(" {sig}"),
+                    (None, None, None) => String::new(),
+                };
+                let expires = entry
+                    .expires
+                    .as_deref()
+                    .map(|d| format!(" expires={d}"))
+                    .unwrap_or_default();
+                outln!(
+                    "  [{}] ({why}) {source}{target}{expires}: {}",
+                    entry.kind.as_str(),
+                    entry.reason
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

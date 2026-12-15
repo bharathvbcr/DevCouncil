@@ -51,6 +51,7 @@ devmap-analyze = { path = "../devmap-analyze", default-features = false }
 devmap-store = { path = "../devmap-store", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 # Streaming sha256 of the base snapshot. Already a workspace dependency
 # (`rust/Cargo.toml`); replaces the hand-rolled implementation that lived here.
 sha2.workspace = true

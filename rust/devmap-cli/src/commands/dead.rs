@@ -2,7 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read, WIDEN_BUDGET,
+    emit_suppressions, emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read,
+    WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -22,6 +23,15 @@ pub(crate) struct Args {
     /// Minimum confidence in [0, 1] for dead-symbol rows.
     #[arg(long, default_value_t = 0.0)]
     pub(crate) min_confidence: f32,
+    /// Explicit repository-relative path to a TOML suppression allowlist file.
+    #[arg(long = "suppressions", value_name = "PATH")]
+    pub(crate) suppressions: Option<String>,
+    /// Include suppressed findings and their reasons in the output.
+    #[arg(long, default_value_t = false)]
+    pub(crate) include_suppressed: bool,
+    /// Audit inline and allowlist suppressions, reporting unmatched or expired rules.
+    #[arg(long, default_value_t = false)]
+    pub(crate) audit_suppressions: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -31,13 +41,23 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         languages,
         kinds,
         min_confidence,
+        suppressions,
+        include_suppressed,
+        audit_suppressions,
     } = args;
     let filter = devmap_query::NameQueryFilter::new(paths, languages, kinds)?;
     let store = open_for_read(cli)?;
-    let payload =
-        store
-            .engine()
-            .dead_symbols_filtered(*budget, filter.as_ref(), *min_confidence)?;
+    let sup_opts = devmap_query::SuppressionOptions {
+        suppressions_path: suppressions.as_deref(),
+        include_suppressed: *include_suppressed,
+        audit_suppressions: *audit_suppressions,
+    };
+    let payload = store.engine().dead_symbols_with_suppressions(
+        *budget,
+        filter.as_ref(),
+        *min_confidence,
+        &sup_opts,
+    )?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&payload)?)?;
     } else {
@@ -94,6 +114,11 @@ fn emit_dead(resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>, ve
     emit_dead_clusters(resp);
     emit_unreachable_files(resp);
     emit_unwired_candidates(resp);
+    emit_suppressions(
+        resp.suppressed_count.unwrap_or(0),
+        resp.suppressed_items.as_deref(),
+        resp.stale_suppressions.as_deref(),
+    );
 }
 
 /// The population the list never examined, one line per language.
@@ -393,6 +418,9 @@ mod tests {
                 note: None,
                 scope: None,
                 recovery: None,
+                suppressed_count: None,
+                suppressed_items: None,
+                stale_suppressions: None,
             }
         }
         let joined = |resp| dead_cluster_lines(&resp).join("\n");
@@ -466,6 +494,9 @@ mod tests {
             scope: None,
             recovery: None,
             access_accounting: None,
+            suppressed_count: None,
+            suppressed_items: None,
+            stale_suppressions: None,
         };
 
         // Populated unreachable files & unwired candidates
