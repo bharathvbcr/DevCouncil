@@ -81,6 +81,12 @@ fn test_deletion_reconciliation_and_incremental_write() -> anyhow::Result<()> {
             discovery_refusals: None,
             over_limit: None,
             package_manifests: None,
+            architecture: Some(devmap_store::derive_generation_architecture(
+                0,
+                &affected_ext,
+                &res2,
+                &ana2,
+            )),
             verify_every_row: false,
         },
     )?;

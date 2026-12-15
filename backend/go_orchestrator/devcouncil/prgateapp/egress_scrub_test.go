@@ -553,6 +553,10 @@ func TestScrubbingGitHubClientPassesThroughReadMethods(t *testing.T) {
 	if err != nil || len(files) != 1 || files[0].Filename != "pkg/foo.go" {
 		t.Fatalf("ListPullRequestFiles = (%+v, %v), want exact passthrough", files, err)
 	}
+	snap, err := client.QuerySiblingPRs(context.Background(), tok, "acme", "widget", "main", 10, 10)
+	if err != nil || len(snap.OpenPRs) != 1 || snap.OpenPRs[0].Number != 7 {
+		t.Fatalf("QuerySiblingPRs = (%+v, %v), want exact passthrough", snap, err)
+	}
 }
 
 func TestNewServerPreservesNilGitHubClientCheck(t *testing.T) {

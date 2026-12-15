@@ -94,17 +94,23 @@ func runLocalDedup(
 	}
 
 	if len(fetchedSiblings) == 0 {
+		report.Degraded = dedupAndSortStrings(report.Degraded)
 		return report
 	}
 
-	targetPatchID, err := computeGitPatchID(ctx, repoDir, noAuthGitEnv, baseSHA, headSHA)
+	targetBase := baseSHA
+	if mb, err := gitMergeBase(ctx, repoDir, noAuthGitEnv, baseSHA, headSHA); err == nil {
+		targetBase = mb
+	}
+
+	targetPatchID, err := computeGitPatchID(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
 	if err != nil {
 		report.Degraded = append(report.Degraded, "target_patch_id_failed")
 	} else {
 		report.TargetPatchID = targetPatchID
 	}
 
-	targetFiles, err := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, baseSHA, headSHA)
+	targetFiles, err := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
 	if err != nil {
 		report.Degraded = append(report.Degraded, "target_diff_paths_failed")
 	}
@@ -126,19 +132,32 @@ func runLocalDedup(
 			HeadSHA: sib.HeadSHA,
 		}
 
-		// Merge API-detected overlapping paths with local git diff overlap.
+		sibBaseRef := sib.BaseSHA
+		if !gitrev.IsSHA40(sibBaseRef) {
+			sibBaseRef = baseSHA
+		}
+		sibBase, mbErr := gitMergeBase(ctx, repoDir, noAuthGitEnv, sibBaseRef, sib.HeadSHA)
+		if mbErr != nil {
+			report.Degraded = append(report.Degraded, fmt.Sprintf("sibling_merge_base_failed_pr_%d", sib.Number))
+			continue
+		}
+
+		// Merge API-detected overlapping paths with local git diff overlap
+		// computed against the sibling's own resolved merge-base.
 		overlapSet := make(map[string]struct{}, len(sib.OverlappingPaths))
 		for _, p := range sib.OverlappingPaths {
 			if gitrev.CheckRepoPath(p) == nil {
 				overlapSet[p] = struct{}{}
 			}
 		}
-		if sibFiles, err := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, baseSHA, sib.HeadSHA); err == nil {
+		if sibFiles, err := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, sibBase, sib.HeadSHA); err == nil {
 			for _, p := range sibFiles {
 				if _, ok := targetFileSet[p]; ok && gitrev.CheckRepoPath(p) == nil {
 					overlapSet[p] = struct{}{}
 				}
 			}
+		} else {
+			report.Degraded = append(report.Degraded, fmt.Sprintf("sibling_diff_paths_failed_pr_%d", sib.Number))
 		}
 		if len(overlapSet) > 0 {
 			ov.OverlappingPaths = make([]string, 0, len(overlapSet))
@@ -148,8 +167,8 @@ func runLocalDedup(
 			sort.Strings(ov.OverlappingPaths)
 		}
 
-		// Compute canonical patch-id for the sibling relative to baseSHA.
-		sibPatchID, patchErr := computeGitPatchID(ctx, repoDir, noAuthGitEnv, baseSHA, sib.HeadSHA)
+		// Compute canonical patch-id for the sibling relative to its resolved merge-base.
+		sibPatchID, patchErr := computeGitPatchID(ctx, repoDir, noAuthGitEnv, sibBase, sib.HeadSHA)
 		if patchErr != nil {
 			report.Degraded = append(report.Degraded, fmt.Sprintf("sibling_patch_id_failed_pr_%d", sib.Number))
 		} else {
@@ -159,13 +178,19 @@ func runLocalDedup(
 			}
 		}
 
-		// Quarantined 3-way merge-tree check (no index or working tree mutation).
-		hasConflict, conflictPaths, mergeErr := gitMergeTreeCheck(ctx, repoDir, noAuthGitEnv, baseSHA, headSHA, sib.HeadSHA)
-		if mergeErr != nil {
-			report.Degraded = append(report.Degraded, fmt.Sprintf("merge_tree_failed_pr_%d", sib.Number))
-		} else if hasConflict {
-			ov.HasConflict = true
-			ov.ConflictPaths = conflictPaths
+		// Quarantined 3-way merge-tree check against the common ancestor of
+		// headSHA and sib.HeadSHA (no index or working tree mutation).
+		commonBase, commonErr := gitMergeBase(ctx, repoDir, noAuthGitEnv, headSHA, sib.HeadSHA)
+		if commonErr != nil {
+			report.Degraded = append(report.Degraded, fmt.Sprintf("sibling_merge_base_failed_pr_%d", sib.Number))
+		} else {
+			hasConflict, conflictPaths, mergeErr := gitMergeTreeCheck(ctx, repoDir, noAuthGitEnv, commonBase, headSHA, sib.HeadSHA)
+			if mergeErr != nil {
+				report.Degraded = append(report.Degraded, fmt.Sprintf("merge_tree_failed_pr_%d", sib.Number))
+			} else if hasConflict {
+				ov.HasConflict = true
+				ov.ConflictPaths = conflictPaths
+			}
 		}
 
 		if ov.DuplicatePatch || ov.HasConflict || len(ov.OverlappingPaths) > 0 {
@@ -173,8 +198,20 @@ func runLocalDedup(
 		}
 	}
 
-	sort.Strings(report.Degraded)
+	report.Degraded = dedupAndSortStrings(report.Degraded)
 	return report
+}
+
+func gitMergeBase(ctx context.Context, repoDir string, env []string, revA, revB string) (string, error) {
+	outBytes, err := runHardenedGitBytes(ctx, repoDir, env, nil, "merge-base", revA, revB)
+	if err != nil {
+		return "", err
+	}
+	mb := strings.TrimSpace(string(outBytes))
+	if !gitrev.IsSHA40(mb) {
+		return "", fmt.Errorf("git merge-base returned invalid commit SHA %q", mb)
+	}
+	return mb, nil
 }
 
 func computeGitPatchID(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) (string, error) {
