@@ -4402,6 +4402,7 @@ async fn call_tool(
                 &attribution,
                 &candidates,
                 repo_path.is_some(),
+                store.tool_set(),
             ))
         }
         Ok(Ok(Err(err))) => {
@@ -4933,6 +4934,134 @@ fn lane_answer(
     Ok(value)
 }
 
+/// Explicit fallback mapping from a full-surface MCP tool name to a served
+/// [`ToolSet::Core`] equivalent.
+fn core_tool_equivalent(name: &str) -> Option<&'static str> {
+    match name {
+        "devmap_ask" => Some("devmap_ask_evidence"),
+        _ => None,
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Rewrite any unserved `devmap_*` MCP tool names mentioned in `message` to
+/// their served core equivalent or manifest CLI fallback command.
+///
+/// Scans on ASCII identifier boundaries so served names that share a prefix
+/// with an unserved tool (for example `devmap_ask_evidence` vs `devmap_ask`)
+/// and non-manifest `devmap_*` identifiers are left untouched.
+fn rewrite_recovery_message(message: &str, tool_set: ToolSet) -> String {
+    let bytes = message.as_bytes();
+    let mut out = String::with_capacity(message.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !is_ident_byte(bytes[i - 1]);
+        if at_boundary && message[i..].starts_with("devmap_") {
+            let mut end = i + "devmap_".len();
+            while end < bytes.len() && is_ident_byte(bytes[end]) {
+                end += 1;
+            }
+            let token = &message[i..end];
+            if tool_set.serves(token) {
+                out.push_str(token);
+            } else if let Some(mapped) =
+                core_tool_equivalent(token).filter(|eq| tool_set.serves(eq))
+            {
+                out.push_str(mapped);
+            } else if let Some(cli) = cli_command_for_tool(token) {
+                let already_backticked =
+                    i > 0 && bytes[i - 1] == b'`' && end < bytes.len() && bytes[end] == b'`';
+                if already_backticked {
+                    out.push_str(&cli);
+                } else {
+                    out.push('`');
+                    out.push_str(&cli);
+                    out.push('`');
+                }
+            } else {
+                out.push_str(token);
+            }
+            i = end;
+        } else {
+            let ch = message[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    out
+}
+
+/// Normalize a single `RecoveryHint` JSON object against the active [`ToolSet`].
+fn normalize_recovery_object(recovery: &mut serde_json::Map<String, Value>, tool_set: ToolSet) {
+    // Only touch objects that match the `RecoveryHint` contract (`kind` + `message`).
+    let is_recovery_hint = recovery.get("kind").and_then(Value::as_str).is_some()
+        && recovery.get("message").and_then(Value::as_str).is_some();
+    if !is_recovery_hint {
+        return;
+    }
+
+    let mut cleared_cli_fallback: Option<String> = None;
+    if let Some(next_tool) = recovery
+        .get("next_tool")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    {
+        if !tool_set.serves(&next_tool) {
+            if let Some(mapped) = core_tool_equivalent(&next_tool).filter(|eq| tool_set.serves(eq))
+            {
+                recovery.insert("next_tool".into(), Value::String(mapped.to_string()));
+            } else {
+                recovery.remove("next_tool");
+                cleared_cli_fallback = cli_command_for_tool(&next_tool);
+            }
+        }
+    }
+
+    if let Some(Value::String(msg)) = recovery.get_mut("message") {
+        let mut rewritten = rewrite_recovery_message(msg, tool_set);
+        if let Some(cli) = cleared_cli_fallback {
+            if !rewritten.contains(&cli) {
+                if !rewritten.is_empty() && !rewritten.ends_with(['.', '!', '?']) {
+                    rewritten.push('.');
+                }
+                if !rewritten.is_empty() {
+                    rewritten.push(' ');
+                }
+                rewritten.push_str(&format!("Run `{cli}` via the CLI."));
+            }
+        }
+        *msg = rewritten;
+    }
+}
+
+/// Recursively normalize top-level and nested `recovery` objects in a tool
+/// response payload against the active [`ToolSet`].
+fn normalize_recovery_hints(value: &mut Value, tool_set: ToolSet) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::Object(recovery)) = map.get_mut("recovery") {
+                normalize_recovery_object(recovery, tool_set);
+            }
+            for (key, child) in map.iter_mut() {
+                if key != "recovery" {
+                    normalize_recovery_hints(child, tool_set);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_recovery_hints(item, tool_set);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A successful tool result.
 ///
 /// The payload rides in `structuredContent` *and* as JSON text in `content`.
@@ -4946,6 +5075,7 @@ fn tool_success(
     attribution: &RepositoryRef,
     candidates: &[PathBuf],
     repo_path_provided: bool,
+    tool_set: ToolSet,
 ) -> Value {
     if let Some(object) = value.as_object_mut() {
         object.insert("repository".into(), attribution.to_json());
@@ -4963,6 +5093,10 @@ fn tool_success(
             object.insert("ambiguous".into(), json!(ambiguous));
         }
     }
+    // Normalize recovery hints against the active MCP profile before wire
+    // budgeting and outputSchema validation so `content[0].text` and
+    // `structuredContent` stay identical and schema-valid.
+    normalize_recovery_hints(&mut value, tool_set);
     // Fit the payload through the shared wire budgeter: cap `content[0].text`
     // at `TEXT_MIRROR_BYTES` (256 KiB), trim eligible arrays in
     // `structuredContent` when the frame exceeds the wire budget, and fall
@@ -7281,8 +7415,14 @@ mod cache_open_stat_and_poison_tests {
                 store: std::path::PathBuf::from("/tmp/repo/.devmap/devmap.sqlite"),
                 resolved_from: "test",
             };
-            let reply =
-                super::tool_success("devmap_dependencies", payload, &attribution, &[], false);
+            let reply = super::tool_success(
+                "devmap_dependencies",
+                payload,
+                &attribution,
+                &[],
+                false,
+                super::ToolSet::All,
+            );
             assert_eq!(
                 reply["isError"],
                 json!(expect_error),
@@ -7352,7 +7492,14 @@ mod cache_open_stat_and_poison_tests {
             "index_state": "ready",
             "source_freshness": {"fresh": null, "reason": "not verified in this unit test"},
         });
-        let medium_res = tool_success("devmap_search", medium, &attribution, &[], true);
+        let medium_res = tool_success(
+            "devmap_search",
+            medium,
+            &attribution,
+            &[],
+            true,
+            super::ToolSet::All,
+        );
         assert_eq!(medium_res["isError"], json!(false), "{medium_res}");
         let text = medium_res["content"][0]["text"].as_str().unwrap();
         assert!(
@@ -7388,7 +7535,14 @@ mod cache_open_stat_and_poison_tests {
             "index_state": "ready",
             "source_freshness": {"fresh": null, "reason": "not verified in this unit test"},
         });
-        let huge_res = tool_success("devmap_search", huge, &attribution, &[], true);
+        let huge_res = tool_success(
+            "devmap_search",
+            huge,
+            &attribution,
+            &[],
+            true,
+            super::ToolSet::All,
+        );
         assert_eq!(huge_res["isError"], json!(false), "{huge_res}");
         let sc = &huge_res["structuredContent"];
         let kept = sc["items"].as_array().unwrap().len() as u64;
@@ -7417,7 +7571,14 @@ mod cache_open_stat_and_poison_tests {
             "truncated": false,
             "giant": "z".repeat(MAX_RESULT_BYTES + 1024),
         });
-        let refused = tool_success("devmap_cypher", uncuttable_cypher, &attribution, &[], true);
+        let refused = tool_success(
+            "devmap_cypher",
+            uncuttable_cypher,
+            &attribution,
+            &[],
+            true,
+            super::ToolSet::All,
+        );
         assert_eq!(refused["isError"], json!(true), "{refused}");
         let msg = refused["content"][0]["text"].as_str().unwrap();
         assert!(msg.contains("`limit`"), "{msg}");
@@ -8388,5 +8549,356 @@ pub fn entry() -> i32 {
             budget_desc.contains("per target") || budget_desc.contains("each target"),
             "devmap_neighbors budget must document per-target per-direction spend: {budget_desc}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use devmap_store::Store;
+    use serde_json::{json, Value};
+
+    use super::{handle_line, normalize_recovery_hints, StoreSlot, ToolSet};
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TempDirGuard {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-mcp-recovery-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        TempDirGuard(root)
+    }
+
+    fn build_multi_hop_store(root: &Path) -> PathBuf {
+        let store_path = devmap_extract::paths::store_path(root);
+        std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+        let src = "\
+def verify_sig(token):
+    return token == 'ok'
+
+def authenticate(token):
+    return verify_sig(token)
+
+def handle_request(token):
+    return authenticate(token)
+";
+        let extraction = devmap_extract::extract_file("src/handlers.py", src);
+        let extractions = vec![extraction];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        let store = Store::open(&store_path).expect("create store");
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .expect("generation");
+        store_path
+    }
+
+    fn extract_devmap_tokens(text: &str) -> Vec<&str> {
+        let bytes = text.as_bytes();
+        let mut tokens = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let at_boundary =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if at_boundary && text[i..].starts_with("devmap_") {
+                let mut end = i + "devmap_".len();
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                tokens.push(&text[i..end]);
+                i = end;
+            } else {
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        tokens
+    }
+
+    #[tokio::test]
+    async fn trace_depth_exhaustion_recommends_depth_and_retry_succeeds_in_both_profiles() {
+        let scratch_dir = temp_dir("trace-depth");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_multi_hop_store(&root);
+
+        for tool_set in [ToolSet::Core, ToolSet::All] {
+            let slot = Arc::new(StoreSlot::new(&db).with_tool_set(tool_set));
+            let call = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "devmap_trace",
+                    "arguments": {
+                        "from": "handle_request",
+                        "to": "verify_sig",
+                        "depth": 1
+                    }
+                }
+            })
+            .to_string();
+            let reply = handle_line(&slot, &call)
+                .await
+                .expect("trace exhaustion reply");
+            assert!(reply.get("error").is_none(), "{tool_set:?}: {reply}");
+            assert_eq!(
+                reply["result"]["isError"],
+                json!(false),
+                "{tool_set:?}: {reply}"
+            );
+
+            let sc = &reply["result"]["structuredContent"];
+            let reason = sc["resolution"]["Unavailable"]["reason"]
+                .as_str()
+                .expect("Unavailable reason");
+            assert!(
+                reason.contains("depth") && !reason.contains("max_depth"),
+                "{tool_set:?}: resolution reason must name `depth`, not `max_depth`: {reason}"
+            );
+
+            let recovery = &sc["recovery"];
+            assert_eq!(recovery["kind"], json!("path_exhausted"), "{recovery}");
+            let msg = recovery["message"].as_str().expect("recovery.message");
+            assert!(
+                msg.contains("depth") && !msg.contains("max_depth"),
+                "{tool_set:?}: recovery.message must name `depth`, not `max_depth`: {msg}"
+            );
+            let next_tool = recovery["next_tool"].as_str().expect("recovery.next_tool");
+            assert_eq!(next_tool, "devmap_trace");
+
+            // Retry using the recommended tool and `depth` parameter.
+            let retry = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": next_tool,
+                    "arguments": {
+                        "from": "handle_request",
+                        "to": "verify_sig",
+                        "depth": 5
+                    }
+                }
+            })
+            .to_string();
+            let retry_reply = handle_line(&slot, &retry).await.expect("trace retry reply");
+            assert!(
+                retry_reply.get("error").is_none(),
+                "{tool_set:?}: {retry_reply}"
+            );
+            assert_eq!(
+                retry_reply["result"]["isError"],
+                json!(false),
+                "{tool_set:?}: {retry_reply}"
+            );
+            let items = retry_reply["result"]["structuredContent"]["items"]
+                .as_array()
+                .expect("trace retry items");
+            assert!(
+                !items.is_empty(),
+                "{tool_set:?}: retrying with larger depth must find the path"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn search_empty_normalizes_recovery_hints_per_profile_and_next_tool_executes() {
+        let scratch_dir = temp_dir("search-profile");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_multi_hop_store(&root);
+
+        for (tool_set, expected_next_tool) in [
+            (ToolSet::Core, "devmap_ask_evidence"),
+            (ToolSet::All, "devmap_ask"),
+        ] {
+            let slot = Arc::new(StoreSlot::new(&db).with_tool_set(tool_set));
+            let call = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "devmap_search",
+                    "arguments": {
+                        "query": "zzz_no_such_symbol_zzz"
+                    }
+                }
+            })
+            .to_string();
+            let reply = handle_line(&slot, &call).await.expect("empty search reply");
+            assert!(reply.get("error").is_none(), "{tool_set:?}: {reply}");
+            assert_eq!(
+                reply["result"]["isError"],
+                json!(false),
+                "{tool_set:?}: {reply}"
+            );
+
+            let sc = &reply["result"]["structuredContent"];
+            let text_val: Value = serde_json::from_str(
+                reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("text mirror"),
+            )
+            .expect("text mirror JSON");
+            assert_eq!(
+                &text_val, sc,
+                "{tool_set:?}: content[0].text and structuredContent must stay identical"
+            );
+
+            let recovery = &sc["recovery"];
+            let next_tool = recovery["next_tool"].as_str().expect("recovery.next_tool");
+            assert_eq!(
+                next_tool, expected_next_tool,
+                "{tool_set:?}: unexpected recovery.next_tool in {recovery}"
+            );
+            let msg = recovery["message"].as_str().expect("recovery.message");
+            match tool_set {
+                ToolSet::Core => {
+                    assert!(
+                        msg.contains("devmap_ask_evidence"),
+                        "Core recovery.message must recommend devmap_ask_evidence: {msg}"
+                    );
+                    assert!(
+                        msg.contains("devmap literals"),
+                        "Core recovery.message must substitute CLI guidance for devmap_literals: {msg}"
+                    );
+                    for tok in extract_devmap_tokens(msg) {
+                        assert!(
+                            tool_set.serves(tok),
+                            "Core recovery.message must not name unserved MCP tool `{tok}`: {msg}"
+                        );
+                    }
+                }
+                ToolSet::All => {
+                    assert!(
+                        msg.contains("devmap_ask"),
+                        "All recovery.message must retain devmap_ask: {msg}"
+                    );
+                    assert!(
+                        msg.contains("devmap_literals"),
+                        "All recovery.message must retain devmap_literals: {msg}"
+                    );
+                }
+            }
+
+            // Follow the emitted next_tool through handle_line and verify it succeeds cleanly.
+            let followup = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": next_tool,
+                    "arguments": {
+                        "query": "handle request"
+                    }
+                }
+            })
+            .to_string();
+            let followup_reply = handle_line(&slot, &followup).await.expect("followup reply");
+            assert!(
+                followup_reply.get("error").is_none(),
+                "{tool_set:?}: followup {next_tool} returned RPC error: {followup_reply}"
+            );
+            assert_eq!(
+                followup_reply["result"]["isError"],
+                json!(false),
+                "{tool_set:?}: followup {next_tool} returned tool error: {followup_reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_recovery_hints_handles_nested_cli_fallbacks_and_preserves_non_recovery_fields() {
+        let mut payload = json!({
+            "note": "Keep devmap_ask and devmap_literals intact outside recovery.",
+            "definitions": {
+                "recovery": {
+                    "kind": "route_not_found",
+                    "message": "No route matched '/health'. Use devmap_routes to list all routes.",
+                    "next_tool": "devmap_routes"
+                }
+            },
+            "groups": [
+                {
+                    "recovery": {
+                        "kind": "cypher_syntax_error",
+                        "message": "Unsupported clause in devmap_custom_symbol",
+                        "next_tool": "devmap_cypher"
+                    }
+                },
+                {
+                    "recovery": {
+                        "kind": "no_search_matches",
+                        "message": "Try devmap_ask_evidence or devmap_ask or devmap_literals.",
+                        "next_tool": "devmap_ask"
+                    }
+                }
+            ]
+        });
+
+        // Under ToolSet::All, all declared tools are served and nothing is rewritten.
+        let mut all_payload = payload.clone();
+        normalize_recovery_hints(&mut all_payload, ToolSet::All);
+        assert_eq!(all_payload, payload);
+
+        // Under ToolSet::Core, nested recoveries are normalized while non-recovery fields stay intact.
+        normalize_recovery_hints(&mut payload, ToolSet::Core);
+        assert_eq!(
+            payload["note"],
+            json!("Keep devmap_ask and devmap_literals intact outside recovery.")
+        );
+
+        let route_rec = &payload["definitions"]["recovery"];
+        assert!(
+            route_rec.get("next_tool").is_none(),
+            "unserved tool without core equivalent must clear next_tool: {route_rec}"
+        );
+        let route_msg = route_rec["message"].as_str().unwrap();
+        assert!(route_msg.contains("devmap routes"), "{route_msg}");
+        assert!(!route_msg.contains("devmap_routes"), "{route_msg}");
+
+        let cypher_rec = &payload["groups"][0]["recovery"];
+        assert!(
+            cypher_rec.get("next_tool").is_none(),
+            "devmap_cypher must clear next_tool in core mode: {cypher_rec}"
+        );
+        let cypher_msg = cypher_rec["message"].as_str().unwrap();
+        assert!(
+            cypher_msg.contains("devmap_custom_symbol"),
+            "non-manifest devmap_* identifier must stay intact: {cypher_msg}"
+        );
+        assert!(
+            cypher_msg.contains("devmap cypher"),
+            "cleared next_tool must append manifest CLI command when absent from message: {cypher_msg}"
+        );
+
+        let ask_rec = &payload["groups"][1]["recovery"];
+        assert_eq!(ask_rec["next_tool"], json!("devmap_ask_evidence"));
+        let ask_msg = ask_rec["message"].as_str().unwrap();
+        assert!(
+            !ask_msg.contains("devmap_ask_evidence_evidence"),
+            "must not double-rewrite served prefix-sharing tool names: {ask_msg}"
+        );
+        assert!(ask_msg.contains("devmap_ask_evidence"), "{ask_msg}");
+        assert!(ask_msg.contains("devmap literals"), "{ask_msg}");
+        for tok in extract_devmap_tokens(ask_msg) {
+            assert!(ToolSet::Core.serves(tok), "unserved token {tok}: {ask_msg}");
+        }
     }
 }

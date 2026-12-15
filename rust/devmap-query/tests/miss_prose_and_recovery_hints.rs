@@ -192,12 +192,13 @@ fn trace_between_distinguishes_missing_endpoints_disconnected_nodes_and_uses_max
     let reason = unavailable_reason(&disconnected.resolution);
     assert!(reason.contains("no indexed path"), "{reason}");
 
-    // Depth exhaustion mentions `max_depth`, never CLI `--depth`.
+    // Depth exhaustion mentions `depth`, never `max_depth` or CLI `--depth`.
     let exhausted = engine
         .trace_between(pair("login_user", "validate_token", 1))
         .unwrap();
     let reason = unavailable_reason(&exhausted.resolution);
-    assert!(reason.contains("max_depth"), "{reason}");
+    assert!(reason.contains("depth"), "{reason}");
+    assert!(!reason.contains("max_depth"), "{reason}");
     assert!(!reason.contains("--depth"), "{reason}");
 }
 
