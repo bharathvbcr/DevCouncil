@@ -408,3 +408,136 @@ fn trace_between_reports_only_walked_attribution_gaps() {
     assert!(note.contains("frobnicate"), "{note}");
     assert!(!note.contains("repository-wide"), "{note}");
 }
+
+#[test]
+fn trace_between_refuses_ambiguous_bare_endpoints_and_accepts_qualified_ids() {
+    let (store, _, _) = build_fixture(&[
+        (
+            "src/a.rs",
+            r#"
+pub fn init() {
+    validate();
+}
+
+pub fn validate() {}
+"#,
+        ),
+        (
+            "src/b.rs",
+            r#"
+pub fn init() {
+    other();
+}
+
+pub fn validate() {}
+pub fn other() {}
+"#,
+        ),
+    ]);
+    let engine = StoreQueryEngine::new(&store);
+
+    // Even though `src/a.rs::init -> src/a.rs::validate` connects, bare `init`
+    // matches both `src/a.rs::init` and `src/b.rs::init` and must be refused.
+    let err_from = engine
+        .trace_between(Request {
+            query: ("init".to_string(), "src/a.rs::validate".to_string()),
+            token_budget: 20_000,
+            min_confidence: 0.0,
+            max_depth: 4,
+        })
+        .expect_err("ambiguous bare `from` must be refused");
+    let msg_from = err_from.to_string();
+    assert!(msg_from.contains("ambiguous symbol 'init'"), "{msg_from}");
+    assert!(msg_from.contains("src/a.rs::init"), "{msg_from}");
+    assert!(msg_from.contains("src/b.rs::init"), "{msg_from}");
+
+    // Ambiguous bare `to` must also be refused when one namesake connects.
+    let err_to = engine
+        .trace_between(Request {
+            query: ("src/a.rs::init".to_string(), "validate".to_string()),
+            token_budget: 20_000,
+            min_confidence: 0.0,
+            max_depth: 4,
+        })
+        .expect_err("ambiguous bare `to` must be refused");
+    let msg_to = err_to.to_string();
+    assert!(msg_to.contains("ambiguous symbol 'validate'"), "{msg_to}");
+    assert!(msg_to.contains("src/a.rs::validate"), "{msg_to}");
+    assert!(msg_to.contains("src/b.rs::validate"), "{msg_to}");
+
+    // Exact qualified endpoints succeed and return the exact path.
+    let exact = engine
+        .trace_between(Request {
+            query: (
+                "src/a.rs::init".to_string(),
+                "src/a.rs::validate".to_string(),
+            ),
+            token_budget: 20_000,
+            min_confidence: 0.0,
+            max_depth: 4,
+        })
+        .expect("exact qualified trace_between should succeed");
+    assert!(matches!(
+        exact.resolution,
+        ResolutionAvailability::Available
+    ));
+    assert_eq!(exact.items.len(), 1, "{exact:?}");
+    assert_eq!(exact.items[0].source_file, "src/a.rs");
+    assert_eq!(exact.items[0].target_file, "src/a.rs");
+}
+
+#[test]
+fn symbol_hit_exposes_qualified_name_for_type_owned_methods_across_search_explore_and_evidence() {
+    let (store, _, _) = build_fixture(&[("src-tauri/src/sysload/webcontent.rs", WEBCONTENT_RS)]);
+    let engine = StoreQueryEngine::new(&store);
+
+    // `search` exposes exact `qualified_name` including `file::Type.method`.
+    let search = engine.search(req("dump", 1)).unwrap();
+    let dump_hit = search
+        .items
+        .iter()
+        .find(|hit| hit.symbol_name == "dump")
+        .expect("search should find Ring.dump");
+    assert_eq!(
+        dump_hit.qualified_name,
+        "src-tauri/src/sysload/webcontent.rs::Ring.dump"
+    );
+
+    // `explore` exposes `qualified_name` on its `SymbolHit` definitions.
+    let explore = engine
+        .explore("dump", 10, 20_000, 0.0, 2)
+        .expect("explore should succeed");
+    let explore_hit = explore
+        .definitions
+        .items
+        .iter()
+        .find(|hit| hit.symbol_name == "dump")
+        .expect("explore should include Ring.dump");
+    assert_eq!(
+        explore_hit.qualified_name,
+        "src-tauri/src/sysload/webcontent.rs::Ring.dump"
+    );
+
+    // `ask_evidence` exposes `qualified_name` on every unit without emitting
+    // duplicate `"qualified_name"` JSON keys.
+    let evidence = engine
+        .ask_evidence("dump", 20_000, 0.0)
+        .expect("ask_evidence should succeed");
+    let unit = evidence
+        .files
+        .iter()
+        .flat_map(|f| &f.units)
+        .find(|u| u.hit.symbol_name == "dump")
+        .expect("ask_evidence should include Ring.dump");
+    assert_eq!(
+        unit.hit.qualified_name,
+        "src-tauri/src/sysload/webcontent.rs::Ring.dump"
+    );
+    assert_eq!(unit.qualified_name, unit.hit.qualified_name);
+    let unit_json = serde_json::to_string(unit).expect("unit serializes");
+    assert_eq!(
+        unit_json.matches("\"qualified_name\"").count(),
+        1,
+        "EvidenceUnit must serialize qualified_name exactly once: {unit_json}"
+    );
+}

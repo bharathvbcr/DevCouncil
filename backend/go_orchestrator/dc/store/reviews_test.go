@@ -33,6 +33,7 @@ func reviewRecord(task, criterion, subject string) dc.ReviewRecord {
 			{ID: "b", Persona: "critic", Status: dc.ReviewerCompleted},
 		},
 		Findings: []dc.ReviewFinding{},
+		Verdict:  dc.VerdictPassed,
 	}
 	if err := r.Sign("store-test", storePriv); err != nil {
 		panic(err)

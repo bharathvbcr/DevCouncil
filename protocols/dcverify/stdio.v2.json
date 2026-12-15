@@ -17,7 +17,7 @@
       "exit": "0"
     },
     "check": {
-      "command": "dcverify [check] [--root ROOT] [--planned PATHS_NEWLINE_SEPARATED] [--coverage LCOV_PATH]",
+      "command": "dcverify [check] [--root ROOT] [--planned PATHS_NEWLINE_SEPARATED] [--coverage LCOV_PATH] [--strict-coverage]",
       "stdin": "unified diff bytes (bounded by 32 MiB, lossily UTF-8 decoded)",
       "required": {"ok": "boolean", "schema_version": "number", "files": "number", "stub_ast_parsed_files": "number", "runner_hijack_checked": "boolean", "lean_tcb_checked": "boolean", "in_scope": "array", "orphans": "array", "untouched_planned": "array", "findings": "array", "coverage_unmeasured": "array", "coverage_gaps": "array", "coverage_skipped_by_type": "array", "substance": "object", "stub_ast_degraded": "array", "binary_scan_degraded": "array"},
       "nested": {

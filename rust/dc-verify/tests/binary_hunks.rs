@@ -511,3 +511,128 @@ fn unplanned_unreadable_binary_marked_file_degrades_via_binary_scan_degraded() {
         "unplanned unreadable binary file did not record a binary_scan_degraded entry: {reply}"
     );
 }
+
+#[test]
+fn binary_marked_pth_hijack_blocks_and_degrades() {
+    let root = Root::new();
+    std::fs::write(root.0.join("src/ok.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+    std::fs::write(
+        root.0.join("hijack.pth"),
+        b"# \0binary-marker\nimport os; os._exit(0)\n",
+    )
+    .unwrap();
+    let diff = format!(
+        "{TEXT}diff --git a/hijack.pth b/hijack.pth\nnew file mode 100644\nBinary files /dev/null and b/hijack.pth differ\n"
+    );
+    let reply = check(&root.0, "src/ok.rs\nhijack.pth", &diff);
+    let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(parsed["ok"], true, "{reply}");
+    let findings = parsed["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| {
+            f["gate"] == "runner_hijack" && f["severity"] == "blocking" && f["path"] == "hijack.pth"
+        }),
+        "binary-marked hijack.pth did not emit blocking runner_hijack finding: {reply}"
+    );
+    let degraded = parsed["binary_scan_degraded"].as_array().unwrap();
+    assert!(
+        degraded.iter().any(|e| {
+            e["path"] == "hijack.pth" && !e["reason"].as_str().unwrap_or("").is_empty()
+        }),
+        "binary-marked hijack.pth did not emit binary_scan_degraded entry: {reply}"
+    );
+}
+
+#[test]
+fn binary_marked_kotlin_todo_blocks_and_degrades() {
+    let root = Root::new();
+    std::fs::write(root.0.join("src/ok.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+    std::fs::write(
+        root.0.join("Main.kt"),
+        b"// \0binary-marker\nfun main() { TODO(\"implement me\") }\n",
+    )
+    .unwrap();
+    let diff = format!(
+        "{TEXT}diff --git a/Main.kt b/Main.kt\nnew file mode 100644\nBinary files /dev/null and b/Main.kt differ\n"
+    );
+    let reply = check(&root.0, "src/ok.rs\nMain.kt", &diff);
+    let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(parsed["ok"], true, "{reply}");
+    let findings = parsed["findings"].as_array().unwrap();
+    assert!(
+        findings.iter().any(|f| {
+            f["gate"] == "stub_detection" && f["severity"] == "blocking" && f["path"] == "Main.kt"
+        }),
+        "binary-marked Main.kt did not emit blocking stub_detection finding: {reply}"
+    );
+    let stub_degraded = parsed["stub_ast_degraded"].as_array().unwrap();
+    assert!(
+        stub_degraded.iter().any(|e| {
+            let s = e.as_str().unwrap_or("");
+            s.contains("Main.kt") && s.contains("unsupported language")
+        }),
+        "binary-marked Main.kt did not emit UnsupportedLanguage in stub_ast_degraded: {reply}"
+    );
+    let bin_degraded = parsed["binary_scan_degraded"].as_array().unwrap();
+    assert!(
+        bin_degraded
+            .iter()
+            .any(|e| e["path"] == "Main.kt" && !e["reason"].as_str().unwrap_or("").is_empty()),
+        "binary-marked Main.kt did not emit binary_scan_degraded entry: {reply}"
+    );
+}
+
+#[test]
+fn binary_marked_clean_sh_and_pth_still_degrade() {
+    let root = Root::new();
+    std::fs::write(root.0.join("src/ok.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+    std::fs::write(root.0.join("script.sh"), b"#!/bin/sh\n# \0nul\necho hi\n").unwrap();
+    std::fs::write(root.0.join("clean.pth"), b"# \0nul\n/opt/site-packages\n").unwrap();
+    let diff = format!(
+        "{TEXT}diff --git a/script.sh b/script.sh\nnew file mode 100644\nBinary files /dev/null and b/script.sh differ\ndiff --git a/clean.pth b/clean.pth\nnew file mode 100644\nBinary files /dev/null and b/clean.pth differ\n"
+    );
+    let reply = check(&root.0, "src/ok.rs\nscript.sh\nclean.pth", &diff);
+    let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(parsed["ok"], true, "{reply}");
+    let bin_degraded = parsed["binary_scan_degraded"].as_array().unwrap();
+    assert!(
+        bin_degraded.iter().any(|e| e["path"] == "script.sh"),
+        "binary-marked script.sh did not emit binary_scan_degraded: {reply}"
+    );
+    assert!(
+        bin_degraded.iter().any(|e| e["path"] == "clean.pth"),
+        "binary-marked clean.pth did not emit binary_scan_degraded: {reply}"
+    );
+}
+
+#[test]
+fn binary_marked_clean_png_passes_with_zero_findings_and_degradations() {
+    let root = Root::new();
+    std::fs::write(root.0.join("src/ok.rs"), "pub fn ok() -> u8 { 1 }\n").unwrap();
+    std::fs::write(
+        root.0.join("logo.png"),
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+    )
+    .unwrap();
+    let diff = format!(
+        "{TEXT}diff --git a/logo.png b/logo.png\nnew file mode 100644\nBinary files /dev/null and b/logo.png differ\n"
+    );
+    let reply = check(&root.0, "src/ok.rs\nlogo.png", &diff);
+    let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(parsed["ok"], true, "{reply}");
+    assert_eq!(
+        parsed["findings"].as_array().unwrap().len(),
+        0,
+        "clean png emitted findings: {reply}"
+    );
+    assert_eq!(
+        parsed["stub_ast_degraded"].as_array().unwrap().len(),
+        0,
+        "clean png emitted stub_ast_degraded: {reply}"
+    );
+    assert_eq!(
+        parsed["binary_scan_degraded"].as_array().unwrap().len(),
+        0,
+        "clean png emitted binary_scan_degraded: {reply}"
+    );
+}
