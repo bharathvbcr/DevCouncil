@@ -1577,6 +1577,8 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_workspace_dead", "workspace_dead"),
     ("devmap_architecture", "architecture"),
     ("devmap_semantic_conflicts", "semantic_conflicts"),
+    ("devmap_access", "access"),
+    ("devmap_writers", "writers"),
 ];
 
 /// The declared tool names, in published order.
@@ -2489,6 +2491,42 @@ as a change that affects nothing.",
                 "additionalProperties": false
             }),
         ),
+        "access" => (
+            "Static read/write access provenance for a symbol, field, global, or file: classifies inbound graph references into reads, writes, and unique writers. Always inspect `truncated`, `walk_incomplete`, and `unrecorded_sites`: an empty list when any of those is set is not proof that a symbol is read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Symbol, field, global, or repository-relative file path to analyze."},
+                    "depth": depth_prop(devmap_query::access_report::DEFAULT_ACCESS_DEPTH as u32),
+                    "budget": budget_prop(devmap_query::access_report::DEFAULT_ACCESS_BUDGET),
+                    "limit": {"type": "integer", "minimum": 1,
+                        "maximum": devmap_query::access_report::MAX_ACCESS_LIMIT,
+                        "default": devmap_query::access_report::DEFAULT_ACCESS_LIMIT,
+                        "description": "Maximum number of access sites to return per list."}
+                },
+                "required": ["target"],
+                "additionalProperties": false
+            }),
+        ),
+        "writers" => (
+            "Static writer set for a symbol, field, global, or file: returns deduplicated mutation sites with `file_path` and incompleteness markers (`truncated`, `walk_incomplete`, `unrecorded_sites`). An empty list when any incompleteness marker is set is not proof that a symbol is read-only.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Symbol, field, global, or repository-relative file path to find writers for."},
+                    "depth": depth_prop(devmap_query::access_report::DEFAULT_ACCESS_DEPTH as u32),
+                    "budget": budget_prop(devmap_query::access_report::DEFAULT_ACCESS_BUDGET),
+                    "limit": {"type": "integer", "minimum": 1,
+                        "maximum": devmap_query::access_report::MAX_ACCESS_LIMIT,
+                        "default": devmap_query::access_report::DEFAULT_ACCESS_LIMIT,
+                        "description": "Maximum number of writer sites to return."}
+                },
+                "required": ["target"],
+                "additionalProperties": false
+            }),
+        ),
         "workspace_search" => (
             "Search every repository this repository's own workspace registry declares (`devmap workspace add` writes it), ranked across all of them. The one family of tools that reads outside the calling repository: only the repositories its registry names, each store opened read-only and guarded, roots confined to this repository's directory when Git tracks the registry. `registry_root` names whose registry was read; every item carries `repository.root`. Read `unavailable` before treating a missing repository's silence as 'no match' — a refused store, an unreadable one, or one the call's time budget did not reach is listed there with the reason, and `complete` is false. `stale` names repositories whose index is behind their tree. No registry is an error, never an empty answer.",
             json!({
@@ -3378,6 +3416,61 @@ Candidate list to verify, not a delete list.",
                 "target_a", "target_b", "csr_graph_available", "has_conflicts",
                 "direct_dirty_node_overlap", "caller_callee_linked_nodes",
                 "direct_symbols", "caller_callee_links", "diagnostics_truncated", "truncated"
+            ],
+            "additionalProperties": true
+        }),
+        "access" => json!({
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "resolution": {"type": "string"},
+                "items": {"type": "array",
+                    "description": "All shown read and write access sites, each carrying `file_path`."},
+                "reads": {"type": "array"},
+                "writes": {"type": "array"},
+                "writers": {"type": "array"},
+                "read_count": {"type": "integer"},
+                "write_count": {"type": "integer"},
+                "writer_count": {"type": "integer"},
+                "shown": {"type": "integer"},
+                "total": {"type": "integer"},
+                "hidden": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete_reason": {"type": "string"},
+                "unrecorded_sites": {"type": "integer"},
+                "tokens_used": {"type": "integer"}
+            },
+            "required": [
+                "target", "resolution", "items", "reads", "writes", "writers",
+                "read_count", "write_count", "writer_count", "shown", "total",
+                "hidden", "truncated", "walk_incomplete", "unrecorded_sites",
+                "tokens_used"
+            ],
+            "additionalProperties": true
+        }),
+        "writers" => json!({
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "resolution": {"type": "string"},
+                "items": {"type": "array",
+                    "description": "All shown writer sites, each carrying `file_path`."},
+                "writers": {"type": "array"},
+                "writer_count": {"type": "integer"},
+                "shown": {"type": "integer"},
+                "total": {"type": "integer"},
+                "hidden": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete_reason": {"type": "string"},
+                "unrecorded_sites": {"type": "integer"},
+                "tokens_used": {"type": "integer"}
+            },
+            "required": [
+                "target", "resolution", "items", "writers", "writer_count",
+                "shown", "total", "hidden", "truncated", "walk_incomplete",
+                "unrecorded_sites", "tokens_used"
             ],
             "additionalProperties": true
         }),
@@ -7863,7 +7956,7 @@ mod cache_open_stat_and_poison_tests {
             .copied()
             .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
             .collect();
-        assert_eq!(non_core.len(), 21, "expected 21 non-core tools");
+        assert_eq!(non_core.len(), 23, "expected 23 non-core tools");
 
         for tool_name in non_core {
             let expected_cli = super::cli_command_for_tool(tool_name)

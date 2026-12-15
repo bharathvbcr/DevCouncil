@@ -6,6 +6,7 @@
 #![recursion_limit = "512"]
 
 pub mod access;
+pub mod access_report;
 pub mod api_routes;
 pub mod arch_check;
 pub mod architecture;
