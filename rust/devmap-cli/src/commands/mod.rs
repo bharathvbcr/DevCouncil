@@ -4,12 +4,17 @@
 use crate::cli::{Cli, Commands};
 use crate::reporter::ProgressReporter;
 
+pub(crate) mod access;
 pub(crate) mod affected;
 pub(crate) mod agents;
 pub(crate) mod api_impact;
+pub(crate) mod arch_check;
+pub(crate) mod architecture;
 pub(crate) mod ask;
 pub(crate) mod ast;
 pub(crate) mod blast;
+pub(crate) mod bloat;
+pub(crate) mod breaking_check;
 pub(crate) mod build;
 pub(crate) mod cache;
 pub(crate) mod claude;
@@ -17,6 +22,8 @@ pub(crate) mod clones;
 pub(crate) mod cypher;
 pub(crate) mod dead;
 pub(crate) mod deps;
+pub(crate) mod diagnostics;
+pub(crate) mod diff_check;
 pub(crate) mod doc_drift;
 pub(crate) mod doctor;
 pub(crate) mod explore;
@@ -29,6 +36,7 @@ pub(crate) mod hook;
 pub(crate) mod html;
 pub(crate) mod impact;
 pub(crate) mod integrate;
+pub(crate) mod intel;
 pub(crate) mod lean_tcb;
 pub(crate) mod literals;
 pub(crate) mod logs;
@@ -56,6 +64,7 @@ pub(crate) mod suspects;
 pub(crate) mod trace;
 pub(crate) mod version;
 pub(crate) mod workspace;
+pub(crate) mod writers;
 
 /// Resolve the MCP tool name for a CLI query tag, falling back to `devmap_<tag>`
 /// for CLI-only query commands that have no MCP twin.
@@ -112,16 +121,24 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Skeleton(args) => skeleton::run(cli, args),
         Commands::Suspects(args) => suspects::run(cli, args),
         Commands::Blast(args) => blast::run(cli, args),
+        Commands::DiffCheck(args) => diff_check::run(cli, args),
         Commands::SlicePr(args) => slice_pr::run(cli, args),
         Commands::Explore(args) => explore::run(cli, args),
         Commands::Literals(args) => literals::run(cli, args),
         Commands::DocDrift(args) => doc_drift::run(cli, args),
+        Commands::ArchCheck(args) => arch_check::run(cli, args),
         Commands::Affected(args) => affected::run(cli, args),
         Commands::Preview(args) => preview::run(cli, args),
+        Commands::Access(args) => access::run(cli, args),
+        Commands::Writers(args) => writers::run(cli, args),
         Commands::Workspace(args) => workspace::run(cli, args),
         Commands::Federate(args) => federate::run(cli, args),
         Commands::Savings(args) => savings::run(cli, args),
         Commands::Clones(args) => clones::run(cli, args),
+        Commands::Architecture(args) => architecture::run(cli, args),
+        Commands::Bloat(args) => bloat::run(cli, args),
+        Commands::Intel(args) => intel::run(cli, args),
+        Commands::Diagnostics(args) => diagnostics::run(cli, args),
         Commands::Manifest(args) => manifest::run(cli, args),
         Commands::MapHtml(args) => map_html::run(cli, args),
         Commands::Freshness(args) => freshness::run(cli, args),
@@ -143,6 +160,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::ShapeCheck(args) => shape_check::run(cli, args),
         Commands::LeanTcb(args) => lean_tcb::run(cli, args),
         Commands::ApiImpact(args) => api_impact::run(cli, args),
+        Commands::BreakingCheck(args) => breaking_check::run(cli, args),
         Commands::Html(args) => html::run(cli, args),
         Commands::Hook(args) => hook::run(cli, args),
         Commands::Logs(args) => logs::run(cli, args),

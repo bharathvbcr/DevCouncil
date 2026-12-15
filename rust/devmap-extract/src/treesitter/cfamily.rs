@@ -1974,6 +1974,7 @@ pub(super) fn extract_c_macro_body_calls(
             enclosing_symbol: Some(caller.clone()),
             assigned_to: None,
             receiver_expr: receiver.clone(),
+            access_mode: None,
         });
         calls.push(ExtractedCall {
             caller_symbol: Some(caller.clone()),

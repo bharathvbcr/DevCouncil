@@ -244,7 +244,7 @@ def main():
             ["ask-evidence", "where is needle defined"],
             ["suspects", "needle", "--since", "HEAD"], ["blast", "--since", "HEAD"],
             ["slice-pr", "--since", "HEAD"],
-            ["literals", "needle"], ["doc-drift"], ["version"], ["logs"],
+            ["literals", "needle"], ["doc-drift"], ["arch-check"], ["version"], ["logs"],
             # Offline forms only: `cache push`/`pull` need a relay and a token.
             ["cache", "status"],
             ["federate", "status", "--workspace", str(federate_manifest)],

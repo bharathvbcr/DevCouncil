@@ -68,7 +68,10 @@ fn write_unreadable_caller(root: &Path) -> bool {
     let app = root.join("app.py");
     std::fs::write(
         &app,
-        "from lib import helper\n\n\ndef main():\n    return helper()\n",
+        // `main` runs as the script's entry, so `helper`'s caller is live once
+        // the file is read: under iterative dead peeling (#300) an uncalled
+        // caller would leave `helper` dead even after the refusal lifts.
+        "from lib import helper\n\n\ndef main():\n    return helper()\n\n\nif __name__ == \"__main__\":\n    main()\n",
     )
     .unwrap();
     let mut perms = std::fs::metadata(&app).unwrap().permissions();

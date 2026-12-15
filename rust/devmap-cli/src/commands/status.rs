@@ -59,10 +59,8 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             payload.insert(
                 "artifacts".into(),
                 serde_json::to_value(devmap_query::ArtifactCurrency::of(
-                    devmap_query::ArtifactStamp::read(
-                        &crate::commands::manifest::artifact_stamp_path(&db),
-                    )
-                    .as_ref(),
+                    devmap_query::ArtifactStamp::read(&devmap_query::artifact_stamp_path(&db))
+                        .as_ref(),
                     generation_u32,
                 ))?,
             );
@@ -524,7 +522,10 @@ fn kernel_capabilities() -> serde_json::Value {
             // Named for the host query kind (devmap.QueryAskEvidence), which
             // runs `ask --evidence`: a host checks this before asking.
             "ask_evidence": accepts("ask", "evidence"),
+            "diagnostics": has_command("diagnostics"),
             "slice_pr": has_command("slice-pr"),
+            "access": has_command("access"),
+            "writers": has_command("writers"),
             "html": has_command("html"),
             "seed": has_command("seed"),
             "manifest_graph_output": accepts("manifest", "graph-output"),
@@ -574,6 +575,14 @@ fn host_contract_fields(
             // `search` with an error or a silent subset, so it is not ready to be
             // queried however current its schema; `degraded_reason` says why.
             serde_json::json!(reader_ready && generation_id.is_some() && !search_index_damaged),
+        ),
+        (
+            "content_bearing_keys".into(),
+            serde_json::json!(devmap_query::CONTENT_BEARING_KEYS),
+        ),
+        (
+            "path_keys".into(),
+            serde_json::json!(devmap_query::PATH_KEYS),
         ),
     ])
 }
@@ -797,8 +806,7 @@ pub(crate) fn store_status_fields_with_summary(
         // so a consumer reading the files directly needs this to tell an older
         // artifact from a current one. Read from the sidecar, never the files.
         "artifacts": devmap_query::ArtifactCurrency::of(
-            devmap_query::ArtifactStamp::read(&crate::commands::manifest::artifact_stamp_path(db))
-                .as_ref(),
+            devmap_query::ArtifactStamp::read(&devmap_query::artifact_stamp_path(db)).as_ref(),
             status.latest_generation,
         ),
     }) else {
@@ -850,7 +858,7 @@ fn run_auto_rebuild(cli: &Cli) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--db").arg(cli.db());
-    cmd.arg("build").arg(cli.root_hint());
+    cmd.arg("build").arg("--repo-map").arg(cli.root_hint());
     cmd.stdout(std::process::Stdio::null());
     let output = cmd.output().map_err(|e| e.to_string())?;
     if output.status.success() {
@@ -867,7 +875,7 @@ fn run_auto_rebuild(cli: &Cli) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::kernel_capabilities;
+    use super::{host_contract_fields, kernel_capabilities};
 
     /// Every query kind a host asks through `devmap.Client.Advanced` has a
     /// capability of the same name, read from this binary's own parser. The
@@ -882,13 +890,48 @@ mod tests {
             "trace",
             "affected",
             "ask_evidence",
+            "diagnostics",
             "slice_pr",
+            "access",
+            "writers",
         ] {
             assert_eq!(
                 caps[kind],
                 serde_json::Value::Bool(true),
                 "{kind} is not advertised: {caps}"
             );
+        }
+    }
+
+    #[test]
+    fn host_contract_publishes_content_bearing_and_path_keys() {
+        for fields in [
+            host_contract_fields(None, None, false, false),
+            host_contract_fields(
+                Some(devmap_store::CURRENT_SCHEMA_VERSION),
+                Some(1),
+                false,
+                false,
+            ),
+        ] {
+            let content_keys = fields["content_bearing_keys"]
+                .as_array()
+                .expect("content_bearing_keys array");
+            let path_keys = fields["path_keys"].as_array().expect("path_keys array");
+            assert!(
+                !content_keys.is_empty(),
+                "content_bearing_keys must be non-empty"
+            );
+            assert!(
+                content_keys.iter().any(|v| v.as_str() == Some("was")),
+                "content_bearing_keys missing 'was': {content_keys:?}"
+            );
+            for expected in ["file_path", "path", "source_file", "file"] {
+                assert!(
+                    path_keys.iter().any(|v| v.as_str() == Some(expected)),
+                    "path_keys missing {expected:?}: {path_keys:?}"
+                );
+            }
         }
     }
 }

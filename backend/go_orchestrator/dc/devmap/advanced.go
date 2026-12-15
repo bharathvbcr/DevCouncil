@@ -42,6 +42,11 @@ const (
 	maxPreviewContentBytes = 512 << 10
 	maxCypherLimit         = 500
 	maxDocDriftTargets     = 64
+
+	// QueryDiagnostics returns the unified, diff-scoped structural diagnostics
+	// envelope (`devmap diagnostics`) over a single index generation. It takes
+	// no traversal depth, so Depth must be zero for it.
+	QueryDiagnostics QueryKind = "diagnostics"
 )
 
 // AdvancedQuery is the bounded, typed subset of devmap's graph API exposed to
@@ -107,12 +112,12 @@ type AdvancedResult struct {
 // classify caller errors the same way.
 func ValidateAdvancedQuery(q AdvancedQuery) error {
 	switch {
-	case q.Kind == QueryAskEvidence:
+	case q.Kind == QueryAskEvidence || q.Kind == QueryDiagnostics:
 		// ask ranks by PageRank over the whole graph; it takes no depth, and
 		// a depth the producer would ignore is a bound the caller believes in
 		// and nothing enforces.
 		if q.Depth != 0 {
-			return fmt.Errorf("ask_evidence takes no depth, got %d", q.Depth)
+			return fmt.Errorf("%s takes no depth, got %d", q.Kind, q.Depth)
 		}
 	case isExtendedQueryKind(q.Kind):
 		if q.Depth < 0 || q.Depth > 64 {
@@ -249,6 +254,15 @@ func ValidateAdvancedQuery(q AdvancedQuery) error {
 		if q.Content == "" {
 			return fmt.Errorf("preview requires content")
 		}
+	case QueryDiagnostics:
+		if len(q.Targets) > 256 {
+			return fmt.Errorf("diagnostics accepts at most 256 path targets, got %d", len(q.Targets))
+		}
+		for _, target := range q.Targets {
+			if target == "" || len(target) > 4096 {
+				return fmt.Errorf("diagnostics targets must be 1..4096 bytes each")
+			}
+		}
 	default:
 		return fmt.Errorf("unsupported advanced query %q", q.Kind)
 	}
@@ -284,6 +298,12 @@ func advancedCLIArgs(q AdvancedQuery, budget int) (args []string, stdin []byte) 
 			args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64))
 		}
 		return append(args, "--", q.Query), nil
+	case QueryDiagnostics:
+		args = []string{"diagnostics", "--budget", strconv.Itoa(budget)}
+		for _, target := range q.Targets {
+			args = append(args, "--path", target)
+		}
+		return args, nil
 	case QueryBlast:
 		args = []string{"blast"}
 		if since := strings.TrimSpace(q.Since); since != "" {
@@ -474,6 +494,18 @@ func validateAdvancedEnvelope(kind QueryKind, data json.RawMessage) error {
 		// vary (e.g. routes, findings, rows, symbols, found). Top-level object
 		// decoding above already verified a valid JSON object.
 		return nil
+	case QueryDiagnostics:
+		if err := validateCountedEnvelope(kind, "dead", top["dead"]); err != nil {
+			return err
+		}
+		if !rawJSONObject(top["unwired"]) || !rawJSONObject(top["graph_intel"]) || !rawJSONObject(top["clones"]) {
+			return fmt.Errorf("devmap diagnostics envelope lacks unwired, clones, or graph_intel objects")
+		}
+		var clones map[string]json.RawMessage
+		if err := json.Unmarshal(top["clones"], &clones); err != nil {
+			return fmt.Errorf("devmap diagnostics clones is malformed: %w", err)
+		}
+		return validateCountedEnvelope(kind, "clones.groups", clones["groups"])
 	default:
 		return fmt.Errorf("unsupported advanced query %q", kind)
 	}
