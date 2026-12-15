@@ -102,7 +102,7 @@ pub(super) const JS_WRAPPER_NESTING: usize = 3;
 
 /// Unwrap transparent JS/TS expression wrappers (`as T`, `satisfies T`,
 /// `(…)`, `x!`, `<T>x`) to the underlying value node.
-pub(crate) fn js_unwrap_value(mut node: Node) -> Node {
+pub(super) fn js_unwrap_value(mut node: Node) -> Node {
     while matches!(
         node.kind(),
         "as_expression"
@@ -1032,6 +1032,7 @@ pub(super) fn extracted_reference(
         // The object half of a member access, so the resolver can tell
         // `cfg.enabled` from a bare local named `enabled`.
         receiver_expr: member_access_receiver(node, source),
+        access_mode: None,
     }
 }
 
@@ -1372,6 +1373,7 @@ pub(super) fn rust_push_attr_callback(
         enclosing_symbol,
         assigned_to: None,
         receiver_expr,
+        access_mode: None,
     });
 }
 
@@ -1452,7 +1454,7 @@ pub(super) fn ast_root(node: Node) -> Node {
 ///   check can never be true — a method is exported exactly when its class is.
 /// - `bounded_parent(variable_declarator)` is the `lexical_declaration`; the export
 ///   statement wraps that, not the declarator.
-pub(crate) fn js_symbol_is_exported(node: Node, source: &str) -> bool {
+pub(super) fn js_symbol_is_exported(node: Node, source: &str) -> bool {
     // One hop only: skip the factory that returns `{ method() {} }` or
     // `{ method: () => {} }`, then resume. Skipping every enclosing function
     // would publish methods of an unused helper nested inside an exported
@@ -1924,17 +1926,12 @@ pub(crate) fn is_module_level(node: Node) -> bool {
     true
 }
 
-/// Emit an exported module-level Rust or Go binding as a `Variable` symbol.
+/// Emit a module-level Rust or Go binding as a `Variable` symbol.
 ///
-/// The frozen Python baseline emits these too (misclassified as `function`);
-/// devmap records them with the correct kind. Without them an exported
-/// constant is invisible: it cannot be searched, nothing can reference it, and
-/// it can be neither confirmed live nor reported dead — it simply is not in
-/// the map. Only *exported* bindings are emitted here: these languages enforce
-/// visibility, so a private constant is unreachable from any other file.
-/// Python binds every module-scope name and TS/JS filters after the walk, once
-/// `export { … }` clauses have been seen; both build the same symbol through
-/// [`module_binding_symbol`].
+/// Exported and private module bindings are both emitted (with `is_exported`
+/// preserving each language's visibility rule) so access queries can link
+/// functions to private module state and liveness can audit unused private
+/// globals.
 pub(super) fn push_module_binding(
     node: Node,
     file_symbol_name: &str,
@@ -1943,7 +1940,7 @@ pub(super) fn push_module_binding(
     span: Span,
     symbols: &mut Vec<ExtractedSymbol>,
 ) {
-    if name.is_empty() || name == "_" || !is_module_level(node) {
+    if name.is_empty() || !is_module_level(node) {
         return;
     }
     symbols.push(module_binding_symbol(
@@ -1960,7 +1957,7 @@ pub(super) fn push_module_binding(
 /// Nested blocks (a `lifecycle` inside a `resource`) have no labels and are
 /// attributes of their parent rather than addressable units, so they are
 /// skipped rather than emitted under a misleading name.
-pub(super) fn hcl_block_address(node: Node, source: &str) -> Option<String> {
+pub(crate) fn hcl_block_address(node: Node, source: &str) -> Option<String> {
     let block_type = node.named_child(0)?;
     if block_type.kind() != "identifier" {
         return None;

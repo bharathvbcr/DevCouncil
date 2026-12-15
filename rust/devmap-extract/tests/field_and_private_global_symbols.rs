@@ -2,7 +2,7 @@
 //! `SymbolKind::Variable` retention across Rust, Go, TypeScript/TSX, and Python.
 
 use devmap_extract::extract_file;
-use devmap_extract::model::{ReferenceKind, SymbolKind, MEMBER_FIELD_SIGNATURE};
+use devmap_extract::model::{ReferenceKind, SymbolKind, GO_EMBEDDED_FIELD};
 
 #[test]
 fn rust_fields_and_private_globals_emit_with_visibility_and_refs() {
@@ -28,7 +28,6 @@ impl Recorder {
 
 static INTERNAL_COUNT: u32 = 0;
 const SECRET_LIMIT: usize = 42;
-const _: () = ();
 
 fn read_state() -> usize {
     let _ = INTERNAL_COUNT;
@@ -37,7 +36,7 @@ fn read_state() -> usize {
 "#;
     let ext = extract_file("src/config.rs", src);
 
-    let fields: Vec<(&str, &str, Option<&str>, bool, bool)> = ext
+    let fields: Vec<(&str, &str, Option<&str>, bool)> = ext
         .symbols
         .iter()
         .filter(|s| s.kind == SymbolKind::Field)
@@ -47,7 +46,6 @@ fn read_state() -> usize {
                 s.qualified_name.as_str(),
                 s.parent_symbol.as_deref(),
                 s.is_exported,
-                s.is_member_property(),
             )
         })
         .collect();
@@ -59,24 +57,21 @@ fn read_state() -> usize {
                 "src/config.rs::Config.timeout",
                 Some("src/config.rs::Config"),
                 true,
-                true
             ),
             (
                 "retries",
                 "src/config.rs::Config.retries",
                 Some("src/config.rs::Config"),
                 false,
-                true
             ),
             (
-                "attended",
-                "src/config.rs::Recorder.attended#field",
-                Some("src/config.rs::Recorder"),
-                false,
-                true
+                "flag",
+                "src/config.rs::Mode.flag",
+                Some("src/config.rs::Mode"),
+                true,
             ),
         ],
-        "struct fields emitted with accurate visibility, enum variant fields excluded, method-colliding field disambiguated"
+        "struct and enum variant fields emitted with accurate visibility; method-colliding field does not shadow Method"
     );
 
     let vars: Vec<(&str, bool)> = ext
@@ -88,7 +83,7 @@ fn read_state() -> usize {
     assert_eq!(
         vars,
         vec![("INTERNAL_COUNT", false), ("SECRET_LIMIT", false)],
-        "private Rust static/const retained with is_exported = false; blank `_` excluded"
+        "private Rust static/const retained with is_exported = false"
     );
 
     // Private globals are not shadowed as locals, so Name refs are emitted.
@@ -114,7 +109,6 @@ type Server struct {
 	retries    int
 }
 
-var _ = 0
 var internalState = 1
 const maxAttempts = 3
 
@@ -142,28 +136,35 @@ func readState() int {
         fields,
         vec![
             (
+                "Base",
+                "store/server.go::Server.Base",
+                Some("store/server.go::Server"),
+                true,
+                Some(GO_EMBEDDED_FIELD)
+            ),
+            (
                 "Host",
                 "store/server.go::Server.Host",
                 Some("store/server.go::Server"),
                 true,
-                Some(MEMBER_FIELD_SIGNATURE)
+                None
             ),
             (
                 "Port",
                 "store/server.go::Server.Port",
                 Some("store/server.go::Server"),
                 true,
-                Some(MEMBER_FIELD_SIGNATURE)
+                None
             ),
             (
                 "retries",
                 "store/server.go::Server.retries",
                 Some("store/server.go::Server"),
                 false,
-                Some(MEMBER_FIELD_SIGNATURE)
+                None
             ),
         ],
-        "multi-name Go fields emitted with per-name visibility; embedded Base skipped"
+        "multi-name Go fields emitted with per-name visibility and embedded Base tagged"
     );
 
     let vars: Vec<(&str, bool)> = ext
@@ -175,7 +176,7 @@ func readState() int {
     assert_eq!(
         vars,
         vec![("internalState", false), ("maxAttempts", false)],
-        "unexported Go var/const retained; blank `_` skipped"
+        "unexported Go var/const retained"
     );
 
     assert!(ext
@@ -289,7 +290,7 @@ class Worker:
 "#;
     let ext = extract_file("worker.py", src);
 
-    let fields: Vec<(&str, &str, Option<&str>, bool, bool)> = ext
+    let fields: Vec<(&str, &str, Option<&str>, bool)> = ext
         .symbols
         .iter()
         .filter(|s| s.kind == SymbolKind::Field)
@@ -299,7 +300,6 @@ class Worker:
                 s.qualified_name.as_str(),
                 s.parent_symbol.as_deref(),
                 s.is_exported,
-                s.is_member_property(),
             )
         })
         .collect();
@@ -310,31 +310,27 @@ class Worker:
                 "default_timeout",
                 "worker.py::Worker.default_timeout",
                 Some("worker.py::Worker"),
-                true,
-                true
+                false,
             ),
             (
                 "_internal_flag",
                 "worker.py::Worker._internal_flag",
                 Some("worker.py::Worker"),
                 false,
-                true
             ),
             (
                 "count",
                 "worker.py::Worker.count",
                 Some("worker.py::Worker"),
-                true,
-                true
+                false,
             ),
             (
                 "_secret",
                 "worker.py::Worker._secret",
                 Some("worker.py::Worker"),
                 false,
-                true
             ),
         ],
-        "Python class-body and self. assignments emit deduplicated Field symbols with underscore visibility"
+        "Python class-body and self. assignments emit deduplicated Field symbols"
     );
 }

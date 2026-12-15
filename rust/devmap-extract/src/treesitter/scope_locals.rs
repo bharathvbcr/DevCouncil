@@ -60,7 +60,7 @@ pub(super) fn enclosing_scope_node(node: Node) -> Node {
 /// node it came from must be the *binding* part of its parent — a default
 /// value or a computed key is a use. Every comparison is a direct child
 /// identity, so the check is linear in the pattern's depth.
-pub(super) fn module_binding_is_symbol(node: Node, source: &str) -> bool {
+pub(super) fn module_binding_is_symbol(node: Node, _source: &str) -> bool {
     let is_field_child = |parent: Node, field: &str, child: Node| {
         parent
             .child_by_field_name(field)
@@ -88,22 +88,17 @@ pub(super) fn module_binding_is_symbol(node: Node, source: &str) -> bool {
                 return is_field_child(parent, "left", current) && python_is_module_scope(parent);
             }
             "variable_declarator" => {
-                return is_field_child(parent, "name", current)
-                    && is_module_level(parent)
-                    && !js_declarator_loads_module(parent, source);
+                return is_field_child(parent, "name", current) && is_module_level(parent);
             }
             "const_spec" | "var_spec" => {
                 let mut cursor = parent.walk();
                 return parent
                     .children_by_field_name("name", &mut cursor)
                     .any(|name| name.id() == node.id())
-                    && get_node_text(node, source) != "_"
                     && is_module_level(parent);
             }
             "const_item" | "static_item" => {
-                return is_field_child(parent, "name", current)
-                    && get_node_text(node, source) != "_"
-                    && is_module_level(parent);
+                return is_field_child(parent, "name", current) && is_module_level(parent);
             }
             _ => return false,
         }
@@ -114,7 +109,7 @@ pub(super) fn module_binding_is_symbol(node: Node, source: &str) -> bool {
 }
 
 /// Whether a Rust item carries a `pub` visibility of any reach.
-pub(crate) fn rust_item_is_pub(node: Node, source: &str) -> bool {
+pub(super) fn rust_item_is_pub(node: Node, source: &str) -> bool {
     let mut cursor = node.walk();
     let is_pub = node.children(&mut cursor).any(|child| {
         child.kind() == "visibility_modifier" && get_node_text(child, source).starts_with("pub")
@@ -172,9 +167,13 @@ pub(super) fn is_symbol_binding(node: Node, source: &str) -> bool {
             | "type_declaration"
             | "struct_item"
             | "enum_item"
+            | "union_item"
             | "trait_item"
             | "enum_declaration"
             | "alias_declaration"
+            | "field_declaration"
+            | "public_field_definition"
+            | "property_signature"
     ) && field_contains(parent, "name", node)
     {
         return true;
@@ -431,12 +430,6 @@ pub(super) fn js_names_a_loaded_module(name: Node, source: &str) -> bool {
     else {
         return false;
     };
-    js_declarator_loads_module(declarator, source)
-}
-
-/// Whether a JS/TS `variable_declarator`'s initializer is a `require(...)` or
-/// `import(...)` module load (possibly wrapped in `await` or parentheses).
-pub(super) fn js_declarator_loads_module(declarator: Node, source: &str) -> bool {
     let Some(mut value) = declarator.child_by_field_name("value") else {
         return false;
     };

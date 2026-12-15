@@ -62,6 +62,8 @@ mod commonjs_require_bindings;
 #[cfg(feature = "parse")]
 mod cpp_using_routing;
 #[cfg(feature = "parse")]
+mod cross_language_seams;
+#[cfg(feature = "parse")]
 mod csharp_using_routing;
 #[cfg(feature = "parse")]
 mod cstyle_family_split;
@@ -274,6 +276,8 @@ mod ts_module_scoped_types;
 mod ts_value_uses_of_bindings;
 #[cfg(feature = "parse")]
 mod type_aliases_are_not_call_targets;
+#[cfg(feature = "parse")]
+mod type_fields_resolution;
 #[cfg(feature = "parse")]
 mod type_position_classification;
 #[cfg(feature = "parse")]

@@ -219,19 +219,14 @@ fn a_kernel_named_in_a_dispatch_table_reaches_the_dispatching_function() {
 }
 
 /// A name held in a constant reaches the function that dispatches the
-/// constant: through the const for both private and public module constants,
-/// and through `Self::` for an associated const.
+/// constant: directly for a private const (not a symbol of its own), through
+/// the const for a public one, and through `Self::` for an associated const.
 #[test]
 fn a_kernel_named_by_a_constant_reaches_the_function_that_reads_it() {
     let store = store();
     assert_eq!(
         reached(&store, "kernels/tune/tune.metal::const_private", 1),
-        vec!["src/host.rs::PRIVATE_KERNEL".to_string()]
-    );
-    assert!(
-        reached(&store, "kernels/tune/tune.metal::const_private", 2)
-            .contains(&"src/host.rs::via_private".to_string()),
-        "the private const's readers are one hop further"
+        vec!["src/host.rs::via_private".to_string()]
     );
     assert_eq!(
         reached(&store, "kernels/tune/tune.metal::const_public", 1),

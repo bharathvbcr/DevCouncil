@@ -160,8 +160,9 @@ class Service:
     );
 }
 
-/// A declared Python `self.count` field is now a `SymbolKind::Field` node, so
-/// `self.count` in `Service.report` resolves directly to `svc.py::Service.count`.
+/// A declared `self.count` field now resolves via `type_fields`, while an
+/// undeclared attribute read stays recorded as `no_namesake` rather than a
+/// probable defect.
 #[test]
 fn a_plain_attribute_read_is_still_recorded_and_still_not_a_defect() {
     const FIELD: &str = "\
@@ -170,18 +171,27 @@ class Service:
         self.count = 0
 
     def report(self):
-        return self.count
+        return self.count + self.missing
 ";
     let result = resolve(&[("svc.py", FIELD)]);
 
-    assert!(
-        result.edges.iter().any(|edge| {
-            edge.source_symbol == "svc.py::Service.report"
-                && edge.target_symbol == "svc.py::Service.count"
-                && edge.edge_kind == devmap_extract::model::EdgeKind::References
-        }),
-        "self.count should resolve to Field svc.py::Service.count: {:?}",
-        result.edges
+    let edges = edges_from(&result, "svc.py::Service.report", "count");
+    assert_eq!(
+        edges.len(),
+        1,
+        "self.count resolves to Service.count: {edges:?}"
+    );
+    assert_eq!(edges[0].target_symbol, "svc.py::Service.count");
+
+    let row = result
+        .unresolved
+        .iter()
+        .find(|row| row.source_symbol == "svc.py::Service.report" && row.callee_name == "missing")
+        .expect("an undeclared attribute read is still recorded");
+    assert_eq!(
+        row.class.label(),
+        "no_namesake",
+        "an undeclared attribute is not a defect"
     );
 }
 

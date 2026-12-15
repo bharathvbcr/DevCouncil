@@ -666,8 +666,9 @@ impl Resolver {
             // receiver names. `val size` beside a call `size()` is not an edge
             // (ft-4617a335), and a Kotlin enum entry is never called bare.
             || Self::is_kotlin_member_property(family, kind)
-            // Rust, Go, JS/TS, and Python struct/class fields are accessed via
-            // receivers, never as bare call targets.
+            // Struct/class/interface fields in Rust, Go, JS/TS, and Python are
+            // accessed through a receiver (`type_fields`), never by a bare
+            // function call.
             || (kind == SymbolKind::Field
                 && matches!(
                     family,
@@ -733,33 +734,6 @@ impl Resolver {
     /// tests that assert the invariant on a resolution's output.
     pub fn dangling_targets(&self, result: &ResolutionResult) -> Vec<String> {
         self.dangling_swift_targets(&result.edges)
-    }
-
-    /// The `type_methods` member key a property is filed under. A property and
-    /// a method of one base name (`var size` beside `func size(_:)`) are two
-    /// members of one type, and a call may reach only the method while a read
-    /// reaches the property first. `\u{1}` is no character of a Swift
-    /// identifier, so no method key can equal one.
-    pub(super) fn property_member(name: &str) -> String {
-        format!("\u{1}{name}")
-    }
-
-    pub(super) fn is_property_member(key: &str) -> bool {
-        key.starts_with('\u{1}')
-    }
-
-    /// The member keys a *read* of `name` consults, in order: a property or
-    /// field member first, then a method or enum case of that name used as a
-    /// value (`map(self.helper)`). A call consults only the plain key.
-    pub(super) fn read_members(family: LangFamily, name: &str) -> Vec<String> {
-        if matches!(
-            family,
-            LangFamily::Swift | LangFamily::Go | LangFamily::JsTs | LangFamily::Python
-        ) {
-            vec![Self::property_member(name), name.to_string()]
-        } else {
-            vec![name.to_string()]
-        }
     }
 
     pub(super) fn parent_dir(current_file: &str) -> String {

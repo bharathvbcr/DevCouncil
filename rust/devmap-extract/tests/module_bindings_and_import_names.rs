@@ -265,7 +265,7 @@ fn a_module_level_read_of_an_exported_constant_is_a_reference() {
     assert_eq!(
         name_reads(&go, "lower").len(),
         1,
-        "an unexported Go constant is a retained symbol, so reads of it are recorded"
+        "unexported Go constant `lower` is now a Variable symbol, so its read is a reference"
     );
 
     let rust = extract_file(
@@ -459,7 +459,7 @@ fn go_multi_name_specs_declare_every_name() {
             ("A".to_string(), true),
             ("B".to_string(), true),
         ],
-        "Go retains every package-level binding with capitalisation visibility per name"
+        "Go exports by capitalisation, per name; `lower` is retained with is_exported = false"
     );
     assert_no_fabricated_names(&extraction);
 }
@@ -545,7 +545,7 @@ fn clause_and_default_exports_publish_local_bindings() {
             ("dflt".to_string(), true),
             ("hidden".to_string(), false),
         ],
-        "`hidden` is retained as a private module binding with `is_exported = false`"
+        "`hidden` is retained as a private Variable with is_exported = false"
     );
     let helper = extraction
         .symbols

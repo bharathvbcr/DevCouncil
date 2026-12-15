@@ -47,8 +47,9 @@ fn class_of(result: &ResolutionResult, from: &str, callee: &str) -> Vec<&'static
         .collect()
 }
 
-/// An unexported Go package variable holding a function literal is retained as
-/// a `Variable` symbol, so `Run` resolves its call to `handler`.
+/// An unexported Go package variable holding a function literal is a
+/// `Variable` symbol, so `Run → handler` resolves and the literal's own calls
+/// belong to the file (`file → helper`).
 #[test]
 fn a_go_package_function_variable_is_not_a_symbol() {
     let result = resolve(&[(
@@ -66,10 +67,11 @@ fn a_go_package_function_variable_is_not_a_symbol() {
             ),
         ]
     );
+    assert!(class_of(&result, "app/app.go::Run", "handler").is_empty());
 }
 
-/// Same for a package-level function variable bound to a function: `realImpl`
-/// is referenced from the file and `Run` calls `hook`.
+/// Same cause: `var hook = realImpl` keeps `realImpl` live through a
+/// file-level reference, and `Run → hook` now resolves to the `Variable`.
 #[test]
 fn a_go_function_variable_bound_to_a_function_references_it_from_the_file() {
     let result = resolve(&[(
@@ -88,6 +90,7 @@ fn a_go_function_variable_bound_to_a_function_references_it_from_the_file() {
             "app/app.go::hook".to_string()
         )]
     );
+    assert!(class_of(&result, "app/app.go::Run", "hook").is_empty());
 }
 
 /// Resolved. A module-level arrow function is a `Function` that owns its

@@ -467,6 +467,8 @@ pub(crate) fn kind_table_for(lang: &str) -> Option<&'static KindTable> {
         "nix" => cached_table!("nix"),
         "shell" => cached_table!("shell"),
         "sql" => cached_table!("sql"),
+        "protobuf" => cached_table!("protobuf"),
+        "powershell" => cached_table!("powershell"),
         _ => return None,
     })
 }
