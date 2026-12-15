@@ -42,10 +42,10 @@ func TestCmdStringRefusesAWriteBeforeALookup(t *testing.T) {
 	for _, command := range []string{
 		// The line GitPulse's Windows CI runs: 1>&2 is a descriptor, not a file.
 		"cmd /C 'echo boom 1>&2 & exit 3'",
-		"cmd /C 'mytool x & echo x > out.txt'",
-		"cmd /C 'echo hi & mytool'",
+		"cmd /C 'cat x & echo x > out.txt'",
+		"cmd /C 'echo hi & cat x'",
 		"cmd /C 'echo x > out.txt & exit 0'",
-		"cmd /C 'echo x | mytool'",
+		"cmd /C 'echo x | cat'",
 	} {
 		if d := gate.EvaluateCommand(command, review3Task()); d.Action == Deny {
 			t.Errorf("%q = %s/%s (%s); want it admitted", command, d.Rule, d.Severity, d.Reason)
@@ -66,10 +66,10 @@ func TestCmdPlantedProgramRefusalIsNotSoftenable(t *testing.T) {
 		gate    CommandGate
 		command string
 	}{
-		{rootless, "cmd /C 'mytool x'"},
-		{rootless, "cmd /C 'exit 0 & mytool'"},
+		{rootless, "cmd /C 'cat x'"},
+		{rootless, "cmd /C 'exit 0 & cat x'"},
 		{CommandGate{HardRules: true, Root: plantedRoot(t, "git.cmd")}, "cmd /C 'git status'"},
-		{CommandGate{HardRules: true, Root: plantedRoot(t, "mytool x.exe")}, "cmd /C 'mytool x'"},
+		{CommandGate{HardRules: true, Root: plantedRoot(t, "cat x.exe")}, "cmd /C 'cat x'"},
 	} {
 		d := c.gate.EvaluateCommand(c.command, review3Task())
 		if d.Action != Deny || d.Severity != Hard || IsUnreadableRule(d.Rule) {

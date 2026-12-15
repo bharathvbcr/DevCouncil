@@ -333,3 +333,59 @@ github.com/other/mod/c.go:1.1,2.2 1 1\n";
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn go_modules_surfaces_warnings_for_malformed_and_unreadable_go_mod() {
+    let base = std::env::temp_dir().join(format!("dcv-gomod-warn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    std::fs::create_dir_all(repo.join("badmod")).unwrap();
+    std::fs::create_dir_all(repo.join("dirmod/go.mod")).unwrap();
+    std::fs::write(repo.join("go.mod"), "module github.com/x/y\n\ngo 1.22\n").unwrap();
+    std::fs::write(
+        repo.join("badmod/go.mod"),
+        "// missing module line\ngo 1.22\n",
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(repo.join("symmod")).unwrap();
+        std::os::unix::fs::symlink(repo.join("go.mod"), repo.join("symmod/go.mod")).unwrap();
+    }
+
+    let profile = "mode: set\ngithub.com/x/y/pkg/a.go:3.1,4.2 1 1\n";
+    let parsed =
+        dc_verify::coverage::parse_with_root_report(profile, Some(&repo)).expect("must parse");
+    assert!(
+        parsed.files.iter().any(|f| f.path == "pkg/a.go"),
+        "valid root module must still resolve: {:?}",
+        parsed.files
+    );
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|w| w.contains("badmod/go.mod") && w.contains("no valid module directive")),
+        "expected malformed go.mod warning, got {:?}",
+        parsed.warnings
+    );
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|w| w.contains("dirmod/go.mod") && w.contains("not a regular file")),
+        "expected non-regular go.mod warning, got {:?}",
+        parsed.warnings
+    );
+    #[cfg(unix)]
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|w| w.contains("symmod/go.mod") && w.contains("symlink")),
+        "expected symlink go.mod warning, got {:?}",
+        parsed.warnings
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

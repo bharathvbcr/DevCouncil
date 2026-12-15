@@ -373,12 +373,7 @@ fn file_text_appears_only_under_published_content_keys() {
     let open_vault = secret_symbols
         .iter()
         .find(|sym| sym["symbol_name"] == "OpenVault")
-        .unwrap_or_else(|| {
-            panic!(
-                "no OpenVault symbol among {} secret preview symbols",
-                secret_symbols.len()
-            )
-        });
+        .unwrap_or_else(|| panic!("no OpenVault symbol in the secret preview"));
     assert!(
         open_vault.get("was").is_none(),
         "secret preview must withhold on-disk `was`; symbol keys: {:?}",

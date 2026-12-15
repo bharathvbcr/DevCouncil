@@ -13,7 +13,7 @@ import (
 func TestCmdStringWritesFaceTheWriteGate(t *testing.T) {
 	g := newGate(t, nil)
 	task := testTask()
-	task.AllowedCommands = []string{"echo *", "exit *", "cp *"}
+	task.AllowedCommands = []string{"echo *", "exit *", "cp *", "cat *", "git *"}
 
 	for _, c := range []struct {
 		command string
@@ -36,13 +36,21 @@ func TestCmdStringWritesFaceTheWriteGate(t *testing.T) {
 		}
 	}
 
-	// The line GitPulse runs, with a lease that allows what it runs.
-	d, err := g.EvaluateCommand("cmd /C 'echo boom 1>&2 & exit 3'", task)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if d.Blocked() {
-		t.Errorf("cmd /C 'echo boom 1>&2 & exit 3' = %+v; want it allowed", d)
+	// Modelled commands inside cmd /C are admitted when their operands and
+	// targets pass policy checks.
+	for _, command := range []string{
+		"cmd /C 'echo boom 1>&2 & exit 3'",
+		"cmd /C 'cat src/calc.go'",
+		"cmd /C 'git status'",
+		"cmd /C 'cp a.txt src/calc.go'",
+	} {
+		d, err := g.EvaluateCommand(command, task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.Blocked() {
+			t.Errorf("%q = %+v; want it allowed", command, d)
+		}
 	}
 
 	// A command string the gate cannot read is refused without the
@@ -53,6 +61,8 @@ func TestCmdStringWritesFaceTheWriteGate(t *testing.T) {
 		"cmd /K 'echo x'",
 		// An extension would take cp past the tables that know what it writes.
 		"cmd /C 'cp.exe a.txt internal/other.go'",
+		// A modelled writer writing a runnable program name is refused hard.
+		"cmd /C 'cp a.txt git.cmd'",
 	} {
 		d, err := g.EvaluateCommand(command, task)
 		if err != nil {

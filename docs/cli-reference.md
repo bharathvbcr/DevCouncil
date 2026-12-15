@@ -239,9 +239,11 @@ devcouncil integrate HOST [--apply|--check|--dry-run] [--project-root DIR]
 ```
 
 `Hosts` lists `cursor`, `claude`, `codex`, `opencode`, `warp` and
-`antigravity`, matching DevMap's accepted names. Outputs differ by host. The
-Go Codex adapter remains comment-only; the Rust integrator installs DevMap's
-user-level Codex MCP registration. Other adapters merge their owned entries
+`antigravity`, matching DevMap's accepted names. Outputs differ by host. Go
+Codex integration delegates to `devmap integrate codex` and writes
+`[mcp_servers.devcouncil]` into the project `.codex/config.toml` without
+rewriting other bytes; the Rust integrator also installs DevMap's Codex MCP
+registration. Other adapters merge their owned entries
 into host documents. See the [integration matrix](coding-cli-integration.md)
 for the separate Go/Rust surfaces, hooks and user-level changes. Legacy
 `gemini` and `aider` targets are refused by these adapters.
@@ -335,9 +337,9 @@ An `llm_review` acceptance criterion is proved the way the Elephant-Goldfish Mod
 
 - `subject` names the working tree's content: `tree-sha256:<digest>`, a SHA-256 over every file verify would judge — its path, kind, executable bit and the SHA-256 of its bytes as they are on disk (a symlink's target text, a submodule's commit). Which files is git's answer: tracked, untracked and deleted, minus ignored files and tool state (`.devcouncil/`, `.devmap/`), read through a scratch index built from `HEAD`'s tree with `core.ignorecase` off — so the person's index (assume-unchanged, skip-worktree, staged state) plays no part and a case-only rename is a different set. What each file holds is read from disk, not from what `git add` would store, so line-ending conversion, `ident`, `working-tree-encoding`, `core.fileMode` and `core.symlinks` cannot make different bytes look the same. When the exclude files outside the tree carry rules — `.git/info/exclude` and the excludes file git actually uses (`core.excludesFile` from any scope, includes followed, or the XDG default) — a digest of them is appended (`tree-sha256:<digest>-x<rules>`); the same content can therefore have different subjects on machines with different global excludes, and a review is recorded and verified on one machine. The same content has the same subject committed or not and in any clone (`devcouncil/verify/subject.go`). It is refused, never guessed, when part of the content is beyond it: a nested repository or gitlink `HEAD` does not have (a planted `.git` file is one); a submodule with changes of its own (tracked or untracked, whether or not `.gitmodules` names it); a gitlink directory populated without its own repository, or whose repository's working tree is elsewhere; a tracked symlink whose target lies outside the repository, inside `.git`, in tool state, or on an ignored path; an ignored `.gitignore` (any letter case, including one staged only in the person's index) in a directory that is not itself ignored; or a sparse checkout. Verify names the content again after its commands run and matches no review if it changed. Naming the tree reads every file (about 1 s on this repository), and only a task claiming an `llm_review` criterion pays it.
 - `keygen` makes an ed25519 signing key: `devcouncil review keygen --key-id ID --out KEY.json` writes the private key `0600` (keep it outside the repository) and prints the line to add to `.devcouncil/review_signers.json`, the trusted-signers file. That file is under `.devcouncil/`, which the write gate refuses to let an agent modify, so the set of trusted signers is not the agent's to change.
-- `record` stores one review (`dc.ReviewRecord`, schema 1, `dc/review.go`): `task_id`, `acceptance_criterion_id`, `subject_hash`, `criterion_sha256` (`dc.CriterionDigest`: the criterion's id, method and description, so a criterion re-planned after its review is not discharged by it), `harness`, `rubric` (`path` in the repository and the `sha256` of its bytes), `isolation.probe` (`passed` / `failed` / `not_run`), `reviewers` (distinct ids, each `completed` / `failed` / `cancelled`), `findings` (`blocker` / `major` / `nit`, each `open` / `fixed` / `contested`; contested needs a `note`), and `key_id` + `signature` (an ed25519 signature over the rest). `--sign-key KEY.json` signs an unsigned record; without it the record must already carry the harness's signature. Unknown fields, enum near-misses, a contested finding without a note, and a missing or malformed signature are refused before anything is stored. The receipt says whether the record's subject is the working tree now (`matches_working_tree`).
+- `record` stores one review (`dc.ReviewRecord`, schema 2, `dc/review.go`): `task_id`, `acceptance_criterion_id`, `subject_hash`, `criterion_sha256` (`dc.CriterionDigest`: the criterion's id, method and description, so a criterion re-planned after its review is not discharged by it), `harness`, `rubric` (`path` in the repository and the `sha256` of its bytes), `isolation.probe` (`passed` / `failed` / `not_run`), `reviewers` (distinct ids, each `completed` / `failed` / `cancelled`), `findings` (`blocker` / `major` / `nit`, each `open` / `fixed` / `contested`; contested needs a `note`), `verdict` (`passed` / `failed`; `passed` is refused when any `blocker` finding is `open`), and `key_id` + `signature` (an ed25519 signature over the rest). `--sign-key KEY.json` signs an unsigned record; without it the record must already carry the harness's signature. Unknown fields, enum near-misses, a contested finding without a note, and a missing or malformed signature are refused before anything is stored. The receipt says whether the record's subject is the working tree now (`matches_working_tree`).
 - `list` shows a task's reviews, newest first; a row whose stored bytes no longer decode is shown with its error, never skipped.
-- **When a review discharges a criterion:** verify computes the subject and uses the newest review of that criterion whose `subject_hash` equals it. It discharges only if the review's `signature` checks against a key in `.devcouncil/review_signers.json`, the criterion is the one reviewed (`criterion_sha256`), the isolation probe `passed`, at least two reviewers `completed`, the rubric at `rubric.path` resolves inside the repository and hashes to `rubric.sha256`, and no `blocker` finding is `open`. Any other outcome — no review, an unsigned or untrusted-key or tampered review, only reviews of other content (named in the evidence), an unreadable newest match, no signers configured, or a store/subject error — is a `llm_review_unproven` gap, blocking when the criterion is required. With no trusted signers it fails closed: nothing discharges.
+- **When a review discharges a criterion:** verify computes the subject and uses the newest review of that criterion whose `subject_hash` equals it. It discharges only if the review's `signature` checks against a key in `.devcouncil/review_signers.json`, the explicit `verdict` is `passed`, the criterion is the one reviewed (`criterion_sha256`), the isolation probe `passed`, at least two reviewers `completed`, the rubric at `rubric.path` resolves inside the repository and hashes to `rubric.sha256`, and no `blocker` finding is `open`. Any other outcome — no review, an unsigned or untrusted-key or tampered review, a `failed` verdict, only reviews of other content (named in the evidence), an unreadable newest match, no signers configured, or a store/subject error — is a `llm_review_unproven` gap, blocking when the criterion is required. With no trusted signers it fails closed: nothing discharges.
 - **Who may record — the signature is the boundary.** The harness that ran the reviewers holds the signing key, outside the repository, and signs the record (in process via `dc.ReviewRecord.Sign` then `store.Client.ReviewAppend`, or a person runs `devcouncil review record --sign-key`). verify trusts only a record signed by a key in `.devcouncil/review_signers.json`, which the agent cannot write. An agent cannot forge a review it cannot sign, however it reaches the writer — so the boundary does not depend on filtering shell commands. The hard policy rule `command.harness_only` still refuses `devcouncil review record` / `dcstore review-append` / `dcstore serve` in an agent's shell as a tripwire, matching the binary in command position past wrappers and reading quoted command lines handed to a shell or interpreter; but because a broad `allowed_commands` lets an agent reach those binaries many ways (a renamed copy, `go run`, a command on stdin), that rule is defence in depth, not the control. A criterion id defined differently by two linked requirements blocks as ambiguous rather than being dispatched on either definition.
 - Reviews are stored append-only in dc-store's `reviews` table (dc-store schema 11).
 
@@ -585,10 +587,10 @@ Live `devmap mcp` read-only tool catalog (**32** tools total; **11** in `DEVMAP_
 | `devmap_workspace_search` | `workspace_search` | Workspace | `all` | — |
 | `devmap_workspace_links` | `workspace_links` | Workspace | `all` | — |
 | `devmap_federate_impact` | `federate_impact` | Workspace | `all` | — |
-| `devmap_architecture` | `architecture` | Navigation | `all`, `core` | layers, subsystems |
-| `devmap_semantic_conflicts` | `semantic_conflicts` | Diff/audit | `all` | branch/worktree overlap |
 | `devmap_workspace_clones` | `workspace_clones` | Workspace | `all` | — |
 | `devmap_workspace_dead` | `workspace_dead` | Workspace | `all` | — |
+| `devmap_architecture` | `architecture` | Navigation | `all`, `core` | layers, subsystems |
+| `devmap_semantic_conflicts` | `semantic_conflicts` | Diff/audit | `all` | branch/worktree overlap |
 <!-- END GENERATED: devmap-mcp-tools -->
 
 Unknown: `query`, `view`, `demo`, `graph-html`, `doctor --fix`, `build --watch`, `build --if-stale`.
@@ -633,7 +635,7 @@ dcstore --db <PATH> handoff-get --id <HANDOFF_ID>
 dcstore --db <PATH> work
 ```
 
-`review-append` and `reviews` store the [independent review](#independent-reviews-llm_review) record (dc-store schema 11), while `work` serves the workbench profile store (workbench schema 17). `review-append` refuses an unknown task, a subject hash outside `a-z0-9:-`, and a record that is not one JSON object; `reviews` embeds each record as the object it was stored as, or `null` beside a `record_error`.
+`review-append` and `reviews` store the [independent review](#independent-reviews-llm_review) record (dc-store schema 11), while `work` serves the workbench profile store (workbench schema 19). `review-append` refuses an unknown task, a subject hash outside `a-z0-9:-`, and a record that is not one JSON object; `reviews` embeds each record as the object it was stored as, or `null` beside a `record_error`.
 
 ### Deterministic Verifier (`dcverify`, `dcjsoncheck`)
 
@@ -653,6 +655,7 @@ dcjsoncheck [--version|-V|-v|version]
 Ignore-aware high-speed repository search with optional trigram index:
 
 ```bash
+dcgrep [--help|-h|help]
 dcgrep [--version|-V|-v|version]
 dcgrep health
 dcgrep search < request.json
