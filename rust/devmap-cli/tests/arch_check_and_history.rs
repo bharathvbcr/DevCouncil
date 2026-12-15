@@ -267,3 +267,93 @@ fn history_deltas_and_since_diff_track_introduced_subsystem_cycle_and_code_graph
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn arch_check_limit_caps_violations_preserves_strict_verdict_and_wire_guidance() {
+    let root = temp_root("limit-and-guidance");
+    let db = root.join("index.sqlite");
+
+    fs::create_dir_all(root.join("pkg/ui")).unwrap();
+    fs::create_dir_all(root.join("pkg/storage")).unwrap();
+    fs::create_dir_all(root.join(".devcouncil")).unwrap();
+
+    fs::write(
+        root.join("pkg/storage/repo.py"),
+        "def load_a():\n    return 1\n\ndef load_b():\n    return 2\n\ndef load_c():\n    return 3\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("pkg/ui/view.py"),
+        "from pkg.storage.repo import load_a, load_b, load_c\n\ndef render():\n    return load_a() + load_b() + load_c()\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".devcouncil/boundaries.toml"),
+        r#"
+[defaults]
+min_confidence = 0.9
+
+[[subsystems]]
+name = "ui"
+globs = ["pkg/ui/**"]
+
+[[subsystems]]
+name = "storage"
+globs = ["pkg/storage/**"]
+
+[[rules]]
+from = "ui"
+to = "storage"
+action = "deny"
+reason = "UI must not depend on storage"
+"#,
+    )
+    .unwrap();
+
+    build(&root, &db);
+
+    // `--limit 1` bounds `boundary_violations` to 1 while keeping totals exact and `--strict` failing.
+    let limited_out = run_devmap(
+        &root,
+        &db,
+        &["--json", "arch-check", "--limit", "1", "--strict"],
+    );
+    assert!(
+        !limited_out.status.success(),
+        "strict mode must still fail when --limit caps the returned violations"
+    );
+    let limited: Value = serde_json::from_slice(&limited_out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON: {e}: {}",
+            String::from_utf8_lossy(&limited_out.stdout)
+        )
+    });
+    assert_eq!(limited["passed"], Value::Bool(false));
+    assert_eq!(
+        limited["boundary_violations"].as_array().unwrap().len(),
+        1,
+        "expected boundary_violations capped at 1: {limited}"
+    );
+    assert!(
+        limited["boundary_violations_total"].as_u64().unwrap_or(0) >= 2,
+        "expected exact boundary_violations_total >= 2: {limited}"
+    );
+
+    // Wire-budget truncation on `arch-check` must cite `--limit` rather than generic fallback text.
+    let trimmed_out = run_devmap(
+        &root,
+        &db,
+        &["--json", "--max-json-bytes", "900", "arch-check"],
+    );
+    let stdout = String::from_utf8_lossy(&trimmed_out.stdout);
+    assert!(
+        stdout.contains("--limit"),
+        "expected arch-check wire-budget output/refusal to cite --limit: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Ask for less"),
+        "arch-check must not fall back to generic retry_guidance: {stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

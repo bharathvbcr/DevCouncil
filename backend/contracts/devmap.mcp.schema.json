@@ -1386,6 +1386,11 @@
             "maxLength": 4096,
             "type": "string"
           },
+          "limit": {
+            "description": "Maximum number of subsystem cycles and boundary violations to return in each list; exact totals and `passed` verdicts are preserved.",
+            "minimum": 1,
+            "type": "integer"
+          },
           "min_confidence": {
             "default": 0.9,
             "description": "Minimum edge confidence to include in subsystem cycle and boundary checks.",

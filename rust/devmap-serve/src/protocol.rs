@@ -793,6 +793,8 @@ pub enum IpcCommand {
         min_confidence: Option<f32>,
         #[serde(default)]
         since: Option<u32>,
+        #[serde(default)]
+        limit: Option<usize>,
     },
     /// Test files reachable through the inbound blast radius of some targets.
     Affected {
@@ -1553,6 +1555,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
         IpcCommand::ArchCheck {
             config,
             min_confidence,
+            limit,
             ..
         } => {
             if let Some(path) = config {
@@ -1569,6 +1572,9 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                         "arch_check min_confidence must be in 0.0..=1.0, got {conf}"
                     ));
                 }
+            }
+            if *limit == Some(0) {
+                return Err("arch_check limit must be at least 1, got 0".to_string());
             }
             ("", 1, 1, None)
         }
@@ -2590,11 +2596,13 @@ pub(crate) fn dispatch_with_stacked(
             config,
             min_confidence,
             since,
+            limit,
         } => Ok(serde_json::to_value(engine.arch_check(
             &devmap_query::ArchCheckOptions {
                 config_path: config,
                 min_confidence,
                 since_generation: since,
+                limit,
             },
         )?)?),
         IpcCommand::Affected {

@@ -472,7 +472,7 @@ pub fn analyze_architecture(
     edges: &[ResolvedEdge],
     config: Option<&BoundaryConfig>,
     min_confidence: f32,
-    cycle_cap: usize,
+    item_cap: usize,
 ) -> ArchAnalysis {
     let (subsystems_seen, cross_edges) =
         collect_cross_subsystem_edges(edges, config, min_confidence);
@@ -534,7 +534,7 @@ pub fn analyze_architecture(
     let subsystem_cycles_total = components.len();
     let subsystem_cycles: Vec<SubsystemCycle> = components
         .into_iter()
-        .take(cycle_cap)
+        .take(item_cap)
         .map(|members| {
             let member_set: BTreeSet<&str> = members.iter().map(String::as_str).collect();
             let mut cycle_edges: Vec<SubsystemEdge> = Vec::new();
@@ -574,6 +574,8 @@ pub fn analyze_architecture(
         }
     }
     boundary_violations.sort();
+    let boundary_violations_total = boundary_violations.len();
+    boundary_violations.truncate(item_cap);
 
     let max_cycles = config.and_then(BoundaryConfig::effective_max_cycles);
     let budget_exceeded = max_cycles.is_some_and(|cap| subsystem_cycles_total > cap);
@@ -584,7 +586,7 @@ pub fn analyze_architecture(
         cross_subsystem_pairs: pairs.len(),
         subsystem_cycles,
         subsystem_cycles_total,
-        boundary_violations_total: boundary_violations.len(),
+        boundary_violations_total,
         boundary_violations,
         max_cycles,
         budget_exceeded,
@@ -881,5 +883,73 @@ mod tests {
         assert!(diff.resolved_cycles.is_empty());
         assert_eq!(diff.added_cross_subsystem_edges_total, 1);
         assert_eq!(diff.removed_cross_subsystem_edges_total, 0);
+    }
+
+    #[test]
+    fn item_cap_bounds_cycles_and_violations_while_preserving_totals_and_passed() {
+        let cfg = BoundaryConfig::from_toml(
+            r#"
+max_cycles = 1
+
+[[subsystems]]
+name = "a"
+globs = ["src/a/**"]
+
+[[subsystems]]
+name = "b"
+globs = ["src/b/**"]
+
+[[subsystems]]
+name = "c"
+globs = ["src/c/**"]
+
+[[subsystems]]
+name = "d"
+globs = ["src/d/**"]
+
+[[rules]]
+from = "a"
+to = "b"
+action = "deny"
+
+[[rules]]
+from = "c"
+to = "d"
+action = "deny"
+"#,
+        )
+        .unwrap();
+
+        let edges = vec![
+            // Cycle 1: a <-> b (also 1 boundary violation a -> b)
+            edge("src/a/x.rs", "src/b/y.rs", EdgeKind::Calls, 1.0),
+            edge("src/b/y.rs", "src/a/x.rs", EdgeKind::Calls, 1.0),
+            // Cycle 2: c <-> d (also 2 boundary violations c -> d)
+            edge("src/c/x.rs", "src/d/y.rs", EdgeKind::Calls, 1.0),
+            edge("src/c/z.rs", "src/d/y.rs", EdgeKind::Imports, 1.0),
+            edge("src/d/y.rs", "src/c/x.rs", EdgeKind::Calls, 1.0),
+        ];
+
+        let capped = analyze_architecture(&edges, Some(&cfg), 0.9, 1);
+        assert_eq!(capped.subsystem_cycles.len(), 1);
+        assert_eq!(capped.subsystem_cycles_total, 2);
+        assert!(capped.subsystem_cycles_truncated());
+        assert_eq!(capped.boundary_violations.len(), 1);
+        assert_eq!(capped.boundary_violations_total, 3);
+        assert!(capped.budget_exceeded);
+        assert!(!capped.passed());
+
+        let uncapped = analyze_architecture(&edges, Some(&cfg), 0.9, usize::MAX);
+        assert_eq!(uncapped.subsystem_cycles.len(), 2);
+        assert_eq!(uncapped.boundary_violations.len(), 3);
+        assert_eq!(capped.passed(), uncapped.passed());
+        assert_eq!(
+            capped.subsystem_cycles_total,
+            uncapped.subsystem_cycles_total
+        );
+        assert_eq!(
+            capped.boundary_violations_total,
+            uncapped.boundary_violations_total
+        );
     }
 }

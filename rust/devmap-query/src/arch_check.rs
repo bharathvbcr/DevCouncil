@@ -33,6 +33,9 @@ pub struct ArchCheckOptions {
     pub min_confidence: Option<f32>,
     /// Optional baseline generation ID to diff against using `edge_rows`.
     pub since_generation: Option<u32>,
+    /// Optional maximum number of `subsystem_cycles` and `boundary_violations`
+    /// returned in each list. Exact totals and `passed` verdicts are preserved.
+    pub limit: Option<usize>,
 }
 
 /// Generation-over-generation architectural diff section of [`ArchCheckReport`].
@@ -85,6 +88,9 @@ pub fn arch_check_report(
             anyhow::bail!("min_confidence must be a finite number in 0.0..=1.0, got {conf}");
         }
     }
+    if opts.limit == Some(0) {
+        anyhow::bail!("limit must be at least 1, got 0");
+    }
 
     let Some(gen_id) = store.latest_generation_id()? else {
         let min_conf = opts
@@ -125,8 +131,12 @@ pub fn arch_check_report(
         .map(resolved_edge_from_stored)
         .collect::<anyhow::Result<_>>()?;
 
-    let analysis =
-        analyze_architecture(&current_edges, config.as_ref(), min_confidence, usize::MAX);
+    let analysis = analyze_architecture(
+        &current_edges,
+        config.as_ref(),
+        min_confidence,
+        opts.limit.unwrap_or(usize::MAX),
+    );
 
     let diff = if let Some(since_id) = opts.since_generation {
         let retained = store.retained_generation_ids()?;

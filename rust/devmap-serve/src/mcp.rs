@@ -1504,7 +1504,44 @@ one of the codes it defines"
 pub fn tool_for_command(tag: &str) -> Option<&'static str> {
     TOOLS
         .iter()
-        .find_map(|(name, command)| (*command == tag).then_some(*name))
+        .find_map(|tool| (tool.cmd == tag).then_some(tool.name))
+}
+
+/// One declared MCP tool: its wire name, IPC command tag, and wire-budget
+/// narrowing parameters.
+///
+/// Co-located in one struct without `Default` so adding a new MCP tool fails
+/// compilation unless its narrowing parameters are declared alongside it.
+struct ToolDef {
+    name: &'static str,
+    cmd: &'static str,
+    narrowing_params: &'static [&'static str],
+    budget_note: Option<&'static str>,
+}
+
+impl ToolDef {
+    const fn budget_spec(&self) -> devmap_wire_budget::ToolBudgetSpec {
+        devmap_wire_budget::ToolBudgetSpec {
+            name: self.name,
+            narrowing_params: self.narrowing_params,
+            note: self.budget_note,
+        }
+    }
+}
+
+/// Look up the [`devmap_wire_budget::ToolBudgetSpec`] for a declared MCP tool
+/// name or its `waylode_codeintel_*` alias.
+pub fn tool_budget_spec(name: &str) -> Option<devmap_wire_budget::ToolBudgetSpec> {
+    if let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) {
+        return Some(tool.budget_spec());
+    }
+    if let Some(rest) = name.strip_prefix("waylode_codeintel_") {
+        let canonical = format!("devmap_{rest}");
+        if let Some(tool) = TOOLS.iter().find(|tool| tool.name == canonical) {
+            return Some(tool.budget_spec());
+        }
+    }
+    None
 }
 
 /// The `devmap` CLI command corresponding to a declared MCP tool name.
@@ -1516,46 +1553,219 @@ fn cli_command_for_tool(name: &str) -> Option<String> {
     manifest_tool(name).map(|entry| entry.cli.clone())
 }
 
-/// The declared tool surface, as `(mcp tool name, ipc cmd tag)`.
+/// The declared tool surface: MCP tool name, IPC command tag, and wire-budget
+/// narrowing parameters.
 ///
-/// A single array so the two lists cannot fall out of step: `tool_specs` builds
-/// its entries from it and `to_ipc_command` resolves through it, so a tool that
-/// is declared is by construction a tool that can be called. Ordered, not a
+/// A single array so the lists cannot fall out of step: `tool_specs` builds
+/// its entries from it, `to_ipc_command` resolves through it, and
+/// `tool_budget_spec` derives wire-budget guidance from it. Ordered, not a
 /// hash map — `tools/list` output is a wire artifact and R4 forbids hash
 /// iteration reaching one.
-const TOOLS: &[(&str, &str)] = &[
-    ("devmap_status", "status"),
-    ("devmap_search", "search"),
-    ("devmap_ask", "ask"),
-    ("devmap_ask_evidence", "ask_evidence"),
-    ("devmap_dependencies", "deps"),
-    ("devmap_impact", "impact"),
-    ("devmap_trace", "trace"),
-    ("devmap_neighbors", "neighbors"),
-    ("devmap_dead_symbols", "dead"),
-    ("devmap_skeleton", "skeleton"),
-    ("devmap_clones", "clones"),
-    ("devmap_bloat", "bloat"),
-    ("devmap_intel", "intel"),
-    ("devmap_diagnostics", "diagnostics"),
-    ("devmap_preview", "preview"),
-    ("devmap_explore", "explore"),
-    ("devmap_literals", "literals"),
-    ("devmap_doc_drift", "doc_drift"),
-    ("devmap_arch_check", "arch_check"),
-    ("devmap_affected_tests", "affected"),
-    ("devmap_suspects", "suspects"),
-    ("devmap_blast", "blast"),
-    ("devmap_routes", "routes"),
-    ("devmap_api_impact", "api_impact"),
-    ("devmap_cypher", "cypher"),
-    ("devmap_workspace_search", "workspace_search"),
-    ("devmap_workspace_links", "workspace_links"),
-    ("devmap_federate_impact", "federate_impact"),
-    ("devmap_architecture", "architecture"),
-    ("devmap_semantic_conflicts", "semantic_conflicts"),
-    ("devmap_workspace_clones", "workspace_clones"),
-    ("devmap_workspace_dead", "workspace_dead"),
+const TOOLS: &[ToolDef] = &[
+    ToolDef {
+        name: "devmap_status",
+        cmd: "status",
+        narrowing_params: &["summary"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_search",
+        cmd: "search",
+        narrowing_params: &["budget", "paths", "languages", "kinds"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_ask",
+        cmd: "ask",
+        narrowing_params: &["budget", "paths", "languages", "min_confidence"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_ask_evidence",
+        cmd: "ask_evidence",
+        narrowing_params: &["budget", "paths", "languages", "min_confidence"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_dependencies",
+        cmd: "deps",
+        narrowing_params: &["budget", "min_confidence", "min_rung"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_impact",
+        cmd: "impact",
+        narrowing_params: &["budget", "depth", "min_rung"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_trace",
+        cmd: "trace",
+        narrowing_params: &["budget", "depth", "min_rung"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_neighbors",
+        cmd: "neighbors",
+        narrowing_params: &["budget", "targets", "depth", "min_confidence", "min_rung"],
+        budget_note: Some(
+            "devmap_neighbors spends its budget once per target and once per direction, so the \
+             number you passed was multiplied by up to 32; lower `budget`, or ask about fewer \
+             targets.",
+        ),
+    },
+    ToolDef {
+        name: "devmap_dead_symbols",
+        cmd: "dead",
+        narrowing_params: &["budget", "paths", "languages", "kinds", "min_confidence"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_skeleton",
+        cmd: "skeleton",
+        narrowing_params: &["budget"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_clones",
+        cmd: "clones",
+        narrowing_params: &["budget", "kind", "min_nodes", "path"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_bloat",
+        cmd: "bloat",
+        narrowing_params: &["budget", "min_nodes", "min_bytes", "path"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_intel",
+        cmd: "intel",
+        narrowing_params: &["budget", "kind", "path"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_diagnostics",
+        cmd: "diagnostics",
+        narrowing_params: &["budget", "check", "kind", "min_nodes", "path"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_preview",
+        cmd: "preview",
+        narrowing_params: &["budget", "min_confidence"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_explore",
+        cmd: "explore",
+        narrowing_params: &[
+            "budget",
+            "limit",
+            "depth",
+            "paths",
+            "languages",
+            "kinds",
+            "min_confidence",
+        ],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_literals",
+        cmd: "literals",
+        narrowing_params: &["budget", "exact"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_doc_drift",
+        cmd: "doc_drift",
+        narrowing_params: &["budget", "paths", "exclude"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_arch_check",
+        cmd: "arch_check",
+        narrowing_params: &["limit", "min_confidence"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_affected_tests",
+        cmd: "affected",
+        narrowing_params: &["budget", "targets", "depth", "min_confidence"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_suspects",
+        cmd: "suspects",
+        narrowing_params: &["depth"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_blast",
+        cmd: "blast",
+        narrowing_params: &["depth"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_routes",
+        cmd: "routes",
+        narrowing_params: &["budget", "filter"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_api_impact",
+        cmd: "api_impact",
+        narrowing_params: &["route"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_cypher",
+        cmd: "cypher",
+        narrowing_params: &["limit"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_workspace_search",
+        cmd: "workspace_search",
+        narrowing_params: &["budget"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_workspace_links",
+        cmd: "workspace_links",
+        narrowing_params: &["limit"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_federate_impact",
+        cmd: "federate_impact",
+        narrowing_params: &["limit", "source_repo"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_architecture",
+        cmd: "architecture",
+        narrowing_params: &["budget", "subsystem", "layer", "depth"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_semantic_conflicts",
+        cmd: "semantic_conflicts",
+        narrowing_params: &["limit"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_workspace_clones",
+        cmd: "workspace_clones",
+        narrowing_params: &["limit", "min_nodes", "kind", "cross_repo_only"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_workspace_dead",
+        cmd: "workspace_dead",
+        narrowing_params: &["limit", "source_repo"],
+        budget_note: None,
+    },
 ];
 
 /// The declared tool names, in published order.
@@ -1568,7 +1778,7 @@ pub const TOOL_NAMES: &[&str] = &{
     let mut names = [""; TOOLS.len()];
     let mut index = 0;
     while index < TOOLS.len() {
-        names[index] = TOOLS[index].0;
+        names[index] = TOOLS[index].name;
         index += 1;
     }
     names
@@ -2644,6 +2854,11 @@ package:* import targets, and checks high-confidence Imports, Calls, Implements,
                         "type": "integer",
                         "minimum": 1,
                         "description": "Optional baseline generation ID to diff against using edge_rows validity ranges."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Maximum number of subsystem cycles and boundary violations to return in each list; exact totals and `passed` verdicts are preserved."
                     }
                 },
                 "additionalProperties": false
@@ -3575,13 +3790,13 @@ fn with_repository_output(schema: Value) -> Value {
 /// Why `value` does not satisfy the `outputSchema` `tool` published, if it does
 /// not.
 pub fn structured_content_violation(tool: &str, value: &Value) -> Option<String> {
-    let Some((_, cmd)) = TOOLS.iter().find(|(name, _)| *name == tool) else {
+    let Some(entry) = TOOLS.iter().find(|entry| entry.name == tool) else {
         return Some(format!(
             "'{tool}' is not a tool this server declares, so there is no outputSchema to check \
 this against; a result cannot be reported as conforming to a schema that does not exist"
         ));
     };
-    let schema = describe_output(cmd);
+    let schema = describe_output(entry.cmd);
     devmap_query::contract::validate_output_against_schema(tool, &schema, value)
 }
 
@@ -3598,10 +3813,10 @@ pub fn tool_specs() -> Vec<Value> {
 pub fn mcp_contract_json() -> Value {
     let tools: Vec<Value> = TOOLS
         .iter()
-        .map(|(name, cmd)| {
-            let (_description, schema) = describe(cmd);
+        .map(|tool| {
+            let (_description, schema) = describe(tool.cmd);
             json!({
-                "name": name,
+                "name": tool.name,
                 "inputSchema": schema,
             })
         })
@@ -3683,11 +3898,11 @@ pub fn mcp_contract_json() -> Value {
 pub fn tool_specs_in(tool_set: ToolSet) -> Vec<Value> {
     TOOLS
         .iter()
-        .filter(|(name, _)| tool_set.serves(name))
-        .map(|(name, cmd)| {
-            let (description, schema) = describe(cmd);
+        .filter(|tool| tool_set.serves(tool.name))
+        .map(|tool| {
+            let (description, schema) = describe(tool.cmd);
             json!({
-                "name": name,
+                "name": tool.name,
                 "description": with_repo_path_guidance(description),
                 "inputSchema": schema,
                 // Declared because this server emits `structuredContent` on
@@ -3696,7 +3911,7 @@ pub fn tool_specs_in(tool_set: ToolSet) -> Vec<Value> {
                 // obligation this creates — "Servers MUST provide structured
                 // results that conform to this schema" — is enforced in
                 // `tool_success` rather than trusted.
-                "outputSchema": describe_output(cmd),
+                "outputSchema": describe_output(tool.cmd),
                 "annotations": {
                     // Every tool here reads the index and returns an answer.
                     // `preview` takes file content as an argument but writes
@@ -3735,8 +3950,8 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
     // the list can.
     let cmd = TOOLS
         .iter()
-        .find(|(tool, _)| *tool == name)
-        .map(|(_, cmd)| *cmd)
+        .find(|tool| tool.name == name)
+        .map(|tool| tool.cmd)
         .ok_or_else(|| RpcError::new(codes::INVALID_PARAMS, format!("unknown tool '{name}'")))?;
 
     // `arguments` absent and `arguments: {}` are the same request: the tools
@@ -3904,10 +4119,10 @@ fn take_repo_scope_args(object: &mut Map<String, Value>) -> Result<Option<String
 /// and the disagreement would be silent in the direction that matters: a
 /// property declared but not accepted, or accepted but not declared.
 fn schema_properties(tool: &str) -> Vec<String> {
-    let Some((_, cmd)) = TOOLS.iter().find(|(name, _)| *name == tool) else {
+    let Some(entry) = TOOLS.iter().find(|entry| entry.name == tool) else {
         return Vec::new();
     };
-    let (_, schema) = describe(cmd);
+    let (_, schema) = describe(entry.cmd);
     schema
         .get("properties")
         .and_then(Value::as_object)
@@ -4971,10 +5186,12 @@ fn tool_success(
     // never removes `index_state`, so the verdict is the same either way.
     let is_error = value_has_error_index_state(&value);
     let wire_budget = MAX_RESULT_BYTES.saturating_sub(devmap_wire_budget::ENVELOPE_RESERVE_BYTES);
-    let fitted = match devmap_wire_budget::fit_for_tool(Some(name), true, value, wire_budget) {
-        Ok(fitted) => fitted,
-        Err(refusal) => return tool_error(refusal),
-    };
+    let budget_spec = tool_budget_spec(name);
+    let fitted =
+        match devmap_wire_budget::fit_for_tool(budget_spec.as_ref(), true, value, wire_budget) {
+            Ok(fitted) => fitted,
+            Err(refusal) => return tool_error(refusal),
+        };
     let structured = fitted.structured.unwrap_or(Value::Null);
     // Checked here, against the tool's own published `outputSchema`, because
     // declaring one makes conformance a MUST and a client is entitled to
@@ -5063,8 +5280,10 @@ size could not be checked and it cannot be sent"
     if measured <= MAX_RESULT_BYTES {
         return None;
     }
+    let budget_spec = tool_budget_spec(tool);
     Some(devmap_wire_budget::format_oversized_refusal(
         tool,
+        budget_spec.as_ref(),
         measured,
         MAX_RESULT_BYTES,
     ))
@@ -7425,6 +7644,84 @@ mod cache_open_stat_and_poison_tests {
     }
 
     #[test]
+    fn every_mcp_tool_budget_spec_matches_declared_input_schema() {
+        for tool in super::TOOLS {
+            let spec = super::tool_budget_spec(tool.name)
+                .unwrap_or_else(|| panic!("missing ToolBudgetSpec for {}", tool.name));
+            assert_eq!(spec.name, tool.name);
+            assert!(
+                !spec.narrowing_params.is_empty(),
+                "{} must declare at least one narrowing parameter",
+                tool.name
+            );
+
+            let (_desc, schema) = super::describe(tool.cmd);
+            let props = schema["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{} schema missing properties", tool.name));
+            for param in spec.narrowing_params {
+                assert!(
+                    props.contains_key(*param),
+                    "tool {} cites narrowing param `{param}` not present in its inputSchema properties: {:?}",
+                    tool.name,
+                    props.keys().collect::<Vec<_>>()
+                );
+            }
+
+            let guidance = devmap_wire_budget::retry_guidance(Some(&spec));
+            assert!(
+                !guidance.contains("Ask for less"),
+                "tool {} fell back to generic retry_guidance: {guidance}",
+                tool.name
+            );
+        }
+
+        // Verify the 6 previously omitted tools and waylode_codeintel_* alias formatting.
+        for tool_name in [
+            "devmap_arch_check",
+            "devmap_architecture",
+            "devmap_bloat",
+            "devmap_diagnostics",
+            "devmap_intel",
+            "devmap_semantic_conflicts",
+        ] {
+            let spec = super::tool_budget_spec(tool_name).expect(tool_name);
+            let guidance = devmap_wire_budget::retry_guidance(Some(&spec));
+            assert!(
+                !guidance.contains("Ask for less"),
+                "{tool_name}: {guidance}"
+            );
+        }
+
+        let arch_spec = super::tool_budget_spec("devmap_arch_check").unwrap();
+        assert!(arch_spec.narrowing_params.contains(&"limit"));
+
+        let oversized_payload = json!({ "giant": "x".repeat(super::MAX_RESULT_BYTES + 1024) });
+        let alias_refusal =
+            super::oversized_result_refusal("waylode_codeintel_neighbors", &oversized_payload)
+                .expect("oversized alias refusal");
+        assert!(
+            alias_refusal.starts_with("waylode_codeintel_neighbors produced"),
+            "{alias_refusal}"
+        );
+        assert!(alias_refusal.contains("per target"), "{alias_refusal}");
+        assert!(alias_refusal.contains("`budget`"), "{alias_refusal}");
+        assert!(alias_refusal.contains("`targets`"), "{alias_refusal}");
+
+        let arch_alias_refusal =
+            super::oversized_result_refusal("waylode_codeintel_arch_check", &oversized_payload)
+                .expect("oversized arch_check alias refusal");
+        assert!(
+            arch_alias_refusal.starts_with("waylode_codeintel_arch_check produced"),
+            "{arch_alias_refusal}"
+        );
+        assert!(
+            arch_alias_refusal.contains("`limit`"),
+            "{arch_alias_refusal}"
+        );
+    }
+
+    #[test]
     fn status_summary_omits_coverage_gap_paths() {
         use crate::protocol::{IpcCommand, IpcRequest};
 
@@ -7928,7 +8225,7 @@ mod cache_open_stat_and_poison_tests {
     async fn devmap_architecture_is_core_tool_and_returns_budgeted_architecture() {
         assert!(super::TOOLS
             .iter()
-            .any(|(name, _)| *name == "devmap_architecture"));
+            .any(|tool| tool.name == "devmap_architecture"));
         assert!(super::CORE_TOOL_NAMES.contains(&"devmap_architecture"));
 
         let root = std::env::temp_dir().join(format!(
@@ -8248,8 +8545,9 @@ pub fn entry() -> i32 {
             .iter()
             .map(|t| (t.name.as_str(), t.ipc_cmd.as_str()))
             .collect();
+        let serve_pairs: Vec<(&str, &str)> = super::TOOLS.iter().map(|t| (t.name, t.cmd)).collect();
         assert_eq!(
-            super::TOOLS,
+            serve_pairs.as_slice(),
             manifest_pairs.as_slice(),
             "devmap-serve TOOLS must match protocols/devmap/tools.v1.json"
         );
