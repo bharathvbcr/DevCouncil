@@ -32,17 +32,68 @@ const (
 )
 
 type fakeGitHub struct {
-	mu            sync.Mutex
-	tokenCalls    int
-	createCalls   []CheckRunRequest
-	updateCalls   []CheckRunRequest
-	tokenToReturn string
-	tokenErr      error
-	checkErr      error
-	openPRs       []OpenPullRequest
-	openPRsErr    error
-	prFiles       map[int][]PullRequestFile
-	prFilesErr    error
+	mu                    sync.Mutex
+	tokenCalls            int
+	createCalls           []CheckRunRequest
+	updateCalls           []CheckRunRequest
+	tokenToReturn         string
+	tokenErr              error
+	checkErr              error
+	openPRs               []OpenPullRequest
+	openPRsErr            error
+	openPRsHasNextPage    bool
+	prFiles               map[int][]PullRequestFile
+	prFilesErr            error
+	prFilesHasNextPage    map[int]bool
+	mergeQueueAvailable   bool
+	mergeQueuePRNumbers   []int
+	mergeQueueHasNextPage bool
+	graphqlCalls          int
+	graphqlErr            error
+}
+
+func (f *fakeGitHub) QuerySiblingPRs(_ context.Context, _, _, _, _ string, maxPRs, maxFiles int) (SiblingDiscoverySnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.graphqlCalls++
+	if f.graphqlErr != nil {
+		return SiblingDiscoverySnapshot{}, f.graphqlErr
+	}
+	if f.openPRsErr != nil {
+		return SiblingDiscoverySnapshot{}, f.openPRsErr
+	}
+	snap := SiblingDiscoverySnapshot{
+		OpenPRsHasNextPage:    f.openPRsHasNextPage,
+		MergeQueueAvailable:   f.mergeQueueAvailable,
+		MergeQueueHasNextPage: f.mergeQueueHasNextPage,
+	}
+	if len(f.mergeQueuePRNumbers) > 0 {
+		snap.MergeQueuePRNumbers = append([]int(nil), f.mergeQueuePRNumbers...)
+	}
+	limit := len(f.openPRs)
+	if maxPRs > 0 && limit > maxPRs {
+		limit = maxPRs
+		snap.OpenPRsHasNextPage = true
+	}
+	for _, pr := range f.openPRs[:limit] {
+		item := GraphQLPullRequest{
+			Number:           pr.Number,
+			HeadSHA:          pr.Head.SHA,
+			BaseSHA:          pr.Base.SHA,
+			FilesHasNextPage: f.prFilesHasNextPage[pr.Number],
+		}
+		files := f.prFiles[pr.Number]
+		fileLimit := len(files)
+		if maxFiles > 0 && fileLimit > maxFiles {
+			fileLimit = maxFiles
+			item.FilesHasNextPage = true
+		}
+		for _, fl := range files[:fileLimit] {
+			item.Files = append(item.Files, fl.Filename)
+		}
+		snap.OpenPRs = append(snap.OpenPRs, item)
+	}
+	return snap, nil
 }
 
 func (f *fakeGitHub) ListOpenPullRequests(_ context.Context, _, _, _, _ string, limit int) ([]OpenPullRequest, error) {
