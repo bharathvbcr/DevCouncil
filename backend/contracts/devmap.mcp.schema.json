@@ -1743,11 +1743,27 @@
             "description": "When true, only return clone groups with members in two or more distinct repositories.",
             "type": "boolean"
           },
+          "granularity": {
+            "default": "symbols",
+            "description": "Report whole-symbol groups (`symbols`), non-subsumed sub-function compound AST block groups (`blocks`), or both (`all`).",
+            "enum": [
+              "symbols",
+              "blocks",
+              "all"
+            ],
+            "type": "string"
+          },
+          "include_tests": {
+            "default": false,
+            "description": "Include test files and test fixtures (excluded by default).",
+            "type": "boolean"
+          },
           "kind": {
-            "description": "Filter by clone kind (`exact` or `structural`). Omit for both.",
+            "description": "Filter by clone kind (`exact`, `structural`, or `near`). Omit for all.",
             "enum": [
               "exact",
-              "structural"
+              "structural",
+              "near"
             ],
             "type": "string"
           },
@@ -1763,6 +1779,13 @@
             "description": "Minimum AST node count for reported clone groups.",
             "minimum": 0,
             "type": "integer"
+          },
+          "min_similarity": {
+            "default": 0.800000011920929,
+            "description": "Minimum AST shingle Jaccard similarity in (0.0, 1.0] for Type-3 `near` clone groups.",
+            "exclusiveMinimum": 0.0,
+            "maximum": 1.0,
+            "type": "number"
           },
           "repo_path": {
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
