@@ -1002,6 +1002,10 @@
             "minimum": 1,
             "type": "integer"
           },
+          "include_tests": {
+            "description": "Include test paths in the bloat report (default: false).",
+            "type": "boolean"
+          },
           "min_bytes": {
             "description": "Override the minimum byte-span threshold for oversized symbols.",
             "minimum": 1,
