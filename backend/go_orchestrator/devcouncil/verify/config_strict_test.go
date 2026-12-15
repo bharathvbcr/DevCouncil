@@ -509,3 +509,65 @@ func TestLoadVerificationConfigRejectsRetiredAndDisablingRigorKeys(t *testing.T)
 		})
 	}
 }
+
+func TestModeOffBlocksOnInvalidEnvOrVerificationConfig(t *testing.T) {
+	t.Run("invalid verify.env_allow", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, ".devcouncil")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body := "gates:\n  mode: off\nverify:\n  env_allow:\n    - FOO\n"
+		if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		envPolicy := LoadEnvPolicy(root)
+		gaps, meta := Run(context.Background(), Input{
+			GateMode:  "off",
+			EnvPolicy: envPolicy,
+		})
+		mcp := ToMCP("TASK-ENV-OFF", gaps, meta)
+		if mcp.Status != "blocked" || mcp.Passed {
+			t.Fatalf("status=%q passed=%v, want blocked/false", mcp.Status, mcp.Passed)
+		}
+		found := false
+		for _, g := range mcp.BlockingGaps {
+			if g.GapType == VerifyEnvConfigInvalid && g.Blocking {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("missing blocking %s in %+v", VerifyEnvConfigInvalid, mcp.BlockingGaps)
+		}
+	})
+
+	t.Run("invalid verification key", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, ".devcouncil")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body := "gates:\n  mode: off\nverification:\n  diff_coverage:\n    enforse: true\n"
+		if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		vcfg := LoadVerificationConfig(root)
+		gaps, meta := Run(context.Background(), Input{
+			GateMode:           "off",
+			VerificationConfig: vcfg,
+		})
+		mcp := ToMCP("TASK-VCFG-OFF", gaps, meta)
+		if mcp.Status != "blocked" || mcp.Passed {
+			t.Fatalf("status=%q passed=%v, want blocked/false", mcp.Status, mcp.Passed)
+		}
+		found := false
+		for _, g := range mcp.BlockingGaps {
+			if g.GapType == VerificationConfigInvalid && g.Blocking {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("missing blocking %s in %+v", VerificationConfigInvalid, mcp.BlockingGaps)
+		}
+	})
+}

@@ -212,6 +212,9 @@ func judgeReview(taskID string, criterion dc.AcceptanceCriterion, ev ReviewEvide
 	if err := r.VerifySignature(ev.Signers); err != nil {
 		return []string{fmt.Sprintf("review %d is not a trusted review: %v", match.ID, err)}, nil
 	}
+	if r.Verdict != dc.VerdictPassed {
+		reasons = append(reasons, fmt.Sprintf("review %d recorded verdict %q, not %q", match.ID, r.Verdict, dc.VerdictPassed))
+	}
 	if want := dc.CriterionDigest(criterion); r.CriterionSHA256 != want {
 		reasons = append(reasons, fmt.Sprintf("review %d answered a different version of %s (criterion "+
 			"sha256 %s, now %s): it was re-planned after the review", match.ID, acID, r.CriterionSHA256, want))
@@ -312,6 +315,9 @@ func judgeTaskReview(taskID string, ev ReviewEvidence) (reasons []string, record
 	}
 	if err := r.VerifySignature(ev.Signers); err != nil {
 		return []string{fmt.Sprintf("review %d is not a trusted review: %v", match.ID, err)}, nil
+	}
+	if r.Verdict != dc.VerdictPassed {
+		reasons = append(reasons, fmt.Sprintf("review %d recorded verdict %q, not %q", match.ID, r.Verdict, dc.VerdictPassed))
 	}
 	if r.Isolation.Probe != dc.IsolationPassed {
 		reasons = append(reasons, fmt.Sprintf("review %d: the isolation probe %s (%s), so the "+

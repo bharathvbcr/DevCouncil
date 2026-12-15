@@ -19,6 +19,7 @@ func validRecord() ReviewRecord {
 			{ID: "a", Persona: "critic", Status: ReviewerCompleted},
 			{ID: "b", Persona: "critic", Status: ReviewerCompleted},
 		},
+		Verdict: VerdictPassed,
 	}
 }
 
@@ -72,6 +73,7 @@ func TestAReviewVerifiesOnlyUnderTheKeyThatSignedIt(t *testing.T) {
 		},
 		"harness":  func(r *ReviewRecord) { r.Harness = "someone else" },
 		"criteria": func(r *ReviewRecord) { r.AcceptanceCriterionID = "AC-2" },
+		"verdict":  func(r *ReviewRecord) { r.Verdict = VerdictFailed },
 	} {
 		t.Run(name, func(t *testing.T) {
 			tampered := r

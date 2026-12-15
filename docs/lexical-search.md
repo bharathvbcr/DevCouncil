@@ -49,10 +49,12 @@ The same model shreds `parseJSONResponse` into `par ##se ##js ##on ##res ##pon
 
 ### What the two tiers actually score
 
-Queries are the doc comment of a source file; the answer is the file it came
-from, with that comment removed from the corpus first — without the removal the
-query appears verbatim in the answer and the test measures string matching
-rather than retrieval. 250 queries over this repository's Rust, Go and Python:
+**Historical single-repo table (DevCouncil only):** Queries were the doc
+comment of a source file; the answer is the file it came from, with that
+comment removed from the corpus first — without the removal the query appears
+verbatim in the answer and the test measures string matching rather than
+retrieval. 250 queries over this repository's Rust, Go and Python (the original
+ad-hoc extraction script was not committed):
 
 | tier | parameters | R@1 | R@5 | R@10 | MRR |
 |---|---|---|---|---|---|
@@ -66,16 +68,34 @@ v3-distill recovers 0.012 MRR over the 23M model and is still 0.089 behind the
 tier that needs no model at all. Whatever the learned tier is losing on source
 code is not a shortage of parameters.
 
-Two things that result does *not* say. The queries are doc comments written by
-the people who wrote the code, so they share its vocabulary — which is the
-condition BM25 is best under and the one a stranger asking about an unfamiliar
-repository is least likely to be in. And an aggregate is not a case: the
-vocabulary-mismatch query above still resolves the way it is described, with
-`src/lexical.rs` and `src/lexical/store.rs` first and "relevance" in neither.
+**Reproducible in-tree doc-comment benchmark (`rank-eval doc-comments`, seed
+`20261029`):** `rust/rank-eval` now ships a deterministic doc-comment extractor
+and comment-stripping corpus builder (`benchmarks/retrieval-eval/reproduce.sh`,
+scored offline by `benchmarks/retrieval-eval/score.sh`). On 250 sampled file
+doc comments from DevCouncil (`dbd0193a`, 5,000 bootstrap resamples):
 
-A measurement of the other half of that caveat — questions phrased the way a
-stranger asks, and a dense-embedding arm — is in
-[retrieval evaluation](devmap/design/retrieval-eval.md).
+| arm | R@1 | R@5 | R@10 | MRR | MRR 95% CI | vs A: W/L/T | MRR diff (95% CI) |
+|---|---|---|---|---|---|---|---|
+| `A` (`dcgrep rank`, `code-v1`) | 0.168 | 0.528 | 0.624 | 0.328 | [0.286, 0.372] | - | - |
+| `ask` (`devmap ask --evidence`) | 0.264 | 0.520 | 0.556 | 0.365 | [0.316, 0.418] | 84/112/54 | +0.037 [-0.015, +0.090] |
+| `A+ask` (RRF k=60) | **0.360** | **0.600** | **0.708** | **0.474** | [0.421, 0.526] | 102/89/59 | **+0.146 [+0.102, +0.188]** |
+
+Two things those DevCouncil-only results do *not* say. The queries are doc
+comments written by the people who wrote the code, so they share its vocabulary
+— which is the condition BM25 is best under and the one a stranger asking about
+an unfamiliar repository is least likely to be in. And an aggregate is not a
+case: the vocabulary-mismatch query above still resolves the way it is
+described, with `src/lexical.rs` and `src/lexical/store.rs` first and
+"relevance" in neither.
+
+Multi-repo measurements across four pinned third-party repositories (Go, Rust,
+TypeScript, Python), stranger questions, `devmap ask --evidence`, and dense
+embeddings are in [retrieval evaluation](devmap/design/retrieval-eval.md) —
+where standalone `devmap ask --evidence` trails `dcgrep rank` on DevCouncil
+stranger queries and on most third-party slices. The preregistered third-party
+agent A/B study (`ArmV` vs. `ArmR`) is in
+[PREREG-DISCOVERY.md](../benchmarks/agenttokens/PREREG-DISCOVERY.md) and
+[DISCOVERY_REPORT.md](../benchmarks/agenttokens/DISCOVERY_REPORT.md).
 
 So `code-v1` is the default because it measures better here, and the learned
 tier is worth its setup when queries are phrased in words the code does not

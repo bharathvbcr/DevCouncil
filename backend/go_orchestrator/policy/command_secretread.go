@@ -19,12 +19,16 @@ var nonReadingCommands = map[string]bool{
 	"chmod": true, "chown": true, "true": true, "false": true,
 }
 
-// gitContentSubcommands are the git subcommands, beyond diff/log/show (which
-// readOnlyArgumentViolation judges), that print file contents. Every other
-// subcommand moves, stages or lists paths, and staging has its own refusal.
+// gitContentSubcommands are the git subcommands that print file or tree
+// contents. Every allowlisted content-printing subcommand (plus unmodelled
+// plumbing subcommands as defense in depth) has its operands checked against
+// credential paths here.
 var gitContentSubcommands = map[string]bool{
 	"cat-file": true, "grep": true, "blame": true, "annotate": true,
+	"ls-tree": true, "diff": true, "log": true, "show": true, "whatchanged": true,
 	"archive": true, "format-patch": true, "difftool": true,
+	"diff-tree": true, "diff-files": true, "diff-index": true,
+	"fast-export": true, "reflog": true, "stash": true,
 }
 
 // fileReaders are the commands whose operands are always files they read or

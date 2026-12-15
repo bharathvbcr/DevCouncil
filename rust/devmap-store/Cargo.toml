@@ -230,3 +230,9 @@ required-features = ["parse"]
 [[test]]
 name = "package_manifests_roundtrip"
 required-features = ["parse"]
+
+# v41: precomputed per-generation symbol, file-metadata, and bounded unattributed-site
+# summary snapshots.
+[[test]]
+name = "v35_generation_summary_snapshot"
+required-features = ["parse"]

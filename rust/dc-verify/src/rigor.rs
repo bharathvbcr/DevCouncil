@@ -551,7 +551,7 @@ fn fallback_runner_hijack(file: &FileDiff) -> Vec<Finding> {
         base,
         "conftest.py" | "sitecustomize.py" | "usercustomize.py"
     ) || (path.ends_with(".py") && dc_glob::is_test_path(path));
-    let is_pth = path.ends_with(".pth");
+    let is_pth = has_ascii_ext(path, ".pth");
 
     for (line_no, raw) in &file.added_lines {
         let trimmed = raw.trim();
@@ -1745,6 +1745,44 @@ fn is_comment_or_string(trimmed: &str) -> bool {
         || trimmed.contains("// todo")
 }
 
+/// Classifies a repository path for secret scanning, enabling `{{...}}`
+/// interior separator suppression only for dedicated template file extensions.
+///
+/// Programming-language files recognized by [`stub_ast::Lang::for_path`] (and
+/// all unrecognized or pathless inputs) stay on the fail-closed default
+/// [`dc_redact::TemplatePolicy::DollarBraceOnly`] so Go composite literals
+/// (`[]Cred{{Password: "..."}}`) and JSX object props
+/// (`config={{ apiKey: "..." }}`) are never skipped.
+pub fn secret_scan_options_for_path(path: &str) -> dc_redact::ScanOptions {
+    if stub_ast::Lang::for_path(path).is_some() {
+        return dc_redact::ScanOptions::new();
+    }
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return dc_redact::ScanOptions::new();
+    };
+    let is_template = matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "tmpl"
+            | "gotmpl"
+            | "tpl"
+            | "j2"
+            | "jinja"
+            | "jinja2"
+            | "njk"
+            | "twig"
+            | "hbs"
+            | "handlebars"
+            | "mustache"
+            | "liquid"
+    );
+    if is_template {
+        dc_redact::ScanOptions::new().with_templates(dc_redact::TemplatePolicy::AllowDoubleBrace)
+    } else {
+        dc_redact::ScanOptions::new()
+    }
+}
+
 /// Scans added lines for credential shapes.
 ///
 /// This is the gate whose *absence* mattered most. The write gate refuses to
@@ -1754,8 +1792,9 @@ fn is_comment_or_string(trimmed: &str) -> bool {
 pub fn scan_secrets(files: &[FileDiff]) -> Vec<Finding> {
     let mut findings = Vec::new();
     for file in files {
+        let options = secret_scan_options_for_path(&file.path);
         for (line_no, content) in &file.added_lines {
-            if let Some(secret) = dc_redact::find_secret(content) {
+            if let Some(secret) = dc_redact::find_secret_with_options(content, options) {
                 findings.push(Finding {
                     gate: "secret_scan",
                     severity: Severity::Blocking,
@@ -1843,6 +1882,10 @@ pub struct CoverageReport {
     /// question about this file" is a real answer, and it is only a safe one
     /// while it is written down.
     pub skipped_by_type: Vec<String>,
+    /// Diagnostic warnings collected while preparing coverage data (for
+    /// example, unreadable or malformed `go.mod` files during Go module
+    /// discovery).
+    pub warnings: Vec<String>,
 }
 
 impl CoverageReport {
@@ -1864,6 +1907,17 @@ impl CoverageReport {
 /// `skipped_by_type` rather than dropped: a file that left the report with no
 /// trace at all was reported exactly like one that was measured and clean.
 pub fn intersect_coverage(files: &[FileDiff], coverage: &[FileCoverage]) -> CoverageReport {
+    intersect_coverage_strict(files, coverage, false)
+}
+
+/// Like [`intersect_coverage`], but when `strict` is `true`, every changed
+/// executable file absent from `coverage` is emitted both in `unmeasured` and
+/// as a [`CoverageGap`] with all added lines marked uncovered.
+pub fn intersect_coverage_strict(
+    files: &[FileDiff],
+    coverage: &[FileCoverage],
+    strict: bool,
+) -> CoverageReport {
     let mut report = CoverageReport::default();
     for file in files {
         if file.status == crate::ChangeStatus::Deleted {
@@ -1879,6 +1933,14 @@ pub fn intersect_coverage(files: &[FileDiff], coverage: &[FileCoverage]) -> Cove
         }
         let Some(entry) = coverage.iter().find(|c| c.path == file.path) else {
             report.unmeasured.push(file.path.clone());
+            if strict {
+                let added_lines = added.len();
+                report.gaps.push(CoverageGap {
+                    path: file.path.clone(),
+                    uncovered_lines: added,
+                    added_lines,
+                });
+            }
             continue;
         };
         // Binary search rather than a linear scan of every covered line for
@@ -1925,13 +1987,38 @@ pub fn intersect_coverage(files: &[FileDiff], coverage: &[FileCoverage]) -> Cove
 /// the same hole. Nothing here is measured by every ecosystem's tooling, and a
 /// file with no coverage data lands in `unmeasured`, which is the honest
 /// answer: it executed, and nobody showed evidence that it ran.
-fn is_code_source(path: &str) -> bool {
-    const EXECUTABLE: &[&str] = &[
-        ".go", ".rs", ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
-        ".java", ".kt", ".kts", ".scala", ".swift", ".rb", ".php", ".cs", ".c", ".cc", ".cpp",
-        ".h", ".hpp", ".sh", ".bash", ".zsh", ".ps1", ".pl", ".lua",
-    ];
-    EXECUTABLE.iter().any(|ext| path.ends_with(ext))
+pub const CODE_SOURCE_EXTENSIONS: &[&str] = &[
+    ".go", ".rs", ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+    ".java", ".kt", ".kts", ".scala", ".swift", ".rb", ".php", ".cs", ".c", ".cc", ".cpp", ".h",
+    ".hpp", ".sh", ".bash", ".zsh", ".ps1", ".pl", ".lua",
+];
+
+/// Shared allowlist of executable/source and Python `.pth` hook extensions
+/// that must fail closed when git marks a diff section as binary. Kept in
+/// lockstep with Go's `codeOrPthExtensions` in `devcouncil/verify/range.go`
+/// and pinned by `protocols/code-extensions/v1.json`.
+pub const BINARY_CODE_OR_PTH_EXTENSIONS: &[&str] = &[
+    ".go", ".rs", ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+    ".java", ".kt", ".kts", ".scala", ".swift", ".rb", ".php", ".cs", ".c", ".cc", ".cpp", ".h",
+    ".hpp", ".sh", ".bash", ".zsh", ".ps1", ".pl", ".lua", ".pth",
+];
+
+fn has_ascii_ext(path: &str, ext: &str) -> bool {
+    path.len() >= ext.len()
+        && path.is_char_boundary(path.len() - ext.len())
+        && path[path.len() - ext.len()..].eq_ignore_ascii_case(ext)
+}
+
+pub fn is_code_source(path: &str) -> bool {
+    CODE_SOURCE_EXTENSIONS
+        .iter()
+        .any(|ext| has_ascii_ext(path, ext))
+}
+
+pub fn is_code_or_pth(path: &str) -> bool {
+    BINARY_CODE_OR_PTH_EXTENSIONS
+        .iter()
+        .any(|ext| has_ascii_ext(path, ext))
 }
 
 fn is_executable_source(path: &str) -> bool {
@@ -1986,6 +2073,36 @@ mod test_path_conformance {
             }
         }
         assert!(checked >= 15, "only {checked} rows reached the predicate");
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    #[test]
+    fn code_or_pth_extensions_match_shared_fixture() {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../../../protocols/code-extensions/v1.json"))
+                .expect("code-extensions fixture");
+        let fixture_exts: Vec<&str> = doc["extensions"]
+            .as_array()
+            .expect("extensions array")
+            .iter()
+            .map(|v| v.as_str().expect("extension string"))
+            .collect();
+        assert_eq!(
+            super::BINARY_CODE_OR_PTH_EXTENSIONS,
+            fixture_exts.as_slice(),
+            "Rust BINARY_CODE_OR_PTH_EXTENSIONS diverged from protocols/code-extensions/v1.json"
+        );
+        let rows = doc["rows"].as_array().expect("rows array");
+        assert!(rows.len() >= 30, "expected at least 30 rows");
+        let mut wrong = Vec::new();
+        for row in rows {
+            let path = row["path"].as_str().expect("row path");
+            let want = row["code_or_pth"].as_bool().expect("row code_or_pth");
+            let got = super::is_code_or_pth(path);
+            if got != want {
+                wrong.push(format!("{path}: got={got}, want={want}"));
+            }
+        }
         assert!(wrong.is_empty(), "{wrong:?}");
     }
 }

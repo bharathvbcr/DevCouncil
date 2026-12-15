@@ -270,6 +270,47 @@ func TestDoctorReportsCodexIntegrationDriftParseErrorAndRefusal(t *testing.T) {
 	}
 }
 
+func TestDoctorIgnoresUnintegratedCodexConfig(t *testing.T) {
+	_, repo := integrateEnv(t)
+	codexConfig := filepath.Join(repo, ".codex", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(codexConfig), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{
+			name:    "inline_table_mcp_servers",
+			content: "mcp_servers = { other = { command = \"foo\" } }\n",
+		},
+		{
+			name:    "non_table_mcp_servers",
+			content: "mcp_servers = \"not-a-table\"\n",
+		},
+		{
+			name:    "broken_toml",
+			content: "this is = = not toml\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(codexConfig, []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, stdout, stderr := runDispatch(t, "doctor", "--json", "--project-root", repo)
+			if strings.Contains(stdout, "codex integration:") {
+				t.Fatalf("doctor reported codex integration problem for unintegrated %s:\nstdout=%s\nstderr=%s", tc.name, stdout, stderr)
+			}
+			if got, _ := os.ReadFile(codexConfig); string(got) != tc.content {
+				t.Fatalf("doctor modified unintegrated %s", codexConfig)
+			}
+		})
+	}
+}
+
 func TestIntegrateClaudeStrictDriftRetireDuplicatesAndDoctor(t *testing.T) {
 	home, repo := integrateEnv(t)
 
