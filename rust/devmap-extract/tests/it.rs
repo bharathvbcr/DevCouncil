@@ -28,6 +28,8 @@ mod a_minified_bundle_is_not_parsed;
 mod a_receiver_is_not_its_operator;
 mod a_subprocess_is_bounded_in_time_and_bytes;
 #[cfg(feature = "parse")]
+mod access_mode_extraction;
+#[cfg(feature = "parse")]
 mod adversarial_corpus;
 #[cfg(feature = "parse")]
 mod allow_unwired_and_dynamic_imports;
@@ -109,6 +111,8 @@ mod kotlin_settled_tables;
 mod kotlin_silent_loss;
 #[cfg(feature = "parse")]
 mod langcalls_erlang_pascal;
+#[cfg(feature = "parse")]
+mod langcalls_hcl_proto_powershell;
 #[cfg(feature = "parse")]
 mod langcalls_jvm_dotnet;
 #[cfg(feature = "parse")]

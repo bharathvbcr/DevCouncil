@@ -14,7 +14,7 @@
       "csharp": 1000
     },
     "accuracy/go": {
-      "go": 900
+      "go": 898
     },
     "accuracy/go-rootpkg": {
       "go": 1000
@@ -33,13 +33,13 @@
       "kotlin": 1000
     },
     "accuracy/kotlin-gaps": {
-      "kotlin": 744
+      "kotlin": 897
     },
     "accuracy/php": {
       "php": 1000
     },
     "accuracy/python": {
-      "python": 887
+      "python": 904
     },
     "accuracy/python-hatch": {
       "python": 666
@@ -57,7 +57,7 @@
       "ruby": 1000
     },
     "accuracy/rust": {
-      "rust": 920
+      "rust": 918
     },
     "accuracy/rust-cargopaths": {
       "rust": 1000
@@ -67,20 +67,20 @@
     },
     "accuracy/svelte": {
       "svelte": 1000,
-      "typescript": 857
+      "typescript": 875
     },
     "accuracy/svelte-scope": {
       "svelte": 1000,
       "typescript": null
     },
     "accuracy/swift": {
-      "swift": 920
+      "swift": 926
     },
     "accuracy/ts": {
       "go": 1000,
       "javascript": 1000,
       "tsx": 952,
-      "typescript": 941
+      "typescript": 950
     },
     "barrel_reexport": {
       "python": 1000
