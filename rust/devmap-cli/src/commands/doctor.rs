@@ -98,6 +98,7 @@ fn doctor_report(
         "schema_version": schema_version,
         "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
         "code_graph_schema_version": CODE_GRAPH_SCHEMA_VERSION,
+        "host_contract_version": devmap_query::contract::HOST_CONTRACT_VERSION,
         "linked_grammar_count": devmap_extract::linked_grammar_count(),
         "store_path": db.display().to_string(),
         "version": env!("CARGO_PKG_VERSION"),
