@@ -475,6 +475,7 @@ pub fn analyze_architecture(
     let mut directed_pairs: BTreeSet<(u32, u32)> = BTreeSet::new();
     let mut upstream_by_area: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     let mut downstream_by_area: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    let mut external_call_areas: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
 
     for edge in edges {
         if !is_area_coupling(edge.edge_kind) {
@@ -504,6 +505,12 @@ pub fn analyze_architecture(
         if from_area == to_area {
             continue;
         }
+        if edge.edge_kind == EdgeKind::Calls {
+            external_call_areas
+                .entry(from_file)
+                .or_default()
+                .insert(to_area.to_string());
+        }
         let (Some(&u), Some(&v)) = (area_index.get(from_area), area_index.get(to_area)) else {
             continue;
         };
@@ -516,6 +523,18 @@ pub fn analyze_architecture(
                 .entry(v as usize)
                 .or_default()
                 .insert(from_area.to_string());
+        }
+    }
+
+    // Files that coordinate calls across 2+ external subsystems classify as
+    // `services` unless they already matched a higher-precedence role.
+    for (path, targets) in &external_call_areas {
+        if targets.len() >= 2 {
+            if let Some(role) = file_roles.get_mut(*path) {
+                if matches!(role.as_str(), "library" | "internal" | "other") {
+                    *role = "services".to_string();
+                }
+            }
         }
     }
 

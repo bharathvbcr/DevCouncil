@@ -235,8 +235,8 @@ fn repo_map_code_graph_and_preview_agree_on_architecture_and_summaries() {
         "expected Cargo.toml description in cli summary: {cli_summary}"
     );
     assert!(
-        cli_summary.contains("[entry]"),
-        "expected [entry] layer tag in cli summary: {cli_summary}"
+        cli_summary.contains("entry layer"),
+        "expected entry layer tag in cli summary: {cli_summary}"
     );
 
     // 2. Module docstring (markdown link stripped, first sentence only) surfaced for app_orch.
@@ -259,11 +259,11 @@ fn repo_map_code_graph_and_preview_agree_on_architecture_and_summaries() {
     let core = by_area["crates/app_core/src"];
     let core_summary = core["summary"].as_str().unwrap();
     assert!(
-        core_summary.starts_with("crates/app_core/src [foundation]: 3 files, rust"),
+        core_summary.starts_with("crates/app_core/src: foundation layer, 3 files, rust"),
         "undocumented subsystem must use grounded structural summary: {core_summary}"
     );
     assert!(
-        core_summary.contains("exports "),
+        core_summary.contains("exports: "),
         "expected key exports in core summary: {core_summary}"
     );
 }
