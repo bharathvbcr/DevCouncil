@@ -31,6 +31,8 @@ var evidenceCategories = []string{
 	"runtime_import_by_name",
 	"spot_check_upstream_shadow",
 	"spot_check_comment_only",
+	"compiler_deletion_verified",
+	"compiler_deletion_broken",
 }
 
 // sections are the runner's label arrays, in output order.
