@@ -174,6 +174,11 @@ impl Resolver {
                 .map(ResolvedImportTarget::exact)
                 .collect();
         }
+        // C# `using` directives name semantic namespaces or type FQNs rather
+        // than directory paths (namespaces need not mirror folder structure).
+        if lang == "csharp" {
+            return self.resolve_csharp_import(current_file, specifier);
+        }
         // A Swift specifier names a **module**. Falling through to file-path
         // resolution would look for a file called `Foundation` and either miss
         // (leaving the import unexplained) or bind a coincidental
