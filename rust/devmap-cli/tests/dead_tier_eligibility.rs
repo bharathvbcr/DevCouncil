@@ -48,8 +48,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use devmap_analyze::dead_tier::in_confident_branch;
-use devmap_analyze::{CONFIDENT_TIER_ELIGIBLE, EXPORTED_UNREFERENCED, HIGHEST_DEGRADED_CONFIDENCE};
+use devmap_analyze::dead_tier::{in_confident_branch, in_confident_branch_for_scope};
+use devmap_analyze::{
+    classify_confident_scope, confident_tier_eligible, confident_tier_scopes, ConfidentScope,
+    CONFIDENT_TIER_ELIGIBLE, EXPORTED_UNREFERENCED, HIGHEST_DEGRADED_CONFIDENCE,
+    UNRESOLVED_NAMESAKE_REASON,
+};
 
 static SEQUENCE: AtomicU32 = AtomicU32::new(0);
 
@@ -251,18 +255,56 @@ impl LanguageScore {
     }
 }
 
-/// Per language: `(corpus, false_positive, rows)` for each corpus that measured it.
-type CorpusRates = BTreeMap<String, Vec<(String, u64, u64)>>;
+/// Load each symbol's [`ConfidentScope`] from the fixture store's
+/// `generation_nodes` table without altering the `devmap dead --json` schema.
+fn load_symbol_scopes(db: &Path) -> BTreeMap<String, ConfidentScope> {
+    let conn = rusqlite::Connection::open(db).expect("open the fixture store");
+    let mut stmt = conn
+        .prepare(
+            "SELECT p.path, n.name, n.qualified_name, n.kind
+             FROM generation_nodes n
+             JOIN paths p ON p.id = n.file_id
+             WHERE n.generation_id = (SELECT MAX(id) FROM generations)",
+        )
+        .expect("prepare generation_nodes query");
+    let mut scopes = BTreeMap::new();
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .expect("query generation_nodes");
+    for row in rows {
+        let (path, name, qualified_name, kind_str) = row.expect("node row");
+        let identity = qualified_name
+            .strip_prefix(&path)
+            .and_then(|rest| rest.strip_prefix("::"))
+            .unwrap_or(&name);
+        let id = format!("{path}::{identity}");
+        let kind = devmap_extract::model::SymbolKind::from_persisted(&kind_str)
+            .unwrap_or(devmap_extract::model::SymbolKind::Variable);
+        let scope = classify_confident_scope(language_of(&path), kind);
+        scopes.entry(id).or_insert(scope);
+    }
+    scopes
+}
+
+/// Per `(language, ConfidentScope)`: `(corpus, false_positive, rows)` for each
+/// corpus that measured it.
+type CorpusRates = BTreeMap<(String, ConfidentScope), Vec<(String, u64, u64)>>;
 
 /// Corpus 0.9-tier false-positive counts from the accuracy harness's record,
-/// by language.
+/// by `(language, ConfidentScope)`.
 ///
 /// Shape read: `{"corpora": [{"name": …, "languages": {"<lang>": {"dead_fp_by_tier":
-/// {"0.9": {"false_positive": n, "rows": m}}}}}]}`. Fails loudly on a missing
-/// file, a missing `dead_fp_by_tier` or a malformed `"0.9"` entry: the record is
-/// what lets a language publish at 0.9, and a record that cannot be read must
-/// not read as one with nothing wrong. A `dead_fp_by_tier` with no `"0.9"` key
-/// reads as 0 rows.
+/// {"0.9": {"false_positive": n, "rows": m}}, "dead_fp_by_scope": {"<scope>":
+/// {"false_positive": n, "rows": m}}}}}]}`. Fails loudly on a missing file, a
+/// missing `dead_fp_by_tier`, a malformed `"0.9"` entry, or a malformed /
+/// unknown `dead_fp_by_scope` entry.
 fn corpus_record() -> CorpusRates {
     let path = accuracy_root().join("record.json");
     let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| {
@@ -284,7 +326,7 @@ fn corpus_rates(record: &serde_json::Value, origin: &str) -> CorpusRates {
         .as_array()
         .filter(|corpora| !corpora.is_empty())
         .unwrap_or_else(|| panic!("{origin}: no `corpora` array, or it is empty"));
-    let mut by_language: CorpusRates = BTreeMap::new();
+    let mut by_lang_scope: CorpusRates = BTreeMap::new();
     for corpus in corpora {
         let name = corpus["name"]
             .as_str()
@@ -337,18 +379,51 @@ fn corpus_rates(record: &serde_json::Value, origin: &str) -> CorpusRates {
             // (`unverifiable`, written by real_corpus_accuracy.rs) carries
             // numbers from an earlier run: they prove nothing now.
             let unverifiable = !entry["unverifiable"].is_null();
-            let (fp, rows) = if unmeasured > 0 || unverifiable {
-                (0, 0)
-            } else {
-                (fp, rows)
-            };
-            by_language
-                .entry(language.clone())
-                .or_default()
-                .push((name.clone(), fp, rows));
+            let invalid = unmeasured > 0 || unverifiable;
+            let (all_fp, all_rows) = if invalid { (0, 0) } else { (fp, rows) };
+
+            let mut explicit_all_scope = false;
+            if let Some(raw_scopes) = entry.get("dead_fp_by_scope") {
+                if !raw_scopes.is_null() {
+                    let Some(by_scope) = raw_scopes.as_object() else {
+                        panic!(
+                            "{origin}: {name}/{language} has a malformed dead_fp_by_scope: {raw_scopes}"
+                        );
+                    };
+                    for (scope_name, scope_val) in by_scope {
+                        let scope = ConfidentScope::from_str_name(scope_name).unwrap_or_else(|| {
+                            panic!(
+                                "{origin}: {name}/{language} has unknown scope {scope_name:?} in dead_fp_by_scope"
+                            )
+                        });
+                        let (Some(s_fp), Some(s_rows)) = (
+                            scope_val["false_positive"].as_u64(),
+                            scope_val["rows"].as_u64(),
+                        ) else {
+                            panic!(
+                                "{origin}: {name}/{language} has a malformed dead_fp_by_scope.{scope_name}: {scope_val}"
+                            );
+                        };
+                        let (s_fp, s_rows) = if invalid { (0, 0) } else { (s_fp, s_rows) };
+                        if scope == ConfidentScope::AllUnexported {
+                            explicit_all_scope = true;
+                        }
+                        by_lang_scope
+                            .entry((language.clone(), scope))
+                            .or_default()
+                            .push((name.clone(), s_fp, s_rows));
+                    }
+                }
+            }
+            if !explicit_all_scope {
+                by_lang_scope
+                    .entry((language.clone(), ConfidentScope::AllUnexported))
+                    .or_default()
+                    .push((name.clone(), all_fp, all_rows));
+            }
         }
     }
-    by_language
+    by_lang_scope
 }
 
 /// What a language's corpus rows add up to: the labelled confident rows across
@@ -408,7 +483,7 @@ fn the_confident_tier_is_listed_exactly_for_the_languages_their_fixtures_prove()
         "expected the six audit fixtures under testdata/accuracy, found {fixtures:?}"
     );
 
-    let mut scores: BTreeMap<&'static str, LanguageScore> = BTreeMap::new();
+    let mut scores: BTreeMap<(&'static str, ConfidentScope), LanguageScore> = BTreeMap::new();
     let mut unconfirmed: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut violations: Vec<String> = Vec::new();
 
@@ -416,6 +491,7 @@ fn the_confident_tier_is_listed_exactly_for_the_languages_their_fixtures_prove()
         let name = fixture.file_name().unwrap().to_string_lossy().into_owned();
         let truth = load_truth(fixture);
         let built = build_fixture(&name, fixture);
+        let symbol_scopes = load_symbol_scopes(&built.db);
 
         let mut reported: BTreeMap<String, &serde_json::Value> = BTreeMap::new();
         for row in &built.rows {
@@ -425,23 +501,34 @@ fn the_confident_tier_is_listed_exactly_for_the_languages_their_fixtures_prove()
                 row["symbol_name"].as_str().unwrap_or("")
             );
             let language = language_of(row["file_path"].as_str().unwrap_or(""));
-            if row_in_confident_branch(row) {
-                let score = scores.entry(language).or_default();
-                score.confident_rows += 1;
-                if truth.get(&id) != Some(&Verdict::TrulyDead) {
-                    score.false_positives.push(format!(
-                        "{name}: {id} ({:.2}, {})",
-                        confidence(row),
-                        reason(row)
-                    ));
+            let row_scope = symbol_scopes
+                .get(&id)
+                .copied()
+                .unwrap_or(ConfidentScope::AllUnexported);
+            for &target_scope in ConfidentScope::ALL {
+                if in_confident_branch_for_scope(
+                    confidence(row),
+                    row["exemption_reason"].as_str(),
+                    row_scope,
+                    target_scope,
+                ) {
+                    let score = scores.entry((language, target_scope)).or_default();
+                    score.confident_rows += 1;
+                    if truth.get(&id) != Some(&Verdict::TrulyDead) {
+                        score.false_positives.push(format!(
+                            "{name}: {id} ({:.2}, {})",
+                            confidence(row),
+                            reason(row)
+                        ));
+                    }
                 }
             }
             if confidence(row) > f64::from(HIGHEST_DEGRADED_CONFIDENCE)
-                && !CONFIDENT_TIER_ELIGIBLE.contains(&language)
+                && !confident_tier_eligible(language, row_scope)
             {
                 violations.push(format!(
-                    "{name}: {id} published at {:.2} although {language} is not in \
-                     CONFIDENT_TIER_ELIGIBLE",
+                    "{name}: {id} (scope {row_scope}) published at {:.2} although \
+                     ({language}, {row_scope}) is not eligible in CONFIDENT_TIER_ELIGIBLE",
                     confidence(row)
                 ));
             }
@@ -469,17 +556,34 @@ fn the_confident_tier_is_listed_exactly_for_the_languages_their_fixtures_prove()
             match verdict {
                 Verdict::TrulyDead => match row {
                     None => violations.push(format!("{name}: truly dead {id} is not reported")),
-                    // Found, but outside the confident branch: the language has
-                    // not proven the tier, so a listed one fails below.
-                    Some(row) if !row_in_confident_branch(row) => scores
-                        .entry(language_of(id.split("::").next().unwrap_or("")))
-                        .or_default()
-                        .missed_markers
-                        .push(format!(
-                            "{name}: {id} ({:.2}, {})",
-                            confidence(row),
-                            reason(row)
-                        )),
+                    // Found, but outside the confident branch: unless legitimately
+                    // vetoed by the unresolved-namesake safety guard (which must
+                    // always cap at 0.40 regardless of scope eligibility), the
+                    // language/scope has not proven the tier, so a listed one fails
+                    // below.
+                    Some(row)
+                        if !row_in_confident_branch(row)
+                            && !reason(row).starts_with(UNRESOLVED_NAMESAKE_REASON) =>
+                    {
+                        let lang = language_of(id.split("::").next().unwrap_or(""));
+                        let sym_scope = symbol_scopes
+                            .get(id)
+                            .copied()
+                            .unwrap_or(ConfidentScope::AllUnexported);
+                        for &target_scope in ConfidentScope::ALL {
+                            if target_scope.covers(sym_scope) {
+                                scores
+                                    .entry((lang, target_scope))
+                                    .or_default()
+                                    .missed_markers
+                                    .push(format!(
+                                        "{name}: {id} ({:.2}, {})",
+                                        confidence(row),
+                                        reason(row)
+                                    ));
+                            }
+                        }
+                    }
                     Some(_) => {}
                 },
                 Verdict::Live => {
@@ -577,16 +681,25 @@ fn the_confident_tier_is_listed_exactly_for_the_languages_their_fixtures_prove()
     }
 
     let record = corpus_record();
-    for (language, score) in &scores {
-        let listed = CONFIDENT_TIER_ELIGIBLE.contains(language);
-        let corpora = record.get(*language).map(Vec::as_slice).unwrap_or_default();
+    for ((language, scope), score) in &scores {
+        let granted_scopes = confident_tier_scopes(language);
+        let all_listed = granted_scopes.contains(&ConfidentScope::AllUnexported);
+        if *scope != ConfidentScope::AllUnexported && all_listed {
+            continue;
+        }
+        let listed = granted_scopes.contains(scope);
+        let corpora = record
+            .get(&(language.to_string(), *scope))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let (corpus_rows, corpus_clean) = corpus_proof(corpora);
         // Measured, not merely unrefuted: zero labelled rows is a check that
-        // never ran, and passing it would list a language on its fixture alone.
+        // never ran, and passing it would list a (language, scope) on its
+        // fixture alone.
         let proven = score.proven() && corpus_rows > 0 && corpus_clean;
         if listed && !proven {
             violations.push(format!(
-                "{language} is in CONFIDENT_TIER_ELIGIBLE but its record is not clean: \
+                "({language}, {scope}) is in CONFIDENT_TIER_ELIGIBLE but its record is not clean: \
                  {} confident fixture row(s), false positives {:?}, truly-dead markers \
                  outside the confident branch {:?}, {corpus_rows} labelled corpus row(s) \
                  over {} corpora, every corpus within 5%: {corpus_clean}",
@@ -598,18 +711,21 @@ fn the_confident_tier_is_listed_exactly_for_the_languages_their_fixtures_prove()
         }
         if !listed && proven {
             violations.push(format!(
-                "{language} earned the confident tier ({} confident row(s), all truly dead) \
-                 but is not in CONFIDENT_TIER_ELIGIBLE — list it",
+                "({language}, {scope}) earned the confident tier ({} confident row(s), all truly \
+                 dead, {corpus_rows} labelled corpus row(s)) but is not in \
+                 CONFIDENT_TIER_ELIGIBLE — list it",
                 score.confident_rows
             ));
         }
     }
-    for language in CONFIDENT_TIER_ELIGIBLE {
-        if !scores.contains_key(language) {
-            violations.push(format!(
-                "{language} is in CONFIDENT_TIER_ELIGIBLE but no fixture under \
-                 testdata/accuracy produces a confident row in it — nothing proves it"
-            ));
+    for (language, scopes) in CONFIDENT_TIER_ELIGIBLE {
+        for scope in *scopes {
+            if !scores.contains_key(&(*language, *scope)) {
+                violations.push(format!(
+                    "({language}, {scope}) is in CONFIDENT_TIER_ELIGIBLE but no fixture under \
+                     testdata/accuracy produces a confident row in it — nothing proves it"
+                ));
+            }
         }
     }
 
@@ -690,13 +806,14 @@ fn a_language_measured_with_no_confident_rows_reads_as_zero_rows() {
         &record_with(serde_json::json!({ "dead_fp_by_tier": {} })),
         "test record",
     );
+    let key = ("lang".to_string(), ConfidentScope::AllUnexported);
     assert_eq!(
-        rates["lang"],
+        rates[&key],
         vec![("corpus".to_string(), 0, 0)],
         "an empty tier is a measurement of nothing, not a missing one"
     );
     // ... and nothing, however clean, can prove a language eligible.
-    let (rows, clean) = corpus_proof(&rates["lang"]);
+    let (rows, clean) = corpus_proof(&rates[&key]);
     assert_eq!((rows, clean), (0, true));
     assert!(
         rows == 0,
@@ -706,6 +823,7 @@ fn a_language_measured_with_no_confident_rows_reads_as_zero_rows() {
 
 #[test]
 fn a_row_with_unlabelled_or_malformed_dead_rows_is_not_proof() {
+    let key = ("lang".to_string(), ConfidentScope::AllUnexported);
     for unmeasured in [
         serde_json::json!({ "unlabelled": 2, "malformed": 0 }),
         serde_json::json!({ "unlabelled": 0, "malformed": 1 }),
@@ -718,11 +836,11 @@ fn a_row_with_unlabelled_or_malformed_dead_rows_is_not_proof() {
             "test record",
         );
         assert_eq!(
-            rates["lang"],
+            rates[&key],
             vec![("corpus".to_string(), 0, 0)],
             "{unmeasured}: a rate over the labelled subset is not a measurement"
         );
-        let (rows, _) = corpus_proof(&rates["lang"]);
+        let (rows, _) = corpus_proof(&rates[&key]);
         assert_eq!(rows, 0, "the proof gate is `rows > 0`; it must fail");
     }
     // Nothing unmeasured: the same row is proof, as before.
@@ -733,11 +851,12 @@ fn a_row_with_unlabelled_or_malformed_dead_rows_is_not_proof() {
         })),
         "test record",
     );
-    assert_eq!(rates["lang"], vec![("corpus".to_string(), 0, 40)]);
+    assert_eq!(rates[&key], vec![("corpus".to_string(), 0, 40)]);
 }
 
 #[test]
 fn an_unverifiable_row_carries_stale_numbers_and_is_not_proof() {
+    let key = ("lang".to_string(), ConfidentScope::AllUnexported);
     let rates = corpus_rates(
         &record_with(serde_json::json!({
             "dead_fp_by_tier": { "0.9": { "false_positive": 0, "rows": 40 } },
@@ -745,8 +864,46 @@ fn an_unverifiable_row_carries_stale_numbers_and_is_not_proof() {
         })),
         "test record",
     );
-    assert_eq!(rates["lang"], vec![("corpus".to_string(), 0, 0)]);
-    assert_eq!(corpus_proof(&rates["lang"]).0, 0);
+    assert_eq!(rates[&key], vec![("corpus".to_string(), 0, 0)]);
+    assert_eq!(corpus_proof(&rates[&key]).0, 0);
+}
+
+#[test]
+fn dead_fp_by_scope_scores_each_scope_independently() {
+    let rates = corpus_rates(
+        &record_with(serde_json::json!({
+            "dead_fp_by_tier": { "0.9": { "false_positive": 3, "rows": 10 } },
+            "dead_fp_by_scope": {
+                "file_private_function": { "false_positive": 0, "rows": 7 },
+                "private_member": { "false_positive": 3, "rows": 3 }
+            }
+        })),
+        "test record",
+    );
+    assert_eq!(
+        corpus_proof(&rates[&("lang".to_string(), ConfidentScope::FilePrivateFunction)]),
+        (7, true)
+    );
+    assert_eq!(
+        corpus_proof(&rates[&("lang".to_string(), ConfidentScope::PrivateMember)]),
+        (3, false)
+    );
+    assert_eq!(
+        corpus_proof(&rates[&("lang".to_string(), ConfidentScope::AllUnexported)]),
+        (10, false)
+    );
+}
+
+#[test]
+#[should_panic(expected = "unknown scope")]
+fn an_unknown_scope_in_dead_fp_by_scope_fails() {
+    corpus_rates(
+        &record_with(serde_json::json!({
+            "dead_fp_by_tier": { "0.9": { "false_positive": 0, "rows": 0 } },
+            "dead_fp_by_scope": { "bogus_scope": { "false_positive": 0, "rows": 1 } }
+        })),
+        "test record",
+    );
 }
 
 #[test]
@@ -902,11 +1059,12 @@ fn attack_any_non_null_unverifiable_stamp_is_no_proof_even_beside_a_clean_corpus
                 "dead_fp_by_tier": { "0.9": { "false_positive": 0, "rows": 3 } } } } },
         ]});
         let rates = corpus_rates(&record, "attack");
+        let key = ("lang".to_string(), ConfidentScope::AllUnexported);
         assert_eq!(
-            corpus_proof(&rates["lang"]).0,
+            corpus_proof(&rates[&key]).0,
             3,
             "stamp {stamp}: {:?}",
-            rates["lang"]
+            rates[&key]
         );
     }
 }
@@ -920,12 +1078,16 @@ fn attack_a_null_unverifiable_stamp_is_not_a_stamp() {
         })),
         "attack",
     );
-    assert_eq!(corpus_proof(&rates["lang"]).0, 40);
+    assert_eq!(
+        corpus_proof(&rates[&("lang".to_string(), ConfidentScope::AllUnexported)]).0,
+        40
+    );
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct PromotionReadiness {
     language: &'static str,
+    scope: ConfidentScope,
     has_dead_fixture: bool,
     corpus_rows: u64,
     corpus_clean: bool,
@@ -935,16 +1097,26 @@ struct PromotionReadiness {
 
 /// Deterministic promotion-readiness summary across every call-capable language
 /// declared in `devmap_extract::languages`: binds fixture presence, corpus
-/// measurement, 5% FP ceiling, and `CONFIDENT_TIER_ELIGIBLE` into one gate.
+/// measurement, 5% FP ceiling, and `CONFIDENT_TIER_ELIGIBLE` into one gate, and
+/// ensures non-call-capable languages remain ineligible for every scope.
 #[test]
 fn promotion_readiness_summary_evaluates_every_call_capable_language() {
-    let call_capable: Vec<&'static str> = devmap_extract::languages::declared_language_ids()
-        .into_iter()
-        .filter(|lang| {
-            devmap_extract::languages::capabilities_for_language(lang)
-                .contains(devmap_extract::languages::Capability::Calls)
-        })
-        .collect();
+    let all_declared = devmap_extract::languages::declared_language_ids();
+    let mut call_capable: Vec<&'static str> = Vec::new();
+    for lang in all_declared {
+        if devmap_extract::languages::capabilities_for_language(lang)
+            .contains(devmap_extract::languages::Capability::Calls)
+        {
+            call_capable.push(lang);
+        } else {
+            for &scope in ConfidentScope::ALL {
+                assert!(
+                    !confident_tier_eligible(lang, scope),
+                    "non-call-capable language {lang} must remain ineligible for {scope}"
+                );
+            }
+        }
+    }
     assert!(
         call_capable.len() >= 31,
         "expected at least 31 call-capable languages, found {}: {call_capable:?}",
@@ -995,49 +1167,61 @@ fn promotion_readiness_summary_evaluates_every_call_capable_language() {
     }
 
     let record = corpus_record();
-    let mut summary: Vec<PromotionReadiness> = Vec::with_capacity(call_capable.len());
+    let mut summary: Vec<PromotionReadiness> = Vec::new();
     for &lang in &call_capable {
         let has_dead_fixture = fixture_languages.contains(lang);
-        let corpora = record.get(lang).map(Vec::as_slice).unwrap_or_default();
-        let (corpus_rows, corpus_clean) = corpus_proof(corpora);
-        let eligible = CONFIDENT_TIER_ELIGIBLE.contains(&lang);
-        let mut blockers = Vec::new();
-        if !has_dead_fixture {
-            blockers.push("missing_dead_fixture");
+        let all_eligible = confident_tier_scopes(lang).contains(&ConfidentScope::AllUnexported);
+        for &scope in ConfidentScope::ALL {
+            if scope != ConfidentScope::AllUnexported && all_eligible {
+                continue;
+            }
+            let corpora = record
+                .get(&(lang.to_string(), scope))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let (corpus_rows, corpus_clean) = corpus_proof(corpora);
+            let eligible = confident_tier_scopes(lang).contains(&scope);
+            let mut blockers = Vec::new();
+            if !has_dead_fixture {
+                blockers.push("missing_dead_fixture");
+            }
+            if corpus_rows == 0 {
+                blockers.push("unmeasured_in_corpus_record");
+            }
+            if !corpus_clean {
+                blockers.push("corpus_fp_above_5pct");
+            }
+            summary.push(PromotionReadiness {
+                language: lang,
+                scope,
+                has_dead_fixture,
+                corpus_rows,
+                corpus_clean,
+                eligible,
+                blockers,
+            });
         }
-        if corpus_rows == 0 {
-            blockers.push("unmeasured_in_corpus_record");
-        }
-        if !corpus_clean {
-            blockers.push("corpus_fp_above_5pct");
-        }
-        summary.push(PromotionReadiness {
-            language: lang,
-            has_dead_fixture,
-            corpus_rows,
-            corpus_clean,
-            eligible,
-            blockers,
-        });
     }
 
     for entry in &summary {
         if entry.eligible {
             assert!(
                 entry.blockers.is_empty(),
-                "CONFIDENT_TIER_ELIGIBLE language {} has promotion blockers: {entry:?}",
-                entry.language
+                "CONFIDENT_TIER_ELIGIBLE entry ({}, {}) has promotion blockers: {entry:?}",
+                entry.language,
+                entry.scope
             );
         } else {
             assert!(
                 !entry.blockers.is_empty(),
-                "call-capable language {} has zero promotion blockers ({entry:?}) — promote it in CONFIDENT_TIER_ELIGIBLE",
-                entry.language
+                "call-capable ({}, {}) has zero promotion blockers ({entry:?}) — promote it in CONFIDENT_TIER_ELIGIBLE",
+                entry.language,
+                entry.scope
             );
         }
     }
 
-    for &eligible in CONFIDENT_TIER_ELIGIBLE {
+    for &(eligible, _) in CONFIDENT_TIER_ELIGIBLE {
         assert!(
             summary.iter().any(|entry| entry.language == eligible),
             "CONFIDENT_TIER_ELIGIBLE language {eligible} is not in the call-capable language table"

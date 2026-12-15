@@ -199,13 +199,13 @@
     },
     "access_result": {
       "command": "devmap --root ROOT --json access [--depth D] [--budget N] [--limit L] TARGET",
-      "required": {"target": "string", "resolution": "string", "reads": "array", "writes": "array", "writers": "array", "read_count": "number", "write_count": "number", "writer_count": "number", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "walk_incomplete": "boolean", "unrecorded_sites": "number", "tokens_used": "number", "repository": "object"},
+      "required": {"target": "string", "resolution": "string", "items": "array", "reads": "array", "writes": "array", "writers": "array", "read_count": "number", "write_count": "number", "writer_count": "number", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "walk_incomplete": "boolean", "unrecorded_sites": "number", "tokens_used": "number", "repository": "object"},
       "nested": {"repository": {"root": "string", "store": "string"}},
       "exit": "0 on access report"
     },
     "writers_result": {
       "command": "devmap --root ROOT --json writers [--depth D] [--budget N] [--limit L] TARGET",
-      "required": {"target": "string", "resolution": "string", "writers": "array", "writer_count": "number", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "walk_incomplete": "boolean", "unrecorded_sites": "number", "tokens_used": "number", "repository": "object"},
+      "required": {"target": "string", "resolution": "string", "items": "array", "writers": "array", "writer_count": "number", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "walk_incomplete": "boolean", "unrecorded_sites": "number", "tokens_used": "number", "repository": "object"},
       "nested": {"repository": {"root": "string", "store": "string"}},
       "exit": "0 on writers report"
     },

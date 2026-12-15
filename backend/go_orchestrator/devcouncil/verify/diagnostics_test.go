@@ -2,13 +2,19 @@ package verify
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 func sampleDiagnosticsEnvelope() *devmap.Diagnostics {
@@ -94,6 +100,12 @@ func TestEvaluateStructuralDiagnosticsScopingAndGapTypes(t *testing.T) {
 	if len(res.Degraded) != 0 {
 		t.Fatalf("expected no degraded signals for complete envelope, got %+v", res.Degraded)
 	}
+	if !res.Report.Available || res.Report.Degraded || res.Report.GenerationID != 5 || res.Report.ScopedFiles != 1 {
+		t.Fatalf("unexpected report header: %+v", res.Report)
+	}
+	if res.Report.UnwiredFiles != 1 || res.Report.DeadSymbols != 1 || res.Report.StrandedClusters != 1 || res.Report.DuplicateGroups != 1 || res.Report.StructuralBloat != 3 {
+		t.Fatalf("unexpected report counts: %+v", res.Report)
+	}
 
 	byType := map[string][]Gap{}
 	for _, g := range res.Gaps {
@@ -167,6 +179,9 @@ func TestEvaluateStructuralDiagnosticsFailsClosedOnIncomplete(t *testing.T) {
 	if len(errRes.Degraded) != 1 || errRes.Degraded[0].Code != DegradedDiagnosticsUnavailable {
 		t.Fatalf("expected diagnostics_unavailable on error, got %+v", errRes.Degraded)
 	}
+	if errRes.Report.Available || !errRes.Report.Degraded || len(errRes.Report.DegradedReasons) != 1 {
+		t.Fatalf("expected unavailable degraded report on error, got %+v", errRes.Report)
+	}
 
 	// 2. Incomplete flags across passes all produce degraded reasons.
 	gen := 1
@@ -209,6 +224,448 @@ func TestEvaluateStructuralDiagnosticsFailsClosedOnIncomplete(t *testing.T) {
 			t.Fatalf("expected degraded code %q, got %+v", want, res.Degraded)
 		}
 	}
+	if !res.Report.Available || !res.Report.Degraded || res.Report.GenerationID != 1 || len(res.Report.DegradedReasons) != 6 {
+		t.Fatalf("expected degraded report with 6 reasons, got %+v", res.Report)
+	}
+}
+
+type panicStructuralClient struct{}
+
+func (panicStructuralClient) Status(context.Context) (*devmap.Status, error) {
+	panic("EvaluateStructural must not be called when DevMapDiagnostics is set")
+}
+func (panicStructuralClient) Dead(context.Context) (devmap.DeadResult, error) {
+	panic("EvaluateStructural must not be called when DevMapDiagnostics is set")
+}
+func (panicStructuralClient) Clones(context.Context, devmap.ClonesOptions) (*devmap.ClonesResult, error) {
+	panic("EvaluateStructural must not be called when DevMapDiagnostics is set")
+}
+func (panicStructuralClient) StructuralManifest(context.Context) (*devmap.ManifestDiagnostics, error) {
+	panic("EvaluateStructural must not be called when DevMapDiagnostics is set")
+}
+
+func TestVerifyRunMutualExclusionAndStructuralReport(t *testing.T) {
+	diag := sampleDiagnosticsEnvelope()
+	task := &store.Task{
+		ID:    "T-MUTEX",
+		Title: "Ensure mutual exclusion between diagnostics and legacy structural",
+	}
+	gaps, meta := Run(context.Background(), Input{
+		Root:              t.TempDir(),
+		Task:              task,
+		GateMode:          "enforce",
+		ChangedFiles:      []string{"pkg/changed.go"},
+		DiffContent:       "diff --git a/pkg/changed.go b/pkg/changed.go\n+func x() {}\n",
+		WorkPresent:       true,
+		DevMapDiagnostics: diag,
+		DevMap:            panicStructuralClient{},
+	})
+	if meta.Structural == nil {
+		t.Fatalf("expected meta.Structural to be populated from EvaluateStructuralDiagnostics")
+	}
+	if !meta.Structural.Available || meta.Structural.GenerationID != 5 ||
+		meta.Structural.UnwiredFiles != 1 || meta.Structural.DeadSymbols != 1 ||
+		meta.Structural.StrandedClusters != 1 || meta.Structural.DuplicateGroups != 1 ||
+		meta.Structural.StructuralBloat != 3 {
+		t.Fatalf("unexpected meta.Structural: %+v", meta.Structural)
+	}
+	seenIDs := map[string]bool{}
+	for _, g := range gaps {
+		if seenIDs[g.ID] {
+			t.Fatalf("duplicate gap emitted: %+v", g)
+		}
+		seenIDs[g.ID] = true
+	}
+	mcp := ToMCP(task.ID, gaps, meta)
+	if mcp.Structural == nil || mcp.Structural.DeadSymbols != 1 || mcp.Structural.UnwiredFiles != 1 {
+		t.Fatalf("MCPResult.Structural not preserved: %+v", mcp.Structural)
+	}
+	cliTask := ToCLITask(task.ID, gaps, meta)
+	if cliTask.Structural == nil || cliTask.Structural.DeadSymbols != 1 || cliTask.Structural.UnwiredFiles != 1 {
+		t.Fatalf("TaskCLIResult.Structural not preserved: %+v", cliTask.Structural)
+	}
+}
+
+func setupTempGitRepoForVerifyTask(t *testing.T) (string, func(args ...string)) {
+	t.Helper()
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	if err := os.MkdirAll(filepath.Join(dir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pkg", "changed.go"), []byte("package pkg\nfunc Init() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "initial")
+	return dir, runGit
+}
+
+func makeFakeStoreForVerifyTask(t *testing.T, task *store.Task) *store.Client {
+	t.Helper()
+	client := store.New(testsupport.DCStore(t), filepath.Join(t.TempDir(), "state.sqlite"))
+	t.Cleanup(client.Close)
+	if _, err := client.ActiveLeases(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	planned := make([]map[string]string, 0, len(task.PlannedFiles))
+	for _, pf := range task.PlannedFiles {
+		planned = append(planned, map[string]string{
+			"path":           pf.Path,
+			"allowed_change": string(pf.AllowedChange),
+		})
+	}
+	scope, err := json.Marshal(map[string]any{
+		"planned_files":  planned,
+		"expected_tests": task.ExpectedTests,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testsupport.SeedTask(t, client.DB, testsupport.TaskSeed{
+		ID:    task.ID,
+		Title: task.Title,
+		Scope: string(scope),
+	})
+	return client
+}
+
+func TestVerifyTaskRunsDevMapDiagnosticsEndToEnd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fake helpers")
+	}
+
+	diagBytes, err := json.Marshal(sampleDiagnosticsEnvelope())
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagJSON := string(diagBytes)
+
+	t.Run("scoped_findings_and_structural_report", func(t *testing.T) {
+		root, _ := setupTempGitRepoForVerifyTask(t)
+		if err := os.WriteFile(filepath.Join(root, "pkg", "changed.go"), []byte("package pkg\nfunc Init() {}\nfunc OrphanFunc() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		logFile := filepath.Join(t.TempDir(), "devmap.log")
+		bin := writeFakeDevMap(t, `
+echo "$*" >> "`+logFile+`"
+for arg in "$@"; do
+  case "$arg" in
+    status)
+      echo '{"db_path":"/tmp/codeintel.db","generation_id":5,"node_count":10,"edge_count":5,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"host_contract_version":2,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true}}'
+      exit 0
+      ;;
+    affected)
+      echo '{"targets":["pkg/changed.go"],"tests":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":1},"blast_radius":{"layers":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":1}}}'
+      exit 0
+      ;;
+    diagnostics)
+      printf '%s\n' '`+diagJSON+`'
+      exit 0
+      ;;
+  esac
+done
+echo '{}'
+`)
+		t.Setenv("MANVI_MAP_BINARY", bin)
+		t.Setenv("DEVCOUNCIL_ALLOW_NO_DCVERIFY", "1")
+		task := &store.Task{
+			ID:            "T-DIAG-1",
+			Title:         "Verify structural diagnostics in VerifyTask",
+			PlannedFiles:  []dc.PlannedFile{{Path: "pkg/changed.go", AllowedChange: dc.ChangeModify}},
+			ExpectedTests: []string{"true"},
+		}
+		sc := makeFakeStoreForVerifyTask(t, task)
+		t.Cleanup(sc.Close)
+
+		res, gaps, err := VerifyTask(context.Background(), root, sc, task.ID, GateState{Mode: "enforce"}, SandboxLocal, "")
+		if err != nil {
+			t.Fatalf("VerifyTask: %v", err)
+		}
+		if res.Passed || res.Status != "blocked" {
+			t.Fatalf("expected blocked status from structural gaps, got passed=%v status=%q", res.Passed, res.Status)
+		}
+		if res.Structural == nil || !res.Structural.Available || res.Structural.GenerationID != 5 ||
+			res.Structural.UnwiredFiles != 1 || res.Structural.DeadSymbols != 1 ||
+			res.Structural.StrandedClusters != 1 || res.Structural.DuplicateGroups != 1 ||
+			res.Structural.StructuralBloat != 3 {
+			t.Fatalf("unexpected MCPResult.Structural: %+v", res.Structural)
+		}
+		gotTypes := map[string]bool{}
+		for _, g := range gaps {
+			gotTypes[g.GapType] = true
+		}
+		for _, want := range []string{"unwired_file", "dead_symbol", "stranded_code", "duplicate_code", "structural_bloat"} {
+			if !gotTypes[want] {
+				t.Fatalf("expected gap type %q from VerifyTask, got %+v", want, gotTypes)
+			}
+		}
+		logged, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatalf("read devmap log: %v", err)
+		}
+		if !strings.Contains(string(logged), "diagnostics") || !strings.Contains(string(logged), "--path pkg/changed.go") {
+			t.Fatalf("expected diagnostics scoped to --path pkg/changed.go, got:\n%s", string(logged))
+		}
+	})
+
+	t.Run("failing_diagnostics_marks_degraded", func(t *testing.T) {
+		root, _ := setupTempGitRepoForVerifyTask(t)
+		if err := os.WriteFile(filepath.Join(root, "pkg", "changed.go"), []byte("package pkg\nfunc Init() {}\nfunc Added() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		bin := writeFakeDevMap(t, `
+for arg in "$@"; do
+  case "$arg" in
+    status)
+      echo '{"db_path":"/tmp/codeintel.db","generation_id":5,"node_count":10,"edge_count":5,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"host_contract_version":2,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true}}'
+      exit 0
+      ;;
+    affected)
+      echo '{"targets":["pkg/changed.go"],"tests":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":1},"blast_radius":{"layers":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":1}}}'
+      exit 0
+      ;;
+    diagnostics)
+      echo "diagnostics failed" >&2
+      exit 1
+      ;;
+  esac
+done
+echo '{}'
+`)
+		t.Setenv("MANVI_MAP_BINARY", bin)
+		t.Setenv("DEVCOUNCIL_ALLOW_NO_DCVERIFY", "1")
+		task := &store.Task{
+			ID:            "T-DIAG-FAIL",
+			Title:         "Failing diagnostics degrades",
+			PlannedFiles:  []dc.PlannedFile{{Path: "pkg/changed.go", AllowedChange: dc.ChangeModify}},
+			ExpectedTests: []string{"true"},
+		}
+		sc := makeFakeStoreForVerifyTask(t, task)
+		t.Cleanup(sc.Close)
+
+		res, _, err := VerifyTask(context.Background(), root, sc, task.ID, GateState{Mode: "enforce"}, SandboxLocal, "")
+		if err != nil {
+			t.Fatalf("VerifyTask: %v", err)
+		}
+		if res.Passed || res.Status != "degraded" {
+			t.Fatalf("expected degraded status on failing diagnostics, got passed=%v status=%q reasons=%v", res.Passed, res.Status, res.DegradedReasons)
+		}
+		foundDiagReason := false
+		for _, r := range res.DegradedReasons {
+			if strings.HasPrefix(r, DegradedDiagnosticsUnavailable) {
+				foundDiagReason = true
+			}
+		}
+		if !foundDiagReason {
+			t.Fatalf("expected %s in DegradedReasons, got %v", DegradedDiagnosticsUnavailable, res.DegradedReasons)
+		}
+		if res.Structural == nil || !res.Structural.Degraded || res.Structural.Available {
+			t.Fatalf("expected degraded unavailable StructuralReport, got %+v", res.Structural)
+		}
+	})
+
+	t.Run("incomplete_diagnostics_marks_degraded", func(t *testing.T) {
+		root, _ := setupTempGitRepoForVerifyTask(t)
+		if err := os.WriteFile(filepath.Join(root, "pkg", "changed.go"), []byte("package pkg\nfunc Init() {}\nfunc Added() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		incompleteJSON := `{"schema_version":1,"generation_id":2,"resolution":"Resolved","dead":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Resolved","walk_incomplete":"budget exceeded","dead_clusters":[]},"unwired":{"paths":[],"total":0},"clones":{"groups":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Resolved"},"signed_symbols":0,"unsigned_symbols":0},"graph_intel":{"god_nodes":[],"god_nodes_total":0,"god_nodes_truncated":false,"circular_imports":[],"circular_imports_total":0,"circular_imports_truncated":false,"hotspots":[],"hotspots_total":0,"hotspots_truncated":false,"hotspots_computed":true,"hotspots_churn_truncated":false}}`
+		bin := writeFakeDevMap(t, `
+for arg in "$@"; do
+  case "$arg" in
+    status)
+      echo '{"db_path":"/tmp/codeintel.db","generation_id":2,"node_count":10,"edge_count":5,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"host_contract_version":2,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true}}'
+      exit 0
+      ;;
+    affected)
+      echo '{"targets":["pkg/changed.go"],"tests":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":1},"blast_radius":{"layers":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":1}}}'
+      exit 0
+      ;;
+    diagnostics)
+      printf '%s\n' '`+incompleteJSON+`'
+      exit 0
+      ;;
+  esac
+done
+echo '{}'
+`)
+		t.Setenv("MANVI_MAP_BINARY", bin)
+		t.Setenv("DEVCOUNCIL_ALLOW_NO_DCVERIFY", "1")
+		task := &store.Task{
+			ID:            "T-DIAG-INCOMPLETE",
+			Title:         "Incomplete diagnostics degrades",
+			PlannedFiles:  []dc.PlannedFile{{Path: "pkg/changed.go", AllowedChange: dc.ChangeModify}},
+			ExpectedTests: []string{"true"},
+		}
+		sc := makeFakeStoreForVerifyTask(t, task)
+		t.Cleanup(sc.Close)
+
+		res, _, err := VerifyTask(context.Background(), root, sc, task.ID, GateState{Mode: "enforce"}, SandboxLocal, "")
+		if err != nil {
+			t.Fatalf("VerifyTask: %v", err)
+		}
+		if res.Passed || res.Status != "degraded" {
+			t.Fatalf("expected degraded status on incomplete diagnostics, got passed=%v status=%q reasons=%v", res.Passed, res.Status, res.DegradedReasons)
+		}
+		foundDeadIncomplete := false
+		for _, r := range res.DegradedReasons {
+			if strings.HasPrefix(r, DegradedDiagnosticsDeadIncomplete) {
+				foundDeadIncomplete = true
+			}
+		}
+		if !foundDeadIncomplete {
+			t.Fatalf("expected %s in DegradedReasons, got %v", DegradedDiagnosticsDeadIncomplete, res.DegradedReasons)
+		}
+	})
+
+	t.Run("index_present_but_client_nil_fails_closed", func(t *testing.T) {
+		root, _ := setupTempGitRepoForVerifyTask(t)
+		if err := os.WriteFile(filepath.Join(root, "pkg", "changed.go"), []byte("package pkg\nfunc Init() {}\nfunc Added() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Create a DevMap index artifact so HasDevMapIndex(root) is true,
+		// while ensuring no devmap binary can be resolved.
+		graphDir := filepath.Join(root, ".devmap", "graph")
+		if err := os.MkdirAll(graphDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(graphDir, "code_graph.json"), []byte(`{"nodes":[]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MANVI_MAP_BINARY", "")
+		t.Setenv("DEVMAP_BIN", "")
+		t.Setenv("DEVCOUNCIL_ALLOW_NO_DCVERIFY", "1")
+		// Restrict PATH to git/sh/true only (no devmap binary).
+		emptyBin := t.TempDir()
+		for _, tool := range []string{"git", "sh", "true"} {
+			if p, err := exec.LookPath(tool); err == nil {
+				_ = os.Symlink(p, filepath.Join(emptyBin, tool))
+			}
+		}
+		t.Setenv("PATH", emptyBin)
+		t.Setenv("HOME", t.TempDir())
+
+		task := &store.Task{
+			ID:            "T-DIAG-NILCLIENT",
+			Title:         "Nil client with index fails closed",
+			PlannedFiles:  []dc.PlannedFile{{Path: "pkg/changed.go", AllowedChange: dc.ChangeModify}},
+			ExpectedTests: []string{"true"},
+		}
+		sc := makeFakeStoreForVerifyTask(t, task)
+		t.Cleanup(sc.Close)
+
+		res, _, err := VerifyTask(context.Background(), root, sc, task.ID, GateState{Mode: "enforce"}, SandboxLocal, "")
+		if err != nil {
+			t.Fatalf("VerifyTask: %v", err)
+		}
+		if res.Passed || res.Status != "degraded" {
+			t.Fatalf("expected degraded status when DevMapClient is nil with index present, got passed=%v status=%q reasons=%v", res.Passed, res.Status, res.DegradedReasons)
+		}
+		foundDiagUnavailable := false
+		for _, r := range res.DegradedReasons {
+			if strings.HasPrefix(r, DegradedDiagnosticsUnavailable) {
+				foundDiagUnavailable = true
+			}
+		}
+		if !foundDiagUnavailable {
+			t.Fatalf("expected %s in DegradedReasons, got %v", DegradedDiagnosticsUnavailable, res.DegradedReasons)
+		}
+	})
+
+	t.Run("no_index_no_override_does_not_degrade", func(t *testing.T) {
+		root, _ := setupTempGitRepoForVerifyTask(t)
+		if err := os.WriteFile(filepath.Join(root, "pkg", "changed.go"), []byte("package pkg\nfunc Init() {}\nfunc Added() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MANVI_MAP_BINARY", "")
+		t.Setenv("DEVMAP_BIN", "")
+		t.Setenv("DEVCOUNCIL_ALLOW_NO_DCVERIFY", "1")
+
+		task := &store.Task{
+			ID:            "T-DIAG-NOINDEX",
+			Title:         "No devmap index does not degrade",
+			PlannedFiles:  []dc.PlannedFile{{Path: "pkg/changed.go", AllowedChange: dc.ChangeModify}},
+			ExpectedTests: []string{"true"},
+		}
+		sc := makeFakeStoreForVerifyTask(t, task)
+		t.Cleanup(sc.Close)
+
+		res, _, err := VerifyTask(context.Background(), root, sc, task.ID, GateState{Mode: "enforce"}, SandboxLocal, "")
+		if err != nil {
+			t.Fatalf("VerifyTask: %v", err)
+		}
+		if !res.Passed || res.Status != "verified" {
+			t.Fatalf("expected verified pass without devmap index or override, got passed=%v status=%q reasons=%v", res.Passed, res.Status, res.DegradedReasons)
+		}
+		if res.Structural != nil {
+			t.Fatalf("expected nil Structural when no devmap index/override exists, got %+v", res.Structural)
+		}
+	})
+
+	t.Run("empty_diff_falls_back_to_planned_files_and_off_skips", func(t *testing.T) {
+		root, _ := setupTempGitRepoForVerifyTask(t)
+		logFile := filepath.Join(t.TempDir(), "devmap.log")
+		cleanDiag := `{"schema_version":1,"generation_id":3,"resolution":"Resolved","dead":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Resolved","dead_clusters":[]},"unwired":{"paths":[],"total":0},"clones":{"groups":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Resolved"},"signed_symbols":0,"unsigned_symbols":0},"graph_intel":{"god_nodes":[],"god_nodes_total":0,"god_nodes_truncated":false,"circular_imports":[],"circular_imports_total":0,"circular_imports_truncated":false,"hotspots":[],"hotspots_total":0,"hotspots_truncated":false,"hotspots_computed":true,"hotspots_churn_truncated":false}}`
+		bin := writeFakeDevMap(t, `
+echo "$*" >> "`+logFile+`"
+for arg in "$@"; do
+  case "$arg" in
+    diagnostics)
+      printf '%s\n' '`+cleanDiag+`'
+      exit 0
+      ;;
+  esac
+done
+echo '{}'
+`)
+		t.Setenv("MANVI_MAP_BINARY", bin)
+		t.Setenv("DEVCOUNCIL_ALLOW_NO_DCVERIFY", "1")
+		task := &store.Task{
+			ID:           "T-DIAG-PLANNED",
+			Title:        "Fallback to planned files when diff is empty",
+			PlannedFiles: []dc.PlannedFile{{Path: "pkg/changed.go", AllowedChange: dc.ChangeModify}},
+		}
+		sc := makeFakeStoreForVerifyTask(t, task)
+		t.Cleanup(sc.Close)
+
+		// GateMode=off must not invoke diagnostics.
+		_, _, err := VerifyTask(context.Background(), root, sc, task.ID, GateState{Mode: "off"}, SandboxLocal, "")
+		if err != nil {
+			t.Fatalf("VerifyTask(off): %v", err)
+		}
+		if logged, _ := os.ReadFile(logFile); strings.Contains(string(logged), "diagnostics") {
+			t.Fatalf("gate.Mode=off must not call dm.Diagnostics, log:\n%s", string(logged))
+		}
+
+		// GateMode=enforce with empty diff scopes to plannedExpectingChange.
+		_, _, err = VerifyTask(context.Background(), root, sc, task.ID, GateState{Mode: "enforce"}, SandboxLocal, "")
+		if err != nil {
+			t.Fatalf("VerifyTask(enforce): %v", err)
+		}
+		logged, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatalf("read devmap log: %v", err)
+		}
+		if !strings.Contains(string(logged), "diagnostics") || !strings.Contains(string(logged), "--path pkg/changed.go") {
+			t.Fatalf("expected fallback --path pkg/changed.go when diff is empty, got:\n%s", string(logged))
+		}
+	})
 }
 
 func TestVerifyRunIntegratesStructuralDiagnostics(t *testing.T) {

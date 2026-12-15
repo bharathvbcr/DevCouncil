@@ -180,6 +180,12 @@ fn a_payload_is_not_carried_for_a_file_whose_bytes_moved() {
             &analysis,
             GenerationWriteOpts {
                 affected_paths: vec!["app.py".into()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &warm,
+                    &resolution,
+                    &analysis,
+                )),
                 ..Default::default()
             },
         )
@@ -275,6 +281,12 @@ fn a_coverage_gap_in_an_untouched_file_survives_a_partial_extraction_write() {
             &analysis,
             GenerationWriteOpts {
                 affected_paths: vec!["app.py".into()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &warm,
+                    &resolution,
+                    &analysis,
+                )),
                 ..Default::default()
             },
         )
@@ -366,6 +378,12 @@ fn a_gap_leaves_the_inventory_on_the_build_that_changed_the_file() {
             &analysis,
             GenerationWriteOpts {
                 affected_paths: vec!["mod.vb".into()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &warm,
+                    &resolution,
+                    &analysis,
+                )),
                 ..Default::default()
             },
         )
@@ -421,6 +439,12 @@ fn a_deleted_file_takes_its_coverage_gap_with_it() {
             &analysis,
             GenerationWriteOpts {
                 deleted_paths: vec![UNREADABLE_PATH.into()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &warm,
+                    &resolution,
+                    &analysis,
+                )),
                 ..Default::default()
             },
         )
@@ -503,6 +527,9 @@ fn an_edge_from_a_deleted_file_is_refused_not_admitted() {
         &analysis,
         GenerationWriteOpts {
             deleted_paths: vec!["gone.py".into()],
+            architecture: Some(devmap_store::derive_generation_architecture(
+                0, &warm, &stale, &analysis,
+            )),
             ..Default::default()
         },
     );

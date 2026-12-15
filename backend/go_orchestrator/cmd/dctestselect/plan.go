@@ -67,14 +67,23 @@ type Dropped struct {
 	Reason string `json:"reason"`
 }
 
+// BlastUnattributedSummary is the part of a BlastUnattributed entry kept in
+// BlastSummary so scopeCmd can independently verify change_unattributed.
+type BlastUnattributedSummary struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+	Status string `json:"status,omitempty"`
+}
+
 // BlastSummary is the part of the blast worth keeping in an artifact.
 type BlastSummary struct {
-	Change      string            `json:"change"`
-	Complete    bool              `json:"complete"`
-	Unavailable []json.RawMessage `json:"unavailable"`
-	SeedsTotal  int               `json:"seeds_total"`
-	Seeds       []string          `json:"seeds"`
-	TestsTotal  int               `json:"tests_total"`
+	Change       string                     `json:"change"`
+	Complete     bool                       `json:"complete"`
+	Unavailable  []json.RawMessage          `json:"unavailable"`
+	Unattributed []BlastUnattributedSummary `json:"unattributed"`
+	SeedsTotal   int                        `json:"seeds_total"`
+	Seeds        []string                   `json:"seeds"`
+	TestsTotal   int                        `json:"tests_total"`
 }
 
 // Plan is the selector's whole decision.
@@ -103,6 +112,17 @@ type Plan struct {
 // its schema says a list. Every plan is read through loadPlan, so this is the
 // one place that makes them all the same shape.
 func (p *Plan) normalize() {
+	if p.Blast != nil {
+		if p.Blast.Unavailable == nil {
+			p.Blast.Unavailable = []json.RawMessage{}
+		}
+		if p.Blast.Unattributed == nil {
+			p.Blast.Unattributed = []BlastUnattributedSummary{}
+		}
+		if p.Blast.Seeds == nil {
+			p.Blast.Seeds = []string{}
+		}
+	}
 	if p.Widened == nil {
 		p.Widened = []Widening{}
 	}
@@ -334,41 +354,30 @@ func BuildPlan(in Inputs) Plan {
 		}
 	}
 
-	for _, u := range blast.Unavailable {
-		switch u.Kind {
-		case "impact_incomplete", "affected_tests_incomplete":
+	cls := blast.ClassifyCompleteness()
+	if cls.UnattributedMismatch {
+		return everything("devmap blast's change_unattributed and unattributed list disagree")
+	}
+	for _, sig := range cls.Signals {
+		switch sig.Class {
+		case devmap.BlastSignalCapLimit:
 			// The selection is a lower bound, and it is meant to be: widening
 			// here selects everything on every real change, because the walk
 			// stops at its depth cap on all of them. The full suite gates and
 			// the audit prices the cap.
-			p.Notices = append(p.Notices, fmt.Sprintf("blast %s (%s): the selection is a lower bound; the full suite gates", u.Kind, describeLimit(u)))
-		case "owners_unavailable":
+			p.Notices = append(p.Notices, fmt.Sprintf("blast %s (%s): the selection is a lower bound; the full suite gates", sig.RawKind, describeLimit(sig)))
+		case devmap.BlastSignalOwnersUnavailable:
 			p.Notices = append(p.Notices, "blast owners_unavailable: ownership is not used to select")
-		case "change_unattributed":
-			// Resolved below, per range.
+		case devmap.BlastSignalOutsideEverySymbol:
+			scope, ok := sel.widenOwner(sig.Path, sig.RawKind)
+			if !ok {
+				return everything("a change outside any symbol has no owning test unit: " + sig.Path)
+			}
+			if scope != "" {
+				p.Widened = append(p.Widened, Widening{Scope: scope, Reason: "change_unattributed: " + sig.Path + " (" + sig.RawKind + ")"})
+			}
 		default:
-			return everything("devmap blast reports " + string(u.Raw))
-		}
-	}
-	if hasKind(blast.Unavailable, "change_unattributed") != (len(blast.Unattributed) > 0) {
-		return everything("devmap blast's change_unattributed and unattributed list disagree")
-	}
-	for _, u := range blast.Unattributed {
-		if u.Reason == "file_not_indexed" {
-			return everything("a changed file is not indexed: " + u.Path)
-		}
-		if u.Reason == "file_renamed" {
-			return everything("a changed file was renamed without content edits: " + u.Path)
-		}
-		if u.Reason == "no_post_image_lines" && u.Status == "deleted" {
-			return everything("a changed file was deleted: " + u.Path)
-		}
-		scope, ok := sel.widenOwner(u.Path, u.Reason)
-		if !ok {
-			return everything("a change outside any symbol has no owning test unit: " + u.Path)
-		}
-		if scope != "" {
-			p.Widened = append(p.Widened, Widening{Scope: scope, Reason: "change_unattributed: " + u.Path + " (" + u.Reason + ")"})
+			return everything(describeBlastEscalation(sig))
 		}
 	}
 
@@ -465,33 +474,71 @@ func runsFullSuite(in Inputs, s Selected) (string, bool) {
 	return fmt.Sprintf("the selected %s command runs every package of the full suite (%d), so as a fast phase it would run them twice", kind, universe), true
 }
 
-func hasKind(us []devmap.BlastUnavailable, kind string) bool {
-	for _, u := range us {
-		if u.Kind == kind {
-			return true
+func describeBlastEscalation(sig devmap.BlastSignal) string {
+	switch sig.Kind {
+	case devmap.BlastSignalKindFileNotIndexed:
+		return "a changed file is not indexed: " + sig.Path
+	case devmap.BlastSignalKindFileRenamed:
+		return "a changed file was renamed without content edits: " + sig.Path
+	case devmap.BlastSignalKindFileDeleted:
+		return "a changed file was deleted: " + sig.Path
+	case devmap.BlastSignalKindNoPostImageLines, devmap.BlastSignalKindNoPostImageBinary:
+		return "a changed file has no post-image lines: " + sig.Path
+	case devmap.BlastSignalKindBasisMismatch:
+		return "devmap index basis mismatch for " + sig.Path
+	case devmap.BlastSignalKindContentUnavailable:
+		return "devmap could not read file content for " + sig.Path
+	case devmap.BlastSignalKindBeyondEndOfFile:
+		return "changed range falls beyond indexed file length for " + sig.Path
+	case devmap.BlastSignalKindPartialCoverage:
+		return "devmap blast analyzed only a partial subset of changed files (partial_coverage)"
+	case devmap.BlastSignalKindIncompleteUnexplained:
+		return "devmap blast reported complete=false without an explained cause"
+	case devmap.BlastSignalKindUnknownUnavailable:
+		if len(sig.Raw) > 0 {
+			return "devmap blast reports " + string(sig.Raw)
 		}
+		return "devmap blast reports unknown unavailable kind " + sig.RawKind
+	case devmap.BlastSignalKindUnknownUnattributed:
+		return "devmap blast reported unrecognized unattributed reason " + sig.RawKind + " for " + sig.Path
+	default:
+		return "devmap blast reported incomplete analysis (" + string(sig.Kind) + ")"
 	}
-	return false
 }
 
-func describeLimit(u devmap.BlastUnavailable) string {
+func describeLimit(sig devmap.BlastSignal) string {
 	var parts []string
-	if u.Depth != nil {
-		parts = append(parts, fmt.Sprintf("depth=%d", *u.Depth))
+	if sig.Depth != nil {
+		parts = append(parts, fmt.Sprintf("depth=%d", *sig.Depth))
 	}
-	if u.Reached != nil {
-		parts = append(parts, fmt.Sprintf("reached=%d", *u.Reached))
+	if sig.Reached != nil {
+		parts = append(parts, fmt.Sprintf("reached=%d", *sig.Reached))
 	}
 	if len(parts) == 0 {
-		return string(u.Raw)
+		return string(sig.Raw)
 	}
 	return strings.Join(parts, " ")
 }
 
 func summarize(b *devmap.Blast) *BlastSummary {
-	s := &BlastSummary{Change: b.Change, Complete: b.Complete, SeedsTotal: len(b.Seeds), TestsTotal: len(b.Tests), Unavailable: []json.RawMessage{}, Seeds: []string{}}
+	s := &BlastSummary{
+		Change:       b.Change,
+		Complete:     b.Complete,
+		SeedsTotal:   len(b.Seeds),
+		TestsTotal:   len(b.Tests),
+		Unavailable:  []json.RawMessage{},
+		Unattributed: []BlastUnattributedSummary{},
+		Seeds:        []string{},
+	}
 	for _, u := range b.Unavailable {
 		s.Unavailable = append(s.Unavailable, u.Raw)
+	}
+	for _, u := range b.Unattributed {
+		s.Unattributed = append(s.Unattributed, BlastUnattributedSummary{
+			Path:   u.Path,
+			Reason: u.Reason,
+			Status: u.Status,
+		})
 	}
 	for i, seed := range b.Seeds {
 		if i == maxSeedsKept {

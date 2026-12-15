@@ -468,3 +468,76 @@ async fn federated_impact_honesty_contract_holds_across_mcp_and_daemon_ipc() {
         "{links_stale}"
     );
 }
+
+#[tokio::test]
+async fn workspace_clones_accepts_near_granularity_similarity_and_include_tests() {
+    let ws = fixture("clones-options");
+    let app = ws.app.display().to_string();
+
+    // Valid calls with all new parameters succeed.
+    for args in [
+        json!({"repo_path": app, "kind": "near", "min_similarity": 0.85, "cross_repo_only": true}),
+        json!({"repo_path": app, "granularity": "blocks"}),
+        json!({"repo_path": app, "granularity": "all", "include_tests": true}),
+    ] {
+        let result = call("devmap_workspace_clones", args.clone()).await;
+        let body = ok(&result);
+        assert_eq!(body["complete"], json!(true), "{args}: {body}");
+        assert!(body["groups"].is_array(), "{args}: {body}");
+    }
+
+    // Invalid kind, granularity, and min_similarity are rejected cleanly.
+    for bad_args in [
+        json!({"repo_path": app, "kind": "bogus"}),
+        json!({"repo_path": app, "granularity": "lines"}),
+        json!({"repo_path": app, "min_similarity": 0.0}),
+        json!({"repo_path": app, "min_similarity": 1.5}),
+    ] {
+        let result = call("devmap_workspace_clones", bad_args.clone()).await;
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "expected invalid workspace_clones args to fail: {bad_args} -> {result}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn workspace_dead_returns_unified_supergraph_fields_and_applies_filters() {
+    let ws = fixture("dead-filters");
+    let app = ws.app.display().to_string();
+
+    let full_resp = call("devmap_workspace_dead", json!({"repo_path": app})).await;
+    let full = ok(&full_resp);
+    assert!(full["internal_dead_symbols"].is_array(), "{full}");
+    assert!(full["dead_clusters"].is_array(), "{full}");
+    assert!(full["unreachable_files"].is_array(), "{full}");
+    assert!(full["unwired_candidates"].is_array(), "{full}");
+    assert!(full["unwired_excluded"].is_object(), "{full}");
+    assert!(full["excluded"].is_object(), "{full}");
+
+    let filtered_resp = call(
+        "devmap_workspace_dead",
+        json!({
+            "repo_path": app,
+            "path": "src",
+            "language": "python",
+            "kind": "function",
+            "min_confidence": 0.4
+        }),
+    )
+    .await;
+    let filtered = ok(&filtered_resp);
+    assert_eq!(filtered["complete"], json!(true), "{filtered}");
+    assert!(filtered["internal_dead_symbols"].is_array(), "{filtered}");
+    assert!(filtered["dead_clusters"].is_array(), "{filtered}");
+    assert!(filtered["unwired_candidates"].is_array(), "{filtered}");
+
+    // Invalid kind is rejected rather than silently returning unfiltered results.
+    let bad = call(
+        "devmap_workspace_dead",
+        json!({"repo_path": app, "kind": "not_a_kind"}),
+    )
+    .await;
+    assert_eq!(bad["isError"], json!(true), "{bad}");
+}
