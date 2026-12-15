@@ -67,11 +67,11 @@ fn devmap_architecture_cli_supports_json_layer_subsystem_and_budget_filters() {
     assert!(json.get("source_freshness").is_some());
     assert_eq!(json["total"].as_u64(), Some(3));
     assert_eq!(json["truncated"].as_bool(), Some(false));
-    assert!(json["cross_subsystem_edges"]
+    assert!(json["edges"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|e| e["from"] == "src/api" && e["to"] == "src/services"));
+        .any(|e| e["source_subsystem"] == "src/api" && e["target_subsystem"] == "src/services"));
 
     // Filter by --layer api
     let filtered = Command::new(devmap_bin())
@@ -89,7 +89,10 @@ fn devmap_architecture_cli_supports_json_layer_subsystem_and_budget_filters() {
     let fjson: serde_json::Value =
         serde_json::from_slice(&filtered.stdout).expect("valid filtered JSON");
     assert_eq!(fjson["total"].as_u64(), Some(1));
-    assert_eq!(fjson["subsystems"][0]["area"].as_str(), Some("src/api"));
+    assert_eq!(
+        fjson["subsystems"][0]["subsystem_id"].as_str(),
+        Some("src/api")
+    );
 
     // Human-readable output succeeds and renders layer headings
     let human = Command::new(devmap_bin())

@@ -1,91 +1,95 @@
-use devmap_query::{ArchitectureFilter, ArchitectureResponse, Budget, MAX_TOKEN_BUDGET};
+use devmap_query::{ArchitectureQuery, ArchitectureReport, ResolutionAvailability};
 
 use crate::cli::Cli;
-use crate::output::{emit_truncation, open_for_read, WIDEN_BUDGET};
+use crate::output::{emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDGET};
 
 #[derive(clap::Args)]
 #[group(id = "Architecture")]
 pub(crate) struct Args {
-    /// Filter to subsystems matching this directory area prefix or substring.
+    /// Restrict to one subsystem id or directory prefix (e.g. `rust/devmap-store`).
     #[arg(long)]
     pub(crate) subsystem: Option<String>,
-    /// Filter to one inferred architectural layer (e.g. api, domain, data).
+    /// Restrict to one architectural layer (e.g. `ui`, `cli`, `api`, `service`, `core`, `data`, `infra`, `tests`).
     #[arg(long)]
     pub(crate) layer: Option<String>,
-    /// Token budget for the architectural response.
-    #[arg(short, long, default_value_t = Budget::ARCHITECTURE, value_parser = clap::value_parser!(u32).range(1..=MAX_TOKEN_BUDGET as i64))]
+    /// Maximum directory hierarchy depth to include (0 = top-level areas).
+    #[arg(long)]
+    pub(crate) depth: Option<u32>,
+    #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
-    let filter = ArchitectureFilter {
+    let store = open_for_read(cli)?;
+    let query = ArchitectureQuery {
         subsystem: args.subsystem.clone(),
         layer: args.layer.clone(),
+        depth: args.depth,
         budget: args.budget,
     };
-    let store = open_for_read(cli)?;
-    let payload = store.engine().architecture(&filter)?;
+    let report = store.engine().architecture(&query)?;
     if cli.json {
-        store.emit_answer(cli, serde_json::to_value(&payload)?)?;
+        store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
-        emit_architecture(&payload);
+        emit_architecture(&report);
         store.warn_incomplete()?;
     }
     Ok(())
 }
 
-fn emit_architecture(resp: &ArchitectureResponse) {
-    if resp.subsystems.is_empty() {
-        outln!("(no subsystems matched)");
-    } else {
-        let mut by_layer: std::collections::BTreeMap<(usize, &str), Vec<_>> =
-            std::collections::BTreeMap::new();
-        for sub in &resp.subsystems {
-            by_layer
-                .entry((devmap_query::layer_rank(&sub.layer), sub.layer.as_str()))
-                .or_default()
-                .push(sub);
+fn emit_architecture(report: &ArchitectureReport) {
+    if let ResolutionAvailability::Unavailable { reason } = &report.resolution {
+        emit_unavailable(reason);
+        return;
+    }
+    if !report.layers.is_empty() {
+        outln!("Layers ({}):", report.total_layers);
+        for layer in &report.layers {
+            outln!(
+                "  {:<10}  {} subsystems  {} files",
+                layer.layer,
+                layer.subsystem_count,
+                layer.file_count
+            );
         }
-        for ((_, layer), subs) in by_layer {
-            outln!("[{layer}]");
-            for sub in subs {
-                let langs = if sub.languages.is_empty() {
-                    String::new()
-                } else {
-                    format!(" [{}]", sub.languages.join(", "))
-                };
-                outln!(
-                    "  {}/ ({} file{}){langs}",
-                    sub.area,
-                    sub.file_count,
-                    if sub.file_count == 1 { "" } else { "s" }
-                );
-                if !sub.entry_points.is_empty() {
-                    outln!("    entry_points: {}", sub.entry_points.join(", "));
-                }
-                if !sub.neighbors.is_empty() {
-                    outln!("    neighbors: {}", sub.neighbors.join(", "));
-                }
+    }
+    if !report.subsystems.is_empty() {
+        outln!("Subsystems ({} of {}):", report.shown, report.total);
+        for sub in &report.subsystems {
+            outln!(
+                "  [{}] {}  ({} files, {} symbols, out:{} in:{})",
+                sub.layer,
+                sub.subsystem_id,
+                sub.file_count,
+                sub.symbol_count,
+                sub.outbound_edges,
+                sub.inbound_edges
+            );
+            if !sub.entry_points.is_empty() {
+                outln!("    entry_points: {}", sub.entry_points.join(", "));
             }
         }
     }
-
-    if !resp.cross_subsystem_edges.is_empty() {
-        outln!("cross-subsystem edges:");
-        for edge in &resp.cross_subsystem_edges {
-            outln!("  {} -> {} ({})", edge.from, edge.to, edge.edge_count);
+    if !report.edges.is_empty() {
+        outln!(
+            "Cross-subsystem edges ({} of {}):",
+            report.edges_shown,
+            report.edges_total
+        );
+        for edge in &report.edges {
+            outln!(
+                "  {} -> {}  ({} edges)",
+                edge.source_subsystem,
+                edge.target_subsystem,
+                edge.edge_count
+            );
         }
     }
-
-    if let Some(note) = &resp.note {
-        outln!("note: {note}");
-    }
-
     emit_truncation(
-        resp.shown,
-        resp.hidden,
-        resp.total,
-        resp.truncated,
+        report.shown,
+        report.hidden,
+        report.total,
+        report.truncated,
         Some(WIDEN_BUDGET),
     );
 }

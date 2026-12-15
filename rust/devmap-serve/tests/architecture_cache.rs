@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use devmap_analyze::analyze;
 use devmap_extract::extract_file;
-use devmap_query::architecture::ArchitectureFilter;
+use devmap_query::architecture::{build_architecture_report, ArchitectureQuery};
 use devmap_query::cancel::Cancel;
 use devmap_query::stacked::{provision_stacked_worktree, StackedStore};
 use devmap_resolve::Resolver;
@@ -96,30 +96,33 @@ fn architecture_cache_hits_and_invalidates_on_generation_commit() {
 
     // 1. Cold miss.
     let p1 = cache
-        .get_or_project(&store, None, &cancel)
-        .expect("cold projection");
+        .get_or_load(&store, None, &cancel)
+        .expect("cold load")
+        .expect("generation exists");
     assert_eq!(cache.misses(), 1);
     assert_eq!(cache.hits(), 0);
-    assert_eq!(p1.generation_id, Some(1));
+    assert_eq!(p1.generation_id, 1);
 
     // 2. Repeated queries hit cache even when caller applies different filters.
     let p2 = cache
-        .get_or_project(&store, None, &cancel)
-        .expect("cached projection");
+        .get_or_load(&store, None, &cancel)
+        .expect("cached load")
+        .expect("generation exists");
     assert_eq!(cache.misses(), 1);
     assert_eq!(cache.hits(), 1);
     assert!(std::sync::Arc::ptr_eq(&p1, &p2));
 
-    let filtered = p2.query(
-        &ArchitectureFilter {
+    let filtered = build_architecture_report(
+        (*p2).clone(),
+        &ArchitectureQuery {
             subsystem: None,
             layer: Some("api".to_string()),
+            depth: None,
             budget: 2000,
         },
-        devmap_query::model::SourceFreshness::verified(true, 1),
     );
     assert_eq!(filtered.total, 1);
-    assert_eq!(filtered.subsystems[0].area, "src/api");
+    assert_eq!(filtered.subsystems[0].subsystem_id, "src/api");
 
     // 3. Committing a new generation invalidates the cache.
     commit_files(
@@ -141,12 +144,13 @@ fn architecture_cache_hits_and_invalidates_on_generation_commit() {
         None,
     );
     let p3 = cache
-        .get_or_project(&store, None, &cancel)
-        .expect("generation invalidated projection");
+        .get_or_load(&store, None, &cancel)
+        .expect("generation invalidated load")
+        .expect("generation exists");
     assert_eq!(cache.misses(), 2);
     assert_eq!(cache.hits(), 1);
-    assert_eq!(p3.generation_id, Some(2));
-    assert!(p3.subsystems.iter().any(|s| s.area == "src/store"));
+    assert_eq!(p3.generation_id, 2);
+    assert!(p3.subsystems.iter().any(|s| s.subsystem_id == "src/store"));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -195,16 +199,21 @@ fn architecture_cache_invalidates_when_stacked_delta_changes() {
     let cancel = Cancel::new();
 
     let p1 = cache
-        .get_or_project(&store, Some(&stacked), &cancel)
-        .expect("initial stacked projection");
+        .get_or_load(&store, Some(&stacked), &cancel)
+        .expect("initial stacked load")
+        .expect("generation exists");
     assert_eq!(cache.misses(), 1);
     assert_eq!(cache.hits(), 0);
-    assert!(!p1.subsystems.iter().any(|s| s.area == "src/billing"));
+    assert!(!p1
+        .subsystems
+        .iter()
+        .any(|s| s.subsystem_id == "src/billing"));
 
     // Repeat hits cache.
     let p2 = cache
-        .get_or_project(&store, Some(&stacked), &cancel)
-        .expect("cached stacked projection");
+        .get_or_load(&store, Some(&stacked), &cancel)
+        .expect("cached stacked load")
+        .expect("generation exists");
     assert_eq!(cache.misses(), 1);
     assert_eq!(cache.hits(), 1);
     assert!(std::sync::Arc::ptr_eq(&p1, &p2));
@@ -220,21 +229,25 @@ fn architecture_cache_invalidates_when_stacked_delta_changes() {
     assert!(stacked.has_delta_changes());
 
     let p3 = cache
-        .get_or_project(&store, Some(&stacked), &cancel)
-        .expect("post-delta projection");
+        .get_or_load(&store, Some(&stacked), &cancel)
+        .expect("post-delta load")
+        .expect("generation exists");
     assert_eq!(
         cache.misses(),
         2,
         "delta.sqlite change must invalidate cache"
     );
     assert_eq!(cache.hits(), 1);
-    assert!(p3.delta_applied);
-    assert!(p3.subsystems.iter().any(|s| s.area == "src/billing"));
+    assert!(p3
+        .subsystems
+        .iter()
+        .any(|s| s.subsystem_id == "src/billing"));
 
     // Subsequent query with same delta hits cache again.
     let p4 = cache
-        .get_or_project(&store, Some(&stacked), &cancel)
-        .expect("post-delta cached projection");
+        .get_or_load(&store, Some(&stacked), &cancel)
+        .expect("post-delta cached load")
+        .expect("generation exists");
     assert_eq!(cache.misses(), 2);
     assert_eq!(cache.hits(), 2);
     assert!(std::sync::Arc::ptr_eq(&p3, &p4));
