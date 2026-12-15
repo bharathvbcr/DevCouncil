@@ -1,0 +1,485 @@
+package prgate
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
+)
+
+const (
+	// DefaultGitHubAPIBase is the production GitHub REST API origin.
+	DefaultGitHubAPIBase = "https://api.github.com"
+
+	// DefaultStickyBotLogin is the GitHub Actions bot login required when
+	// matching an existing sticky PR comment.
+	DefaultStickyBotLogin = "github-actions[bot]"
+
+	maxGitHubResponseBytes = 4 << 20
+	maxPaginationPages     = 100
+)
+
+// GitHubClient is a pure-stdlib net/http client for GitHub REST API operations
+// used by `devcouncil pr-gate` (commit statuses, sticky PR comments, and PR lookup).
+type GitHubClient struct {
+	APIBase    string
+	Token      string
+	BotLogin   string
+	HTTPClient *http.Client
+}
+
+// PullRequestInfo holds the verified pull request fields used by PR Gate workflows.
+type PullRequestInfo struct {
+	Number     int    `json:"number"`
+	State      string `json:"state"`
+	HeadSHA    string `json:"head_sha"`
+	BaseSHA    string `json:"base_sha"`
+	HeadRepoID int64  `json:"head_repo_id"`
+	BaseRepoID int64  `json:"base_repo_id"`
+}
+
+// ResolvePRRequest holds the workflow_run metadata used to resolve and verify
+// the exact open pull request for a workflow_run event.
+type ResolvePRRequest struct {
+	Owner              string
+	Repo               string
+	HeadSHA            string
+	HeadRepoID         int64
+	BaseRepoID         int64
+	WorkflowRunPRsJSON string
+}
+
+type apiPullRequest struct {
+	Number int    `json:"number"`
+	State  string `json:"state"`
+	Head   struct {
+		SHA  string `json:"sha"`
+		Repo *struct {
+			ID int64 `json:"id"`
+		} `json:"repo"`
+	} `json:"head"`
+	Base struct {
+		SHA  string `json:"sha"`
+		Repo *struct {
+			ID int64 `json:"id"`
+		} `json:"repo"`
+	} `json:"base"`
+}
+
+func (p apiPullRequest) headRepoID() int64 {
+	if p.Head.Repo == nil {
+		return 0
+	}
+	return p.Head.Repo.ID
+}
+
+func (p apiPullRequest) baseRepoID() int64 {
+	if p.Base.Repo == nil {
+		return 0
+	}
+	return p.Base.Repo.ID
+}
+
+type apiIssueComment struct {
+	ID   int64  `json:"id"`
+	Body string `json:"body"`
+	User struct {
+		Login string `json:"login"`
+		Type  string `json:"type"`
+	} `json:"user"`
+}
+
+// SplitRepository splits an "owner/repo" string and validates both segments.
+func SplitRepository(fullName string) (string, string, error) {
+	trimmed := strings.TrimSpace(fullName)
+	parts := strings.Split(trimmed, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", fmt.Errorf("invalid GitHub repository %q (expected owner/repo)", fullName)
+	}
+	for _, seg := range parts {
+		if seg == "." || seg == ".." || strings.ContainsAny(seg, " \t\r\n\\") {
+			return "", "", fmt.Errorf("invalid GitHub repository %q (expected owner/repo)", fullName)
+		}
+	}
+	return parts[0], parts[1], nil
+}
+
+func (c *GitHubClient) baseURL() (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(c.APIBase), "/")
+	if base == "" {
+		return DefaultGitHubAPIBase, nil
+	}
+	return validateHTTPSOrLoopbackURL(base, "github-api-base")
+}
+
+func (c *GitHubClient) httpClient() *http.Client {
+	if c.HTTPClient != nil {
+		return c.HTTPClient
+	}
+	return &http.Client{Timeout: 20 * time.Second}
+}
+
+func (c *GitHubClient) botLogin() string {
+	if strings.TrimSpace(c.BotLogin) != "" {
+		return strings.TrimSpace(c.BotLogin)
+	}
+	return DefaultStickyBotLogin
+}
+
+func (c *GitHubClient) doRequest(ctx context.Context, method, endpoint string, body any) ([]byte, http.Header, int, error) {
+	token := strings.TrimSpace(c.Token)
+	if token == "" {
+		return nil, nil, 0, errors.New("GitHub token is empty")
+	}
+	var reader io.Reader
+	if body != nil {
+		payload, err := json.Marshal(body)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		reader = bytes.NewReader(payload)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, reader)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("User-Agent", "devcouncil-pr-gate")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("github %s %s: %w", method, endpoint, err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubResponseBytes))
+	if err != nil {
+		return nil, resp.Header, resp.StatusCode, fmt.Errorf("read github response: %w", err)
+	}
+	return respBody, resp.Header, resp.StatusCode, nil
+}
+
+// CreateCommitStatus posts a commit status strictly on a 40-hex commit SHA
+// under the dedicated `devcouncil/pr-gate` context.
+func (c *GitHubClient) CreateCommitStatus(ctx context.Context, owner, repo, sha, state, description string) error {
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return errors.New("owner and repo are required")
+	}
+	if !gitrev.IsSHA40(sha) {
+		return fmt.Errorf("refusing to post commit status without a valid 40-hex SHA (got %q)", sha)
+	}
+	switch state {
+	case "success", "failure", "error":
+	default:
+		return fmt.Errorf("refusing invalid commit status state %q", state)
+	}
+	base, err := c.baseURL()
+	if err != nil {
+		return err
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/statuses/%s", base, url.PathEscape(owner), url.PathEscape(repo), sha)
+	payload := struct {
+		State       string `json:"state"`
+		Context     string `json:"context"`
+		Description string `json:"description"`
+	}{
+		State:       state,
+		Context:     StatusContext,
+		Description: clampDescription(description),
+	}
+	_, _, status, err := c.doRequest(ctx, http.MethodPost, endpoint, payload)
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("github POST commit status failed (HTTP %d)", status)
+	}
+	return nil
+}
+
+// UpsertStickyComment finds an existing bot-authored sticky comment containing
+// StickyMarker across all comment pages and updates it, or creates a new one.
+// Matching requires BOTH `user.type == "Bot"` + `user.login == BotLogin` AND
+// `StickyMarker` so a PR author cannot hijack updates by planting the marker.
+func (c *GitHubClient) UpsertStickyComment(ctx context.Context, owner, repo string, prNumber int, body string) (int64, bool, error) {
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return 0, false, errors.New("owner and repo are required")
+	}
+	if prNumber <= 0 {
+		return 0, false, fmt.Errorf("invalid pull request number: %d", prNumber)
+	}
+	base, err := c.baseURL()
+	if err != nil {
+		return 0, false, err
+	}
+
+	nextURL := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments?per_page=100", base, url.PathEscape(owner), url.PathEscape(repo), prNumber)
+	botLogin := c.botLogin()
+	var existingID int64
+
+	for page := 0; nextURL != "" && page < maxPaginationPages; page++ {
+		raw, headers, status, err := c.doRequest(ctx, http.MethodGet, nextURL, nil)
+		if err != nil {
+			return 0, false, err
+		}
+		if status < 200 || status >= 300 {
+			return 0, false, fmt.Errorf("github GET issue comments failed (HTTP %d)", status)
+		}
+		var comments []apiIssueComment
+		if err := json.Unmarshal(raw, &comments); err != nil {
+			return 0, false, fmt.Errorf("decode issue comments: %w", err)
+		}
+		for _, cm := range comments {
+			if cm.User.Type == "Bot" && cm.User.Login == botLogin && strings.Contains(cm.Body, StickyMarker) && cm.ID > 0 {
+				existingID = cm.ID
+				break
+			}
+		}
+		if existingID > 0 {
+			break
+		}
+		nextURL, err = parseNextLink(headers.Get("Link"), base)
+		if err != nil {
+			return 0, false, err
+		}
+	}
+
+	payload := struct {
+		Body string `json:"body"`
+	}{Body: body}
+
+	if existingID > 0 {
+		endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/comments/%d", base, url.PathEscape(owner), url.PathEscape(repo), existingID)
+		_, _, status, err := c.doRequest(ctx, http.MethodPatch, endpoint, payload)
+		if err != nil {
+			return 0, false, err
+		}
+		if status < 200 || status >= 300 {
+			return 0, false, fmt.Errorf("github PATCH issue comment failed (HTTP %d)", status)
+		}
+		return existingID, false, nil
+	}
+
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", base, url.PathEscape(owner), url.PathEscape(repo), prNumber)
+	raw, _, status, err := c.doRequest(ctx, http.MethodPost, endpoint, payload)
+	if err != nil {
+		return 0, false, err
+	}
+	if status < 200 || status >= 300 {
+		return 0, false, fmt.Errorf("github POST issue comment failed (HTTP %d)", status)
+	}
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	_ = json.Unmarshal(raw, &created)
+	return created.ID, true, nil
+}
+
+// GetPullRequest fetches authoritative pull request metadata from GitHub.
+func (c *GitHubClient) GetPullRequest(ctx context.Context, owner, repo string, prNumber int) (*PullRequestInfo, error) {
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if prNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", prNumber)
+	}
+	base, err := c.baseURL()
+	if err != nil {
+		return nil, err
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d", base, url.PathEscape(owner), url.PathEscape(repo), prNumber)
+	raw, _, status, err := c.doRequest(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("github GET pull request #%d failed (HTTP %d)", prNumber, status)
+	}
+	var pr apiPullRequest
+	if err := json.Unmarshal(raw, &pr); err != nil {
+		return nil, fmt.Errorf("decode pull request #%d: %w", prNumber, err)
+	}
+	num := pr.Number
+	if num == 0 {
+		num = prNumber
+	}
+	return &PullRequestInfo{
+		Number:     num,
+		State:      pr.State,
+		HeadSHA:    pr.Head.SHA,
+		BaseSHA:    pr.Base.SHA,
+		HeadRepoID: pr.headRepoID(),
+		BaseRepoID: pr.baseRepoID(),
+	}, nil
+}
+
+// ResolvePullRequest performs three-tier fail-closed pull request resolution for
+// a workflow_run event:
+//  1. Match workflow_run.pull_requests by head.sha, head.repo.id, base.repo.id.
+//  2. Fast fallback: GET /repos/{owner}/{repo}/commits/{head_sha}/pulls?per_page=100.
+//  3. Full fallback: paginated GET /repos/{owner}/{repo}/pulls?state=open&per_page=100.
+//
+// Fails closed unless exactly one PR matches, then verifies authoritative live
+// PR state, head/base SHAs, and repository IDs via GetPullRequest.
+func (c *GitHubClient) ResolvePullRequest(ctx context.Context, req ResolvePRRequest) (*PullRequestInfo, error) {
+	if strings.TrimSpace(req.Owner) == "" || strings.TrimSpace(req.Repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if !gitrev.IsSHA40(req.HeadSHA) {
+		return nil, errors.New("invalid workflow_run.head_sha")
+	}
+	if req.HeadRepoID <= 0 {
+		return nil, errors.New("invalid workflow_run.head_repository.id")
+	}
+	if req.BaseRepoID <= 0 {
+		return nil, errors.New("invalid base repository id")
+	}
+	base, err := c.baseURL()
+	if err != nil {
+		return nil, err
+	}
+
+	var matches []apiPullRequest
+
+	// Tier 1: workflow_run.pull_requests (populated for same-repo PRs).
+	if raw := strings.TrimSpace(req.WorkflowRunPRsJSON); raw != "" && raw != "null" {
+		var wrPRs []apiPullRequest
+		if err := json.Unmarshal([]byte(raw), &wrPRs); err != nil {
+			return nil, fmt.Errorf("decode workflow_run.pull_requests: %w", err)
+		}
+		matches = filterMatchingPRs(wrPRs, req.HeadSHA, req.HeadRepoID, req.BaseRepoID, false)
+	}
+
+	// Tier 2: fast fallback for fork PRs via commits/{sha}/pulls.
+	if len(matches) == 0 {
+		endpoint := fmt.Sprintf("%s/repos/%s/%s/commits/%s/pulls?per_page=100", base, url.PathEscape(req.Owner), url.PathEscape(req.Repo), req.HeadSHA)
+		raw, _, status, err := c.doRequest(ctx, http.MethodGet, endpoint, nil)
+		if err == nil && status >= 200 && status < 300 {
+			var commitPRs []apiPullRequest
+			if json.Unmarshal(raw, &commitPRs) == nil {
+				matches = filterMatchingPRs(commitPRs, req.HeadSHA, req.HeadRepoID, req.BaseRepoID, true)
+			}
+		}
+	}
+
+	// Tier 3: full fallback paginating open pull requests.
+	if len(matches) == 0 {
+		nextURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open&per_page=100", base, url.PathEscape(req.Owner), url.PathEscape(req.Repo))
+		for page := 0; nextURL != "" && page < maxPaginationPages; page++ {
+			raw, headers, status, err := c.doRequest(ctx, http.MethodGet, nextURL, nil)
+			if err != nil {
+				return nil, err
+			}
+			if status < 200 || status >= 300 {
+				return nil, fmt.Errorf("github GET open pulls failed (HTTP %d)", status)
+			}
+			var openPRs []apiPullRequest
+			if err := json.Unmarshal(raw, &openPRs); err != nil {
+				return nil, fmt.Errorf("decode open pulls: %w", err)
+			}
+			matches = append(matches, filterMatchingPRs(openPRs, req.HeadSHA, req.HeadRepoID, req.BaseRepoID, true)...)
+			nextURL, err = parseNextLink(headers.Get("Link"), base)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	if len(matches) != 1 {
+		return nil, fmt.Errorf("expected exactly 1 matching open PR for workflow_run head SHA and repo ID (found %d)", len(matches))
+	}
+	prNumber := matches[0].Number
+	if prNumber <= 0 {
+		return nil, errors.New("invalid matched PR number")
+	}
+
+	// Fetch authoritative live PR details directly from GitHub API.
+	live, err := c.GetPullRequest(ctx, req.Owner, req.Repo, prNumber)
+	if err != nil {
+		return nil, err
+	}
+	if live.State != "open" {
+		return nil, fmt.Errorf("matched PR #%d is not open", prNumber)
+	}
+	if !gitrev.IsSHA40(live.HeadSHA) || live.HeadSHA != req.HeadSHA {
+		return nil, errors.New("live PR head SHA does not match workflow_run.head_sha")
+	}
+	if !gitrev.IsSHA40(live.BaseSHA) {
+		return nil, errors.New("invalid live PR base SHA")
+	}
+	if live.HeadRepoID != req.HeadRepoID || live.BaseRepoID != req.BaseRepoID {
+		return nil, errors.New("live PR repository IDs do not match workflow_run")
+	}
+	return live, nil
+}
+
+func filterMatchingPRs(prs []apiPullRequest, headSHA string, headRepoID, baseRepoID int64, requireOpen bool) []apiPullRequest {
+	var out []apiPullRequest
+	for _, pr := range prs {
+		if requireOpen && pr.State != "open" {
+			continue
+		}
+		if pr.Head.SHA == headSHA && pr.headRepoID() == headRepoID && pr.baseRepoID() == baseRepoID {
+			out = append(out, pr)
+		}
+	}
+	return out
+}
+
+// parseNextLink extracts the rel="next" URL from a GitHub Link header and
+// verifies it stays on the same scheme and host as baseURL.
+func parseNextLink(linkHeader, baseURL string) (string, error) {
+	if strings.TrimSpace(linkHeader) == "" {
+		return "", nil
+	}
+	baseParsed, err := url.Parse(baseURL)
+	if err != nil {
+		return "", err
+	}
+	for _, part := range strings.Split(linkHeader, ",") {
+		sections := strings.Split(strings.TrimSpace(part), ";")
+		if len(sections) < 2 {
+			continue
+		}
+		rawURL := strings.TrimSpace(sections[0])
+		if !strings.HasPrefix(rawURL, "<") || !strings.HasSuffix(rawURL, ">") {
+			continue
+		}
+		isNext := false
+		for _, param := range sections[1:] {
+			if strings.TrimSpace(param) == `rel="next"` {
+				isNext = true
+				break
+			}
+		}
+		if !isNext {
+			continue
+		}
+		candidate := rawURL[1 : len(rawURL)-1]
+		parsed, err := url.Parse(candidate)
+		if err != nil {
+			return "", fmt.Errorf("invalid pagination Link URL: %w", err)
+		}
+		if !parsed.IsAbs() {
+			parsed = baseParsed.ResolveReference(parsed)
+		}
+		if parsed.Scheme != baseParsed.Scheme || !strings.EqualFold(parsed.Host, baseParsed.Host) {
+			return "", errors.New("refusing cross-origin pagination Link URL")
+		}
+		return parsed.String(), nil
+	}
+	return "", nil
+}

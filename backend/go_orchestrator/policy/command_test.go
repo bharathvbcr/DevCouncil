@@ -134,10 +134,37 @@ func TestGitSafetyRunsEvenWhenTheAllowlistWouldPass(t *testing.T) {
 		t.Fatalf("git status should pass, got %+v", ok)
 	}
 
-	// A protected-branch push warns rather than blocks, matching the incumbent.
-	warned := gate.EvaluateCommand("git push origin main", permissive)
+	// Non-dry-run remote pushes are soft-denied under command.remote_push.
+	for _, pushCmd := range []string{
+		"git push",
+		"git push origin feat/ok",
+		"git push origin main",
+		"git --no-pager push origin feat/ok",
+	} {
+		denied := gate.EvaluateCommand(pushCmd, permissive)
+		if !denied.Blocked() || denied.Rule != RuleCommandRemotePush || denied.Severity != Soft {
+			t.Fatalf("%q should be soft-denied under %s, got %+v", pushCmd, RuleCommandRemotePush, denied)
+		}
+		if !denied.Overridable() {
+			t.Fatalf("%q should be overridable by a human grant", pushCmd)
+		}
+		if AgentGrantable(denied.Rule) {
+			t.Fatalf("%s must not be agent-grantable", denied.Rule)
+		}
+	}
+
+	// Dry-run pushes are permitted (and protected-branch dry-run pushes still warn).
+	dryRun := gate.EvaluateCommand("git push --dry-run origin feat/ok", permissive)
+	if dryRun.Blocked() {
+		t.Fatalf("git push --dry-run should be permitted, got %+v", dryRun)
+	}
+	dryRunShort := gate.EvaluateCommand("git push -n origin feat/ok", permissive)
+	if dryRunShort.Blocked() {
+		t.Fatalf("git push -n should be permitted, got %+v", dryRunShort)
+	}
+	warned := gate.EvaluateCommand("git push origin main --dry-run", permissive)
 	if warned.Action != Warn || warned.Rule != RuleCommandProtectedPush {
-		t.Fatalf("a protected-branch push should warn, got %+v", warned)
+		t.Fatalf("a dry-run protected-branch push should warn, got %+v", warned)
 	}
 }
 

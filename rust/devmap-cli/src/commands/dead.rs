@@ -11,17 +11,16 @@ use crate::output::{
 pub(crate) struct Args {
     #[arg(short, long, default_value_t = 2000)]
     pub(crate) budget: u32,
-    /// Dead-symbol candidates under this repository-relative path prefix (repeatable).
-    /// A prefix matching no indexed file is refused.
+    /// Dead-code results under this repository-relative path prefix (repeatable).
     #[arg(long = "path", value_name = "PREFIX")]
     pub(crate) paths: Vec<String>,
-    /// Dead-symbol candidates in this language, as the index labels it (repeatable).
+    /// Dead-code results in this language, as the index labels it (repeatable).
     #[arg(long = "language", value_name = "LANGUAGE")]
     pub(crate) languages: Vec<String>,
-    /// Dead-symbol candidates of this kind (repeatable). Case is ignored.
+    /// Dead symbols of this kind (repeatable). Case is ignored.
     #[arg(long = "kind", value_name = "KIND")]
     pub(crate) kinds: Vec<String>,
-    /// Minimum confidence threshold (0.0 to 1.0).
+    /// Minimum confidence in [0, 1] for dead-symbol rows.
     #[arg(long, default_value_t = 0.0)]
     pub(crate) min_confidence: f32,
 }
@@ -96,24 +95,7 @@ fn emit_dead(resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>, ve
     }
     emit_dead_clusters(resp);
     emit_unreachable_files(resp);
-}
-
-fn emit_unreachable_files(resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>) {
-    if let Some(reason) = resp.unreachable_files_incomplete.as_ref() {
-        outln!("\nunreachable files: not computed — {reason}");
-        return;
-    }
-    let Some(files) = resp.unreachable_files.as_ref() else {
-        return;
-    };
-    if files.is_empty() {
-        outln!("\nunreachable files: none");
-        return;
-    }
-    outln!("\nunreachable files ({}):", files.len());
-    for path in files {
-        outln!("  {path}");
-    }
+    emit_unwired_candidates(resp);
 }
 
 /// The population the list never examined, one line per language.
@@ -277,6 +259,82 @@ fn dead_cluster_lines(
     lines
 }
 
+fn emit_unreachable_files(resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>) {
+    for line in unreachable_file_lines(resp) {
+        outln!("{line}");
+    }
+}
+
+fn unreachable_file_lines(
+    resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>,
+) -> Vec<String> {
+    if let Some(reason) = resp.dead_clusters_incomplete.as_ref() {
+        return vec![format!("\nunreachable files: not computed — {reason}")];
+    }
+    let Some(files) = resp.unreachable_files.as_ref() else {
+        return vec![
+            "\nunreachable files: not recorded for this generation (rebuild with \
+             `devmap build` to compute them)"
+                .to_string(),
+        ];
+    };
+    if files.is_empty() {
+        return vec!["\nunreachable files: none".to_string()];
+    }
+    let mut lines = vec![format!(
+        "\nunreachable files: {} file(s) wholly inside abandoned cycles",
+        files.len()
+    )];
+    for path in files {
+        lines.push(format!("  {path}"));
+    }
+    lines
+}
+
+fn emit_unwired_candidates(resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>) {
+    for line in unwired_candidate_lines(resp) {
+        outln!("{line}");
+    }
+}
+
+fn unwired_candidate_lines(
+    resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>,
+) -> Vec<String> {
+    if let Some(reason) = resp.unwired_incomplete.as_ref() {
+        return vec![format!("\nunwired candidates: not computed — {reason}")];
+    }
+    let Some(paths) = resp.unwired_candidates.as_ref() else {
+        return vec![
+            "\nunwired candidates: not recorded for this generation (rebuild with \
+             `devmap build` to compute them)"
+                .to_string(),
+        ];
+    };
+    let mut lines = if paths.is_empty() {
+        vec!["\nunwired candidates: none".to_string()]
+    } else {
+        let mut out = vec![format!(
+            "\nunwired candidates: {} file(s) with no inbound production wiring",
+            paths.len()
+        )];
+        for path in paths {
+            out.push(format!("  {path}"));
+        }
+        out
+    };
+    if let Some(cov) = resp.unwired_excluded.as_ref() {
+        lines.push(format!(
+            "  excluded: {} exempt ({} directory-unit), {} not-code, {} import-blind, {} coverage-loss",
+            cov.excluded_exempt,
+            cov.excluded_directory_unit,
+            cov.excluded_not_code,
+            cov.excluded_import_blind,
+            cov.excluded_coverage_loss,
+        ));
+    }
+    lines
+}
+
 /// How many members of a cluster the human readout names before saying how many
 /// more there are.
 ///
@@ -324,12 +382,16 @@ mod tests {
                 walk_incomplete: None,
                 honesty: devmap_query::HonestySummary::default(),
                 rungs: None,
+                access_accounting: None,
                 dead_clusters: clusters,
                 dead_clusters_truncated: 0,
                 dead_clusters_incomplete: incomplete.map(str::to_string),
                 unreachable_files: None,
                 unreachable_files_incomplete: None,
                 unwired_exclusions: None,
+                unwired_candidates: None,
+                unwired_excluded: None,
+                unwired_incomplete: None,
                 excluded: None,
                 unresolved_namesakes: None,
                 note: None,
@@ -377,5 +439,92 @@ mod tests {
             "abandoned cycles: none",
             "the pass ran; that is a result, not a caveat"
         );
+    }
+
+    #[test]
+    fn unreachable_and_unwired_lines_distinguish_populated_empty_absent_and_incomplete() {
+        let base = || devmap_query::Response::<devmap_analyze::DeadSymbolReport> {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
+            source_freshness: devmap_query::SourceFreshness::unverified("test"),
+            items: Vec::new(),
+            shown: 0,
+            hidden: 0,
+            total: 0,
+            truncated: false,
+            tokens_used: 0,
+            resolution: devmap_query::ResolutionAvailability::Available,
+            walk_incomplete: None,
+            honesty: devmap_query::HonestySummary::default(),
+            rungs: None,
+            dead_clusters: None,
+            dead_clusters_truncated: 0,
+            dead_clusters_incomplete: None,
+            unreachable_files: None,
+            unreachable_files_incomplete: None,
+            unwired_exclusions: None,
+            unwired_candidates: None,
+            unwired_excluded: None,
+            unwired_incomplete: None,
+            excluded: None,
+            unresolved_namesakes: None,
+            note: None,
+            scope: None,
+            recovery: None,
+            access_accounting: None,
+        };
+
+        // Populated unreachable files & unwired candidates
+        let mut populated = base();
+        populated.unreachable_files = Some(vec!["src/orphan.py".to_string()]);
+        populated.unwired_candidates = Some(vec!["src/orphan.py".to_string()]);
+        populated.unwired_excluded = Some(devmap_analyze::UnwiredExcluded {
+            excluded_exempt: 1,
+            excluded_not_code: 2,
+            ..Default::default()
+        });
+        let unreach = unreachable_file_lines(&populated).join("\n");
+        assert!(unreach.contains("unreachable files: 1") && unreach.contains("src/orphan.py"));
+        let unwired = unwired_candidate_lines(&populated).join("\n");
+        assert!(
+            unwired.contains("unwired candidates: 1")
+                && unwired.contains("src/orphan.py")
+                && unwired.contains("1 exempt")
+                && unwired.contains("2 not-code"),
+            "got: {unwired}"
+        );
+
+        // Empty lists
+        let mut empty = base();
+        empty.unreachable_files = Some(Vec::new());
+        empty.unwired_candidates = Some(Vec::new());
+        assert_eq!(
+            unreachable_file_lines(&empty).join("\n").trim(),
+            "unreachable files: none"
+        );
+        assert_eq!(
+            unwired_candidate_lines(&empty).join("\n").trim(),
+            "unwired candidates: none"
+        );
+
+        // Incomplete reasons override absence/list
+        let mut incomplete = base();
+        incomplete.dead_clusters_incomplete = Some("dirty stacked lane".to_string());
+        incomplete.unwired_incomplete = Some("dirty stacked lane".to_string());
+        assert!(unreachable_file_lines(&incomplete)
+            .join("\n")
+            .contains("not computed — dirty stacked lane"));
+        assert!(unwired_candidate_lines(&incomplete)
+            .join("\n")
+            .contains("not computed — dirty stacked lane"));
+
+        // Absent without incomplete reason
+        let absent = base();
+        assert!(unreachable_file_lines(&absent)
+            .join("\n")
+            .contains("not recorded"));
+        assert!(unwired_candidate_lines(&absent)
+            .join("\n")
+            .contains("not recorded"));
     }
 }

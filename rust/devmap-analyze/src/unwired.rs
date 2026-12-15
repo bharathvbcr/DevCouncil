@@ -1,12 +1,10 @@
 //! File-level liveness analysis: unwired candidates and shared classification helpers.
 //!
-//! Shared across static JSON artifacts (`code_graph.json`, `repo_map.json`),
-//! SQLite generation persistence (`generation_file_liveness`), and incremental
-//! stacked-worktree evaluation (`StackedStore::unwired_page`) so all surfaces
-//! agree on root Go package matching, non-authoring importers, dynamic imports,
-//! and `FileLiveness` exclusions.
-
-use std::collections::{BTreeMap, BTreeSet};
+//! Owned by `devmap-analyze` so persisted generations (`generations.analysis_json`
+//! and `generation_file_liveness`), static artifacts (`code_graph.json`,
+//! `repo_map.json`), and incremental stacked-worktree evaluation
+//! (`StackedStore::unwired_page`) compute file unwiredness from one place and
+//! never disagree.
 
 use devmap_extract::languages::Capability;
 use devmap_extract::model::{
@@ -14,13 +12,15 @@ use devmap_extract::model::{
 };
 use devmap_resolve::model::ResolvedEdge;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 /// Milliconfidence floor for the confident (`extracted`) tier.
 ///
-/// Compared in milliconfidence rather than `f32` because an edge persisted at
-/// `0.9` reads back from SQLite as `0.8999999761581421`, so a raw `>= 0.9`
-/// float comparison would silently stop counting high-confidence edges after a
-/// store round trip.
+/// Compared in milliconfidence rather than as `f32` because SQLite REAL cannot
+/// round-trip `f32` 0.9: an edge persisted at HIGH reads back as 0.89999997,
+/// so a `>= 0.9` float comparison would silently stop counting every
+/// unique-global call as wiring on a store round trip while counting it
+/// in-process.
 pub const EXTRACTED_FLOOR_MILLIS: i64 = 900;
 
 /// Per-file liveness row persisted in `generation_file_liveness` and returned
@@ -47,29 +47,76 @@ pub struct UnwiredExclusions {
     pub directory_unit: usize,
 }
 
-/// Output of [`unwired_candidates`]: the unwired candidate paths plus counts of
-/// files excluded by each gate so an empty list can be distinguished from a
-/// filter that swallowed the repository.
+/// Result of scanning a corpus for unwired source files, alongside the counts
+/// of files excluded by each gate so an empty list can be distinguished from a
+/// corpus the gates swallowed.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnwiredScan {
     pub paths: Vec<String>,
-    /// Files excluded because extraction failed or fell back to pattern recovery.
+    /// Files dropped because their own imports were never extracted.
+    #[serde(default)]
     pub excluded_coverage_loss: usize,
-    /// Files excluded because their language has no import extraction capability.
+    /// Files dropped because **no importer could ever have been seen** — their
+    /// language has no import extractor in this build.
+    #[serde(default)]
     pub excluded_import_blind: usize,
-    /// Sorted paths of import-blind files.
+    /// Paths dropped by the import-blind gate, sorted.
+    #[serde(default)]
     pub excluded_import_blind_paths: Vec<String>,
-    /// Files excluded as non-code (prose, data, lockfiles, configs, etc.).
+    /// Files that were never in the population: prose, data, configuration,
+    /// lockfiles, environment files.
+    #[serde(default)]
     pub excluded_not_code: usize,
-    /// Breakdown of `excluded_not_code` by reason label.
+    /// How many of each kind, keyed by the reason `FileLiveness::NotCode`
+    /// carries.
+    #[serde(default)]
     pub excluded_not_code_reasons: BTreeMap<String, usize>,
-    /// Files excluded by a `FileLiveness::Exempt` wiring annotation.
+    /// Files that are code, reached by something no import edge records: an
+    /// entry root, a test, a fixture, a package marker, a tool config, an
+    /// ambient declaration, a vendored or generated file.
+    #[serde(default)]
     pub excluded_exempt: usize,
-    /// Subset of `excluded_exempt` whose language unit of use is a directory (e.g. `.tf`).
+    /// The subset of `excluded_exempt` whose language puts the unit of use at
+    /// the directory (for example, a Terraform `.tf` file).
+    #[serde(default)]
+    pub excluded_directory_unit: usize,
+}
+
+/// Coverage / exclusion counts from an [`UnwiredScan`], without duplicating the
+/// candidate path list. Carried on live query responses beside
+/// `unwired_candidates`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnwiredExcluded {
+    #[serde(default)]
+    pub excluded_coverage_loss: usize,
+    #[serde(default)]
+    pub excluded_import_blind: usize,
+    #[serde(default)]
+    pub excluded_import_blind_paths: Vec<String>,
+    #[serde(default)]
+    pub excluded_not_code: usize,
+    #[serde(default)]
+    pub excluded_not_code_reasons: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub excluded_exempt: usize,
+    #[serde(default)]
     pub excluded_directory_unit: usize,
 }
 
 impl UnwiredScan {
+    /// Extract the coverage / exclusion metadata without duplicating `paths`.
+    pub fn excluded(&self) -> UnwiredExcluded {
+        UnwiredExcluded {
+            excluded_coverage_loss: self.excluded_coverage_loss,
+            excluded_import_blind: self.excluded_import_blind,
+            excluded_import_blind_paths: self.excluded_import_blind_paths.clone(),
+            excluded_not_code: self.excluded_not_code,
+            excluded_not_code_reasons: self.excluded_not_code_reasons.clone(),
+            excluded_exempt: self.excluded_exempt,
+            excluded_directory_unit: self.excluded_directory_unit,
+        }
+    }
+
     pub fn exclusions(&self) -> UnwiredExclusions {
         UnwiredExclusions {
             coverage_loss: self.excluded_coverage_loss,
@@ -185,35 +232,36 @@ pub fn go_package_dir_from_target(target_file: &str) -> Option<&str> {
     }
 }
 
-/// Normalize a Go source file's path to its package directory.
+/// Return the normalized Go package directory for a repository-relative Go file path.
 ///
-/// Root Go files (e.g. `main.go`) map to `"."` to match `package:./<pkg>` and
-/// slashless `package:<pkg>` nodes.
+/// Files at the repository root (no `'/'`) map to `"."`.
 pub fn go_file_package_dir(file_path: &str) -> &str {
     match file_path.rsplit_once('/') {
         Some((directory, _file)) if !directory.is_empty() => {
-            if directory == "." {
-                "."
-            } else {
-                directory.strip_prefix("./").unwrap_or(directory)
-            }
+            directory.strip_prefix("./").unwrap_or(directory)
         }
         _ => ".",
     }
 }
 
-/// Whether this file sits in a Go package something imports.
-///
-/// Matched on the file's own directory, not on a prefix: a package does not
-/// include its subdirectories.
-pub fn file_is_in_imported_go_package(ext: &Extraction, imported: &BTreeSet<&str>) -> bool {
-    if ext.language != "go" || imported.is_empty() {
-        return false;
-    }
-    imported.contains(go_file_package_dir(&ext.file_path))
+/// Whether `ext` is a Go file whose package directory is in `imported_go_packages`.
+pub fn file_is_in_imported_go_package(
+    ext: &Extraction,
+    imported_go_packages: &BTreeSet<&str>,
+) -> bool {
+    ext.language == "go" && imported_go_packages.contains(go_file_package_dir(&ext.file_path))
 }
 
 /// Whether any dynamic reference in the corpus names this file.
+///
+/// Three spellings, because a specifier does not have to name a file the way
+/// the filesystem does:
+///
+/// * the path as written — `import('./src/App.tsx')`;
+/// * the path without its extension — `import('./src/App')`, and `pkg.mod`
+///   arriving as the form `pkg/mod` for `pkg/mod.py`;
+/// * the package directory, for `importlib.import_module("pkg")` reaching
+///   `pkg/__init__.py`.
 pub fn reached_dynamically(path: &str, forms: &BTreeSet<&str>) -> bool {
     if forms.contains(path) {
         return true;
@@ -239,35 +287,96 @@ pub fn reached_dynamically(path: &str, forms: &BTreeSet<&str>) -> bool {
     false
 }
 
-/// Identify unwired candidate files from extractions and resolved edges.
-pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) -> UnwiredScan {
+/// Iterative Tarjan's SCC over a file dependency graph.
+///
+/// Returns components in reverse topological order (sinks before sources), so
+/// iterating in reverse visits sources before sinks.
+fn file_strongly_connected_components(adjacency: &[Vec<u32>]) -> Vec<Vec<u32>> {
+    let n = adjacency.len();
+    const UNVISITED: u32 = u32::MAX;
+
+    let mut index = vec![UNVISITED; n];
+    let mut lowlink = vec![0u32; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<u32> = Vec::new();
+    let mut components: Vec<Vec<u32>> = Vec::new();
+    let mut next_index: u32 = 0;
+
+    for root in 0..n {
+        if index[root] != UNVISITED {
+            continue;
+        }
+        let mut call_stack: Vec<(u32, usize)> = vec![(root as u32, 0)];
+        index[root] = next_index;
+        lowlink[root] = next_index;
+        next_index += 1;
+        stack.push(root as u32);
+        on_stack[root] = true;
+
+        while let Some(&mut (node, ref mut child_position)) = call_stack.last_mut() {
+            let neighbours = &adjacency[node as usize];
+            if *child_position < neighbours.len() {
+                let child = neighbours[*child_position];
+                *child_position += 1;
+                if index[child as usize] == UNVISITED {
+                    index[child as usize] = next_index;
+                    lowlink[child as usize] = next_index;
+                    next_index += 1;
+                    stack.push(child);
+                    on_stack[child as usize] = true;
+                    call_stack.push((child, 0));
+                } else if on_stack[child as usize] {
+                    lowlink[node as usize] = lowlink[node as usize].min(index[child as usize]);
+                }
+                continue;
+            }
+
+            call_stack.pop();
+            if let Some(&(parent, _)) = call_stack.last() {
+                lowlink[parent as usize] = lowlink[parent as usize].min(lowlink[node as usize]);
+            }
+            if lowlink[node as usize] == index[node as usize] {
+                let mut component = Vec::new();
+                while let Some(member) = stack.pop() {
+                    on_stack[member as usize] = false;
+                    component.push(member);
+                    if member == node {
+                        break;
+                    }
+                }
+                components.push(component);
+            }
+        }
+    }
+    components
+}
+
+struct PeeledFileGraph<'a> {
+    id_of: HashMap<&'a str, u32>,
+    is_peelable: Vec<bool>,
+    in_adj: Vec<Vec<u32>>,
+    unwired: Vec<bool>,
+    dynamic_forms: BTreeSet<&'a str>,
+}
+
+fn peel_file_graph<'a>(
+    extractions: &'a [Extraction],
+    edges: &'a [ResolvedEdge],
+) -> PeeledFileGraph<'a> {
+    // Files whose *import* of something is not evidence that a human wired it.
+    //
+    // Only the *source* side is filtered. A vendored file can still be an
+    // unwired candidate itself — that question is answered by the
+    // `WiringKind::Vendored` exemption further down, on its own grounds.
     let non_authoring_importers: BTreeSet<&str> = extractions
         .iter()
         .filter(|ext| is_non_authoring_importer(ext))
         .map(|ext| ext.file_path.as_str())
         .collect();
-
-    let mut depended_on_by_production: BTreeSet<&str> = BTreeSet::new();
-    let mut imported_go_packages: BTreeSet<&str> = BTreeSet::new();
-    for edge in edges {
-        if !is_wiring_evidence(edge) || edge.source_file == edge.target_file {
-            continue;
-        }
-        if non_authoring_importers.contains(edge.source_file.as_str()) {
-            continue;
-        }
-        if let Some(directory) = go_package_dir_from_target(&edge.target_file) {
-            imported_go_packages.insert(directory);
-            continue;
-        }
-        if edge.target_file.starts_with("module:") {
-            continue;
-        }
-        depended_on_by_production.insert(edge.target_file.as_str());
-    }
-
-    // Dynamic references from non-authoring importers (tests, vendored trees,
-    // generated files) are not evidence of production wiring.
+    // W3.3: files a *dynamic* reference reaches, which no import edge records.
+    // Filtered by `non_authoring_importers` (tests, vendored bundles and
+    // generated files) for the same reason static edges are: a dynamic import
+    // from one of those is not production wiring (#303).
     let dynamic_forms: BTreeSet<&str> = extractions
         .iter()
         .filter(|ext| !non_authoring_importers.contains(ext.file_path.as_str()))
@@ -276,6 +385,210 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
         .map(|wiring| wiring.target_symbol.as_str())
         .collect();
 
+    // Assign compact node ids to every extracted file, plus any external file
+    // referenced by wiring edges.
+    let mut id_of: HashMap<&str, u32> = HashMap::with_capacity(extractions.len());
+    let mut is_peelable: Vec<bool> = Vec::with_capacity(extractions.len());
+    let mut go_files_by_dir: HashMap<&str, Vec<u32>> = HashMap::new();
+
+    for ext in extractions {
+        let path = ext.file_path.as_str();
+        let has_entry_wiring = ext.wiring.iter().any(|w| {
+            matches!(
+                w.kind,
+                WiringKind::RuntimeEntryPoint
+                    | WiringKind::ConfigEntryPoint
+                    | WiringKind::FrameworkDecorator
+                    | WiringKind::Launcher
+                    | WiringKind::ScriptEntry
+            )
+        });
+        let peelable = matches!(classify_file_liveness(ext), FileLivenessDecision::Candidate)
+            && !has_entry_wiring
+            && !reached_dynamically(path, &dynamic_forms);
+        let id = match id_of.get(path) {
+            Some(&existing) => {
+                // If duplicated, stay conservative (non-peelable wins).
+                is_peelable[existing as usize] &= peelable;
+                existing
+            }
+            None => {
+                let id = is_peelable.len() as u32;
+                id_of.insert(path, id);
+                is_peelable.push(peelable);
+                id
+            }
+        };
+        if ext.language == "go" {
+            let directory = go_file_package_dir(path);
+            go_files_by_dir.entry(directory).or_default().push(id);
+        }
+    }
+
+    let mut out_adj: Vec<Vec<u32>> = vec![Vec::new(); is_peelable.len()];
+    let mut in_adj: Vec<Vec<u32>> = vec![Vec::new(); is_peelable.len()];
+
+    for edge in edges {
+        if !is_wiring_evidence(edge) || edge.source_file == edge.target_file {
+            continue;
+        }
+        if non_authoring_importers.contains(edge.source_file.as_str()) {
+            continue;
+        }
+        if edge.target_file.starts_with("module:") {
+            continue;
+        }
+        let source_id = match id_of.get(edge.source_file.as_str()) {
+            Some(&id) => id,
+            None => {
+                let id = is_peelable.len() as u32;
+                id_of.insert(edge.source_file.as_str(), id);
+                is_peelable.push(false);
+                out_adj.push(Vec::new());
+                in_adj.push(Vec::new());
+                id
+            }
+        };
+        if let Some(directory) = go_package_dir_from_target(&edge.target_file) {
+            if let Some(go_targets) = go_files_by_dir.get(directory) {
+                for &target_id in go_targets {
+                    if target_id != source_id {
+                        out_adj[source_id as usize].push(target_id);
+                        in_adj[target_id as usize].push(source_id);
+                    }
+                }
+            }
+            continue;
+        }
+        let target_id = match id_of.get(edge.target_file.as_str()) {
+            Some(&id) => id,
+            None => {
+                let id = is_peelable.len() as u32;
+                id_of.insert(edge.target_file.as_str(), id);
+                is_peelable.push(false);
+                out_adj.push(Vec::new());
+                in_adj.push(Vec::new());
+                id
+            }
+        };
+        out_adj[source_id as usize].push(target_id);
+        in_adj[target_id as usize].push(source_id);
+    }
+
+    for neighbours in &mut out_adj {
+        neighbours.sort_unstable();
+        neighbours.dedup();
+    }
+    for neighbours in &mut in_adj {
+        neighbours.sort_unstable();
+        neighbours.dedup();
+    }
+
+    let n = is_peelable.len();
+    let mut unwired = vec![false; n];
+
+    // Phase 1: Kahn-style iterative peeling over the file dependency graph.
+    // Any peelable candidate whose only authoring importers are themselves
+    // unwired is peeled, uncovering multi-hop dead import chains (`A -> B -> C`)
+    // and dead entries into import cycles (`A -> B <-> C`).
+    let mut in_degree: Vec<usize> = in_adj.iter().map(Vec::len).collect();
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    for id in 0..n {
+        if is_peelable[id] && in_degree[id] == 0 {
+            unwired[id] = true;
+            queue.push_back(id as u32);
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        for &v in &out_adj[u as usize] {
+            in_degree[v as usize] = in_degree[v as usize].saturating_sub(1);
+            if in_degree[v as usize] == 0 && is_peelable[v as usize] && !unwired[v as usize] {
+                unwired[v as usize] = true;
+                queue.push_back(v);
+            }
+        }
+    }
+
+    // Phase 2: Residual file-level SCC check in topological order.
+    // An isolated import cycle (`A <-> B`) or a tail off an isolated import
+    // cycle (`A <-> B -> C`) whose members are all peelable candidates and
+    // whose external inbound edges come only from already-unwired files is
+    // marked unwired as well.
+    let mut residual_id_of: Vec<u32> = vec![u32::MAX; n];
+    let mut orig_id_of: Vec<u32> = Vec::new();
+    for id in 0..n {
+        if !unwired[id] {
+            residual_id_of[id] = orig_id_of.len() as u32;
+            orig_id_of.push(id as u32);
+        }
+    }
+    if !orig_id_of.is_empty() {
+        let mut residual_adj: Vec<Vec<u32>> = vec![Vec::new(); orig_id_of.len()];
+        for (res_u, &orig_u) in orig_id_of.iter().enumerate() {
+            for &orig_v in &out_adj[orig_u as usize] {
+                let res_v = residual_id_of[orig_v as usize];
+                if res_v != u32::MAX {
+                    residual_adj[res_u].push(res_v);
+                }
+            }
+        }
+        let components = file_strongly_connected_components(&residual_adj);
+        let mut comp_of: Vec<u32> = vec![u32::MAX; orig_id_of.len()];
+        for (comp_id, members) in components.iter().enumerate() {
+            for &member in members {
+                comp_of[member as usize] = comp_id as u32;
+            }
+        }
+        let mut comp_external_inbound: Vec<Vec<u32>> = vec![Vec::new(); components.len()];
+        for (res_u, neighbours) in residual_adj.iter().enumerate() {
+            let from = comp_of[res_u];
+            for &res_v in neighbours {
+                let into = comp_of[res_v as usize];
+                if from != into {
+                    comp_external_inbound[into as usize].push(from);
+                }
+            }
+        }
+        for inbound in &mut comp_external_inbound {
+            inbound.sort_unstable();
+            inbound.dedup();
+        }
+
+        let mut comp_unwired = vec![false; components.len()];
+        for comp_id in (0..components.len()).rev() {
+            let members = &components[comp_id];
+            let all_peelable = members
+                .iter()
+                .all(|&res_id| is_peelable[orig_id_of[res_id as usize] as usize]);
+            if !all_peelable {
+                continue;
+            }
+            let all_inbound_unwired = comp_external_inbound[comp_id]
+                .iter()
+                .all(|&from_comp| comp_unwired[from_comp as usize]);
+            if all_inbound_unwired {
+                comp_unwired[comp_id] = true;
+                for &res_id in members {
+                    unwired[orig_id_of[res_id as usize] as usize] = true;
+                }
+            }
+        }
+    }
+
+    PeeledFileGraph {
+        id_of,
+        is_peelable,
+        in_adj,
+        unwired,
+        dynamic_forms,
+    }
+}
+
+/// Scan `extractions` and `edges` for production code files with no inbound
+/// production wiring evidence.
+pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) -> UnwiredScan {
+    let graph = peel_file_graph(extractions, edges);
+
     let mut excluded_coverage_loss = 0usize;
     let mut excluded_import_blind = 0usize;
     let mut excluded_import_blind_paths: Vec<String> = Vec::new();
@@ -283,44 +596,48 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
     let mut excluded_not_code_reasons: BTreeMap<String, usize> = BTreeMap::new();
     let mut excluded_exempt = 0usize;
     let mut excluded_directory_unit = 0usize;
-    let mut candidates: Vec<String> = extractions
-        .iter()
-        .filter(|ext| {
-            if depended_on_by_production.contains(ext.file_path.as_str())
-                || file_is_in_imported_go_package(ext, &imported_go_packages)
-                || reached_dynamically(&ext.file_path, &dynamic_forms)
-            {
-                return false;
+    let mut candidates: Vec<String> = Vec::new();
+
+    for ext in extractions {
+        let id = graph.id_of[ext.file_path.as_str()] as usize;
+        if graph.is_peelable[id] {
+            if graph.unwired[id] {
+                candidates.push(ext.file_path.clone());
             }
-            match classify_file_liveness(ext) {
-                FileLivenessDecision::NotCode { reason } => {
-                    excluded_not_code += 1;
-                    *excluded_not_code_reasons
-                        .entry(reason.to_string())
-                        .or_default() += 1;
-                    false
-                }
-                FileLivenessDecision::Exempt { kind, .. } => {
-                    excluded_exempt += 1;
-                    if kind == WiringKind::DirectoryUnit {
-                        excluded_directory_unit += 1;
-                    }
-                    false
-                }
-                FileLivenessDecision::CoverageLoss => {
-                    excluded_coverage_loss += 1;
-                    false
-                }
-                FileLivenessDecision::ImportBlind => {
-                    excluded_import_blind += 1;
-                    excluded_import_blind_paths.push(ext.file_path.clone());
-                    false
-                }
-                FileLivenessDecision::Candidate => true,
+            continue;
+        }
+        // Wiring evidence first, and uncounted: a file something live depends
+        // on is not *excluded* from the finding, it simply is not one.
+        let has_live_wiring = reached_dynamically(&ext.file_path, &graph.dynamic_forms)
+            || graph.in_adj[id]
+                .iter()
+                .any(|&src| !graph.unwired[src as usize]);
+        if has_live_wiring {
+            continue;
+        }
+        match classify_file_liveness(ext) {
+            FileLivenessDecision::NotCode { reason } => {
+                excluded_not_code += 1;
+                *excluded_not_code_reasons
+                    .entry(reason.to_string())
+                    .or_default() += 1;
             }
-        })
-        .map(|ext| ext.file_path.clone())
-        .collect();
+            FileLivenessDecision::Exempt { kind, .. } => {
+                excluded_exempt += 1;
+                if kind == WiringKind::DirectoryUnit {
+                    excluded_directory_unit += 1;
+                }
+            }
+            FileLivenessDecision::CoverageLoss => {
+                excluded_coverage_loss += 1;
+            }
+            FileLivenessDecision::ImportBlind => {
+                excluded_import_blind += 1;
+                excluded_import_blind_paths.push(ext.file_path.clone());
+            }
+            FileLivenessDecision::Candidate => {}
+        }
+    }
     candidates.sort();
     candidates.dedup();
     excluded_import_blind_paths.sort();
@@ -339,6 +656,10 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
 /// Produce per-file liveness rows and generation-level exclusion counts from
 /// extractions, resolved edges, and `DeadClusterScan.unreachable_files`.
 ///
+/// Shares [`peel_file_graph`] with [`unwired_candidates`] so persisted rows in
+/// `generation_file_liveness` always agree with `generations.analysis_json`,
+/// `code_graph.json`, and `repo_map.json`.
+///
 /// Every file that is unwired, unreachable, or excluded from unwired analysis
 /// gets a row in `rows`; wired production files that are also reachable need no
 /// row.
@@ -347,39 +668,7 @@ pub fn file_liveness_scan(
     edges: &[ResolvedEdge],
     unreachable_files: &[String],
 ) -> FileLivenessScan {
-    let non_authoring_importers: BTreeSet<&str> = extractions
-        .iter()
-        .filter(|ext| is_non_authoring_importer(ext))
-        .map(|ext| ext.file_path.as_str())
-        .collect();
-
-    let mut depended_on_by_production: BTreeSet<&str> = BTreeSet::new();
-    let mut imported_go_packages: BTreeSet<&str> = BTreeSet::new();
-    for edge in edges {
-        if !is_wiring_evidence(edge) || edge.source_file == edge.target_file {
-            continue;
-        }
-        if non_authoring_importers.contains(edge.source_file.as_str()) {
-            continue;
-        }
-        if let Some(directory) = go_package_dir_from_target(&edge.target_file) {
-            imported_go_packages.insert(directory);
-            continue;
-        }
-        if edge.target_file.starts_with("module:") {
-            continue;
-        }
-        depended_on_by_production.insert(edge.target_file.as_str());
-    }
-
-    let dynamic_forms: BTreeSet<&str> = extractions
-        .iter()
-        .filter(|ext| !non_authoring_importers.contains(ext.file_path.as_str()))
-        .flat_map(|ext| ext.wiring.iter())
-        .filter(|wiring| wiring.kind == WiringKind::DynamicImport)
-        .map(|wiring| wiring.target_symbol.as_str())
-        .collect();
-
+    let graph = peel_file_graph(extractions, edges);
     let unreachable_set: BTreeSet<&str> = unreachable_files.iter().map(String::as_str).collect();
 
     let mut exclusions = UnwiredExclusions::default();
@@ -387,41 +676,44 @@ pub fn file_liveness_scan(
 
     for ext in extractions {
         let is_unreachable = unreachable_set.contains(ext.file_path.as_str());
-        let wired = depended_on_by_production.contains(ext.file_path.as_str())
-            || file_is_in_imported_go_package(ext, &imported_go_packages)
-            || reached_dynamically(&ext.file_path, &dynamic_forms);
+        let id = graph.id_of[ext.file_path.as_str()] as usize;
 
-        let (is_unwired, exclusion_reason) = if wired {
-            (false, None)
+        let (is_unwired, exclusion_reason) = if graph.is_peelable[id] {
+            (graph.unwired[id], None)
         } else {
-            let decision = classify_file_liveness(ext);
-            match &decision {
-                FileLivenessDecision::NotCode { reason } => {
-                    exclusions.not_code += 1;
-                    *exclusions
-                        .not_code_reasons
-                        .entry((*reason).to_string())
-                        .or_default() += 1;
-                }
-                FileLivenessDecision::Exempt { kind, .. } => {
-                    exclusions.exempt += 1;
-                    if *kind == WiringKind::DirectoryUnit {
-                        exclusions.directory_unit += 1;
+            let has_live_wiring = reached_dynamically(&ext.file_path, &graph.dynamic_forms)
+                || graph.in_adj[id]
+                    .iter()
+                    .any(|&src| !graph.unwired[src as usize]);
+            if has_live_wiring {
+                (false, None)
+            } else {
+                let decision = classify_file_liveness(ext);
+                match &decision {
+                    FileLivenessDecision::NotCode { reason } => {
+                        exclusions.not_code += 1;
+                        *exclusions
+                            .not_code_reasons
+                            .entry((*reason).to_string())
+                            .or_default() += 1;
                     }
+                    FileLivenessDecision::Exempt { kind, .. } => {
+                        exclusions.exempt += 1;
+                        if *kind == WiringKind::DirectoryUnit {
+                            exclusions.directory_unit += 1;
+                        }
+                    }
+                    FileLivenessDecision::CoverageLoss => {
+                        exclusions.coverage_loss += 1;
+                    }
+                    FileLivenessDecision::ImportBlind => {
+                        exclusions.import_blind += 1;
+                        exclusions.import_blind_paths.push(ext.file_path.clone());
+                    }
+                    FileLivenessDecision::Candidate => {}
                 }
-                FileLivenessDecision::CoverageLoss => {
-                    exclusions.coverage_loss += 1;
-                }
-                FileLivenessDecision::ImportBlind => {
-                    exclusions.import_blind += 1;
-                    exclusions.import_blind_paths.push(ext.file_path.clone());
-                }
-                FileLivenessDecision::Candidate => {}
+                (false, decision.exclusion_reason())
             }
-            (
-                matches!(decision, FileLivenessDecision::Candidate),
-                decision.exclusion_reason(),
-            )
         };
 
         if is_unwired || is_unreachable || exclusion_reason.is_some() {
@@ -461,135 +753,193 @@ pub fn file_liveness_scan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use devmap_extract::model::{Confidence, ExtractionEngine, WiringAnnotation};
+    use devmap_extract::model::{Confidence, WiringAnnotation};
 
-    fn make_ext(path: &str, language: &str, wiring: Vec<WiringAnnotation>) -> Extraction {
+    fn synthetic_extraction(
+        path: &str,
+        language: &str,
+        wiring: Vec<WiringAnnotation>,
+    ) -> Extraction {
         let mut ext: Extraction = serde_json::from_value(serde_json::json!({
             "file_path": path,
             "language": language,
-            "content_hash": 1,
-            "parse_outcome": "Clean",
+            "content_hash": 0,
             "symbols": [],
             "imports": [],
-            "calls": []
+            "calls": [],
+            "exports": [],
+            "references": [],
+            "routes": [],
+            "wiring": [],
+            "diagnostics": [],
+            "parse_outcome": "Clean",
+            "engine": {"TreeSitter": {"grammar": language, "grammar_version": 1}}
         }))
-        .expect("minimal extraction json");
+        .expect("synthetic extraction");
         ext.wiring = wiring;
-        ext.engine = ExtractionEngine::TreeSitter {
-            grammar: language.to_string(),
-            grammar_version: 1,
-        };
         ext
     }
 
-    fn import_edge(source_file: &str, target_file: &str) -> ResolvedEdge {
+    fn import_edge(source: &str, target: &str) -> ResolvedEdge {
         ResolvedEdge {
-            source_file: source_file.to_string(),
-            target_file: target_file.to_string(),
-            source_symbol: source_file.to_string(),
-            target_symbol: target_file.to_string(),
+            source_file: source.to_string(),
+            source_symbol: source.to_string(),
+            target_file: target.to_string(),
+            target_symbol: target.to_string(),
             edge_kind: EdgeKind::Imports,
             confidence: Confidence(1.0),
             resolution: None,
-            details: None,
             evidence: None,
+            details: None,
+            access_mode: None,
         }
     }
 
     #[test]
-    fn root_go_package_matches_dot_slash_and_slashless_targets() {
+    fn root_go_package_imported_via_dot_slash_is_not_unwired() {
         assert_eq!(go_package_dir_from_target("package:./rootpkg"), Some("."));
         assert_eq!(go_package_dir_from_target("package:rootpkg"), Some("."));
         assert_eq!(
             go_package_dir_from_target("package:app/store/store"),
             Some("app/store")
         );
-        assert_eq!(go_file_package_dir("helper.go"), ".");
+        assert_eq!(go_file_package_dir("util.go"), ".");
         assert_eq!(go_file_package_dir("app/store/helper.go"), "app/store");
 
         let extractions = vec![
-            make_ext("helper.go", "go", vec![]),
-            make_ext("cmd/app/main.go", "go", vec![]),
-            make_ext("sub/orphan.go", "go", vec![]),
+            synthetic_extraction("util.go", "go", vec![]),
+            synthetic_extraction("sub/orphan.go", "go", vec![]),
+            // An entry point: since #300 an importer that is itself unwired
+            // strands what it imports, so the importer has to be live.
+            synthetic_extraction(
+                "cmd/app/main.go",
+                "go",
+                vec![WiringAnnotation {
+                    kind: WiringKind::RuntimeEntryPoint,
+                    target_symbol: "main".to_string(),
+                    details: "func main".to_string(),
+                }],
+            ),
         ];
-        let edges_dot = vec![import_edge("cmd/app/main.go", "package:./rootpkg")];
-        let scan_dot = unwired_candidates(&extractions, &edges_dot);
+        let edges = vec![import_edge("cmd/app/main.go", "package:./rootpkg")];
+        let scan = unwired_candidates(&extractions, &edges);
         assert!(
-            !scan_dot.paths.contains(&"helper.go".to_string()),
-            "root Go file must be cleared by package:./rootpkg, got {:?}",
-            scan_dot.paths
+            !scan.paths.iter().any(|p| p == "util.go"),
+            "root Go file imported via package:./<pkg> must not be unwired: {:?}",
+            scan.paths
         );
         assert!(
-            scan_dot.paths.contains(&"sub/orphan.go".to_string()),
+            scan.paths.iter().any(|p| p == "sub/orphan.go"),
             "subdirectory Go file must NOT be cleared by root package import"
         );
+    }
 
-        let edges_slashless = vec![import_edge("cmd/app/main.go", "package:rootpkg")];
-        let scan_slashless = unwired_candidates(&extractions, &edges_slashless);
+    #[test]
+    fn root_go_package_imported_via_slashless_package_node_is_not_unwired() {
+        let extractions = vec![
+            synthetic_extraction("util.go", "go", vec![]),
+            // An entry point: since #300 an importer that is itself unwired
+            // strands what it imports, so the importer has to be live.
+            synthetic_extraction(
+                "cmd/app/main.go",
+                "go",
+                vec![WiringAnnotation {
+                    kind: WiringKind::RuntimeEntryPoint,
+                    target_symbol: "main".to_string(),
+                    details: "func main".to_string(),
+                }],
+            ),
+        ];
+        let edges = vec![import_edge("cmd/app/main.go", "package:rootpkg")];
+        let scan = unwired_candidates(&extractions, &edges);
         assert!(
-            !scan_slashless.paths.contains(&"helper.go".to_string()),
-            "root Go file must be cleared by slashless package:rootpkg, got {:?}",
-            scan_slashless.paths
+            !scan.paths.iter().any(|p| p == "util.go"),
+            "root Go file imported via slashless package:<pkg> must not be unwired: {:?}",
+            scan.paths
         );
     }
 
     #[test]
     fn vendored_and_generated_dynamic_imports_do_not_clear_unwired_files() {
-        let target = make_ext("src/orphan.ts", "typescript", vec![]);
-        let vendored = make_ext(
-            "vendor/bundle.ts",
-            "typescript",
-            vec![
-                WiringAnnotation {
-                    kind: WiringKind::Vendored,
-                    target_symbol: "vendor/bundle.ts".to_string(),
-                    details: "vendored".to_string(),
-                },
-                WiringAnnotation {
+        let extractions = vec![
+            synthetic_extraction("src/stranded_vendored.ts", "typescript", vec![]),
+            synthetic_extraction("src/stranded_generated.ts", "typescript", vec![]),
+            synthetic_extraction("src/wired_prod.ts", "typescript", vec![]),
+            synthetic_extraction(
+                "vendor/bundle.ts",
+                "typescript",
+                vec![
+                    WiringAnnotation {
+                        kind: WiringKind::Vendored,
+                        target_symbol: "vendor/bundle.ts".to_string(),
+                        details: "vendored".to_string(),
+                    },
+                    WiringAnnotation {
+                        kind: WiringKind::DynamicImport,
+                        target_symbol: "src/stranded_vendored".to_string(),
+                        details: "dynamic".to_string(),
+                    },
+                ],
+            ),
+            synthetic_extraction(
+                "gen/registry.ts",
+                "typescript",
+                vec![
+                    WiringAnnotation {
+                        kind: WiringKind::GeneratedFile,
+                        target_symbol: "gen/registry.ts".to_string(),
+                        details: "generated".to_string(),
+                    },
+                    WiringAnnotation {
+                        kind: WiringKind::DynamicImport,
+                        target_symbol: "src/stranded_generated".to_string(),
+                        details: "dynamic".to_string(),
+                    },
+                ],
+            ),
+            synthetic_extraction(
+                "src/app.ts",
+                "typescript",
+                vec![WiringAnnotation {
                     kind: WiringKind::DynamicImport,
-                    target_symbol: "src/orphan".to_string(),
-                    details: "import('src/orphan')".to_string(),
-                },
-            ],
-        );
-        let generated = make_ext(
-            "gen/routes.ts",
-            "typescript",
-            vec![
-                WiringAnnotation {
-                    kind: WiringKind::GeneratedFile,
-                    target_symbol: "gen/routes.ts".to_string(),
-                    details: "generated".to_string(),
-                },
-                WiringAnnotation {
-                    kind: WiringKind::DynamicImport,
-                    target_symbol: "src/orphan.ts".to_string(),
-                    details: "import('src/orphan.ts')".to_string(),
-                },
-            ],
-        );
-        let scan = unwired_candidates(&[target.clone(), vendored, generated], &[]);
+                    target_symbol: "src/wired_prod".to_string(),
+                    details: "dynamic".to_string(),
+                }],
+            ),
+        ];
+        let scan = unwired_candidates(&extractions, &[]);
         assert!(
-            scan.paths.contains(&"src/orphan.ts".to_string()),
-            "vendored/generated dynamic imports must not clear production unwired file: {:?}",
+            scan.paths.iter().any(|p| p == "src/stranded_vendored.ts"),
+            "vendored dynamic import must not clear production file: {:?}",
             scan.paths
         );
-
-        // Contrast: a real production file's dynamic import DOES clear it.
-        let prod = make_ext(
-            "src/app.ts",
-            "typescript",
-            vec![WiringAnnotation {
-                kind: WiringKind::DynamicImport,
-                target_symbol: "src/orphan".to_string(),
-                details: "import('src/orphan')".to_string(),
-            }],
-        );
-        let scan_prod = unwired_candidates(&[target, prod], &[]);
         assert!(
-            !scan_prod.paths.contains(&"src/orphan.ts".to_string()),
-            "production dynamic import must clear unwired file: {:?}",
-            scan_prod.paths
+            scan.paths.iter().any(|p| p == "src/stranded_generated.ts"),
+            "generated dynamic import must not clear production file: {:?}",
+            scan.paths
+        );
+        assert!(
+            !scan.paths.iter().any(|p| p == "src/wired_prod.ts"),
+            "production dynamic import must clear production file: {:?}",
+            scan.paths
+        );
+    }
+
+    #[test]
+    fn analysis_summary_without_unwired_deserializes_as_none() {
+        let legacy = r#"{
+            "total_files": 2,
+            "total_symbols": 3,
+            "total_edges": 1,
+            "status": "Ok",
+            "dead_symbols": [],
+            "communities": []
+        }"#;
+        let summary: crate::AnalysisSummary =
+            serde_json::from_str(legacy).expect("legacy summary without unwired must deserialize");
+        assert!(
+            summary.unwired.is_none(),
+            "older generations without unwired must report None, not empty"
         );
     }
 }

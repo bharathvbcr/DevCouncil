@@ -308,7 +308,10 @@ fn a_one_file_edit_writes_one_files_worth_of_rows_to_every_relation() {
         let grew = after[table] - rows;
         // `generation_dead_symbols` is a whole-graph result, written per
         // generation in full (see `MIGRATION_V27_TO_V28`), and `generations` and
-        // `build_history` get a row per build by definition.
+        // `build_history` get a row per build by definition. The v36 architecture
+        // tables (#295, `MIGRATION_V35_TO_V36`) are the same kind of result:
+        // subsystem detection is whole-graph, and each generation stores its own
+        // normalized snapshot so live queries never parse `analysis_json`.
         if *rows >= 100
             && !matches!(
                 table.as_str(),
@@ -317,6 +320,10 @@ fn a_one_file_edit_writes_one_files_worth_of_rows_to_every_relation() {
                     | "generation_dead_symbols"
                     | "generation_file_liveness"
                     | "generation_file_liveness_summary"
+                    | "generation_layers"
+                    | "generation_subsystems"
+                    | "generation_file_subsystems"
+                    | "generation_subsystem_edges"
             )
         {
             assert!(

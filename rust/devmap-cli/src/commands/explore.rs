@@ -237,11 +237,15 @@ mod tests {
             unreachable_files: None,
             unreachable_files_incomplete: None,
             unwired_exclusions: None,
+            unwired_candidates: None,
+            unwired_excluded: None,
+            unwired_incomplete: None,
             excluded: None,
             unresolved_namesakes: None,
             note: None,
             scope: None,
             recovery: None,
+            access_accounting: None,
         }
     }
 

@@ -138,11 +138,15 @@ pub(super) fn unavailable_response<T>(resolution: ResolutionAvailability) -> Res
         unreachable_files: None,
         unreachable_files_incomplete: None,
         unwired_exclusions: None,
+        unwired_candidates: None,
+        unwired_excluded: None,
+        unwired_incomplete: None,
         excluded: None,
         unresolved_namesakes: None,
         note: None,
         scope: None,
         recovery: None,
+        access_accounting: None,
     }
 }
 
@@ -174,11 +178,15 @@ pub(super) fn unbuilt_response<T>(recovery: RecoveryAction) -> Response<T> {
         unreachable_files: None,
         unreachable_files_incomplete: None,
         unwired_exclusions: None,
+        unwired_candidates: None,
+        unwired_excluded: None,
+        unwired_incomplete: None,
         excluded: None,
         unresolved_namesakes: None,
         note: None,
         scope: None,
         recovery: None,
+        access_accounting: None,
     }
 }
 
@@ -358,11 +366,15 @@ where
         unreachable_files: None,
         unreachable_files_incomplete: None,
         unwired_exclusions: None,
+        unwired_candidates: None,
+        unwired_excluded: None,
+        unwired_incomplete: None,
         excluded: None,
         unresolved_namesakes: None,
         note: None,
         scope: None,
         recovery: None,
+        access_accounting: None,
     }
 }
 
@@ -397,11 +409,15 @@ where
             unreachable_files: None,
             unreachable_files_incomplete: None,
             unwired_exclusions: None,
+            unwired_candidates: None,
+            unwired_excluded: None,
+            unwired_incomplete: None,
             excluded: None,
             unresolved_namesakes: None,
             note: None,
             scope: None,
             recovery: None,
+            access_accounting: None,
         };
     }
     Response {
@@ -426,11 +442,15 @@ where
         unreachable_files: None,
         unreachable_files_incomplete: None,
         unwired_exclusions: None,
+        unwired_candidates: None,
+        unwired_excluded: None,
+        unwired_incomplete: None,
         excluded: None,
         unresolved_namesakes: None,
         note: None,
         scope: None,
         recovery: None,
+        access_accounting: None,
     }
 }
 

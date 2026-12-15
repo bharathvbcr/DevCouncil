@@ -44,15 +44,24 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 /// and dead symbols are the relations that are still per-generation; nodes,
 /// literals, full-text rows, membership and digests are keyed by payload or by
 /// range. v33 added two more, each keyed by `generation_id` as its primary key:
-/// the persisted edge snapshot and the status summary. v35 added
-/// `generation_file_liveness` and `generation_file_liveness_summary`.
-const PRUNED_PER_GENERATION: [&str; 6] = [
+/// the persisted edge snapshot and the status summary. v36 (#295) added the four
+/// normalized architecture tables, each with `generation_id` leading its
+/// primary key. v40 added `generation_file_liveness` and
+/// `generation_file_liveness_summary`.
+const PRUNED_PER_GENERATION: [&str; 13] = [
     "generation_coverage_gaps",
     "generation_dead_symbols",
     "generation_edge_snapshots",
     "generation_status_summary",
     "generation_file_liveness",
     "generation_file_liveness_summary",
+    "generation_layers",
+    "generation_subsystems",
+    "generation_file_subsystems",
+    "generation_subsystem_edges",
+    "generation_packages",
+    "generation_package_members",
+    "generation_package_deps",
 ];
 
 /// What a generation *reads*, through the compatibility views and the
