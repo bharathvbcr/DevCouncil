@@ -22,6 +22,9 @@ impl Budget {
     /// `affected` returns one row per test file plus its blast radius; the rows
     /// are small, so the single-answer default is the right size.
     pub const AFFECTED: u32 = 2000;
+    /// `diagnostics` combines dead symbols, dead clusters, unwired candidates,
+    /// clones, and graph intelligence in one diff-scoped envelope.
+    pub const DIAGNOSTICS: u32 = 4000;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -316,6 +319,28 @@ pub struct Response<T> {
     /// them would report a complete dead-symbol list as partial.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dead_clusters_incomplete: Option<String>,
+    /// Files whose every declared symbol sits in an abandoned cycle.
+    ///
+    /// Populated by `dead_symbols` alongside `dead_clusters` when the component
+    /// pass ran. `None` when the pass did not run, refused an oversized graph,
+    /// or was dropped by a dirty stacked worktree — never `Some([])` in those
+    /// cases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable_files: Option<Vec<String>>,
+    /// Production code files with no inbound production wiring evidence.
+    ///
+    /// Populated by `dead_symbols` from the persisted `UnwiredScan`. `None`
+    /// means not measured or dropped by a dirty stacked worktree, never empty;
+    /// see [`Self::unwired_incomplete`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwired_candidates: Option<Vec<String>>,
+    /// Coverage / exclusion counts for [`Self::unwired_candidates`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwired_excluded: Option<devmap_analyze::UnwiredExcluded>,
+    /// Why [`Self::unwired_candidates`] is absent (not recorded for an older
+    /// generation, or dropped by a dirty stacked worktree).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwired_incomplete: Option<String>,
     /// The symbols a dead-code answer never examined. Set by `dead_symbols`
     /// alone, as `dead_clusters` is.
     ///
@@ -352,19 +377,16 @@ pub struct Response<T> {
     /// know, and answers unscoped without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::scope::ScopeReport>,
-    /// Access-mode accounting for symbol access queries (`access`).
-    ///
-    /// Reports total `read`, `write`, `read_write`, and `unrecorded` counts
-    /// before mode filtering and budget trimming, plus omitted-site and
-    /// cap-truncation flags. Strictly separates `unrecorded` from `read` so
-    /// legacy generations or unextracted sites never masquerade as verified
-    /// reads. `None` on non-access queries and omitted from the wire form.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub access_accounting: Option<AccessAccounting>,
     /// Structured recovery guidance for built-index misses and zero-result
     /// queries. Absent when not applicable so existing consumers are unaffected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryHint>,
+    /// Pre-filter symbol access-mode counts (`read`, `write`, `read_write`,
+    /// `unrecorded`) and truncation indicator. Present when an `access_modes`
+    /// filter or `access` query was applied; omitted when `None` so existing
+    /// callers receive byte-compatible responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_accounting: Option<crate::access::AccessAccounting>,
 }
 
 impl<T> Response<T> {
@@ -404,7 +426,7 @@ impl<T> Response<T> {
 /// Direction of a bi-directional symbol access query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AccessDirection {
+pub enum AccessQueryDirection {
     /// Outgoing accesses from a function or symbol to the state targets it reads/writes.
     Targets,
     /// Incoming readers, writers, and mutators accessing a target symbol.
@@ -413,76 +435,31 @@ pub enum AccessDirection {
     Both,
 }
 
-impl AccessDirection {
+impl AccessQueryDirection {
     /// Every direction in canonical order.
-    pub const ALL: [AccessDirection; 3] = [
-        AccessDirection::Targets,
-        AccessDirection::Accessors,
-        AccessDirection::Both,
+    pub const ALL: [AccessQueryDirection; 3] = [
+        AccessQueryDirection::Targets,
+        AccessQueryDirection::Accessors,
+        AccessQueryDirection::Both,
     ];
 
     /// Canonical wire label (`targets`, `accessors`, `both`).
     pub fn label(self) -> &'static str {
         match self {
-            AccessDirection::Targets => "targets",
-            AccessDirection::Accessors => "accessors",
-            AccessDirection::Both => "both",
+            AccessQueryDirection::Targets => "targets",
+            AccessQueryDirection::Accessors => "accessors",
+            AccessQueryDirection::Both => "both",
         }
     }
 
     /// Parse a canonical direction label (case-insensitive, trimmed).
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "targets" => Some(AccessDirection::Targets),
-            "accessors" => Some(AccessDirection::Accessors),
-            "both" => Some(AccessDirection::Both),
+            "targets" => Some(AccessQueryDirection::Targets),
+            "accessors" => Some(AccessQueryDirection::Accessors),
+            "both" => Some(AccessQueryDirection::Both),
             _ => None,
         }
-    }
-}
-
-/// Accounting for symbol access sites returned by an access query.
-///
-/// Counts `read`, `write`, `read_write`, and `unrecorded` over the full
-/// matched population *before* mode filtering and token-budget trimming, so a
-/// caller filtering for `write,read_write` still learns how many `unrecorded`
-/// sites exist for that symbol.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AccessAccounting {
-    /// Total `read` access sites matched before mode filtering and budget trimming.
-    pub read: usize,
-    /// Total `write` access sites matched before mode filtering and budget trimming.
-    pub write: usize,
-    /// Total `read_write` access sites matched before mode filtering and budget trimming.
-    pub read_write: usize,
-    /// Total `unrecorded` access sites matched before mode filtering and budget trimming.
-    /// Kept strictly distinct from `read`.
-    pub unrecorded: usize,
-    /// Sites excluded by an explicit `modes` filter.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub filtered_out: usize,
-    /// Sites omitted because they did not fit the caller's token budget.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub sites_omitted: usize,
-    /// True when an internal scan cap cut collection before all access sites
-    /// were examined.
-    pub truncated: bool,
-}
-
-impl AccessAccounting {
-    /// Record one access edge's mode into the pre-filter totals.
-    pub fn record(&mut self, mode: AccessMode) {
-        match mode {
-            AccessMode::Read => self.read += 1,
-            AccessMode::Write => self.write += 1,
-            AccessMode::ReadWrite => self.read_write += 1,
-            AccessMode::Unrecorded => self.unrecorded += 1,
-        }
-    }
-
-    /// Total access sites across all four modes before mode filtering.
-    pub fn total_sites(&self) -> usize {
-        self.read + self.write + self.read_write + self.unrecorded
     }
 }
 
@@ -491,7 +468,7 @@ impl AccessAccounting {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccessQuery {
     pub target: String,
-    pub direction: AccessDirection,
+    pub direction: AccessQueryDirection,
     /// Optional filter restricting returned items to these access modes.
     /// `None` or empty means no mode filter (all modes returned).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -510,7 +487,7 @@ pub struct AccessQuery {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccessResult {
     pub target: String,
-    pub direction: AccessDirection,
+    pub direction: AccessQueryDirection,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub targets: Option<Response<ResolvedEdge>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -589,6 +566,14 @@ pub const CONTENT_BEARING_KEYS: &[&str] = &[
     // `preview`: the on-disk declaration text being diffed against.
     "was",
 ];
+
+/// JSON keys under which a content-bearing object names its repository-relative
+/// file path.
+///
+/// Every object carrying a key from [`CONTENT_BEARING_KEYS`] carries one of
+/// these keys locally so a host read gate can attribute and judge the item
+/// without walking parent objects.
+pub const PATH_KEYS: &[&str] = &["file_path", "path", "source_file", "file"];
 
 /// Whether the string at JSON path `path` (dot-joined keys, array indices
 /// elided, e.g. `$.definitions.items.callers.items.evidence.source`) is file
@@ -689,11 +674,13 @@ pub enum PreviewChange {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewSymbol {
+    #[serde(default)]
+    pub file_path: String,
     pub symbol_name: String,
     pub qualified_name: String,
     pub kind: String,
     pub change: PreviewChange,
-    /// The indexed declaration, when there was one.
+    /// The indexed declaration, when there was one (withheld on secret paths).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub was: Option<String>,
     /// The buffer's declaration, when there is one.
@@ -787,6 +774,100 @@ pub struct CloneReport {
     /// Symbols with none: below the size floor, a kind with no comparable body,
     /// or a file no grammar parsed.
     pub unsigned_symbols: usize,
+}
+
+/// A bloat-diagnostics report (oversized symbols and god files) with explicit
+/// measurement denominators so unmeasured files never read as clean.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BloatReport {
+    pub oversized_symbols: Response<devmap_analyze::OversizedSymbol>,
+    pub god_files: Response<devmap_analyze::GodFile>,
+    pub total_symbols: usize,
+    pub measured_symbols: usize,
+    pub unmeasured_symbols: usize,
+    pub total_files: usize,
+    pub unmeasured_files: usize,
+}
+
+/// Which section of [`GraphIntelReport`] a caller asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphIntelKind {
+    GodNodes,
+    CircularImports,
+    Hotspots,
+}
+
+/// Interactive graph-intelligence report: god nodes, circular imports, and
+/// churn hotspots, each in a budgeted envelope with explicit provenance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphIntelReport {
+    pub god_nodes: Response<devmap_analyze::GodNode>,
+    pub circular_imports: Response<devmap_analyze::ImportCycle>,
+    pub hotspots: Response<devmap_analyze::Hotspot>,
+    pub hotspots_computed: bool,
+    pub hotspots_unavailable_reason: String,
+    pub hotspots_churn_truncated: bool,
+}
+
+/// Version of the unified `devmap diagnostics` JSON envelope.
+pub const DIAGNOSTICS_SCHEMA_VERSION: u32 = 1;
+
+/// Unwired-file candidates with exclusion and completeness metadata.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UnwiredReport {
+    pub paths: Vec<String>,
+    /// Total unwired candidates in the generation before any path scope filter.
+    pub total: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_coverage_loss: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_import_blind: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_not_code: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub excluded_exempt: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
+}
+
+/// Graph intelligence (`god_nodes`, `hotspots`, `circular_imports`) inside
+/// [`DiagnosticsReport`], with explicit truncation and availability flags.
+/// Distinct from [`GraphIntelReport`], the budgeted `devmap intel` answer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiagnosticsGraphIntel {
+    pub god_nodes: Vec<devmap_analyze::GodNode>,
+    pub god_nodes_total: usize,
+    pub god_nodes_truncated: bool,
+    pub circular_imports: Vec<devmap_analyze::ImportCycle>,
+    pub circular_imports_total: usize,
+    pub circular_imports_truncated: bool,
+    pub hotspots: Vec<devmap_analyze::Hotspot>,
+    pub hotspots_total: usize,
+    pub hotspots_truncated: bool,
+    pub hotspots_computed: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hotspots_unavailable_reason: String,
+    pub hotspots_churn_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
+}
+
+/// Unified, diff-scoped structural diagnostics envelope over a single index
+/// generation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsReport {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<u32>,
+    pub source_freshness: SourceFreshness,
+    pub resolution: ResolutionAvailability,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scoped_paths: Vec<String>,
+    pub dead: Response<devmap_analyze::DeadSymbolReport>,
+    pub unwired: UnwiredReport,
+    pub clones: CloneReport,
+    pub graph_intel: DiagnosticsGraphIntel,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1077,6 +1158,8 @@ pub struct Manifest {
 pub struct SubsystemEntry {
     pub name: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
     pub entry_points: Vec<String>,
 }
 
@@ -1171,6 +1254,8 @@ pub enum SkeletonPresence {
 /// One definition as a signature and a span — never the body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkeletonSymbol {
+    #[serde(default)]
+    pub file_path: String,
     pub qualified_name: String,
     pub kind: String,
     /// One-based inclusive lines in the on-disk file when it could be read;

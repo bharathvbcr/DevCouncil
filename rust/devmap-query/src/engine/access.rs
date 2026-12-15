@@ -11,7 +11,8 @@ use devmap_resolve::model::{AccessMode, ResolvedEdge};
 
 use super::budget::budget_take;
 use super::traversal::EDGE_TOKENS;
-use crate::model::{AccessAccounting, Response};
+use crate::access::AccessAccounting;
+use crate::model::Response;
 use crate::rung::Rung;
 
 /// Maximum access edges collected per direction before stopping early and
@@ -109,7 +110,7 @@ mod tests {
 
     use super::*;
     #[cfg(feature = "parse")]
-    use crate::model::{AccessDirection, AccessQuery, Budget};
+    use crate::model::{AccessQuery, AccessQueryDirection, Budget};
     #[cfg(feature = "parse")]
     use crate::{QueryEngine, StoreQueryEngine};
     use devmap_extract::model::{Confidence, EdgeKind};
@@ -147,7 +148,7 @@ mod tests {
     #[cfg(feature = "parse")]
     fn make_access_query(
         target: &str,
-        direction: AccessDirection,
+        direction: AccessQueryDirection,
         modes: Option<Vec<AccessMode>>,
     ) -> AccessQuery {
         AccessQuery {
@@ -339,8 +340,12 @@ mod tests {
         ]);
 
         let engine = QueryEngine::new(&extractions, &resolution);
-        let both = engine.accesses(make_access_query("middle", AccessDirection::Both, None));
-        assert_eq!(both.direction, AccessDirection::Both);
+        let both = engine.accesses(make_access_query(
+            "middle",
+            AccessQueryDirection::Both,
+            None,
+        ));
+        assert_eq!(both.direction, AccessQueryDirection::Both);
         let t = both.targets.as_ref().expect("targets present");
         let a = both.accessors.as_ref().expect("accessors present");
         assert_eq!(t.items.len(), 1);
@@ -350,14 +355,17 @@ mod tests {
         assert_eq!(a.items[0].source_symbol, "caller");
         assert_eq!(a.access_accounting.as_ref().unwrap().write, 1);
 
-        let only_targets =
-            engine.accesses(make_access_query("middle", AccessDirection::Targets, None));
+        let only_targets = engine.accesses(make_access_query(
+            "middle",
+            AccessQueryDirection::Targets,
+            None,
+        ));
         assert!(only_targets.targets.is_some());
         assert!(only_targets.accessors.is_none());
 
         let only_accessors = engine.accesses(make_access_query(
             "middle",
-            AccessDirection::Accessors,
+            AccessQueryDirection::Accessors,
             None,
         ));
         assert!(only_accessors.targets.is_none());
@@ -383,7 +391,11 @@ mod tests {
 
         let engine = StoreQueryEngine::new(&store);
         let result = engine
-            .accesses(make_access_query("middle", AccessDirection::Both, None))
+            .accesses(make_access_query(
+                "middle",
+                AccessQueryDirection::Both,
+                None,
+            ))
             .expect("store accesses");
 
         let targets = result.targets.as_ref().expect("targets envelope");
@@ -405,7 +417,7 @@ mod tests {
         let filtered = engine
             .accesses(make_access_query(
                 "middle",
-                AccessDirection::Both,
+                AccessQueryDirection::Both,
                 Some(vec![AccessMode::Write]),
             ))
             .expect("filtered store accesses");

@@ -48,6 +48,9 @@ pub enum LangFamily {
     Shell,
     Solidity,
     Sql,
+    Hcl,
+    Protobuf,
+    Powershell,
     /// Languages that extract **no calls**.
     ///
     /// Sharing one bucket was justified on the grounds that a language with no
@@ -105,6 +108,9 @@ impl LangFamily {
             "shell" => LangFamily::Shell,
             "solidity" => LangFamily::Solidity,
             "sql" => LangFamily::Sql,
+            "hcl" => LangFamily::Hcl,
+            "protobuf" => LangFamily::Protobuf,
+            "powershell" => LangFamily::Powershell,
             "swift" => LangFamily::Swift,
             "kotlin" => LangFamily::Kotlin,
             "ruby" => LangFamily::Ruby,
@@ -553,12 +559,10 @@ impl Resolution {
     }
 }
 
-/// How a symbol access edge interacts with its target symbol.
+/// Symbol access semantics recorded on an `EdgeKind::References` edge.
 ///
-/// Kept strictly separate from [`EdgeKind`] so adding access-mode metadata never
-/// introduces breaking edge kinds or overloads `TaintFlow`. Legacy generations
-/// or unextracted sites that carry no recorded mode MUST be represented as
-/// [`AccessMode::Unrecorded`], never coerced to [`AccessMode::Read`].
+/// `Unrecorded` is kept strictly distinct from `Read` so a site whose access
+/// mode was not classified is never silently folded into read provenance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccessMode {
@@ -569,16 +573,16 @@ pub enum AccessMode {
 }
 
 impl AccessMode {
-    /// Every access mode in canonical order.
-    pub const ALL: [AccessMode; 4] = [
+    /// Every access mode, in deterministic wire order.
+    pub const ALL: &'static [AccessMode] = &[
         AccessMode::Read,
         AccessMode::Write,
         AccessMode::ReadWrite,
         AccessMode::Unrecorded,
     ];
 
-    /// Canonical wire label (`read`, `write`, `read_write`, `unrecorded`).
-    pub fn label(self) -> &'static str {
+    /// The canonical wire label (`read`, `write`, `read_write`, `unrecorded`).
+    pub const fn label(self) -> &'static str {
         match self {
             AccessMode::Read => "read",
             AccessMode::Write => "write",
@@ -587,15 +591,19 @@ impl AccessMode {
         }
     }
 
-    /// Parse a canonical access-mode label (case-insensitive, trimmed).
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "read" => Some(AccessMode::Read),
-            "write" => Some(AccessMode::Write),
-            "read_write" => Some(AccessMode::ReadWrite),
-            "unrecorded" => Some(AccessMode::Unrecorded),
-            _ => None,
-        }
+    /// Parse a caller-supplied wire name. Unknown names return `None` so
+    /// callers refuse typos rather than defaulting.
+    pub fn parse(name: &str) -> Option<AccessMode> {
+        AccessMode::ALL
+            .iter()
+            .copied()
+            .find(|mode| mode.label() == name)
+    }
+}
+
+impl std::fmt::Display for AccessMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
     }
 }
 
@@ -626,8 +634,9 @@ pub struct ResolvedEdge {
     #[serde(default)]
     pub evidence: Option<Evidence>,
     pub details: Option<String>,
-    /// Additive symbol access mode (`read`, `write`, `read_write`, `unrecorded`).
-    /// Omitted on wire when `None` so existing consumers see unchanged output.
+    /// Optional read/write/read_write/unrecorded access metadata on
+    /// `EdgeKind::References` edges. Omitted from the wire form when `None` so
+    /// existing consumers see byte-compatible responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_mode: Option<AccessMode>,
 }
