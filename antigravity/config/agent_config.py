@@ -149,10 +149,10 @@ DEVMAP_TOOLS = [
     "devmap_workspace_search",
     "devmap_workspace_links",
     "devmap_federate_impact",
-    "devmap_architecture",
-    "devmap_semantic_conflicts",
     "devmap_workspace_clones",
     "devmap_workspace_dead",
+    "devmap_architecture",
+    "devmap_semantic_conflicts",
 ]
 
 # Waylode is the new name of GitPulse. The server lists ``waylode_<x>`` and keeps

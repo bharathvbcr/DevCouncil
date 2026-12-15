@@ -37,8 +37,15 @@ var w6ProtectedWrites = []string{
 	"wget --output-document .env http://x/y",
 	"wget -P .git/hooks http://x/pre-commit",
 	"perl -pi -e x .env",
+	"perl -e 'open my $f, \">\", \".env\"; print $f \"x\"'",
 	"ruby -pi -e x .env",
 	"ruby -i.bak -pe x .env",
+	"ruby -e 'File.write(\".env\", \"x\")'",
+	"sed -n 'w .env' README.md",
+	"sed 's|a|b|w .git/hooks/pre-commit' README.md",
+	"sed -f script.sed README.md",
+	"sed 's/a/b/e' README.md",
+	"echo .env | xargs -I{} dd of={}",
 	"git checkout -- .env",
 	"git checkout HEAD -- .env",
 	"git restore .env",
@@ -134,7 +141,7 @@ func TestUnmodelledProgramOperandsAreHardUnderEveryPosture(t *testing.T) {
 	task := &dc.Task{
 		ID:              "TASK-001",
 		PlannedFiles:    []dc.PlannedFile{{Path: "src/calc.go", AllowedChange: dc.ChangeModify}},
-		AllowedCommands: []string{"sqlite3 *", "mytool *", "go test *", "cat *"},
+		AllowedCommands: []string{"sqlite3 *", "mytool *", "go test *", "cat *", "sed *", "xargs *", "perl *", "ruby *"},
 	}
 	for name, overrides := range postures {
 		for _, tk := range []*dc.Task{nil, task} {
@@ -168,7 +175,15 @@ func TestUnmodelledProgramOperandsAreHardUnderEveryPosture(t *testing.T) {
 			}
 		}
 	}
-	for _, command := range []string{"cat README.md", "go test ./..."} {
+	for _, command := range []string{
+		"cat README.md",
+		"go test ./...",
+		"sed -n p f.txt",
+		"sed s/a/b/ f.txt",
+		"xargs grep -l x",
+		"perl --version",
+		"ruby --version",
+	} {
 		d, err := newGate(t, map[string]string{flags.HarnessPosture: flags.PostureStrict}).EvaluateCommand(command, task)
 		if err != nil {
 			t.Fatal(err)

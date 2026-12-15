@@ -64,6 +64,7 @@ const (
 	DegradedStubASTFallback         = "stub_ast_degraded"
 	DegradedBinarySecretScanSkipped = "binary_secret_scan_skipped"
 	DegradedDevMapConeIncomplete    = "devmap_cone_incomplete"
+	DegradedCoverageNotMeasured     = "coverage_not_measured"
 )
 
 // RangeDegraded is one structured degradation observed during range verification.
@@ -94,17 +95,19 @@ var ErrDirtyTrackedWorktree = errors.New("tracked working tree has uncommitted c
 // from the untrusted PR tree's `.devcouncil/config.yaml`. AllowNoRigor does not
 // exist here: PR gate fails closed when dcverify is missing or fails.
 type RangeInput struct {
-	Root         string
-	BaseSHA      string
-	HeadSHA      string
-	GateMode     string
-	State        RangeState
-	GitErr       error
-	Rigor        *dcverify.Client
-	CoveragePath string
-	DevMap       *devmap.Client
-	PlannedFiles []dc.PlannedFile
-	DevMapCone   *DevMapConeEvidence
+	Root             string
+	BaseSHA          string
+	HeadSHA          string
+	GateMode         string
+	State            RangeState
+	GitErr           error
+	Rigor            *dcverify.Client
+	CoveragePath     string
+	DevMap           *devmap.Client
+	PlannedFiles     []dc.PlannedFile
+	DevMapCone       *DevMapConeEvidence
+	EnforceCoverage  bool
+	MinCoverageRatio float64
 }
 
 // RangeResult is the deterministic outcome of verifying a commit range.
@@ -166,6 +169,28 @@ func IsSensitivePRPath(path string) bool {
 	switch base {
 	case ".gitattributes", ".gitmodules", ".devmapignore", ".devcouncilignore", "action.yml", "action.yaml":
 		return true
+	}
+	return false
+}
+
+// codeOrPthExtensions is the shared allowlist of executable/source and Python
+// `.pth` hook extensions that must fail closed when git marks a diff section
+// as binary. Kept in lockstep with Rust's BINARY_CODE_OR_PTH_EXTENSIONS in
+// rust/dc-verify/src/rigor.rs and verified against protocols/code-extensions/v1.json.
+var codeOrPthExtensions = []string{
+	".go", ".rs", ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
+	".java", ".kt", ".kts", ".scala", ".swift", ".rb", ".php", ".cs", ".c", ".cc", ".cpp", ".h",
+	".hpp", ".sh", ".bash", ".zsh", ".ps1", ".pl", ".lua", ".pth",
+}
+
+// IsCodeOrPthPath reports whether path has an executable/source or `.pth`
+// extension that must fail closed when git marks its diff as binary.
+func IsCodeOrPthPath(path string) bool {
+	lower := strings.ToLower(path)
+	for _, ext := range codeOrPthExtensions {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
 	}
 	return false
 }
@@ -308,7 +333,12 @@ func collectRangeStateWithLimit(ctx context.Context, root, baseSHA, headSHA stri
 
 	// Detect binary sections from --numstat (`-\t-\t<path>`). Any non-deleted,
 	// non-gitlink path whose blob at headSHA contains no NUL byte in its first
-	// binaryProbeBytes was suppressed by `.gitattributes` (`-diff`/`binary`).
+	// binaryProbeBytes was suppressed by `.gitattributes` (`-diff`/`binary`)
+	// and is re-diffed with `--text`. Any NUL-containing blob stays in
+	// BinaryPaths (for dcverify post-image scanning rather than `--text`
+	// re-diffing), and if its path has a code or `.pth` extension it is ALSO
+	// recorded in BinarySuppressed so range verification fails closed.
+	var textSuppressed []string
 	numstatOut, err := runGit(ctx, git, gitListingLimit, "diff", "--numstat", "-z", "--no-renames", baseSHA, headSHA)
 	if err != nil {
 		return RangeState{}, err
@@ -337,10 +367,15 @@ func collectRangeStateWithLimit(ctx context.Context, root, baseSHA, headSHA stri
 		}
 		if isBin {
 			state.BinaryPaths = append(state.BinaryPaths, p)
+			if IsCodeOrPthPath(p) {
+				state.BinarySuppressed = append(state.BinarySuppressed, p)
+			}
 		} else {
+			textSuppressed = append(textSuppressed, p)
 			state.BinarySuppressed = append(state.BinarySuppressed, p)
 		}
 	}
+	sort.Strings(textSuppressed)
 	sort.Strings(state.BinarySuppressed)
 	sort.Strings(state.BinaryPaths)
 
@@ -348,10 +383,13 @@ func collectRangeStateWithLimit(ctx context.Context, root, baseSHA, headSHA stri
 	// the primary pass and re-diff them with `--text` so each path appears at
 	// most once in the combined diff (dcverify rejects duplicate path sections)
 	// while still scanning lines hidden behind `.gitattributes -diff`.
+	// NUL-containing blobs (including binary-marked code/`.pth` paths) stay in
+	// the primary pass as binary markers so dcverify scans their post-images
+	// without injecting raw NUL bytes into unified diff parsing.
 	primaryArgs := []string{"-c", "core.quotePath=false", "diff", "--no-renames", baseSHA, headSHA}
-	if len(state.BinarySuppressed) > 0 {
+	if len(textSuppressed) > 0 {
 		primaryArgs = append(primaryArgs, "--", ".")
-		for _, p := range state.BinarySuppressed {
+		for _, p := range textSuppressed {
 			primaryArgs = append(primaryArgs, ":(top,exclude,literal)"+p)
 		}
 	}
@@ -369,7 +407,7 @@ func collectRangeStateWithLimit(ctx context.Context, root, baseSHA, headSHA stri
 	var combined strings.Builder
 	combined.Write(diffBytes)
 
-	if len(state.BinarySuppressed) > 0 {
+	if len(textSuppressed) > 0 {
 		remaining := diffLimit - combined.Len()
 		if remaining <= 0 {
 			if err := collectBudgetedRangeDiff(ctx, git, baseSHA, headSHA, &state, diffLimit); err != nil {
@@ -377,7 +415,7 @@ func collectRangeStateWithLimit(ctx context.Context, root, baseSHA, headSHA stri
 			}
 			return state, nil
 		}
-		textArgs := append([]string{"-c", "core.quotePath=false", "diff", "--text", "--no-renames", baseSHA, headSHA}, literalSpec(state.BinarySuppressed, false)...)
+		textArgs := append([]string{"-c", "core.quotePath=false", "diff", "--text", "--no-renames", baseSHA, headSHA}, literalSpec(textSuppressed, false)...)
 		textBytes, err := runGit(ctx, git, remaining, textArgs...)
 		if errors.Is(err, ErrGitOutputTruncated) {
 			if err := collectBudgetedRangeDiff(ctx, git, baseSHA, headSHA, &state, diffLimit); err != nil {
@@ -424,16 +462,22 @@ func collectBudgetedRangeDiff(ctx context.Context, git *proc.GitSession, baseSHA
 	for _, p := range state.BinarySuppressed {
 		binarySuppressedSet[p] = struct{}{}
 	}
+	binaryPathsSet := make(map[string]struct{}, len(state.BinaryPaths))
+	for _, p := range state.BinaryPaths {
+		binaryPathsSet[p] = struct{}{}
+	}
 
 	assigned := make(map[string]struct{}, len(state.Changed))
-	var tier0Normal, tier0Text, tier1Text, tier2Source, tier3Generated []string
+	var tier0Normal, tier0Text, tier1Normal, tier1Text, tier2Source, tier3Generated []string
 
 	for _, p := range copySorted(state.SensitiveFiles) {
 		if _, dup := assigned[p]; dup {
 			continue
 		}
 		assigned[p] = struct{}{}
-		if _, isBinSup := binarySuppressedSet[p]; isBinSup {
+		_, isBinSup := binarySuppressedSet[p]
+		_, isBin := binaryPathsSet[p]
+		if isBinSup && !isBin {
 			tier0Text = append(tier0Text, p)
 		} else {
 			tier0Normal = append(tier0Normal, p)
@@ -445,7 +489,11 @@ func collectBudgetedRangeDiff(ctx context.Context, git *proc.GitSession, baseSHA
 			continue
 		}
 		assigned[p] = struct{}{}
-		tier1Text = append(tier1Text, p)
+		if _, isBin := binaryPathsSet[p]; isBin {
+			tier1Normal = append(tier1Normal, p)
+		} else {
+			tier1Text = append(tier1Text, p)
+		}
 	}
 
 	for _, p := range copySorted(state.Changed) {
@@ -470,6 +518,7 @@ func collectBudgetedRangeDiff(ctx context.Context, git *proc.GitSession, baseSHA
 	tiers := []tierSpec{
 		{paths: tier0Normal, text: false},
 		{paths: tier0Text, text: true},
+		{paths: tier1Normal, text: false},
 		{paths: tier1Text, text: true},
 		{paths: tier2Source, text: false},
 		{paths: tier3Generated, text: false},
@@ -719,12 +768,30 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 		})
 	}
 	meta.DegradedReasons = append(meta.DegradedReasons, gitlinkReasons(in.State.MovedGitlinks)...)
+	suppressedSeen := make(map[string]struct{}, len(in.State.BinarySuppressed))
+	var suppressedPaths []string
 	for _, p := range in.State.BinarySuppressed {
+		if _, dup := suppressedSeen[p]; !dup {
+			suppressedSeen[p] = struct{}{}
+			suppressedPaths = append(suppressedPaths, p)
+		}
+	}
+	for _, p := range in.State.BinaryPaths {
+		if IsCodeOrPthPath(p) {
+			if _, dup := suppressedSeen[p]; !dup {
+				suppressedSeen[p] = struct{}{}
+				suppressedPaths = append(suppressedPaths, p)
+			}
+		}
+	}
+	sort.Strings(suppressedPaths)
+	res.BinarySuppressed = copySorted(suppressedPaths)
+	for _, p := range suppressedPaths {
 		res.Degraded = append(res.Degraded, RangeDegraded{
 			Code: DegradedBinaryDiffSuppressed,
 			Path: p,
 		})
-		meta.DegradedReasons = append(meta.DegradedReasons, "diff suppressed as binary on text path: "+toolStatePath(p))
+		meta.DegradedReasons = append(meta.DegradedReasons, "diff suppressed as binary on text or code path: "+toolStatePath(p))
 	}
 	for _, p := range in.State.SensitiveFiles {
 		res.Degraded = append(res.Degraded, RangeDegraded{
@@ -750,12 +817,13 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			Blocking:       true,
 		})
 	} else if !in.State.DiffTooLarge || strings.TrimSpace(in.State.Diff) != "" {
-		// Pass BinaryPaths as planned so dcverify reads and secret-scans the
+		// Pass BinaryPaths as planned so dcverify reads and scans the
 		// post-image bytes of binary sections from the clean working tree
 		// (same pattern as addToolStateSecretScan's ToolStateBinaryPaths).
-		// Cap at maxToolStateBinaryPaths and degrade any overflow so no binary
-		// path is silently skipped.
-		binaryPlanned := copySorted(in.State.BinaryPaths)
+		// Prioritize binary-marked code and `.pth` paths ahead of non-code
+		// binaries before capping at maxToolStateBinaryPaths, and degrade any
+		// overflow so no binary path is silently skipped.
+		binaryPlanned := prioritizeBinaryPaths(in.State.BinaryPaths)
 		if in.State.DiffTooLarge && len(in.State.UnscannedPaths) > 0 {
 			unscannedSet := make(map[string]struct{}, len(in.State.UnscannedPaths))
 			for _, p := range in.State.UnscannedPaths {
@@ -783,16 +851,26 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 		if devMapCone == nil && in.DevMap != nil {
 			devMapCone = CollectDevMapCone(ctx, in.DevMap, in.Root, in.State.Changed, in.PlannedFiles, in.BaseSHA)
 		}
+		var verifyCfg VerificationConfig
+		if in.EnforceCoverage {
+			verifyCfg.DiffCoverage = DiffCoverageConfig{
+				Enforce:    true,
+				Measure:    true,
+				MeasureSet: true,
+				MinRatio:   in.MinCoverageRatio,
+			}
+		}
 		inner := Input{
-			Root:         in.Root,
-			GateMode:     mode,
-			ChangedFiles: in.State.Changed,
-			AddedFiles:   in.State.Added,
-			DiffContent:  in.State.Diff,
-			DiffEmpty:    in.State.Empty,
-			Rigor:        in.Rigor,
-			CoveragePath: in.CoveragePath,
-			DevMapCone:   devMapCone,
+			Root:               in.Root,
+			GateMode:           mode,
+			ChangedFiles:       in.State.Changed,
+			AddedFiles:         in.State.Added,
+			DiffContent:        in.State.Diff,
+			DiffEmpty:          in.State.Empty,
+			Rigor:              in.Rigor,
+			CoveragePath:       in.CoveragePath,
+			DevMapCone:         devMapCone,
+			VerificationConfig: verifyCfg,
 		}
 		if inner.DevMapCone != nil {
 			cone := VerifyDevMapCone(taskID, *inner.DevMapCone)
@@ -812,6 +890,7 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 		res.CoverageSkippedReason = rigor.coverageSkippedReason
 		meta.RigorApplied = rigor.applied
 		meta.RigorSkippedReason = rigor.skippedReason
+		meta.CoverageEnforced = in.EnforceCoverage
 		meta.CoverageMeasured = rigor.coverageMeasured
 		meta.CoverageSkippedReason = rigor.coverageSkippedReason
 		meta.DegradedReasons = append(meta.DegradedReasons, rigor.degradedReasons...)
@@ -820,6 +899,8 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			switch {
 			case strings.HasPrefix(reason, "secret scan did not read "):
 				res.Degraded = append(res.Degraded, RangeDegraded{Code: DegradedBinarySecretScanSkipped})
+			case strings.HasPrefix(reason, "diff coverage enforcement "):
+				res.Degraded = append(res.Degraded, RangeDegraded{Code: DegradedCoverageNotMeasured})
 			default:
 				res.Degraded = append(res.Degraded, RangeDegraded{Code: DegradedStubASTFallback})
 			}
@@ -923,6 +1004,21 @@ func copySorted(in []string) []string {
 	}
 	out := append([]string(nil), in...)
 	sort.Strings(out)
+	return out
+}
+
+func prioritizeBinaryPaths(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := append([]string(nil), in...)
+	sort.Slice(out, func(i, j int) bool {
+		ci, cj := IsCodeOrPthPath(out[i]), IsCodeOrPthPath(out[j])
+		if ci != cj {
+			return ci
+		}
+		return out[i] < out[j]
+	})
 	return out
 }
 

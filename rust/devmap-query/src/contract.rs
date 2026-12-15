@@ -65,6 +65,10 @@ pub const CANONICAL_DEAD_SYMBOL_ENVELOPE_FIELDS: &[&str] = &[
     "dead_clusters_truncated",
     "dead_clusters_incomplete",
     "excluded",
+    "unreachable_files",
+    "unwired_candidates",
+    "unwired_excluded",
+    "unwired_incomplete",
 ];
 
 /// Canonical preview delta fields returned by `devmap preview` and proxied by

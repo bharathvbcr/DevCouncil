@@ -193,6 +193,8 @@ mod unwired_excludes_prose_on_its_own_grounds;
 mod unwired_is_not_import_blind;
 #[cfg(feature = "parse")]
 mod unwired_never_names_a_non_code_file;
+#[cfg(feature = "parse")]
+mod v35_explore_summary_snapshot;
 mod viz_projection;
 #[cfg(feature = "parse")]
 mod workspace_index_cache;

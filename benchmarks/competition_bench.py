@@ -14,16 +14,21 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import re
 import selectors
+import shutil
 import signal
 import statistics
 import subprocess
+import tempfile
 import threading
 import time
+from typing import Callable
 
 from map_bench import BenchError, binary_identity, run
 import ground_truth
+import scip_oracle
 
 MAX_RESPONSE = 16 * 1024 * 1024
 MAX_SESSION_OUTPUT = 64 * 1024 * 1024
@@ -68,19 +73,64 @@ def stop(process: subprocess.Popen) -> None:
         pass
 
 
+def parse_perf_instructions(text: str) -> int | None:
+    """Parse retired user-space instruction count from `perf stat -x,` output."""
+    for line in text.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 3:
+            continue
+        event = parts[2].lower()
+        if "instructions" not in event:
+            continue
+        raw = parts[0].replace("_", "").replace(" ", "")
+        if not raw or raw.startswith("<"):
+            return None
+        try:
+            return int(float(raw))
+        except ValueError:
+            return None
+    return None
+
+
+def default_max_load() -> float:
+    return max(2.0, float(os.cpu_count() or 2) * 0.5)
+
+
+def check_host_load(
+    max_load: float,
+    load_fn: Callable[[], tuple[float, float, float]] = os.getloadavg,
+) -> tuple[bool, float]:
+    """Check 1-minute host load average against the hard load gate."""
+    if max_load <= 0:
+        raise BenchError(f"max_load must be positive, got {max_load}")
+    load1 = float(load_fn()[0])
+    return (load1 <= max_load, load1)
+
+
 class Recorder:
     def __init__(self, out: Path):
         self.out = out
         self.records: list[dict] = []
 
     def command(self, label: str, argv: list[str], cwd: Path, env: dict,
-                timeout: float = 180) -> dict:
+                timeout: float = 180, collect_instructions: bool = False) -> dict:
         stem = f"{len(self.records):05}-{label}"
+        perf_file: Path | None = None
+        run_argv = argv
+        instructions_status: str | None = None
+        if collect_instructions:
+            perf_bin = shutil.which("perf")
+            if perf_bin:
+                perf_file = self.out / f"{stem}.perf"
+                run_argv = [perf_bin, "stat", "-e", "instructions:u", "-x,",
+                            "-o", str(perf_file), "--", *argv]
+            else:
+                instructions_status = "unavailable"
         begin = time.perf_counter()
         with (self.out / f"{stem}.stdout").open("wb") as stdout, (
             self.out / f"{stem}.stderr"
         ).open("wb") as stderr:
-            process = subprocess.Popen(argv, cwd=cwd, env=env, stdout=stdout,
+            process = subprocess.Popen(run_argv, cwd=cwd, env=env, stdout=stdout,
                                        stderr=stderr, start_new_session=True)
             finished = threading.Event()
             finished_at: float | None = None
@@ -120,6 +170,14 @@ class Recorder:
                   "output_bytes": output_sizes,
                   "ok": process.returncode == 0 and not timed_out and not output_limited,
                   "stdout": f"{stem}.stdout", "stderr": f"{stem}.stderr"}
+        if collect_instructions:
+            retired = None
+            if perf_file is not None and perf_file.is_file():
+                retired = parse_perf_instructions(perf_file.read_text(errors="replace"))
+            record["instructions_retired"] = retired
+            record["instructions_status"] = (
+                "measured" if retired is not None else (instructions_status or "unavailable")
+            )
         self.record(record)
         return record
 
@@ -353,15 +411,29 @@ class Adapter:
                 "--name-pattern", "^" + re.escape(query) + "$", "--format", "json", "--limit", "100"]
 
     def callers(self, symbol: str) -> list[str] | None:
-        """Direct callers of `symbol`, or None where this harness has not
-        verified a callers interface for the tool."""
+        """Direct callers of `symbol` over CLI."""
         if self.tool == "devmap":
             return [self.binary, "--db", str(self.db), "--json", "impact", symbol,
                     "--depth", "1", "--budget", "100000"]
         if self.tool == "codegraph":
             return [self.binary, "callers", symbol, "--path", str(self.root),
                     "--limit", str(CALLERS_LIMIT), "--json"]
+        if self.tool == "cbm":
+            return [self.binary, "cli", "trace_call_path", "--project", self.project,
+                    "--function-name", symbol, "--direction", "inbound",
+                    "--depth", "1", "--format", "json"]
         return None
+
+    def callers_call(self, symbol: str) -> tuple[str, dict]:
+        """Direct callers of `symbol` over persistent MCP."""
+        if self.tool == "devmap":
+            return "devmap_impact", {"symbol": symbol, "repo_path": str(self.root),
+                                     "depth": 1, "budget": 100000}
+        if self.tool == "codegraph":
+            return "codegraph_callers", {"symbol": symbol, "projectPath": str(self.root),
+                                         "limit": CALLERS_LIMIT}
+        return "trace_call_path", {"project": self.project, "function_name": symbol,
+                                   "direction": "inbound", "depth": 1}
 
     def server(self) -> list[str]:
         if self.tool == "devmap":
@@ -410,7 +482,149 @@ def callers_projection(tool: str, symbol: str, value: object) -> tuple[set[tuple
         rows = {(row["filePath"], row["name"]) for row in value["callers"] if row["kind"] in callable_kinds}
         other = sum(row["kind"] not in callable_kinds for row in value["callers"])
         return rows, len(value["callers"]) >= CALLERS_LIMIT, {"non_function_rows": other}
+    if tool == "cbm" and isinstance(value, dict):
+        if isinstance(value.get("callers"), list):
+            rows = set()
+            for row in value["callers"]:
+                if not isinstance(row, dict):
+                    raise BenchError("malformed CBM caller row")
+                file_path = row.get("file") if "file" in row else row.get("file_path")
+                name = row.get("name") if "name" in row else row.get("symbol")
+                if not isinstance(file_path, str) or not isinstance(name, str):
+                    raise BenchError("CBM caller row missing file or name")
+                rows.add((file_path, name.rsplit("::", 1)[-1].rsplit(".", 1)[-1]))
+            return rows, bool(value.get("has_more") or len(value["callers"]) >= CALLERS_LIMIT), {}
+        if "groups" in value and "cols" in value:
+            columns = value["cols"]
+            if not isinstance(columns, list) or "name" not in columns:
+                raise BenchError("CBM callers projection lacks name column")
+            col = columns.index("name")
+            rows = {(group["file"], row[col].rsplit("::", 1)[-1].rsplit(".", 1)[-1])
+                    for group in value["groups"] for row in group["rows"]}
+            return rows, bool(value.get("has_more")), {}
     raise BenchError(f"unrecognized {tool} callers response; native output retained")
+
+
+def _normalize_pair(file_path: str, symbol: str) -> tuple[str, str]:
+    return (scip_oracle.normalize_path(file_path), symbol.rsplit("::", 1)[-1].rsplit(".", 1)[-1])
+
+
+def f1_score(precision: float | None, recall: float | None) -> float | None:
+    if precision is None or recall is None:
+        return None
+    if precision + recall == 0:
+        return 0.0
+    return 2.0 * precision * recall / (precision + recall)
+
+
+def load_scip_manifest(path: Path) -> dict:
+    """Load and strictly validate a SCIP caller-truth manifest."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BenchError(f"failed to load SCIP manifest {path}: {exc}") from exc
+    if not isinstance(data, dict) or data.get("schema") != scip_oracle.SCHEMA_VERSION:
+        raise BenchError(f"unsupported SCIP manifest schema in {path}: {data.get('schema') if isinstance(data, dict) else type(data).__name__}")
+    edges = data.get("edges")
+    if not isinstance(edges, list):
+        raise BenchError(f"SCIP manifest {path} missing 'edges' list")
+    for edge in edges:
+        if not isinstance(edge, dict):
+            raise BenchError("malformed edge entry in SCIP manifest")
+        if edge.get("stratum") not in scip_oracle.STRATA:
+            raise BenchError(f"invalid edge stratum in SCIP manifest: {edge.get('stratum')!r}")
+        for endpoint in ("caller", "callee"):
+            ep = edge.get(endpoint)
+            if not isinstance(ep, dict) or not isinstance(ep.get("file"), str) or not isinstance(ep.get("symbol"), str):
+                raise BenchError(f"malformed {endpoint} in SCIP manifest edge")
+    return data
+
+
+def score_stratified_callers(manifest_data: dict, observations: dict[str, dict]) -> dict:
+    """Score normalized tool caller observations against a SCIP manifest.
+
+    Returns overall and per-stratum (`direct`, `namesake`, `interface`)
+    precision, recall, F1, capped answers, and unverified-cell counts.
+    """
+    expected_by_symbol: dict[str, set[tuple[str, str]]] = {}
+    expected_by_stratum: dict[str, dict[str, set[tuple[str, str]]]] = {s: {} for s in scip_oracle.STRATA}
+    for edge in manifest_data["edges"]:
+        callee_sym = edge["callee"]["symbol"]
+        caller_pair = _normalize_pair(edge["caller"]["file"], edge["caller"]["symbol"])
+        stratum = edge["stratum"]
+        expected_by_symbol.setdefault(callee_sym, set()).add(caller_pair)
+        expected_by_stratum[stratum].setdefault(callee_sym, set()).add(caller_pair)
+
+    overall = {"expected": 0, "returned": 0, "true_positives": 0,
+               "unverified_cells": 0, "capped_answers": 0}
+    per_symbol: list[dict] = []
+
+    for symbol, expected in sorted(expected_by_symbol.items()):
+        obs = observations.get(symbol)
+        if not obs or obs.get("status") != "measured":
+            overall["unverified_cells"] += 1
+            per_symbol.append({
+                "symbol": symbol,
+                "status": "unverified",
+                "expected": len(expected),
+                "error": (obs or {}).get("error", "missing observation"),
+            })
+            continue
+        returned = {_normalize_pair(f, s) for f, s in obs["returned"]}
+        scored = ground_truth.score(expected, returned)
+        incomplete = bool(obs.get("incomplete"))
+        overall["expected"] += scored["expected"]
+        overall["returned"] += scored["returned"]
+        overall["true_positives"] += scored["true_positives"]
+        overall["capped_answers"] += int(incomplete)
+        per_symbol.append({
+            "symbol": symbol,
+            "status": "measured",
+            "incomplete": incomplete,
+            "f1": f1_score(scored["precision"], scored["recall"]),
+            **scored,
+        })
+
+    by_stratum: dict[str, dict] = {}
+    for stratum in scip_oracle.STRATA:
+        s_expected = s_returned = s_tp = s_unverified = s_capped = 0
+        for symbol, expected in sorted(expected_by_stratum[stratum].items()):
+            obs = observations.get(symbol)
+            if not obs or obs.get("status") != "measured":
+                s_unverified += 1
+                continue
+            returned = {_normalize_pair(f, s) for f, s in obs["returned"]}
+            hits = expected & returned
+            s_expected += len(expected)
+            s_returned += len(returned)
+            s_tp += len(hits)
+            s_capped += int(bool(obs.get("incomplete")))
+        s_prec = s_tp / s_returned if s_returned else None
+        s_rec = s_tp / s_expected if s_expected else None
+        by_stratum[stratum] = {
+            "symbols": len(expected_by_stratum[stratum]),
+            "expected": s_expected,
+            "returned": s_returned,
+            "true_positives": s_tp,
+            "precision": s_prec,
+            "recall": s_rec,
+            "f1": f1_score(s_prec, s_rec),
+            "unverified_cells": s_unverified,
+            "capped_answers": s_capped,
+        }
+
+    prec = overall["true_positives"] / overall["returned"] if overall["returned"] else None
+    rec = overall["true_positives"] / overall["expected"] if overall["expected"] else None
+    return {
+        "status": "measured" if overall["unverified_cells"] == 0 else "partially_unverified",
+        "symbols": len(expected_by_symbol),
+        **overall,
+        "precision": prec,
+        "recall": rec,
+        "f1": f1_score(prec, rec),
+        "by_stratum": by_stratum,
+        "per_symbol": per_symbol,
+    }
 
 
 def caller_check(recorder: Recorder, adapter: Adapter, arm: str, env: dict, truth: dict) -> dict:
@@ -474,28 +688,200 @@ def run_rounds(orders: list[list[str]], step) -> list[list[str]]:
     return executed
 
 
-def summarize_latency(samples: list[dict]) -> dict:
-    """Per arm and scenario: n, min, median, max over verified samples only,
-    the failures beside them, and the same split by position in the round."""
+def _quantile(sorted_values: list[float], q: float) -> float:
+    if not sorted_values:
+        raise ValueError("cannot compute quantile of empty sequence")
+    if len(sorted_values) == 1:
+        return sorted_values[0]
+    pos = q * (len(sorted_values) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(sorted_values) - 1)
+    frac = pos - lo
+    return sorted_values[lo] * (1.0 - frac) + sorted_values[hi] * frac
+
+
+def bootstrap_median_ci(
+    values: list[float],
+    *,
+    resamples: int = 2000,
+    ci_level: float = 0.95,
+    seed: int = 20261007,
+) -> list[float] | None:
+    """Deterministic percentile bootstrap confidence interval for the median."""
+    if not values:
+        return None
+    if len(values) == 1:
+        return [values[0], values[0]]
+    rng = random.Random(seed)
+    n = len(values)
+    medians = sorted(
+        statistics.median(rng.choices(values, k=n))
+        for _ in range(resamples)
+    )
+    alpha = (1.0 - ci_level) / 2.0
+    return [_quantile(medians, alpha), _quantile(medians, 1.0 - alpha)]
+
+
+def compute_noise_floor(
+    aa_samples: list[dict] | tuple[list[float], list[float]],
+    *,
+    resamples: int = 2000,
+    ci_level: float = 0.95,
+    seed: int = 20261007,
+) -> dict:
+    """Compute minimum detectable effect (noise floor) from A/A calibration repeats."""
+    if isinstance(aa_samples, tuple):
+        group_a, group_b = list(aa_samples[0]), list(aa_samples[1])
+    else:
+        verified = [s for s in aa_samples if s.get("verified")]
+        tagged_a = [s["wall_ms"] for s in verified if s.get("aa_group") == "a1"]
+        tagged_b = [s["wall_ms"] for s in verified if s.get("aa_group") == "a2"]
+        if tagged_a or tagged_b:
+            group_a, group_b = tagged_a, tagged_b
+        else:
+            group_a = [s["wall_ms"] for idx, s in enumerate(verified) if idx % 2 == 0]
+            group_b = [s["wall_ms"] for idx, s in enumerate(verified) if idx % 2 == 1]
+
+    if not group_a or not group_b:
+        return {
+            "status": "uncalibrated",
+            "aa_n": [len(group_a), len(group_b)],
+            "mde_ms": None,
+            "mde_pct": None,
+            "ci95_diff_ms": None,
+            "ci_level": ci_level,
+            "resamples": resamples,
+        }
+
+    rng = random.Random(seed)
+    na, nb = len(group_a), len(group_b)
+    diffs = sorted(
+        statistics.median(rng.choices(group_b, k=nb)) - statistics.median(rng.choices(group_a, k=na))
+        for _ in range(resamples)
+    )
+    abs_diffs = sorted(abs(d) for d in diffs)
+    alpha = (1.0 - ci_level) / 2.0
+    mde_ms = _quantile(abs_diffs, ci_level)
+    base_med = statistics.median(group_a)
+    mde_pct = (mde_ms / base_med * 100.0) if base_med > 0 else None
+    return {
+        "status": "calibrated",
+        "aa_n": [na, nb],
+        "mde_ms": mde_ms,
+        "mde_pct": mde_pct,
+        "ci95_diff_ms": [_quantile(diffs, alpha), _quantile(diffs, 1.0 - alpha)],
+        "ci_level": ci_level,
+        "resamples": resamples,
+    }
+
+
+def classify_latency_difference(
+    baseline_values: list[float],
+    candidate_values: list[float],
+    noise_floor: dict | None,
+    *,
+    load_gate_passed: bool = True,
+    resamples: int = 2000,
+    ci_level: float = 0.95,
+    seed: int = 20261007,
+) -> dict:
+    """Classify candidate vs baseline latency difference against CI and noise floor."""
+    if not load_gate_passed:
+        return {"verdict": "unverified", "reason": "load_gate_failed",
+                "delta_ms": None, "delta_pct": None, "ci95_delta_ms": None}
+    if not baseline_values or not candidate_values:
+        return {"verdict": "unverified", "reason": "insufficient_samples",
+                "delta_ms": None, "delta_pct": None, "ci95_delta_ms": None}
+
+    base_med = statistics.median(baseline_values)
+    cand_med = statistics.median(candidate_values)
+    delta_ms = cand_med - base_med
+    delta_pct = (delta_ms / base_med * 100.0) if base_med > 0 else None
+
+    rng = random.Random(seed)
+    nb, nc = len(baseline_values), len(candidate_values)
+    diffs = sorted(
+        statistics.median(rng.choices(candidate_values, k=nc)) - statistics.median(rng.choices(baseline_values, k=nb))
+        for _ in range(resamples)
+    )
+    alpha = (1.0 - ci_level) / 2.0
+    ci_low, ci_high = _quantile(diffs, alpha), _quantile(diffs, 1.0 - alpha)
+
+    mde_ms = (noise_floor or {}).get("mde_ms")
+    if ci_low <= 0.0 <= ci_high:
+        verdict, reason = "indistinguishable", "ci_crosses_zero"
+    elif mde_ms is not None and abs(delta_ms) <= mde_ms:
+        verdict, reason = "indistinguishable", "within_noise_floor"
+    elif delta_ms < 0.0:
+        verdict, reason = "faster", "exceeds_noise_floor_and_ci"
+    else:
+        verdict, reason = "slower", "exceeds_noise_floor_and_ci"
+
+    return {
+        "verdict": verdict,
+        "reason": reason,
+        "baseline_median_ms": base_med,
+        "candidate_median_ms": cand_med,
+        "delta_ms": delta_ms,
+        "delta_pct": delta_pct,
+        "ci95_delta_ms": [ci_low, ci_high],
+        "noise_floor_mde_ms": mde_ms,
+    }
+
+
+def summarize_latency(
+    samples: list[dict],
+    *,
+    bootstrap_resamples: int = 2000,
+    ci_level: float = 0.95,
+    seed: int = 20261007,
+) -> dict:
+    """Per arm and scenario: n, min, median, max, bootstrapped 95% CI over verified
+    samples only, the failures beside them, and the same split by position."""
     summary: dict[str, dict] = {}
     for sample in samples:
         cell = summary.setdefault(f"{sample['arm']}/{sample['scenario']}",
-                                  {"verified_ms": [], "failed": 0, "by_position": {}})
+                                  {"verified_ms": [], "failed": 0, "by_position": {},
+                                   "instructions": []})
         if not sample["verified"]:
             cell["failed"] += 1
             continue
         cell["verified_ms"].append(sample["wall_ms"])
         cell["by_position"].setdefault(str(sample["position"]), []).append(sample["wall_ms"])
+        if sample.get("instructions_retired") is not None:
+            cell["instructions"].append(float(sample["instructions_retired"]))
 
     def stats(values: list[float]) -> dict:
         if not values:
-            return {"n": 0, "min_ms": None, "median_ms": None, "max_ms": None}
-        return {"n": len(values), "min_ms": min(values), "median_ms": statistics.median(values),
-                "max_ms": max(values)}
+            return {"n": 0, "min_ms": None, "median_ms": None, "max_ms": None, "ci95_ms": None}
+        return {
+            "n": len(values),
+            "min_ms": min(values),
+            "median_ms": statistics.median(values),
+            "max_ms": max(values),
+            "ci95_ms": bootstrap_median_ci(values, resamples=bootstrap_resamples,
+                                           ci_level=ci_level, seed=seed),
+        }
 
-    return {key: {**stats(cell["verified_ms"]), "failed": cell["failed"],
-                  "by_position": {position: stats(values) for position, values in sorted(cell["by_position"].items())}}
-            for key, cell in sorted(summary.items())}
+    result = {}
+    for key, cell in sorted(summary.items()):
+        entry = {
+            **stats(cell["verified_ms"]),
+            "failed": cell["failed"],
+            "by_position": {position: stats(values) for position, values in sorted(cell["by_position"].items())},
+        }
+        if cell["instructions"]:
+            instr = cell["instructions"]
+            entry["instructions_retired"] = {
+                "n": len(instr),
+                "min": min(instr),
+                "median": statistics.median(instr),
+                "max": max(instr),
+                "ci95": bootstrap_median_ci(instr, resamples=bootstrap_resamples,
+                                            ci_level=ci_level, seed=seed),
+            }
+        result[key] = entry
+    return result
 
 
 def bench_env(state: Path) -> dict:
@@ -635,22 +1021,425 @@ def edit_latency(args: argparse.Namespace, config: dict, out: Path, recorder: Re
     return 0
 
 
-def main() -> int:
+def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: Recorder) -> int:
+    """SCIP-verified caller accuracy across DevMap, CodeGraph, and CBM over CLI and MCP."""
+    configured_tools = [tool for tool in TOOLS if config.get(tool)]
+    skipped_tools = [tool for tool in TOOLS if not config.get(tool)]
+    if not configured_tools:
+        raise BenchError("accuracy mode requires at least one configured tool (devmap, codegraph, cbm)")
+    identities = {tool: binary_identity(config[tool]) for tool in configured_tools}
+    save(out / "binaries.json", identities)
+
+    default_manifest_path = args.manifest or (Path(config["scip_manifest"]) if config.get("scip_manifest") else None)
+    report: dict = {
+        "mode": "accuracy",
+        "tools": configured_tools,
+        "skipped_tools": skipped_tools,
+        "repositories": [],
+    }
+    summary_rows: dict[str, dict] = {}
+
+    for repo in config["repositories"]:
+        name = repo["name"]
+        if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
+            raise BenchError("repository name must be a safe directory component")
+        repo_manifest_path = Path(repo["scip_manifest"]) if repo.get("scip_manifest") else default_manifest_path
+        if repo_manifest_path is None:
+            raise BenchError(f"accuracy mode requires --manifest or scip_manifest for repository {name}")
+        scip_manifest = load_scip_manifest(repo_manifest_path)
+        callee_symbols = sorted({edge["callee"]["symbol"] for edge in scip_manifest["edges"]})
+
+        repo_entry: dict = {
+            "name": name,
+            "manifest": str(repo_manifest_path),
+            "manifest_counts": scip_manifest.get("counts") or {},
+            "results": {},
+        }
+        corpus_baseline: list[dict] | None = None
+
+        for tool in configured_tools:
+            prefix = f"{name}-{tool}"
+            state = out / prefix
+            state.mkdir()
+            root = state / "repo"
+            clone_revision(out, repo, root, state)
+            baseline = manifest(root)
+            if corpus_baseline is not None and baseline != corpus_baseline:
+                raise BenchError(f"corpus bytes differ across tool clones: {name}")
+            corpus_baseline = baseline
+            save(state / "source-manifest.json", baseline)
+            env = bench_env(state)
+            adapter = Adapter(tool, config[tool], root, state, prefix)
+
+            with source_guard(root, baseline, state):
+                if tool == "devmap":
+                    paths = recorder.command(prefix + "-paths", [adapter.binary, "--json", "paths", str(root)], root, env)
+                    locations = recorder.read(paths)
+                    if locations["root"] != str(root):
+                        raise BenchError("DevMap resolved a different repository")
+                    adapter.db = Path(locations["db_path"])
+                cold = recorder.command(prefix + "-cold", adapter.build(True), root, env)
+                if not cold["ok"]:
+                    unverified = {sym: {"status": "unverified", "error": "cold index failed"} for sym in callee_symbols}
+                    cli_score = score_stratified_callers(scip_manifest, unverified)
+                    mcp_score = score_stratified_callers(scip_manifest, unverified)
+                    repo_entry["results"][tool] = {"cli": cli_score, "mcp": mcp_score}
+                    summary_rows[f"{name}/{tool}/cli"] = {k: v for k, v in cli_score.items() if k != "per_symbol"}
+                    summary_rows[f"{name}/{tool}/mcp"] = {k: v for k, v in mcp_score.items() if k != "per_symbol"}
+                    continue
+
+                # 1. CLI callers pass
+                cli_obs: dict[str, dict] = {}
+                for symbol in callee_symbols:
+                    argv = adapter.callers(symbol)
+                    if argv is None:
+                        cli_obs[symbol] = {"status": "unverified", "error": f"no CLI callers interface for {tool}"}
+                        continue
+                    sample = recorder.command(f"{prefix}-cli-callers-{symbol}", argv, root, env)
+                    try:
+                        returned, incomplete, _ = callers_projection(tool, symbol, recorder.read(sample))
+                        cli_obs[symbol] = {"status": "measured", "returned": returned, "incomplete": incomplete}
+                    except (BenchError, ValueError, KeyError, TypeError) as exc:
+                        cli_obs[symbol] = {"status": "unverified", "error": str(exc)}
+
+                # 2. Persistent MCP callers pass
+                mcp_obs: dict[str, dict] = {}
+                session = MCP(adapter.server(), root, env, state / "mcp.stderr")
+                started = session.started
+                try:
+                    startup = session.initialize()
+                    save(state / "mcp-schema.json", startup)
+                    recorder.record({"label": prefix + "-mcp-startup", "ok": True,
+                                     "wall_ms": (time.perf_counter() - started) * 1000})
+                    for symbol in callee_symbols:
+                        before = time.perf_counter()
+                        try:
+                            native = session.call(*adapter.callers_call(symbol))
+                            elapsed = (time.perf_counter() - before) * 1000
+                            raw = f"{len(recorder.records):05}-{prefix}-mcp-callers.json"
+                            save(out / raw, native)
+                            recorder.record({"label": f"{prefix}-mcp-callers-{symbol}", "ok": True,
+                                             "wall_ms": elapsed, "native": raw,
+                                             "output_bytes": (out / raw).stat().st_size})
+                            returned, incomplete, _ = callers_projection(tool, symbol, native)
+                            mcp_obs[symbol] = {"status": "measured", "returned": returned, "incomplete": incomplete}
+                        except (BenchError, ValueError, KeyError, TypeError, OSError) as exc:
+                            mcp_obs[symbol] = {"status": "unverified", "error": str(exc)}
+                except (BenchError, ValueError, OSError, KeyError) as exc:
+                    recorder.record({"label": prefix + "-mcp-failed", "ok": False,
+                                     "wall_ms": (time.perf_counter() - started) * 1000,
+                                     "error": str(exc), "semantic_status": "unverified"})
+                    for symbol in callee_symbols:
+                        mcp_obs.setdefault(symbol, {"status": "unverified", "error": str(exc)})
+                finally:
+                    session.close()
+
+                cli_score = score_stratified_callers(scip_manifest, cli_obs)
+                mcp_score = score_stratified_callers(scip_manifest, mcp_obs)
+                repo_entry["results"][tool] = {"cli": cli_score, "mcp": mcp_score}
+                summary_rows[f"{name}/{tool}/cli"] = {k: v for k, v in cli_score.items() if k != "per_symbol"}
+                summary_rows[f"{name}/{tool}/mcp"] = {k: v for k, v in mcp_score.items() if k != "per_symbol"}
+                recorder.checkpoint()
+
+        report["repositories"].append(repo_entry)
+
+    save(out / "accuracy.json", report)
+    save(out / "summary.json", {"mode": "accuracy", "cells": summary_rows})
+    final = {tool: binary_identity(config[tool]) for tool in configured_tools}
+    save(out / "binaries-after.json", final)
+    changed = [tool for tool in configured_tools if identities[tool]["sha256"] != final[tool]["sha256"]]
+    if changed:
+        raise BenchError(f"executable changed during accuracy run: {changed}; results invalid")
+    return 0
+
+
+def latency_mode(
+    args: argparse.Namespace,
+    config: dict,
+    out: Path,
+    recorder: Recorder,
+    *,
+    load_fn: Callable[[], tuple[float, float, float]] = os.getloadavg,
+) -> int:
+    """Decoupled latency harness with counterbalanced schedule, hard host-load gate,
+    A/A noise-floor calibration, bootstrapped 95% CIs, and optional perf instructions."""
+    arms = [(key, tool) for key, tool in ARMS if config.get(key)]
+    skipped = [key for key, _ in ARMS if not config.get(key)]
+    names = [key for key, _ in arms]
+    low, high = EDIT_LATENCY_REPEAT
+    if not low <= args.repeat <= high:
+        raise BenchError(f"latency repeat must be between {low} and {high}")
+    aa_rounds = args.aa_rounds
+    if aa_rounds < 2 or aa_rounds % 2 != 0:
+        raise BenchError(f"aa-rounds ({aa_rounds}) must be an even integer >= 2 for ABBA calibration")
+    max_load = float(args.max_load if args.max_load is not None else config.get("max_load", default_max_load()))
+    if max_load <= 0:
+        raise BenchError(f"max-load must be positive, got {max_load}")
+    collect_instructions = bool(args.collect_instructions or config.get("collect_instructions", False))
+
+    orders = counterbalanced_orders(names, args.repeat)
+    identities = {key: binary_identity(config[key]) for key in names}
+    save(out / "binaries.json", identities)
+
+    samples: list[dict] = []
+    aa_samples: list[dict] = []
+    rejected_rounds: list[dict] = []
+    report: dict = {
+        "mode": "latency",
+        "repeat": args.repeat,
+        "aa_rounds": aa_rounds,
+        "max_load": max_load,
+        "collect_instructions": collect_instructions,
+        "seed": args.seed,
+        "arms": names,
+        "skipped_arms": skipped,
+        "repositories": [],
+    }
+
+    for repo in config["repositories"]:
+        name = repo["name"]
+        if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
+            raise BenchError("repository name must be a safe directory component")
+        adapters, envs, baselines = {}, {}, {}
+        cold_failed = []
+        for key, tool in arms:
+            prefix = f"{name}-{key}"
+            state = out / prefix
+            state.mkdir()
+            root = state / "repo"
+            clone_revision(out, repo, root, state)
+            ground_truth.generate(root, args.seed)
+            run(["git", "add", "--", *sorted({Path(p).parts[0] for p in ground_truth.sources(args.seed)})], cwd=root)
+            baselines[key] = manifest(root)
+            save(state / "source-manifest.json", baselines[key])
+            env = bench_env(state)
+            adapter = Adapter(tool, config[key], root, state, prefix)
+            if tool == "devmap":
+                paths = recorder.command(prefix + "-paths", [adapter.binary, "--json", "paths", str(root)], root, env)
+                locations = recorder.read(paths)
+                if locations["root"] != str(root):
+                    raise BenchError("DevMap resolved a different repository")
+                adapter.db = Path(locations["db_path"])
+            cold = recorder.command(prefix + "-cold", adapter.build(True), root, env,
+                                    collect_instructions=collect_instructions)
+            if not cold["ok"]:
+                cold_failed.append(key)
+                continue
+            adapters[key], envs[key] = adapter, env
+
+        if set(baselines) != set(names) or len({json.dumps(b) for b in baselines.values()}) != 1:
+            raise BenchError(f"corpus bytes differ across arm clones: {name}")
+        live_orders = [[arm for arm in order if arm in adapters] for order in orders]
+        if cold_failed:
+            report.setdefault("unbalanced", []).append({"repository": name, "cold_failed": cold_failed})
+        probe_rel = ground_truth.module_path("python", 0)
+
+        def measure_edit_cycle(
+            arm: str,
+            round_index: int,
+            position: int,
+            target_list: list[dict],
+            *,
+            tag_prefix: str = "",
+            aa_group: str | None = None,
+        ) -> None:
+            adapter, env = adapters[arm], envs[arm]
+            probe = adapter.root / probe_rel
+            original = probe.read_bytes()
+            symbol = f"gt_python_edit_{tag_prefix}r{round_index}"
+            load = load_fn()
+            try:
+                probe.write_bytes(original + f"\n\ndef {symbol}():\n    return gt_python_leaf_0()\n".encode())
+                for scenario, expected in (("edit", {(probe_rel, symbol)}), ("restore", set())):
+                    if scenario == "restore":
+                        probe.write_bytes(original)
+                    update = recorder.command(
+                        f"{name}-{arm}-{tag_prefix}{scenario}",
+                        adapter.build(),
+                        adapter.root,
+                        env,
+                        collect_instructions=collect_instructions,
+                    )
+                    check = recorder.command(
+                        f"{name}-{arm}-{tag_prefix}check-{scenario}",
+                        adapter.search(symbol),
+                        adapter.root,
+                        env,
+                    )
+                    try:
+                        checked = qualify_search(check, adapter.tool, recorder.read(check), expected)
+                    except (BenchError, ValueError) as exc:
+                        checked = {"passed": False, "error": str(exc)}
+                    verified = bool(update["ok"] and checked.get("passed") is True)
+                    update.update({"arm": arm, "tool": adapter.tool, "scenario": scenario,
+                                   "round": round_index, "position": position, "loadavg": load,
+                                   "verified": verified,
+                                   "semantic_status": "passed" if verified else "unverified"})
+                    row = {key: update[key] for key in ("arm", "scenario", "round", "position",
+                                                        "wall_ms", "verified", "loadavg", "measurement_id")}
+                    if collect_instructions:
+                        row["instructions_retired"] = update.get("instructions_retired")
+                        row["instructions_status"] = update.get("instructions_status")
+                    if aa_group is not None:
+                        row["aa_group"] = aa_group
+                    target_list.append(row)
+            finally:
+                probe.write_bytes(original)
+
+        verifications = {}
+        guards = [source_guard(adapters[key].root, baselines[key], out / f"{name}-{key}") for key in adapters]
+        for guard in guards:
+            guard.__enter__()
+        executed: list[list[str]] = []
+        try:
+            # 1. A/A calibration on the first live arm to establish the noise floor.
+            if adapters:
+                ref_arm = next(iter(adapters))
+                aa_orders = counterbalanced_orders(["a1", "a2"], aa_rounds)
+                for aa_idx, aa_order in enumerate(aa_orders):
+                    load_ok, load1 = check_host_load(max_load, load_fn)
+                    if not load_ok:
+                        rejected_rounds.append({
+                            "phase": "aa_calibration",
+                            "repository": name,
+                            "round": aa_idx,
+                            "load1": load1,
+                            "max_load": max_load,
+                        })
+                        continue
+                    for pos, grp in enumerate(aa_order):
+                        measure_edit_cycle(ref_arm, aa_idx, pos, aa_samples,
+                                           tag_prefix=f"aa-{grp}-", aa_group=grp)
+
+            # 2. Comparative counterbalanced rounds with hard host-load gate.
+            for round_index, order in enumerate(live_orders):
+                load_ok, load1 = check_host_load(max_load, load_fn)
+                if not load_ok:
+                    rejected_rounds.append({
+                        "phase": "comparative",
+                        "repository": name,
+                        "round": round_index,
+                        "load1": load1,
+                        "max_load": max_load,
+                    })
+                    continue
+                round_executed: list[str] = []
+                for position, arm in enumerate(order):
+                    measure_edit_cycle(arm, round_index, position, samples)
+                    round_executed.append(arm)
+                executed.append(round_executed)
+        finally:
+            for key, guard in zip(list(adapters), guards):
+                try:
+                    guard.__exit__(None, None, None)
+                    verifications[key] = "unchanged"
+                except BenchError as exc:
+                    verifications[key] = str(exc)
+
+        report["repositories"].append({
+            "name": name,
+            "planned_orders": live_orders,
+            "executed_orders": executed,
+            "source_verification": verifications,
+        })
+        recorder.checkpoint()
+
+    noise_floor = compute_noise_floor(
+        [s for s in aa_samples if s["scenario"] == "edit"],
+        seed=args.seed,
+    )
+    cells = summarize_latency(samples, seed=args.seed)
+    load_gate_passed = len(rejected_rounds) == 0
+
+    comparisons: dict[str, dict] = {}
+    if names:
+        baseline_arm = names[0]
+        for scenario in ("edit", "restore"):
+            base_vals = [s["wall_ms"] for s in samples
+                         if s["arm"] == baseline_arm and s["scenario"] == scenario and s["verified"]]
+            for arm in names[1:]:
+                cand_vals = [s["wall_ms"] for s in samples
+                             if s["arm"] == arm and s["scenario"] == scenario and s["verified"]]
+                comparisons[f"{arm}_vs_{baseline_arm}/{scenario}"] = classify_latency_difference(
+                    base_vals,
+                    cand_vals,
+                    noise_floor,
+                    load_gate_passed=load_gate_passed,
+                    seed=args.seed,
+                )
+
+    load_gate_summary = {
+        "max_load": max_load,
+        "rounds_rejected": len(rejected_rounds),
+        "rejected_rounds": rejected_rounds,
+        "passed": load_gate_passed,
+    }
+    summary_payload = {
+        "mode": "latency",
+        "cells": cells,
+        "noise_floor": noise_floor,
+        "comparisons": comparisons,
+        "load_gate": load_gate_summary,
+        "collect_instructions": collect_instructions,
+    }
+    report["summary"] = summary_payload
+    save(out / "samples.json", samples)
+    save(out / "aa-samples.json", aa_samples)
+    save(out / "latency.json", report)
+    save(out / "summary.json", summary_payload)
+
+    final = {key: binary_identity(config[key]) for key in names}
+    save(out / "binaries-after.json", final)
+    changed = [key for key in names if identities[key]["sha256"] != final[key]["sha256"]]
+    if changed:
+        raise BenchError(f"executable changed during latency run: {changed}; timings invalid")
+    if any(value != "unchanged" for repo in report["repositories"] for value in repo["source_verification"].values()):
+        raise BenchError("a corpus changed during the latency rounds; timings invalid")
+    return 0
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    import sys
+    raw = list(sys.argv[1:] if argv is None else argv)
+    subcommand_mode: str | None = None
+    if raw and raw[0] in ("accuracy", "latency"):
+        subcommand_mode = raw.pop(0)
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--repeat", type=int, default=3)
-    parser.add_argument("--mode", choices=("campaign", "edit-latency"), default="campaign")
+    parser.add_argument("--repeat", type=int, default=4)
+    parser.add_argument("--mode", choices=("accuracy", "latency", "campaign", "edit-latency"),
+                        default=subcommand_mode or "campaign")
+    parser.add_argument("--manifest", type=Path, default=None,
+                        help="accuracy: path to SCIP caller-truth manifest JSON")
+    parser.add_argument("--max-load", type=float, default=None,
+                        help="latency: hard 1-minute host load average gate")
+    parser.add_argument("--aa-rounds", type=int, default=4,
+                        help="latency: even number of A/A calibration rounds for noise floor")
+    parser.add_argument("--collect-instructions", action="store_true",
+                        help="latency: collect retired user-space instructions via perf stat when available")
     parser.add_argument("--seed", type=int, default=20261007,
-                        help="edit-latency: seed for the generated caller ground truth")
-    args = parser.parse_args()
+                        help="seed for bootstrap resampling and ground-truth edit probe")
+    args = parser.parse_args(raw)
+    if subcommand_mode is not None:
+        args.mode = subcommand_mode
     if args.mode == "campaign" and not 3 <= args.repeat <= 20:
         parser.error("repeat must be between 3 and 20")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
     config = json.loads(args.config.read_text())
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     recorder = Recorder(out)
     save(out / "config.json", config)
+    if args.mode == "accuracy":
+        return accuracy_mode(args, config, out, recorder)
+    if args.mode == "latency":
+        return latency_mode(args, config, out, recorder)
     if args.mode == "edit-latency":
         return edit_latency(args, config, out, recorder)
     identities = {tool: binary_identity(config[tool]) for tool in TOOLS}
