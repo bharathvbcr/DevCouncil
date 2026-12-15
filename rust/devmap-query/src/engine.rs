@@ -1543,13 +1543,16 @@ impl<'a> StoreQueryEngine<'a> {
             };
             let (from, to) = req.query;
             let repo_root = self.latest_repo_root()?;
-            let from_norm = crate::path_norm::normalize_query_target(&from, repo_root.as_deref());
-            let to_norm = crate::path_norm::normalize_query_target(&to, repo_root.as_deref());
-            let from = from_norm.as_str();
-            let to = to_norm.as_str();
+            let from_norm =
+                crate::path_norm::normalize_query_target(from.trim(), repo_root.as_deref());
+            let to_norm = crate::path_norm::normalize_query_target(to.trim(), repo_root.as_deref());
+            let from = from_norm.trim();
+            let to = to_norm.trim();
             if from.is_empty() || to.is_empty() {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: "scoped trace endpoints must not be empty".to_string(),
+                    reason: "scoped trace endpoints must not be empty; pass a symbol name, file \
+path, or `file::symbol` for both `from` and `to`"
+                        .to_string(),
                 }));
             }
             // `trace X X` walked the graph from `X` looking for `X`, never counted

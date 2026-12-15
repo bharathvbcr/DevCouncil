@@ -429,14 +429,17 @@ untracked registry lists, or call through an unpinned server.",
                 ..
             } => {
                 if let Some(root) = explicit_root {
-                    if let Some(effective) = crate::root_resolve::effective_store_for_root(root)? {
+                    let resolved_root = crate::root_resolve::resolve_worktree_root_for_store(root);
+                    if let Some(effective) =
+                        crate::root_resolve::effective_store_for_root(&resolved_root)?
+                    {
                         let store = devmap_extract::safe_fs::resolve_file_alias(&effective)
                             .map_err(|error| format!("unsafe store path: {error}"))?;
                         if store.is_file() {
                             return Ok(store);
                         }
                     }
-                    let expected = devmap_extract::paths::store_path(root);
+                    let expected = devmap_extract::paths::store_path(&resolved_root);
                     return Err(format!(
                         "could not resolve a DevMap store: --root {} has no readable store at {}. \
 Pass repo_path only when it names this same repository, or run `devmap build` there.",
@@ -495,9 +498,10 @@ with an absolute repository path."
                 ..
             } => {
                 if let Some(root) = explicit_root {
-                    if root_matches_store(root) {
+                    let resolved_root = crate::root_resolve::resolve_worktree_root_for_store(root);
+                    if root_matches_store(&resolved_root) {
                         return RepositoryRef {
-                            root: root.clone(),
+                            root: resolved_root,
                             store,
                             resolved_from: "root",
                         };
@@ -558,12 +562,13 @@ with an absolute repository path."
                 // A pin is itself a candidate so status stays honest about what
                 // this process could answer for, even when resolution prefers it.
                 if let Some(root) = explicit_root {
+                    let resolved_root = crate::root_resolve::resolve_worktree_root_for_store(root);
                     if matches!(
-                        crate::root_resolve::effective_store_for_root(root),
+                        crate::root_resolve::effective_store_for_root(&resolved_root),
                         Ok(Some(_))
-                    ) && !candidates.iter().any(|c| c == root)
+                    ) && !candidates.iter().any(|c| c == &resolved_root)
                     {
-                        candidates.push(root.clone());
+                        candidates.push(resolved_root);
                     }
                 }
                 candidates
@@ -944,6 +949,30 @@ with an absolute repository path."
         self.cache_checkout(store_path, budget, cancel).await
     }
 
+    fn check_pin_matches(&self, requested_root: &Path) -> Result<(), String> {
+        let Some(pin) = self.explicit_root() else {
+            return Ok(());
+        };
+        let resolved_requested =
+            crate::root_resolve::resolve_worktree_root_for_store(requested_root);
+        let resolved_pin = crate::root_resolve::resolve_worktree_root_for_store(&pin);
+        if resolved_requested != resolved_pin
+            && !devmap_extract::same_registered_repo(&resolved_requested, &resolved_pin)
+        {
+            return Err(format!(
+                "repo_path {} does not match this server's --root pin {}. \
+A pinned MCP registration only answers for that repository (and its registered git worktrees) — \
+started with --workspace-tools, it also reads the repositories that repository's own untracked \
+registry lists, through the three workspace tools only; \
+pass the pin path, a registered worktree of that repository, or use an unpinned shared server \
+and select with repo_path.",
+                requested_root.display(),
+                pin.display()
+            ));
+        }
+        Ok(())
+    }
+
     async fn checkout_for_call(
         &self,
         repo_path: Option<&str>,
@@ -952,23 +981,7 @@ with an absolute repository path."
     ) -> Result<(StoreLease, RepositoryRef), String> {
         if let Some(raw) = repo_path {
             let requested_root = crate::root_resolve::validate_repo_path(raw)?;
-            if let Some(pin) = self.explicit_root() {
-                let pin_canon = canonicalize_path(&pin);
-                if requested_root != pin_canon
-                    && !devmap_extract::same_registered_repo(&requested_root, &pin_canon)
-                {
-                    return Err(format!(
-                        "repo_path {} does not match this server's --root pin {}. \
-A pinned MCP registration only answers for that repository (and its registered git worktrees) — \
-started with --workspace-tools, it also reads the repositories that repository's own untracked \
-registry lists, through the three workspace tools only; \
-pass the pin path, a registered worktree of that repository, or use an unpinned shared server \
-and select with repo_path.",
-                        requested_root.display(),
-                        pin.display()
-                    ));
-                }
-            }
+            self.check_pin_matches(&requested_root)?;
             let attr = store_for_repo_path(raw).map_err(|err| err.to_string())?;
             let lease = self.cache_checkout(&attr.store, budget, cancel).await?;
             return Ok((lease, attr));
@@ -1144,23 +1157,7 @@ and select with repo_path.",
     ) -> Result<(Arc<Store>, RepositoryRef), String> {
         if let Some(raw) = repo_path {
             let requested_root = crate::root_resolve::validate_repo_path(raw)?;
-            if let Some(pin) = self.explicit_root() {
-                let pin_canon = canonicalize_path(&pin);
-                if requested_root != pin_canon
-                    && !devmap_extract::same_registered_repo(&requested_root, &pin_canon)
-                {
-                    return Err(format!(
-                        "repo_path {} does not match this server's --root pin {}. \
-A pinned MCP registration only answers for that repository (and its registered git worktrees) — \
-started with --workspace-tools, it also reads the repositories that repository's own untracked \
-registry lists, through the three workspace tools only; \
-pass the pin path, a registered worktree of that repository, or use an unpinned shared server \
-and select with repo_path.",
-                        requested_root.display(),
-                        pin.display()
-                    ));
-                }
-            }
+            self.check_pin_matches(&requested_root)?;
             let attr = store_for_repo_path(raw).map_err(|err| err.to_string())?;
             let store = self.cache_open(&attr.store)?;
             return Ok((store, attr));
@@ -3811,6 +3808,18 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
         "a tool declaring a 'cmd' property would let a client rename the command it runs"
     );
 
+    // Many LLM tool callers serialize omitted optional parameters as explicit
+    // JSON `null`. Strip `null` for non-required properties after the unknown-key
+    // check (preserving `additionalProperties: false`) and before schema
+    // constraints, alias folding, and serde deserialization. Required properties
+    // passed as `null` are kept so they continue to be rejected.
+    let required_keys: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    object.retain(|key, value| !value.is_null() || required_keys.contains(&key.as_str()));
+
     // Every *other* constraint the schema states is enforced here too, for the
     // same reason the unknown-key check exists: a declared constraint nothing
     // enforces is worse than no constraint, because a client-side validator
@@ -3932,6 +3941,15 @@ fn check_constraints(key: &str, value: &Value, rules: &Value) -> Result<(), Stri
             }
         }
     }
+    if let Some(exclusive_minimum) = rules.get("exclusiveMinimum").and_then(Value::as_f64) {
+        if let Some(actual) = value.as_f64() {
+            if actual <= exclusive_minimum {
+                return Err(format!(
+                    "{key} must be greater than {exclusive_minimum}, got {actual}"
+                ));
+            }
+        }
+    }
     if let Some(maximum) = rules.get("maximum").and_then(Value::as_f64) {
         if let Some(actual) = value.as_f64() {
             if actual > maximum {
@@ -3962,15 +3980,18 @@ nothing.",
         if let Some(item_rules) = rules.get("items") {
             let case_insensitive = key == "kinds";
             for (index, item) in items.iter().enumerate() {
-                check_item_enum(
-                    &format!("{key}[{index}]"),
-                    item,
-                    item_rules,
-                    case_insensitive,
-                )?;
+                let item_key = format!("{key}[{index}]");
+                check_string_length(&item_key, item, item_rules)?;
+                check_item_enum(&item_key, item, item_rules, case_insensitive)?;
             }
         }
     }
+    check_string_length(key, value, rules)?;
+    check_item_enum(key, value, rules, key == "kind")?;
+    Ok(())
+}
+
+fn check_string_length(key: &str, value: &Value, rules: &Value) -> Result<(), String> {
     if let Some(text) = value.as_str() {
         if let Some(minimum) = rules.get("minLength").and_then(Value::as_u64) {
             if (text.len() as u64) < minimum {
@@ -3989,7 +4010,6 @@ nothing.",
             }
         }
     }
-    check_item_enum(key, value, rules, key == "kind")?;
     Ok(())
 }
 
@@ -8388,5 +8408,331 @@ pub fn entry() -> i32 {
             budget_desc.contains("per target") || budget_desc.contains("each target"),
             "devmap_neighbors budget must document per-target per-direction spend: {budget_desc}"
         );
+    }
+
+    #[tokio::test]
+    async fn pinned_subdirectory_repo_path_and_root_resolve_to_worktree_and_reject_nested_git() {
+        let _scratch = scratch("pinned-subdir-root");
+        let base = _scratch.0.clone();
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git_ok = |dir: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "devmap")
+                .env("GIT_AUTHOR_EMAIL", "devmap@example.com")
+                .env("GIT_COMMITTER_NAME", "devmap")
+                .env("GIT_COMMITTER_EMAIL", "devmap@example.com")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed in {}", dir.display());
+        };
+        git_ok(&repo, &["init", "-b", "main"]);
+        let subdir = repo.join("crates/api");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(subdir.join("lib.rs"), "pub fn api_entry() {}\n").unwrap();
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-m", "init"]);
+        let _repo_db = build_generations(&repo, 1);
+
+        // Registered linked worktree of `repo`, with its own store and subdirectory.
+        let wt = base.join("wt");
+        git_ok(
+            &repo,
+            &["worktree", "add", "-b", "wt-branch", wt.to_str().unwrap()],
+        );
+        let wt_subdir = wt.join("crates/web");
+        std::fs::create_dir_all(&wt_subdir).unwrap();
+        let _wt_db = build_generations(&wt, 1);
+
+        // Nested unrelated git repo inside `repo`, with its own store and subdirectory.
+        let nested = repo.join("vendor/other");
+        let nested_subdir = nested.join("src");
+        std::fs::create_dir_all(&nested_subdir).unwrap();
+        git_ok(&nested, &["init", "-b", "main"]);
+        let _nested_db = build_generations(&nested, 1);
+
+        // Unrelated outside repo.
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let _outside_db = build_generations(&outside, 1);
+
+        let repo_canon = repo.canonicalize().unwrap();
+        let wt_canon = wt.canonicalize().unwrap();
+        let cancel = devmap_query::Cancel::new();
+        let budget = std::time::Duration::from_secs(5);
+
+        // 1. Pinned with `--root repo`.
+        let pinned_repo = StoreSlot::resolving(None, base.clone(), Some(repo.clone()));
+        assert!(pinned_repo.resolve_path().is_ok());
+
+        let (_, attr) = pinned_repo
+            .open_for_call(Some(subdir.to_str().unwrap()))
+            .expect("subdirectory repo_path must match pinned repo");
+        assert_eq!(attr.root, repo_canon);
+        let (_, attr) = pinned_repo
+            .checkout_for_call(Some(subdir.to_str().unwrap()), budget, &cancel)
+            .await
+            .expect("checkout_for_call must accept subdirectory repo_path");
+        assert_eq!(attr.root, repo_canon);
+
+        let (_, attr) = pinned_repo
+            .open_for_call(Some(wt_subdir.to_str().unwrap()))
+            .expect("subdirectory of registered worktree must match pinned repo");
+        assert_eq!(attr.root, wt_canon);
+        let (_, attr) = pinned_repo
+            .checkout_for_call(Some(wt_subdir.to_str().unwrap()), budget, &cancel)
+            .await
+            .expect("checkout_for_call must accept registered worktree subdirectory");
+        assert_eq!(attr.root, wt_canon);
+
+        for rejected in [&nested, &nested_subdir, &outside] {
+            let err = pinned_repo
+                .open_for_call(Some(rejected.to_str().unwrap()))
+                .err()
+                .expect("nested unrelated git repo or outside dir must be rejected");
+            assert!(
+                err.contains("does not match this server's --root pin"),
+                "expected pin mismatch for {}: {err}",
+                rejected.display()
+            );
+            let err = pinned_repo
+                .checkout_for_call(Some(rejected.to_str().unwrap()), budget, &cancel)
+                .await
+                .err()
+                .expect("checkout_for_call must reject nested unrelated git repo or outside dir");
+            assert!(
+                err.contains("does not match this server's --root pin"),
+                "expected pin mismatch for {}: {err}",
+                rejected.display()
+            );
+        }
+
+        // 2. Pinned with subdirectory `--root repo/crates/api`.
+        let pinned_subdir = StoreSlot::resolving(None, base.clone(), Some(subdir.clone()));
+        let resolved_store = pinned_subdir
+            .resolve_path()
+            .expect("subdirectory --root must resolve to enclosing worktree store");
+        assert_eq!(
+            resolved_store.canonicalize().unwrap(),
+            devmap_extract::paths::store_path(&repo)
+                .canonicalize()
+                .unwrap()
+        );
+        let (_, attr) = pinned_subdir
+            .open_for_call(None)
+            .expect("open_for_call(None) with subdirectory --root must succeed");
+        assert_eq!(attr.root, repo_canon);
+        assert_eq!(attr.resolved_from, "root");
+        let (_, attr) = pinned_subdir
+            .checkout_for_call(None, budget, &cancel)
+            .await
+            .expect("checkout_for_call(None) with subdirectory --root must succeed");
+        assert_eq!(attr.root, repo_canon);
+        assert_eq!(attr.resolved_from, "root");
+        let (_, attr) = pinned_subdir
+            .open_for_call(Some(wt_subdir.to_str().unwrap()))
+            .expect("registered worktree subdir must match subdirectory --root pin");
+        assert_eq!(attr.root, wt_canon);
+        let err = pinned_subdir
+            .open_for_call(Some(nested_subdir.to_str().unwrap()))
+            .err()
+            .expect("nested unrelated git repo must still be rejected with subdirectory --root");
+        assert!(
+            err.contains("does not match this server's --root pin"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn optional_null_fields_are_stripped_while_required_null_and_unknown_keys_fail() {
+        // Optional parameters serialized as `null` must succeed across tools.
+        assert!(super::to_ipc_command(
+            "devmap_search",
+            Some(&json!({
+                "query": "foo",
+                "kind": null,
+                "budget": null,
+                "path": null,
+                "paths": null,
+                "language": null,
+                "semantic": null
+            }))
+        )
+        .is_ok());
+        assert!(super::to_ipc_command(
+            "devmap_impact",
+            Some(&json!({
+                "target": "foo",
+                "min_rung": null,
+                "budget": null,
+                "depth": null,
+                "min_confidence": null
+            }))
+        )
+        .is_ok());
+        let trace_cmd = super::to_ipc_command(
+            "devmap_trace",
+            Some(&json!({
+                "from": "foo",
+                "to": null,
+                "min_rung": null,
+                "budget": null
+            })),
+        )
+        .expect("devmap_trace with null optional fields must succeed");
+        match trace_cmd {
+            crate::protocol::IpcCommand::Trace { from, to, .. } => {
+                assert_eq!(from, "foo");
+                assert!(to.is_none());
+            }
+            other => panic!("expected Trace, got {other:?}"),
+        }
+        // Null singular alias must not collide with populated plural list.
+        let search_cmd = super::to_ipc_command(
+            "devmap_search",
+            Some(&json!({"query": "foo", "path": null, "paths": ["src/"]})),
+        )
+        .expect("null path must not conflict with paths");
+        match search_cmd {
+            crate::protocol::IpcCommand::Search { paths, .. } => {
+                assert_eq!(paths, vec!["src/".to_string()]);
+            }
+            other => panic!("expected Search, got {other:?}"),
+        }
+
+        // Required parameters passed as `null` must still be rejected.
+        for (tool, args) in [
+            ("devmap_search", json!({"query": null})),
+            ("devmap_impact", json!({"target": null})),
+            ("devmap_trace", json!({"from": null})),
+        ] {
+            let err = super::to_ipc_command(tool, Some(&args))
+                .expect_err("required null parameter must be rejected");
+            assert!(
+                err.is_tool_input_fault(),
+                "{tool} required null must be a tool-input fault: {err:?}"
+            );
+        }
+
+        // Unknown keys must remain rejected even when their value is `null`.
+        let err = super::to_ipc_command(
+            "devmap_search",
+            Some(&json!({"query": "foo", "bogus": null})),
+        )
+        .expect_err("unknown null argument must be rejected");
+        assert!(
+            err.message.contains("unknown argument"),
+            "expected unknown argument error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn check_constraints_enforces_item_lengths_and_exclusive_minimum() {
+        // items.minLength on paths and languages.
+        let empty_path = super::to_ipc_command(
+            "devmap_search",
+            Some(&json!({"query": "foo", "paths": [""]})),
+        )
+        .expect_err("empty item in paths must be rejected");
+        assert!(
+            empty_path.message.contains("paths[0]") && empty_path.message.contains("at least 1"),
+            "{}",
+            empty_path.message
+        );
+
+        let empty_lang = super::to_ipc_command(
+            "devmap_search",
+            Some(&json!({"query": "foo", "languages": [""]})),
+        )
+        .expect_err("empty item in languages must be rejected");
+        assert!(
+            empty_lang.message.contains("languages[0]")
+                && empty_lang.message.contains("at least 1"),
+            "{}",
+            empty_lang.message
+        );
+
+        // items.maxLength on languages (64) and targets (4096).
+        let long_lang = super::to_ipc_command(
+            "devmap_search",
+            Some(&json!({"query": "foo", "languages": ["a".repeat(65)]})),
+        )
+        .expect_err("over-long language item must be rejected");
+        assert!(
+            long_lang.message.contains("languages[0]") && long_lang.message.contains("64"),
+            "{}",
+            long_lang.message
+        );
+
+        let long_target = super::to_ipc_command(
+            "devmap_neighbors",
+            Some(&json!({"targets": ["a".repeat(4097)]})),
+        )
+        .expect_err("over-long target item must be rejected");
+        assert!(
+            long_target.message.contains("targets[0]") && long_target.message.contains("4096"),
+            "{}",
+            long_target.message
+        );
+
+        // exclusiveMinimum on devmap_clones.min_similarity (0.0).
+        for bad in [0.0, -0.25] {
+            let err = super::to_ipc_command("devmap_clones", Some(&json!({"min_similarity": bad})))
+                .expect_err("min_similarity <= 0.0 must be rejected");
+            assert!(
+                err.message.contains("min_similarity") && err.message.contains("greater than 0"),
+                "{}",
+                err.message
+            );
+        }
+        assert!(
+            super::to_ipc_command("devmap_clones", Some(&json!({"min_similarity": 0.01}))).is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_search_explore_and_trace_return_is_error_with_recovery_hint() {
+        let _scratch = scratch("blank-query-errors");
+        let db = build_generations(&_scratch.0, 1);
+        let slot = Arc::new(StoreSlot::new(&db));
+
+        for (id, tool, arguments) in [
+            (1, "devmap_search", json!({"query": ""})),
+            (2, "devmap_search", json!({"query": "   \t "})),
+            (3, "devmap_explore", json!({"query": ""})),
+            (4, "devmap_explore", json!({"query": "  \n "})),
+            (5, "devmap_trace", json!({"from": ""})),
+            (6, "devmap_trace", json!({"from": "   "})),
+            (7, "devmap_trace", json!({"from": "foo", "to": ""})),
+            (8, "devmap_trace", json!({"from": "foo", "to": "   "})),
+        ] {
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments}
+            })
+            .to_string();
+            let reply = handle_line(&slot, &frame).await.expect("tool call reply");
+            assert!(
+                reply.get("error").is_none(),
+                "{tool} {arguments} must return in-band tool error: {reply}"
+            );
+            assert_eq!(
+                reply["result"]["isError"],
+                json!(true),
+                "{tool} {arguments} must set isError: true: {reply}"
+            );
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .expect("error text");
+            assert!(
+                text.contains("pass "),
+                "{tool} {arguments} must include a recovery hint: {text}"
+            );
+        }
     }
 }
