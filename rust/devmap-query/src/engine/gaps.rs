@@ -92,6 +92,23 @@ impl CallBlindStarts {
         }
     }
 
+    /// Fold one precomputed file summary entry in, matching [`Self::record`].
+    pub(super) fn record_summary(
+        &mut self,
+        path: &str,
+        language: &str,
+        is_clean: bool,
+        is_call_blind: bool,
+    ) {
+        self.checked += 1;
+        if is_clean {
+            self.clean.insert(path.to_string());
+        }
+        if is_call_blind {
+            self.blind.push((path.to_string(), language.to_string()));
+        }
+    }
+
     /// The refusal an empty `dependencies` answer must give when nothing it rests
     /// on was measured, or `None` when the emptiness is a measured one.
     pub(super) fn refusal_when_empty(&self, target: &str) -> Option<String> {
@@ -270,7 +287,7 @@ pub(super) const MAX_RADIUS_LEDGER_KEYS: usize = 512;
 
 /// Ledger rows read per key. The note counts what it read and says "at least"
 /// when a key had more.
-pub(super) const RADIUS_SITES_PER_KEY: usize = 4;
+pub(super) const RADIUS_SITES_PER_KEY: usize = devmap_store::SUMMARY_UNATTRIBUTED_SITES_PER_KEY;
 
 /// How many site names one note spells out.
 pub(super) const RADIUS_NOTE_SAMPLE: usize = 5;
@@ -1179,6 +1196,24 @@ impl StoreQueryEngine<'_> {
         reached: &BTreeSet<(String, String)>,
         side: RadiusSide,
     ) -> anyhow::Result<Option<String>> {
+        let summary = self.generation_summary(generation)?;
+        self.radius_attribution_gap_with_summary(
+            generation,
+            analysis,
+            reached,
+            side,
+            summary.as_deref(),
+        )
+    }
+
+    pub(super) fn radius_attribution_gap_with_summary(
+        &self,
+        generation: Option<u32>,
+        analysis: Option<&devmap_analyze::model::AnalysisDisclosure>,
+        reached: &BTreeSet<(String, String)>,
+        side: RadiusSide,
+        summary: Option<&devmap_store::GenerationSummarySnapshot>,
+    ) -> anyhow::Result<Option<String>> {
         // An unreadable summary is already disclosed by `analysis_status_gap`.
         let Some(analysis) = analysis else {
             return Ok(None);
@@ -1199,6 +1234,12 @@ impl StoreQueryEngine<'_> {
         let (keys, keys_not_checked) = radius_keys(reached, side);
         if keys.is_empty() {
             return Ok(None);
+        }
+        if let Some(summary) = summary.filter(|s| s.generation_id() == generation) {
+            self.cancel.check()?;
+            let found =
+                self.radius_sites_from_summary(summary, side, keys.iter().map(|(k, _)| k.as_str()));
+            return Ok(radius_note(side, &keys, keys_not_checked, found));
         }
         let lookup: Vec<String> = keys.iter().map(|(key, _)| key.clone()).collect();
         self.cancel.check()?;
@@ -1247,19 +1288,54 @@ impl StoreQueryEngine<'_> {
         Ok(radius_note(side, &keys, keys_not_checked, found))
     }
 
+    fn radius_sites_from_summary<'k>(
+        &self,
+        summary: &devmap_store::GenerationSummarySnapshot,
+        side: RadiusSide,
+        keys: impl IntoIterator<Item = &'k str>,
+    ) -> BTreeMap<String, (Vec<RadiusSite>, bool)> {
+        let mut found = BTreeMap::new();
+        for key in keys {
+            let (raw_sites, truncated) = match side {
+                RadiusSide::Callers => summary.unattributed_by_callee(key),
+                RadiusSide::Callees => summary.unattributed_by_source_symbol(key),
+                RadiusSide::FileCallees => summary.unattributed_by_source_file(key),
+            };
+            let rows: Vec<RadiusSite> = raw_sites
+                .into_iter()
+                .filter(|site| {
+                    !self.stacked.is_some_and(|st| {
+                        let p = Path::new(site.source_file);
+                        st.overlay().is_file_tombstoned(p)
+                            || st.overlay().modified_files.contains_key(p)
+                    })
+                })
+                .map(|site| RadiusSite {
+                    source_file: site.source_file.to_string(),
+                    callee_name: site.callee_name.to_string(),
+                    receiver: site.receiver_is_qualified_path.then(|| "::".to_string()),
+                })
+                .collect();
+            found.insert(key.to_string(), (rows, truncated));
+        }
+        found
+    }
+
     /// Batched version of [`Self::radius_attribution_gap`] for callers (like
     /// `explore_once`) that evaluate many definitions over the same generation.
     ///
-    /// Issues at most one `unattributed_sites_naming`, one
-    /// `unattributed_sites_within`, and (if needed) one
+    /// Uses the precomputed [`devmap_store::GenerationSummarySnapshot`] in memory
+    /// when available; otherwise issues at most one `unattributed_sites_naming`,
+    /// one `unattributed_sites_within`, and (if needed) one
     /// `unattributed_sites_in_files` store read across all requests, while
     /// preserving per-request `MAX_RADIUS_LEDGER_KEYS` truncation flags and
     /// `stacked` overlay tombstone filtering.
-    pub(super) fn radius_attribution_gaps_batched(
+    pub(super) fn radius_attribution_gaps_batched_with_summary(
         &self,
         generation: Option<u32>,
         analysis: Option<&devmap_analyze::model::AnalysisDisclosure>,
         requests: &[(RadiusSide, &BTreeSet<(String, String)>)],
+        summary: Option<&devmap_store::GenerationSummarySnapshot>,
     ) -> anyhow::Result<Vec<Option<String>>> {
         if requests.is_empty() {
             return Ok(Vec::new());
@@ -1336,6 +1412,13 @@ impl StoreQueryEngine<'_> {
                 return Ok(Some(BTreeMap::new()));
             }
             self.cancel.check()?;
+            if let Some(summary) = summary.filter(|s| s.generation_id() == generation) {
+                return Ok(Some(self.radius_sites_from_summary(
+                    summary,
+                    side,
+                    key_set.iter().map(String::as_str),
+                )));
+            }
             let lookup: Vec<String> = key_set.into_iter().collect();
             let raw = match side {
                 RadiusSide::Callers => self.store.unattributed_sites_naming(

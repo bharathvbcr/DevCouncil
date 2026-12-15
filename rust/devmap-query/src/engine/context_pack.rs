@@ -916,20 +916,25 @@ impl StoreQueryEngine<'_> {
             // Channel A: symbol names & docstrings via ask_fts.
             let query_terms = question_terms(query);
             let probe_terms = crate::semantic::coverage_note_terms(query);
+            let fts_opts = devmap_store::AskFtsOptions {
+                allowed_paths,
+                allowed_kinds: None,
+                names_only: false,
+                need_bm25_stats: false,
+            };
             let fts_page = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
                 stacked.ask_fts_candidates(
                     &query_terms,
                     &probe_terms,
                     ASK_FTS_CANDIDATE_LIMIT,
-                    allowed_paths,
+                    fts_opts,
                 )?
             } else {
                 self.store.ask_fts_candidates(
                     &query_terms,
                     &probe_terms,
                     ASK_FTS_CANDIDATE_LIMIT,
-                    allowed_paths,
-                    false,
+                    fts_opts,
                 )?
             };
 

@@ -452,6 +452,59 @@ fn doctor_warns_on_zero_query_session_reports_and_stays_read_only() {
     let _ = std::fs::remove_dir_all(repo.parent().unwrap());
 }
 
+#[test]
+fn doctor_treats_unattributed_cli_queries_as_activity() {
+    let (repo, home) = scratch("doctor-unattributed-query");
+    let _db = build_fixture_repo(&repo, &home);
+
+    // Run a CLI query without CLAUDE_CODE_SESSION_ID (unattributed query).
+    let query_out = run_devmap(&repo, &home, None, &["--json", "search", "entry"]);
+    assert!(
+        query_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&query_out.stderr)
+    );
+
+    // End a host session whose ID was never exported to the query process.
+    let report_out = run_devmap(
+        &repo,
+        &home,
+        None,
+        &["--json", "session-report", "--session-id", "cursor-sess"],
+    );
+    assert!(
+        report_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&report_out.stderr)
+    );
+    let report = parse_one_json(&report_out, "session-report");
+    assert_eq!(report["session_query_count"].as_u64(), Some(0), "{report}");
+    assert!(
+        report["unattributed_query_count"].as_u64().unwrap_or(0) > 0,
+        "{report}"
+    );
+
+    // Doctor with --fail-on-warnings must succeed with a null session_telemetry_warning.
+    let doctor_out = run_devmap(
+        &repo,
+        &home,
+        None,
+        &["--json", "doctor", "--fail-on-warnings"],
+    );
+    let doctor = parse_one_json(&doctor_out, "doctor after unattributed query");
+    assert!(
+        doctor_out.status.success(),
+        "expected doctor --fail-on-warnings to succeed; payload={doctor}; stderr={}",
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    assert!(
+        doctor["session_telemetry_warning"].is_null(),
+        "expected null session_telemetry_warning: {doctor}"
+    );
+
+    let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+}
+
 /// The live log's file name under its sessions directory, as the platform
 /// spells a path: the warning names the file with the native separator.
 fn live_log_suffix() -> String {

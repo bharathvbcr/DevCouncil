@@ -1,16 +1,18 @@
 //! `rank-eval`: the measurement for "does dense retrieval beat BM25 and
 //! learned-sparse here". See `docs/devmap/design/retrieval-eval.md`.
 //!
-//!     rank-eval corpus  --root DIR --out corpus.txt
-//!     rank-eval commits --repo DIR --rev REV --corpus corpus.txt --corpus-root DIR --out q.jsonl
-//!     rank-eval dcgrep       --bin dcgrep --root DIR --queries q.jsonl --out run.jsonl
-//!     rank-eval devmap-ask   --bin devmap --db DB --queries q.jsonl --out run.jsonl [--budget 2000] [--evidence 1]
+//!     rank-eval corpus       --root DIR --out corpus.txt
+//!     rank-eval commits      --repo DIR --rev REV --corpus corpus.txt --corpus-root DIR --out q.jsonl
+//!     rank-eval doc-comments --root DIR --corpus corpus.txt --out-queries q.jsonl --out-stripped DIR
+//!     rank-eval dcgrep       --bin dcgrep --root DIR --queries q.jsonl --out run.jsonl [--top-k 100]
+//!     rank-eval devmap-ask   --bin devmap (--root DIR | --db DB) --queries q.jsonl --out run.jsonl [--budget 2000] [--evidence 1] [--top-k 100]
 //!     rank-eval context-pack --bin devmap --db DB --queries q.jsonl --out run.jsonl [--budget 4000] [--max-hops 2] [--max-nodes 64] [--focal-count 5] [--min-confidence 1.0]
 //!     rank-eval fuse         --corpus corpus.txt --out run.jsonl [--k 60] a.jsonl b.jsonl
-//!     rank-eval score   --queries q.jsonl --corpus corpus.txt --baseline A --arm A=a.jsonl ...
+//!     rank-eval score        --queries q.jsonl --corpus corpus.txt --baseline A --arm A=a.jsonl ...
 
 mod commits;
 mod corpus;
+mod doc_comments;
 mod metrics;
 mod runs;
 
@@ -80,13 +82,14 @@ impl Args {
 fn run(argv: Vec<String>) -> Result<(), String> {
     let Some((cmd, rest)) = argv.split_first() else {
         return Err(
-            "usage: rank-eval corpus|commits|dcgrep|devmap-ask|context-pack|fuse|score ...".into(),
+            "usage: rank-eval corpus|commits|doc-comments|dcgrep|devmap-ask|context-pack|fuse|score ...".into(),
         );
     };
     let args = Args::parse(rest)?;
     match cmd.as_str() {
         "corpus" => cmd_corpus(&args),
         "commits" => cmd_commits(&args),
+        "doc-comments" => cmd_doc_comments(&args),
         "dcgrep" => cmd_dcgrep(&args),
         "devmap-ask" => cmd_devmap_ask(&args),
         "context-pack" => cmd_context_pack(&args),
@@ -158,39 +161,184 @@ fn cmd_commits(args: &Args) -> Result<(), String> {
     std::fs::write(args.one("out")?, out).map_err(|e| e.to_string())
 }
 
+fn cmd_doc_comments(args: &Args) -> Result<(), String> {
+    let root = PathBuf::from(args.one("root")?);
+    let corpus_files = read_lines(Path::new(args.one("corpus")?))?;
+    let max_queries = args.num("max-queries", 250usize)?;
+    let seed = args.num("seed", 20261029u64)?;
+    let queries = doc_comments::generate(&root, &corpus_files, max_queries, seed)?;
+    eprintln!(
+        "extracted {} doc-comment queries from {} corpus files (max={max_queries}, seed={seed})",
+        queries.len(),
+        corpus_files.len()
+    );
+    if let Some(stripped_dir) = args.opt("out-stripped") {
+        doc_comments::write_stripped_corpus(
+            &root,
+            &corpus_files,
+            &queries,
+            Path::new(stripped_dir),
+        )?;
+        eprintln!("wrote comment-stripped corpus to {stripped_dir}");
+    }
+    let mut out = String::new();
+    for q in &queries {
+        out.push_str(
+            &serde_json::json!({
+                "id": q.id,
+                "query": q.query,
+                "relevant": [q.path],
+                "source": "doc-comment"
+            })
+            .to_string(),
+        );
+        out.push('\n');
+    }
+    std::fs::write(args.one("out-queries")?, out).map_err(|e| e.to_string())
+}
+
+fn run_parallel<F>(
+    queries: &[runs::QueryRow],
+    jobs: usize,
+    top_k: Option<usize>,
+    f: F,
+) -> Result<Vec<(String, Vec<String>)>, String>
+where
+    F: Fn(&runs::QueryRow) -> Result<Vec<String>, String> + Sync,
+{
+    let jobs = jobs.max(1).min(queries.len().max(1));
+    if jobs <= 1 {
+        let mut rows = Vec::with_capacity(queries.len());
+        for q in queries {
+            let mut ranked = f(q)?;
+            if let Some(k) = top_k {
+                ranked.truncate(k);
+            }
+            rows.push((q.id.clone(), ranked));
+        }
+        return Ok(rows);
+    }
+    type RankedEntry = (String, Vec<String>);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<Option<RankedEntry>>> =
+        std::sync::Mutex::new(vec![None; queries.len()]);
+    let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| {
+                loop {
+                    if first_err.lock().unwrap().is_some() {
+                        return;
+                    }
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= queries.len() {
+                        return;
+                    }
+                    let q = &queries[idx];
+                    match f(q) {
+                        Ok(mut ranked) => {
+                            if let Some(k) = top_k {
+                                ranked.truncate(k);
+                            }
+                            results.lock().unwrap()[idx] = Some((q.id.clone(), ranked));
+                        }
+                        Err(e) => {
+                            let mut slot = first_err.lock().unwrap();
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+    Ok(results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|o| o.expect("every query slot populated"))
+        .collect())
+}
+
 fn cmd_dcgrep(args: &Args) -> Result<(), String> {
     let bin = PathBuf::from(args.one("bin")?);
     let root = PathBuf::from(args.one("root")?);
     let max = args.num("max-results", 5000usize)?;
+    let jobs = args.num("jobs", 1usize)?;
+    let top_k: Option<usize> = match args.opt("top-k") {
+        None => None,
+        Some(v) => Some(
+            v.parse()
+                .map_err(|_| format!("--top-k: {v:?} is not a number"))?,
+        ),
+    };
     let queries = runs::read_queries(Path::new(args.one("queries")?))?;
-    let mut rows = Vec::new();
-    for q in &queries {
-        rows.push((q.id.clone(), runs::dcgrep_rank(&bin, &root, &q.query, max)?));
-    }
+    let rows = run_parallel(&queries, jobs, top_k, |q| {
+        runs::dcgrep_rank(&bin, &root, &q.query, max)
+    })?;
     runs::write_run(Path::new(args.one("out")?), &rows)
 }
 
 fn cmd_devmap_ask(args: &Args) -> Result<(), String> {
     let bin = PathBuf::from(args.one("bin")?);
-    let db = PathBuf::from(args.one("db")?);
-    let budget = args.num("budget", 2000u32)?;
-    let evidence = args
-        .opt("evidence")
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let top_k: Option<usize> = match args.opt("top-k") {
+        None => None,
+        Some(v) => Some(
+            v.parse()
+                .map_err(|_| format!("--top-k: {v:?} is not a number"))?,
+        ),
+    };
     let queries = runs::read_queries(Path::new(args.one("queries")?))?;
-    let mut telemetry = runs::RunTelemetry::default();
-    let mut rows = Vec::new();
-    for q in &queries {
-        rows.push((
-            q.id.clone(),
-            runs::devmap_ask_rank(&bin, &db, &q.query, budget, evidence, &mut telemetry)?,
-        ));
+    if let Some(db) = args.opt("db") {
+        let db = PathBuf::from(db);
+        let budget = args.num("budget", 2000u32)?;
+        let evidence = args.opt("evidence").is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        });
+        let mut telemetry = runs::RunTelemetry::default();
+        let mut rows = Vec::new();
+        for q in &queries {
+            let mut ranked =
+                runs::devmap_ask_rank(&bin, &db, &q.query, budget, evidence, &mut telemetry)?;
+            if let Some(k) = top_k {
+                ranked.truncate(k);
+            }
+            rows.push((q.id.clone(), ranked));
+        }
+        telemetry.print_summary(if evidence {
+            "devmap-ask-evidence"
+        } else {
+            "devmap-ask"
+        });
+        return runs::write_run(Path::new(args.one("out")?), &rows);
     }
-    telemetry.print_summary(if evidence {
-        "devmap-ask-evidence"
-    } else {
-        "devmap-ask"
-    });
+
+    let root = PathBuf::from(args.one("root")?);
+    let jobs = args.num("jobs", 1usize)?;
+    let budget: Option<u32> = match args.opt("budget") {
+        None => None,
+        Some(v) => Some(
+            v.parse()
+                .map_err(|_| format!("--budget: {v:?} is not a number"))?,
+        ),
+    };
+    let min_confidence: Option<f32> = match args.opt("min-confidence") {
+        None => None,
+        Some(v) => Some(
+            v.parse()
+                .map_err(|_| format!("--min-confidence: {v:?} is not a number"))?,
+        ),
+    };
+    let rows = run_parallel(&queries, jobs, top_k, |q| {
+        runs::devmap_ask(&bin, &root, &q.query, budget, min_confidence)
+    })?;
     runs::write_run(Path::new(args.one("out")?), &rows)
 }
 

@@ -3300,24 +3300,26 @@ pub fn doc_drift_report_with_stacked(
         tokens_used: 0,
         walk_incomplete: Some(reason.to_string()),
     };
-    let page_and_files = if let Some(stacked) = stacked.filter(|s| s.has_delta_changes()) {
+    let (preloaded_symbols, generation, recorded_root, files) = if let Some(stacked) =
+        stacked.filter(|s| s.has_delta_changes())
+    {
         // One base snapshot for the rows and the files: two "latest generation"
         // reads let a commit between them pair rows with another generation's files.
-        stacked
-            .merged_corpus()?
-            .map(|(page, (_, _, files))| (page, files))
+        let Some((page, (_, _, files))) = stacked.merged_corpus()? else {
+            return Ok(unavailable("no persisted generation is available"));
+        };
+        (Some(page.rows), page.generation, page.repo_root, files)
     } else {
-        let mut loaded = store.all_symbols_page_with_files()?;
-        if let (Some((page, _)), Some(stacked)) = (loaded.as_mut(), stacked) {
-            page.repo_root = Some(stacked.worktree_root().to_string_lossy().into_owned());
+        let Some((generation, mut repo_root, files)) = store.latest_generation_files_and_root()?
+        else {
+            return Ok(unavailable("no persisted generation is available"));
+        };
+        if let Some(stacked) = stacked {
+            repo_root = Some(stacked.worktree_root().to_string_lossy().into_owned());
         }
-        loaded
+        (None, generation, repo_root, files)
     };
-    let Some((page, files)) = page_and_files else {
-        return Ok(unavailable("no persisted generation is available"));
-    };
-    let recorded_root = page.repo_root.clone();
-    let root = match page.repo_root.as_deref() {
+    let root = match recorded_root.as_deref() {
         Some(root) => std::path::PathBuf::from(root),
         None => std::env::current_dir()?,
     };
@@ -3381,12 +3383,150 @@ pub fn doc_drift_report_with_stacked(
         docs.truncate(MAX_DOCS);
     }
 
+    enum DocScanOutcome {
+        Withheld,
+        Unread(String),
+        Extracted(Extraction),
+    }
+
+    let scan_one_doc = |doc: &str| -> anyhow::Result<DocScanOutcome> {
+        cancel.check()?;
+        let is_secret = devmap_extract::secret::is_secret_path(doc)
+            || std::fs::canonicalize(root.join(doc))
+                .ok()
+                .and_then(|real| {
+                    real.strip_prefix(&root)
+                        .ok()
+                        .map(|inside| inside.to_string_lossy().replace('\\', "/"))
+                })
+                .is_some_and(|real| devmap_extract::secret::is_secret_path(&real));
+        if is_secret {
+            return Ok(DocScanOutcome::Withheld);
+        }
+        let text = match devmap_extract::safe_fs::read_repo_source(
+            Some(&root),
+            doc,
+            devmap_extract::MAX_SOURCE_BYTES,
+        ) {
+            Ok(text) => text,
+            Err(error) => return Ok(DocScanOutcome::Unread(format!("{doc}: {error}"))),
+        };
+        let extraction = extract_references_cancellable(&text, Some(cancel))?;
+        Ok(DocScanOutcome::Extracted(extraction))
+    };
+
+    let workers = if docs.len() <= 1 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .clamp(1, 4)
+            .min(docs.len())
+    };
+    let scanned_docs: Vec<(&str, DocScanOutcome)> = if workers <= 1 {
+        let mut out = Vec::with_capacity(docs.len());
+        for doc in &docs {
+            out.push((*doc, scan_one_doc(doc)?));
+        }
+        out
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let batches: Vec<Vec<(usize, anyhow::Result<DocScanOutcome>)>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    handles.push(scope.spawn(|| {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= docs.len() {
+                                break;
+                            }
+                            let outcome = scan_one_doc(docs[idx]);
+                            let stop = outcome.is_err();
+                            local.push((idx, outcome));
+                            if stop {
+                                break;
+                            }
+                        }
+                        local
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("doc-drift scan worker panicked"))
+                    .collect()
+            });
+        let mut ordered: Vec<(usize, anyhow::Result<DocScanOutcome>)> =
+            batches.into_iter().flatten().collect();
+        ordered.sort_unstable_by_key(|(idx, _)| *idx);
+        let mut out = Vec::with_capacity(ordered.len());
+        for (idx, outcome) in ordered {
+            out.push((docs[idx], outcome?));
+        }
+        out
+    };
+
+    let symbol_rows: Vec<StoredSymbol> = match preloaded_symbols {
+        Some(rows) => rows,
+        None => {
+            let mut wanted: BTreeSet<String> = BTreeSet::new();
+            let record_symbol =
+                |written: &str, qualifier: &[String], name: &str, wanted: &mut BTreeSet<String>| {
+                    wanted.insert(name.to_string());
+                    let effective_qualifier = if written.contains("::")
+                        && qualifier.first().is_some_and(|first| {
+                            matches!(first.as_str(), "crate" | "self" | "super")
+                        }) {
+                        let skip = qualifier
+                            .iter()
+                            .take_while(|part| matches!(part.as_str(), "crate" | "self" | "super"))
+                            .count();
+                        &qualifier[skip..]
+                    } else {
+                        qualifier
+                    };
+                    if let Some(first) = effective_qualifier.first() {
+                        wanted.insert(first.clone());
+                        let key = crate_key(first);
+                        if key != *first {
+                            wanted.insert(key);
+                        }
+                    }
+                };
+            for (_, outcome) in &scanned_docs {
+                let DocScanOutcome::Extracted(extraction) = outcome else {
+                    continue;
+                };
+                for reference in &extraction.references {
+                    match &reference.spec {
+                        RefSpec::Symbol {
+                            qualifier,
+                            name,
+                            written,
+                        } => record_symbol(written, qualifier, name, &mut wanted),
+                        RefSpec::Link { symbols, .. } => {
+                            for written in symbols {
+                                let (qualifier, name) = split_written(written);
+                                record_symbol(written, &qualifier, &name, &mut wanted);
+                            }
+                        }
+                        RefSpec::PathSpan { .. } => {}
+                    }
+                }
+            }
+            let name_refs: Vec<&str> = wanted.iter().map(String::as_str).collect();
+            store.symbols_by_names_in_generation(generation, &name_refs)?
+        }
+    };
+
     let mut by_name: HashMap<&str, Vec<&StoredSymbol>> = HashMap::new();
     let language_of: HashMap<&str, &str> = files
         .iter()
         .map(|(path, language)| (path.as_str(), language.as_str()))
         .collect();
-    for symbol in &page.rows {
+    for symbol in &symbol_rows {
         // A document defines nothing a document can drift from.
         if language_of.get(symbol.path.as_str()) == Some(&"markdown") {
             continue;
@@ -3434,25 +3574,20 @@ pub fn doc_drift_report_with_stacked(
     let mut unread: Vec<String> = Vec::new();
     let mut withheld = 0u32;
     let mut capped_docs = 0u32;
-    for doc in docs {
+    for (doc, outcome) in &scanned_docs {
         cancel.check()?;
-        if resolver.is_secret(doc) {
-            withheld += 1;
-            continue;
-        }
-        let text = match devmap_extract::safe_fs::read_repo_source(
-            Some(&root),
-            doc,
-            devmap_extract::MAX_SOURCE_BYTES,
-        ) {
-            Ok(text) => text,
-            Err(error) => {
-                unread.push(format!("{doc}: {error}"));
+        let extraction = match outcome {
+            DocScanOutcome::Withheld => {
+                withheld += 1;
                 continue;
             }
+            DocScanOutcome::Unread(msg) => {
+                unread.push(msg.clone());
+                continue;
+            }
+            DocScanOutcome::Extracted(extraction) => extraction,
         };
         docs_scanned += 1;
-        let extraction = extract_references_cancellable(&text, Some(cancel))?;
         references = references.saturating_add(extraction.candidates());
         if extraction.truncated {
             capped_docs += 1;
