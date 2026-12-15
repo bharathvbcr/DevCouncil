@@ -3563,9 +3563,7 @@ fn symbol_exemption_index_from_maps(
                 .contains(&(ext.file_path.clone(), sym.qualified_name.clone()))
                 || dispatch_only.contains(&(ext.file_path.clone(), sym.name.clone()));
             let heritage = (!reached_only_by_dispatch)
-                .then(|| {
-                    reached_through_a_supertype(&ext.file_path, &identity, &supertypes, called)
-                })
+                .then(|| reached_through_a_supertype(&ext.file_path, &identity, supertypes, called))
                 .flatten();
 
             let reason: Option<String> = wired

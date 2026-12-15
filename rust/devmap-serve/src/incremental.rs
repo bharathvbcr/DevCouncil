@@ -718,24 +718,13 @@ fn collect_symbol_and_import_diff(
         changed_names.insert(sig.0.to_string());
     }
 
-    fn import_sig(
-        i: &ExtractedImport,
-    ) -> (
-        &str,
-        &str,
-        &[String],
-        &[String],
-        Option<&str>,
-        Option<&devmap_extract::model::PathLoad>,
-    ) {
-        (
-            i.raw_import.as_str(),
-            i.module_specifier.as_str(),
-            i.imported_names.as_slice(),
-            i.local_names.as_slice(),
-            i.alias.as_deref(),
-            i.path_load.as_ref(),
-        )
+    fn imports_equal(bi: &ExtractedImport, ai: &ExtractedImport) -> bool {
+        bi.raw_import == ai.raw_import
+            && bi.module_specifier == ai.module_specifier
+            && bi.imported_names == ai.imported_names
+            && bi.local_names == ai.local_names
+            && bi.alias == ai.alias
+            && bi.path_load == ai.path_load
     }
     let imports_changed = match (before, after) {
         (Some(b), Some(a)) => {
@@ -743,7 +732,7 @@ fn collect_symbol_and_import_diff(
                 || b.imports
                     .iter()
                     .zip(a.imports.iter())
-                    .any(|(bi, ai)| import_sig(bi) != import_sig(ai))
+                    .any(|(bi, ai)| !imports_equal(bi, ai))
         }
         (None, Some(_)) | (Some(_), None) => true,
         (None, None) => false,

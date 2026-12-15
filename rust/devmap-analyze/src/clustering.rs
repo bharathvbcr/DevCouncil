@@ -258,7 +258,7 @@ fn detect_communities_from_adj(
             let (sub_part, sub_converged) = louvain(&sub_graph, MAX_PASSES, MAX_LOCAL_ROUNDS);
             all_converged &= sub_converged;
             let sub_part = split_disconnected(&sub_graph, &sub_part);
-            build_sub_clusters(&names, &node_ids, &sub_graph, &sub_part)
+            build_sub_clusters(names, &node_ids, &sub_graph, &sub_part)
         } else {
             Vec::new()
         };
@@ -326,7 +326,7 @@ fn detect_communities_from_adj(
             .collect();
         report.dominant_area = dominant_directory_area(&report.members);
         report.member_centrality =
-            rank_member_centrality(&report.members, &ids, &index, &base, &inbound_callers);
+            rank_member_centrality(&report.members, &ids, index, &base, inbound_callers);
     }
 
     CommunityDetection {
