@@ -128,7 +128,7 @@ fn schema_17_tasks_with_plain_text_owner_survive_upgrade_to_18() {
 
     let report = store.upgrade_workbench_profile().unwrap();
     assert_eq!(report.from, 17);
-    assert_eq!(report.to, 18);
+    assert_eq!(report.to, 19);
 
     let loaded = call(&store, "items.get", r#"{"id":"legacy-1"}"#);
     assert_eq!(
