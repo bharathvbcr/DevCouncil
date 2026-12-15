@@ -1,5 +1,18 @@
 # agenttokens: does DevCouncil save an agent tokens?
 
+> **DEPRECATED:** This standalone harness is deprecated. DevMap lift evaluation
+> has been unified into `bharathvbcr/Manvi`'s multi-provider, OS-contained
+> `manvibench` harness (`manvi/cmd/manvibench/` with `--devmap-mode=off|on`,
+> `--devmap-bin`, and `--devmap-sha256`), using multi-language external
+> repository fixtures in `bench/tasks-devmap/`, repository regression
+> verification in `python3 -m mh.bench verify`, and bootstrapped `wall_s`,
+> token, cost, and pass-rate lift reporting with an identical-repeat
+> noise-floor gate in `bench/compare.py`.
+>
+> See `bharathvbcr/Manvi: docs/research/devmap-agent-lift.md` for the unified
+> protocol and refuting study results. [PREREG.md](PREREG.md) is preserved here
+> as the historical record of the `cl-main` study.
+
 A paired A/B harness: the same headless Claude Code session, same model, prompt
 and toolchain, on the same task tree, with (arm D) and without (arm V)
 DevCouncil installed. It measures total tokens (every model, cache included) and
