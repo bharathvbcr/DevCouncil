@@ -81,3 +81,6 @@ rayon.workspace = true
 [[example]]
 name = "worktree_stress"
 path = "examples/worktree_stress/main.rs"
+
+[package.metadata.dist]
+formula = "devmap"

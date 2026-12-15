@@ -44,6 +44,41 @@ var RequiredArchives = []string{
 	"devmap-cli-x86_64-pc-windows-msvc.zip",
 }
 
+// StandaloneBundleTarget identifies a platform standalone bundle built by
+// build-standalone-bundles in .github/workflows/release.yml.
+type StandaloneBundleTarget struct {
+	OS   string
+	Arch string
+	Ext  string
+}
+
+// RequiredStandaloneTargets is every standalone bundle platform a release must
+// carry (each with its accompanying .sha256 file).
+var RequiredStandaloneTargets = []StandaloneBundleTarget{
+	{OS: "linux", Arch: "amd64", Ext: "tar.gz"},
+	{OS: "darwin", Arch: "arm64", Ext: "tar.gz"},
+	{OS: "darwin", Arch: "amd64", Ext: "tar.gz"},
+	{OS: "windows", Arch: "amd64", Ext: "zip"},
+}
+
+// RequiredStandaloneBundles returns the four standalone bundle archives and
+// their .sha256 files expected for a release tag or version (e.g. "v0.2.4" or
+// "0.2.4").
+func RequiredStandaloneBundles(tag string) []string {
+	if tag == "" {
+		return nil
+	}
+	if !strings.HasPrefix(tag, "v") {
+		tag = "v" + tag
+	}
+	out := make([]string, 0, len(RequiredStandaloneTargets)*2)
+	for _, t := range RequiredStandaloneTargets {
+		asset := fmt.Sprintf("devcouncil_%s_%s_%s.%s", tag, t.OS, t.Arch, t.Ext)
+		out = append(out, asset, asset+".sha256")
+	}
+	return out
+}
+
 // RequiredInstallers is every installer asset a release must carry. The
 // README's `curl | sh` and `irm | iex` lines download these by name, so a
 // release without one breaks a documented install command. Optional kinds
@@ -1070,6 +1105,11 @@ func Inspect(src Sources, opts Options) Result {
 		}
 		if missing := MissingArchives(opts.ArtifactsDir, required); len(missing) > 0 {
 			errs = append(errs, "required release installers missing: "+strings.Join(missing, ", "))
+		}
+		if identity != "" {
+			if missing := MissingArchives(opts.ArtifactsDir, RequiredStandaloneBundles("v"+identity)); len(missing) > 0 {
+				errs = append(errs, "required standalone bundles missing: "+strings.Join(missing, ", "))
+			}
 		}
 	}
 

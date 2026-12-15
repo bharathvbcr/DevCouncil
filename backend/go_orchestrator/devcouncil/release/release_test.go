@@ -381,10 +381,10 @@ func TestInspectRequiresTheDevmapFormulaNameWhenHomebrewIsOn(t *testing.T) {
 func TestInspectRequiresTheFormulaOnlyWhenHomebrewIsDeclared(t *testing.T) {
 	root := scratchTree(t, defaultTree())
 	art := filepath.Join(root, "artifacts")
-	for _, name := range append(append([]string{}, RequiredArchives...), RequiredInstallers...) {
+	for _, name := range append(append(append([]string{}, RequiredArchives...), RequiredInstallers...), RequiredStandaloneBundles("v0.2.0")...) {
 		write(t, filepath.Join(art, name), "x")
 	}
-	// Homebrew off (the shipped config): no formula is needed.
+	// Homebrew off: no formula is needed.
 	mustEqual(t, Inspect(DefaultSources(root), Options{ArtifactsDir: art}).Errors, []string(nil))
 
 	// Homebrew on: the formula becomes a required asset.
@@ -396,6 +396,75 @@ func TestInspectRequiresTheFormulaOnlyWhenHomebrewIsDeclared(t *testing.T) {
 		t.Fatalf("errors: %v", errs)
 	}
 	write(t, filepath.Join(art, "devmap.rb"), "x")
+	mustEqual(t, Inspect(DefaultSources(root), Options{ArtifactsDir: art}).Errors, []string(nil))
+}
+
+func TestInspectRejectsWrongHomebrewFormulaName(t *testing.T) {
+	root := scratchTree(t, defaultTree())
+	write(t, filepath.Join(root, "dist-workspace.toml"),
+		distWorkspaceWithInstallers("installers = [\"shell\", \"powershell\", \"homebrew\"]\ntap = \"owner/homebrew-tap\"\n"))
+	write(t, filepath.Join(root, "rust", "devmap-cli", "Cargo.toml"),
+		"[package]\nname = \""+DistPackage+"\"\nversion.workspace = true\n[package.metadata.dist]\nformula = \"devmap-cli\"\n")
+	if errs := Inspect(DefaultSources(root), Options{}).Errors; !anyContains(errs, "formula", "devmap") {
+		t.Fatalf("errors: %v", errs)
+	}
+}
+
+func TestRequiredStandaloneBundlesIncludesAllFourTargetsAndChecksums(t *testing.T) {
+	want := []string{
+		"devcouncil_v0.2.0_linux_amd64.tar.gz",
+		"devcouncil_v0.2.0_linux_amd64.tar.gz.sha256",
+		"devcouncil_v0.2.0_darwin_arm64.tar.gz",
+		"devcouncil_v0.2.0_darwin_arm64.tar.gz.sha256",
+		"devcouncil_v0.2.0_darwin_amd64.tar.gz",
+		"devcouncil_v0.2.0_darwin_amd64.tar.gz.sha256",
+		"devcouncil_v0.2.0_windows_amd64.zip",
+		"devcouncil_v0.2.0_windows_amd64.zip.sha256",
+	}
+	mustEqual(t, RequiredStandaloneBundles("v0.2.0"), want)
+	mustEqual(t, RequiredStandaloneBundles("0.2.0"), want)
+	mustEqual(t, RequiredStandaloneBundles(""), []string(nil))
+}
+
+func TestInspectFailsWhenAStandaloneBundleOrChecksumIsMissing(t *testing.T) {
+	root := scratchTree(t, defaultTree())
+	art := filepath.Join(root, "artifacts")
+	for _, name := range append(append([]string{}, RequiredArchives...), RequiredInstallers...) {
+		write(t, filepath.Join(art, name), "x")
+	}
+	// None of the standalone bundles are present yet.
+	errs := Inspect(DefaultSources(root), Options{ArtifactsDir: art}).Errors
+	for _, asset := range RequiredStandaloneBundles("v0.2.0") {
+		if !anyContains(errs, "standalone bundles missing", asset) {
+			t.Fatalf("%s not named; errors: %v", asset, errs)
+		}
+	}
+
+	// Populate all except the Windows zip and its checksum.
+	bundles := RequiredStandaloneBundles("v0.2.0")
+	for _, name := range bundles {
+		if strings.Contains(name, "windows_amd64") {
+			continue
+		}
+		write(t, filepath.Join(art, name), "x")
+	}
+	errs = Inspect(DefaultSources(root), Options{ArtifactsDir: art}).Errors
+	if !anyContains(errs, "standalone bundles missing", "devcouncil_v0.2.0_windows_amd64.zip") {
+		t.Fatalf("missing windows zip not reported; errors: %v", errs)
+	}
+	if !anyContains(errs, "standalone bundles missing", "devcouncil_v0.2.0_windows_amd64.zip.sha256") {
+		t.Fatalf("missing windows zip sha256 not reported; errors: %v", errs)
+	}
+
+	// Add the zip but still omit its .sha256.
+	write(t, filepath.Join(art, "devcouncil_v0.2.0_windows_amd64.zip"), "x")
+	errs = Inspect(DefaultSources(root), Options{ArtifactsDir: art}).Errors
+	if !anyContains(errs, "standalone bundles missing", "devcouncil_v0.2.0_windows_amd64.zip.sha256") {
+		t.Fatalf("missing windows zip sha256 not reported; errors: %v", errs)
+	}
+
+	// Complete set passes.
+	write(t, filepath.Join(art, "devcouncil_v0.2.0_windows_amd64.zip.sha256"), "x")
 	mustEqual(t, Inspect(DefaultSources(root), Options{ArtifactsDir: art}).Errors, []string(nil))
 }
 
@@ -440,7 +509,7 @@ func TestInspectFailsWhenHomebrewHasNoTap(t *testing.T) {
 func TestInspectFailsWhenArtifactsCarryEveryArchiveButNoInstaller(t *testing.T) {
 	root := scratchTree(t, defaultTree())
 	art := filepath.Join(root, "artifacts")
-	for _, name := range RequiredArchives {
+	for _, name := range append(append([]string{}, RequiredArchives...), RequiredStandaloneBundles("v0.2.0")...) {
 		write(t, filepath.Join(art, name), "x")
 	}
 	errs := Inspect(DefaultSources(root), Options{ArtifactsDir: art}).Errors
@@ -705,6 +774,23 @@ func TestThisRepositoryOnlyDistablesTheCLIPackage(t *testing.T) {
 func TestThisRepositoryIsConsistent(t *testing.T) {
 	result := Inspect(DefaultSources(repoRoot(t)), Options{})
 	mustEqual(t, result.Errors, []string(nil))
+}
+
+func TestThisRepositoryEnablesHomebrewWithDevmapFormula(t *testing.T) {
+	root := repoRoot(t)
+	distToml := readFile(t, filepath.Join(root, "dist-workspace.toml"))
+	installers := ParseDistWorkspaceInstallers(distToml)
+	if !slices.Contains(installers, "homebrew") {
+		t.Fatalf("dist-workspace.toml installers = %v; want homebrew", installers)
+	}
+	art := t.TempDir()
+	res := Inspect(DefaultSources(root), Options{ArtifactsDir: art})
+	if !anyContains(res.Errors, "missing", "devmap.rb") {
+		t.Fatalf("expected devmap.rb to be required; errors: %v", res.Errors)
+	}
+	if !anyContains(res.Errors, "standalone bundles missing", "devcouncil_v"+res.Version+"_windows_amd64.zip") {
+		t.Fatalf("expected windows standalone bundle to be required; errors: %v", res.Errors)
+	}
 }
 
 func TestLiteralStringMembersAndTargetsAreNotSkipped(t *testing.T) {

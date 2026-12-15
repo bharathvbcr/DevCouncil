@@ -506,9 +506,11 @@ jobs:
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
-  # Build standalone macOS + Linux bundles (`devcouncil_${TAG}_${OS}_${ARCH}.tar.gz`
-  # + `.sha256`) containing `devmap`, `dcverify`, `dcredact`, and `devcouncil`
-  # for action.yml and standalone consumers. Never restores Actions caches.
+  # Build standalone macOS, Linux, and Windows bundles
+  # (`devcouncil_${TAG}_${OS}_${ARCH}.tar.gz` on Unix, `.zip` on Windows, plus
+  # `.sha256`) containing `devcouncil`, `devmap`, `dcverify`, `dcstore`,
+  # `dcgrep`, and `dcredact` for action.yml and standalone consumers. Never
+  # restores Actions caches.
   build-standalone-bundles:
     name: build-standalone-bundles (${{ matrix.os }}/${{ matrix.arch }})
     permissions:
@@ -530,6 +532,9 @@ jobs:
           - runner: macos-15-intel
             os: darwin
             arch: amd64
+          - runner: windows-2022
+            os: windows
+            arch: amd64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -542,10 +547,11 @@ jobs:
           cache: false
       - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-gusset
-      - name: Build release devmap, dcverify, and dcredact (schema 30)
+      - name: Build release devmap, dcverify, dcstore, dcgrep, and dcredact (schema 30)
+        shell: bash
         working-directory: rust
-        run: cargo build --locked --release -p devmap-cli --bin devmap -p dc-verify --bin dcverify -p dc-redact-cli --bin dcredact
-      - name: Build devcouncil and package verified standalone tarball + sha256
+        run: cargo build --locked --release -p devmap-cli --bin devmap -p dc-verify --bin dcverify -p dc-store --bin dcstore -p dc-grep --bin dcgrep -p dc-redact-cli --bin dcredact
+      - name: Build devcouncil and package verified standalone bundle + sha256
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
@@ -560,7 +566,13 @@ jobs:
               exit 1
               ;;
           esac
-          DEVMAP_VER="$(./rust/target/release/devmap --version)"
+          EXT=""
+          TEMP_ROOT="$RUNNER_TEMP"
+          if [[ "$BUNDLE_OS" == "windows" ]]; then
+            EXT=".exe"
+            TEMP_ROOT="$(cygpath -u "$RUNNER_TEMP")"
+          fi
+          DEVMAP_VER="$(./rust/target/release/devmap${EXT} --version)"
           printf 'Built %s\n' "$DEVMAP_VER"
           case "$DEVMAP_VER" in
             *"store schema 30"*) ;;
@@ -570,19 +582,30 @@ jobs:
               ;;
           esac
 
-          OUT_DIR="${RUNNER_TEMP}/standalone-out"
-          STAGE_DIR="${RUNNER_TEMP}/standalone-stage"
+          OUT_DIR="${TEMP_ROOT}/standalone-out"
+          STAGE_DIR="${TEMP_ROOT}/standalone-stage"
           rm -rf "$OUT_DIR" "$STAGE_DIR"
           mkdir -p "$OUT_DIR" "$STAGE_DIR"
 
-          (cd backend/go_orchestrator && go build -o "${STAGE_DIR}/devcouncil" ./cmd/devcouncil)
-          cp rust/target/release/devmap "${STAGE_DIR}/devmap"
-          cp rust/target/release/dcverify "${STAGE_DIR}/dcverify"
-          cp rust/target/release/dcredact "${STAGE_DIR}/dcredact"
-          chmod +x "${STAGE_DIR}/devcouncil" "${STAGE_DIR}/devmap" "${STAGE_DIR}/dcverify" "${STAGE_DIR}/dcredact"
+          if [[ "$BUNDLE_OS" == "windows" ]]; then
+            # setup-gusset skips the Unix-only Gusset staticlib on Windows.
+            (cd backend/go_orchestrator && CGO_ENABLED=0 go build -o "${STAGE_DIR}/devcouncil.exe" ./cmd/devcouncil)
+          else
+            (cd backend/go_orchestrator && go build -o "${STAGE_DIR}/devcouncil" ./cmd/devcouncil)
+          fi
+          for bin in devmap dcverify dcstore dcgrep dcredact; do
+            cp "rust/target/release/${bin}${EXT}" "${STAGE_DIR}/${bin}${EXT}"
+          done
 
-          ASSET="devcouncil_${RELEASE_TAG}_${BUNDLE_OS}_${BUNDLE_ARCH}.tar.gz"
-          tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" devcouncil devmap dcverify dcredact
+          if [[ "$BUNDLE_OS" == "windows" ]]; then
+            ASSET="devcouncil_${RELEASE_TAG}_${BUNDLE_OS}_${BUNDLE_ARCH}.zip"
+            DEST_WIN="$(cygpath -w "${OUT_DIR}/${ASSET}")"
+            (cd "${STAGE_DIR}" && powershell.exe -NoProfile -Command "Compress-Archive -Path devcouncil.exe,devmap.exe,dcverify.exe,dcstore.exe,dcgrep.exe,dcredact.exe -DestinationPath '${DEST_WIN}'")
+          else
+            chmod +x "${STAGE_DIR}/devcouncil" "${STAGE_DIR}/devmap" "${STAGE_DIR}/dcverify" "${STAGE_DIR}/dcstore" "${STAGE_DIR}/dcgrep" "${STAGE_DIR}/dcredact"
+            ASSET="devcouncil_${RELEASE_TAG}_${BUNDLE_OS}_${BUNDLE_ARCH}.tar.gz"
+            tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" devcouncil devmap dcverify dcstore dcgrep dcredact
+          fi
           (
             cd "$OUT_DIR"
             if command -v sha256sum >/dev/null 2>&1; then
@@ -723,8 +746,8 @@ jobs:
   # formula list is read line by line from the plan instead of word-split.
   # Needs the bharathvbcr/homebrew-tap repository and a HOMEBREW_TAP_TOKEN
   # secret (a token that can push to that repository only). Prereleases skip.
-  # It runs only when the plan names the devmap.rb formula, which happens only
-  # while dist-workspace.toml declares the homebrew installer (off for now).
+  # It runs whenever the plan names the devmap.rb formula, which happens
+  # because dist-workspace.toml declares the homebrew installer.
   publish-homebrew-formula:
     permissions:
       "contents": "read"
