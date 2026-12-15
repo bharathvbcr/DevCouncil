@@ -1092,7 +1092,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// constructor references and keeps `super.m()` / `Interface.super.m()` calls
 /// with a `super` receiver. A v125 Java row has none of those calls. (Its
 /// branch did not bump; the merge takes 126.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "126";
+///
+/// v127 skips framework route extraction for test files (`is_test_path`),
+/// excludes comments, string/raw-string literals, and Rust `#[cfg(test)]` /
+/// `#[test]` items via the syntax tree, and adds deterministic `hyper` route
+/// extraction for Rust handlers. A v126 cached payload retains test-fixture
+/// routes and lacks `hyper` endpoints.
+/// (Its branch stamped 124; the merge takes 127.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "127";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
