@@ -23,11 +23,13 @@ pub mod unwired;
 pub use scoping::*;
 
 pub use arch::{
-    analyze_architecture, diff_architecture, infer_subsystem, is_architectural_edge_kind,
-    is_excluded_cycle_path, is_module_barrel, normalize_go_package_target, ArchAnalysis, ArchDiff,
-    BoundaryConfig, BoundaryDefaults, BoundaryRule, BoundaryViolation, RuleAction, SubsystemCycle,
-    SubsystemDef, SubsystemEdge, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE, SUBSYSTEM_CYCLE_CAP,
-    SUBSYSTEM_CYCLE_EDGE_CAP,
+    analyze_architecture, analyze_architecture_with_context, diff_architecture,
+    diff_architecture_with_context, infer_layer, infer_subsystem, is_architectural_edge_kind,
+    is_excluded_cycle_path, is_module_barrel, layer_rank, normalize_go_package_target,
+    resolve_subsystem_with_context, ArchAnalysis, ArchContext, ArchDiff, BoundaryConfig,
+    BoundaryDefaults, BoundaryRule, BoundaryViolation, RuleAction, SubsystemCycle, SubsystemDef,
+    SubsystemEdge, SubsystemGranularity, DEFAULT_LAYER_DIRECTION_ACTION,
+    DEFAULT_SUBSYSTEM_MIN_CONFIDENCE, SUBSYSTEM_CYCLE_CAP, SUBSYSTEM_CYCLE_EDGE_CAP,
 };
 pub use bloat::{
     analyze_bloat, symbol_sizes_from_extractions, BloatSummary, BloatThresholds, GodFile,

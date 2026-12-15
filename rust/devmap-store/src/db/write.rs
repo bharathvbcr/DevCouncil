@@ -2440,13 +2440,23 @@ impl Store {
 
         // v36: normalized architectural layers, subsystems, file membership,
         // and cross-subsystem edges so live queries never read `analysis_json`.
-        {
+        let (arch_layer_ranks, arch_subsystem_layers) = {
             let arch = crate::architecture::derive_generation_architecture(
                 gen_id,
                 extractions,
                 resolution,
                 analysis,
             );
+            let layer_ranks: std::collections::BTreeMap<String, i32> = arch
+                .layers
+                .iter()
+                .map(|l| (l.layer_name.clone(), l.rank))
+                .collect();
+            let subsystem_layers: std::collections::BTreeMap<String, String> = arch
+                .subsystems
+                .iter()
+                .map(|s| (s.subsystem_id.clone(), s.layer_name.clone()))
+                .collect();
             let mut insert_layer = tx.prepare(
                 "INSERT INTO generation_layers
                  (generation_id, layer_name, rank, subsystem_count, file_count)
@@ -2523,7 +2533,8 @@ impl Store {
                     sample_edges_json,
                 ])?;
             }
-        }
+            (layer_ranks, subsystem_layers)
+        };
 
         // D17: the unresolved-call ledger. Written inside the same transaction
         // as everything else, so a generation can never be observable while
@@ -3312,11 +3323,37 @@ impl Store {
             .as_ref()
             .and_then(|cfg| cfg.defaults.min_confidence)
             .unwrap_or(devmap_analyze::DEFAULT_SUBSYSTEM_MIN_CONFIDENCE);
-        let arch_summary = devmap_analyze::analyze_architecture(
+        let package_roots: Vec<String> = opts
+            .package_manifests
+            .as_ref()
+            .map(|manifests| {
+                manifests
+                    .non_root_packages()
+                    .into_iter()
+                    .map(|pkg| pkg.root_dir.clone())
+                    .filter(|dir| !dir.is_empty() && dir != ".")
+                    .collect()
+            })
+            .unwrap_or_default();
+        let arch_ctx = devmap_analyze::ArchContext {
+            granularity: boundary_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.defaults.granularity)
+                .unwrap_or_default(),
+            package_roots,
+            subsystem_layers: arch_subsystem_layers,
+            layer_ranks: arch_layer_ranks,
+            default_layer_checks: boundary_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.defaults.default_layer_checks)
+                .unwrap_or(true),
+        };
+        let arch_summary = devmap_analyze::analyze_architecture_with_context(
             &resolution.edges,
             boundary_cfg.as_ref(),
             arch_min_conf,
             usize::MAX,
+            &arch_ctx,
         );
 
         tx.execute(

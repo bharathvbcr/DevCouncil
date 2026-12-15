@@ -1386,6 +1386,16 @@
             "maxLength": 4096,
             "type": "string"
           },
+          "granularity": {
+            "default": "package",
+            "description": "Subsystem grouping granularity when no boundaries.toml subsystem glob matches.",
+            "enum": [
+              "package",
+              "directory",
+              "layer"
+            ],
+            "type": "string"
+          },
           "min_confidence": {
             "default": 0.9,
             "description": "Minimum edge confidence to include in subsystem cycle and boundary checks.",

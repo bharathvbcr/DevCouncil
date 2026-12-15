@@ -2679,11 +2679,11 @@ exists and nothing was checked.",
             }),
         ),
         "arch_check" => (
-            "Subsystem-level cycle detection, declarative layer boundary enforcement, and \
-generation-over-generation structural diffs. Groups production files into subsystems (automatically \
-from crates, Go packages, JS/TS packages, or parent directories, or from .devcouncil/boundaries.toml), \
+            "Subsystem-level cycle detection, declarative and default layer boundary enforcement, and \
+generation-over-generation structural diffs. Groups production files by package root (default), \
+parent directory, or architectural layer (overridden by .devcouncil/boundaries.toml), \
 excludes test paths and module barrel roots (__init__.py, lib.rs, mod.rs, JS/TS index.*), resolves Go \
-package:* import targets, and checks high-confidence Imports, Calls, Implements, and Extends edges.",
+package:* import targets, and checks high-confidence Imports, Calls, Implements, Extends, and WiredTo edges.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2691,6 +2691,12 @@ package:* import targets, and checks high-confidence Imports, Calls, Implements,
                         "type": "string",
                         "maxLength": 4096,
                         "description": "Optional path to a boundaries TOML config file (defaults to .devcouncil/boundaries.toml if present)."
+                    },
+                    "granularity": {
+                        "type": "string",
+                        "enum": ["package", "directory", "layer"],
+                        "default": "package",
+                        "description": "Subsystem grouping granularity when no boundaries.toml subsystem glob matches."
                     },
                     "min_confidence": {
                         "type": "number",
@@ -3666,6 +3672,9 @@ Candidate list to verify, not a delete list.",
                 "available": {"type": "boolean",
                     "description": "False when no generation is persisted: nothing was checked."},
                 "generation_id": {"type": "integer"},
+                "granularity": {"type": "string",
+                    "enum": ["package", "directory", "layer"],
+                    "description": "Effective subsystem grouping granularity used for this run."},
                 "min_confidence": {"type": "number"},
                 "config_path": {"type": "string"},
                 "subsystems_analyzed": {"type": "integer"},
@@ -3675,7 +3684,7 @@ Candidate list to verify, not a delete list.",
                     "description": "Deterministic strongly connected components of two or more subsystems with offending cross-subsystem edges."},
                 "subsystem_cycles_total": {"type": "integer"},
                 "boundary_violations": {"type": "array",
-                    "description": "High-confidence cross-subsystem edges violating allow/deny rules in the boundary config."},
+                    "description": "High-confidence cross-subsystem edges violating explicit boundary rules or default layer-direction checks."},
                 "boundary_violations_total": {"type": "integer"},
                 "max_cycles": {"type": "integer"},
                 "budget_exceeded": {"type": "boolean"},
@@ -3684,7 +3693,7 @@ Candidate list to verify, not a delete list.",
                     "description": "Present when `since` was passed: new/resolved cycles, violations, and added/removed cross-subsystem edges."},
                 "note": {"type": "string"}
             },
-            "required": ["available", "min_confidence", "subsystems_analyzed",
+            "required": ["available", "granularity", "min_confidence", "subsystems_analyzed",
                 "cross_subsystem_edges_total", "cross_subsystem_pairs",
                 "subsystem_cycles", "subsystem_cycles_total",
                 "boundary_violations", "boundary_violations_total",

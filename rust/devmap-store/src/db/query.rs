@@ -3012,6 +3012,15 @@ impl Store {
         Ok(Some(Self::architecture_in(&snapshot, gen)?))
     }
 
+    /// Read normalized architectural rows for a specific generation.
+    pub fn architecture_for_generation(
+        &self,
+        gen: u32,
+    ) -> Result<crate::architecture::StoredArchitecture> {
+        let conn = lock_conn(&self.conn)?;
+        Self::architecture_in(&conn, gen)
+    }
+
     /// Read normalized architectural rows for one generation.
     pub(crate) fn architecture_in(
         snapshot: &Connection,

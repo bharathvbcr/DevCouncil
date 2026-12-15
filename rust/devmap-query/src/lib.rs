@@ -95,6 +95,7 @@ pub use code_graph::{
     write_verbose_code_graph_atomically, CODE_GRAPH_COMPACT_ENCODING, CODE_GRAPH_EXPORT_MAX_BYTES,
     CODE_GRAPH_SCHEMA_VERSION, CODE_GRAPH_TOP_LEVEL_KEYS, EDGE_KIND_LABELS,
 };
+pub use devmap_analyze::SubsystemGranularity;
 pub use diff_check::{
     diff_check_store, is_diff_check_eligible, DiffCheckDegraded, DiffCheckFinding,
     DiffCheckFindingKind, DiffCheckOptions, DiffCheckReport,

@@ -797,6 +797,8 @@ pub enum IpcCommand {
         min_confidence: Option<f32>,
         #[serde(default)]
         since: Option<u32>,
+        #[serde(default)]
+        granularity: Option<String>,
     },
     /// Test files reachable through the inbound blast radius of some targets.
     Affected {
@@ -1585,6 +1587,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
         IpcCommand::ArchCheck {
             config,
             min_confidence,
+            granularity,
             ..
         } => {
             if let Some(path) = config {
@@ -1599,6 +1602,13 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 if !conf.is_finite() || !(0.0..=1.0).contains(conf) {
                     return Err(format!(
                         "arch_check min_confidence must be in 0.0..=1.0, got {conf}"
+                    ));
+                }
+            }
+            if let Some(raw) = granularity {
+                if raw.parse::<devmap_query::SubsystemGranularity>().is_err() {
+                    return Err(format!(
+                        "arch_check granularity must be one of package, directory, layer; got {raw:?}"
                     ));
                 }
             }
@@ -2705,13 +2715,24 @@ pub(crate) fn dispatch_with_stacked(
             config,
             min_confidence,
             since,
-        } => Ok(serde_json::to_value(engine.arch_check(
-            &devmap_query::ArchCheckOptions {
-                config_path: config,
-                min_confidence,
-                since_generation: since,
-            },
-        )?)?),
+            granularity,
+        } => {
+            let parsed_granularity = granularity
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<devmap_query::SubsystemGranularity>()
+                        .map_err(|err| anyhow::anyhow!(err))
+                })
+                .transpose()?;
+            Ok(serde_json::to_value(engine.arch_check(
+                &devmap_query::ArchCheckOptions {
+                    config_path: config,
+                    min_confidence,
+                    since_generation: since,
+                    granularity: parsed_granularity,
+                },
+            )?)?)
+        }
         IpcCommand::Affected {
             targets,
             budget,
