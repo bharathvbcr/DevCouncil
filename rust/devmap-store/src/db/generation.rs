@@ -530,7 +530,7 @@ impl Store {
         }
         let mut stmt = conn.prepare(
             "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
-                    e.edge_kind, e.confidence, e.resolution
+                    e.edge_kind, e.confidence, e.resolution, e.access_mode
                FROM edge_rows e
                JOIN paths sp ON sp.id = e.source_file_id
                JOIN paths tp ON tp.id = e.target_file_id
@@ -549,6 +549,7 @@ impl Store {
                 edge_kind: row.get(4)?,
                 confidence: row.get::<_, f64>(5)? as f32,
                 resolution: row.get(6)?,
+                access_mode: row.get(7)?,
             })
         })?;
         let edges: Vec<crate::StoredEdge> = rows.collect::<Result<_>>()?;

@@ -2089,7 +2089,33 @@ CREATE INDEX IF NOT EXISTS idx_generation_package_deps_target
     ON generation_package_deps(generation_id, target_package_id);
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 39;
+/// v40: additive nullable `access_mode` column on `edge_rows` (and projected
+/// by the `generation_edges` view) so graph queries can read persisted
+/// `"read"`, `"write"`, `"read_write"` access semantics directly without
+/// bounded extraction-payload hydration. Existing rows keep NULL (unrecorded);
+/// v30 readers never select `access_mode`, so `MIN_READER_SCHEMA_VERSION` stays 30.
+pub const MIGRATION_V39_TO_V40: &str = r#"
+ALTER TABLE edge_rows ADD COLUMN access_mode TEXT;
+DROP VIEW IF EXISTS generation_edges;
+CREATE VIEW generation_edges AS
+SELECT g.id              AS generation_id,
+       e.edge_id         AS ordinal,
+       e.source_file_id  AS source_file_id,
+       e.target_file_id  AS target_file_id,
+       e.source_symbol   AS source_symbol,
+       e.target_symbol   AS target_symbol,
+       e.edge_kind       AS edge_kind,
+       e.confidence      AS confidence,
+       e.resolution      AS resolution,
+       e.candidate_total AS candidate_total,
+       e.access_mode     AS access_mode
+  FROM edge_rows e
+  JOIN generations g
+    ON g.id >= e.valid_from
+   AND (e.valid_to IS NULL OR g.id < e.valid_to);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 40;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2142,6 +2168,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (37, 30),
     (38, 30),
     (39, 30),
+    (40, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2240,6 +2267,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V37_TO_V38,
     // v39 adds generation-scoped package boundary tables.
     MIGRATION_V38_TO_V39,
+    // v40 adds nullable `access_mode` on `edge_rows` and projects it via `generation_edges`.
+    MIGRATION_V39_TO_V40,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

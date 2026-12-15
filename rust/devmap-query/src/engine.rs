@@ -402,6 +402,7 @@ impl<'a> StoreQueryEngine<'a> {
                     edge_kind: rec.edge_kind,
                     confidence,
                     resolution: None,
+                    access_mode: rec.access_mode,
                 });
             }
         }
@@ -410,6 +411,24 @@ impl<'a> StoreQueryEngine<'a> {
             self.cancel.check()?;
             self.latest_extraction_for_path(path)
         })
+    }
+
+    /// Bounded on-demand hydration fallback for `EdgeKind::References` edges
+    /// whose stored `access_mode` is `None` (legacy pre-v40 or unrecorded rows).
+    ///
+    /// Returns the number of distinct source files skipped beyond
+    /// `DEFAULT_HYDRATION_FILE_BUDGET`. On freshly indexed v40 stores where
+    /// reference edges carry persisted `access_mode`, this returns `Ok(0)`
+    /// without decompressing any `extraction_json` blobs.
+    fn hydrate_missing_access_modes(&self, edges: &mut [ResolvedEdge]) -> anyhow::Result<usize> {
+        crate::access::hydrate_missing_resolved_access_modes(
+            edges,
+            crate::access::DEFAULT_HYDRATION_FILE_BUDGET,
+            |path| {
+                self.cancel.check()?;
+                self.latest_extraction_for_path(path)
+            },
+        )
     }
 
     /// Run `hook` between building an answer and reading its freshness verdict.
@@ -783,11 +802,16 @@ impl<'a> StoreQueryEngine<'a> {
                 devmap_analyze::combine_reasons(corpus, file_sites),
             );
             self.cancel.check()?;
-            let edges = snapshot
+            let mut edges = snapshot
                 .edges
                 .into_iter()
                 .map(stored_edge_to_resolved)
                 .collect::<anyhow::Result<Vec<_>>>()?;
+            let hydration_truncated_files = if access_modes.is_some() {
+                self.hydrate_missing_access_modes(&mut edges)?
+            } else {
+                0
+            };
             let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
             let outbound_before_rung = edges.len();
             let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
@@ -821,16 +845,22 @@ impl<'a> StoreQueryEngine<'a> {
             let unrecorded_note = access_accounting
                 .as_ref()
                 .and_then(crate::access::unrecorded_reason);
+            let hydration_note =
+                crate::access::hydration_truncated_reason(hydration_truncated_files);
             if let Some(accounting) = access_accounting.as_mut() {
-                accounting.truncated = response.truncated || coverage_gap.is_some();
+                accounting.truncated =
+                    response.truncated || coverage_gap.is_some() || hydration_truncated_files > 0;
             }
             response.access_accounting = access_accounting;
             // Composed, not assigned: `budget_take` may already have set a reason
             // of its own, and a reader deciding whether to act on this list needs
             // every qualification the answer holds, not the last one written.
             response.walk_incomplete = devmap_analyze::combine_reasons(
-                devmap_analyze::combine_reasons(response.walk_incomplete.take(), coverage_gap),
-                unrecorded_note,
+                devmap_analyze::combine_reasons(
+                    devmap_analyze::combine_reasons(response.walk_incomplete.take(), coverage_gap),
+                    unrecorded_note,
+                ),
+                hydration_note,
             );
             Ok(response)
         })
@@ -928,6 +958,11 @@ impl<'a> StoreQueryEngine<'a> {
             self.cancel.check_every(checked)?;
             edges.push(stored_edge_to_resolved(index.stored_edge(id))?);
         }
+        let hydration_truncated_files = if access_modes.is_some() {
+            self.hydrate_missing_access_modes(&mut edges)?
+        } else {
+            0
+        };
         let (edges, mut access_accounting) = crate::access::narrow(edges, access_modes);
         let outbound_before_rung = edges.len();
         let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
@@ -995,11 +1030,21 @@ impl<'a> StoreQueryEngine<'a> {
         let unrecorded_note = access_accounting
             .as_ref()
             .and_then(crate::access::unrecorded_reason);
+        let hydration_note = crate::access::hydration_truncated_reason(hydration_truncated_files);
         if let Some(accounting) = access_accounting.as_mut() {
-            accounting.truncated =
-                response.truncated || coverage_gap.is_some() || call_blind.reason().is_some();
+            accounting.truncated = response.truncated
+                || coverage_gap.is_some()
+                || call_blind.reason().is_some()
+                || hydration_truncated_files > 0;
         }
         response.access_accounting = access_accounting;
+        if let Some(note) = hydration_note {
+            response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::CoverageGap,
+                None,
+                note,
+            ));
+        }
         if let Some(gap) = coverage_gap {
             response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
                 crate::honesty::HonestyCategory::CoverageGap,
@@ -1794,7 +1839,9 @@ impl<'a> StoreQueryEngine<'a> {
             // built here rather than held for the life of the index: only
             // `trace_between` needs every edge as a `ResolvedEdge`, and it is
             // about to own all of them anyway.
-            edges.push(stored_edge_to_resolved(index.stored_edge(id))?);
+            let mut edge = stored_edge_to_resolved(index.stored_edge(id))?;
+            edge.access_mode = None;
+            edges.push(edge);
         }
         Ok(edges)
     }
@@ -2432,8 +2479,13 @@ impl<'a> StoreQueryEngine<'a> {
             },
         );
         self.cancel.check()?;
-        let (mut traversed, mut access_accounting) =
-            indexed_traversed_edges(index, &walk, min_confidence, access_modes, &self.cancel)?;
+        let mut traversed = indexed_traversed_edges(index, &walk, min_confidence, &self.cancel)?;
+        let hydration_truncated_files = if access_modes.is_some() {
+            self.hydrate_missing_access_modes(&mut traversed)?
+        } else {
+            0
+        };
+        let (mut traversed, mut access_accounting) = crate::access::narrow(traversed, access_modes);
         traversed.sort_by(|a, b| {
             b.confidence
                 .0
@@ -2487,6 +2539,7 @@ impl<'a> StoreQueryEngine<'a> {
         let unrecorded_note = access_accounting
             .as_ref()
             .and_then(crate::access::unrecorded_reason);
+        let hydration_note = crate::access::hydration_truncated_reason(hydration_truncated_files);
         let mut honesty =
             crate::honesty::HonestySummary::from_traversal_stop(&walk.stop, max_depth, max_nodes);
         if let Some(gap) = coverage_gap {
@@ -2500,6 +2553,9 @@ impl<'a> StoreQueryEngine<'a> {
             }
         }
         if let Some(note) = unrecorded_note {
+            honesty.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, note);
+        }
+        if let Some(note) = hydration_note {
             honesty.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, note);
         }
         let incomplete = honesty.legacy_walk_incomplete();
@@ -2520,7 +2576,8 @@ impl<'a> StoreQueryEngine<'a> {
         let mut response = budget_take(traversed, req.token_budget, |_| EDGE_TOKENS);
         response.rungs = Some(rungs);
         if let Some(accounting) = access_accounting.as_mut() {
-            accounting.truncated = response.truncated || walk_stop_reason.is_some();
+            accounting.truncated =
+                response.truncated || walk_stop_reason.is_some() || hydration_truncated_files > 0;
         }
         response.access_accounting = access_accounting;
         // Two independent qualifications, composed rather than ranked.
@@ -6342,7 +6399,11 @@ fn stored_edge_to_resolved(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {
         resolution: None,
         evidence: Some(evidence),
         details: None,
-        access_mode: None,
+        access_mode: edge
+            .access_mode
+            .as_deref()
+            .and_then(devmap_resolve::model::AccessMode::parse)
+            .filter(|mode| *mode != devmap_resolve::model::AccessMode::Unrecorded),
     })
 }
 

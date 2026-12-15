@@ -599,6 +599,48 @@ impl AccessMode {
             .copied()
             .find(|mode| mode.label() == name)
     }
+
+    /// The stored column value for `edge_rows.access_mode` and `delta_edges.access_mode`.
+    ///
+    /// Returns `None` for [`AccessMode::Unrecorded`] so unrecorded sites are
+    /// stored as SQL `NULL` rather than a string literal.
+    pub const fn persisted_label(self) -> Option<&'static str> {
+        match self {
+            AccessMode::Read => Some("read"),
+            AccessMode::Write => Some("write"),
+            AccessMode::ReadWrite => Some("read_write"),
+            AccessMode::Unrecorded => None,
+        }
+    }
+
+    /// Combine two access modes for the same `(source_symbol, target_symbol)`
+    /// reference edge: `Read + Write -> ReadWrite`, while keeping `Unrecorded`
+    /// distinct from `Read`.
+    pub const fn merge(self, other: AccessMode) -> AccessMode {
+        match (self, other) {
+            (AccessMode::ReadWrite, _) | (_, AccessMode::ReadWrite) => AccessMode::ReadWrite,
+            (AccessMode::Read, AccessMode::Write) | (AccessMode::Write, AccessMode::Read) => {
+                AccessMode::ReadWrite
+            }
+            (AccessMode::Read, AccessMode::Read)
+            | (AccessMode::Read, AccessMode::Unrecorded)
+            | (AccessMode::Unrecorded, AccessMode::Read) => AccessMode::Read,
+            (AccessMode::Write, AccessMode::Write)
+            | (AccessMode::Write, AccessMode::Unrecorded)
+            | (AccessMode::Unrecorded, AccessMode::Write) => AccessMode::Write,
+            (AccessMode::Unrecorded, AccessMode::Unrecorded) => AccessMode::Unrecorded,
+        }
+    }
+}
+
+impl From<devmap_extract::model::AccessMode> for AccessMode {
+    fn from(mode: devmap_extract::model::AccessMode) -> Self {
+        match mode {
+            devmap_extract::model::AccessMode::Read => AccessMode::Read,
+            devmap_extract::model::AccessMode::Write => AccessMode::Write,
+            devmap_extract::model::AccessMode::ReadWrite => AccessMode::ReadWrite,
+        }
+    }
 }
 
 impl std::fmt::Display for AccessMode {

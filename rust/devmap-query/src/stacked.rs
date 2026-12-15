@@ -5105,6 +5105,13 @@ fn resolve_delta_stored_edges_with_affected(
             edge_kind: format!("{:?}", edge.edge_kind),
             confidence: edge.confidence.persist_real() as f32,
             resolution: res_kind.map(|kind| kind.label().to_string()),
+            access_mode: if edge.edge_kind == EdgeKind::References {
+                edge.access_mode
+                    .and_then(|m| m.persisted_label())
+                    .map(str::to_string)
+            } else {
+                None
+            },
         });
     }
 
@@ -5225,6 +5232,7 @@ fn resolve_delta_stored_edges_with_affected(
                             confidence: ResolutionKind::ImportScoped.confidence().persist_real()
                                 as f32,
                             resolution: Some(ResolutionKind::ImportScoped.label().to_string()),
+                            access_mode: None,
                         });
                         continue;
                     }
@@ -5382,6 +5390,7 @@ fn resolve_delta_stored_edges_with_affected(
                         edge_kind: "Calls".to_string(),
                         confidence: ResolutionKind::ImportScoped.confidence().persist_real() as f32,
                         resolution: Some(ResolutionKind::ImportScoped.label().to_string()),
+                        access_mode: None,
                     });
                     continue;
                 }
@@ -5413,6 +5422,7 @@ fn resolve_delta_stored_edges_with_affected(
                     edge_kind: "Calls".to_string(),
                     confidence: ResolutionKind::ImportScoped.confidence().persist_real() as f32,
                     resolution: Some(ResolutionKind::ImportScoped.label().to_string()),
+                    access_mode: None,
                 });
             } else if candidates.len() == 1 && base_exhaustive {
                 // `UniqueGlobal` claims no other symbol in the corpus carries the
@@ -5433,6 +5443,7 @@ fn resolve_delta_stored_edges_with_affected(
                             confidence: ResolutionKind::UniqueGlobal.confidence().persist_real()
                                 as f32,
                             resolution: Some(ResolutionKind::UniqueGlobal.label().to_string()),
+                            access_mode: None,
                         });
                     }
                 }
@@ -5462,6 +5473,7 @@ fn resolve_delta_stored_edges_with_affected(
                 edge_kind: "Imports".to_string(),
                 confidence: 1.0,
                 resolution: Some("ImportScoped".to_string()),
+                access_mode: None,
             });
             continue;
         }
@@ -5501,6 +5513,7 @@ fn resolve_delta_stored_edges_with_affected(
                         edge_kind: "Imports".to_string(),
                         confidence: 1.0,
                         resolution: Some("ImportScoped".to_string()),
+                        access_mode: None,
                     });
                     break;
                 }
@@ -5574,6 +5587,13 @@ fn resolve_full_merged_edges(
             edge_kind: format!("{:?}", edge.edge_kind),
             confidence: edge.confidence.persist_real() as f32,
             resolution: res_label,
+            access_mode: if edge.edge_kind == EdgeKind::References {
+                edge.access_mode
+                    .and_then(|m| m.persisted_label())
+                    .map(str::to_string)
+            } else {
+                None
+            },
         };
         let key = (
             stored.source_file.clone(),
@@ -6047,6 +6067,7 @@ fn extract_delta_edges(rel_path: &str, extraction: &Extraction) -> Vec<DeltaEdge
                 target_symbol: dst,
                 edge_kind: "Calls".to_string(),
                 confidence: 85,
+                access_mode: None,
             });
         }
     }
@@ -6064,8 +6085,52 @@ fn extract_delta_edges(rel_path: &str, extraction: &Extraction) -> Vec<DeltaEdge
                 target_symbol: imp.module_specifier.clone(),
                 edge_kind: "Imports".to_string(),
                 confidence: 95,
+                access_mode: None,
             });
         }
+    }
+    // Persist value/member `References` edges with aggregated `access_mode` so
+    // incremental worktree updates carry persisted read/write/read_write modes
+    // in `delta_edges`.
+    let mut ref_modes: std::collections::BTreeMap<
+        (String, String),
+        Option<devmap_extract::model::AccessMode>,
+    > = std::collections::BTreeMap::new();
+    for reference in &extraction.references {
+        if matches!(
+            reference.kind,
+            devmap_extract::model::ReferenceKind::Type
+                | devmap_extract::model::ReferenceKind::TypeQualifier
+                | devmap_extract::model::ReferenceKind::Heritage
+                | devmap_extract::model::ReferenceKind::HeritageInterface
+        ) {
+            continue;
+        }
+        let src = reference
+            .enclosing_symbol
+            .clone()
+            .unwrap_or_else(|| rel_path.to_string());
+        let dst = match &reference.receiver_expr {
+            Some(recv) if !recv.is_empty() => format!("{recv}.{}", reference.name),
+            _ => reference.name.clone(),
+        };
+        let entry = ref_modes.entry((src, dst)).or_insert(None);
+        if let Some(mode) = reference.access_mode {
+            *entry = Some(match *entry {
+                Some(existing) => existing.merge(mode),
+                None => mode,
+            });
+        }
+    }
+    for ((src, dst), mode) in ref_modes {
+        edges.push(DeltaEdgeRecord {
+            path: rel_path.to_string(),
+            source_symbol: src,
+            target_symbol: dst,
+            edge_kind: "References".to_string(),
+            confidence: 80,
+            access_mode: mode.map(|m| m.as_str().to_string()),
+        });
     }
     edges
 }
@@ -11695,6 +11760,7 @@ mod tests {
                         edge_kind: "Calls".to_string(),
                         confidence: 1.0,
                         resolution: Some("SameFile".to_string()),
+                        access_mode: None,
                     })
                     .collect();
                 let index = Arc::new(GenerationEdges::build(Arc::new(edges), None).unwrap());

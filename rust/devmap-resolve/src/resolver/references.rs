@@ -1764,37 +1764,42 @@ impl Resolver {
         // `DETERMINISTIC`, including the bare-name `UniqueGlobal` rung, so a
         // reference resolved on evidence the call ladder rates `HIGH` outranked
         // that call — and a `min_confidence = 1.0` query kept the weaker one.
-        Some(ResolvedEdge::resolved(
+        let edge_kind = match reference.kind {
+            // Swift, Kotlin and Python write a base class and an interface
+            // in one syntax, so the extractor can only say `Extends`. The
+            // resolver knows what the supertype is: an indexed interface is
+            // implemented, not extended. TypeScript separates `extends` and
+            // `implements` in its grammar, so interface-to-interface
+            // inheritance stays `Extends`.
+            ReferenceKind::Heritage
+                if self.declares_interface(target_file, target_sym)
+                    && !(LangFamily::from_lang(&ext.language) == LangFamily::JsTs
+                        && self.declares_interface(&ext.file_path, &source_symbol)) =>
+            {
+                EdgeKind::Implements
+            }
+            ReferenceKind::Heritage => EdgeKind::Extends,
+            ReferenceKind::HeritageInterface => EdgeKind::Implements,
+            _ => EdgeKind::References,
+        };
+        let mut edge = ResolvedEdge::resolved(
             ext.file_path.clone(),
             target_file.to_string(),
-            source_symbol.clone(),
+            source_symbol,
             target_symbol,
             // The edge kind follows the reference kind, so `Extends` and
             // `Implements` come out of the ladder that already exists — same
             // rungs, same confidences, an ambiguous supertype resolving to
             // nothing as usual. Both variants were declared with no producer;
             // every reference to them was a label map or a string parser.
-            match reference.kind {
-                // Swift, Kotlin and Python write a base class and an interface
-                // in one syntax, so the extractor can only say `Extends`. The
-                // resolver knows what the supertype is: an indexed interface is
-                // implemented, not extended. TypeScript separates `extends` and
-                // `implements` in its grammar, so interface-to-interface
-                // inheritance stays `Extends`.
-                ReferenceKind::Heritage
-                    if self.declares_interface(target_file, target_sym)
-                        && !(LangFamily::from_lang(&ext.language) == LangFamily::JsTs
-                            && self.declares_interface(&ext.file_path, &source_symbol)) =>
-                {
-                    EdgeKind::Implements
-                }
-                ReferenceKind::Heritage => EdgeKind::Extends,
-                ReferenceKind::HeritageInterface => EdgeKind::Implements,
-                _ => EdgeKind::References,
-            },
+            edge_kind,
             Arc::new(resolution),
             Some(format!("{:?}", reference.kind)),
-        ))
+        );
+        if edge_kind == EdgeKind::References {
+            edge.access_mode = reference.access_mode.map(crate::model::AccessMode::from);
+        }
+        Some(edge)
     }
 
     /// Start the module ladder at the deepest rung that could match an indexed

@@ -1894,6 +1894,9 @@ impl Store {
                         .get::<_, Option<String>>(7)?
                         .map(std::borrow::Cow::Owned),
                     candidate_total: row.get(8)?,
+                    access_mode: row
+                        .get::<_, Option<String>>(9)?
+                        .map(std::borrow::Cow::Owned),
                 };
                 let still_valid = claim_matching_candidate(
                     &edge_buckets,
@@ -1915,7 +1918,8 @@ impl Store {
                 } else if should_use_full_scan(changed_live_files.len(), total_stored_live_files) {
                     let mut stmt = tx.prepare(
                         "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                                target_symbol, edge_kind, confidence, resolution, candidate_total
+                                target_symbol, edge_kind, confidence, resolution, candidate_total,
+                                access_mode
                          FROM edge_rows WHERE valid_to IS NULL",
                     )?;
                     let mut rows = stmt.query([])?;
@@ -1926,7 +1930,8 @@ impl Store {
                     for chunk in changed_live_files.chunks(SCOPED_IN_CHUNK_SIZE) {
                         let sql = format!(
                             "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                                    target_symbol, edge_kind, confidence, resolution, candidate_total
+                                    target_symbol, edge_kind, confidence, resolution, candidate_total,
+                                    access_mode
                              FROM edge_rows
                              WHERE source_file_id IN ({}) AND valid_to IS NULL",
                             placeholders(chunk.len()),
@@ -1941,7 +1946,8 @@ impl Store {
             } else {
                 let mut stmt = tx.prepare(
                     "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                            target_symbol, edge_kind, confidence, resolution, candidate_total
+                            target_symbol, edge_kind, confidence, resolution, candidate_total,
+                            access_mode
                      FROM edge_rows WHERE valid_to IS NULL",
                 )?;
                 let mut rows = stmt.query([])?;
@@ -1965,8 +1971,8 @@ impl Store {
             let mut insert = tx.prepare_cached(
                 "INSERT INTO edge_rows (source_file_id, target_file_id, source_symbol,
                                         target_symbol, edge_kind, confidence, resolution,
-                                        candidate_total, valid_from, valid_to)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                                        candidate_total, valid_from, valid_to, access_mode)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
             )?;
             // In emission order, and only the copies the live set did not
             // already supply: a tuple wanted three times and valid twice is
@@ -1989,6 +1995,7 @@ impl Store {
                     tuple.resolution.as_deref(),
                     tuple.candidate_total,
                     gen_id,
+                    tuple.access_mode.as_deref(),
                 ])?;
             }
         }
@@ -3195,6 +3202,12 @@ impl Store {
                     .resolution
                     .as_deref()
                     .map(crate::edge_index::resolution_kind_label);
+                let access_mode = if edge.edge_kind == EdgeKind::References {
+                    edge.access_mode
+                        .and_then(devmap_resolve::model::AccessMode::persisted_label)
+                } else {
+                    None
+                };
                 snapshot_builder
                     .push_ranked(
                         sf,
@@ -3204,6 +3217,7 @@ impl Store {
                         kind_label,
                         edge.confidence.persist_real(),
                         res_label,
+                        access_mode,
                     )
                     .map_err(|err| refusal(err.to_string()))?;
             }

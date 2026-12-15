@@ -88,9 +88,9 @@ fn make_ref_edge(
 
 #[test]
 fn schema_constants_remain_unchanged() {
-    // Hydration reads access_mode out of extraction payloads, so it moves no
-    // store schema; the pins track the numbers this tree carries.
-    assert_eq!(CURRENT_SCHEMA_VERSION, 39);
+    // Store schema v40 persists edge_rows.access_mode while preserving the
+    // v30 reader floor and extraction payload format.
+    assert_eq!(CURRENT_SCHEMA_VERSION, 40);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
     assert_eq!(EXTRACTION_SCHEMA_VERSION, "123");
 }
@@ -123,6 +123,7 @@ fn hydrator_aggregates_read_and_write_on_same_field_to_read_write() {
         edge_kind: "References".to_string(),
         confidence: 1.0,
         resolution: Some("SameFile".to_string()),
+        access_mode: None,
     };
 
     assert_eq!(
@@ -142,6 +143,7 @@ fn hydrator_treats_pre_feature_and_ambiguous_matches_as_unrecorded_never_read() 
         edge_kind: "References".to_string(),
         confidence: 1.0,
         resolution: Some("SameFile".to_string()),
+        access_mode: None,
     };
 
     // Pre-feature payload: access_mode is None.
@@ -548,6 +550,7 @@ fn stacked_store_hydrates_dirty_files_from_delta_and_clean_files_from_base() {
         target_symbol: "src/state.rs::State.count".to_string(),
         edge_kind: "References".to_string(),
         confidence: 100,
+        access_mode: None,
     };
     let delta = DeltaStore::open(stack_delta_path(&lane_root)).unwrap();
     delta
@@ -602,5 +605,484 @@ fn stacked_store_hydrates_dirty_files_from_delta_and_clean_files_from_base() {
     assert_eq!(
         by_src("src/dirty.rs::mutate"),
         Some(Some(AccessMode::Write))
+    );
+}
+
+#[test]
+fn persisted_access_mode_scales_past_64_files_without_hydration_truncation() {
+    use devmap_query::{AccessMode as QueryAccessMode, Request};
+
+    let dir = TestDir::new("persisted-over-64");
+    let db = dir.path().join("devmap.sqlite");
+    let store = Store::open(&db).unwrap();
+
+    let state_ext = extract_file("src/state.rs", "pub struct State { pub count: i32 }\n");
+    let mut extractions = vec![state_ext];
+    let mut edges = Vec::new();
+
+    // 70 distinct source files (> DEFAULT_HYDRATION_FILE_BUDGET = 64):
+    // 25 Read, 25 Write, 20 ReadWrite.
+    for i in 0..70usize {
+        let file = format!("src/f{i:02}.rs");
+        let sym = format!("{file}::fn_{i:02}");
+        let ext = extract_file(&file, &format!("pub fn fn_{i:02}() {{}}\n"));
+        extractions.push(ext);
+
+        let mode = if i < 25 {
+            QueryAccessMode::Read
+        } else if i < 50 {
+            QueryAccessMode::Write
+        } else {
+            QueryAccessMode::ReadWrite
+        };
+        let mut edge = make_ref_edge(&file, "src/state.rs", &sym, "src/state.rs::State.count");
+        edge.access_mode = Some(mode);
+        edges.push(edge);
+    }
+
+    // Add a Calls edge to verify non-reference edges store NULL and are never misclassified.
+    let call_edge = ResolvedEdge::resolved(
+        "src/f00.rs".to_string(),
+        "src/state.rs".to_string(),
+        "src/f00.rs::fn_00".to_string(),
+        "src/state.rs::State.count".to_string(),
+        EdgeKind::Calls,
+        Arc::new(Resolution::SameFile {
+            target_symbol: "src/state.rs::State.count".to_string(),
+            target_file: "src/state.rs".to_string(),
+        }),
+        None,
+    );
+    edges.push(call_edge);
+
+    let analysis = AnalysisSummary {
+        total_edges: edges.len(),
+        ..Default::default()
+    };
+    let resolution = ResolutionResult {
+        edges,
+        unresolved: Vec::new(),
+        receiver_types: std::collections::BTreeMap::new(),
+        reexport_chains: std::collections::BTreeMap::new(),
+    };
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+
+    // Verify edge_rows.access_mode values directly in SQLite.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let count_for = |val: Option<&str>| -> i64 {
+        match val {
+            Some(v) => conn
+                .query_row(
+                    "SELECT COUNT(*) FROM edge_rows WHERE access_mode = ?1",
+                    [v],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+            None => conn
+                .query_row(
+                    "SELECT COUNT(*) FROM edge_rows WHERE access_mode IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+        }
+    };
+    assert_eq!(count_for(Some("read")), 25);
+    assert_eq!(count_for(Some("write")), 25);
+    assert_eq!(count_for(Some("read_write")), 20);
+    assert_eq!(count_for(None), 1);
+
+    let engine = StoreQueryEngine::new(&store);
+
+    // field_accessors reads persisted access_mode with 0 files hydrated and no truncation.
+    let rev = engine
+        .field_accessors("src/state.rs::State.count", AccessQueryOptions::default())
+        .unwrap();
+    assert_eq!(rev.edges.len(), 70);
+    assert_eq!(rev.hydrated_files, 0);
+    assert!(!rev.truncated);
+    assert_eq!(rev.unrecorded_sites, 0);
+
+    // impact_at_rung with access_modes=[Write] classifies all 70 files without truncation.
+    let impact_resp = engine
+        .impact_at_rung(
+            Request {
+                query: "src/state.rs::State.count".to_string(),
+                token_budget: 200_000,
+                min_confidence: 0.0,
+                max_depth: 2,
+            },
+            None,
+            Some(&[QueryAccessMode::Write]),
+        )
+        .unwrap();
+    assert_eq!(impact_resp.items.len(), 25);
+    assert!(impact_resp
+        .items
+        .iter()
+        .all(|e| e.access_mode == Some(QueryAccessMode::Write)));
+    let acct = impact_resp
+        .access_accounting
+        .as_ref()
+        .expect("access_accounting");
+    assert_eq!(acct.read, 25);
+    assert_eq!(acct.write, 25);
+    assert_eq!(acct.read_write, 20);
+    assert_eq!(acct.unrecorded, 0);
+    assert!(!acct.truncated);
+    assert!(impact_resp.walk_incomplete.is_none());
+
+    // neighbors_at_rung classifies all 70 files without hydration truncation.
+    let nbr_resps = engine
+        .neighbors_at_rung(
+            &["src/state.rs::State.count".to_string()],
+            200_000,
+            0.0,
+            1,
+            None,
+            Some(&[QueryAccessMode::ReadWrite]),
+        )
+        .unwrap();
+    assert_eq!(nbr_resps.len(), 1);
+    let nbr_callers = &nbr_resps[0].callers;
+    assert_eq!(nbr_callers.items.len(), 20);
+    let nbr_acct = nbr_callers
+        .access_accounting
+        .as_ref()
+        .expect("neighbors access_accounting");
+    assert_eq!(nbr_acct.read, 25);
+    assert_eq!(nbr_acct.write, 25);
+    assert_eq!(nbr_acct.read_write, 20);
+    assert!(!nbr_acct.truncated);
+
+    // dependencies_at_rung with access_modes=[Write] returns persisted write edge.
+    let deps_resp = engine
+        .dependencies_at_rung(
+            Request {
+                query: "src/f30.rs".to_string(),
+                token_budget: 200_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+            None,
+            Some(&[QueryAccessMode::Write]),
+        )
+        .unwrap();
+    assert_eq!(deps_resp.items.len(), 1);
+    assert_eq!(deps_resp.items[0].access_mode, Some(QueryAccessMode::Write));
+    assert!(!deps_resp.access_accounting.as_ref().unwrap().truncated);
+}
+
+#[test]
+fn legacy_null_access_mode_rows_hydrate_on_demand_and_report_unrecorded_otherwise() {
+    use devmap_query::{AccessMode as QueryAccessMode, Request};
+
+    let dir = TestDir::new("legacy-null-fallback");
+    let db = dir.path().join("devmap.sqlite");
+    let store = Store::open(&db).unwrap();
+
+    let state_ext = extract_file("src/state.rs", "pub struct State { pub count: i32 }\n");
+    let mut hydrated_ext = extract_file("src/writer.rs", "pub fn mutate() {}\n");
+    hydrated_ext.references = vec![make_ref(
+        "count",
+        "src/writer.rs::mutate",
+        Some("state"),
+        Some(AccessMode::Write),
+        1,
+    )];
+    let mut legacy_ext = extract_file("src/legacy.rs", "pub fn old_site() {}\n");
+    legacy_ext.references = vec![make_ref(
+        "count",
+        "src/legacy.rs::old_site",
+        Some("state"),
+        None,
+        1,
+    )];
+
+    let edges = vec![
+        make_ref_edge(
+            "src/writer.rs",
+            "src/state.rs",
+            "src/writer.rs::mutate",
+            "src/state.rs::State.count",
+        ),
+        make_ref_edge(
+            "src/legacy.rs",
+            "src/state.rs",
+            "src/legacy.rs::old_site",
+            "src/state.rs::State.count",
+        ),
+    ];
+    let analysis = AnalysisSummary {
+        total_edges: edges.len(),
+        ..Default::default()
+    };
+    let resolution = ResolutionResult {
+        edges,
+        unresolved: Vec::new(),
+        receiver_types: std::collections::BTreeMap::new(),
+        reexport_chains: std::collections::BTreeMap::new(),
+    };
+    store
+        .save_generation(
+            &[state_ext, hydrated_ext, legacy_ext],
+            &resolution,
+            &analysis,
+        )
+        .unwrap();
+
+    // Simulate a legacy migrated store: NULL access_mode and no v2 snapshot.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("UPDATE edge_rows SET access_mode = NULL", [])
+            .unwrap();
+        conn.execute("DELETE FROM generation_edge_snapshots", [])
+            .unwrap();
+    }
+
+    let reopened = Store::open(&db).unwrap();
+    let engine = StoreQueryEngine::new(&reopened);
+
+    let resp = engine
+        .impact_at_rung(
+            Request {
+                query: "src/state.rs::State.count".to_string(),
+                token_budget: 20_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+            None,
+            Some(&[QueryAccessMode::Write, QueryAccessMode::Unrecorded]),
+        )
+        .unwrap();
+    let acct = resp.access_accounting.as_ref().expect("access_accounting");
+    assert_eq!(
+        acct.read, 0,
+        "unrecorded legacy site must never become read"
+    );
+    assert_eq!(acct.write, 1, "writer.rs must hydrate from extraction_json");
+    assert_eq!(acct.unrecorded, 1, "legacy.rs must stay unrecorded");
+    assert!(resp.walk_incomplete.is_some());
+}
+
+#[test]
+fn omitting_access_modes_preserves_byte_compatible_json_without_access_fields() {
+    use devmap_query::{AccessMode as QueryAccessMode, Request};
+
+    let dir = TestDir::new("omit-access-modes");
+    let db = dir.path().join("devmap.sqlite");
+    let store = Store::open(&db).unwrap();
+
+    let state_ext = extract_file("src/state.rs", "pub struct State { pub count: i32 }\n");
+    let writer_ext = extract_file("src/writer.rs", "pub fn mutate() {}\n");
+    let mut edge = make_ref_edge(
+        "src/writer.rs",
+        "src/state.rs",
+        "src/writer.rs::mutate",
+        "src/state.rs::State.count",
+    );
+    edge.access_mode = Some(QueryAccessMode::Write);
+
+    let analysis = AnalysisSummary {
+        total_edges: 1,
+        ..Default::default()
+    };
+    let resolution = ResolutionResult {
+        edges: vec![edge],
+        unresolved: Vec::new(),
+        receiver_types: std::collections::BTreeMap::new(),
+        reexport_chains: std::collections::BTreeMap::new(),
+    };
+    store
+        .save_generation(&[state_ext, writer_ext], &resolution, &analysis)
+        .unwrap();
+
+    let engine = StoreQueryEngine::new(&store);
+    let impact_resp = engine
+        .impact_at_rung(
+            Request {
+                query: "src/state.rs::State.count".to_string(),
+                token_budget: 20_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(impact_resp.access_accounting.is_none());
+    assert_eq!(impact_resp.items.len(), 1);
+    assert!(impact_resp.items[0].access_mode.is_none());
+    let json = serde_json::to_value(&impact_resp).unwrap();
+    assert!(json.get("access_accounting").is_none());
+    assert!(json["items"][0].get("access_mode").is_none());
+
+    let deps_resp = engine
+        .dependencies_at_rung(
+            Request {
+                query: "src/writer.rs".to_string(),
+                token_budget: 20_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    assert!(deps_resp.access_accounting.is_none());
+    assert_eq!(deps_resp.items.len(), 1);
+    assert!(deps_resp.items[0].access_mode.is_none());
+    let deps_json = serde_json::to_value(&deps_resp).unwrap();
+    assert!(deps_json.get("access_accounting").is_none());
+    assert!(deps_json["items"][0].get("access_mode").is_none());
+
+    let nbr_resps = engine
+        .neighbors_at_rung(
+            &["src/state.rs::State.count".to_string()],
+            20_000,
+            0.0,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(nbr_resps.len(), 1);
+    let nbr_callers = &nbr_resps[0].callers;
+    assert!(nbr_callers.access_accounting.is_none());
+    assert_eq!(nbr_callers.items.len(), 1);
+    assert!(nbr_callers.items[0].access_mode.is_none());
+    let nbr_json = serde_json::to_value(nbr_callers).unwrap();
+    assert!(nbr_json.get("access_accounting").is_none());
+    assert!(nbr_json["items"][0].get("access_mode").is_none());
+}
+
+#[test]
+fn persisted_delta_edge_access_mode_avoids_delta_hydration() {
+    let dir = TestDir::new("persisted-delta-access");
+    let repo_root = dir.path().join("repo");
+    fs::create_dir_all(repo_root.join("src")).unwrap();
+    fs::write(
+        repo_root.join("src/state.rs"),
+        "pub struct State { pub count: i32 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo_root.join("src/dirty.rs"),
+        "pub fn mutate() -> i32 { 1 }\n",
+    )
+    .unwrap();
+
+    let git = |args: &[&str]| {
+        let status = Command::new("git")
+            .current_dir(&repo_root)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+    let head_sha = String::from_utf8(
+        Command::new("git")
+            .current_dir(&repo_root)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("git rev-parse")
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let base_db = store_path(&repo_root);
+    fs::create_dir_all(base_db.parent().unwrap()).unwrap();
+    let base_store = Store::open(&base_db).unwrap();
+    let state_ext = extract_file("src/state.rs", "pub struct State { pub count: i32 }\n");
+    let dirty_ext = extract_file("src/dirty.rs", "pub fn mutate() -> i32 { 1 }\n");
+    let mut base_edge = make_ref_edge(
+        "src/dirty.rs",
+        "src/state.rs",
+        "src/dirty.rs::mutate",
+        "src/state.rs::State.count",
+    );
+    base_edge.access_mode = Some(devmap_query::AccessMode::Read);
+    let analysis = AnalysisSummary {
+        total_edges: 1,
+        ..Default::default()
+    };
+    let resolution = ResolutionResult {
+        edges: vec![base_edge],
+        unresolved: Vec::new(),
+        receiver_types: std::collections::BTreeMap::new(),
+        reexport_chains: std::collections::BTreeMap::new(),
+    };
+    let opts = GenerationWriteOpts {
+        repo_root: Some(
+            fs::canonicalize(&repo_root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        ..Default::default()
+    };
+    base_store
+        .save_generation_with_metadata(
+            &[state_ext, dirty_ext],
+            &resolution,
+            &analysis,
+            opts,
+            &head_sha,
+        )
+        .unwrap();
+    drop(base_store);
+
+    publish_base_snapshot(&repo_root).unwrap();
+    let lane_root = dir.path().join("lane");
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        lane_root.to_str().unwrap(),
+        &head_sha,
+    ]);
+    provision_stacked_worktree(&repo_root, &lane_root).unwrap();
+
+    // Write a dirty delta edge with persisted access_mode = "write" and NO references in delta_ext.
+    let delta_ext = extract_file("src/dirty.rs", "pub fn mutate() {}\n");
+    let delta_edge = DeltaEdgeRecord {
+        path: "src/dirty.rs".to_string(),
+        source_symbol: "src/dirty.rs::mutate".to_string(),
+        target_symbol: "src/state.rs::State.count".to_string(),
+        edge_kind: "References".to_string(),
+        confidence: 100,
+        access_mode: Some("write".to_string()),
+    };
+    let delta = DeltaStore::open(stack_delta_path(&lane_root)).unwrap();
+    delta
+        .upsert_extracted_file(
+            "src/dirty.rs",
+            "dirty-hash-2",
+            &delta_ext,
+            &[delta_edge],
+            1234,
+        )
+        .unwrap();
+    drop(delta);
+
+    let stacked = StackedStore::open(&lane_root).unwrap();
+    let engine = StoreQueryEngine::new(stacked.base_store()).with_stacked(Some(&stacked));
+    let fwd = engine
+        .symbol_accesses("src/dirty.rs::mutate", AccessQueryOptions::default())
+        .unwrap();
+    assert_eq!(fwd.edges.len(), 1);
+    assert_eq!(fwd.edges[0].access_mode, Some(AccessMode::Write));
+    assert_eq!(
+        fwd.hydrated_files, 0,
+        "persisted delta_edges.access_mode must not trigger extraction_json hydration"
     );
 }

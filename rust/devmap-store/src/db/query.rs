@@ -1340,7 +1340,7 @@ impl Store {
                 .join(",");
             let sql = format!(
                 "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
-                        e.edge_kind, e.confidence, e.resolution
+                        e.edge_kind, e.confidence, e.resolution, e.access_mode
                  FROM generation_edges e
                  JOIN paths sp ON sp.id = e.source_file_id
                  JOIN paths tp ON tp.id = e.target_file_id
@@ -1367,6 +1367,7 @@ impl Store {
                     edge_kind: row.get(4)?,
                     confidence: row.get(5)?,
                     resolution: row.get(6)?,
+                    access_mode: row.get(7)?,
                 })
             })?;
             for row in rows {
@@ -1468,7 +1469,7 @@ impl Store {
     ) -> Result<Vec<StoredEdge>> {
         let mut stmt = snapshot.prepare(
             "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
-                    e.edge_kind, e.confidence, e.resolution
+                    e.edge_kind, e.confidence, e.resolution, e.access_mode
              FROM generation_edges e
              JOIN paths sp ON sp.id = e.source_file_id
              JOIN paths tp ON tp.id = e.target_file_id
@@ -1489,6 +1490,7 @@ impl Store {
                     edge_kind: row.get(4)?,
                     confidence: row.get(5)?,
                     resolution: row.get(6)?,
+                    access_mode: row.get(7)?,
                 })
             },
         )?;
@@ -1939,7 +1941,8 @@ impl Store {
             .collect();
         let mut stmt = snapshot.prepare(
             "SELECT e.source_file_id, e.target_file_id, e.source_symbol,
-                    e.target_symbol, e.edge_kind, e.confidence, e.resolution
+                    e.target_symbol, e.edge_kind, e.confidence, e.resolution,
+                    e.access_mode
              FROM generation_edges e
              WHERE e.generation_id = ?1",
         )?;
@@ -1960,6 +1963,7 @@ impl Store {
                     row.get_ref(4)?.as_str()?,
                     row.get(5)?,
                     row.get_ref(6)?.as_str_or_null()?,
+                    row.get_ref(7)?.as_str_or_null()?,
                 )
                 .map_err(|error| refusal(error.to_string()))?;
         }

@@ -1743,6 +1743,10 @@ pub struct StoredEdge {
     /// column existed. Decoded by `edge_resolution`, which labels the `None`
     /// case as a reconstruction rather than a reading.
     pub resolution: Option<String>,
+    /// `generation_edges.access_mode` as stored: `"read"`, `"write"`, or
+    /// `"read_write"` for classified `References` edges, or `None` for
+    /// unrecorded/legacy rows and non-reference edges.
+    pub access_mode: Option<String>,
 }
 
 /// One generation's `paths` rows, ordered once so a path comparison is a `u32`
@@ -1838,6 +1842,7 @@ struct EdgeTuple<'a> {
     confidence: u64,
     resolution: Option<std::borrow::Cow<'a, str>>,
     candidate_total: Option<i64>,
+    access_mode: Option<std::borrow::Cow<'a, str>>,
 }
 
 /// The end of a bucket chain. `u32::MAX` rather than `Option<u32>` so the array
@@ -2110,6 +2115,13 @@ fn edge_tuple<'a>(
         // target has no candidate list, and writing 1 there would make a certain
         // edge look like a one-candidate ambiguity.
         candidate_total: crate::edge_index::ambiguous_candidate_total(edge.resolution.as_deref()),
+        access_mode: if edge.edge_kind == EdgeKind::References {
+            edge.access_mode
+                .and_then(devmap_resolve::model::AccessMode::persisted_label)
+                .map(std::borrow::Cow::Borrowed)
+        } else {
+            None
+        },
     }
 }
 
@@ -3084,6 +3096,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "confidence",
             "resolution",
             "candidate_total",
+            "access_mode",
         ],
     ),
     // The v17 payload split's two base tables. They were validated only
@@ -3131,6 +3144,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "candidate_total",
             "valid_from",
             "valid_to",
+            "access_mode",
         ],
     ),
     (

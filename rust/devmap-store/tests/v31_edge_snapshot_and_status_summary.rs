@@ -103,7 +103,7 @@ fn snapshot_and_summary_rows_are_persisted_and_match_fallback_exactly() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .expect("snapshot row must exist");
-    assert_eq!(fmt_ver, 1);
+    assert_eq!(fmt_ver, 2);
     assert!(snap_edges > 0);
     assert!(blob_len > 0);
 
@@ -308,7 +308,7 @@ fn retention_pruning_removes_superseded_snapshots_and_summaries() {
 
 #[test]
 fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 39);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 40);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
     assert!(Store::schema_is_migratable(30));
     assert!(Store::schema_is_migratable(32));
@@ -325,6 +325,7 @@ fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
             .unwrap();
         assert_eq!(floor, 30);
 
+        conn.execute_batch(v27_shape::REDUCE_V40_TO_V39).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V39_TO_V38).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V34_TO_V33).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V33_TO_V32).unwrap();

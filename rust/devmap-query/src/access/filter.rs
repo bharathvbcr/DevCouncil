@@ -90,10 +90,13 @@ pub fn parse_access_modes(raw: &[String]) -> Result<Vec<AccessMode>, String> {
 /// When `access_modes` is `None`, returns `(edges, None)` unchanged so callers
 /// that omit `access_modes` get byte-compatible responses.
 pub fn narrow(
-    edges: Vec<ResolvedEdge>,
+    mut edges: Vec<ResolvedEdge>,
     access_modes: Option<&[AccessMode]>,
 ) -> (Vec<ResolvedEdge>, Option<AccessAccounting>) {
     let Some(modes) = access_modes else {
+        for edge in &mut edges {
+            edge.access_mode = None;
+        }
         return (edges, None);
     };
     let mut accounting = AccessAccounting::default();

@@ -18,7 +18,8 @@ pub use filter::{classify_edge, narrow, parse_access_modes, unrecorded_reason, A
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use devmap_extract::model::{AccessMode, ExtractedReference, Extraction, ReferenceKind};
+use devmap_extract::model::{AccessMode, EdgeKind, ExtractedReference, Extraction, ReferenceKind};
+use devmap_resolve::model::ResolvedEdge;
 use devmap_store::StoredEdge;
 use serde::{Deserialize, Serialize};
 
@@ -372,19 +373,26 @@ where
     let mut hydrated_edges = Vec::with_capacity(deduped.len());
 
     for edge in deduped {
-        let extraction_opt: Option<&Extraction> = if cache.contains_key(&edge.source_file) {
-            cache.get(&edge.source_file).and_then(|v| v.as_ref())
-        } else if hydrated_files < options.max_hydrated_files {
-            let loaded = load_extraction(&edge.source_file)?;
-            hydrated_files += 1;
-            cache.insert(edge.source_file.clone(), loaded);
-            cache.get(&edge.source_file).and_then(|v| v.as_ref())
+        let persisted_mode = edge
+            .access_mode
+            .as_deref()
+            .and_then(parse_extract_access_mode);
+        let access_mode = if persisted_mode.is_some() {
+            persisted_mode
         } else {
-            skipped_files.insert(edge.source_file.clone());
-            None
+            let extraction_opt: Option<&Extraction> = if cache.contains_key(&edge.source_file) {
+                cache.get(&edge.source_file).and_then(|v| v.as_ref())
+            } else if hydrated_files < options.max_hydrated_files {
+                let loaded = load_extraction(&edge.source_file)?;
+                hydrated_files += 1;
+                cache.insert(edge.source_file.clone(), loaded);
+                cache.get(&edge.source_file).and_then(|v| v.as_ref())
+            } else {
+                skipped_files.insert(edge.source_file.clone());
+                None
+            };
+            extraction_opt.and_then(|ext| hydrate_reference_edge(&edge, ext))
         };
-
-        let access_mode = extraction_opt.and_then(|ext| hydrate_reference_edge(&edge, ext));
         if access_mode.is_none() {
             unrecorded_sites += 1;
         }
@@ -416,6 +424,87 @@ where
         truncated_files,
         truncated: truncated_files > 0,
         unrecorded_sites,
+    })
+}
+
+fn parse_extract_access_mode(raw: &str) -> Option<AccessMode> {
+    match raw {
+        "read" => Some(AccessMode::Read),
+        "write" => Some(AccessMode::Write),
+        "read_write" => Some(AccessMode::ReadWrite),
+        _ => None,
+    }
+}
+
+/// Fallback hydration for `EdgeKind::References` rows whose persisted
+/// `access_mode` is `None` (legacy pre-v40 or unrecorded rows).
+///
+/// Edges that already carry `Some(mode)` from storage are untouched and never
+/// trigger file decompression or consume `max_hydrated_files`. Returns the
+/// number of distinct source files skipped due to `max_hydrated_files`.
+pub(crate) fn hydrate_missing_resolved_access_modes<F>(
+    edges: &mut [ResolvedEdge],
+    max_hydrated_files: usize,
+    mut load_extraction: F,
+) -> anyhow::Result<usize>
+where
+    F: FnMut(&str) -> anyhow::Result<Option<Extraction>>,
+{
+    let needs_hydration = edges
+        .iter()
+        .any(|edge| edge.edge_kind == EdgeKind::References && edge.access_mode.is_none());
+    if !needs_hydration {
+        return Ok(0);
+    }
+
+    let mut cache: HashMap<String, Option<Extraction>> = HashMap::new();
+    let mut skipped_files: BTreeSet<String> = BTreeSet::new();
+    let mut hydrated_files = 0usize;
+
+    for edge in edges.iter_mut() {
+        if edge.edge_kind != EdgeKind::References || edge.access_mode.is_some() {
+            continue;
+        }
+        let extraction_opt: Option<&Extraction> = if cache.contains_key(&edge.source_file) {
+            cache.get(&edge.source_file).and_then(|v| v.as_ref())
+        } else if hydrated_files < max_hydrated_files {
+            let loaded = load_extraction(&edge.source_file)?;
+            hydrated_files += 1;
+            cache.insert(edge.source_file.clone(), loaded);
+            cache.get(&edge.source_file).and_then(|v| v.as_ref())
+        } else {
+            skipped_files.insert(edge.source_file.clone());
+            None
+        };
+
+        if let Some(ext) = extraction_opt {
+            let stored = StoredEdge {
+                source_file: edge.source_file.clone(),
+                target_file: edge.target_file.clone(),
+                source_symbol: edge.source_symbol.clone(),
+                target_symbol: edge.target_symbol.clone(),
+                edge_kind: "References".to_string(),
+                confidence: edge.confidence.0,
+                resolution: None,
+                access_mode: None,
+            };
+            if let Some(mode) = hydrate_reference_edge(&stored, ext) {
+                edge.access_mode = Some(devmap_resolve::model::AccessMode::from(mode));
+            }
+        }
+    }
+
+    Ok(skipped_files.len())
+}
+
+/// Qualification for `Response::walk_incomplete` when bounded fallback
+/// hydration skips source files beyond `DEFAULT_HYDRATION_FILE_BUDGET`.
+pub(crate) fn hydration_truncated_reason(truncated_files: usize) -> Option<String> {
+    (truncated_files > 0).then(|| {
+        format!(
+            "access-mode hydration skipped {truncated_files} legacy source file(s) beyond the \
+             {DEFAULT_HYDRATION_FILE_BUDGET}-file budget; re-index to persist access modes"
+        )
     })
 }
 

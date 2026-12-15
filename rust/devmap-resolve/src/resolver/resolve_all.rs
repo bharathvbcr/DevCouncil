@@ -3403,15 +3403,23 @@ impl Resolver {
         // R4: emission order must not depend on input iteration order. See
         // `edge_order` for the comparator and why the sort must stay stable.
         sort_edges(&mut edges);
-        edges.dedup_by(|left, right| {
-            left.source_file == right.source_file
-                && left.source_symbol == right.source_symbol
-                && left.target_file == right.target_file
-                && left.target_symbol == right.target_symbol
-                && left.edge_kind == right.edge_kind
-                && left.confidence == right.confidence
-                && left.resolution == right.resolution
-                && left.details == right.details
+        edges.dedup_by(|later, kept| {
+            let same = later.source_file == kept.source_file
+                && later.source_symbol == kept.source_symbol
+                && later.target_file == kept.target_file
+                && later.target_symbol == kept.target_symbol
+                && later.edge_kind == kept.edge_kind
+                && later.confidence == kept.confidence
+                && later.resolution == kept.resolution
+                && later.details == kept.details;
+            if same {
+                kept.access_mode = match (kept.access_mode, later.access_mode) {
+                    (Some(a), Some(b)) => Some(a.merge(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+            }
+            same
         });
 
         // R4: emission order must not depend on input iteration order.

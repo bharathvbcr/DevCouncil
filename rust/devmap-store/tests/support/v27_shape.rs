@@ -13,6 +13,26 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v40's nullable `access_mode` column on `edge_rows` and `generation_edges` view.
+#[allow(dead_code)]
+pub const REDUCE_V40_TO_V39: &str = "DROP VIEW IF EXISTS generation_edges;
+ALTER TABLE edge_rows DROP COLUMN access_mode;
+CREATE VIEW generation_edges AS
+SELECT g.id            AS generation_id,
+       e.edge_id       AS ordinal,
+       e.source_file_id  AS source_file_id,
+       e.target_file_id  AS target_file_id,
+       e.source_symbol   AS source_symbol,
+       e.target_symbol   AS target_symbol,
+       e.edge_kind       AS edge_kind,
+       e.confidence      AS confidence,
+       e.resolution      AS resolution,
+       e.candidate_total AS candidate_total
+  FROM edge_rows e
+  JOIN generations g
+    ON g.id >= e.valid_from
+   AND (e.valid_to IS NULL OR g.id < e.valid_to);";
+
 /// v39's three generation-scoped package boundary tables.
 #[allow(dead_code)]
 pub const REDUCE_V39_TO_V38: &str = "DROP TABLE IF EXISTS generation_package_deps;
