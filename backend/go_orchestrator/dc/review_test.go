@@ -137,3 +137,55 @@ func TestAContestedFindingWithANoteDecodes(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestEnrichedFindingFieldsDecodeAndLegacyFindingsRemainValid(t *testing.T) {
+	// Legacy finding without Quote, Persona, Category, Confidence remains valid.
+	legacy, err := DecodeReviewRecord(encode(t, validReviewRecord()))
+	if err != nil {
+		t.Fatalf("legacy record failed to decode: %v", err)
+	}
+	if legacy.Findings[0].Quote != "" || legacy.Findings[0].Persona != "" || legacy.Findings[0].Category != "" || legacy.Findings[0].Confidence != "" {
+		t.Fatalf("expected empty optional fields on legacy finding, got %+v", legacy.Findings[0])
+	}
+
+	// Enriched finding with Quote, Persona, Category, and Confidence decodes and preserves all fields.
+	m := validReviewRecord()
+	f := m["findings"].([]any)[0].(map[string]any)
+	f["location"] = "retry.go:40"
+	f["quote"] = "\tfor i := 0; ; i++ {"
+	f["persona"] = "security-auditor, correctness-reviewer"
+	f["category"] = "reliability"
+	f["confidence"] = "high"
+
+	enriched, err := DecodeReviewRecord(encode(t, m))
+	if err != nil {
+		t.Fatalf("enriched record failed to decode: %v", err)
+	}
+	got := enriched.Findings[0]
+	if got.Location != "retry.go:40" || got.Quote != "\tfor i := 0; ; i++ {" ||
+		got.Persona != "security-auditor, correctness-reviewer" || got.Category != "reliability" || got.Confidence != "high" {
+		t.Fatalf("enriched finding fields not preserved: %+v", got)
+	}
+
+	// Unknown fields on finding are still rejected.
+	badUnknown := validReviewRecord()
+	badUnknown["findings"].([]any)[0].(map[string]any)["extra_field"] = "nope"
+	if _, err := DecodeReviewRecord(encode(t, badUnknown)); err == nil || !strings.Contains(err.Error(), "extra_field") {
+		t.Fatalf("expected unknown field error, got %v", err)
+	}
+
+	// Invalid confidence value is rejected.
+	badConf := validReviewRecord()
+	badConf["findings"].([]any)[0].(map[string]any)["confidence"] = "certain"
+	if _, err := DecodeReviewRecord(encode(t, badConf)); err == nil || !strings.Contains(err.Error(), "confidence") {
+		t.Fatalf("expected confidence validation error, got %v", err)
+	}
+
+	// Empty severity value is rejected.
+	badSev := validReviewRecord()
+	badSev["findings"].([]any)[0].(map[string]any)["severity"] = ""
+	if _, err := DecodeReviewRecord(encode(t, badSev)); err == nil || !strings.Contains(err.Error(), "severity") {
+		t.Fatalf("expected severity validation error, got %v", err)
+	}
+}
+
