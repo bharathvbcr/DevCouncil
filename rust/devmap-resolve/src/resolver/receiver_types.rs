@@ -414,6 +414,16 @@ impl Resolver {
                 return Some(chained);
             }
         }
+        if name.ends_with('?')
+            && !name.contains('.')
+            && self.family_of_file(file) == Some(LangFamily::Rust)
+        {
+            if let Some(unwrapped) =
+                self.rust_call_or_chain_nominal_type(file, scope, name, binding)
+            {
+                return Some(unwrapped);
+            }
+        }
         if name.contains("->")
             && matches!(
                 self.family_of_file(file),
@@ -783,10 +793,13 @@ impl Resolver {
             chain,
             "borrow"
                 | "borrow_mut"
+                | "lock?"
                 | "lock.unwrap"
                 | "lock.expect"
+                | "read?"
                 | "read.unwrap"
                 | "read.expect"
+                | "write?"
                 | "write.unwrap"
                 | "write.expect"
         )
@@ -801,13 +814,20 @@ impl Resolver {
     /// path before `upgrade`. An upgrade nothing unwraps is an `Option`, which
     /// has no `T` methods, and answers `None`.
     pub(super) fn rust_weak_upgrade_chain(receiver: &str) -> Option<&str> {
-        // `w.upgrade()?.m()` keeps the `?` form's text as the receiver.
-        if let Some(chain) = receiver
+        // `w.upgrade()?.m()` emits `w.upgrade?` (or legacy `w.upgrade()?`),
+        // and `w.upgrade().ok_or(..)?` emits `w.upgrade.ok_or?`.
+        if let Some(body) = receiver
             .strip_suffix("()?")
-            .and_then(|call| call.strip_suffix(devmap_extract::model::RUST_WEAK_UPGRADE))
+            .or_else(|| receiver.strip_suffix('?'))
         {
-            return (!chain.is_empty() && chain.split('.').all(Self::is_plain_ident))
-                .then_some(chain);
+            let upgraded = body
+                .strip_suffix(".ok_or")
+                .or_else(|| body.strip_suffix(".ok_or_else"))
+                .unwrap_or(body);
+            if let Some(chain) = upgraded.strip_suffix(devmap_extract::model::RUST_WEAK_UPGRADE) {
+                return (!chain.is_empty() && chain.split('.').all(Self::is_plain_ident))
+                    .then_some(chain);
+            }
         }
         let unwrapped = receiver
             .strip_suffix(".unwrap")
@@ -913,8 +933,8 @@ impl Resolver {
     }
 
     /// `(callee path, unwrapped)` for a receiver that can only be a call's
-    /// value: `f`, `m.f` or `a::b.f` (the extractor's callee identity, with the
-    /// module joined by `.`), or `f(..)?` / `m::f(..)?` (raw text under a `?`).
+    /// value: `f`, `m.f`, `a::b.f`, or their `?`-unwrapped normalized forms
+    /// (`f?`, `m.f?`, `a::b.f?`), as well as legacy `f(..)?` / `m::f(..)?`.
     /// The callee comes back as a `::` path.
     pub(super) fn rust_call_receiver_shape(receiver: &str) -> Option<(String, bool)> {
         let (body, unwrapped) = match receiver.strip_suffix('?') {
@@ -938,9 +958,6 @@ impl Resolver {
                 }
             }
             &body[..open?]
-        } else if unwrapped {
-            // `x?.m()` on a value: nothing here says it is a call.
-            return None;
         } else {
             body
         };
@@ -1022,7 +1039,12 @@ impl Resolver {
         let written = self
             .return_types
             .get(&(callee_file.to_string(), callee.to_string()))?;
-        let value = devmap_extract::rustsig::value_type(written, unwrapped)?;
+        let value = if unwrapped {
+            devmap_extract::rustsig::peel_result_or_option(written)
+                .or_else(|| devmap_extract::rustsig::value_type(written, true))?
+        } else {
+            devmap_extract::rustsig::value_type(written, false)?
+        };
         let mut nominal = Self::admissible_nominal_type_for(Some(LangFamily::Rust), value)?;
         if nominal == "Self" {
             nominal = self.declaring_type_of(callee_file, callee)?.to_string();
@@ -1031,6 +1053,325 @@ impl Resolver {
             || self.unique_indexed_trait(&nominal)
             || self.names_one_type_in_both(file, callee_file, &nominal))
         .then_some(nominal)
+    }
+
+    /// Raw written return type of a resolved Rust function or associated
+    /// function `(callee_file, callee)`, with standalone `Self` substituted by
+    /// its declaring type. Preserves `Result`, `Option`, and `RUST_PRELUDE_TYPES`.
+    fn rust_fn_raw_return_type(&self, callee_file: &str, callee: &str) -> Option<String> {
+        let written = self
+            .return_types
+            .get(&(callee_file.to_string(), callee.to_string()))?
+            .trim();
+        if written.is_empty() {
+            return None;
+        }
+        let substituted = match self.declaring_type_of(callee_file, callee) {
+            Some(owner) => devmap_extract::rustsig::substitute_self(written, owner),
+            None => written.to_string(),
+        };
+        Some(substituted)
+    }
+
+    /// Raw written return type of calling `method` on Rust type `base_type`,
+    /// following `Deref` targets, trait default methods, and unique blanket
+    /// impls, with standalone `Self` substituted by the declaring type.
+    pub(super) fn rust_method_raw_return_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        base_type: &str,
+        method: &str,
+    ) -> Option<String> {
+        let bare_base = base_type.rsplit("::").next().unwrap_or(base_type);
+        let mut current_type = bare_base.to_string();
+        let mut callee_hit = None;
+        for hop in 0..=Self::RUST_DEREF_HOPS {
+            let key = (LangFamily::Rust, current_type.clone(), method.to_string());
+            if let Some(hits) = self.type_methods.get(&key) {
+                callee_hit = match hits.as_slice() {
+                    [(target_file, target_sym)] => Some((
+                        target_file.clone(),
+                        target_sym.clone(),
+                        current_type.clone(),
+                    )),
+                    _ => self
+                        .rust_pick_method_for_type_path(
+                            file,
+                            scope,
+                            if hop == 0 { base_type } else { &current_type },
+                            method,
+                            hits,
+                        )
+                        .map(|(f, s)| (f, s, current_type.clone())),
+                };
+                break;
+            }
+            if let Some((found_file, found, _)) =
+                self.inherited_method(LangFamily::Rust, &current_type, method)
+            {
+                callee_hit = Some((found_file, found, current_type.clone()));
+                break;
+            }
+            match self
+                .rust_deref_targets
+                .get(&current_type)
+                .and_then(|target| target.as_ref())
+            {
+                Some(next) => current_type = next.clone(),
+                None => break,
+            }
+        }
+        let (callee_file, callee, owner_name) = callee_hit.or_else(|| {
+            let (target_file, target_sym) = self.rust_blanket_method(method)?;
+            Some((
+                target_file.clone(),
+                target_sym.clone(),
+                bare_base.to_string(),
+            ))
+        })?;
+        let written = self.return_types.get(&(callee_file, callee))?.trim();
+        if written.is_empty() {
+            return None;
+        }
+        Some(devmap_extract::rustsig::substitute_self(
+            written,
+            &owner_name,
+        ))
+    }
+
+    /// Raw written declared type of `field` on Rust type `owner` (following
+    /// `Deref` targets), preserving container wrappers like `Result`, `Option`,
+    /// and `Vec`.
+    fn rust_field_raw_type_through(&self, file: &str, owner: &str, field: &str) -> Option<String> {
+        let mut current = owner.to_string();
+        for _ in 0..=Self::RUST_DEREF_HOPS {
+            if let Some(raw) = self.declared_slot(file, &current, field).or_else(|| {
+                let (owner_file, owner_name) = self.rust_struct_elsewhere(file, &current)?;
+                self.declared_slot(&owner_file, &owner_name, field)
+            }) {
+                return Some(raw);
+            }
+            if let Some(ty) = self.field_type_through(file, None, &current, field) {
+                return Some(ty);
+            }
+            current = self.rust_deref_targets.get(&current)?.clone()?;
+        }
+        None
+    }
+
+    /// Raw written type of a plain Rust identifier used as the base of a chain
+    /// or `?` expression (local binding, parameter, `self`, implicit `self`
+    /// field, or resolved repo-local free function call).
+    fn rust_base_ident_raw_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        ident: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+    ) -> Option<String> {
+        if Self::receiver_is_self(ident) {
+            return scope
+                .and_then(|s| self.declaring_type_of(file, s))
+                .map(str::to_string);
+        }
+        if let Some(b) = binding.filter(|b| b.name == ident) {
+            if let Some(declared) = b.declared_type.as_deref() {
+                let trimmed = declared.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            if let Some(from_facts) = Self::type_from_binding_facts_for(Some(LangFamily::Rust), b) {
+                return Some(from_facts);
+            }
+            if let Some(from_header) = self.type_from_rust_header(file, scope, b) {
+                return Some(from_header);
+            }
+            if let Some(scoped) = b.scope.as_deref().and_then(|declaring_scope| {
+                self.scoped_receiver_types
+                    .get(&format!("{file}:{declaring_scope}:{ident}"))
+                    .cloned()
+            }) {
+                return Some(scoped);
+            }
+            return None;
+        }
+        if let Some(scope) = scope {
+            if let Some(typed) = self
+                .scoped_receiver_types
+                .get(&format!("{file}:{scope}:{ident}"))
+            {
+                return Some(typed.clone());
+            }
+            if let Some(typed) = self
+                .declared_types
+                .get(&format!("{file}:{scope}:{ident}@type"))
+            {
+                return Some(typed.clone());
+            }
+            if self.scope_declares_local(file, scope, ident) {
+                return None;
+            }
+            if let Some(member) = self.member_declared_type(file, Some(scope), ident) {
+                return Some(member);
+            }
+            if let Some(owner) = self.declaring_type_of(file, scope) {
+                if let Some(raw) = self.rust_field_raw_type_through(file, owner, ident) {
+                    return Some(raw);
+                }
+            }
+        }
+        if let Some(typed) = self.receiver_types.get(&format!("{file}:{ident}")) {
+            return Some(typed.clone());
+        }
+        if let Some(typed) = self.declared_types.get(&format!("{file}:{ident}@type")) {
+            return Some(typed.clone());
+        }
+        if let Some(imported) = self.imported_receiver_type(file, ident) {
+            return Some(imported);
+        }
+        // Not a value binding: check if it is a repo-local free function call.
+        if Self::is_plain_ident(ident) {
+            let (callee_file, callee) = self.rust_called_function(file, scope, ident)?;
+            return self.rust_fn_raw_return_type(&callee_file, &callee);
+        }
+        None
+    }
+
+    /// Recursively evaluate the raw written Rust type of a call-result, member
+    /// access, `.unwrap()`/`.expect()`/`.unwrap_or*()`, or `?` chain.
+    ///
+    /// Preserves `Result<T, E>`, `Option<T>`, and `RUST_PRELUDE_TYPES` so
+    /// subsequent unwrap/`?` steps can peel one layer at a time and
+    /// `classify_unresolved` can identify verified prelude call-results.
+    /// Returns `None` for any unverified or external (`std::`, `core::`,
+    /// `alloc::`) prefix so extension-trait calls stay fail-open.
+    pub(super) fn rust_eval_expr_raw_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        expr: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 16 || expr.is_empty() || self.family_of_file(file) != Some(LangFamily::Rust) {
+            return None;
+        }
+        // Trailing `?` try-operator step: peel one Result/Option layer.
+        if let Some(inner) = expr.strip_suffix('?') {
+            if inner.is_empty() {
+                return None;
+            }
+            // Legacy raw form `f(..)?` / `m::f(..)?`.
+            if inner.ends_with(')') {
+                let (callee, _) = Self::rust_call_receiver_shape(expr)?;
+                if !callee.contains("::")
+                    && scope.is_some_and(|s| self.scope_declares_local(file, s, &callee))
+                {
+                    return None;
+                }
+                let (callee_file, callee_id) = self.rust_called_function(file, scope, &callee)?;
+                let raw = self.rust_fn_raw_return_type(&callee_file, &callee_id)?;
+                return devmap_extract::rustsig::peel_result_or_option(&raw).map(str::to_string);
+            }
+            let raw = self.rust_eval_expr_raw_type(file, scope, inner, binding, depth + 1)?;
+            return devmap_extract::rustsig::peel_result_or_option(&raw).map(str::to_string);
+        }
+
+        // Dotted chain `prefix.member`.
+        if let Some((prefix, member)) = expr.rsplit_once('.') {
+            if !Self::is_plain_ident(member) || prefix.is_empty() {
+                return None;
+            }
+            // Explicit Result/Option unwrapping methods peel one layer.
+            if matches!(
+                member,
+                "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
+            ) {
+                if let Some(prefix_raw) =
+                    self.rust_eval_expr_raw_type(file, scope, prefix, binding, depth + 1)
+                {
+                    if let Some(peeled) =
+                        devmap_extract::rustsig::peel_result_or_option(&prefix_raw)
+                    {
+                        return Some(peeled.to_string());
+                    }
+                }
+            }
+
+            // Evaluate `prefix` as a value expression (variable, call, or chain).
+            if let Some(prefix_raw) =
+                self.rust_eval_expr_raw_type(file, scope, prefix, binding, depth + 1)
+            {
+                // Keep `strip_outer_generic_args` strict: container wrappers
+                // like `Result`, `Option`, `Vec` never implicitly unwrap to `T`.
+                let base_type =
+                    Self::admissible_nominal_type_for(Some(LangFamily::Rust), &prefix_raw)?;
+                if let Some(field_raw) = self.rust_field_raw_type_through(file, &base_type, member)
+                {
+                    return Some(field_raw);
+                }
+                return self.rust_method_raw_return_type(file, scope, &base_type, member);
+            }
+
+            // Static associated function (`Type::f`, `crate::Type::f`, `Self::f`)
+            // or module-qualified free function (`mod::f`).
+            if !prefix.contains('.') && !prefix.ends_with('?') {
+                let valid_path = prefix.split("::").all(Self::is_plain_ident);
+                if valid_path {
+                    if prefix == "Self" {
+                        let owner = self.declaring_type_of(file, scope?)?.to_string();
+                        return self.rust_method_raw_return_type(file, scope, &owner, member);
+                    }
+                    let is_type_path = prefix
+                        .rsplit("::")
+                        .next()
+                        .is_some_and(|tail| tail.starts_with(|ch: char| ch.is_ascii_uppercase()));
+                    if is_type_path {
+                        return self.rust_method_raw_return_type(file, scope, prefix, member);
+                    }
+                    let path = format!("{prefix}::{member}");
+                    let (callee_file, callee_id) = self.rust_called_function(file, scope, &path)?;
+                    return self.rust_fn_raw_return_type(&callee_file, &callee_id);
+                }
+            }
+            return None;
+        }
+
+        // Base identifier (variable, parameter, `self`, or bare free function).
+        self.rust_base_ident_raw_type(file, scope, expr, binding)
+    }
+
+    /// Nominal user type for a Rust call-result or chain after any explicit
+    /// `.unwrap()`/`.expect()`/`.unwrap_or*()`/`?` peeling, keeping
+    /// `strip_outer_generic_args` strict for container wrappers.
+    pub(super) fn rust_call_or_chain_nominal_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        expr: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+    ) -> Option<String> {
+        let raw = self.rust_eval_expr_raw_type(file, scope, expr, binding, 0)?;
+        Self::admissible_nominal_type_for(Some(LangFamily::Rust), &raw)
+    }
+
+    /// Verified `RUST_PRELUDE_TYPES` outer type name (such as `Result`,
+    /// `Option`, `String`, `Vec`) for a Rust call-result or chained receiver.
+    ///
+    /// Strictly excludes direct typed value bindings (`receiver == root` where
+    /// `root` is a local/value binding), keeping PR #564 separate.
+    pub(super) fn rust_call_or_chain_prelude_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        receiver: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+    ) -> Option<String> {
+        let raw = self.rust_eval_expr_raw_type(file, scope, receiver, binding, 0)?;
+        let outer = devmap_extract::rustsig::outer_type_name(&raw)?;
+        crate::builtins::is_prelude_type(LangFamily::Rust, outer).then(|| outer.to_string())
     }
 
     /// A Rust receiver typed `T`, where `T` is a generic parameter of the
@@ -1365,11 +1706,16 @@ impl Resolver {
         chain: &str,
         binding: Option<&devmap_extract::model::LocalBinding>,
     ) -> Option<String> {
+        let family = self.family_of_file(file)?;
+        if family == LangFamily::Rust {
+            if let Some(ty) = self.rust_call_or_chain_nominal_type(file, scope, chain, binding) {
+                return Some(ty);
+            }
+        }
         let (prefix, member) = Self::split_last_member(chain)?;
         if !Self::is_plain_ident(member) {
             return None;
         }
-        let family = self.family_of_file(file)?;
         let root = Self::path_root(prefix);
         if let Some(base_type) =
             self.receiver_type_for(file, scope, prefix, binding.filter(|b| b.name == root))

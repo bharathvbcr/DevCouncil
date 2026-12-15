@@ -151,6 +151,19 @@ pub(crate) fn receiver_identity(node: Node, source: &str, depth: usize) -> Strin
     }
     let fallback = || bound_receiver_text(&get_node_text(node, source));
     let kind = node.kind();
+    if kind == "try_expression" && get_node_text(node, source).trim_end().ends_with('?') {
+        return match node.named_child(0) {
+            Some(inner) => {
+                let inner_id = receiver_identity(inner, source, depth + 1);
+                if inner_id.is_empty() {
+                    fallback()
+                } else {
+                    bound_receiver_text(&format!("{inner_id}?"))
+                }
+            }
+            None => fallback(),
+        };
+    }
     if matches!(
         kind,
         "await_expression" | "parenthesized_expression" | "non_null_expression"
@@ -1415,4 +1428,37 @@ pub(super) fn rust_type_name_is_reachable(node: Node) -> bool {
             | "type_identifier"
             | "scoped_type_identifier"
     )
+}
+
+#[cfg(test)]
+mod try_receiver_tests {
+    use crate::extract_file;
+
+    #[test]
+    fn rust_try_expression_receivers_are_normalized_with_question_mark_suffix() {
+        let ext = extract_file(
+            "src/sample.rs",
+            r#"
+fn drive() -> Result<(), ()> {
+    open_for_read(cli)?.require_plain()?.query();
+    Store::open(&path)?.ping();
+    w.upgrade()?.pong();
+    Ok(())
+}
+"#,
+        );
+        let recv_of = |callee: &str| -> Option<String> {
+            ext.calls
+                .iter()
+                .find(|c| c.callee_name == callee)
+                .and_then(|c| c.receiver_expr.clone())
+        };
+        assert_eq!(recv_of("require_plain").as_deref(), Some("open_for_read?"));
+        assert_eq!(
+            recv_of("query").as_deref(),
+            Some("open_for_read?.require_plain?")
+        );
+        assert_eq!(recv_of("ping").as_deref(), Some("Store.open?"));
+        assert_eq!(recv_of("pong").as_deref(), Some("w.upgrade?"));
+    }
 }
