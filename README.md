@@ -8,8 +8,8 @@
 
 DevMap is a local, symbol-level code graph for Claude Code, Cursor, Codex and
 other agents. It answers "who calls this?", "what does this change reach?",
-"which tests should I run?" and "what is dead?" in under a second, from the
-command line or over MCP. No model key, no account, no cloud: the index lives
+"which tests should I run?" and "what is dead?" locally from the command line
+or over MCP. No model key, no account, no cloud: the index lives
 in a `.devmap/` directory in your repository (add it to `.gitignore`).
 
 [![Website](https://img.shields.io/badge/website-devcouncil.vbcr.dev-10B981?style=flat&logo=safari&logoColor=white)](https://devcouncil.vbcr.dev/)
@@ -98,12 +98,12 @@ tell". Treat dead-code rows as candidates to check, not a delete list.
 - **It answers before the edit.** `preview` diffs an unsaved buffer against the
   index and names the calls a removal would break. `affected` picks the tests
   to run.
-- **It is fast.** In our benchmark across four repositories (595 to 4,335
-  files), DevMap 0.2.2 had the fastest cold index and unchanged refresh of the five
-  standalone tools timed, and the lowest median on every symbol query.
-  CodeGraph re-indexed a single edited file faster on every corpus. Method,
-  raw output and every loss:
-  [DevMap vs GitNexus, CodeGraph, Graphify, Gortex and codebase-memory-mcp](docs/devmap/comparison.md).
+<!-- BEGIN GENERATED: benchmark-summary -->
+- **Measured performance (including losses).** Benchmarks live in separate dated sessions and are never mixed across corpora or builds:
+  - **2026-11-05 — DevMap 0.2.5 (schema 29) vs Orbit (`orbit 0.163.0-38-g3d379c2`), 5 repositories, min of 5 interleaved reps:** Orbit beat DevMap on **4/5 cold indexes** (1.7×–2.7× faster), **4/5 one-file edits** (1.3×–3.2× faster), **4/8 symbol queries** (median of 5), **5/5 store sizes** (3.4×–4.7× smaller), and **3/5 cold peak RSS** cells. DevMap led **4/5 unchanged refreshes** (Orbit led `scholarlm` at 0.17 s vs 0.34 s) and `scholarlm` cold index (7.39 s vs 10.70 s) and one-file edit (3.20 s vs 18.08 s). In the 2026-11-19 follow-up on 4 repos, DevMap `main` retired **2.3×–9.9×** Orbit's instructions on one-file edits. Raw data: [REPORT.md](benchmarks/results/competition/20261105-orbit/REPORT.md) · [summary.json](benchmarks/results/competition/20261105-orbit/summary.json) · [provenance.json](benchmarks/results/competition/20261105-orbit/provenance.json).
+  - **2026-09-14 — DevMap 0.2.2 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, 4 repositories (595–4,335 files), min of 3 interleaved reps:** Among the five standalone CLIs (Gortex is a resident daemon), DevMap 0.2.2 led cold indexing (0.76–4.61 s) and unchanged refresh (0.05–0.14 s) on all four corpora and had the lowest query medians; **CodeGraph beat DevMap on one-file edits on all four corpora** (DevMap 0.39–2.45 s), and Graphify/CodeGraph kept smaller stores. Raw data: [REPORT.md](benchmarks/results/competition/20260914-v0.2.2/REPORT.md) · [summary.json](benchmarks/results/competition/20260914-v0.2.2/summary.json) · [comparison.json](benchmarks/results/competition/20260914-v0.2.2/comparison.json).
+  - Full per-tool tables, min/median/max spreads, and methodology: [DevMap benchmark comparison](docs/devmap/comparison.md) · [Competition run index](benchmarks/results/competition/README.md).
+<!-- END GENERATED: benchmark-summary -->
 - **It stays local.** One native binary and a SQLite store per repository. No
   account, no API key, no model in the loop.
 
