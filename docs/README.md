@@ -24,6 +24,7 @@ CLI. [Project overview](../README.md) · [Website](https://devcouncil.vbcr.dev/)
 
 - [Parity matrix](parity-matrix.md): versioned, source-cited capability matrix comparing DevCouncil (DevMap) and Manvi against 10 leading competitors across 11 dimensions ([source JSON](parity-matrix.json)).
 - [DevMap comparison](devmap/comparison.md): recorded competitor measurements and limits.
+- [Research ledger](research/README.md): tracked research prototypes, `DEVMAP_EXP_*` / Cargo `exp-*` flag contract, and baseline studies.
 - [Adoption gaps and launch plan](https://github.com/bharathvbcr/DevCouncil/blob/fa7d62420af6685fe5f59c35b2d3b1665a3e6ca3/docs/launch/adoption-gaps.md): the 2026-11-22 audits, the wedge, and the installer release checklist.
 - [Benchmark plots](../benchmarks/README.md#plots-of-every-recorded-run): every recorded benchmark run as a chart, regenerated from the result JSON.
 - [Repository input and verification boundaries](SECURITY_BOUNDARIES.md): executable selection, filesystem handling and unavailable evidence.

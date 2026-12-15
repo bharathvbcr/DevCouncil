@@ -73,6 +73,8 @@ jobs:
 
       - name: Benchmark docs
         run: npm run check:benchmark-docs
+      - name: Research ledger contract
+        run: npm run check:research-ledger
 
       - name: dcverify wire bindings
         run: npm run check:dcverify-wire
