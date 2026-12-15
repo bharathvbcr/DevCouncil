@@ -234,6 +234,69 @@ fn path_in_area(path: &str, area: &str) -> bool {
     path.len() > area.len() && path.as_bytes()[area.len()] == b'/' && path.starts_with(area)
 }
 
+/// Whether any directory segment sequence marks a non-production auxiliary tree:
+/// benchmarks (`benchmarks/`), language probes (`probes/`,
+/// `docs/devmap/design/probes/`), vendored grammars (`vendor/grammars` at any
+/// directory depth), hidden config directories (leading dot segments such as
+/// `.cargo`, `.claude`, `.codex`, `.github`), or fuzzers (`fuzz/`).
+fn has_non_production_segments(segments: &[&str]) -> bool {
+    for (idx, seg) in segments.iter().enumerate() {
+        let lower = seg.to_ascii_lowercase();
+        if (lower.starts_with('.') && lower != "." && lower != "..")
+            || matches!(lower.as_str(), "benchmarks" | "probes" | "fuzz")
+        {
+            return true;
+        }
+        if lower == "vendor"
+            && segments
+                .get(idx + 1)
+                .is_some_and(|next| next.eq_ignore_ascii_case("grammars"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a directory path (area) belongs to a non-production auxiliary tree.
+///
+/// The root sentinel `"."` is intentionally excluded so root-only communities
+/// continue to be accounted under `dropped_no_area`.
+fn is_non_production_area(area: &str) -> bool {
+    let normalized = area.replace('\\', "/");
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    has_non_production_segments(&segments)
+}
+
+/// Whether a file path sits inside a non-production auxiliary directory.
+/// Only parent directory segments are inspected, never the file name itself.
+fn is_non_production_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let Some((dir, _)) = normalized.rsplit_once('/') else {
+        return false;
+    };
+    is_non_production_area(dir)
+}
+
+fn compute_public_symbol_counts(extractions: &[Extraction]) -> BTreeMap<&str, usize> {
+    extractions
+        .iter()
+        .map(|ext| {
+            let count = ext
+                .symbols
+                .iter()
+                .filter(|sym| {
+                    sym.kind != SymbolKind::File && crate::snapshots::is_public_symbol(sym, ext)
+                })
+                .count();
+            (ext.file_path.as_str(), count)
+        })
+        .collect()
+}
+
 /// Deterministic dominant-directory projection of a Louvain community.
 struct CommunitySelection<'a> {
     community: &'a CommunityReport,
@@ -243,15 +306,26 @@ struct CommunitySelection<'a> {
     entry_points: Vec<String>,
     prod_member_count: usize,
     total_member_count: usize,
+    is_non_production: bool,
+    cross_subsystem_coupling: usize,
+    public_symbol_count: usize,
+}
+
+/// Ranked communities after partitioning non-production auxiliary areas out of
+/// primary ranking (with fallback when no production communities exist).
+struct RankedCommunities<'a> {
+    selections: Vec<CommunitySelection<'a>>,
+    dropped_non_production: usize,
 }
 
 /// Select a community's dominant directory and representative production files.
 ///
-/// Excludes test paths via `devmap_extract::languages::is_test_path` unless the
-/// community contains only tests. Prefers non-root directories whenever any
-/// non-root candidate exists, choosing the directory with the highest member
-/// count and breaking ties deterministically by shorter path length and then
-/// lexicographical order.
+/// Excludes test paths via `devmap_extract::languages::is_test_path` and
+/// non-production auxiliary paths via `is_non_production_path` unless the
+/// community contains no production files. Prefers non-root directories
+/// whenever any non-root candidate exists, choosing the directory with the
+/// highest member count and breaking ties deterministically by shorter path
+/// length and then lexicographical order.
 fn select_community_representative(comm: &CommunityReport) -> Option<CommunitySelection<'_>> {
     if comm.members.is_empty() {
         return None;
@@ -260,7 +334,9 @@ fn select_community_representative(comm: &CommunityReport) -> Option<CommunitySe
         .members
         .iter()
         .map(String::as_str)
-        .filter(|path| !devmap_extract::languages::is_test_path(path))
+        .filter(|path| {
+            !devmap_extract::languages::is_test_path(path) && !is_non_production_path(path)
+        })
         .collect();
     let prod_member_count = prod_members.len();
     let total_member_count = comm.members.len();
@@ -277,11 +353,10 @@ fn select_community_representative(comm: &CommunityReport) -> Option<CommunitySe
     }
 
     let has_non_root = by_area.keys().any(|area| area != ".");
-    let (area, dominant_members) = if let Some(explicit) = comm
-        .dominant_area
-        .as_deref()
-        .filter(|a| !a.is_empty() && *a != ".")
-    {
+    let (area, dominant_members) = if let Some(explicit) =
+        comm.dominant_area.as_deref().filter(|a| {
+            !a.is_empty() && *a != "." && (prod_member_count == 0 || !is_non_production_area(a))
+        }) {
         let members = by_area.remove(explicit).unwrap_or_default();
         (explicit.to_string(), members)
     } else {
@@ -301,7 +376,11 @@ fn select_community_representative(comm: &CommunityReport) -> Option<CommunitySe
         .member_centrality
         .iter()
         .map(|item| item.path.as_str())
-        .find(|path| path_in_area(path, &area) && !devmap_extract::languages::is_test_path(path))
+        .find(|path| {
+            path_in_area(path, &area)
+                && !devmap_extract::languages::is_test_path(path)
+                && !is_non_production_path(path)
+        })
         .or_else(|| dominant_members.iter().next().copied())
         .or_else(|| {
             comm.members
@@ -316,6 +395,12 @@ fn select_community_representative(comm: &CommunityReport) -> Option<CommunitySe
         .take(2)
         .map(str::to_string)
         .collect();
+    let is_non_production = is_non_production_area(&area)
+        || comm
+            .package_root
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .is_some_and(is_non_production_area);
 
     Some(CommunitySelection {
         community: comm,
@@ -324,27 +409,224 @@ fn select_community_representative(comm: &CommunityReport) -> Option<CommunitySe
         entry_points,
         prod_member_count,
         total_member_count,
+        is_non_production,
+        cross_subsystem_coupling: 0,
+        public_symbol_count: 0,
     })
 }
 
-/// Rank communities by production member count descending, then total member
-/// count descending, with total deterministic tie-breaking.
-fn ranked_communities(communities: &[CommunityReport]) -> Vec<CommunitySelection<'_>> {
-    let mut ranked: Vec<CommunitySelection<'_>> = communities
+fn effective_community_area(
+    selection: &CommunitySelection<'_>,
+    packages: Option<&devmap_extract::PackageManifestSet>,
+) -> String {
+    selection
+        .community
+        .package_root
+        .as_deref()
+        .filter(|root| !root.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            packages
+                .and_then(|pkgs| pkgs.owner_of(&selection.representative_path))
+                .filter(|pkg| !pkg.root_dir.is_empty())
+                .map(|pkg| pkg.root_dir.clone())
+        })
+        .unwrap_or_else(|| selection.area.clone())
+}
+
+/// Compute per-area cross-subsystem coupling edge counts across all candidate
+/// community areas so tied communities can be ranked by structural coupling
+/// before truncation.
+fn compute_area_coupling_counts(
+    candidate_areas: &[String],
+    file_paths: &BTreeSet<&str>,
+    edges: &[ResolvedEdge],
+    packages: Option<&devmap_extract::PackageManifestSet>,
+) -> BTreeMap<String, usize> {
+    if edges.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut member_file: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut contract_members: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for edge in edges {
+        if edge.edge_kind == EdgeKind::MemberOf
+            && !file_paths.contains(edge.target_file.as_str())
+            && file_paths.contains(edge.source_file.as_str())
+        {
+            member_file
+                .entry(edge.target_file.as_str())
+                .and_modify(|existing| {
+                    if devmap_extract::languages::is_test_path(existing)
+                        && !devmap_extract::languages::is_test_path(edge.source_file.as_str())
+                    {
+                        *existing = edge.source_file.as_str();
+                    }
+                })
+                .or_insert(edge.source_file.as_str());
+        } else if edge.edge_kind == EdgeKind::DependsOn
+            && is_contract_node(&edge.target_file)
+            && crate::code_graph::confidence_label(edge.confidence.0) == "extracted"
+            && file_paths.contains(edge.source_file.as_str())
+        {
+            contract_members
+                .entry(edge.target_file.as_str())
+                .or_default()
+                .insert(edge.source_file.as_str());
+        }
+    }
+
+    let mut memo: BTreeMap<&str, String> = BTreeMap::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for edge in edges {
+        if !is_area_coupling_edge(edge) {
+            continue;
+        }
+        if crate::code_graph::confidence_label(edge.confidence.0) != "extracted" {
+            continue;
+        }
+        if edge.source_file == edge.target_file {
+            continue;
+        }
+        if is_contract_node(&edge.source_file) || is_contract_node(&edge.target_file) {
+            continue;
+        }
+        let Some(source) = endpoint_file(&edge.source_file, file_paths, &member_file) else {
+            continue;
+        };
+        let Some(target) = endpoint_file(&edge.target_file, file_paths, &member_file) else {
+            continue;
+        };
+        if devmap_extract::languages::is_test_path(source)
+            || devmap_extract::languages::is_test_path(target)
+            || devmap_extract::languages::is_test_path(&edge.source_file)
+            || devmap_extract::languages::is_test_path(&edge.target_file)
+        {
+            continue;
+        }
+        let from = memo
+            .entry(source)
+            .or_insert_with(|| resolved_area_with_packages(source, candidate_areas, packages))
+            .clone();
+        let to = memo
+            .entry(target)
+            .or_insert_with(|| resolved_area_with_packages(target, candidate_areas, packages))
+            .clone();
+        if from != to {
+            *counts.entry(from).or_default() += 1;
+            *counts.entry(to).or_default() += 1;
+        }
+    }
+
+    for members in contract_members.values() {
+        let mut distinct_areas: BTreeSet<String> = BTreeSet::new();
+        for &file in members {
+            if devmap_extract::languages::is_test_path(file) {
+                continue;
+            }
+            let area = memo
+                .entry(file)
+                .or_insert_with(|| resolved_area_with_packages(file, candidate_areas, packages))
+                .clone();
+            distinct_areas.insert(area);
+        }
+        if distinct_areas.len() > 1 {
+            let degree = distinct_areas.len() - 1;
+            for area in distinct_areas {
+                *counts.entry(area).or_default() += degree;
+            }
+        }
+    }
+
+    counts
+}
+
+/// Partition non-production communities out of primary ranking (falling back
+/// only when no production communities exist) and rank by production member
+/// count descending, total member count descending, cross-subsystem coupling
+/// descending, public symbol count descending, and deterministic lexicographical
+/// tie-breaking.
+fn ranked_communities<'a>(
+    communities: &'a [CommunityReport],
+    public_symbol_counts: &BTreeMap<&str, usize>,
+    file_paths: &BTreeSet<&str>,
+    edges: &[ResolvedEdge],
+    packages: Option<&devmap_extract::PackageManifestSet>,
+) -> RankedCommunities<'a> {
+    let mut selected: Vec<CommunitySelection<'a>> = communities
         .iter()
         .filter_map(select_community_representative)
         .collect();
+
+    let mut candidate_areas: Vec<String> = selected
+        .iter()
+        .map(|sel| effective_community_area(sel, packages))
+        .filter(|area| !area.is_empty() && area != ".")
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    candidate_areas
+        .sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+
+    let coupling_counts =
+        compute_area_coupling_counts(&candidate_areas, file_paths, edges, packages);
+
+    for sel in &mut selected {
+        let eff_area = effective_community_area(sel, packages);
+        sel.is_non_production = sel.is_non_production || is_non_production_area(&eff_area);
+        sel.cross_subsystem_coupling = coupling_counts.get(&eff_area).copied().unwrap_or(0);
+        sel.public_symbol_count = sel
+            .community
+            .members
+            .iter()
+            .filter(|path| {
+                sel.prod_member_count == 0
+                    || (!devmap_extract::languages::is_test_path(path)
+                        && !is_non_production_path(path))
+            })
+            .map(|path| {
+                public_symbol_counts
+                    .get(path.as_str())
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .sum();
+    }
+
+    let has_production_area = selected
+        .iter()
+        .any(|sel| !sel.is_non_production && effective_community_area(sel, packages) != ".");
+
+    let (mut ranked, dropped_non_production) = if has_production_area {
+        let mut prod = Vec::with_capacity(selected.len());
+        let mut dropped = 0usize;
+        for sel in selected {
+            if sel.is_non_production {
+                dropped += 1;
+            } else {
+                prod.push(sel);
+            }
+        }
+        (prod, dropped)
+    } else {
+        (selected, 0)
+    };
+
     ranked.sort_by(|a, b| {
         b.prod_member_count
             .cmp(&a.prod_member_count)
             .then_with(|| b.total_member_count.cmp(&a.total_member_count))
+            .then_with(|| b.cross_subsystem_coupling.cmp(&a.cross_subsystem_coupling))
+            .then_with(|| b.public_symbol_count.cmp(&a.public_symbol_count))
             .then_with(|| a.area.cmp(&b.area))
             .then_with(|| a.representative_path.cmp(&b.representative_path))
             .then_with(|| a.community.members.cmp(&b.community.members))
             .then_with(|| a.community.name.cmp(&b.community.name))
             .then_with(|| a.community.community_id.cmp(&b.community.community_id))
     });
-    ranked
+    RankedCommunities {
+        selections: ranked,
+        dropped_non_production,
+    }
 }
 
 fn lean_manifest(
@@ -364,9 +646,22 @@ fn lean_manifest(
     entry_roots.truncate(ENTRY_ROOT_CAP);
     important_files.truncate(IMPORTANT_FILE_CAP);
 
-    for selection in ranked_communities(&analysis.communities)
-        .into_iter()
-        .take(SUBSYSTEM_CAP)
+    let file_paths: BTreeSet<&str> = extractions
+        .iter()
+        .map(|ext| ext.file_path.as_str())
+        .collect();
+    let public_symbol_counts = compute_public_symbol_counts(extractions);
+
+    for selection in ranked_communities(
+        &analysis.communities,
+        &public_symbol_counts,
+        &file_paths,
+        &[],
+        None,
+    )
+    .selections
+    .into_iter()
+    .take(SUBSYSTEM_CAP)
     {
         let comm = selection.community;
         let area =
@@ -569,39 +864,25 @@ fn consumer_manifest_json(
         .filter(|ext| is_entry_root(ext))
         .map(|ext| ext.file_path.as_str())
         .collect();
-    let public_symbol_counts: BTreeMap<&str, usize> = extractions
-        .iter()
-        .map(|ext| {
-            let count = ext
-                .symbols
-                .iter()
-                .filter(|sym| {
-                    sym.kind != SymbolKind::File && crate::snapshots::is_public_symbol(sym, ext)
-                })
-                .count();
-            (ext.file_path.as_str(), count)
-        })
-        .collect();
+    let public_symbol_counts = compute_public_symbol_counts(extractions);
+    let RankedCommunities {
+        selections: ranked_selections,
+        dropped_non_production: subsystems_dropped_non_production,
+    } = ranked_communities(
+        &analysis.communities,
+        &public_symbol_counts,
+        &file_paths,
+        edges,
+        packages,
+    );
     let mut seen_areas: BTreeSet<String> = BTreeSet::new();
     let mut kept: Vec<(CommunitySelection<'_>, String)> = Vec::new();
     let mut subsystems_dropped_no_area = 0usize;
-    for selection in ranked_communities(&analysis.communities) {
+    for selection in ranked_selections {
         if kept.len() >= CONSUMER_SUBSYSTEM_CAP {
             break;
         }
-        let area = selection
-            .community
-            .package_root
-            .as_deref()
-            .filter(|root| !root.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                packages
-                    .and_then(|pkgs| pkgs.owner_of(&selection.representative_path))
-                    .filter(|pkg| !pkg.root_dir.is_empty())
-                    .map(|pkg| pkg.root_dir.clone())
-            })
-            .unwrap_or_else(|| selection.area.clone());
+        let area = effective_community_area(&selection, packages);
         if area == "." {
             subsystems_dropped_no_area += 1;
             continue;
@@ -1153,6 +1434,7 @@ fn consumer_manifest_json(
                 "total": subsystems_total,
                 "truncated": subsystems_total > subsystems.len(),
                 "dropped_no_area": subsystems_dropped_no_area,
+                "dropped_non_production": subsystems_dropped_non_production,
                 // The shown/total pair for the capped neighbour lists. The
                 // *provenance* — whether this producer computes the field at
                 // all — is one key and lives in `meta.devmap_rust` below,
@@ -2189,6 +2471,10 @@ fn area_adjacency<'edges>(
     // prefix scan 271,000 times on the benchmark corpus. Keyed by an owned
     // string: the map outlives each edge's borrow, and the miss path allocates
     // once per distinct endpoint rather than once per edge.
+    let lookup_set: BTreeSet<&str> = lookup_areas.iter().map(String::as_str).collect();
+    let has_production_areas = lookup_areas
+        .iter()
+        .any(|area| !is_non_production_area(area));
     let mut area_of: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut adjacency: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
     let mut depends_on: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
@@ -2224,33 +2510,43 @@ fn area_adjacency<'edges>(
         {
             continue;
         }
-        if let (Some(source), Some(target)) = (source_file, target_file) {
-            if source != target {
-                inbound_callers.entry(target).or_default().insert(source);
-            }
+        // Suppress non-production-to-non-production handoffs (such as language
+        // probe-to-probe edges) whenever production areas exist.
+        if has_production_areas
+            && source_file.is_some_and(is_non_production_path)
+            && target_file.is_some_and(is_non_production_path)
+        {
+            continue;
         }
-        let (Some(from), Some(to)) = (
-            endpoint_area(
-                &edge.source_file,
-                lookup_areas,
-                file_paths,
-                &member_file,
-                packages,
-                &mut area_of,
-            ),
-            endpoint_area(
-                &edge.target_file,
-                lookup_areas,
-                file_paths,
-                &member_file,
-                packages,
-                &mut area_of,
-            ),
-        ) else {
+        let (Some(source), Some(target)) = (source_file, target_file) else {
             // An endpoint naming nothing this generation indexed. Counted, not
             // dropped in silence: a relation missing an edge and a relation
             // that found none are different answers.
             unresolved += 1;
+            continue;
+        };
+        if source != target {
+            inbound_callers.entry(target).or_default().insert(source);
+        }
+        let (Some(from), Some(to)) = (
+            endpoint_emitted_area(
+                source,
+                lookup_areas,
+                &lookup_set,
+                packages,
+                has_production_areas,
+                &mut area_of,
+            ),
+            endpoint_emitted_area(
+                target,
+                lookup_areas,
+                &lookup_set,
+                packages,
+                has_production_areas,
+                &mut area_of,
+            ),
+        ) else {
+            // Non-production endpoint with no emitted area in `lookup_areas`.
             continue;
         };
         if from == to {
@@ -2262,26 +2558,24 @@ fn area_adjacency<'edges>(
         // same reason it is replaced in the neighbour list: `package:<dir>/<pkg>`
         // is a vocabulary no consumer can match, and both Python readers of
         // this field assert that each half is an indexed path.
-        if let (Some(source), Some(target)) = (source_file, target_file) {
-            *handoffs
-                .entry(from.clone())
+        *handoffs
+            .entry(from.clone())
+            .or_default()
+            .entry((source, target))
+            .or_default() += 1;
+        if edge.edge_kind == EdgeKind::Calls {
+            external_call_areas
+                .entry(source)
                 .or_default()
-                .entry((source, target))
-                .or_default() += 1;
-            if edge.edge_kind == EdgeKind::Calls {
-                external_call_areas
-                    .entry(source)
-                    .or_default()
-                    .insert(to.clone());
-            }
-            if source != target {
-                cross_area_inbound
-                    .entry(to.clone())
-                    .or_default()
-                    .entry(target)
-                    .or_default()
-                    .insert(source);
-            }
+                .insert(to.clone());
+        }
+        if source != target {
+            cross_area_inbound
+                .entry(to.clone())
+                .or_default()
+                .entry(target)
+                .or_default()
+                .insert(source);
         }
         *depends_on
             .entry(from.clone())
@@ -2302,12 +2596,23 @@ fn area_adjacency<'edges>(
     }
 
     // Two-hop projection through synthetic contract nodes: every pair of
-    // distinct areas whose concrete files bind to the same contract node
+    // distinct emitted areas whose concrete files bind to the same contract node
     // becomes symmetric neighbors with concrete member-file handoffs.
     for members in contract_members.values() {
         let mut by_area: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for &file in members {
-            let area = resolved_area(file, lookup_areas);
+            if has_production_areas && is_non_production_path(file) {
+                continue;
+            }
+            let Some(area) = resolved_handoff_area_with_packages(
+                file,
+                lookup_areas,
+                &lookup_set,
+                packages,
+                has_production_areas,
+            ) else {
+                continue;
+            };
             by_area.entry(area).or_default().push(file);
         }
         let area_entries: Vec<(String, Vec<&str>)> = by_area.into_iter().collect();
@@ -2364,11 +2669,11 @@ fn area_adjacency<'edges>(
 /// The concrete file one edge endpoint stands for, or `None` when it stands for
 /// nothing this generation indexed.
 ///
-/// The file half of [`endpoint_area`]: that function answers which area an
-/// endpoint belongs to, this one answers which file the consumer can open. They
-/// resolve a synthetic package node the same way — through the `MemberOf` edge
-/// — so an endpoint can never contribute an area without also contributing the
-/// path that justifies it.
+/// The file half of [`endpoint_emitted_area`]: that function answers which
+/// emitted area an endpoint belongs to, this one answers which file the
+/// consumer can open. They resolve a synthetic package node the same way —
+/// through the `MemberOf` edge — so an endpoint can never contribute an area
+/// without also contributing the path that justifies it.
 fn endpoint_file<'edges>(
     endpoint: &'edges str,
     file_paths: &BTreeSet<&str>,
@@ -2380,31 +2685,29 @@ fn endpoint_file<'edges>(
     member_file.get(endpoint).copied()
 }
 
-/// The area one edge endpoint belongs to, or `None` when it belongs to nothing
-/// this generation indexed.
-fn endpoint_area(
-    endpoint: &str,
+/// The subsystem area one concrete file resolves to for handoffs/adjacency:
+/// uses an emitted package root if present, else rolls up to the nearest
+/// emitted ancestor in `lookup_areas`, suppressing unemitted non-production
+/// directories when production areas exist.
+fn endpoint_emitted_area(
+    file: &str,
     lookup_areas: &[String],
-    file_paths: &BTreeSet<&str>,
-    member_file: &BTreeMap<&str, &str>,
+    lookup_set: &BTreeSet<&str>,
     packages: Option<&devmap_extract::PackageManifestSet>,
+    has_production_areas: bool,
     memo: &mut BTreeMap<String, Option<String>>,
 ) -> Option<String> {
-    if let Some(known) = memo.get(endpoint) {
+    if let Some(known) = memo.get(file) {
         return known.clone();
     }
-    let answer = if file_paths.contains(endpoint) {
-        Some(resolved_area_with_packages(
-            endpoint,
-            lookup_areas,
-            packages,
-        ))
-    } else {
-        member_file
-            .get(endpoint)
-            .map(|file| resolved_area_with_packages(file, lookup_areas, packages))
-    };
-    memo.insert(endpoint.to_string(), answer.clone());
+    let answer = resolved_handoff_area_with_packages(
+        file,
+        lookup_areas,
+        lookup_set,
+        packages,
+        has_production_areas,
+    );
+    memo.insert(file.to_string(), answer.clone());
     answer
 }
 
@@ -2443,20 +2746,54 @@ fn resolved_area_with_packages(
     resolved_area(path, lookup_areas)
 }
 
+/// Resolve `path` for handoff/adjacency projection against `lookup_areas`
+/// (assumed longest-first).
+///
+/// If `path` belongs to a package whose `root_dir` was emitted, that package
+/// root wins; otherwise rolls up to the longest emitted ancestor area in
+/// `lookup_areas`. When no emitted area prefixes `path`, non-production paths
+/// are suppressed (returning `None` when production areas exist) while
+/// production paths fall back to `file_area(path)`.
+fn resolved_handoff_area_with_packages(
+    path: &str,
+    lookup_areas: &[String],
+    lookup_set: &BTreeSet<&str>,
+    packages: Option<&devmap_extract::PackageManifestSet>,
+    has_production_areas: bool,
+) -> Option<String> {
+    if let Some(pkg) = packages.and_then(|pkgs| pkgs.owner_of(path)) {
+        if !pkg.root_dir.is_empty() && lookup_set.contains(pkg.root_dir.as_str()) {
+            return Some(pkg.root_dir.clone());
+        }
+    }
+    if let Some(ancestor) = longest_prefix_area(path, lookup_areas) {
+        return Some(ancestor.to_string());
+    }
+    if has_production_areas && is_non_production_path(path) {
+        return None;
+    }
+    Some(file_area(path))
+}
+
+/// Longest emitted area in `lookup_areas` (assumed longest-first) that prefixes
+/// `path`, or `None` if none does.
+fn longest_prefix_area<'a>(path: &str, lookup_areas: &'a [String]) -> Option<&'a str> {
+    lookup_areas.iter().find_map(|area| {
+        (path == area
+            || (path.len() > area.len()
+                && path.as_bytes()[area.len()] == b'/'
+                && path.starts_with(area.as_str())))
+        .then_some(area.as_str())
+    })
+}
+
 /// `subsystem_map.area_for_path`, in this kernel: the longest declared
 /// subsystem area that prefixes the path, and the file's own parent directory
 /// when none does. `lookup_areas` must already be longest-first.
 fn resolved_area(path: &str, lookup_areas: &[String]) -> String {
-    for area in lookup_areas {
-        if path == area
-            || (path.len() > area.len()
-                && path.as_bytes()[area.len()] == b'/'
-                && path.starts_with(area.as_str()))
-        {
-            return area.clone();
-        }
-    }
-    file_area(path)
+    longest_prefix_area(path, lookup_areas)
+        .map(str::to_string)
+        .unwrap_or_else(|| file_area(path))
 }
 
 fn build_dependents(
@@ -3824,6 +4161,255 @@ mod tests {
         assert!(
             handoffs.contains(&"go/svc/main.go -> rust/cli/main.rs"),
             "contract-mediated handoff must survive SUBSYSTEM_HANDOFF_CAP: {handoffs:?}"
+        );
+    }
+
+    #[test]
+    fn non_production_area_classifier_matches_expected_directories() {
+        for area in [
+            "benchmarks",
+            "benchmarks/agenttokens",
+            "docs/assets/benchmarks",
+            "probes/python",
+            "docs/devmap/design/probes/rust-type-paths/cfg",
+            "vendor/grammars/cobol",
+            "rust/vendor/grammars/vue/src",
+            ".cargo",
+            ".claude/agents",
+            ".codex/agents",
+            ".github/workflows",
+            "fuzz",
+            "rust/fuzz/fuzz_targets",
+        ] {
+            assert!(
+                is_non_production_area(area),
+                "expected non-production area: {area}"
+            );
+        }
+
+        for area in [
+            ".",
+            "rust/devmap-query",
+            "antigravity/config",
+            "backend/contracts",
+            "protocols/mcp",
+            "vendor/other",
+            "docs/architecture",
+        ] {
+            assert!(
+                !is_non_production_area(area),
+                "expected production area: {area}"
+            );
+        }
+
+        assert!(is_non_production_path("benchmarks/run.py"));
+        assert!(is_non_production_path(".github/workflows/ci.yml"));
+        assert!(is_non_production_path("rust/vendor/grammars/vue/scanner.c"));
+        assert!(is_non_production_path(
+            "docs/devmap/design/probes/java/A.java"
+        ));
+        assert!(is_non_production_path("rust/fuzz/fuzz_targets/parse.rs"));
+        assert!(!is_non_production_path("src/benchmarks.rs"));
+        assert!(!is_non_production_path("src/.hidden.rs"));
+        assert!(!is_non_production_path("root_file.rs"));
+    }
+
+    #[test]
+    fn non_production_communities_are_partitioned_out_and_counted() {
+        let extractions = vec![
+            extract_file("benchmarks/b1.py", "def b1(): pass\n"),
+            extract_file("benchmarks/b2.py", "def b2(): pass\n"),
+            extract_file(".cargo/config.toml", "[build]\n"),
+            extract_file(".github/workflows/ci.yml", "name: ci\n"),
+            extract_file("docs/devmap/design/probes/go/main.go", "package main\n"),
+            extract_file("rust/vendor/grammars/vue/scanner.c", "void scan() {}\n"),
+            extract_file("rust/fuzz/target.rs", "pub fn fuzz() {}\n"),
+            extract_file("antigravity/config/settings.py", "def load(): pass\n"),
+            extract_file("backend/contracts/schema.py", "def validate(): pass\n"),
+            extract_file("protocols/mcp/spec.py", "def handshake(): pass\n"),
+        ];
+        let mut analysis = empty_analysis();
+        analysis.communities = vec![
+            community(1, &["benchmarks/b1.py", "benchmarks/b2.py"]),
+            community(2, &[".cargo/config.toml"]),
+            community(3, &[".github/workflows/ci.yml"]),
+            community(4, &["docs/devmap/design/probes/go/main.go"]),
+            community(5, &["rust/vendor/grammars/vue/scanner.c"]),
+            community(6, &["rust/fuzz/target.rs"]),
+            community(7, &["antigravity/config/settings.py"]),
+            community(8, &["backend/contracts/schema.py"]),
+            community(9, &["protocols/mcp/spec.py"]),
+        ];
+
+        let lean = lean_manifest(&extractions, &analysis, freshness());
+        let lean_areas: Vec<&str> = lean
+            .subsystems
+            .iter()
+            .filter_map(|s| s.area.as_deref())
+            .collect();
+        assert_eq!(
+            lean_areas,
+            vec!["antigravity/config", "backend/contracts", "protocols/mcp"]
+        );
+
+        let value = consumer_json(&extractions, &analysis, &[]);
+        let areas: Vec<&str> = value["subsystems"]
+            .as_array()
+            .expect("subsystems")
+            .iter()
+            .filter_map(|s| s["area"].as_str())
+            .collect();
+        assert_eq!(
+            areas,
+            vec!["antigravity/config", "backend/contracts", "protocols/mcp"]
+        );
+        let meta = &value["liveness_meta"]["subsystems"];
+        assert_eq!(meta["shown"], 3);
+        assert_eq!(meta["total"], 9);
+        assert_eq!(meta["dropped_non_production"], 6);
+        assert_eq!(meta["dropped_no_area"], 0);
+    }
+
+    #[test]
+    fn non_production_fallback_emits_auxiliary_communities_when_no_production_areas_exist() {
+        let extractions = vec![
+            extract_file("benchmarks/b1.py", "def b1(): pass\n"),
+            extract_file("benchmarks/b2.py", "def b2(): pass\n"),
+            extract_file("probes/p1.py", "def p1(): pass\n"),
+        ];
+        let mut analysis = empty_analysis();
+        analysis.communities = vec![
+            community(1, &["benchmarks/b1.py", "benchmarks/b2.py"]),
+            community(2, &["probes/p1.py"]),
+        ];
+
+        let value = consumer_json(&extractions, &analysis, &[]);
+        let areas: Vec<&str> = value["subsystems"]
+            .as_array()
+            .expect("subsystems")
+            .iter()
+            .filter_map(|s| s["area"].as_str())
+            .collect();
+        assert_eq!(areas, vec!["benchmarks", "probes"]);
+        let meta = &value["liveness_meta"]["subsystems"];
+        assert_eq!(meta["shown"], 2);
+        assert_eq!(meta["dropped_non_production"], 0);
+    }
+
+    #[test]
+    fn tied_communities_rank_by_coupling_then_public_symbols_then_lexicographical() {
+        let mut ext_coupled = extract_file("zzz/coupled/mod.py", "def f(): pass\n");
+        ext_coupled.symbols = vec![sym("f", SymbolKind::Function, true)];
+
+        let mut ext_many_syms = extract_file("mmm/rich/mod.py", "def a(): pass\n");
+        ext_many_syms.symbols = vec![
+            sym("a", SymbolKind::Function, true),
+            sym("b", SymbolKind::Function, true),
+            sym("c", SymbolKind::Function, true),
+        ];
+
+        let mut ext_lex_first = extract_file("aaa/plain/mod.py", "def x(): pass\n");
+        ext_lex_first.symbols = vec![sym("x", SymbolKind::Function, true)];
+
+        let mut ext_lex_second = extract_file("bbb/plain/mod.py", "def y(): pass\n");
+        ext_lex_second.symbols = vec![sym("y", SymbolKind::Function, true)];
+
+        let mut ext_dot = extract_file(".cargo/config.toml", "[build]\n");
+        ext_dot.symbols = Vec::new();
+
+        let extractions = vec![
+            ext_coupled,
+            ext_many_syms,
+            ext_lex_first,
+            ext_lex_second,
+            ext_dot,
+        ];
+        let edges = vec![
+            call_edge("zzz/coupled/mod.py", "mmm/rich/mod.py"),
+            call_edge("zzz/coupled/mod.py", "aaa/plain/mod.py"),
+        ];
+        let mut analysis = empty_analysis();
+        analysis.communities = vec![
+            community(1, &[".cargo/config.toml"]),
+            community(2, &["bbb/plain/mod.py"]),
+            community(3, &["aaa/plain/mod.py"]),
+            community(4, &["mmm/rich/mod.py"]),
+            community(5, &["zzz/coupled/mod.py"]),
+        ];
+
+        let value = consumer_json(&extractions, &analysis, &edges);
+        let areas: Vec<&str> = value["subsystems"]
+            .as_array()
+            .expect("subsystems")
+            .iter()
+            .filter_map(|s| s["area"].as_str())
+            .collect();
+        // `.cargo` is partitioned out as non-production; among the four 1-file
+        // production communities:
+        // - `zzz/coupled` has coupling=2 (highest)
+        // - `mmm/rich` has coupling=1, public_symbols=3 (beats `aaa/plain` with coupling=1, public_symbols=1)
+        // - `aaa/plain` has coupling=1, public_symbols=1 (beats `bbb/plain` with coupling=0)
+        // - `bbb/plain` has coupling=0
+        assert_eq!(
+            areas,
+            vec!["zzz/coupled", "mmm/rich", "aaa/plain", "bbb/plain"]
+        );
+        assert_eq!(
+            value["liveness_meta"]["subsystems"]["dropped_non_production"],
+            1
+        );
+    }
+
+    #[test]
+    fn area_adjacency_rolls_up_omitted_targets_to_emitted_ancestor_and_suppresses_probe_handoffs() {
+        let lookup_areas = vec!["pkg/parent".to_string(), "pkg/caller".to_string()];
+        let file_paths: BTreeSet<&str> = [
+            "pkg/caller/main.rs",
+            "pkg/parent/child/omitted.rs",
+            "benchmarks/runner/bench.rs",
+            "docs/devmap/design/probes/a/p1.rs",
+            "docs/devmap/design/probes/b/p2.rs",
+        ]
+        .into_iter()
+        .collect();
+        let edges = vec![
+            // Target sits in `pkg/parent/child`, which is omitted from `lookup_areas`:
+            // must roll up to emitted ancestor `pkg/parent`.
+            call_edge("pkg/caller/main.rs", "pkg/parent/child/omitted.rs"),
+            // Target sits in a dropped non-production directory with no emitted ancestor:
+            // must not emit an unresolved handoff.
+            call_edge("pkg/caller/main.rs", "benchmarks/runner/bench.rs"),
+            // Probe-to-probe edge: neither endpoint is production, so suppress.
+            call_edge(
+                "docs/devmap/design/probes/a/p1.rs",
+                "docs/devmap/design/probes/b/p2.rs",
+            ),
+        ];
+
+        let coupling = area_adjacency(&lookup_areas, &file_paths, &edges, None);
+        assert_eq!(coupling.unresolved_endpoints, 0);
+        assert_eq!(
+            coupling
+                .adjacency
+                .get("pkg/caller")
+                .map(|m| m.keys().cloned().collect::<Vec<_>>()),
+            Some(vec!["pkg/parent".to_string()])
+        );
+        assert_eq!(
+            coupling
+                .handoffs
+                .get("pkg/caller")
+                .map(|m| m.keys().copied().collect::<Vec<_>>()),
+            Some(vec![("pkg/caller/main.rs", "pkg/parent/child/omitted.rs")])
+        );
+        assert!(
+            !coupling.adjacency.contains_key("benchmarks/runner"),
+            "dropped non-production area must not leak into adjacency"
+        );
+        assert!(
+            !coupling.handoffs.keys().any(|k| k.contains("probes")),
+            "probe-to-probe handoffs must be suppressed: {:?}",
+            coupling.handoffs
         );
     }
 }
