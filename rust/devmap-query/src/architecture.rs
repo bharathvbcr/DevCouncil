@@ -67,6 +67,28 @@ pub struct ArchitectureEdge {
     pub sample_edges: Vec<String>,
 }
 
+/// Schema version for the canonical [`SubsystemManifest`] emitted by
+/// `devmap architecture --json` and verified by `dc-evidence`.
+pub const SUBSYSTEM_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+/// One canonical subsystem entry inside [`SubsystemManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubsystemManifestEntry {
+    pub subsystem_id: String,
+    pub layer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+}
+
+/// Versioned, canonically sorted catalog of all authoritative DevMap
+/// subsystems for a generation, unaffected by display token budgets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubsystemManifest {
+    pub schema_version: u32,
+    pub generation_id: u32,
+    pub subsystems: Vec<SubsystemManifestEntry>,
+}
+
 /// Live architectural query response with standard truncation and freshness
 /// envelope fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,6 +108,10 @@ pub struct ArchitectureReport {
     pub edges_truncated: bool,
     pub resolution: ResolutionAvailability,
     pub source_freshness: SourceFreshness,
+    /// Full, canonically sorted subsystem catalog for digest-pinned provenance
+    /// verification (`dc-evidence`). Present whenever a generation is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsystem_manifest: Option<SubsystemManifest>,
 }
 
 impl ArchitectureReport {
@@ -109,6 +135,7 @@ impl ArchitectureReport {
                 reason: reason.into(),
             },
             source_freshness: SourceFreshness::unverified("no persisted generation is available"),
+            subsystem_manifest: None,
         }
     }
 }
@@ -590,6 +617,25 @@ pub fn build_architecture_report(
     let edges_truncated = edges_hidden > 0;
     let truncated = hidden > 0 || edges_truncated;
 
+    // Build the canonical, unbudgeted subsystem manifest covering every
+    // authoritative subsystem in this generation, sorted by subsystem_id.
+    let mut manifest_entries: Vec<SubsystemManifestEntry> = arch
+        .subsystems
+        .iter()
+        .map(|sub| SubsystemManifestEntry {
+            subsystem_id: sub.subsystem_id.clone(),
+            layer: sub.layer_name.clone(),
+            parent_id: sub.parent_id.clone(),
+        })
+        .collect();
+    manifest_entries.sort_by(|a, b| a.subsystem_id.cmp(&b.subsystem_id));
+    manifest_entries.dedup_by(|a, b| a.subsystem_id == b.subsystem_id);
+    let subsystem_manifest = Some(SubsystemManifest {
+        schema_version: SUBSYSTEM_MANIFEST_SCHEMA_VERSION,
+        generation_id: arch.generation_id,
+        subsystems: manifest_entries,
+    });
+
     ArchitectureReport {
         generation_id: arch.generation_id,
         total_layers: layers.len() as u32,
@@ -606,6 +652,7 @@ pub fn build_architecture_report(
         edges_truncated,
         resolution: ResolutionAvailability::Available,
         source_freshness: SourceFreshness::unverified("pending verdict"),
+        subsystem_manifest,
     }
 }
 
@@ -798,5 +845,39 @@ mod tests {
             .edges
             .iter()
             .any(|e| e.target_subsystem == "core/domain"));
+    }
+
+    #[test]
+    fn subsystem_manifest_is_canonical_and_unbudgeted() {
+        let base = sample_base_architecture();
+        // Tiny budget truncates display subsystems, but subsystem_manifest still
+        // contains every authoritative subsystem sorted by subsystem_id.
+        let report = build_architecture_report(
+            base,
+            &ArchitectureQuery {
+                layer: Some("api".to_string()),
+                budget: 1,
+                ..Default::default()
+            },
+        );
+        let manifest = report
+            .subsystem_manifest
+            .expect("available report must carry subsystem_manifest");
+        assert_eq!(manifest.schema_version, SUBSYSTEM_MANIFEST_SCHEMA_VERSION);
+        assert_eq!(manifest.generation_id, 1);
+        let ids: Vec<&str> = manifest
+            .subsystems
+            .iter()
+            .map(|s| s.subsystem_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["api", "core/domain", "store"]);
+        assert_eq!(manifest.subsystems[0].layer, "api");
+        assert_eq!(manifest.subsystems[1].layer, "core");
+        assert_eq!(manifest.subsystems[1].parent_id.as_deref(), Some("core"));
+        assert_eq!(manifest.subsystems[2].layer, "data");
+
+        assert!(ArchitectureReport::unavailable("no index")
+            .subsystem_manifest
+            .is_none());
     }
 }

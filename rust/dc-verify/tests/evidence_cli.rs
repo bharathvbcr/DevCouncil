@@ -301,3 +301,70 @@ fn fifo_is_refused_before_opening_or_waiting_for_a_writer() {
         "incomplete"
     );
 }
+
+#[test]
+fn live_cli_verifies_digest_pinned_subsystem_manifest_and_rejects_out_of_scope() {
+    let fixture = Fixture::new();
+    let mut contract: Value = serde_json::from_slice(CONTRACT).unwrap();
+    contract["subsystem_ids"] = serde_json::json!(["rust/dc-evidence"]);
+    let contract_bytes = serde_json::to_vec(&contract).unwrap();
+
+    let mut bundle: Value = serde_json::from_slice(BUNDLE).unwrap();
+    bundle["contract_sha256"] = serde_json::json!(dc_evidence::sha256(&contract_bytes));
+    bundle["subsystem_ids"] = serde_json::json!(["rust/dc-evidence"]);
+    let bundle_bytes = serde_json::to_vec(&bundle).unwrap();
+
+    let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "generation_id": 5,
+        "subsystems": [
+            {"subsystem_id": "rust/dc-evidence", "layer": "core", "parent_id": "rust"},
+            {"subsystem_id": "rust/devmap-query", "layer": "service", "parent_id": "rust"}
+        ]
+    }))
+    .unwrap();
+    let manifest_sha = dc_evidence::sha256(&manifest_bytes);
+
+    std::fs::write(fixture.0.join("contract.json"), &contract_bytes).unwrap();
+    std::fs::write(fixture.0.join("bundle.json"), &bundle_bytes).unwrap();
+    std::fs::write(fixture.0.join("manifest.json"), &manifest_bytes).unwrap();
+
+    let expected: Value = serde_json::from_slice(include_bytes!(
+        "../../dc-evidence/fixtures/v1/expected.json"
+    ))
+    .unwrap();
+    let run_cli = |manifest_sha_arg: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dcverify"));
+        command
+            .arg("evidence-check")
+            .arg("--contract")
+            .arg(fixture.0.join("contract.json"))
+            .arg("--bundle")
+            .arg(fixture.0.join("bundle.json"))
+            .arg("--artifacts-root")
+            .arg(&fixture.0)
+            .arg("--expected-contract-sha256")
+            .arg(dc_evidence::sha256(&contract_bytes))
+            .arg("--expected-capability-sha256")
+            .arg(expected["capability_sha256"].as_str().unwrap())
+            .arg("--expected-run-id")
+            .arg(expected["run_id"].as_str().unwrap())
+            .arg("--expected-session-id")
+            .arg(expected["session_id"].as_str().unwrap())
+            .arg("--expected-epoch")
+            .arg(expected["epoch"].to_string())
+            .arg("--subsystem-manifest")
+            .arg(fixture.0.join("manifest.json"))
+            .arg("--expected-subsystem-manifest-sha256")
+            .arg(manifest_sha_arg);
+        command.output().unwrap()
+    };
+
+    let ok_out = run_cli(&manifest_sha);
+    assert!(ok_out.status.success(), "{:?}", ok_out);
+    assert_eq!(decoded(&ok_out)["verdict"], "passed");
+
+    let bad_sha_out = run_cli(&"0".repeat(64));
+    assert!(bad_sha_out.status.success(), "{:?}", bad_sha_out);
+    assert_eq!(decoded(&bad_sha_out)["verdict"], "failed");
+}

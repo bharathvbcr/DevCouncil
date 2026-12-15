@@ -903,6 +903,12 @@ func (c *Client) EvidenceCheck(ctx context.Context, req EvidenceCheckRequest) (*
 		"--expected-session-id", req.ExpectedSessionID,
 		"--expected-epoch", strconv.FormatUint(req.ExpectedEpoch, 10),
 	}
+	if strings.TrimSpace(req.SubsystemManifest) != "" {
+		args = append(args,
+			"--subsystem-manifest", req.SubsystemManifest,
+			"--expected-subsystem-manifest-sha256", req.ExpectedSubsystemManifestSHA256,
+		)
+	}
 	var reply EvidenceCheckResponse
 	if err := c.run(ctx, "evidence-check", args, "", c.outputBound(), &reply); err != nil {
 		return nil, err
@@ -929,6 +935,11 @@ func validateEvidenceCheckRequest(req EvidenceCheckRequest) error {
 	}
 	if req.ExpectedEpoch < 1 {
 		return fmt.Errorf("evidence-check request expected_epoch must be >= 1, got %d", req.ExpectedEpoch)
+	}
+	hasManifest := strings.TrimSpace(req.SubsystemManifest) != ""
+	hasManifestSHA := strings.TrimSpace(req.ExpectedSubsystemManifestSHA256) != ""
+	if hasManifest != hasManifestSHA {
+		return fmt.Errorf("evidence-check request requires both subsystem_manifest and expected_subsystem_manifest_sha256 together")
 	}
 	return nil
 }

@@ -10,33 +10,34 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 )
 
-func TestRegistrySubsystemAreasUsesUnifiedRepoMap(t *testing.T) {
-	t.Setenv(repomap.DevmapHomeEnv, "")
+func TestRegistrySubsystemAreasUsesLiveDevMapArchitecture(t *testing.T) {
 	root := t.TempDir()
-	graphDir := filepath.Join(root, ".devmap", "graph")
-	if err := os.MkdirAll(graphDir, 0o755); err != nil {
+	fakeBin := filepath.Join(root, "devmap")
+	script := `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "architecture" ]; then
+    cat <<'EOF'
+{
+  "generation_id": 7,
+  "subsystems": [
+    {"subsystem_id": "backend/verify", "layer": "verification", "file_count": 1},
+    {"subsystem_id": "backend/policy", "layer": "policy", "file_count": 1}
+  ],
+  "edges": [
+    {"source_subsystem": "backend/verify", "target_subsystem": "backend/policy", "edge_count": 1}
+  ]
+}
+EOF
+    exit 0
+  fi
+done
+exit 1
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(graphDir, "code_graph.json"), []byte(`{
-		"schema_version": 2,
-		"nodes": [
-			{"id": "f1", "kind": "file", "path": "backend/verify/a.go", "area": "backend/verify"},
-			{"id": "f2", "kind": "file", "path": "backend/policy/b.go", "area": "backend/policy"}
-		],
-		"edges": [
-			{"source": "f1", "target": "f2", "kind": "calls", "confidence": "extracted"}
-		]
-	}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(graphDir, "repo_map.json"), []byte(`{
-		"subsystems": [
-			{"area": "backend/verify", "layer": "verification"},
-			{"area": "backend/policy", "layer": "policy"}
-		]
-	}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv("MANVI_MAP_BINARY", fakeBin)
+	t.Setenv("DEVMAP_BIN", "")
 
 	m, err := repomap.LoadForRoot(root)
 	if err != nil || m == nil {

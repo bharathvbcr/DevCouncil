@@ -1136,6 +1136,77 @@ func (c *Client) mapWarmToolArgs(_ context.Context, stdin []byte, args []string)
 		}
 		return "devmap_preview", toolArgs, true
 
+	case "architecture":
+		// Expected CLI shape: ["architecture", "--budget", "<N>", ("--subsystem", "<S>")?, ("--layer", "<L>")?, ("--depth", "<D>")?]
+		toolArgs := map[string]any{"repo_path": c.Root}
+		for i := 1; i < len(args); {
+			if i+1 >= len(args) {
+				return "", nil, false
+			}
+			flag, val := args[i], args[i+1]
+			i += 2
+			switch flag {
+			case "--budget":
+				budget, err := strconv.Atoi(val)
+				if err != nil || budget < 1 || budget > mcpMaxBudget {
+					return "", nil, false
+				}
+				toolArgs["budget"] = budget
+			case "--subsystem":
+				if val == "" || len(val) > mcpMaxTargetBytes {
+					return "", nil, false
+				}
+				toolArgs["subsystem"] = val
+			case "--layer":
+				if val == "" || len(val) > 128 {
+					return "", nil, false
+				}
+				toolArgs["layer"] = val
+			case "--depth":
+				depth, err := strconv.Atoi(val)
+				if err != nil || depth < 0 || depth > mcpMaxTraversalDepth {
+					return "", nil, false
+				}
+				toolArgs["depth"] = depth
+			default:
+				return "", nil, false
+			}
+		}
+		return "devmap_architecture", toolArgs, true
+
+	case "arch-check":
+		// Expected CLI shape: ["arch-check", ("--config", "<P>")?, ("--min-confidence", "<F>")?, ("--since", "<G>")?]
+		toolArgs := map[string]any{"repo_path": c.Root}
+		for i := 1; i < len(args); {
+			if i+1 >= len(args) {
+				return "", nil, false
+			}
+			flag, val := args[i], args[i+1]
+			i += 2
+			switch flag {
+			case "--config":
+				if val == "" || len(val) > mcpMaxTargetBytes {
+					return "", nil, false
+				}
+				toolArgs["config"] = val
+			case "--min-confidence":
+				minConf, ok := parseWarmConfidence(val)
+				if !ok {
+					return "", nil, false
+				}
+				toolArgs["min_confidence"] = minConf
+			case "--since":
+				gen, err := strconv.Atoi(val)
+				if err != nil || gen < 1 {
+					return "", nil, false
+				}
+				toolArgs["since"] = gen
+			default:
+				return "", nil, false
+			}
+		}
+		return "devmap_arch_check", toolArgs, true
+
 	default:
 		return "", nil, false
 	}

@@ -51,6 +51,12 @@ JSON
 JSON
       exit 0
       ;;
+    arch-check)
+      cat <<'JSON'
+{"available":true,"generation_id":4,"min_confidence":0.5,"subsystems_analyzed":2,"cross_subsystem_edges_total":1,"cross_subsystem_pairs":1,"subsystem_cycles":[],"subsystem_cycles_total":0,"boundary_violations":[],"boundary_violations_total":0,"budget_exceeded":false,"passed":true}
+JSON
+      exit 0
+      ;;
   esac
 done
 echo '{}'
@@ -112,18 +118,11 @@ echo '{}'
 }
 
 func TestCollectDevMapConeFailsClosedOnMissingBinaryOrStaleIndex(t *testing.T) {
-	// 1. Index exists on disk, but devmap client is nil -> fails closed.
+	// 1. Nil devmap client fails closed unconditionally without probing disk artifacts.
 	root := t.TempDir()
-	graphDir := filepath.Join(root, ".devmap", "graph")
-	if err := os.MkdirAll(graphDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(graphDir, "code_graph.json"), []byte(`{"nodes":[]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	evMissing := CollectDevMapCone(context.Background(), nil, root, []string{"pkg/a.go"}, nil, "")
 	if evMissing == nil || !evMissing.WalkIncomplete {
-		t.Fatalf("missing binary with index present = %+v, want WalkIncomplete=true", evMissing)
+		t.Fatalf("missing binary = %+v, want WalkIncomplete=true", evMissing)
 	}
 
 	// 2. Stale index (is_fresh=false) -> fails closed.
@@ -190,4 +189,115 @@ var storeTaskForConeTest = store.Task{
 	PlannedFiles: []dc.PlannedFile{
 		{Path: "pkg/planned.go", AllowedChange: dc.ChangeModify},
 	},
+}
+
+func TestCollectAndVerifyDevMapConeBlocksBoundaryViolationsAndStrictCone(t *testing.T) {
+	root := t.TempDir()
+	bin := writeFakeDevMap(t, `
+for arg in "$@"; do
+  case "$arg" in
+    status)
+      echo '{"db_path":"/tmp/codeintel.db","generation_id":5,"node_count":20,"edge_count":8,"pending_count":0,"quarantined_count":0,"is_fresh":true,"host_contract_version":2,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true}}'
+      exit 0
+      ;;
+    affected)
+      echo '{"targets":["pkg/planned.go"],"tests":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":1},"blast_radius":{"layers":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":1}}}'
+      exit 0
+      ;;
+    neighbors)
+      echo '{"neighbors":[{"target":"pkg/outofcone.go","callers":{"items":[{"source_file":"pkg/outofcone.go","source_symbol":"Rogue","target_file":"pkg/other.go","target_symbol":"Do","edge_kind":"calls","confidence":1.0}],"hidden":0},"callees":{"items":[],"hidden":0}}]}'
+      exit 0
+      ;;
+    arch-check)
+      cat <<'JSON'
+{
+  "available": true,
+  "generation_id": 5,
+  "min_confidence": 0.5,
+  "subsystems_analyzed": 2,
+  "cross_subsystem_edges_total": 1,
+  "cross_subsystem_pairs": 1,
+  "subsystem_cycles": [],
+  "subsystem_cycles_total": 1,
+  "boundary_violations": [
+    {
+      "rule_from": "policy/*",
+      "rule_to": "storage/*",
+      "action": "deny",
+      "reason": "policy must not depend on storage",
+      "edge": {
+        "source_subsystem": "policy/core",
+        "target_subsystem": "storage/db",
+        "source_file": "policy/core/gate.go",
+        "target_file": "storage/db/conn.go",
+        "source_symbol": "Check",
+        "target_symbol": "Open",
+        "edge_kind": "calls",
+        "confidence_millis": 1000
+      }
+    }
+  ],
+  "boundary_violations_total": 1,
+  "budget_exceeded": true,
+  "passed": false
+}
+JSON
+      exit 0
+      ;;
+  esac
+done
+echo '{}'
+`)
+
+	dm := devmap.New(bin, root)
+	ev := CollectDevMapCone(
+		context.Background(),
+		dm,
+		root,
+		[]string{"pkg/planned.go", "pkg/outofcone.go"},
+		[]dc.PlannedFile{{Path: "pkg/planned.go", AllowedChange: dc.ChangeModify}},
+		"",
+	)
+	if ev == nil || ev.ArchCheck == nil {
+		t.Fatalf("expected ArchCheck to be collected, got %+v", ev)
+	}
+	ev.EnforceBoundaries = true
+	ev.EnforceCone = true
+
+	verdict := VerifyDevMapCone("T-BOUNDARY-1", *ev)
+	if len(verdict.DegradedReasons) != 0 {
+		t.Fatalf("unexpected DegradedReasons: %v", verdict.DegradedReasons)
+	}
+	foundBoundary := false
+	foundCycle := false
+	foundStrictCone := false
+	for _, g := range verdict.Gaps {
+		if g.GapType == "architecture_boundary_violation" && g.Blocking {
+			foundBoundary = true
+		}
+		if g.GapType == "architecture_cycle_budget" && g.Blocking {
+			foundCycle = true
+		}
+		if g.GapType == "architecture_drift" && g.Blocking {
+			foundStrictCone = true
+		}
+	}
+	if !foundBoundary || !foundCycle || !foundStrictCone {
+		t.Fatalf("expected blocking boundary, cycle, and cone gaps, got %+v", verdict.Gaps)
+	}
+
+	gaps, meta := Run(context.Background(), Input{
+		Root:         root,
+		Task:         &storeTaskForConeTest,
+		GateMode:     "enforce",
+		ChangedFiles: []string{"pkg/planned.go"},
+		WorkPresent:  true,
+		AllowNoRigor: true,
+		DevMapCone:   ev,
+		RunCommand:   func(string) CommandOutcome { return CommandOutcome{ExitCode: 0, OutputCaptured: true} },
+	})
+	status, passed, _ := Verdict(gaps, meta)
+	if status != "blocked" || passed {
+		t.Fatalf("Verdict = (%q, %v), want (blocked, false)", status, passed)
+	}
 }

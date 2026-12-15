@@ -1,7 +1,18 @@
 use dc_evidence::{
-    ArtifactInputs, ExpectedRun, Verdict, parse_bundle, parse_contract, sha256, verify,
+    ArtifactInputs, Error, ExpectedRun, Report, SUBSYSTEM_MANIFEST_SCHEMA_VERSION,
+    SubsystemManifest, SubsystemManifestEntry, Verdict, parse_bundle, parse_contract, sha256,
+    verify as verify_with_manifest,
 };
 use serde_json::{Value, json};
+
+fn verify(
+    contract_bytes: &[u8],
+    bundle_bytes: &[u8],
+    expected: &ExpectedRun,
+    artifacts: &ArtifactInputs<'_>,
+) -> Result<Report, Error> {
+    verify_with_manifest(contract_bytes, bundle_bytes, expected, artifacts, None)
+}
 
 const CONTRACT: &[u8] = include_bytes!("../fixtures/v1/contract.json");
 const BUNDLE: &[u8] = include_bytes!("../fixtures/v1/bundle.json");
@@ -586,6 +597,7 @@ fn not_found_expected() -> ExpectedRun {
         contract_sha256: sha256(NOT_FOUND_CONTRACT),
         capability_sha256: "1a4bf7dac3b78318718a5047937473da4898acfb53cbbc9afdbe0c7fa9f3eec2"
             .into(),
+        subsystem_manifest_sha256: None,
     }
 }
 
@@ -773,40 +785,71 @@ fn subsystem_ids_are_optional_validated_and_preserve_deny_unknown_fields() {
 
     // Contract and Criterion with subsystem_ids parse and round-trip cleanly.
     let mut contract_val: serde_json::Value = serde_json::from_slice(CONTRACT).unwrap();
-    contract_val["subsystem_ids"] =
-        serde_json::json!(["backend/go_orchestrator/devcouncil/verify"]);
+    contract_val["subsystem_ids"] = serde_json::json!([
+        "backend/go_orchestrator/devcouncil/verify",
+        "backend/go_orchestrator/repomap"
+    ]);
     contract_val["criteria"][0]["subsystem_ids"] =
         serde_json::json!(["backend/go_orchestrator/devcouncil/prgate"]);
     let contract_bytes = serde_json::to_vec(&contract_val).unwrap();
     let parsed_contract = parse_contract(&contract_bytes).expect("contract with subsystem_ids");
     assert_eq!(
         parsed_contract.subsystem_ids,
-        vec!["backend/go_orchestrator/devcouncil/verify"]
+        vec![
+            "backend/go_orchestrator/devcouncil/verify",
+            "backend/go_orchestrator/repomap"
+        ]
     );
     assert_eq!(
         parsed_contract.criteria[0].subsystem_ids,
         vec!["backend/go_orchestrator/devcouncil/prgate"]
     );
 
-    // Bundle with subsystem_ids parses and verifies cleanly against the updated contract.
+    // Bundle with subsystem_ids (a subset of contract.subsystem_ids) parses and
+    // verifies cleanly when accompanied by a digest-pinned DevMap manifest.
     let mut bundle_val: serde_json::Value = serde_json::from_slice(BUNDLE).unwrap();
     bundle_val["contract_sha256"] = serde_json::json!(sha256(&contract_bytes));
-    bundle_val["subsystem_ids"] = serde_json::json!([
-        "backend/go_orchestrator/devcouncil/verify",
-        "backend/go_orchestrator/repomap"
-    ]);
+    bundle_val["subsystem_ids"] = serde_json::json!(["backend/go_orchestrator/devcouncil/verify"]);
     let bundle_bytes = serde_json::to_vec(&bundle_val).unwrap();
     let parsed_bundle = parse_bundle(&bundle_bytes).expect("bundle with subsystem_ids");
     assert_eq!(
         parsed_bundle.subsystem_ids,
-        vec![
-            "backend/go_orchestrator/devcouncil/verify",
-            "backend/go_orchestrator/repomap"
-        ]
+        vec!["backend/go_orchestrator/devcouncil/verify"]
     );
+
+    let manifest = SubsystemManifest {
+        schema_version: SUBSYSTEM_MANIFEST_SCHEMA_VERSION,
+        generation_id: 7,
+        subsystems: vec![
+            SubsystemManifestEntry {
+                subsystem_id: "backend/go_orchestrator/devcouncil/prgate".into(),
+                layer: "service".into(),
+                parent_id: Some("backend/go_orchestrator/devcouncil".into()),
+            },
+            SubsystemManifestEntry {
+                subsystem_id: "backend/go_orchestrator/devcouncil/verify".into(),
+                layer: "service".into(),
+                parent_id: Some("backend/go_orchestrator/devcouncil".into()),
+            },
+            SubsystemManifestEntry {
+                subsystem_id: "backend/go_orchestrator/repomap".into(),
+                layer: "core".into(),
+                parent_id: Some("backend/go_orchestrator".into()),
+            },
+        ],
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
     let mut exp = expected();
     exp.contract_sha256 = sha256(&contract_bytes);
-    let report = verify(&contract_bytes, &bundle_bytes, &exp, &inputs()).unwrap();
+    exp.subsystem_manifest_sha256 = Some(sha256(&manifest_bytes));
+    let report = verify_with_manifest(
+        &contract_bytes,
+        &bundle_bytes,
+        &exp,
+        &inputs(),
+        Some(&manifest_bytes),
+    )
+    .unwrap();
     assert_eq!(report.verdict, Verdict::Passed);
 
     // Unknown fields outside the schema are still rejected.
@@ -822,4 +865,130 @@ fn subsystem_ids_are_optional_validated_and_preserve_deny_unknown_fields() {
     let mut empty_id_bundle = bundle_val;
     empty_id_bundle["subsystem_ids"] = serde_json::json!([""]);
     assert!(parse_bundle(&serde_json::to_vec(&empty_id_bundle).unwrap()).is_err());
+}
+
+#[test]
+fn subsystem_manifest_digest_membership_and_subset_enforcement() {
+    let manifest = SubsystemManifest {
+        schema_version: SUBSYSTEM_MANIFEST_SCHEMA_VERSION,
+        generation_id: 12,
+        subsystems: vec![
+            SubsystemManifestEntry {
+                subsystem_id: "rust/dc-evidence".into(),
+                layer: "core".into(),
+                parent_id: Some("rust".into()),
+            },
+            SubsystemManifestEntry {
+                subsystem_id: "rust/devmap-query".into(),
+                layer: "service".into(),
+                parent_id: Some("rust".into()),
+            },
+        ],
+    };
+    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let manifest_sha = sha256(&manifest_bytes);
+
+    let make_pair = |contract_subs: &[&str], bundle_subs: &[&str]| {
+        let mut contract_val: Value = serde_json::from_slice(CONTRACT).unwrap();
+        contract_val["subsystem_ids"] = json!(contract_subs);
+        let contract_bytes = serde_json::to_vec(&contract_val).unwrap();
+
+        let mut bundle_val: Value = serde_json::from_slice(BUNDLE).unwrap();
+        bundle_val["contract_sha256"] = json!(sha256(&contract_bytes));
+        bundle_val["subsystem_ids"] = json!(bundle_subs);
+        let bundle_bytes = serde_json::to_vec(&bundle_val).unwrap();
+
+        let mut exp = expected();
+        exp.contract_sha256 = sha256(&contract_bytes);
+        exp.subsystem_manifest_sha256 = Some(manifest_sha.clone());
+        (contract_bytes, bundle_bytes, exp)
+    };
+
+    // 1. Valid manifest digest + authoritative IDs + bundle subset -> Passed.
+    let (c, b, exp) = make_pair(
+        &["rust/dc-evidence", "rust/devmap-query"],
+        &["rust/dc-evidence"],
+    );
+    let ok_rep = verify_with_manifest(&c, &b, &exp, &inputs(), Some(&manifest_bytes)).unwrap();
+    assert_eq!(ok_rep.verdict, Verdict::Passed);
+    assert!(ok_rep.issues.is_empty());
+
+    // 2. Manifest digest mismatch -> Failed (subsystem_manifest_digest_mismatch).
+    let mut bad_sha_exp = exp.clone();
+    bad_sha_exp.subsystem_manifest_sha256 = Some("0".repeat(64));
+    let digest_rep =
+        verify_with_manifest(&c, &b, &bad_sha_exp, &inputs(), Some(&manifest_bytes)).unwrap();
+    assert_eq!(digest_rep.verdict, Verdict::Failed);
+    assert!(
+        digest_rep
+            .issues
+            .iter()
+            .any(|i| i.code == "subsystem_manifest_digest_mismatch")
+    );
+
+    // 3. Fabricated contract subsystem_id not in DevMap manifest -> Failed.
+    let (c_fab, b_fab, exp_fab) = make_pair(&["rust/fabricated-subsystem"], &[]);
+    let fab_contract_rep =
+        verify_with_manifest(&c_fab, &b_fab, &exp_fab, &inputs(), Some(&manifest_bytes)).unwrap();
+    assert_eq!(fab_contract_rep.verdict, Verdict::Failed);
+    assert!(
+        fab_contract_rep
+            .issues
+            .iter()
+            .any(|i| i.code == "unknown_contract_subsystem_id")
+    );
+
+    // 4. Fabricated bundle subsystem_id not in DevMap manifest -> Failed.
+    let (c_bfab, b_bfab, exp_bfab) =
+        make_pair(&["rust/dc-evidence"], &["rust/fabricated-bundle-sub"]);
+    let fab_bundle_rep = verify_with_manifest(
+        &c_bfab,
+        &b_bfab,
+        &exp_bfab,
+        &inputs(),
+        Some(&manifest_bytes),
+    )
+    .unwrap();
+    assert_eq!(fab_bundle_rep.verdict, Verdict::Failed);
+    assert!(
+        fab_bundle_rep
+            .issues
+            .iter()
+            .any(|i| i.code == "unknown_bundle_subsystem_id")
+    );
+    assert!(
+        fab_bundle_rep
+            .issues
+            .iter()
+            .any(|i| i.code == "bundle_subsystem_out_of_scope")
+    );
+
+    // 5. Real DevMap subsystem in bundle but outside contract.subsystem_ids -> Failed.
+    let (c_sub, b_sub, exp_sub) = make_pair(&["rust/dc-evidence"], &["rust/devmap-query"]);
+    let subset_rep =
+        verify_with_manifest(&c_sub, &b_sub, &exp_sub, &inputs(), Some(&manifest_bytes)).unwrap();
+    assert_eq!(subset_rep.verdict, Verdict::Failed);
+    assert!(
+        subset_rep
+            .issues
+            .iter()
+            .any(|i| i.code == "bundle_subsystem_out_of_scope")
+    );
+
+    // 6. Subsystem scope active without manifest -> Incomplete (fail closed).
+    let mut no_manifest_exp = exp.clone();
+    no_manifest_exp.subsystem_manifest_sha256 = None;
+    let missing_rep = verify_with_manifest(&c, &b, &no_manifest_exp, &inputs(), None).unwrap();
+    assert_eq!(missing_rep.verdict, Verdict::Incomplete);
+    assert!(
+        missing_rep
+            .issues
+            .iter()
+            .any(|i| i.code == "subsystem_manifest_unavailable")
+    );
+
+    // 7. Unpinned manifest bytes without expected digest -> protocol Error.
+    assert!(
+        verify_with_manifest(&c, &b, &no_manifest_exp, &inputs(), Some(&manifest_bytes)).is_err()
+    );
 }

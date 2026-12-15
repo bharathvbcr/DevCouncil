@@ -178,6 +178,18 @@ type SubsystemMap interface {
 	NeighborsArePermissive() bool
 }
 
+// BoundaryViolation records one active cross-subsystem architectural boundary
+// violation reported by live `devmap arch-check --json`.
+type BoundaryViolation struct {
+	SourceSubsystem string
+	TargetSubsystem string
+	SourceFile      string
+	RuleFrom        string
+	RuleTo          string
+	Action          string
+	Reason          string
+}
+
 // FileGate evaluates file writes against a task's declared scope.
 type FileGate struct {
 	Root string
@@ -197,6 +209,14 @@ type FileGate struct {
 	// matcher that fails turns the decision into a denial under
 	// RulePathEngineUnavailable.
 	Matcher Matcher
+	// EnforceBoundaries enables live DevMap architectural boundary enforcement.
+	EnforceBoundaries bool
+	// BoundaryViolations holds active boundary violations from `devmap arch-check`.
+	BoundaryViolations []BoundaryViolation
+	// BoundaryCheckUnavailable marks that `devmap arch-check` failed or was
+	// unavailable when EnforceBoundaries is true, failing closed with a degraded
+	// denial.
+	BoundaryCheckUnavailable bool
 }
 
 // EvaluateFileChange walks DevCouncil's decision ladder in its original order.
@@ -274,6 +294,10 @@ func (g FileGate) EvaluateFileChange(path string, task *dc.Task, op dc.Operation
 		return g.noteHardRules(refusal)
 	}
 
+	if d, blocked := g.boundaryDecision(normalized, task.ID); blocked {
+		return g.noteHardRules(d)
+	}
+
 	// Folded like the hard rungs above, and for the same reason: on APFS and
 	// NTFS "PACKAGE.JSON" and "package.json" are one file, so a case-sensitive
 	// match here read the pattern list and still let the write through with no
@@ -296,6 +320,39 @@ func (g FileGate) EvaluateFileChange(path string, task *dc.Task, op dc.Operation
 		return g.noteHardRules(d)
 	}
 	return g.noteHardRules(allow("File change is allowed.", normalized, task.ID))
+}
+
+func (g FileGate) boundaryDecision(normalized, taskID string) (Decision, bool) {
+	if !g.EnforceBoundaries {
+		return Decision{}, false
+	}
+	if g.BoundaryCheckUnavailable {
+		d := deny(RuleArchitectureBoundaryViolation,
+			"DevMap architectural boundary check (arch-check) is unavailable; failing closed.",
+			normalized, taskID)
+		d.Degraded = append(d.Degraded, "arch_check.unavailable")
+		return d, true
+	}
+	var targetArea string
+	var hasArea bool
+	if g.Subsystems != nil {
+		targetArea, hasArea = g.Subsystems.AreaForPath(normalized)
+	}
+	for _, v := range g.BoundaryViolations {
+		srcFile := dc.NormalizePlanPath(strings.TrimSpace(v.SourceFile))
+		matchedFile := srcFile != "" && srcFile == normalized
+		matchedSub := hasArea && targetArea != "" && (targetArea == v.SourceSubsystem || targetArea == v.TargetSubsystem)
+		if !matchedFile && !matchedSub {
+			continue
+		}
+		reason := "File write touches subsystem with active DevMap boundary violation (" +
+			v.SourceSubsystem + " -> " + v.TargetSubsystem + ", rule " + v.RuleFrom + " -> " + v.RuleTo + ")."
+		if strings.TrimSpace(v.Reason) != "" {
+			reason += " " + strings.TrimSpace(v.Reason)
+		}
+		return deny(RuleArchitectureBoundaryViolation, reason, normalized, taskID), true
+	}
+	return Decision{}, false
 }
 
 // preTaskDecision is every rung of the ladder that runs before the task is

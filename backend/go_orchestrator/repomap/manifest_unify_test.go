@@ -1,58 +1,44 @@
 package repomap
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 )
 
-func TestLoadUnifiesRepoMapHierarchyAndRetainsUncappedAdjacency(t *testing.T) {
-	dir := t.TempDir()
-	graphPath := filepath.Join(dir, "code_graph.json")
-	repoMapPath := filepath.Join(dir, "repo_map.json")
-
-	// code_graph.json has nested directories and an edge between two subsystems
-	// that repo_map.json intentionally omitted from its capped neighbors list.
-	graphJSON := `{
-		"schema_version": 2,
-		"meta": {"devmap_rust": {"generation_id": 7, "analysis_status": "ok"}},
-		"nodes": [
-			{"id": "f1", "kind": "file", "path": "backend/verify/sub/a.go", "area": "backend/verify/sub"},
-			{"id": "f2", "kind": "file", "path": "backend/policy/sub/b.go", "area": "backend/policy/sub"},
-			{"id": "f3", "kind": "file", "path": "backend/storage/c.go", "area": "backend/storage"}
-		],
-		"edges": [
-			{"source": "f1", "target": "f2", "kind": "calls", "confidence": "extracted"},
-			{"source": "f1", "target": "f3", "kind": "calls", "confidence": "extracted"}
-		]
-	}`
-	// repo_map.json declares authoritative top-level subsystems with explicit layers
-	// and a capped/empty neighbors list.
-	repoMapJSON := `{
-		"subsystems": [
-			{"area": "backend/verify", "layer": "verification", "neighbors": []},
-			{"area": "backend/policy", "layer": "policy", "neighbors": []}
-		],
-		"files": [
-			{"path": "backend/verify/sub/a.go", "area": "backend/verify"},
-			{"path": "backend/policy/sub/b.go", "area": "backend/policy"},
-			{"path": "backend/storage/c.go", "area": "backend/storage"}
-		]
-	}`
-	if err := os.WriteFile(graphPath, []byte(graphJSON), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(repoMapPath, []byte(repoMapJSON), 0o600); err != nil {
-		t.Fatal(err)
+func TestFromArchitectureResolvesSubsystemsLayersAndAdjacency(t *testing.T) {
+	report := &devmap.ArchitectureReport{
+		GenerationID: 7,
+		Subsystems: []devmap.ArchitectureSubsystem{
+			{SubsystemID: "backend/verify", Layer: "verification", FileCount: 4},
+			{SubsystemID: "backend/policy", Layer: "policy", FileCount: 3},
+			{SubsystemID: "backend/storage", Layer: "storage", FileCount: 2},
+		},
+		Edges: []devmap.ArchitectureEdge{
+			{SourceSubsystem: "backend/verify", TargetSubsystem: "backend/policy", EdgeCount: 5},
+			{SourceSubsystem: "backend/verify", TargetSubsystem: "backend/storage", EdgeCount: 2},
+		},
+		SubsystemManifest: &devmap.SubsystemManifest{
+			SchemaVersion: 1,
+			GenerationID:  7,
+			Subsystems: []devmap.SubsystemManifestEntry{
+				{SubsystemID: "backend/policy", Layer: "policy"},
+				{SubsystemID: "backend/storage", Layer: "storage"},
+				{SubsystemID: "backend/verify", Layer: "verification"},
+			},
+		},
 	}
 
-	m, err := Load(graphPath)
+	m, err := FromArchitecture(report)
 	if err != nil {
-		t.Fatalf("Load failed: %v", err)
+		t.Fatalf("FromArchitecture failed: %v", err)
 	}
 
-	// Authoritative subsystem hierarchy from repo_map.json resolves nested files
-	// to their declared subsystem boundary.
+	// Authoritative subsystem hierarchy resolves nested files to their declared
+	// subsystem boundary.
 	areaA, layerA, ok := m.SubsystemForPath("backend/verify/sub/a.go")
 	if !ok || areaA != "backend/verify" || layerA != "verification" {
 		t.Fatalf("SubsystemForPath(a.go) = (%q, %q, %v), want (backend/verify, verification, true)", areaA, layerA, ok)
@@ -62,17 +48,20 @@ func TestLoadUnifiesRepoMapHierarchyAndRetainsUncappedAdjacency(t *testing.T) {
 	if !ok || areaNew != "backend/verify" {
 		t.Fatalf("AreaForPath(brand_new.go) = (%q, %v), want (backend/verify, true)", areaNew, ok)
 	}
+	// Unknown area does not fabricate a heuristic layer.
+	if got := m.LayerForArea("unknown/area"); got != "" {
+		t.Fatalf("LayerForArea(unknown/area) = %q, want empty", got)
+	}
 
-	// Uncapped adjacency from code_graph.json is preserved even though repo_map.json
-	// had empty/capped neighbors lists.
+	// Symmetric adjacency from architecture edges.
 	if !m.AreNeighbors("backend/verify", "backend/policy") {
-		t.Fatalf("expected backend/verify and backend/policy to be neighbors from uncapped code_graph edges")
+		t.Fatalf("expected backend/verify and backend/policy to be neighbors")
 	}
 	if !m.AreNeighbors("backend/verify", "backend/storage") {
-		t.Fatalf("expected backend/verify and backend/storage to be neighbors from uncapped code_graph edges")
+		t.Fatalf("expected backend/verify and backend/storage to be neighbors")
 	}
 
-	// Areas() exposes all areas with their layers.
+	// Areas() exposes all areas with their authoritative layers and file counts.
 	areas := m.Areas()
 	if len(areas) != 3 {
 		t.Fatalf("Areas() = %+v, want 3 areas", areas)
@@ -81,10 +70,52 @@ func TestLoadUnifiesRepoMapHierarchyAndRetainsUncappedAdjacency(t *testing.T) {
 	for _, a := range areas {
 		byName[a.Name] = a
 	}
-	if byName["backend/verify"].Layer != "verification" || byName["backend/policy"].Layer != "policy" {
-		t.Fatalf("unexpected layers in Areas(): %+v", byName)
+	if byName["backend/verify"].Layer != "verification" || byName["backend/verify"].Files != 4 {
+		t.Fatalf("unexpected backend/verify summary: %+v", byName["backend/verify"])
 	}
-	if byName["backend/storage"].Layer == "" {
-		t.Fatalf("expected inferred layer for backend/storage, got empty")
+	if byName["backend/policy"].Layer != "policy" || byName["backend/policy"].Files != 3 {
+		t.Fatalf("unexpected backend/policy summary: %+v", byName["backend/policy"])
+	}
+	if byName["backend/storage"].Layer != "storage" || byName["backend/storage"].Files != 2 {
+		t.Fatalf("unexpected backend/storage summary: %+v", byName["backend/storage"])
+	}
+}
+
+func TestLoadFromClientQueriesLiveArchitectureAndFailsClosedWhenUnavailable(t *testing.T) {
+	dir := t.TempDir()
+	fakeBin := filepath.Join(dir, "devmap")
+	script := `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "architecture" ]; then
+    cat <<'EOF'
+{
+  "generation_id": 7,
+  "subsystems": [
+    {"subsystem_id": "backend/verify", "layer": "verification", "file_count": 2},
+    {"subsystem_id": "backend/policy", "layer": "policy", "file_count": 1}
+  ],
+  "edges": [
+    {"source_subsystem": "backend/verify", "target_subsystem": "backend/policy", "edge_count": 3}
+  ]
+}
+EOF
+    exit 0
+  fi
+done
+exit 1
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dm := devmap.New(fakeBin, dir)
+	m, err := LoadFromClient(context.Background(), dm)
+	if err != nil {
+		t.Fatalf("LoadFromClient failed: %v", err)
+	}
+	if area, layer, ok := m.SubsystemForPath("backend/verify/check.go"); !ok || area != "backend/verify" || layer != "verification" {
+		t.Fatalf("SubsystemForPath = (%q, %q, %v)", area, layer, ok)
+	}
+	if _, err := LoadFromClient(context.Background(), nil); err == nil {
+		t.Fatal("expected error when devmap client is nil")
 	}
 }

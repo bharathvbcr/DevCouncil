@@ -38,6 +38,10 @@ func FixedGapMessage(gapType string) string {
 		return "Added lines were not exercised by supplied coverage profile."
 	case "architecture_drift":
 		return "Changed symbol lies outside the planned DevMap dependency cone."
+	case "architecture_boundary_violation":
+		return "Cross-subsystem dependency violates declarative DevMap boundary rule."
+	case "architecture_cycle_budget":
+		return "Cross-subsystem dependency cycle count exceeds configured DevMap budget."
 	case "rigor_check_unavailable":
 		return "Required verification gate could not run."
 	case "breaking_symbol_removed":
@@ -101,6 +105,10 @@ func FixedDegradedMessage(code string) string {
 		return "DevMap API shape-check scan did not complete."
 	case verify.DegradedDevMapConeIncomplete:
 		return "DevMap symbol-cone traversal was incomplete; scope containment could not be verified."
+	case BlastDegArchitectureUnavailable:
+		return "DevMap live architecture hierarchy was unavailable; subsystem and layer ownership could not be resolved."
+	case ArchCheckUnavailable:
+		return "DevMap arch-check boundary evaluation failed or was unavailable."
 	case verify.DegradedDiagnosticsUnavailable:
 		return "DevMap structural diagnostics could not run or were unavailable."
 	case verify.DegradedDiagnosticsDeadIncomplete:
@@ -164,6 +172,7 @@ func Evaluate(in EvalInput) Report {
 	blastPolicy := BlastPolicy{
 		StrictUnattributed:   in.StrictUnattributed,
 		FullSuiteVerifiedSHA: in.FullSuiteVerifiedSHA,
+		RequireArchitecture:  in.ArchitectureErr != nil,
 	}
 	blastQ := QualifyBlastWithPolicyAndMap(in.Blast, in.BlastErr, in.HeadSHA, blastPolicy, in.RepoMap)
 
@@ -357,6 +366,22 @@ func Evaluate(in EvalInput) Report {
 			}
 		}
 		degraded = append(degraded, dcDegraded...)
+	}
+
+	var archCheckQ *ArchCheckQualification
+	if in.ArchCheck != nil || in.ArchCheckErr != nil {
+		blockingArch := mode == "enforce" || in.EnforceBoundaries
+		acQ, acFindings, acDegraded := QualifyArchCheck(in.ArchCheck, in.ArchCheckErr, blockingArch)
+		archCheckQ = &acQ
+		for _, item := range acFindings {
+			findings = append(findings, item)
+			if item.Blocking {
+				blockingCount++
+			} else {
+				advisoryCount++
+			}
+		}
+		degraded = append(degraded, acDegraded...)
 	}
 
 	// Evaluate DevMap preview breaking-change findings and degradation signals.
@@ -578,6 +603,9 @@ func Evaluate(in EvalInput) Report {
 	if diffCheckQ != nil {
 		gatesRun = append(gatesRun, "devmap_diff_check")
 	}
+	if archCheckQ != nil {
+		gatesRun = append(gatesRun, "devmap_arch_check")
+	}
 	sort.Strings(gatesRun)
 
 	sensitive := redactPaths(in.Range.SensitiveFiles)
@@ -612,6 +640,7 @@ func Evaluate(in EvalInput) Report {
 		Blast:                 blastQ,
 		Breaking:              breakingQ,
 		DiffCheck:             diffCheckQ,
+		ArchCheck:             archCheckQ,
 		Structural:            structuralSummary,
 		Findings:              findings,
 		StubAllowed:           stubAllowed,

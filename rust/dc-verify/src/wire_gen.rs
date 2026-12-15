@@ -107,6 +107,8 @@ pub struct EvidenceCheckRequest {
     pub expected_run_id: String,
     pub expected_session_id: String,
     pub expected_epoch: u64,
+    pub subsystem_manifest: String,
+    pub expected_subsystem_manifest_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

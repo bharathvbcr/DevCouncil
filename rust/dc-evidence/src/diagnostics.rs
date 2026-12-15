@@ -420,6 +420,7 @@ mod tests {
             epoch: 1,
             contract_sha256: contract_sha.clone(),
             capability_sha256: cap_sha.clone(),
+            subsystem_manifest_sha256: None,
         };
 
         let clean_summary = StructuralDiagnosticsSummary {
@@ -475,6 +476,7 @@ mod tests {
             &make_bundle(&clean_summary),
             &expected,
             &BTreeMap::new(),
+            None,
         )
         .unwrap();
         assert_eq!(rep_clean.verdict, Verdict::Passed);
@@ -487,6 +489,7 @@ mod tests {
             &make_bundle(&incomplete_summary),
             &expected,
             &BTreeMap::new(),
+            None,
         )
         .unwrap();
         assert_eq!(rep_incomplete.verdict, Verdict::Incomplete);

@@ -17,7 +17,8 @@ pub use diagnostics::{
 pub use types::{
     Action, Artifact, Bundle, Contract, Criterion, CriterionResult, Disposition, EpochTransition,
     ExpectedRun, HumanAction, Intervention, InterventionStatus, Issue, LocatorHit, Observation,
-    Outcome, OutcomeKind, Predicate, RecoveryApplied, Report, Verdict,
+    Outcome, OutcomeKind, Predicate, RecoveryApplied, Report, SubsystemManifest,
+    SubsystemManifestEntry, Verdict,
 };
 
 use serde::de::DeserializeOwned;
@@ -27,13 +28,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 pub const SCHEMA_VERSION: u32 = 1;
+pub const SUBSYSTEM_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const MAX_CONTRACT_BYTES: usize = 1024 * 1024;
 pub const MAX_BUNDLE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_SUBSYSTEM_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TOTAL_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_ARTIFACTS: usize = 128;
 pub const MAX_EVENTS: usize = 4096;
 pub const MAX_CRITERIA: usize = 256;
+pub const MAX_SUBSYSTEM_MANIFEST_ENTRIES: usize = 4096;
 
 /// Invalid protocol input is distinct from a evaluated failed/incomplete run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,6 +288,32 @@ fn digest(value: &str) -> Result<(), Error> {
     Ok(())
 }
 
+pub fn parse_subsystem_manifest(bytes: &[u8]) -> Result<SubsystemManifest, Error> {
+    let manifest: SubsystemManifest = parse(bytes, MAX_SUBSYSTEM_MANIFEST_BYTES)?;
+    if manifest.schema_version != SUBSYSTEM_MANIFEST_SCHEMA_VERSION {
+        return Err(Error(
+            "unsupported subsystem manifest schema_version".into(),
+        ));
+    }
+    if manifest.subsystems.len() > MAX_SUBSYSTEM_MANIFEST_ENTRIES {
+        return Err(Error(
+            "subsystem manifest exceeds 4096 subsystem limit".into(),
+        ));
+    }
+    let mut ids = BTreeSet::new();
+    for entry in &manifest.subsystems {
+        identifier(&entry.subsystem_id)?;
+        identifier(&entry.layer)?;
+        if let Some(parent) = &entry.parent_id {
+            identifier(parent)?;
+        }
+        if !ids.insert(entry.subsystem_id.as_str()) {
+            return Err(Error("duplicate subsystem_id in subsystem manifest".into()));
+        }
+    }
+    Ok(manifest)
+}
+
 /// Artifact bytes already bounded and read by the host. Err means unavailable,
 /// not an empty artifact. Metadata/hash checks still happen inside this library.
 pub type ArtifactInputs<'a> = BTreeMap<&'a str, Result<&'a [u8], &'a str>>;
@@ -293,6 +323,7 @@ pub fn verify(
     bundle_bytes: &[u8],
     expected: &ExpectedRun,
     artifacts: &ArtifactInputs<'_>,
+    subsystem_manifest_bytes: Option<&[u8]>,
 ) -> Result<Report, Error> {
     let contract = parse_contract(contract_bytes)?;
     let bundle = parse_bundle(bundle_bytes)?;
@@ -300,6 +331,13 @@ pub fn verify(
     identifier(&expected.session_id)?;
     digest(&expected.contract_sha256)?;
     digest(&expected.capability_sha256)?;
+    if let Some(expected_manifest_sha) = &expected.subsystem_manifest_sha256 {
+        digest(expected_manifest_sha)?;
+    } else if subsystem_manifest_bytes.is_some() {
+        return Err(Error(
+            "subsystem manifest provided without expected subsystem_manifest_sha256".into(),
+        ));
+    }
     if expected.epoch == 0 {
         return Err(Error("expected epoch must be positive".into()));
     }
@@ -323,6 +361,13 @@ pub fn verify(
     {
         report.issue("binding_mismatch", Verdict::Failed);
     }
+    validate_subsystem_scope(
+        &contract,
+        &bundle,
+        expected.subsystem_manifest_sha256.as_deref(),
+        subsystem_manifest_bytes,
+        &mut report,
+    )?;
     if !bundle.journal_complete || !bundle.degraded.is_empty() {
         report.issue("journal_incomplete_or_degraded", Verdict::Incomplete);
     }
@@ -384,6 +429,69 @@ pub fn verify(
         }
     }
     Ok(report)
+}
+
+fn validate_subsystem_scope(
+    contract: &Contract,
+    bundle: &Bundle,
+    expected_manifest_sha256: Option<&str>,
+    subsystem_manifest_bytes: Option<&[u8]>,
+    report: &mut Report,
+) -> Result<(), Error> {
+    let scope_active = !contract.subsystem_ids.is_empty()
+        || !bundle.subsystem_ids.is_empty()
+        || contract
+            .criteria
+            .iter()
+            .any(|c| !c.subsystem_ids.is_empty());
+
+    if let Some(expected_sha) = expected_manifest_sha256 {
+        match subsystem_manifest_bytes {
+            None => {
+                report.issue("subsystem_manifest_unavailable", Verdict::Incomplete);
+            }
+            Some(manifest_bytes) => {
+                if sha256(manifest_bytes) != expected_sha {
+                    report.issue("subsystem_manifest_digest_mismatch", Verdict::Failed);
+                }
+                let manifest = parse_subsystem_manifest(manifest_bytes)?;
+                let known: BTreeSet<&str> = manifest
+                    .subsystems
+                    .iter()
+                    .map(|s| s.subsystem_id.as_str())
+                    .collect();
+                let contract_unknown = contract
+                    .subsystem_ids
+                    .iter()
+                    .chain(contract.criteria.iter().flat_map(|c| &c.subsystem_ids))
+                    .any(|id| !known.contains(id.as_str()));
+                if contract_unknown {
+                    report.issue("unknown_contract_subsystem_id", Verdict::Failed);
+                }
+                if bundle
+                    .subsystem_ids
+                    .iter()
+                    .any(|id| !known.contains(id.as_str()))
+                {
+                    report.issue("unknown_bundle_subsystem_id", Verdict::Failed);
+                }
+            }
+        }
+    } else if scope_active {
+        report.issue("subsystem_manifest_unavailable", Verdict::Incomplete);
+    }
+
+    if !bundle.subsystem_ids.is_empty() {
+        let allowed: BTreeSet<&str> = contract.subsystem_ids.iter().map(String::as_str).collect();
+        if bundle
+            .subsystem_ids
+            .iter()
+            .any(|id| !allowed.contains(id.as_str()))
+        {
+            report.issue("bundle_subsystem_out_of_scope", Verdict::Failed);
+        }
+    }
+    Ok(())
 }
 
 /// Resolve a contract fact from bundle-level outcome/handoff state or the

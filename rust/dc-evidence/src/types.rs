@@ -183,6 +183,26 @@ pub struct Artifact {
     pub size_bytes: u64,
 }
 
+/// One canonical subsystem entry from `devmap architecture --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubsystemManifestEntry {
+    pub subsystem_id: String,
+    pub layer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+}
+
+/// Versioned, canonical DevMap subsystem manifest for digest-pinned provenance
+/// verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubsystemManifest {
+    pub schema_version: u32,
+    pub generation_id: u32,
+    pub subsystems: Vec<SubsystemManifestEntry>,
+}
+
 /// Trusted run admission values supplied separately from the evidence bundle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -192,6 +212,11 @@ pub struct ExpectedRun {
     pub epoch: u64,
     pub contract_sha256: String,
     pub capability_sha256: String,
+    /// Optional expected SHA-256 digest of the canonical DevMap subsystem
+    /// manifest bytes supplied alongside `verify()`. Required whenever
+    /// contract or bundle `subsystem_ids` are non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsystem_manifest_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

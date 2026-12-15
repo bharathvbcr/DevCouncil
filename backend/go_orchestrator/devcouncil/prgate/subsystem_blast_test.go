@@ -1,8 +1,7 @@
 package prgate
 
 import (
-	"os"
-	"path/filepath"
+	"errors"
 	"strings"
 	"testing"
 
@@ -12,30 +11,15 @@ import (
 )
 
 func TestQualifyBlastOutputsDeterministicSubsystemsAndLayers(t *testing.T) {
-	dir := t.TempDir()
-	graphPath := filepath.Join(dir, "code_graph.json")
-	repoMapPath := filepath.Join(dir, "repo_map.json")
-	if err := os.WriteFile(graphPath, []byte(`{
-		"schema_version": 2,
-		"nodes": [
-			{"id": "f1", "kind": "file", "path": "backend/verify/a.go", "area": "backend/verify"},
-			{"id": "f2", "kind": "file", "path": "backend/policy/b.go", "area": "backend/policy"}
-		],
-		"edges": []
-	}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(repoMapPath, []byte(`{
-		"subsystems": [
-			{"area": "backend/verify", "layer": "verification"},
-			{"area": "backend/policy", "layer": "policy"}
-		]
-	}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	m, err := repomap.Load(graphPath)
+	m, err := repomap.FromArchitecture(&devmap.ArchitectureReport{
+		GenerationID: 4,
+		Subsystems: []devmap.ArchitectureSubsystem{
+			{SubsystemID: "backend/verify", Layer: "verification", FileCount: 1},
+			{SubsystemID: "backend/policy", Layer: "policy", FileCount: 1},
+		},
+	})
 	if err != nil {
-		t.Fatalf("repomap.Load: %v", err)
+		t.Fatalf("repomap.FromArchitecture: %v", err)
 	}
 
 	b := &devmap.Blast{
@@ -126,5 +110,80 @@ func TestArchitectureDriftFixedPrivacySafeMessage(t *testing.T) {
 	}
 	if strings.Contains(md, "PRIVATE_SYMBOL_NAME_MUST_NOT_LEAK") || strings.Contains(sarif, "PRIVATE_SYMBOL_NAME_MUST_NOT_LEAK") {
 		t.Fatalf("raw gap description leaked into markdown or SARIF")
+	}
+}
+
+func TestPRGateBlocksBoundaryViolationsAndDegradesWhenDevMapUnavailable(t *testing.T) {
+	rng := cleanRange()
+	rep := Evaluate(EvalInput{
+		Mode:              "enforce",
+		BaseSHA:           testBase,
+		HeadSHA:           testHead,
+		MergeBaseSHA:      testBase,
+		Range:             rng,
+		Blast:             cleanBlast(),
+		EnforceBoundaries: true,
+		ArchCheck: &devmap.ArchCheckReport{
+			Available:            true,
+			Passed:               false,
+			SubsystemCyclesTotal: 2,
+			BudgetExceeded:       true,
+			BoundaryViolations: []devmap.BoundaryViolation{
+				{
+					RuleFrom: "policy/*",
+					RuleTo:   "storage/*",
+					Action:   "deny",
+					Reason:   "PRIVATE_REASON_MUST_NOT_LEAK",
+					Edge: devmap.SubsystemEdge{
+						SourceSubsystem: "policy/core",
+						TargetSubsystem: "storage/db",
+						SourceFile:      "policy/core/gate.go",
+						TargetFile:      "storage/db/conn.go",
+						SourceSymbol:    "SECRET_SYM_A",
+						TargetSymbol:    "SECRET_SYM_B",
+						EdgeKind:        "calls",
+					},
+				},
+			},
+			BoundaryViolationsTotal: 1,
+		},
+	})
+	if rep.Outcome != OutcomeFailure || rep.ExitCode != ExitFail {
+		t.Fatalf("expected failure on boundary violation, got outcome=%q exit=%d", rep.Outcome, rep.ExitCode)
+	}
+	if rep.Summary.BlockingFindings != 2 {
+		t.Fatalf("BlockingFindings = %d, want 2 (boundary violation + cycle budget)", rep.Summary.BlockingFindings)
+	}
+	md := RenderMarkdown(rep)
+	if strings.Contains(md, "SECRET_SYM_A") || strings.Contains(md, "PRIVATE_REASON_MUST_NOT_LEAK") {
+		t.Fatalf("private symbol or reason leaked into markdown:\n%s", md)
+	}
+
+	// Unavailable architecture or arch-check fails closed into OutcomeError.
+	repDegraded := Evaluate(EvalInput{
+		Mode:            "enforce",
+		BaseSHA:         testBase,
+		HeadSHA:         testHead,
+		MergeBaseSHA:    testBase,
+		Range:           rng,
+		Blast:           cleanBlast(),
+		ArchitectureErr: errors.New("devmap architecture unavailable"),
+		ArchCheckErr:    errors.New("devmap arch-check unavailable"),
+	})
+	if repDegraded.Outcome != OutcomeError || repDegraded.ExitCode != ExitError {
+		t.Fatalf("expected degraded error when devmap unavailable, got outcome=%q exit=%d", repDegraded.Outcome, repDegraded.ExitCode)
+	}
+	foundArchDeg := false
+	foundCheckDeg := false
+	for _, d := range repDegraded.Degraded {
+		if d.Code == BlastDegArchitectureUnavailable {
+			foundArchDeg = true
+		}
+		if d.Code == ArchCheckUnavailable {
+			foundCheckDeg = true
+		}
+	}
+	if !foundArchDeg || !foundCheckDeg {
+		t.Fatalf("expected both %s and %s in Degraded, got %+v", BlastDegArchitectureUnavailable, ArchCheckUnavailable, repDegraded.Degraded)
 	}
 }

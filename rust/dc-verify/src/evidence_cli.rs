@@ -2,14 +2,14 @@
 //! Bundle `schema_version` stays 1; additive fields (outcome, side records) are optional.
 use dc_evidence::{
     ArtifactInputs, ExpectedRun, MAX_ARTIFACT_BYTES, MAX_BUNDLE_BYTES, MAX_CONTRACT_BYTES,
-    MAX_TOTAL_ARTIFACT_BYTES,
+    MAX_SUBSYSTEM_MANIFEST_BYTES, MAX_TOTAL_ARTIFACT_BYTES,
 };
 use std::collections::BTreeMap;
 use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-const FLAGS: &[&str] = &[
+const REQUIRED_FLAGS: &[&str] = &[
     "--contract",
     "--bundle",
     "--artifacts-root",
@@ -20,10 +20,18 @@ const FLAGS: &[&str] = &[
     "--expected-epoch",
 ];
 
+const OPTIONAL_FLAGS: &[&str] = &[
+    "--subsystem-manifest",
+    "--expected-subsystem-manifest-sha256",
+];
+
 pub(super) fn run(args: &[String]) -> Result<String, String> {
     let mut flags = BTreeMap::new();
     for pair in args.chunks(2) {
-        if pair.len() != 2 || !FLAGS.contains(&pair[0].as_str()) {
+        if pair.len() != 2
+            || (!REQUIRED_FLAGS.contains(&pair[0].as_str())
+                && !OPTIONAL_FLAGS.contains(&pair[0].as_str()))
+        {
             return Err(
                 "evidence-check requires named flag/value pairs; see rust/dc-evidence/PROTOCOL.md"
                     .into(),
@@ -33,7 +41,7 @@ pub(super) fn run(args: &[String]) -> Result<String, String> {
             return Err(format!("duplicate flag {}", pair[0]));
         }
     }
-    for flag in FLAGS {
+    for flag in REQUIRED_FLAGS {
         if !flags.contains_key(flag) {
             return Err(format!("evidence-check missing {flag}"));
         }
@@ -44,6 +52,14 @@ pub(super) fn run(args: &[String]) -> Result<String, String> {
             .copied()
             .ok_or_else(|| format!("missing {name}"))
     };
+    let manifest_path = flags.get("--subsystem-manifest").copied();
+    let expected_manifest_sha = flags.get("--expected-subsystem-manifest-sha256").copied();
+    if manifest_path.is_some() != expected_manifest_sha.is_some() {
+        return Err(
+            "evidence-check requires both --subsystem-manifest and --expected-subsystem-manifest-sha256 together"
+                .into(),
+        );
+    }
     let expected = ExpectedRun {
         contract_sha256: get("--expected-contract-sha256")?.into(),
         capability_sha256: get("--expected-capability-sha256")?.into(),
@@ -52,15 +68,26 @@ pub(super) fn run(args: &[String]) -> Result<String, String> {
         epoch: get("--expected-epoch")?
             .parse()
             .map_err(|_| "invalid expected epoch")?,
+        subsystem_manifest_sha256: expected_manifest_sha.map(String::from),
     };
     let contract_bytes = read_regular(Path::new(get("--contract")?), MAX_CONTRACT_BYTES)?;
     let bundle_bytes = read_regular(Path::new(get("--bundle")?), MAX_BUNDLE_BYTES)?;
+    let manifest_bytes = match manifest_path {
+        Some(p) => Some(read_regular(Path::new(p), MAX_SUBSYSTEM_MANIFEST_BYTES)?),
+        None => None,
+    };
     // Validate the independent contract before opening any bundle-named artifact.
     dc_evidence::parse_contract(&contract_bytes).map_err(|e| e.to_string())?;
     if dc_evidence::sha256(&contract_bytes) != expected.contract_sha256 {
         let inputs = ArtifactInputs::new();
-        let report = dc_evidence::verify(&contract_bytes, &bundle_bytes, &expected, &inputs)
-            .map_err(|e| e.to_string())?;
+        let report = dc_evidence::verify(
+            &contract_bytes,
+            &bundle_bytes,
+            &expected,
+            &inputs,
+            manifest_bytes.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
         return serde_json::to_string(&report).map_err(|e| e.to_string());
     }
     let bundle = dc_evidence::parse_bundle(&bundle_bytes).map_err(|e| e.to_string())?;
@@ -84,8 +111,14 @@ pub(super) fn run(args: &[String]) -> Result<String, String> {
             )
         })
         .collect();
-    let report = dc_evidence::verify(&contract_bytes, &bundle_bytes, &expected, &inputs)
-        .map_err(|e| e.to_string())?;
+    let report = dc_evidence::verify(
+        &contract_bytes,
+        &bundle_bytes,
+        &expected,
+        &inputs,
+        manifest_bytes.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
     serde_json::to_string(&report).map_err(|e| e.to_string())
 }
 

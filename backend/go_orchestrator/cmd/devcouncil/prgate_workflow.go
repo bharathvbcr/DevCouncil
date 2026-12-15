@@ -174,6 +174,10 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		shapeCheckErr    error
 		breaking         *devmap.BreakingCheckReport
 		breakingErr      error
+		archCheck        *devmap.ArchCheckReport
+		archCheckErr     error
+		repoMap          *repomap.Map
+		archErr          error
 		structuralGaps   []verify.Gap
 		structuralReport *verify.StructuralReport
 	)
@@ -186,12 +190,16 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		blastErr = rangeGitErr
 		diffCheckErr = rangeGitErr
 		diagErr = rangeGitErr
+		archErr = rangeGitErr
+		archCheckErr = rangeGitErr
 	} else {
 		dmBin, dmErr := resolvePRGateDevmap(opts.Root, opts.DevmapFlag)
 		if dmErr != nil {
 			blastErr = dmErr
 			diffCheckErr = dmErr
 			diagErr = dmErr
+			archErr = dmErr
+			archCheckErr = dmErr
 		} else {
 			gateCtx, gateCancel := context.WithTimeout(ctx, opts.Timeout)
 			defer gateCancel()
@@ -203,6 +211,8 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 					blastErr = fmt.Errorf("devmap build: %w", buildErr)
 					diffCheckErr = blastErr
 					diagErr = blastErr
+					archErr = blastErr
+					archCheckErr = blastErr
 				}
 			}
 			if blastErr == nil {
@@ -212,6 +222,12 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 				diag, diagErr = dm.Diagnostics(gateCtx, devmap.DiagnosticsOptions{
 					Paths: state.Changed,
 				})
+				var archReport *devmap.ArchitectureReport
+				archReport, archErr = dm.Architecture(gateCtx, devmap.ArchitectureOptions{Budget: 100_000})
+				if archErr == nil {
+					repoMap, archErr = repomap.FromArchitecture(archReport)
+				}
+				archCheck, archCheckErr = dm.ArchCheck(gateCtx, devmap.ArchCheckOptions{})
 			}
 			if blastErr == nil {
 				previews = runPRGatePreviews(gateCtx, git, dm, mergeBaseSHA, rangeRes.ChangedFiles, blast)
@@ -236,8 +252,6 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		}
 	}
 
-	repoMap, _ := repomap.LoadForRoot(opts.Root)
-
 	rep := prgate.Evaluate(prgate.EvalInput{
 		Mode:                 opts.Mode,
 		BaseSHA:              opts.BaseSHA,
@@ -252,6 +266,10 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		ShapeCheck:           shapeCheck,
 		ShapeCheckErr:        shapeCheckErr,
 		RepoMap:              repoMap,
+		ArchitectureErr:      archErr,
+		ArchCheck:            archCheck,
+		ArchCheckErr:         archCheckErr,
+		EnforceBoundaries:    opts.Mode == "enforce",
 		Diagnostics:          diag,
 		DiagnosticsErr:       diagErr,
 		Breaking:             breaking,

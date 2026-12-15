@@ -81,12 +81,17 @@ type EvalInput struct {
 	DiffCheckErr        error
 	Breaking            *devmap.BreakingCheckReport
 	BreakingErr         error
-	// RepoMap provides optional authoritative DevMap subsystem and layer
-	// ownership for BlastQualification. When nil, QualifyBlast derives
-	// deterministic directory-based subsystem and layer summaries.
-	RepoMap        *repomap.Map
-	Diagnostics    *devmap.Diagnostics
-	DiagnosticsErr error
+	// RepoMap provides authoritative DevMap subsystem and layer ownership for
+	// BlastQualification from live `devmap architecture --json`.
+	RepoMap         *repomap.Map
+	ArchitectureErr error
+	// ArchCheck carries live `devmap arch-check --json` boundary violation and
+	// subsystem cycle budget results.
+	ArchCheck         *devmap.ArchCheckReport
+	ArchCheckErr      error
+	EnforceBoundaries bool
+	Diagnostics       *devmap.Diagnostics
+	DiagnosticsErr    error
 	// StructuralGaps and Structural carry optional advisory DevMap structural
 	// diagnostics from the Go multi-query adapter.
 	StructuralGaps []verify.Gap
@@ -123,6 +128,18 @@ type BreakingQualification struct {
 	FileCacheMisses              int    `json:"file_cache_misses,omitempty"`
 	Error                        bool   `json:"error,omitempty"`
 	ErrorCode                    string `json:"error_code,omitempty"`
+}
+
+// ArchCheckQualification summarizes live `devmap arch-check --json` boundary
+// and cycle budget results in a privacy-safe form.
+type ArchCheckQualification struct {
+	Available               bool   `json:"available"`
+	Passed                  bool   `json:"passed"`
+	BoundaryViolationsCount int    `json:"boundary_violations_count"`
+	SubsystemCyclesCount    int    `json:"subsystem_cycles_count"`
+	BudgetExceeded          bool   `json:"budget_exceeded"`
+	Error                   bool   `json:"error,omitempty"`
+	ErrorCode               string `json:"error_code,omitempty"`
 }
 
 // DiffCheckQualification summarizes the DevMap range breaking-change check.
@@ -266,6 +283,7 @@ type Report struct {
 	Blast                 BlastQualification      `json:"blast"`
 	Breaking              *BreakingQualification  `json:"breaking,omitempty"`
 	DiffCheck             *DiffCheckQualification `json:"diff_check,omitempty"`
+	ArchCheck             *ArchCheckQualification `json:"arch_check,omitempty"`
 	Structural            *StructuralSummary      `json:"structural,omitempty"`
 	Findings              []FindingItem           `json:"findings"`
 	StubAllowed           []StubAllowedItem       `json:"stub_allowed"`

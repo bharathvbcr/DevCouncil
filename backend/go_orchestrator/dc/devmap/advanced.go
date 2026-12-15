@@ -29,15 +29,17 @@ const (
 
 	// Extended DevMap query kinds routed through Client.Advanced and the warm
 	// MCP session (with bounded CLI fallback).
-	QueryBlast     QueryKind = "blast"
-	QuerySuspects  QueryKind = "suspects"
-	QuerySkeleton  QueryKind = "skeleton"
-	QueryLiterals  QueryKind = "literals"
-	QueryDocDrift  QueryKind = "doc_drift"
-	QueryRoutes    QueryKind = "routes"
-	QueryAPIImpact QueryKind = "api_impact"
-	QueryCypher    QueryKind = "cypher"
-	QueryPreview   QueryKind = "preview"
+	QueryBlast        QueryKind = "blast"
+	QuerySuspects     QueryKind = "suspects"
+	QuerySkeleton     QueryKind = "skeleton"
+	QueryLiterals     QueryKind = "literals"
+	QueryDocDrift     QueryKind = "doc_drift"
+	QueryRoutes       QueryKind = "routes"
+	QueryAPIImpact    QueryKind = "api_impact"
+	QueryCypher       QueryKind = "cypher"
+	QueryPreview      QueryKind = "preview"
+	QueryArchitecture QueryKind = "architecture"
+	QueryArchCheck    QueryKind = "arch_check"
 
 	maxPreviewContentBytes = 512 << 10
 	maxCypherLimit         = 500
@@ -52,28 +54,33 @@ const (
 // AdvancedQuery is the bounded, typed subset of devmap's graph API exposed to
 // embedding hosts. It deliberately cannot name an arbitrary subprocess command.
 type AdvancedQuery struct {
-	Kind          QueryKind
-	Query         string
-	To            string
-	Targets       []string
-	Depth         int
-	Budget        int
-	MinConfidence float64
-	MinRung       string
-	Since         string
-	At            string
-	File          string
-	Content       string
-	Route         string
-	Filter        string
-	Exact         bool
-	Limit         int
+	Kind            QueryKind
+	Query           string
+	To              string
+	Targets         []string
+	Depth           int
+	Budget          int
+	MinConfidence   float64
+	MinRung         string
+	Since           string
+	At              string
+	File            string
+	Content         string
+	Route           string
+	Filter          string
+	Exact           bool
+	Limit           int
+	Subsystem       string
+	Layer           string
+	Config          string
+	SinceGeneration int
 }
 
 func isExtendedQueryKind(kind QueryKind) bool {
 	switch kind {
 	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
-		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview:
+		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview,
+		QueryArchitecture, QueryArchCheck:
 		return true
 	default:
 		return false
@@ -161,6 +168,18 @@ func ValidateAdvancedQuery(q AdvancedQuery) error {
 		}
 		if err := validateSafeToken("filter", q.Filter, false); err != nil {
 			return err
+		}
+		if err := validateSafeToken("subsystem", q.Subsystem, false); err != nil {
+			return err
+		}
+		if err := validateSafeToken("layer", q.Layer, false); err != nil {
+			return err
+		}
+		if err := validateSafeToken("config", q.Config, false); err != nil {
+			return err
+		}
+		if q.SinceGeneration < 0 {
+			return fmt.Errorf("since_generation must be non-negative, got %d", q.SinceGeneration)
 		}
 		if q.Content != "" {
 			if !utf8.ValidString(q.Content) || strings.ContainsRune(q.Content, 0) {
@@ -253,6 +272,13 @@ func ValidateAdvancedQuery(q AdvancedQuery) error {
 		}
 		if q.Content == "" {
 			return fmt.Errorf("preview requires content")
+		}
+	case QueryArchitecture:
+		// Optional subsystem, layer, depth, and budget.
+	case QueryArchCheck:
+		// Optional config, min_confidence, and since_generation.
+		if q.Depth != 0 {
+			return fmt.Errorf("arch_check takes no depth, got %d", q.Depth)
 		}
 	case QueryDiagnostics:
 		if len(q.Targets) > 256 {
@@ -375,6 +401,30 @@ func advancedCLIArgs(q AdvancedQuery, budget int) (args []string, stdin []byte) 
 			args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64))
 		}
 		return args, []byte(q.Content)
+	case QueryArchitecture:
+		args = []string{"architecture", "--budget", strconv.Itoa(budget)}
+		if sub := strings.TrimSpace(q.Subsystem); sub != "" {
+			args = append(args, "--subsystem", sub)
+		}
+		if layer := strings.TrimSpace(q.Layer); layer != "" {
+			args = append(args, "--layer", layer)
+		}
+		if q.Depth > 0 {
+			args = append(args, "--depth", strconv.Itoa(q.Depth))
+		}
+		return args, nil
+	case QueryArchCheck:
+		args = []string{"arch-check"}
+		if cfg := strings.TrimSpace(q.Config); cfg != "" {
+			args = append(args, "--config", cfg)
+		}
+		if q.MinConfidence > 0 {
+			args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64))
+		}
+		if q.SinceGeneration > 0 {
+			args = append(args, "--since", strconv.Itoa(q.SinceGeneration))
+		}
+		return args, nil
 	default:
 		return nil, nil
 	}
@@ -489,10 +539,12 @@ func validateAdvancedEnvelope(kind QueryKind, data json.RawMessage) error {
 			return err
 		}
 	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
-		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview:
+		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview,
+		QueryArchitecture, QueryArchCheck:
 		// Extended kinds return structured JSON objects whose per-kind shapes
-		// vary (e.g. routes, findings, rows, symbols, found). Top-level object
-		// decoding above already verified a valid JSON object.
+		// vary (e.g. routes, findings, rows, symbols, found, subsystems,
+		// boundary_violations). Top-level object decoding above already
+		// verified a valid JSON object.
 		return nil
 	case QueryDiagnostics:
 		if err := validateCountedEnvelope(kind, "dead", top["dead"]); err != nil {

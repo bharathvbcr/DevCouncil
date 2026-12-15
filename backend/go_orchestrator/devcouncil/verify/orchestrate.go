@@ -1272,12 +1272,15 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		}
 	}
 	var devMapCone *DevMapConeEvidence
-	if HasDevMapIndex(root) || devMapEnvOverride().Path != "" {
+	if HasDevMapIndex(ctx, root) || devMapEnvOverride().Path != "" {
 		dm := DevMapClient(root)
 		if dm != nil {
 			defer dm.Close()
 		}
 		devMapCone = CollectDevMapCone(ctx, dm, root, state.Changed, task.PlannedFiles, "")
+		if devMapCone != nil && gate.Mode == "enforce" {
+			devMapCone.EnforceBoundaries = true
+		}
 	}
 	in := Input{
 		Requirements:       linked,

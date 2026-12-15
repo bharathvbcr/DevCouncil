@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
@@ -789,6 +790,10 @@ type DevMapConeEvidence struct {
 	PartialParseFiles []string
 	Truncated         bool
 	OutOfConeTouches  []string
+	ArchCheck         *devmap.ArchCheckReport
+	ArchCheckErr      error
+	EnforceBoundaries bool
+	EnforceCone       bool
 }
 
 // DevMapConeVerdict is the result of evaluating a DevMapConeEvidence envelope.
@@ -798,8 +803,9 @@ type DevMapConeVerdict struct {
 	DegradedReasons []string
 }
 
-// VerifyDevMapCone evaluates DevMap symbol-cone evidence with fail-closed
-// handling of incomplete walks, partial parses, and truncated traversals.
+// VerifyDevMapCone evaluates DevMap symbol-cone and architectural boundary
+// evidence with fail-closed handling of incomplete walks, partial parses,
+// truncated traversals, and unavailable arch-check queries.
 func VerifyDevMapCone(taskID string, ev DevMapConeEvidence) DevMapConeVerdict {
 	verdict := DevMapConeVerdict{Strength: dcverify.StrengthDerived}
 	if ev.WalkIncomplete {
@@ -823,8 +829,67 @@ func VerifyDevMapCone(taskID string, ev DevMapConeEvidence) DevMapConeVerdict {
 			Description:    "Changed symbol `" + sym + "` lies outside the planned DevMap dependency cone (strength: derived).",
 			Evidence:       []string{"symbol: " + sym, "strength: " + dcverify.StrengthDerived},
 			RecommendedFix: "Verify whether touching `" + sym + "` was intended; revert out-of-cone edits or ask the task owner to widen planned scope.",
-			Blocking:       false,
+			Blocking:       ev.EnforceCone,
 		})
+	}
+	if ev.ArchCheckErr != nil {
+		verdict.DegradedReasons = append(verdict.DegradedReasons,
+			"devmap arch-check failed: "+ev.ArchCheckErr.Error())
+	} else if ev.ArchCheck != nil {
+		if !ev.ArchCheck.Available {
+			note := strings.TrimSpace(ev.ArchCheck.Note)
+			if note != "" {
+				verdict.DegradedReasons = append(verdict.DegradedReasons,
+					"devmap arch-check reported available=false: "+note)
+			} else {
+				verdict.DegradedReasons = append(verdict.DegradedReasons,
+					"devmap arch-check reported available=false; architectural boundaries could not be verified")
+			}
+		}
+		for _, v := range ev.ArchCheck.BoundaryViolations {
+			srcFile := strings.TrimSpace(v.Edge.SourceFile)
+			var filePtr *string
+			if srcFile != "" {
+				f := srcFile
+				filePtr = &f
+			}
+			desc := fmt.Sprintf("Cross-subsystem edge %s -> %s violates boundary rule %s -> %s (%s).",
+				v.Edge.SourceSubsystem, v.Edge.TargetSubsystem, v.RuleFrom, v.RuleTo, v.Action)
+			if r := strings.TrimSpace(v.Reason); r != "" {
+				desc += " " + r
+			}
+			verdict.Gaps = append(verdict.Gaps, Gap{
+				ID:          StableGapID(taskID, fmt.Sprintf("ARCH-BOUNDARY-%s-%s-%s-%s", v.Edge.SourceSubsystem, v.Edge.TargetSubsystem, v.Edge.SourceFile, v.Edge.TargetFile)),
+				Severity:    "high",
+				GapType:     "architecture_boundary_violation",
+				TaskID:      taskID,
+				File:        filePtr,
+				Description: desc,
+				Evidence: []string{
+					fmt.Sprintf("edge: %s (%s::%s) -> %s (%s::%s) [%s]",
+						v.Edge.SourceSubsystem, v.Edge.SourceFile, v.Edge.SourceSymbol,
+						v.Edge.TargetSubsystem, v.Edge.TargetFile, v.Edge.TargetSymbol, v.Edge.EdgeKind),
+					fmt.Sprintf("rule: %s -> %s (%s)", v.RuleFrom, v.RuleTo, v.Action),
+				},
+				RecommendedFix: "Remove or invert the forbidden cross-subsystem dependency, or update the repository's boundary rules.",
+				Blocking:       ev.EnforceBoundaries,
+			})
+		}
+		if ev.ArchCheck.BudgetExceeded {
+			verdict.Gaps = append(verdict.Gaps, Gap{
+				ID:       StableGapID(taskID, "ARCH-CYCLE-BUDGET"),
+				Severity: "high",
+				GapType:  "architecture_cycle_budget",
+				TaskID:   taskID,
+				Description: fmt.Sprintf("DevMap arch-check reported %d subsystem cycle(s), exceeding the configured cycle budget.",
+					ev.ArchCheck.SubsystemCyclesTotal),
+				Evidence: []string{
+					fmt.Sprintf("subsystem_cycles_total: %d", ev.ArchCheck.SubsystemCyclesTotal),
+				},
+				RecommendedFix: "Break the cross-subsystem dependency cycle so the repository stays within its configured cycle budget.",
+				Blocking:       ev.EnforceBoundaries,
+			})
+		}
 	}
 	return verdict
 }

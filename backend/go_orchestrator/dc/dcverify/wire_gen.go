@@ -93,14 +93,16 @@ type wireResult struct {
 }
 
 type EvidenceCheckRequest struct {
-	Contract                 string `json:"contract"`
-	Bundle                   string `json:"bundle"`
-	ArtifactsRoot            string `json:"artifacts_root"`
-	ExpectedContractSHA256   string `json:"expected_contract_sha256"`
-	ExpectedCapabilitySHA256 string `json:"expected_capability_sha256"`
-	ExpectedRunID            string `json:"expected_run_id"`
-	ExpectedSessionID        string `json:"expected_session_id"`
-	ExpectedEpoch            uint64 `json:"expected_epoch"`
+	Contract                        string `json:"contract"`
+	Bundle                          string `json:"bundle"`
+	ArtifactsRoot                   string `json:"artifacts_root"`
+	ExpectedContractSHA256          string `json:"expected_contract_sha256"`
+	ExpectedCapabilitySHA256        string `json:"expected_capability_sha256"`
+	ExpectedRunID                   string `json:"expected_run_id"`
+	ExpectedSessionID               string `json:"expected_session_id"`
+	ExpectedEpoch                   uint64 `json:"expected_epoch"`
+	SubsystemManifest               string `json:"subsystem_manifest"`
+	ExpectedSubsystemManifestSHA256 string `json:"expected_subsystem_manifest_sha256"`
 }
 
 type EvidenceCriterionResult struct {

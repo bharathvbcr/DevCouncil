@@ -2,9 +2,7 @@ package prgate
 
 import (
 	"fmt"
-	"path"
 	"sort"
-	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
@@ -19,20 +17,22 @@ const (
 	BlastErrUnattributedMismatch = "blast_unattributed_mismatch"
 	BlastErrInvalidPath          = "blast_invalid_path"
 
-	BlastDegFileNotIndexed        = "blast_file_not_indexed"
-	BlastDegFileRenamed           = "blast_file_renamed"
-	BlastDegFileDeleted           = "blast_file_deleted"
-	BlastDegBasisMismatch         = "blast_basis_mismatch"
-	BlastDegContentUnavailable    = "blast_content_unavailable"
-	BlastDegBeyondEndOfFile       = "blast_beyond_end_of_file"
-	BlastDegPartialCoverage       = "blast_partial_coverage"
-	BlastDegUnknownUnavailable    = "blast_unknown_unavailable"
-	BlastDegUnknownUnattrib       = "blast_unknown_unattributed"
-	BlastDegImpactIncomplete      = "blast_impact_incomplete"
-	BlastDegTestsIncomplete       = "blast_affected_tests_incomplete"
-	BlastDegNoPostImageLines      = "blast_no_post_image_lines"
-	BlastDegOutsideEverySymbol    = "blast_outside_every_symbol"
-	BlastDegIncompleteUnexplained = "blast_incomplete_unexplained"
+	BlastDegFileNotIndexed          = "blast_file_not_indexed"
+	BlastDegFileRenamed             = "blast_file_renamed"
+	BlastDegFileDeleted             = "blast_file_deleted"
+	BlastDegBasisMismatch           = "blast_basis_mismatch"
+	BlastDegContentUnavailable      = "blast_content_unavailable"
+	BlastDegBeyondEndOfFile         = "blast_beyond_end_of_file"
+	BlastDegPartialCoverage         = "blast_partial_coverage"
+	BlastDegUnknownUnavailable      = "blast_unknown_unavailable"
+	BlastDegUnknownUnattrib         = "blast_unknown_unattributed"
+	BlastDegImpactIncomplete        = "blast_impact_incomplete"
+	BlastDegTestsIncomplete         = "blast_affected_tests_incomplete"
+	BlastDegNoPostImageLines        = "blast_no_post_image_lines"
+	BlastDegOutsideEverySymbol      = "blast_outside_every_symbol"
+	BlastDegIncompleteUnexplained   = "blast_incomplete_unexplained"
+	BlastDegArchitectureUnavailable = "blast_architecture_unavailable"
+	ArchCheckUnavailable            = "arch_check_unavailable"
 
 	BlastNoticeImpactIncomplete   = "blast_impact_incomplete"
 	BlastNoticeTestsIncomplete    = "blast_affected_tests_incomplete"
@@ -51,6 +51,9 @@ type BlastPolicy struct {
 	// full test suite fallback run. It must equal headSHA for fallback
 	// resolution to apply.
 	FullSuiteVerifiedSHA string
+	// RequireArchitecture fails closed with BlastDegArchitectureUnavailable
+	// when live DevMap architecture data could not be loaded (m == nil).
+	RequireArchitecture bool
 }
 
 // CompletenessTier returns the canonical fixed-vocabulary tier name for p.
@@ -183,6 +186,12 @@ func QualifyBlastWithPolicyAndMap(blast *devmap.Blast, blastErr error, headSHA s
 	q.UnattributedCount = len(blast.Unattributed)
 
 	q.AffectedSubsystems, q.AffectedLayers = summarizeBlastSubsystems(blast, m)
+	if m == nil && policy.RequireArchitecture {
+		q.Degraded = append(q.Degraded, DegradedItem{
+			Code:    BlastDegArchitectureUnavailable,
+			Message: FixedDegradedMessage(BlastDegArchitectureUnavailable),
+		})
+	}
 
 	seenTests := make(map[string]struct{}, len(blast.Tests))
 	for _, t := range blast.Tests {
@@ -350,6 +359,9 @@ func QualifyBlastWithPolicyAndMap(blast *devmap.Blast, blastErr error, headSHA s
 }
 
 func summarizeBlastSubsystems(blast *devmap.Blast, m *repomap.Map) ([]SubsystemBlast, []string) {
+	if m == nil {
+		return nil, nil
+	}
 	bySub := map[string]*SubsystemBlast{}
 	layers := map[string]struct{}{}
 
@@ -360,16 +372,10 @@ func summarizeBlastSubsystems(blast *devmap.Blast, m *repomap.Map) ([]SubsystemB
 		if policy.SecretPathSpelling(p) {
 			return policy.WithheldSecretPath, "secret"
 		}
-		if m != nil {
-			if area, l, ok := m.SubsystemForPath(p); ok && area != "" {
-				return area, l
-			}
+		if area, l, ok := m.SubsystemForPath(p); ok && area != "" {
+			return area, l
 		}
-		dir := path.Dir(strings.TrimPrefix(strings.ReplaceAll(p, "\\", "/"), "./"))
-		if dir == "" || dir == "." {
-			dir = "."
-		}
-		return dir, repomap.InferLayer(dir)
+		return "", ""
 	}
 
 	entry := func(p string) *SubsystemBlast {
@@ -418,4 +424,77 @@ func summarizeBlastSubsystems(blast *devmap.Blast, m *repomap.Map) ([]SubsystemB
 	}
 	sort.Strings(layerList)
 	return subsystems, layerList
+}
+
+// QualifyArchCheck evaluates live `devmap arch-check --json` output into a
+// privacy-safe qualification summary, deterministic findings, and fail-closed
+// degraded items.
+func QualifyArchCheck(report *devmap.ArchCheckReport, err error, blocking bool) (ArchCheckQualification, []FindingItem, []DegradedItem) {
+	if err != nil || report == nil {
+		return ArchCheckQualification{
+				Available: false,
+				Error:     true,
+				ErrorCode: ArchCheckUnavailable,
+			}, nil, []DegradedItem{{
+				Code:    ArchCheckUnavailable,
+				Message: FixedDegradedMessage(ArchCheckUnavailable),
+			}}
+	}
+	if !report.Available {
+		return ArchCheckQualification{
+				Available: false,
+				Error:     false,
+				ErrorCode: ArchCheckUnavailable,
+			}, nil, []DegradedItem{{
+				Code:    ArchCheckUnavailable,
+				Message: FixedDegradedMessage(ArchCheckUnavailable),
+			}}
+	}
+
+	q := ArchCheckQualification{
+		Available:               true,
+		Passed:                  report.Passed,
+		BoundaryViolationsCount: len(report.BoundaryViolations),
+		SubsystemCyclesCount:    report.SubsystemCyclesTotal,
+		BudgetExceeded:          report.BudgetExceeded,
+	}
+
+	violations := append([]devmap.BoundaryViolation(nil), report.BoundaryViolations...)
+	sort.Slice(violations, func(i, j int) bool {
+		if violations[i].Edge.SourceFile != violations[j].Edge.SourceFile {
+			return violations[i].Edge.SourceFile < violations[j].Edge.SourceFile
+		}
+		if violations[i].Edge.SourceSubsystem != violations[j].Edge.SourceSubsystem {
+			return violations[i].Edge.SourceSubsystem < violations[j].Edge.SourceSubsystem
+		}
+		if violations[i].Edge.TargetSubsystem != violations[j].Edge.TargetSubsystem {
+			return violations[i].Edge.TargetSubsystem < violations[j].Edge.TargetSubsystem
+		}
+		if violations[i].RuleFrom != violations[j].RuleFrom {
+			return violations[i].RuleFrom < violations[j].RuleFrom
+		}
+		return violations[i].RuleTo < violations[j].RuleTo
+	})
+
+	var findings []FindingItem
+	for i, v := range violations {
+		findings = append(findings, FindingItem{
+			ID:       fmt.Sprintf("architecture_boundary_violation_%d", i+1),
+			GapType:  "architecture_boundary_violation",
+			Severity: "high",
+			Blocking: blocking,
+			Path:     redactSecretPath(v.Edge.SourceFile),
+			Message:  FixedGapMessage("architecture_boundary_violation"),
+		})
+	}
+	if report.BudgetExceeded {
+		findings = append(findings, FindingItem{
+			ID:       "architecture_cycle_budget_1",
+			GapType:  "architecture_cycle_budget",
+			Severity: "high",
+			Blocking: blocking,
+			Message:  FixedGapMessage("architecture_cycle_budget"),
+		})
+	}
+	return q, findings, nil
 }

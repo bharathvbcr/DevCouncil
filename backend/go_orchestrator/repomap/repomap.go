@@ -49,16 +49,19 @@
 package repomap
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 // node is the subset of a graph node this package reads.
@@ -248,28 +251,17 @@ type Map struct {
 	// computed and unavailable at once.
 	stampUnavailable map[string]string
 	// declaredSubsystems holds authoritative subsystem area prefixes from
-	// repo_map.json sorted longest-first for deterministic prefix resolution.
+	// live `devmap architecture --json`, sorted longest-first for deterministic
+	// prefix resolution.
 	declaredSubsystems []string
-	// layerOf maps each known area to its architectural layer.
+	// layerOf maps each known area to its authoritative architectural layer
+	// from DevMap. Unknown areas stay empty (never guessed via heuristics).
 	layerOf map[string]string
-	// manifestDegraded records any degradation noticed while overlaying
-	// repo_map.json subsystem metadata.
+	// areaFileCounts holds authoritative per-subsystem file counts reported by
+	// `devmap architecture --json` when loaded via FromArchitecture.
+	areaFileCounts map[string]int
+	// manifestDegraded records any degradation noticed while building the map.
 	manifestDegraded []string
-}
-
-type repoMapManifest struct {
-	Subsystems []repoMapSubsystem `json:"subsystems"`
-	Files      []repoMapFile      `json:"files"`
-}
-
-type repoMapSubsystem struct {
-	Area  string `json:"area"`
-	Layer string `json:"layer"`
-}
-
-type repoMapFile struct {
-	Path string `json:"path"`
-	Area string `json:"area"`
 }
 
 // vocabulary is what build observed of the producer's field values, kept so
@@ -376,9 +368,9 @@ func (m *Map) Stats() Stats { return m.stats }
 // take the memory of the process that was about to report it.
 const MaxGraphBytes int64 = 256 << 20
 
-// Load reads a code graph artifact and, when a sibling repo_map.json is present
-// in the same directory, overlays its authoritative subsystem hierarchy while
-// retaining uncapped edge adjacency from code_graph.json.
+// Load reads a code graph artifact. It does not probe or read repo_map.json;
+// authoritative subsystem hierarchy and layers come from live `devmap architecture --json`
+// via LoadFromClient / FromArchitecture.
 //
 // An empty graph is an error rather than an empty map. A Map with no files
 // answers "unknown area" to every question, which the policy layer records as a
@@ -387,26 +379,150 @@ const MaxGraphBytes int64 = 256 << 20
 // that knows it is blind and one that reports blindness on every decision.
 func Load(graphPath string) (*Map, error) { return loadBounded(graphPath, MaxGraphBytes) }
 
-// LoadWithManifest reads code_graph.json and overlays DevMap's authoritative
-// subsystem hierarchy from repoMapPath while computing uncapped adjacency from
-// code_graph.json edges.
-func LoadWithManifest(graphPath, repoMapPath string) (*Map, error) {
-	return loadBoundedWithManifest(graphPath, repoMapPath, MaxGraphBytes, true)
+// FromArchitecture builds a Map directly from a live `devmap architecture --json`
+// report. An unavailable or empty report fails closed with an error.
+func FromArchitecture(report *devmap.ArchitectureReport) (*Map, error) {
+	if report == nil || !report.Available() {
+		return nil, fmt.Errorf("repomap: devmap architecture is unavailable")
+	}
+	m := &Map{
+		areaOf:         map[string]string{},
+		areas:          map[string]bool{},
+		adjacent:       map[string]map[string]bool{},
+		layerOf:        map[string]string{},
+		areaFileCounts: map[string]int{},
+		prov: Provenance{
+			Stamped:        true,
+			SchemaDeclared: true,
+			SchemaVersion:  SupportedSchema,
+			GenerationID:   report.GenerationID,
+			AnalysisStatus: "ok",
+		},
+		vocab: vocabulary{rejectedValues: map[string]bool{}},
+	}
+	seenSub := map[string]bool{}
+	registerSub := func(id, layer string) {
+		norm := normalize(id)
+		if norm == "" || norm == "." {
+			return
+		}
+		if !seenSub[norm] {
+			seenSub[norm] = true
+			m.declaredSubsystems = append(m.declaredSubsystems, norm)
+			m.areas[norm] = true
+		}
+		if l := strings.TrimSpace(layer); l != "" {
+			m.layerOf[norm] = l
+		}
+	}
+
+	if report.SubsystemManifest != nil {
+		for _, entry := range report.SubsystemManifest.Subsystems {
+			registerSub(entry.SubsystemID, entry.Layer)
+		}
+	}
+	totalFiles := 0
+	for _, sub := range report.Subsystems {
+		norm := normalize(sub.SubsystemID)
+		registerSub(norm, sub.Layer)
+		if norm != "" && norm != "." {
+			m.areaFileCounts[norm] = sub.FileCount
+			totalFiles += sub.FileCount
+			for _, ep := range sub.EntryPoints {
+				if np := normalize(ep); np != "" {
+					m.areaOf[np] = norm
+				}
+			}
+		}
+	}
+	if len(m.declaredSubsystems) == 0 {
+		return nil, fmt.Errorf("repomap: devmap architecture returned no subsystems for generation %d", report.GenerationID)
+	}
+	sort.Slice(m.declaredSubsystems, func(i, j int) bool {
+		if len(m.declaredSubsystems[i]) != len(m.declaredSubsystems[j]) {
+			return len(m.declaredSubsystems[i]) > len(m.declaredSubsystems[j])
+		}
+		return m.declaredSubsystems[i] < m.declaredSubsystems[j]
+	})
+
+	for _, e := range report.Edges {
+		from := normalize(e.SourceSubsystem)
+		to := normalize(e.TargetSubsystem)
+		if from == "" || to == "" || from == to {
+			continue
+		}
+		m.areas[from] = true
+		m.areas[to] = true
+		m.link(from, to)
+		m.link(to, from)
+	}
+	if report.Truncated {
+		m.manifestDegraded = append(m.manifestDegraded,
+			fmt.Sprintf("devmap architecture output was truncated (%d of %d subsystems, %d of %d edges shown)",
+				report.Shown, report.Total, report.EdgesShown, report.EdgesTotal))
+	}
+
+	if totalFiles == 0 {
+		totalFiles = len(m.areaOf)
+	}
+	m.stats.Files = totalFiles
+	m.stats.Areas = len(m.areas)
+	m.stats.Edges = len(report.Edges)
+	for area, neighbours := range m.adjacent {
+		m.stats.Adjacencies += len(neighbours)
+		switch {
+		case len(neighbours) > m.stats.MaxDegree:
+		case len(neighbours) == m.stats.MaxDegree && m.stats.WidestArea != "" && area < m.stats.WidestArea:
+		default:
+			continue
+		}
+		m.stats.MaxDegree = len(neighbours)
+		m.stats.WidestArea = area
+	}
+	return m, nil
 }
 
-// LoadForRoot loads the repository's unified DevMap subsystem map if present.
+// LoadFromClient queries live `devmap architecture --json` from dm and builds a
+// Map without reading any JSON or SQLite files directly from disk.
+func LoadFromClient(ctx context.Context, dm *devmap.Client) (*Map, error) {
+	if dm == nil {
+		return nil, fmt.Errorf("repomap: devmap client is unavailable")
+	}
+	report, err := dm.Architecture(ctx, devmap.ArchitectureOptions{Budget: 100_000})
+	if err != nil {
+		return nil, fmt.Errorf("repomap: devmap architecture query failed: %w", err)
+	}
+	return FromArchitecture(report)
+}
+
+// LoadForRoot queries the repository's live DevMap server/CLI for its
+// authoritative subsystem hierarchy. Returns an error when DevMap is
+// unavailable or unbuilt so callers fail closed into degraded state.
 func LoadForRoot(root string) (*Map, error) {
-	return LoadIfPresent(CodeGraphPath(root))
+	if strings.TrimSpace(root) == "" {
+		return nil, fmt.Errorf("repomap: repository root is empty")
+	}
+	ov := proc.EnvOverride("MANVI_MAP_BINARY")
+	if ov.Path == "" {
+		ov = proc.EnvOverride("DEVMAP_BIN")
+	}
+	binary, err := proc.ResolveComponent("devmap", root, ov)
+	if err != nil {
+		if ov.Path == "" {
+			return nil, fmt.Errorf("repomap: devmap binary unavailable: %w", err)
+		}
+		binary = ov.Path
+	}
+	dm := devmap.NewWarm(binary, root)
+	defer dm.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return LoadFromClient(ctx, dm)
 }
 
 // loadBounded is Load with the bound as an argument, so a test can drive the
 // refusal without producing a quarter of a gigabyte to reach it.
 func loadBounded(graphPath string, max int64) (*Map, error) {
-	sibling := filepath.Join(filepath.Dir(graphPath), "repo_map.json")
-	return loadBoundedWithManifest(graphPath, sibling, max, false)
-}
-
-func loadBoundedWithManifest(graphPath, repoMapPath string, max int64, requireManifest bool) (*Map, error) {
 	file, err := os.Open(graphPath)
 	if err != nil {
 		return nil, fmt.Errorf("repomap: reading %s: %w", graphPath, err)
@@ -431,44 +547,7 @@ func loadBoundedWithManifest(graphPath, repoMapPath string, max int64, requireMa
 	if len(g.Nodes) == 0 {
 		return nil, fmt.Errorf("repomap: %s holds no nodes; the index has not been built", graphPath)
 	}
-
-	var manifest *repoMapManifest
-	var manifestNote string
-	if repoMapPath != "" {
-		m, mErr := readRepoMapManifest(repoMapPath, max)
-		if mErr != nil {
-			if requireManifest {
-				return nil, mErr
-			}
-			if !os.IsNotExist(mErr) {
-				manifestNote = fmt.Sprintf("sibling repo_map.json at %s could not be read (%v); using code_graph.json areas only", repoMapPath, mErr)
-			}
-		} else {
-			manifest = m
-		}
-	}
-	res := buildWithManifest(g, manifest)
-	if manifestNote != "" {
-		res.manifestDegraded = append(res.manifestDegraded, manifestNote)
-	}
-	return res, nil
-}
-
-func readRepoMapManifest(repoMapPath string, max int64) (*repoMapManifest, error) {
-	f, err := os.Open(repoMapPath)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	raw, err := readBounded(f, max)
-	if err != nil {
-		return nil, fmt.Errorf("repomap: reading %s: %w", repoMapPath, err)
-	}
-	var m repoMapManifest
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil, fmt.Errorf("repomap: %s is not a valid repo_map manifest: %w", repoMapPath, err)
-	}
-	return &m, nil
+	return build(g), nil
 }
 
 // readBounded reads a source whole, or refuses it for being larger than max.
@@ -532,10 +611,6 @@ func readBounded(source *os.File, max int64) ([]byte, error) {
 }
 
 func build(g graph) *Map {
-	return buildWithManifest(g, nil)
-}
-
-func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 	m := &Map{
 		areaOf:   map[string]string{},
 		adjacent: map[string]map[string]bool{},
@@ -594,64 +669,6 @@ func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 		m.prov.InventoryCappedFrom = &capped
 	}
 
-	// Prepare authoritative subsystem hierarchy from repo_map.json when present.
-	// Longest prefix wins, matching rust/devmap-query/src/manifest.rs.
-	var manifestFileArea map[string]string
-	if manifest != nil {
-		seenSub := make(map[string]bool, len(manifest.Subsystems))
-		for _, sub := range manifest.Subsystems {
-			a := normalize(sub.Area)
-			if a == "" || a == "." || seenSub[a] {
-				continue
-			}
-			seenSub[a] = true
-			m.declaredSubsystems = append(m.declaredSubsystems, a)
-			if layer := strings.TrimSpace(sub.Layer); layer != "" {
-				m.layerOf[a] = layer
-			} else {
-				m.layerOf[a] = InferLayer(a)
-			}
-		}
-		sort.Slice(m.declaredSubsystems, func(i, j int) bool {
-			if len(m.declaredSubsystems[i]) != len(m.declaredSubsystems[j]) {
-				return len(m.declaredSubsystems[i]) > len(m.declaredSubsystems[j])
-			}
-			return m.declaredSubsystems[i] < m.declaredSubsystems[j]
-		})
-		if len(manifest.Files) > 0 {
-			manifestFileArea = make(map[string]string, len(manifest.Files))
-			for _, f := range manifest.Files {
-				fp := normalize(f.Path)
-				fa := normalize(f.Area)
-				if fp != "" && fa != "" {
-					manifestFileArea[fp] = fa
-				}
-			}
-		}
-	}
-
-	resolveAuthoritativeArea := func(p, graphArea string) string {
-		if p != "" && len(m.declaredSubsystems) > 0 {
-			for _, sub := range m.declaredSubsystems {
-				if p == sub || strings.HasPrefix(p, sub+"/") {
-					return sub
-				}
-			}
-		}
-		if p != "" && manifestFileArea != nil {
-			if fa := manifestFileArea[p]; fa != "" {
-				return fa
-			}
-		}
-		if graphArea != "" {
-			return graphArea
-		}
-		if p != "" {
-			return path.Dir(p)
-		}
-		return ""
-	}
-
 	// nodeArea covers every node, not only files, because edges join symbols.
 	nodeArea := make(map[string]string, len(g.Nodes))
 	nodeIsTest := make(map[string]bool, len(g.Nodes))
@@ -661,9 +678,9 @@ func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 		if declaredGraphArea != "" {
 			m.vocab.declaredAreas++
 		}
-		area := resolveAuthoritativeArea(p, declaredGraphArea)
-		if area != "" && declaredGraphArea == "" && manifest != nil {
-			m.vocab.declaredAreas++
+		area := declaredGraphArea
+		if area == "" && p != "" {
+			area = path.Dir(p)
 		}
 		nodeArea[n.ID] = area
 		if p != "" {
@@ -678,13 +695,6 @@ func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 			}
 		}
 	}
-	if manifestFileArea != nil {
-		for fp := range manifestFileArea {
-			if m.areaOf[fp] == "" {
-				m.areaOf[fp] = resolveAuthoritativeArea(fp, "")
-			}
-		}
-	}
 
 	m.areas = make(map[string]bool, len(m.areaOf))
 	for _, area := range m.areaOf {
@@ -692,12 +702,6 @@ func buildWithManifest(g graph, manifest *repoMapManifest) *Map {
 			continue
 		}
 		m.areas[area] = true
-		if _, ok := m.layerOf[area]; !ok {
-			m.layerOf[area] = InferLayer(area)
-		}
-	}
-	for _, sub := range m.declaredSubsystems {
-		m.areas[sub] = true
 	}
 
 	for _, e := range g.Edges {
@@ -827,9 +831,20 @@ func (m *Map) AreNeighbors(a, b string) bool {
 // navigable: "this repository has thirty areas" is trivia, and "policy holds
 // nine files and llm holds forty" is a place to start.
 func (m *Map) Areas() []AreaSummary {
-	counts := make(map[string]int, len(m.adjacent))
-	for _, area := range m.areaOf {
-		counts[area]++
+	counts := make(map[string]int, len(m.adjacent)+len(m.areaFileCounts))
+	if len(m.areaFileCounts) > 0 {
+		for area, n := range m.areaFileCounts {
+			counts[area] = n
+		}
+	} else {
+		for _, area := range m.areaOf {
+			counts[area]++
+		}
+	}
+	for _, sub := range m.declaredSubsystems {
+		if _, ok := counts[sub]; !ok {
+			counts[sub] = 0
+		}
 	}
 	// An area with adjacency but no file of its own is still an area, and
 	// dropping it here would make this disagree with AreNeighbors about what
@@ -860,7 +875,8 @@ type AreaSummary struct {
 	Layer string `json:"layer,omitempty"`
 }
 
-// LayerForArea returns the architectural layer for a subsystem area.
+// LayerForArea returns the authoritative architectural layer for a subsystem
+// area from DevMap, or empty string when unavailable.
 func (m *Map) LayerForArea(area string) string {
 	norm := normalize(area)
 	if m != nil {
@@ -868,7 +884,7 @@ func (m *Map) LayerForArea(area string) string {
 			return layer
 		}
 	}
-	return InferLayer(norm)
+	return ""
 }
 
 // SubsystemForPath resolves both the subsystem area and architectural layer for p.
@@ -881,46 +897,6 @@ func (m *Map) SubsystemForPath(p string) (area, layer string, ok bool) {
 		return "", "", false
 	}
 	return area, m.LayerForArea(area), true
-}
-
-// InferLayer classifies a normalized subsystem area into a deterministic
-// architectural layer.
-func InferLayer(area string) string {
-	norm := strings.ToLower(normalize(area))
-	if norm == "" || norm == "." {
-		return "root"
-	}
-	parts := strings.Split(norm, "/")
-	has := func(candidates ...string) bool {
-		for _, part := range parts {
-			for _, c := range candidates {
-				if part == c {
-					return true
-				}
-			}
-		}
-		return false
-	}
-	switch {
-	case has("test", "tests", "testdata", "benchmarks", "fixtures"):
-		return "tests"
-	case has("docs", "specs", "examples"):
-		return "docs"
-	case has("cmd", "cli", "bin", "devmap-cli"):
-		return "cli"
-	case has("verify", "prgate", "prgateapp", "dc-verify", "dc-evidence", "stopgate"):
-		return "verification"
-	case has("policy", "gate", "grants", "flags", "gating", "gatescfg", "fnmatch", "gussetfn", "gusset-engine"):
-		return "policy"
-	case has("repomap", "devmap", "devmap-extract", "devmap-resolve", "devmap-analyze", "devmap-query", "devmap-serve"):
-		return "analysis"
-	case has("store", "dc-store", "devmap-store"):
-		return "storage"
-	case has("devcouncil", "go_orchestrator", "workflow", "scheduler", "mcp", "spec", "agents"):
-		return "orchestration"
-	default:
-		return "core"
-	}
 }
 
 // Neighbours lists an area's neighbours, sorted, for reporting.

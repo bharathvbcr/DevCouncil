@@ -75,7 +75,8 @@ pub use arch_check::{
 };
 pub use architecture::{
     build_architecture_report, merge_architecture_with_delta, ArchitectureEdge, ArchitectureLayer,
-    ArchitectureQuery, ArchitectureReport, ArchitectureSubsystem, DEFAULT_ARCHITECTURE_BUDGET,
+    ArchitectureQuery, ArchitectureReport, ArchitectureSubsystem, SubsystemManifest,
+    SubsystemManifestEntry, DEFAULT_ARCHITECTURE_BUDGET, SUBSYSTEM_MANIFEST_SCHEMA_VERSION,
 };
 pub use artifacts::{
     artifact_stamp_path, should_regenerate, write_atomic, write_atomic_streaming,

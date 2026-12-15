@@ -432,12 +432,11 @@ func openGate(root string) (*gate.Gate, error) {
 	if err != nil {
 		return nil, err
 	}
-	graphPath := repomap.CodeGraphPath(root)
-	m, err := repomap.LoadIfPresent(graphPath)
+	m, err := repomap.LoadForRoot(root)
 	if err != nil {
-		console.Errorf("devcouncil: repo map %s is unreadable (%v); the write gate's "+
+		console.Errorf("devcouncil: live devmap architecture is unavailable (%v); the write gate's "+
 			"subsystem-neighbour rung is unavailable and unplanned writes fall back to "+
-			"same-directory scope. Rebuild it with `dev map`.\n", graphPath, err)
+			"same-directory scope. Build or start `devmap`.\n", err)
 		m = nil
 	}
 	// Assigned through the nil check, as Manvi's buildGate does: a nil

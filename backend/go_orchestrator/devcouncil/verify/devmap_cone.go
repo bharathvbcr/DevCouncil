@@ -3,7 +3,6 @@ package verify
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -11,7 +10,6 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 )
 
 const (
@@ -47,28 +45,25 @@ func devMapEnvOverride() proc.Override {
 	return proc.EnvOverride(devMapBinaryEnvSecondary)
 }
 
-// HasDevMapIndex reports whether root already has a DevMap state artifact on
-// disk (code_graph.json, repo_map.json, or codeintel.db).
-func HasDevMapIndex(root string) bool {
+// HasDevMapIndex reports whether root has a live DevMap index reachable via
+// `devmap status --json` (no direct disk file probing).
+func HasDevMapIndex(ctx context.Context, root string) bool {
 	if root == "" {
 		return false
 	}
-	candidates := []string{
-		repomap.CodeGraphPath(root),
-		repomap.RepoMapPath(root),
-		filepath.Join(repomap.StateDir(root), "codeintel.db"),
+	dm := DevMapClient(root)
+	if dm == nil {
+		return false
 	}
-	for _, p := range candidates {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return true
-		}
-	}
-	return false
+	defer dm.Close()
+	status, err := dm.Status(ctx)
+	return err == nil && status != nil && status.GenerationID > 0
 }
 
 // CollectDevMapCone queries devmap.Client for symbol impact cones against the
 // task's planned files and maps DevMap completeness signals (walk_incomplete,
-// truncated, partial_parse) directly into DevMapConeEvidence.
+// truncated, partial_parse) and live architectural boundary checks directly
+// into DevMapConeEvidence.
 //
 // Missing or stale DevMap indexes fail closed by setting WalkIncomplete=true so
 // VerifyDevMapCone records explicit DegradedReasons at StrengthDerived instead
@@ -85,10 +80,7 @@ func CollectDevMapCone(
 		return nil
 	}
 	if dm == nil {
-		if HasDevMapIndex(root) {
-			return &DevMapConeEvidence{WalkIncomplete: true}
-		}
-		return nil
+		return &DevMapConeEvidence{WalkIncomplete: true}
 	}
 
 	ev := &DevMapConeEvidence{}
@@ -106,6 +98,11 @@ func CollectDevMapCone(
 			partialSet[p] = struct{}{}
 		}
 	}
+
+	// Query live architectural boundary violations and cycle budgets.
+	archCheck, archErr := dm.ArchCheck(ctx, devmap.ArchCheckOptions{})
+	ev.ArchCheck = archCheck
+	ev.ArchCheckErr = archErr
 
 	plannedSet := make(map[string]bool, len(plannedFiles))
 	plannedPaths := make([]string, 0, len(plannedFiles))
