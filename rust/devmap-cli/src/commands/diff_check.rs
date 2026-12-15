@@ -1,3 +1,5 @@
+use anyhow::bail;
+
 use crate::cli::Cli;
 use crate::commands::routes::repo_root_for;
 use crate::output::{emit_store_answer, open_for_read};
@@ -20,6 +22,9 @@ pub(crate) struct Args {
     /// Maximum per-file bytes scanned for API route shape checks.
     #[arg(long, default_value_t = 1 << 20)]
     pub(crate) max_file_bytes: u64,
+    /// Exit non-zero if any breaking finding is reported or the run is degraded/incomplete.
+    #[arg(long, default_value_t = false)]
+    pub(crate) strict: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -29,6 +34,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         min_confidence,
         max_files,
         max_file_bytes,
+        strict,
     } = args;
     let store = open_for_read(cli)?.require_plain()?;
     let root = repo_root_for(&store, &cli.root_hint())?;
@@ -45,6 +51,26 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     } else {
         emit_diff_check(&report);
     }
+
+    if *strict && (!report.findings.is_empty() || !report.complete || !report.degraded.is_empty()) {
+        let msg = format!(
+            "diff-check failed: {} breaking finding(s), {} degraded, complete={}",
+            report.findings.len(),
+            report.degraded.len(),
+            report.complete,
+        );
+        if cli.json {
+            // `emit_store_answer` already wrote the structured JSON report to
+            // stdout; write the gate failure synchronously to stderr and exit
+            // 1 directly so `main` does not append a second JSON object to
+            // stdout (and the async progress worker cannot be cut off by
+            // `process::exit`).
+            eprintln!("Error: {msg}");
+            std::process::exit(1);
+        }
+        bail!("{msg}");
+    }
+
     Ok(())
 }
 
