@@ -68,6 +68,11 @@ pub(crate) trait QueryView {
         generation_id: u32,
         min_confidence: f32,
     ) -> anyhow::Result<Option<Vec<StoredEdge>>>;
+
+    /// The persisted store behind the view: the store itself in plain mode,
+    /// the base store under a stacked overlay. Generation-keyed reads the
+    /// overlay does not carry (package manifests, stored architecture) go here.
+    fn persisted_store(&self) -> &Store;
 }
 
 impl QueryView for Store {
@@ -124,6 +129,10 @@ impl QueryView for Store {
         min_confidence: f32,
     ) -> anyhow::Result<Option<Vec<StoredEdge>>> {
         Ok(self.edges_for_generation(generation_id, min_confidence)?)
+    }
+
+    fn persisted_store(&self) -> &Store {
+        self
     }
 }
 
@@ -184,5 +193,9 @@ impl QueryView for StackedStore {
         Ok(self
             .base_store()
             .edges_for_generation(generation_id, min_confidence)?)
+    }
+
+    fn persisted_store(&self) -> &Store {
+        self.base_store()
     }
 }

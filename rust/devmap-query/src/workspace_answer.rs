@@ -32,8 +32,8 @@ use serde_json::{json, Map, Value};
 
 use crate::workspace::workspace_path;
 use crate::{
-    federate_clones_in, federate_clones_in_with_options, federate_dead_in, federate_impact_in,
-    link_candidates, parse_clone_granularity, parse_clone_kind, workspace_search, Cancel,
+    federate_clones_in_with_options, federate_dead_in, federate_impact_in, link_candidates,
+    parse_clone_granularity, parse_clone_kind, workspace_search, Cancel,
     FederateOptions, FederatedCloneOptions, Freshness, HonestyCategory, HonestyCaveat,
     HonestySummary, OpenedWorkspace, WorkspaceBound,
 };
