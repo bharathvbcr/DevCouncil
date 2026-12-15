@@ -641,7 +641,7 @@ fn dead_clusters_shares_liveness_guards_and_module_private_semantics() {
 
     // 3. A call-blind file's cycle is excluded from dead_clusters and unreachable_files.
     let (mut cb_ext, cb_res) = resolve(&[("blind.py", ABANDONED)]);
-    cb_ext[0].language = "hcl".to_string();
+    cb_ext[0].language = "cobol".to_string();
     let cb_scan = dead_clusters(&cb_ext, &cb_res);
     assert!(cb_scan.clusters.is_empty());
     assert!(cb_scan.unreachable_files.is_empty());
