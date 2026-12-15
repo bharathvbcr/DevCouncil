@@ -25,20 +25,21 @@ import (
 )
 
 type appConfig struct {
-	listenAddr         string
-	appID              string
-	privateKeyFile     string
-	githubAPIBase      string
-	relayURL           string
-	devcouncilBin      string
-	devmapBin          string
-	dcverifyBin        string
-	dcredactBin        string
-	buildIndex         bool
-	gateTimeout        time.Duration
-	workers            int
-	queueCapacity      int
-	rateLimitPerMinute int
+	listenAddr          string
+	appID               string
+	privateKeyFile      string
+	githubAPIBase       string
+	relayURL            string
+	devcouncilBin       string
+	devmapBin           string
+	dcverifyBin         string
+	dcredactBin         string
+	buildIndex          bool
+	enableInlineReviews bool
+	gateTimeout         time.Duration
+	workers             int
+	queueCapacity       int
+	rateLimitPerMinute  int
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
@@ -63,9 +64,10 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 	}
 
 	ghClient := &prgateapp.HTTPGitHubClient{
-		AppID:      cfg.appID,
-		PrivateKey: privKey,
-		APIBase:    cfg.githubAPIBase,
+		AppID:               cfg.appID,
+		PrivateKey:          privKey,
+		APIBase:             cfg.githubAPIBase,
+		EnableInlineReviews: cfg.enableInlineReviews,
 	}
 
 	var entChecker prgateapp.EntitlementChecker
@@ -124,6 +126,7 @@ func run(args []string) int {
 	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Path to pinned dcverify binary")
 	fs.StringVar(&cfg.dcredactBin, "dcredact-bin", os.Getenv("DCREDACT_BIN"), "Optional path to pinned dcredact binary")
 	fs.BoolVar(&cfg.buildIndex, "build-index", true, "Run devmap build before blast")
+	fs.BoolVar(&cfg.enableInlineReviews, "enable-inline-reviews", false, "Request pull_requests:write on installation tokens for inline PR review publishing")
 	fs.DurationVar(&cfg.gateTimeout, "timeout", 5*time.Minute, "Per-PR background verification timeout")
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")
 	fs.IntVar(&cfg.queueCapacity, "queue-capacity", prgateapp.DefaultQueueCapacity, "Bounded pending webhook queue capacity")

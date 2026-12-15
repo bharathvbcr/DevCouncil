@@ -35,6 +35,7 @@ type ServerConfig struct {
 	Runner             Runner
 	Notifier           RelayNotifier
 	Scrubber           *redact.Scrubber
+	PRReview           *PRReviewConfig
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
 	WorkerCount        int
@@ -440,7 +441,13 @@ func (s *Server) processJob(job prGateJob) {
 		dedupReq  CheckRunRequest
 	)
 
-	var runReport *prgate.Report
+	var (
+		runReport      *prgate.Report
+		reviewSlice    *InternalReviewSlice
+		reviewSliceErr error
+	)
+	reviewActive := s.shouldRunPRReview(job)
+
 	if s.cfg.Runner == nil {
 		prGateReq = buildDegradedCheckRun(job.headSHA, "DevCouncil PR Gate runner is not configured")
 		verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "DevCouncil Manvi verification runner is not configured")
@@ -451,19 +458,23 @@ func (s *Server) processJob(job prGateJob) {
 			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
 		}
 		runReq := RunRequest{
-			Owner:             job.owner,
-			Repo:              job.repoName,
-			CloneURL:          cloneURL,
-			InstallToken:      installToken,
-			BaseRef:           job.baseRef,
-			BaseSHA:           job.baseSHA,
-			HeadSHA:           job.headSHA,
-			PullNumber:        job.pullNumber,
-			EventType:         job.eventType,
-			Private:           !job.repository.IsPublic(),
-			Siblings:          siblings,
-			InspectedSiblings: inspectedCount,
-			DedupDegraded:     dedupDegraded,
+			Owner:              job.owner,
+			Repo:               job.repoName,
+			CloneURL:           cloneURL,
+			InstallToken:       installToken,
+			BaseRef:            job.baseRef,
+			BaseSHA:            job.baseSHA,
+			HeadSHA:            job.headSHA,
+			PullNumber:         job.pullNumber,
+			EventType:          job.eventType,
+			Private:            !job.repository.IsPublic(),
+			Siblings:           siblings,
+			InspectedSiblings:  inspectedCount,
+			DedupDegraded:      dedupDegraded,
+			IncludeReviewSlice: reviewActive,
+		}
+		if reviewActive {
+			runReq.ReviewSliceOptions = s.cfg.PRReview.SliceOptions
 		}
 
 		if suiteRunner, ok := s.cfg.Runner.(SuiteRunner); ok {
@@ -472,6 +483,9 @@ func (s *Server) processJob(job prGateJob) {
 				prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 				verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification failed to complete cleanly; failing closed")
 				dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
+				if reviewActive {
+					reviewSliceErr = runErr
+				}
 			} else {
 				if suite.PRGateErr != nil {
 					prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
@@ -482,6 +496,8 @@ func (s *Server) processJob(job prGateJob) {
 				}
 				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, suite.Verify)
 				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
+				reviewSlice = suite.ReviewSlice
+				reviewSliceErr = suite.ReviewSliceErr
 			}
 		} else {
 			report, runErr := s.cfg.Runner.Run(ctx, runReq)
@@ -493,6 +509,18 @@ func (s *Server) processJob(job prGateJob) {
 				runReport = &reportCopy
 				prGateReq = s.buildReportCheckRun(ctx, job.headSHA, report)
 				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, deriveVerifyReportFromPRGate(job.baseSHA, job.headSHA, report))
+			}
+			if reviewActive {
+				if sliceRunner, ok := s.cfg.Runner.(ReviewSliceRunner); ok {
+					sl, slErr := sliceRunner.RunReviewSlice(ctx, runReq, s.cfg.PRReview.SliceOptions)
+					if slErr != nil {
+						reviewSliceErr = slErr
+					} else {
+						reviewSlice = &sl
+					}
+				} else {
+					reviewSliceErr = fmt.Errorf("runner does not support ReviewSliceRunner")
+				}
 			}
 			// Fallback API-level dedup report when legacy Runner is injected.
 			fallbackDedup := DedupReport{
@@ -515,6 +543,10 @@ func (s *Server) processJob(job prGateJob) {
 		}
 	}
 
+	if reviewActive {
+		s.runAndPublishPRReview(ctx, installToken, job, reviewSlice, reviewSliceErr, runReport, &prGateReq)
+	}
+
 	// Structured auto-fix intent for failing pull_request Check Runs. Merge-group
 	// runs have no pull request branch to fix, so they never emit an intent.
 	var intent *AutoFixIntent
@@ -534,6 +566,90 @@ func (s *Server) processJob(job prGateJob) {
 		notifyCtx, notifyCancel := context.WithTimeout(ctx, 10*time.Second)
 		_ = s.cfg.Notifier.NotifyAutoFixIntent(notifyCtx, *intent)
 		notifyCancel()
+	}
+}
+
+func (s *Server) shouldRunPRReview(job prGateJob) bool {
+	return job.eventType == "pull_request" &&
+		job.pullNumber > 0 &&
+		s.cfg.PRReview != nil &&
+		s.cfg.PRReview.Enabled &&
+		s.cfg.PRReview.ConsentGranted(job.owner, job.repoName)
+}
+
+func (s *Server) runAndPublishPRReview(
+	ctx context.Context,
+	installToken string,
+	job prGateJob,
+	slice *InternalReviewSlice,
+	sliceErr error,
+	runReport *prgate.Report,
+	prGateReq *CheckRunRequest,
+) {
+	failClosed := func(reason string) {
+		prGateReq.Conclusion = "failure"
+		if prGateReq.Output.Title == "" || strings.Contains(prGateReq.Output.Title, "passed") {
+			prGateReq.Output.Title = "DevCouncil PR Gate: Manvi review failed closed"
+		}
+		note := "\n\n---\n**Manvi PR Review (fail-closed):** " + reason
+		if len(prGateReq.Output.Summary)+len(note) <= MaxCheckRunSummaryBytes {
+			prGateReq.Output.Summary += note
+		}
+	}
+
+	if s.cfg.PRReview == nil || s.cfg.PRReview.Reviewer == nil {
+		failClosed("Manvi PR reviewer is not configured.")
+		return
+	}
+	if sliceErr != nil || slice == nil || slice.Slice == nil {
+		failClosed("failed to build internal DevMap review slice on checkout.")
+		return
+	}
+
+	reviewReq, err := buildRedactedReviewRequest(ctx, slice, s.cfg.Scrubber, s.cfg.PRReview.BudgetEnvelope)
+	if err != nil {
+		failClosed("failed to redact review slice before egress.")
+		return
+	}
+
+	reviewRes, err := s.cfg.PRReview.Reviewer.ReviewPR(ctx, reviewReq)
+	if err != nil {
+		failClosed("Manvi work.review.pr execution failed.")
+		return
+	}
+
+	if err := verifySignedReviewRecord(reviewRes, job.headSHA, s.cfg.PRReview.TrustedSigners); err != nil {
+		failClosed("Manvi ReviewRecord Ed25519 signature verification failed.")
+		return
+	}
+
+	ghReview, err := buildInlinePullRequestReview(
+		ctx,
+		job.headSHA,
+		slice,
+		reviewRes,
+		runReport,
+		s.cfg.Scrubber,
+		s.cfg.PRReview.maxInlineComments(),
+	)
+	if err != nil {
+		failClosed("egress scrubbing failed before publishing inline PR review.")
+		return
+	}
+
+	if s.cfg.PRReview.PublishInlineReviews {
+		if _, err := s.cfg.GitHub.CreatePullRequestReview(ctx, installToken, job.owner, job.repoName, job.pullNumber, ghReview); err != nil {
+			s.deliveries.Remove(job.deliveryID)
+			failClosed("failed to publish inline GitHub pull request review.")
+			return
+		}
+	}
+
+	if hasOpenBlockerReviewFinding(reviewRes.ReviewRecord) {
+		prGateReq.Conclusion = "failure"
+		if strings.Contains(prGateReq.Output.Title, "passed") {
+			prGateReq.Output.Title = "DevCouncil PR Gate: blocked by verified Manvi review blocker"
+		}
 	}
 }
 

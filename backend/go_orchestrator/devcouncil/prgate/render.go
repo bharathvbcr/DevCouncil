@@ -65,6 +65,45 @@ func sanitizeCodeSpanInner(p string, tableCell bool) string {
 	return b.String()
 }
 
+// sanitizeInlineText turns an untrusted identifier or bounded evidence string
+// into a single-line string safe to wrap inside a Markdown code span or table
+// cell without allowing Markdown, HTML, @mention, or workflow-command injection.
+func sanitizeInlineText(s string, tableCell bool) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c < 0x20 || c == 0x7f:
+			fmt.Fprintf(&b, "\\x%02x", c)
+		case c == '`':
+			b.WriteString("\\x60")
+		case c == '<':
+			b.WriteString("\\x3c")
+		case c == '>':
+			b.WriteString("\\x3e")
+		case c == '|' && tableCell:
+			b.WriteString("\\|")
+		case c == ':' && i+1 < len(s) && s[i+1] == ':':
+			b.WriteString("\\x3a\\x3a")
+			i++
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// EscapeMarkdownIdentifier renders an untrusted symbol or evidence token inside
+// a single Markdown code span.
+func EscapeMarkdownIdentifier(s string, tableCell bool) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "-"
+	}
+	return "`" + sanitizeInlineText(s, tableCell) + "`"
+}
+
 // EscapeMarkdownPath renders an untrusted repository path inside a Markdown
 // code span (escaping backticks and control chars; pipes are escaped with `\|`
 // for table safety).
@@ -172,6 +211,20 @@ func RenderMarkdown(r Report) string {
 		}
 	}
 
+	if len(r.Blast.AffectedTests) > 0 {
+		b.WriteString("\n#### Affected Test Files\n\n")
+		limit := len(r.Blast.AffectedTests)
+		if limit > MaxMarkdownRows {
+			limit = MaxMarkdownRows
+		}
+		for i := 0; i < limit; i++ {
+			fmt.Fprintf(&b, "- %s\n", EscapeMarkdownPath(redactSecretPath(r.Blast.AffectedTests[i])))
+		}
+		if len(r.Blast.AffectedTests) > limit {
+			fmt.Fprintf(&b, "- _... and %d more test file(s) omitted._\n", len(r.Blast.AffectedTests)-limit)
+		}
+	}
+
 	if len(r.Findings) > 0 {
 		b.WriteString("\n#### Findings\n\n")
 		b.WriteString("| Severity | Blocking | Gate | Location | Summary |\n| --- | --- | --- | --- | --- |\n")
@@ -186,8 +239,9 @@ func RenderMarkdown(r Report) string {
 			if f.Blocking {
 				blocking = "yes"
 			}
+			summaryCell := renderFindingSummaryCell(f)
 			fmt.Fprintf(&b, "| `%s` | %s | `%s` | %s | %s |\n",
-				safeWord(f.Severity), blocking, safeWord(f.GapType), loc, FixedGapMessage(f.GapType))
+				safeWord(f.Severity), blocking, safeWord(f.GapType), loc, summaryCell)
 		}
 		if len(r.Findings) > limit {
 			fmt.Fprintf(&b, "\n_... and %d more finding(s) omitted._\n", len(r.Findings)-limit)
@@ -248,6 +302,38 @@ func RenderMarkdown(r Report) string {
 	}
 
 	return enforceCommentCap(b.String())
+}
+
+func renderFindingSummaryCell(f FindingItem) string {
+	var parts []string
+	parts = append(parts, FixedGapMessage(f.GapType))
+	if f.Symbol != "" {
+		parts = append(parts, "Symbol: "+EscapeMarkdownIdentifier(f.Symbol, true))
+	}
+	if len(f.Callers) > 0 {
+		callerSpans := make([]string, 0, len(f.Callers))
+		for _, c := range f.Callers {
+			callerSpans = append(callerSpans, escapeMarkdownCaller(c))
+		}
+		parts = append(parts, "Callers: "+strings.Join(callerSpans, ", "))
+	}
+	if f.EvidenceSummary != "" {
+		parts = append(parts, "Evidence: "+EscapeMarkdownIdentifier(f.EvidenceSummary, true))
+	}
+	return strings.Join(parts, " ")
+}
+
+func escapeMarkdownCaller(c string) string {
+	c = strings.TrimSpace(c)
+	if c == "" {
+		return "-"
+	}
+	if idx := strings.LastIndexByte(c, ':'); idx > 0 && idx < len(c)-1 {
+		if ln, err := strconv.Atoi(c[idx+1:]); err == nil && ln > 0 {
+			return EscapeMarkdownLocation(redactSecretPath(c[:idx]), ln, true)
+		}
+	}
+	return EscapeMarkdownPath(redactSecretPath(c))
 }
 
 func outcomeHeadline(outcome string) string {

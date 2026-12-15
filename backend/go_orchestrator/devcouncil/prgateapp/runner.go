@@ -38,28 +38,32 @@ const (
 
 // RunRequest carries the validated PR or merge_group parameters handed to a gate Runner.
 type RunRequest struct {
-	Owner             string
-	Repo              string
-	CloneURL          string
-	InstallToken      string
-	BaseRef           string
-	BaseSHA           string
-	HeadSHA           string
-	PullNumber        int
-	EventType         string
-	Private           bool
-	Siblings          []SiblingPR
-	InspectedSiblings int
-	DedupDegraded     []string
+	Owner              string
+	Repo               string
+	CloneURL           string
+	InstallToken       string
+	BaseRef            string
+	BaseSHA            string
+	HeadSHA            string
+	PullNumber         int
+	EventType          string
+	Private            bool
+	Siblings           []SiblingPR
+	InspectedSiblings  int
+	DedupDegraded      []string
+	IncludeReviewSlice bool
+	ReviewSliceOptions devmap.SlicePROptions
 }
 
-// SuiteResult aggregates all three hosted PR Gate verification stages executed
+// SuiteResult aggregates all hosted PR Gate verification stages executed
 // against a single ephemeral checkout.
 type SuiteResult struct {
-	PRGate    prgate.Report
-	PRGateErr error
-	Verify    VerifyReport
-	Dedup     DedupReport
+	PRGate         prgate.Report
+	PRGateErr      error
+	Verify         VerifyReport
+	Dedup          DedupReport
+	ReviewSlice    *InternalReviewSlice `json:"-"`
+	ReviewSliceErr error                `json:"-"`
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
@@ -407,10 +411,10 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		checkout.dedupDegraded,
 	)
 
-	// Stage 2: Deterministic Manvi verification (`dcverify` + range/policy gates).
-	verifyReport := runManviVerifyStage(runCtx, checkout.repoDir, req.BaseSHA, req.HeadSHA, r.DCVerifyBin)
-
-	// Stage 3: Existing `devcouncil pr-gate` static analysis + DevMap blast.
+	// Stage 2: Single `devcouncil pr-gate` static analysis + DevMap blast +
+	// deterministic verification (`dcverify` + range/policy gates). VerifyReport
+	// is derived from this single run so `verify.RunRange` / `dcverify` is not
+	// executed twice per PR.
 	jsonOut := filepath.Join(checkout.workDir, "pr-gate.json")
 	args := []string{
 		"pr-gate",
@@ -444,13 +448,21 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 	runErr, timedOut := proc.RunBounded(runCtx, cmd.Run)
 
 	result := SuiteResult{
-		Verify: verifyReport,
-		Dedup:  dedupReport,
+		Verify: VerifyReport{
+			BaseSHA:      req.BaseSHA,
+			HeadSHA:      req.HeadSHA,
+			Verdict:      VerifyVerdictDegraded,
+			Passed:       false,
+			ChangedFiles: []string{},
+			Degraded:     []string{"pr_gate_failed"},
+		},
+		Dedup: dedupReport,
 	}
 	// A run cut off at its deadline is not a verdict, whatever it left in
 	// --json-out: the report may be one the killed process was still writing.
 	if timedOut {
 		result.PRGateErr = fmt.Errorf("devcouncil pr-gate did not finish within %s", timeout)
+		result.Verify.Degraded = []string{"pr_gate_timeout"}
 		return result, nil
 	}
 
@@ -471,6 +483,18 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		return result, nil
 	}
 	result.PRGate = report
+	result.Verify = deriveVerifyReportFromPRGate(req.BaseSHA, req.HeadSHA, report)
+
+	// Optional Stage 3: Metered internal review slice on the existing ephemeral
+	// checkout (never serialized into public reports).
+	if req.IncludeReviewSlice {
+		slice, sliceErr := r.runReviewSliceOnCheckout(runCtx, checkout, req, req.ReviewSliceOptions, timeout)
+		if sliceErr != nil {
+			result.ReviewSliceErr = sliceErr
+		} else {
+			result.ReviewSlice = &slice
+		}
+	}
 	return result, nil
 }
 
@@ -496,6 +520,13 @@ func (r *CLIRunner) RunReviewSlice(ctx context.Context, req RunRequest, opts dev
 	}
 	defer checkout.cleanup()
 
+	return r.runReviewSliceOnCheckout(runCtx, checkout, req, opts, timeout)
+}
+
+func (r *CLIRunner) runReviewSliceOnCheckout(ctx context.Context, checkout *ephemeralCheckout, req RunRequest, opts devmap.SlicePROptions, timeout time.Duration) (InternalReviewSlice, error) {
+	if strings.TrimSpace(r.DevMapBin) == "" {
+		return InternalReviewSlice{}, errors.New("devmap binary path is not configured")
+	}
 	if err := ensurePathOutside(checkout.repoDir, r.DevMapBin); err != nil {
 		return InternalReviewSlice{}, err
 	}
@@ -506,12 +537,17 @@ func (r *CLIRunner) RunReviewSlice(ctx context.Context, req RunRequest, opts dev
 
 	needBuild := r.BuildIndex
 	if !needBuild {
-		if st, err := client.Status(runCtx); err != nil || !st.QueryReady {
+		if st, err := client.Status(ctx); err != nil || !st.QueryReady {
 			needBuild = true
+		}
+	} else {
+		// If pr-gate already built a fresh index in this checkout, reuse it.
+		if st, err := client.Status(ctx); err == nil && st.QueryReady {
+			needBuild = false
 		}
 	}
 	if needBuild {
-		if _, err := client.Build(runCtx, timeout); err != nil {
+		if _, err := client.Build(ctx, timeout); err != nil {
 			return InternalReviewSlice{}, fmt.Errorf("build devmap index for review slice: %w", err)
 		}
 	}
@@ -521,7 +557,7 @@ func (r *CLIRunner) RunReviewSlice(ctx context.Context, req RunRequest, opts dev
 	}
 	opts.ExpectedHeadSHA = req.HeadSHA
 
-	slice, err := client.SlicePR(runCtx, opts)
+	slice, err := client.SlicePR(ctx, opts)
 	if err != nil {
 		return InternalReviewSlice{}, err
 	}

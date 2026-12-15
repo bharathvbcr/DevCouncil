@@ -35,13 +35,33 @@ type fakeGitHub struct {
 	tokenCalls    int
 	createCalls   []CheckRunRequest
 	updateCalls   []CheckRunRequest
+	reviewCalls   []PullRequestReviewRequest
 	tokenToReturn string
 	tokenErr      error
 	checkErr      error
+	reviewErr     error
 	openPRs       []OpenPullRequest
 	openPRsErr    error
 	prFiles       map[int][]PullRequestFile
 	prFilesErr    error
+}
+
+func (f *fakeGitHub) CreatePullRequestReview(_ context.Context, _, _, _ string, _ int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.reviewErr != nil {
+		return nil, f.reviewErr
+	}
+	f.reviewCalls = append(f.reviewCalls, req)
+	return &PullRequestReviewResponse{ID: int64(500 + len(f.reviewCalls)), State: "COMMENTED"}, nil
+}
+
+func (f *fakeGitHub) postedReviews() []PullRequestReviewRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]PullRequestReviewRequest, len(f.reviewCalls))
+	copy(out, f.reviewCalls)
+	return out
 }
 
 func (f *fakeGitHub) ListOpenPullRequests(_ context.Context, _, _, _, _ string, limit int) ([]OpenPullRequest, error) {

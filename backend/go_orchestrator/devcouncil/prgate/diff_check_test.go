@@ -80,7 +80,8 @@ func TestEvaluateDiffCheckEnforceAdvisoryDegradedAndPrivacy(t *testing.T) {
 		t.Fatalf("expected 3 blocking findings, got %d", enforced.Summary.BlockingFindings)
 	}
 
-	// Verify privacy-safe output across Markdown, SARIF, and annotations.
+	// Verify Markdown preserves redacted DevMap evidence while SARIF and
+	// annotations remain fixed-vocabulary.
 	md := RenderMarkdown(enforced)
 	sarifBytes, err := RenderSARIF(enforced)
 	if err != nil {
@@ -88,9 +89,12 @@ func TestEvaluateDiffCheckEnforceAdvisoryDegradedAndPrivacy(t *testing.T) {
 	}
 	sarif := string(sarifBytes)
 	anns := strings.Join(RenderAnnotations(enforced), "\n")
-	for _, secret := range []string{"SUPER_SECRET_INTERNAL_FN", "PRIVATE_SIGNATURE_TOKEN", "secret_field_name", "/v1/secret-route"} {
-		if strings.Contains(md, secret) || strings.Contains(sarif, secret) || strings.Contains(anns, secret) {
-			t.Fatalf("privacy leak: %q appeared in rendered outputs", secret)
+	for _, token := range []string{"SUPER_SECRET_INTERNAL_FN", "PRIVATE_SIGNATURE_TOKEN", "secret_field_name", "/v1/secret-route"} {
+		if !strings.Contains(md, token) {
+			t.Fatalf("expected DevMap evidence %q in Markdown:\n%s", token, md)
+		}
+		if strings.Contains(sarif, token) || strings.Contains(anns, token) {
+			t.Fatalf("SARIF/annotations must remain fixed-vocabulary without %q", token)
 		}
 	}
 	for _, wantType := range []string{"breaking_symbol_removed", "breaking_signature_changed", "api_shape_mismatch"} {

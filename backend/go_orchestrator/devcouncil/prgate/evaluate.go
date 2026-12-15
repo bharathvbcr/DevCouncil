@@ -1,12 +1,14 @@
 package prgate
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
@@ -209,9 +211,11 @@ func Evaluate(in EvalInput) Report {
 			Message:    FixedGapMessage(g.GapType),
 		}
 		// Only carry dcverify's already-redacted evidence on security_risk
-		// findings for JSON consumers, bounded and withheld on secret paths.
+		// findings for JSON/Markdown consumers, bounded and withheld on secret paths.
 		if g.GapType == "security_risk" && !policy.SecretPathSpelling(path) && len(g.Evidence) > 0 {
-			item.EvidenceRedacted = boundUTF8(g.Evidence[0], MaxEvidenceBytes)
+			redactedEv := redactAndBoundText(g.Evidence[0], MaxEvidenceBytes)
+			item.EvidenceRedacted = redactedEv
+			item.EvidenceSummary = redactedEv
 		}
 		findings = append(findings, item)
 		if g.Blocking {
@@ -311,12 +315,11 @@ func Evaluate(in EvalInput) Report {
 				Line:       bf.Line,
 				Message:    FixedGapMessage(gapType),
 			}
-			findings = append(findings, item)
-			if bf.Blocking {
-				blockingCount++
-			} else {
-				advisoryCount++
+			if !policy.SecretPathSpelling(bf.FilePath) {
+				item.Symbol = redactAndBoundText(bf.SymbolName, MaxSymbolBytes)
+				item.EvidenceSummary = formatBreakingEvidenceSummary(bf)
 			}
+			findings = append(findings, item)
 		}
 		for _, bd := range b.Degraded {
 			code := safeWord(bd.Code)
@@ -348,14 +351,7 @@ func Evaluate(in EvalInput) Report {
 	if in.DiffCheck != nil || in.DiffCheckErr != nil {
 		dcQ, dcFindings, dcDegraded := QualifyDiffCheck(in.DiffCheck, in.DiffCheckErr, in.HeadSHA, mode)
 		diffCheckQ = &dcQ
-		for _, item := range dcFindings {
-			findings = append(findings, item)
-			if item.Blocking {
-				blockingCount++
-			} else {
-				advisoryCount++
-			}
-		}
+		findings = append(findings, dcFindings...)
 		degraded = append(degraded, dcDegraded...)
 	}
 
@@ -406,9 +402,13 @@ func Evaluate(in EvalInput) Report {
 			})
 			continue
 		}
+		callersByTarget := make(map[string][]string, len(p.Report.BrokenCallers.Items))
 		callerTargets := make(map[string]bool, len(p.Report.BrokenCallers.Items))
 		for _, caller := range p.Report.BrokenCallers.Items {
 			callerTargets[caller.TargetSymbol] = true
+			if caller.CallerFile != "" {
+				callersByTarget[caller.TargetSymbol] = append(callersByTarget[caller.TargetSymbol], redactSecretPath(caller.CallerFile))
+			}
 		}
 		hasUnlistedCallers := len(p.Report.BrokenCallers.Items) == 0 && p.Report.BrokenCallers.Total > 0
 		for _, sym := range p.Report.Symbols {
@@ -433,12 +433,29 @@ func Evaluate(in EvalInput) Report {
 				Path:     redactedPath,
 				Message:  FixedGapMessage(gapType),
 			}
-			findings = append(findings, item)
-			if item.Blocking {
-				blockingCount++
-			} else {
-				advisoryCount++
+			if !policy.SecretPathSpelling(path) {
+				symName := strings.TrimSpace(sym.QualifiedName)
+				if symName == "" {
+					symName = strings.TrimSpace(sym.SymbolName)
+				}
+				item.Symbol = redactAndBoundText(symName, MaxSymbolBytes)
+				item.Callers = normalizeCallers(callersByTarget[sym.QualifiedName])
+				var evParts []string
+				if sym.Was != "" && sym.Now != "" {
+					evParts = append(evParts, fmt.Sprintf("was=%s; now=%s", sym.Was, sym.Now))
+				} else if sym.Change != "" {
+					evParts = append(evParts, "change="+sym.Change)
+				}
+				if len(item.Callers) > 0 {
+					evParts = append(evParts, fmt.Sprintf("broken_callers=%d", len(item.Callers)))
+				} else if hasUnlistedCallers {
+					evParts = append(evParts, fmt.Sprintf("broken_callers=%d", p.Report.BrokenCallers.Total))
+				}
+				if len(evParts) > 0 {
+					item.EvidenceSummary = redactAndBoundText(strings.Join(evParts, "; "), MaxEvidenceBytes)
+				}
 			}
+			findings = append(findings, item)
 		}
 	}
 	if in.PreviewSkippedCount > 0 && !previewSkippedRecorded {
@@ -461,18 +478,18 @@ func Evaluate(in EvalInput) Report {
 				Message: FixedDegradedMessage("shape_check_incomplete"),
 			})
 		}
-		seenMismatch := make(map[string]struct{})
+		seenMismatch := make(map[string]devmap.ShapeCheckItem)
 		var mismatchKeys []string
 		collectMismatch := func(c devmap.ShapeCheckItem) {
 			if !c.Mismatch && len(c.MissingInHandler) == 0 {
 				return
 			}
-			key := c.RouteID
+			key := strings.TrimSpace(c.RouteID)
 			if key == "" {
-				key = c.Verb + " " + c.Route
+				key = strings.TrimSpace(c.Verb + " " + c.Route)
 			}
 			if _, dup := seenMismatch[key]; !dup {
-				seenMismatch[key] = struct{}{}
+				seenMismatch[key] = c
 				mismatchKeys = append(mismatchKeys, key)
 			}
 		}
@@ -483,20 +500,42 @@ func Evaluate(in EvalInput) Report {
 			collectMismatch(c)
 		}
 		sort.Strings(mismatchKeys)
-		for i := range mismatchKeys {
+		for i, key := range mismatchKeys {
+			c := seenMismatch[key]
+			var evParts []string
+			if len(c.MissingInHandler) > 0 {
+				missing := append([]string(nil), c.MissingInHandler...)
+				sort.Strings(missing)
+				evParts = append(evParts, "missing_in_handler="+strings.Join(missing, ","))
+			}
+			if c.ConsumerCount > 0 {
+				evParts = append(evParts, fmt.Sprintf("consumers=%d", c.ConsumerCount))
+			}
 			item := FindingItem{
-				ID:       fmt.Sprintf("api_shape_mismatch_%d", i+1),
-				GapType:  "api_shape_mismatch",
-				Severity: "high",
-				Blocking: blockingBreaking,
-				Message:  FixedGapMessage("api_shape_mismatch"),
+				ID:              fmt.Sprintf("api_shape_mismatch_%d", i+1),
+				GapType:         "api_shape_mismatch",
+				Severity:        "high",
+				Blocking:        blockingBreaking,
+				Symbol:          redactAndBoundText(key, MaxSymbolBytes),
+				Message:         FixedGapMessage("api_shape_mismatch"),
+				EvidenceSummary: redactAndBoundText(strings.Join(evParts, "; "), MaxEvidenceBytes),
 			}
 			findings = append(findings, item)
-			if item.Blocking {
-				blockingCount++
-			} else {
-				advisoryCount++
+		}
+	}
+
+	findings = deduplicateBreakingFindings(findings)
+	blockingCount = 0
+	advisoryCount = 0
+	hardSafetyCount = 0
+	for _, f := range findings {
+		if f.Blocking {
+			blockingCount++
+			if f.HardSafety {
+				hardSafetyCount++
 			}
+		} else {
+			advisoryCount++
 		}
 	}
 
@@ -861,6 +900,241 @@ func boundUTF8(s string, maxBytes int) string {
 		cut--
 	}
 	return s[:cut] + "…"
+}
+
+func redactAndBoundText(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	clean := strings.Join(strings.Fields(b.String()), " ")
+	scrubbed, err := (&redact.Scrubber{}).Scrub(context.Background(), clean)
+	if err != nil {
+		return ""
+	}
+	return boundUTF8(scrubbed, maxBytes)
+}
+
+func normalizeCallers(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, c := range in {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		out = append(out, c)
+	}
+	sort.Strings(out)
+	if len(out) > MaxFindingCallers {
+		out = out[:MaxFindingCallers]
+	}
+	return out
+}
+
+func formatBreakingEvidenceSummary(bf devmap.BreakingFinding) string {
+	var parts []string
+	if bf.DirectBrokenCallers > 0 {
+		parts = append(parts, fmt.Sprintf("direct_broken_callers=%d", bf.DirectBrokenCallers))
+	}
+	if bf.TransitiveBrokenCallers > 0 {
+		parts = append(parts, fmt.Sprintf("transitive_broken_callers=%d", bf.TransitiveBrokenCallers))
+	}
+	if bf.UpdatedCallers > 0 {
+		parts = append(parts, fmt.Sprintf("updated_callers=%d", bf.UpdatedCallers))
+	}
+	if summary := strings.TrimSpace(bf.Summary); summary != "" {
+		parts = append(parts, summary)
+	}
+	return redactAndBoundText(strings.Join(parts, "; "), MaxEvidenceBytes)
+}
+
+func isBreakingGapType(gapType string) bool {
+	switch gapType {
+	case "breaking_symbol_removed",
+		"breaking_signature_change",
+		"breaking_signature_changed",
+		"breaking_transitive_caller",
+		"breaking_route_mismatch",
+		"api_shape_mismatch":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeBreakingGapType(gapType string) string {
+	switch gapType {
+	case "breaking_signature_changed":
+		return "breaking_signature_change"
+	case "api_shape_mismatch":
+		return "breaking_route_mismatch"
+	default:
+		return gapType
+	}
+}
+
+func normalizeDedupSymbol(path, symbol string) string {
+	s := strings.TrimSpace(symbol)
+	if s == "" {
+		return ""
+	}
+	if path != "" {
+		if after, ok := strings.CutPrefix(s, path+"::"); ok && after != "" {
+			s = after
+		}
+	}
+	return s
+}
+
+func severityRank(sev string) int {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "critical", "blocking":
+		return 4
+	case "high":
+		return 3
+	case "medium":
+		return 2
+	case "low":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func mergeFindingItem(dst *FindingItem, src FindingItem) {
+	if dst.Path == "" && src.Path != "" {
+		dst.Path = src.Path
+	}
+	if dst.Line == 0 && src.Line > 0 {
+		dst.Line = src.Line
+	}
+	if len(src.Symbol) > len(dst.Symbol) {
+		dst.Symbol = src.Symbol
+	}
+	if src.Blocking {
+		dst.Blocking = true
+	}
+	if src.HardSafety {
+		dst.HardSafety = true
+	}
+	if severityRank(src.Severity) > severityRank(dst.Severity) {
+		dst.Severity = src.Severity
+	}
+	if len(src.Callers) > 0 {
+		combined := make([]string, 0, len(dst.Callers)+len(src.Callers))
+		combined = append(combined, dst.Callers...)
+		combined = append(combined, src.Callers...)
+		dst.Callers = normalizeCallers(combined)
+	}
+	if len(src.EvidenceSummary) > len(dst.EvidenceSummary) {
+		dst.EvidenceSummary = src.EvidenceSummary
+	}
+}
+
+type breakingDedupKey struct {
+	gapType string
+	path    string
+	line    int
+	symbol  string
+}
+
+// deduplicateBreakingFindings deterministically collapses overlapping
+// breaking-change findings across BreakingCheck, DiffCheck, Preview, and
+// ShapeCheck using (normalized gap_type, path, line, normalized symbol).
+// Line-0 findings from engines without line numbers (Preview, ShapeCheck) also
+// merge into an existing finding with the same (normalized gap_type, path,
+// normalized symbol) or route mismatch symbol.
+func deduplicateBreakingFindings(in []FindingItem) []FindingItem {
+	if len(in) <= 1 {
+		return in
+	}
+	out := make([]FindingItem, 0, len(in))
+	exactIdx := make(map[breakingDedupKey]int, len(in))
+	noLineIdx := make(map[breakingDedupKey]int, len(in))
+	routeIdx := make(map[string]int)
+
+	for _, f := range in {
+		if !isBreakingGapType(f.GapType) {
+			out = append(out, f)
+			continue
+		}
+		normType := normalizeBreakingGapType(f.GapType)
+		normSym := normalizeDedupSymbol(f.Path, f.Symbol)
+		exactKey := breakingDedupKey{
+			gapType: normType,
+			path:    f.Path,
+			line:    f.Line,
+			symbol:  normSym,
+		}
+		noLineKey := breakingDedupKey{
+			gapType: normType,
+			path:    f.Path,
+			line:    0,
+			symbol:  normSym,
+		}
+
+		matched := -1
+		if idx, ok := exactIdx[exactKey]; ok {
+			matched = idx
+		} else if normSym != "" && f.Line == 0 {
+			if idx, ok := noLineIdx[noLineKey]; ok {
+				matched = idx
+			}
+		} else if normSym != "" && f.Line > 0 {
+			if idx, ok := exactIdx[noLineKey]; ok {
+				matched = idx
+			}
+		}
+		if matched < 0 && normType == "breaking_route_mismatch" && normSym != "" {
+			if idx, ok := routeIdx[normSym]; ok {
+				matched = idx
+			}
+		}
+
+		if matched >= 0 {
+			mergeFindingItem(&out[matched], f)
+			exactIdx[exactKey] = matched
+			if normSym != "" {
+				noLineIdx[noLineKey] = matched
+				if normType == "breaking_route_mismatch" {
+					routeIdx[normSym] = matched
+				}
+			}
+			continue
+		}
+
+		idx := len(out)
+		out = append(out, f)
+		exactIdx[exactKey] = idx
+		if normSym != "" {
+			if _, exists := noLineIdx[noLineKey]; !exists {
+				noLineIdx[noLineKey] = idx
+			}
+			if normType == "breaking_route_mismatch" {
+				if _, exists := routeIdx[normSym]; !exists {
+					routeIdx[normSym] = idx
+				}
+			}
+		}
+	}
+	return out
 }
 
 func sortDegradedItems(in []DegradedItem) []DegradedItem {

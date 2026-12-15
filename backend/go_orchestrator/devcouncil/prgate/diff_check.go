@@ -3,9 +3,11 @@ package prgate
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
 // Diff-check error and degraded codes (fixed privacy-safe vocabulary).
@@ -136,7 +138,7 @@ func QualifyDiffCheck(dc *devmap.DiffCheck, dcErr error, headSHA, mode string) (
 		if f.Line != nil && *f.Line > 0 {
 			line = *f.Line
 		}
-		findings = append(findings, FindingItem{
+		item := FindingItem{
 			ID:         fmt.Sprintf("devmap-diff-check-%03d", i+1),
 			GapType:    gapType,
 			Severity:   severity,
@@ -145,7 +147,37 @@ func QualifyDiffCheck(dc *devmap.DiffCheck, dcErr error, headSHA, mode string) (
 			Path:       redactSecretPath(f.Path),
 			Line:       line,
 			Message:    FixedGapMessage(gapType),
-		})
+		}
+		if !policy.SecretPathSpelling(f.Path) {
+			sym := strings.TrimSpace(f.QualifiedName)
+			if sym == "" {
+				sym = strings.TrimSpace(f.Symbol)
+			}
+			if sym == "" && f.Route != "" {
+				sym = strings.TrimSpace(f.Verb + " " + f.Route)
+			}
+			item.Symbol = redactAndBoundText(sym, MaxSymbolBytes)
+
+			var callers []string
+			for _, c := range f.BrokenCallers {
+				if c.CallerFile != "" {
+					callers = append(callers, redactSecretPath(c.CallerFile))
+				}
+			}
+			item.Callers = normalizeCallers(callers)
+
+			var evParts []string
+			if len(item.Callers) > 0 {
+				evParts = append(evParts, fmt.Sprintf("broken_callers=%d", len(f.BrokenCallers)))
+			}
+			if len(f.MissingInHandler) > 0 {
+				evParts = append(evParts, "missing_in_handler="+strings.Join(f.MissingInHandler, ","))
+			}
+			if len(evParts) > 0 {
+				item.EvidenceSummary = redactAndBoundText(strings.Join(evParts, "; "), MaxEvidenceBytes)
+			}
+		}
+		findings = append(findings, item)
 	}
 	sort.Slice(findings, func(i, j int) bool {
 		if findings[i].Path != findings[j].Path {

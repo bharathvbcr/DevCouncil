@@ -47,6 +47,28 @@ type ReviewSigners struct {
 // Count is how many keys are trusted.
 func (s ReviewSigners) Count() int { return len(s.keys) }
 
+// NewReviewSigners constructs a trusted ReviewSigners set from in-memory
+// Ed25519 public keys, validating each key_id and rejecting malformed or
+// all-zero keys.
+func NewReviewSigners(keys map[string]ed25519.PublicKey) (ReviewSigners, error) {
+	out := ReviewSigners{keys: make(map[string]ed25519.PublicKey, len(keys)), Path: "configured review signers"}
+	for keyID, pub := range keys {
+		if err := checkReviewID("key_id", keyID); err != nil {
+			return ReviewSigners{}, err
+		}
+		if len(pub) != ed25519.PublicKeySize {
+			return ReviewSigners{}, fmt.Errorf("key_id %q: public key is %d bytes, not %d", keyID, len(pub), ed25519.PublicKeySize)
+		}
+		if allZero(pub) {
+			return ReviewSigners{}, fmt.Errorf("key_id %q: public key is all zero, which is not a signing key", keyID)
+		}
+		cp := make(ed25519.PublicKey, len(pub))
+		copy(cp, pub)
+		out.keys[keyID] = cp
+	}
+	return out, nil
+}
+
 type signerFile struct {
 	Signers []struct {
 		KeyID     string `json:"key_id"`

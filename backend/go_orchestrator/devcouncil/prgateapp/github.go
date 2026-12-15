@@ -88,7 +88,32 @@ type PullRequestFile struct {
 	Status   string `json:"status,omitempty"`
 }
 
-// GitHubClient abstracts GitHub App token exchange, Pull Requests read APIs,
+// PullRequestReviewComment is one inline diff comment submitted to GitHub's
+// `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews` API.
+type PullRequestReviewComment struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Side string `json:"side,omitempty"` // RIGHT (default) or LEFT
+	Body string `json:"body"`
+}
+
+// PullRequestReviewRequest is the payload for
+// `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`.
+type PullRequestReviewRequest struct {
+	CommitID string                     `json:"commit_id,omitempty"`
+	Body     string                     `json:"body,omitempty"`
+	Event    string                     `json:"event"` // COMMENT | REQUEST_CHANGES | APPROVE
+	Comments []PullRequestReviewComment `json:"comments,omitempty"`
+}
+
+// PullRequestReviewResponse holds the created GitHub pull request review fields.
+type PullRequestReviewResponse struct {
+	ID      int64  `json:"id"`
+	HTMLURL string `json:"html_url,omitempty"`
+	State   string `json:"state,omitempty"`
+}
+
+// GitHubClient abstracts GitHub App token exchange, Pull Requests APIs,
 // and Checks API publishing so unit tests can inject a mock or `httptest` server.
 type GitHubClient interface {
 	CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
@@ -96,6 +121,7 @@ type GitHubClient interface {
 	UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error)
 	ListOpenPullRequests(ctx context.Context, token, owner, repo, baseBranch string, limit int) ([]OpenPullRequest, error)
 	ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, error)
+	CreatePullRequestReview(ctx context.Context, token, owner, repo string, pullNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error)
 }
 
 // ParseRSAPrivateKeyPEM decodes a PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8
@@ -156,11 +182,12 @@ func MintAppJWT(appID string, key *rsa.PrivateKey, now time.Time) (string, error
 
 // HTTPGitHubClient is the pure-stdlib GitHub App REST API client.
 type HTTPGitHubClient struct {
-	AppID      string
-	PrivateKey *rsa.PrivateKey
-	APIBase    string
-	HTTPClient *http.Client
-	Now        func() time.Time
+	AppID               string
+	PrivateKey          *rsa.PrivateKey
+	APIBase             string
+	HTTPClient          *http.Client
+	Now                 func() time.Time
+	EnableInlineReviews bool
 }
 
 func (c *HTTPGitHubClient) baseURL() string {
@@ -186,7 +213,9 @@ func (c *HTTPGitHubClient) now() time.Time {
 }
 
 // CreateInstallationToken exchanges an RS256 App JWT for a repository-scoped
-// installation access token (`contents: read`, `checks: write`, `pull_requests: read`).
+// installation access token (`contents: read`, `checks: write`, and
+// `pull_requests: read` by default, escalating to `pull_requests: write` ONLY
+// when EnableInlineReviews is enabled).
 func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error) {
 	if installationID <= 0 {
 		return "", fmt.Errorf("invalid GitHub installation ID: %d", installationID)
@@ -195,11 +224,15 @@ func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installa
 	if err != nil {
 		return "", err
 	}
+	prPerm := "read"
+	if c.EnableInlineReviews {
+		prPerm = "write"
+	}
 	reqBody := map[string]any{
 		"permissions": map[string]string{
 			"contents":      "read",
 			"checks":        "write",
-			"pull_requests": "read",
+			"pull_requests": prPerm,
 		},
 	}
 	if strings.TrimSpace(repoName) != "" {
@@ -362,6 +395,57 @@ func (c *HTTPGitHubClient) ListPullRequestFiles(ctx context.Context, token, owne
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+// CreatePullRequestReview publishes an inline pull request review via
+// `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`.
+func (c *HTTPGitHubClient) CreatePullRequestReview(ctx context.Context, token, owner, repo string, pullNumber int, review PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if pullNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", pullNumber)
+	}
+	if strings.TrimSpace(review.Event) == "" {
+		review.Event = "COMMENT"
+	}
+	payload, err := json.Marshal(review)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews",
+		c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("POST pull request review: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read pull request review response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github POST pull request review failed (HTTP %d)", resp.StatusCode)
+	}
+	var out PullRequestReviewResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode pull request review response: %w", err)
+	}
+	return &out, nil
 }
 
 func (c *HTTPGitHubClient) doGetJSON(ctx context.Context, endpoint, token string, dst any) error {

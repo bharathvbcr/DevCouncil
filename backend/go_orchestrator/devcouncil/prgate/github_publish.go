@@ -288,6 +288,91 @@ func (c *GitHubClient) UpsertStickyComment(ctx context.Context, owner, repo stri
 	return created.ID, true, nil
 }
 
+// PullRequestReviewComment is one inline diff review comment posted via
+// GitHub's `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews` API.
+type PullRequestReviewComment struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Side string `json:"side,omitempty"`
+	Body string `json:"body"`
+}
+
+// PullRequestReviewRequest is the payload sent to
+// `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`.
+type PullRequestReviewRequest struct {
+	CommitID string                     `json:"commit_id,omitempty"`
+	Body     string                     `json:"body,omitempty"`
+	Event    string                     `json:"event"` // COMMENT | REQUEST_CHANGES | APPROVE
+	Comments []PullRequestReviewComment `json:"comments,omitempty"`
+}
+
+// PullRequestReviewResponse holds the created GitHub pull request review metadata.
+type PullRequestReviewResponse struct {
+	ID      int64  `json:"id"`
+	HTMLURL string `json:"html_url,omitempty"`
+}
+
+// CreatePullRequestReview posts an inline pull request review to
+// `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`.
+func (c *GitHubClient) CreatePullRequestReview(ctx context.Context, owner, repo string, pullNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if pullNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", pullNumber)
+	}
+	if req.CommitID != "" && !gitrev.IsSHA40(req.CommitID) {
+		return nil, fmt.Errorf("refusing pull request review without a valid 40-hex commit_id (got %q)", req.CommitID)
+	}
+	event := strings.TrimSpace(req.Event)
+	if event == "" {
+		event = "COMMENT"
+	}
+	switch event {
+	case "COMMENT", "REQUEST_CHANGES", "APPROVE":
+	default:
+		return nil, fmt.Errorf("refusing invalid pull request review event %q", event)
+	}
+	req.Event = event
+	if len(req.Comments) > MaxReviewComments {
+		req.Comments = req.Comments[:MaxReviewComments]
+	}
+	for i, cm := range req.Comments {
+		if err := gitrev.CheckRepoPath(cm.Path); err != nil {
+			return nil, fmt.Errorf("review comment %d has invalid path: %w", i, err)
+		}
+		if cm.Line <= 0 {
+			return nil, fmt.Errorf("review comment %d has invalid line %d", i, cm.Line)
+		}
+		if strings.TrimSpace(cm.Body) == "" {
+			return nil, fmt.Errorf("review comment %d has empty body", i)
+		}
+	}
+	if strings.TrimSpace(req.Body) == "" && len(req.Comments) == 0 {
+		return nil, errors.New("pull request review requires a body or at least one inline comment")
+	}
+
+	base, err := c.baseURL()
+	if err != nil {
+		return nil, err
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews", base, url.PathEscape(owner), url.PathEscape(repo), pullNumber)
+	raw, _, status, err := c.doRequest(ctx, http.MethodPost, endpoint, req)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("github POST pull request review failed (HTTP %d)", status)
+	}
+	var created PullRequestReviewResponse
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &created); err != nil {
+			return nil, fmt.Errorf("decode pull request review response: %w", err)
+		}
+	}
+	return &created, nil
+}
+
 // GetPullRequest fetches authoritative pull request metadata from GitHub.
 func (c *GitHubClient) GetPullRequest(ctx context.Context, owner, repo string, prNumber int) (*PullRequestInfo, error) {
 	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {

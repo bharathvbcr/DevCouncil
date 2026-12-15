@@ -64,11 +64,19 @@ func TestEvaluateBreakingBlockingExits1AndStaysPrivacySafe(t *testing.T) {
 	}
 
 	md := RenderMarkdown(rep)
-	if strings.Contains(md, "SecretInternalFn") {
-		t.Fatalf("privacy violation: Markdown leaked symbol name:\n%s", md)
+	if !strings.Contains(md, "SecretInternalFn") {
+		t.Fatalf("expected breaking symbol name in Markdown:\n%s", md)
 	}
 	if !strings.Contains(md, "| Breaking-change blocks | 1 |") {
 		t.Fatalf("expected breaking-change counts in Markdown:\n%s", md)
+	}
+	sarifBytes, err := RenderSARIF(rep)
+	if err != nil {
+		t.Fatalf("RenderSARIF: %v", err)
+	}
+	anns := strings.Join(RenderAnnotations(rep), "\n")
+	if strings.Contains(string(sarifBytes), "SecretInternalFn") || strings.Contains(anns, "SecretInternalFn") {
+		t.Fatalf("SARIF and annotations must remain fixed-vocabulary without raw symbols")
 	}
 }
 

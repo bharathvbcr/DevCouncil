@@ -186,9 +186,10 @@ func QualifyBlastWithPolicyAndMap(blast *devmap.Blast, blastErr error, headSHA s
 
 	seenTests := make(map[string]struct{}, len(blast.Tests))
 	for _, t := range blast.Tests {
-		if _, dup := seenTests[t.Path]; !dup {
-			seenTests[t.Path] = struct{}{}
-			q.AffectedTests = append(q.AffectedTests, t.Path)
+		p := redactSecretPath(t.Path)
+		if _, dup := seenTests[p]; !dup {
+			seenTests[p] = struct{}{}
+			q.AffectedTests = append(q.AffectedTests, p)
 		}
 	}
 	sort.Strings(q.AffectedTests)

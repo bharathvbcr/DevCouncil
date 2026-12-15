@@ -678,16 +678,20 @@ func TestEvaluateBreakingChangeFindingsAndDegraded(t *testing.T) {
 		}
 	}
 
-	// Verify privacy: Markdown, SARIF, and annotations must never leak symbol names or route fields.
+	// Verify Markdown preserves redacted DevMap symbols and route evidence while
+	// SARIF and annotations remain fixed-vocabulary.
 	md := RenderMarkdown(rep)
 	sarifBytes, err := RenderSARIF(rep)
 	if err != nil {
 		t.Fatalf("RenderSARIF: %v", err)
 	}
 	anns := strings.Join(RenderAnnotations(rep), "\n")
-	for _, forbidden := range []string{"DeletedSecretSym", "ChangedSigWithCaller", "secret_field", "/api/secret-route"} {
-		if strings.Contains(md, forbidden) || strings.Contains(string(sarifBytes), forbidden) || strings.Contains(anns, forbidden) {
-			t.Errorf("leaked forbidden token %q in rendered output", forbidden)
+	for _, token := range []string{"DeletedSecretSym", "ChangedSigWithCaller", "secret_field", "/api/secret-route"} {
+		if !strings.Contains(md, token) {
+			t.Errorf("expected DevMap evidence %q in Markdown:\n%s", token, md)
+		}
+		if strings.Contains(string(sarifBytes), token) || strings.Contains(anns, token) {
+			t.Errorf("SARIF/annotations leaked %q", token)
 		}
 	}
 

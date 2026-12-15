@@ -45,6 +45,9 @@ const (
 	MaxCommentBytes      = 65000 // strictly below GitHub's 65,536-char comment limit
 	MaxStatusDescription = 140   // GitHub commit status description limit
 	MaxEvidenceBytes     = 256
+	MaxSymbolBytes       = 160
+	MaxFindingCallers    = 10
+	MaxReviewComments    = 30
 	MaxMarkdownRows      = 100
 
 	BlastCompletenessTierDefault = "tiered"
@@ -184,15 +187,18 @@ type BlastQualification struct {
 
 // FindingItem is one privacy-safe finding in the PR Gate report.
 type FindingItem struct {
-	ID               string `json:"id"`
-	GapType          string `json:"gap_type"`
-	Severity         string `json:"severity"`
-	Blocking         bool   `json:"blocking"`
-	HardSafety       bool   `json:"hard_safety"`
-	Path             string `json:"path,omitempty"`
-	Line             int    `json:"line,omitempty"`
-	Message          string `json:"message"`
-	EvidenceRedacted string `json:"evidence_redacted,omitempty"`
+	ID               string   `json:"id"`
+	GapType          string   `json:"gap_type"`
+	Severity         string   `json:"severity"`
+	Blocking         bool     `json:"blocking"`
+	HardSafety       bool     `json:"hard_safety"`
+	Path             string   `json:"path,omitempty"`
+	Line             int      `json:"line,omitempty"`
+	Symbol           string   `json:"symbol,omitempty"`
+	Callers          []string `json:"callers,omitempty"`
+	Message          string   `json:"message"`
+	EvidenceRedacted string   `json:"evidence_redacted,omitempty"`
+	EvidenceSummary  string   `json:"evidence_summary,omitempty"`
 }
 
 // StubAllowedItem records an author-controlled `allow-stub:` marker.
