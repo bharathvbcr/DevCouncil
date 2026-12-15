@@ -111,13 +111,13 @@ func (f *fakeManvi) ReviewPR(_ context.Context, params PRReviewParams) (PRReview
 }
 
 type fakeWorkspaceRunner struct {
-	mu           sync.Mutex
-	runCalls     []RunRequest
-	pushCalls    []AutoFixPushRequest
-	report       prgate.Report
-	repoDir      string
-	pushedSHA    string
-	pushErr      error
+	mu        sync.Mutex
+	runCalls  []RunRequest
+	pushCalls []AutoFixPushRequest
+	report    prgate.Report
+	repoDir   string
+	pushedSHA string
+	pushErr   error
 }
 
 func (f *fakeWorkspaceRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, error) {
