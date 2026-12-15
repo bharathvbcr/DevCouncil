@@ -563,6 +563,7 @@ mod tests {
             target_symbol: "../store/users.py".to_string(),
             edge_kind: "Imports".to_string(),
             confidence: 95,
+            access_mode: None,
         }];
         delta
             .upsert_extracted_file("api/routes.py", "hash1", &ext, &edges, 1000)

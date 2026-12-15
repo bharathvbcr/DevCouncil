@@ -402,6 +402,7 @@ impl<'a> StoreQueryEngine<'a> {
                     edge_kind: rec.edge_kind,
                     confidence,
                     resolution: None,
+                    access_mode: rec.access_mode,
                 });
             }
         }

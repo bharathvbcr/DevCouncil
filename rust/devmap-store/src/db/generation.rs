@@ -549,6 +549,7 @@ impl Store {
                 edge_kind: row.get(4)?,
                 confidence: row.get::<_, f64>(5)? as f32,
                 resolution: row.get(6)?,
+                access_mode: None,
             })
         })?;
         let edges: Vec<crate::StoredEdge> = rows.collect::<Result<_>>()?;

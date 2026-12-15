@@ -123,6 +123,7 @@ fn hydrator_aggregates_read_and_write_on_same_field_to_read_write() {
         edge_kind: "References".to_string(),
         confidence: 1.0,
         resolution: Some("SameFile".to_string()),
+        access_mode: None,
     };
 
     assert_eq!(
@@ -142,6 +143,7 @@ fn hydrator_treats_pre_feature_and_ambiguous_matches_as_unrecorded_never_read() 
         edge_kind: "References".to_string(),
         confidence: 1.0,
         resolution: Some("SameFile".to_string()),
+        access_mode: None,
     };
 
     // Pre-feature payload: access_mode is None.
@@ -548,6 +550,7 @@ fn stacked_store_hydrates_dirty_files_from_delta_and_clean_files_from_base() {
         target_symbol: "src/state.rs::State.count".to_string(),
         edge_kind: "References".to_string(),
         confidence: 100,
+        access_mode: None,
     };
     let delta = DeltaStore::open(stack_delta_path(&lane_root)).unwrap();
     delta

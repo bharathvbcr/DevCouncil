@@ -1166,22 +1166,43 @@ impl DeltaStore {
             .conn
             .lock()
             .map_err(|_| anyhow::anyhow!("delta store mutex poisoned"))?;
-        let mut stmt = conn.prepare(
-            "SELECT path, source_symbol, target_symbol, edge_kind, confidence
-             FROM delta_edges
-             WHERE edge_kind = 'References'
-             ORDER BY id",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(DeltaEdgeRecord {
-                path: row.get(0)?,
-                source_symbol: row.get(1)?,
-                target_symbol: row.get(2)?,
-                edge_kind: row.get(3)?,
-                confidence: u8::try_from(row.get::<_, i64>(4)?.clamp(0, 100)).unwrap_or(0),
-            })
-        })?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        if delta_edges_has_access_mode(&conn)? {
+            let mut stmt = conn.prepare(
+                "SELECT path, source_symbol, target_symbol, edge_kind, confidence, access_mode
+                 FROM delta_edges
+                 WHERE edge_kind = 'References'
+                 ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(DeltaEdgeRecord {
+                    path: row.get(0)?,
+                    source_symbol: row.get(1)?,
+                    target_symbol: row.get(2)?,
+                    edge_kind: row.get(3)?,
+                    confidence: u8::try_from(row.get::<_, i64>(4)?.clamp(0, 100)).unwrap_or(0),
+                    access_mode: row.get(5)?,
+                })
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT path, source_symbol, target_symbol, edge_kind, confidence
+                 FROM delta_edges
+                 WHERE edge_kind = 'References'
+                 ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(DeltaEdgeRecord {
+                    path: row.get(0)?,
+                    source_symbol: row.get(1)?,
+                    target_symbol: row.get(2)?,
+                    edge_kind: row.get(3)?,
+                    confidence: u8::try_from(row.get::<_, i64>(4)?.clamp(0, 100)).unwrap_or(0),
+                    access_mode: None,
+                })
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        }
     }
 }
 
