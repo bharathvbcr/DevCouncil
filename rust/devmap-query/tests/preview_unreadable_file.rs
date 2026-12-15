@@ -136,16 +136,28 @@ fn a_genuinely_absent_file_still_reports_nothing() {
 #[test]
 fn blast_walk_and_preview_report_call_blind_start_files() {
     let root = scratch("call-blind");
-    let tf_before = "variable \"region\" {\n  default = \"us-east-1\"\n}\n\nvariable \"env\" {\n  default = \"prod\"\n}\n";
-    let tf_after = "variable \"region\" {\n  default = \"us-east-1\"\n}\n";
+    let cfml_before = "<cfcomponent>\n  <cffunction name=\"region\">\n  </cffunction>\n  <cffunction name=\"env\">\n  </cffunction>\n</cfcomponent>\n";
+    let cfml_after =
+        "<cfcomponent>\n  <cffunction name=\"region\">\n  </cffunction>\n</cfcomponent>\n";
     std::fs::create_dir_all(root.join("infra")).unwrap();
-    std::fs::write(root.join("infra/main.tf"), tf_before).unwrap();
+    std::fs::write(root.join("infra/util.cfc"), cfml_before).unwrap();
     std::fs::write(root.join("mod.py"), MODULE).unwrap();
 
-    let extractions = vec![
-        extract_file("infra/main.tf", tf_before),
-        extract_file("mod.py", MODULE),
-    ];
+    // CFML is the linked call-blind grammar (HCL gained call extraction in #192).
+    let mut cfml_ext = extract_file("infra/util.cfc", cfml_before);
+    assert!(
+        cfml_ext.is_call_blind(),
+        "fixture assumption: CFML is still call-blind"
+    );
+    for name in ["region", "env"] {
+        let mut sym = cfml_ext.symbols[0].clone();
+        sym.name = name.to_string();
+        sym.qualified_name = format!("infra/util.cfc::{name}");
+        sym.kind = devmap_extract::model::SymbolKind::Function;
+        cfml_ext.symbols.push(sym);
+    }
+
+    let extractions = vec![cfml_ext, extract_file("mod.py", MODULE)];
     let mut resolver = Resolver::new();
     resolver.index_extractions(&extractions);
     let resolution = resolver.resolve_all(&extractions).unwrap();
@@ -167,7 +179,7 @@ fn blast_walk_and_preview_report_call_blind_start_files() {
 
     // 1. blast_walk (via affected_tests) must surface call-blind start file in walk_incomplete,
     //    both when querying by qualified symbol and by path.
-    for target in ["infra/main.tf::variable.region", "infra/main.tf"] {
+    for target in ["infra/util.cfc::region", "infra/util.cfc"] {
         let affected = engine
             .affected_tests(&[target.to_string()], 10_000, 0.0, 3)
             .expect("affected_tests succeeds");
@@ -195,7 +207,7 @@ fn blast_walk_and_preview_report_call_blind_start_files() {
     // 2. preview on the call-blind file must populate broken_callers.walk_incomplete
     //    and append the reason to degraded_reason.
     let report = engine
-        .preview("infra/main.tf", tf_after, 10_000, 0.0)
+        .preview("infra/util.cfc", cfml_after, 10_000, 0.0)
         .expect("preview succeeds");
     let preview_walk = report
         .broken_callers
