@@ -118,6 +118,14 @@ func (g *recordingGitHub) GetPullRequestDiff(_ context.Context, _, _, _ string, 
 	return testReviewDiff, nil
 }
 
+func (g *recordingGitHub) ListOpenPullRequests(_ context.Context, _, _, _, _ string, _ int) ([]OpenPullRequest, error) {
+	return nil, nil
+}
+
+func (g *recordingGitHub) ListPullRequestFiles(_ context.Context, _, _, _ string, _ int, _ int) ([]PullRequestFile, error) {
+	return nil, nil
+}
+
 type fakeReviewRouter struct {
 	mu           sync.Mutex
 	batchSeq     int
