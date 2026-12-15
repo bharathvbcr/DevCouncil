@@ -33,6 +33,7 @@ type ServerConfig struct {
 	GitHub             GitHubClient
 	Entitlements       EntitlementChecker
 	Runner             Runner
+	Notifier           RelayNotifier
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
@@ -44,14 +45,21 @@ type ServerConfig struct {
 }
 
 type prGateJob struct {
-	kind       string // IndexKindPullRequest or IndexKindMergeGroup
-	deliveryID string
-	event      PullRequestEvent
-	mergeGroup MergeGroupEvent
-	owner      string
-	repoName   string
-	entryKey   string
-	entryGen   uint64
+	deliveryID      string
+	eventType       string // "pull_request" | "merge_group"
+	kind            string // IndexKindPullRequest or IndexKindMergeGroup
+	baseRef         string
+	baseSHA         string
+	headSHA         string
+	headRef         string // PR head branch ref or merge_group head_ref
+	pullNumber      int
+	crossRepository bool
+	repository      RepositoryBody
+	installation    InstallationRef
+	owner           string
+	repoName        string
+	entryKey        string
+	entryGen        uint64
 }
 
 // Server serves GitHub App webhooks and runs PR Gate analyses asynchronously on
@@ -338,13 +346,21 @@ func (s *Server) handlePullRequestWebhook(w http.ResponseWriter, r *http.Request
 
 	// Enqueue onto bounded worker pool and return 202 Accepted immediately (C1).
 	if !s.enqueue(prGateJob{
-		kind:       IndexKindPullRequest,
-		deliveryID: deliveryID,
-		event:      ev,
-		owner:      owner,
-		repoName:   repoName,
-		entryKey:   entryKey,
-		entryGen:   entryGen,
+		deliveryID:      deliveryID,
+		eventType:       "pull_request",
+		kind:            IndexKindPullRequest,
+		baseRef:         normalizeBaseRef(ev.PullRequest.Base.Ref),
+		baseSHA:         ev.PullRequest.Base.SHA,
+		headSHA:         ev.PullRequest.Head.SHA,
+		headRef:         strings.TrimSpace(ev.PullRequest.Head.Ref),
+		pullNumber:      prNum,
+		crossRepository: ev.IsCrossRepository(),
+		repository:      ev.Repository,
+		installation:    ev.Installation,
+		owner:           owner,
+		repoName:        repoName,
+		entryKey:        entryKey,
+		entryGen:        entryGen,
 	}) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "30")
@@ -443,13 +459,19 @@ func (s *Server) handleMergeGroupWebhook(w http.ResponseWriter, r *http.Request,
 	entryGen := s.advanceEntryGen(entryKey)
 
 	if !s.enqueue(prGateJob{
-		kind:       IndexKindMergeGroup,
-		deliveryID: deliveryID,
-		mergeGroup: ev,
-		owner:      owner,
-		repoName:   repoName,
-		entryKey:   entryKey,
-		entryGen:   entryGen,
+		deliveryID:   deliveryID,
+		eventType:    "merge_group",
+		kind:         IndexKindMergeGroup,
+		baseRef:      normalizeBaseRef(ev.MergeGroup.BaseRef),
+		baseSHA:      ev.MergeGroup.BaseSHA,
+		headSHA:      ev.MergeGroup.HeadSHA,
+		headRef:      strings.TrimSpace(ev.MergeGroup.HeadRef),
+		repository:   ev.Repository,
+		installation: ev.Installation,
+		owner:        owner,
+		repoName:     repoName,
+		entryKey:     entryKey,
+		entryGen:     entryGen,
 	}) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "30")
@@ -503,31 +525,9 @@ func (s *Server) processJob(job prGateJob) {
 	ctx, cancel := context.WithTimeout(s.baseCtx, s.jobTimeout)
 	defer cancel()
 
-	var (
-		repo         RepositoryBody
-		installID    int64
-		headSHA      string
-		baseRef      string
-		prNum        int
-		isMergeGroup = job.kind == IndexKindMergeGroup
-	)
-	if isMergeGroup {
-		repo = job.mergeGroup.Repository
-		installID = job.mergeGroup.Installation.ID
-		headSHA = job.mergeGroup.MergeGroup.HeadSHA
-		baseRef = normalizeBaseRef(job.mergeGroup.MergeGroup.BaseRef)
-	} else {
-		repo = job.event.Repository
-		installID = job.event.Installation.ID
-		headSHA = job.event.PullRequest.Head.SHA
-		baseRef = normalizeBaseRef(job.event.PullRequest.Base.Ref)
-		prNum = job.event.PullRequest.Number
-		if prNum == 0 {
-			prNum = job.event.Number
-		}
-	}
+	isMergeGroup := job.kind == IndexKindMergeGroup || job.eventType == "merge_group"
 
-	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, installID, job.repoName)
+	installToken, err := s.cfg.GitHub.CreateInstallationToken(ctx, job.installation.ID, job.repoName)
 	if err != nil {
 		// Transient GitHub auth failure: clear delivery ID so redelivery retries (C4).
 		s.deliveries.Remove(job.deliveryID)
@@ -545,7 +545,7 @@ func (s *Server) processJob(job prGateJob) {
 	var checkRunID int64
 	if initialResp, initErr := s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, CheckRunRequest{
 		Name:    CheckRunName,
-		HeadSHA: headSHA,
+		HeadSHA: job.headSHA,
 		Status:  "in_progress",
 		Output: CheckRunOutput{
 			Title:   inProgressTitle,
@@ -555,7 +555,7 @@ func (s *Server) processJob(job prGateJob) {
 		checkRunID = initialResp.ID
 	}
 
-	publishFinal := func(req CheckRunRequest) {
+	publishPRGateFinal := func(req CheckRunRequest) {
 		var postErr error
 		if checkRunID > 0 {
 			_, postErr = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, job.owner, job.repoName, checkRunID, req)
@@ -568,43 +568,205 @@ func (s *Server) processJob(job prGateJob) {
 		}
 	}
 
+	publishAuxiliaryCheckRun := func(req CheckRunRequest) {
+		if _, postErr := s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, req); postErr != nil {
+			s.deliveries.Remove(job.deliveryID)
+		}
+	}
+
 	// Entitlement gate:
 	//   - Public repositories ALWAYS run free and never consult the relay.
 	//   - Private / internal repositories require server-side HMAC-authenticated
 	//     entitlement from `gitpulse-relay` and fail closed on denial/error.
-	if !repo.IsPublic() {
-		if deniedCheck := s.checkPrivateEntitlement(ctx, headSHA, installID, repo, job.owner, job.repoName); deniedCheck != nil {
-			publishFinal(*deniedCheck)
+	if !job.repository.IsPublic() {
+		if deniedCheck := s.checkPrivateEntitlement(ctx, job); deniedCheck != nil {
+			publishPRGateFinal(*deniedCheck)
 			return
 		}
 	}
 
 	if s.cfg.Runner == nil {
-		publishFinal(buildDegradedCheckRun(headSHA, "DevCouncil PR Gate runner is not configured"))
+		prGateReq := buildDegradedCheckRun(job.headSHA, "DevCouncil PR Gate runner is not configured")
+		verifyReq := buildDegradedVerifyCheckRun(job.headSHA, "DevCouncil Manvi verification runner is not configured")
+		dedupReq := buildDegradedDedupCheckRun(job.headSHA, "DevCouncil PR Dedup runner is not configured")
+		s.finalizeAndNotify(ctx, job, isMergeGroup, prGateReq, nil, publishPRGateFinal)
+		publishAuxiliaryCheckRun(verifyReq)
+		publishAuxiliaryCheckRun(dedupReq)
 		return
 	}
 
-	cloneURL := strings.TrimSpace(repo.CloneURL)
+	cloneURL := strings.TrimSpace(job.repository.CloneURL)
 	if cloneURL == "" {
 		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
 	}
 
 	if isMergeGroup {
-		s.processMergeGroupJob(ctx, job, installToken, cloneURL, baseRef, publishFinal)
+		if extRunner, ok := s.cfg.Runner.(ExtendedRunner); ok {
+			s.processMergeGroupJob(ctx, job, extRunner, installToken, cloneURL, publishPRGateFinal)
+			return
+		}
+		if suiteRunner, ok := s.cfg.Runner.(SuiteRunner); ok {
+			s.processSuiteJob(ctx, job, suiteRunner, installToken, cloneURL, isMergeGroup, publishPRGateFinal, publishAuxiliaryCheckRun)
+			return
+		}
+		publishPRGateFinal(buildDegradedCheckRun(job.headSHA, "Merge queue verification requires an ExtendedRunner capable of conflict and symbol collision analysis; failing closed"))
 		return
 	}
-	s.processPullRequestJob(ctx, job, installToken, cloneURL, baseRef, prNum, publishFinal)
+
+	if extRunner, ok := s.cfg.Runner.(ExtendedRunner); ok {
+		s.processPullRequestExtendedJob(ctx, job, extRunner, installToken, cloneURL, publishPRGateFinal)
+		return
+	}
+	if suiteRunner, ok := s.cfg.Runner.(SuiteRunner); ok {
+		s.processSuiteJob(ctx, job, suiteRunner, installToken, cloneURL, isMergeGroup, publishPRGateFinal, publishAuxiliaryCheckRun)
+		return
+	}
+	s.processLegacyPullRequestJob(ctx, job, installToken, cloneURL, publishPRGateFinal, publishAuxiliaryCheckRun)
 }
 
-func executeRunner(ctx context.Context, r Runner, req RunRequest) (RunResult, error) {
-	if ext, ok := r.(ExtendedRunner); ok {
-		return ext.RunExtended(ctx, req)
+func (s *Server) finalizeAndNotify(
+	ctx context.Context,
+	job prGateJob,
+	isMergeGroup bool,
+	prGateReq CheckRunRequest,
+	runReport *prgate.Report,
+	publishPRGateFinal func(CheckRunRequest),
+) {
+	// Structured auto-fix intent for failing pull_request Check Runs. Merge-group
+	// runs have no pull request branch to fix, so they never emit an intent.
+	var intent *AutoFixIntent
+	if !isMergeGroup && prGateReq.Conclusion == "failure" {
+		built := BuildAutoFixIntent(job, prGateReq, runReport, time.Now())
+		prGateReq.Output.Summary = AppendAutoFixIntentSummary(prGateReq.Output.Summary, built)
+		intent = &built
 	}
-	report, err := r.Run(ctx, req)
-	if err != nil {
-		return RunResult{}, err
+	publishPRGateFinal(prGateReq)
+	if intent != nil && s.cfg.Notifier != nil {
+		// Best-effort relay notification: never fail Check Run delivery if the
+		// optional notification hook is unavailable.
+		notifyCtx, notifyCancel := context.WithTimeout(ctx, 10*time.Second)
+		_ = s.cfg.Notifier.NotifyAutoFixIntent(notifyCtx, *intent)
+		notifyCancel()
 	}
-	return RunResult{Report: report}, nil
+}
+
+func (s *Server) processSuiteJob(
+	ctx context.Context,
+	job prGateJob,
+	suiteRunner SuiteRunner,
+	installToken, cloneURL string,
+	isMergeGroup bool,
+	publishPRGateFinal func(CheckRunRequest),
+	publishAuxiliaryCheckRun func(CheckRunRequest),
+) {
+	siblings, inspectedCount, dedupDegraded := s.discoverSiblingPRs(ctx, installToken, job)
+	runReq := RunRequest{
+		Owner:             job.owner,
+		Repo:              job.repoName,
+		CloneURL:          cloneURL,
+		InstallToken:      installToken,
+		BaseRef:           job.baseRef,
+		BaseSHA:           job.baseSHA,
+		HeadSHA:           job.headSHA,
+		PullNumber:        job.pullNumber,
+		EventType:         job.eventType,
+		EventKind:         job.kind,
+		Private:           !job.repository.IsPublic(),
+		Siblings:          siblings,
+		InspectedSiblings: inspectedCount,
+		DedupDegraded:     dedupDegraded,
+	}
+
+	var (
+		prGateReq CheckRunRequest
+		verifyReq CheckRunRequest
+		dedupReq  CheckRunRequest
+		runReport *prgate.Report
+	)
+	suite, runErr := suiteRunner.RunSuite(ctx, runReq)
+	if runErr != nil {
+		prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+		verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification failed to complete cleanly; failing closed")
+		dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
+	} else {
+		if suite.PRGateErr != nil {
+			prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+		} else {
+			suiteReport := suite.PRGate
+			runReport = &suiteReport
+			prGateReq = s.buildReportCheckRun(ctx, job.headSHA, suite.PRGate)
+		}
+		verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, suite.Verify)
+		dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
+	}
+
+	s.finalizeAndNotify(ctx, job, isMergeGroup, prGateReq, runReport, publishPRGateFinal)
+	publishAuxiliaryCheckRun(verifyReq)
+	publishAuxiliaryCheckRun(dedupReq)
+}
+
+func (s *Server) processLegacyPullRequestJob(
+	ctx context.Context,
+	job prGateJob,
+	installToken, cloneURL string,
+	publishPRGateFinal func(CheckRunRequest),
+	publishAuxiliaryCheckRun func(CheckRunRequest),
+) {
+	siblings, inspectedCount, dedupDegraded := s.discoverSiblingPRs(ctx, installToken, job)
+	runReq := RunRequest{
+		Owner:             job.owner,
+		Repo:              job.repoName,
+		CloneURL:          cloneURL,
+		InstallToken:      installToken,
+		BaseRef:           job.baseRef,
+		BaseSHA:           job.baseSHA,
+		HeadSHA:           job.headSHA,
+		PullNumber:        job.pullNumber,
+		EventType:         job.eventType,
+		EventKind:         job.kind,
+		Private:           !job.repository.IsPublic(),
+		Siblings:          siblings,
+		InspectedSiblings: inspectedCount,
+		DedupDegraded:     dedupDegraded,
+	}
+
+	var (
+		prGateReq CheckRunRequest
+		verifyReq CheckRunRequest
+		runReport *prgate.Report
+	)
+	report, runErr := s.cfg.Runner.Run(ctx, runReq)
+	if runErr != nil {
+		prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+		verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification failed to complete cleanly; failing closed")
+	} else {
+		reportCopy := report
+		runReport = &reportCopy
+		prGateReq = s.buildReportCheckRun(ctx, job.headSHA, report)
+		verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, deriveVerifyReportFromPRGate(job.baseSHA, job.headSHA, report))
+	}
+
+	fallbackDedup := DedupReport{
+		BaseRef:           job.baseRef,
+		BaseSHA:           job.baseSHA,
+		HeadSHA:           job.headSHA,
+		InspectedSiblings: inspectedCount,
+		Degraded:          dedupDegraded,
+	}
+	for _, sib := range siblings {
+		if len(sib.OverlappingPaths) > 0 {
+			fallbackDedup.Overlaps = append(fallbackDedup.Overlaps, SiblingOverlap{
+				Number:           sib.Number,
+				HeadSHA:          sib.HeadSHA,
+				OverlappingPaths: sib.OverlappingPaths,
+			})
+		}
+	}
+	dedupReq := s.buildDedupCheckRun(ctx, job.headSHA, fallbackDedup)
+
+	s.finalizeAndNotify(ctx, job, false, prGateReq, runReport, publishPRGateFinal)
+	publishAuxiliaryCheckRun(verifyReq)
+	publishAuxiliaryCheckRun(dedupReq)
 }
 
 func (s *Server) advanceEntryGen(key string) uint64 {
@@ -637,18 +799,19 @@ func (s *Server) lockBranch(repoID int64, baseRef string) func() {
 	return mu.Unlock
 }
 
-func (s *Server) processPullRequestJob(
+func (s *Server) processPullRequestExtendedJob(
 	ctx context.Context,
 	job prGateJob,
-	installToken, cloneURL, baseRef string,
-	prNum int,
+	extRunner ExtendedRunner,
+	installToken, cloneURL string,
 	publishFinal func(CheckRunRequest),
 ) {
-	ev := job.event
-	headSHA := ev.PullRequest.Head.SHA
-	baseSHA := ev.PullRequest.Base.SHA
+	headSHA := job.headSHA
+	baseSHA := job.baseSHA
+	baseRef := job.baseRef
+	prNum := job.pullNumber
 
-	res, runErr := executeRunner(ctx, s.cfg.Runner, RunRequest{
+	res, runErr := extRunner.RunExtended(ctx, RunRequest{
 		Owner:        job.owner,
 		Repo:         job.repoName,
 		CloneURL:     cloneURL,
@@ -657,20 +820,21 @@ func (s *Server) processPullRequestJob(
 		HeadSHA:      headSHA,
 		BaseRef:      baseRef,
 		PullNumber:   prNum,
-		Private:      !ev.Repository.IsPublic(),
+		Private:      !job.repository.IsPublic(),
+		EventType:    "pull_request",
 		EventKind:    IndexKindPullRequest,
 	})
 	if runErr != nil || res.AnalysisErr != nil {
-		publishFinal(buildDegradedCheckRun(headSHA, "PR Gate evaluation failed to complete cleanly; failing closed"))
+		s.finalizeAndNotify(ctx, job, false, buildDegradedCheckRun(headSHA, "PR Gate evaluation failed to complete cleanly; failing closed"), nil, publishFinal)
 		return
 	}
 
 	report := res.Report
 	if s.indexStore != nil {
-		unlock := s.lockBranch(ev.Repository.ID, baseRef)
+		unlock := s.lockBranch(job.repository.ID, baseRef)
 		var upsertErr error
 		if res.PatchID != "" && !res.EmptyDiff {
-			if matches, findErr := s.indexStore.FindByPatchID(ctx, ev.Repository.ID, baseRef, res.PatchID); findErr == nil {
+			if matches, findErr := s.indexStore.FindByPatchID(ctx, job.repository.ID, baseRef, res.PatchID); findErr == nil {
 				canonicalPR := 0
 				otherPR := 0
 				for _, m := range matches {
@@ -702,7 +866,7 @@ func (s *Server) processPullRequestJob(
 
 		if prNum > 0 && s.isCurrentEntryGen(job.entryKey, job.entryGen) {
 			upsertErr = s.indexStore.Upsert(ctx, PRIndexEntry{
-				RepoID:          ev.Repository.ID,
+				RepoID:          job.repository.ID,
 				Kind:            IndexKindPullRequest,
 				PRNumber:        prNum,
 				BaseRef:         baseRef,
@@ -717,12 +881,13 @@ func (s *Server) processPullRequestJob(
 		}
 		unlock()
 		if upsertErr != nil {
-			publishFinal(buildDegradedCheckRun(headSHA, "PR Gate index persistence failed; failing closed"))
+			s.finalizeAndNotify(ctx, job, false, buildDegradedCheckRun(headSHA, "PR Gate index persistence failed; failing closed"), nil, publishFinal)
 			return
 		}
 	}
 
-	publishFinal(s.buildReportCheckRun(ctx, headSHA, report))
+	reportCopy := report
+	s.finalizeAndNotify(ctx, job, false, s.buildReportCheckRun(ctx, headSHA, report), &reportCopy, publishFinal)
 }
 
 type symbolCollision struct {
@@ -736,29 +901,24 @@ type symbolCollision struct {
 func (s *Server) processMergeGroupJob(
 	ctx context.Context,
 	job prGateJob,
-	installToken, cloneURL, baseRef string,
+	extRunner ExtendedRunner,
+	installToken, cloneURL string,
 	publishFinal func(CheckRunRequest),
 ) {
-	ev := job.mergeGroup
-	headSHA := ev.MergeGroup.HeadSHA
-	baseSHA := ev.MergeGroup.BaseSHA
-	selfPRNum := extractMergeGroupPRNumber(ev.MergeGroup.HeadRef)
-
-	extRunner, ok := s.cfg.Runner.(ExtendedRunner)
-	if !ok {
-		publishFinal(buildDegradedCheckRun(headSHA, "Merge queue verification requires an ExtendedRunner capable of conflict and symbol collision analysis; failing closed"))
-		return
-	}
+	headSHA := job.headSHA
+	baseSHA := job.baseSHA
+	baseRef := job.baseRef
+	selfPRNum := extractMergeGroupPRNumber(job.headRef)
 
 	// Serialize merge_group evaluations per (repo_id, base_ref) so concurrent
 	// merge groups cannot read ListActive before a sibling upserts its entry.
-	unlock := s.lockBranch(ev.Repository.ID, baseRef)
+	unlock := s.lockBranch(job.repository.ID, baseRef)
 	defer unlock()
 
 	var activePeers []PRIndexEntry
 	var peerHeadSHAs []string
 	if s.indexStore != nil {
-		entries, listErr := s.indexStore.ListActive(ctx, ev.Repository.ID, baseRef)
+		entries, listErr := s.indexStore.ListActive(ctx, job.repository.ID, baseRef)
 		if listErr != nil {
 			publishFinal(buildDegradedCheckRun(headSHA, "Merge queue index lookup failed; failing closed"))
 			return
@@ -786,7 +946,8 @@ func (s *Server) processMergeGroupJob(
 		HeadSHA:      headSHA,
 		BaseRef:      baseRef,
 		PullNumber:   selfPRNum,
-		Private:      !ev.Repository.IsPublic(),
+		Private:      !job.repository.IsPublic(),
+		EventType:    "merge_group",
 		EventKind:    IndexKindMergeGroup,
 		PeerHeadSHAs: peerHeadSHAs,
 	})
@@ -797,7 +958,7 @@ func (s *Server) processMergeGroupJob(
 
 	if s.indexStore != nil && s.isCurrentEntryGen(job.entryKey, job.entryGen) {
 		if err := s.indexStore.Upsert(ctx, PRIndexEntry{
-			RepoID:          ev.Repository.ID,
+			RepoID:          job.repository.ID,
 			Kind:            IndexKindMergeGroup,
 			PRNumber:        selfPRNum,
 			BaseRef:         baseRef,
@@ -1029,7 +1190,103 @@ func formatPeerLabel(prNumber int, headSHA string) string {
 	return "active merge queue peer"
 }
 
-func (s *Server) checkPrivateEntitlement(ctx context.Context, headSHA string, installID int64, repo RepositoryBody, owner, repoName string) *CheckRunRequest {
+func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGateJob) ([]SiblingPR, int, []string) {
+	openPRs, err := s.cfg.GitHub.ListOpenPullRequests(ctx, token, job.owner, job.repoName, job.baseRef, MaxSiblingPRs)
+	if err != nil {
+		return nil, 0, []string{"list_open_prs_failed"}
+	}
+
+	// Exclude self (by PR number or identical head SHA).
+	var candidates []OpenPullRequest
+	for _, pr := range openPRs {
+		if job.pullNumber > 0 && pr.Number == job.pullNumber {
+			continue
+		}
+		if pr.Head.SHA == "" || pr.Head.SHA == job.headSHA {
+			continue
+		}
+		candidates = append(candidates, pr)
+		if len(candidates) >= MaxSiblingPRs {
+			break
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, 0, nil
+	}
+
+	// Deterministic ordering by PR number ascending.
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].Number < candidates[j].Number
+	})
+
+	// For merge_group events (pullNumber == 0), select up to MaxSiblingFetches
+	// open sibling PRs on the same base branch so CLIRunner can diff target
+	// files locally and run patch-id + merge-tree checks.
+	if job.pullNumber <= 0 {
+		limit := len(candidates)
+		if limit > MaxSiblingFetches {
+			limit = MaxSiblingFetches
+		}
+		out := make([]SiblingPR, 0, limit)
+		for _, pr := range candidates[:limit] {
+			out = append(out, SiblingPR{
+				Number:  pr.Number,
+				HeadSHA: pr.Head.SHA,
+				BaseSHA: pr.Base.SHA,
+			})
+		}
+		return out, len(candidates), nil
+	}
+
+	targetFiles, err := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, job.pullNumber, MaxPRFilesPerPR)
+	if err != nil {
+		return nil, len(candidates), []string{"list_target_pr_files_failed"}
+	}
+	targetSet := make(map[string]struct{}, len(targetFiles))
+	for _, f := range targetFiles {
+		if f.Filename != "" && gitrev.CheckRepoPath(f.Filename) == nil {
+			targetSet[f.Filename] = struct{}{}
+		}
+	}
+	if len(targetSet) == 0 {
+		return nil, len(candidates), nil
+	}
+
+	var (
+		overlapping []SiblingPR
+		degraded    []string
+	)
+	for _, pr := range candidates {
+		sibFiles, fileErr := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, pr.Number, MaxPRFilesPerPR)
+		if fileErr != nil {
+			degraded = append(degraded, fmt.Sprintf("list_sibling_files_failed_pr_%d", pr.Number))
+			continue
+		}
+		var shared []string
+		for _, f := range sibFiles {
+			if _, ok := targetSet[f.Filename]; ok {
+				shared = append(shared, f.Filename)
+			}
+		}
+		if len(shared) == 0 {
+			continue
+		}
+		sort.Strings(shared)
+		overlapping = append(overlapping, SiblingPR{
+			Number:           pr.Number,
+			HeadSHA:          pr.Head.SHA,
+			BaseSHA:          pr.Base.SHA,
+			OverlappingPaths: shared,
+		})
+		if len(overlapping) >= MaxSiblingFetches {
+			break
+		}
+	}
+	return overlapping, len(candidates), degraded
+}
+
+func (s *Server) checkPrivateEntitlement(ctx context.Context, job prGateJob) *CheckRunRequest {
+	headSHA := job.headSHA
 	if s.cfg.Entitlements == nil {
 		req := CheckRunRequest{
 			Name:       CheckRunName,
@@ -1046,11 +1303,11 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, headSHA string, in
 
 	entReq := EntitlementRequest{
 		HeadSHA:              headSHA,
-		InstallationID:       installID,
-		RepositoryID:         fmt.Sprintf("%d", repo.ID),
-		RepositoryName:       owner + "/" + repoName,
-		RepositoryOwnerID:    repo.Owner.ID,
-		RepositoryVisibility: repo.NormalizedVisibility(),
+		InstallationID:       job.installation.ID,
+		RepositoryID:         fmt.Sprintf("%d", job.repository.ID),
+		RepositoryName:       job.owner + "/" + job.repoName,
+		RepositoryOwnerID:    job.repository.Owner.ID,
+		RepositoryVisibility: job.repository.NormalizedVisibility(),
 	}
 	res, err := s.cfg.Entitlements.CheckPrivateRepo(ctx, entReq)
 	if err == nil && res.Allowed {
