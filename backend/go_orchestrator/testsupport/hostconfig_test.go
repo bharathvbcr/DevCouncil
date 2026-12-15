@@ -107,7 +107,10 @@ func devmapCrateSources(t *testing.T) []string {
 }
 
 var (
-	cfgTestMarker = regexp.MustCompile(`#\[cfg\(test\)\]`)
+	// Matches #[cfg(test)] and #[cfg(all(..., test, ...))] where test is a
+	// direct conjunct (no nested parens, so not(test) and any(test, ...) fail
+	// closed and are kept).
+	cfgTestMarker = regexp.MustCompile(`#\[cfg\((?:test|all\((?:[^()]*,\s*)?test(?:\s*,[^()]*)?\))\)\]`)
 	// After the marker: more attributes, an optional visibility, then a
 	// module with an inline body. "mod tests;" (no brace) is not matched.
 	cfgTestModHead = regexp.MustCompile(`^(?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{`)
@@ -136,6 +139,85 @@ func stripCfgTestModules(body []byte) []byte {
 		pos = end
 	}
 	return append(out, body[pos:]...)
+}
+
+// stripRustComments removes line (//) and nested block (/* ... */) comments
+// from Rust source while preserving string, raw string, and char literals so
+// quoted names in comments (e.g. "CARGO_MANIFEST_DIR" in doc examples) are not
+// mistaken for runtime env literals. Unterminated constructs fail closed by
+// keeping the remainder of the file in the output.
+func stripRustComments(b []byte) []byte {
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); i++ {
+		switch c := b[i]; {
+		case c == '/' && i+1 < len(b) && b[i+1] == '/':
+			for i < len(b) && b[i] != '\n' {
+				i++
+			}
+			if i < len(b) {
+				out = append(out, '\n')
+			}
+		case c == '/' && i+1 < len(b) && b[i+1] == '*':
+			start := i
+			nest := 1
+			i += 2
+			for i < len(b) && nest > 0 {
+				if b[i] == '/' && i+1 < len(b) && b[i+1] == '*' {
+					nest++
+					i += 2
+				} else if b[i] == '*' && i+1 < len(b) && b[i+1] == '/' {
+					nest--
+					i += 2
+				} else {
+					i++
+				}
+			}
+			if nest > 0 {
+				// Fail closed: an unterminated block comment is scanned, not stripped.
+				return append(out, b[start:]...)
+			}
+			out = append(out, ' ')
+			i--
+		case c == 'r' && rawStringStart(b, i) > 0:
+			start := i
+			hashes := rawStringStart(b, i) - 2 - i
+			closer := "\"" + strings.Repeat("#", hashes)
+			if k := strings.Index(string(b[i+hashes+2:]), closer); k >= 0 {
+				end := i + hashes + 2 + k + len(closer)
+				out = append(out, b[start:end]...)
+				i = end - 1
+			} else {
+				return append(out, b[start:]...)
+			}
+		case c == '"':
+			start := i
+			closed := false
+			for i++; i < len(b); i++ {
+				if b[i] == '\\' {
+					i++
+					continue
+				}
+				if b[i] == '"' {
+					closed = true
+					break
+				}
+			}
+			if !closed {
+				return append(out, b[start:]...)
+			}
+			out = append(out, b[start:i+1]...)
+		case c == '\'':
+			if k := charLiteralEnd(b, i); k > 0 {
+				out = append(out, b[i:k+1]...)
+				i = k
+			} else {
+				out = append(out, c)
+			}
+		default:
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // matchingBrace returns the index just past the brace that closes the one at
@@ -279,9 +361,62 @@ func TestStripCfgTestModules(t *testing.T) {
 		{"unicode escape char literal", lexerCase("let p = '\\u{7b}'; let q = '\\x7b';"), []string{"AFTER_DIR"}, []string{"FAKE_HOME"}},
 		{"unterminated raw string keeps the module", "#[cfg(test)]\nmod tests { fn t() { r#\"oops; \"KEPT_HOME\"; } }\nfn z() { \"AFTER_DIR\"; }\n", []string{"AFTER_DIR", "KEPT_HOME"}, nil},
 		{"external test module has no body to remove", "#[cfg(test)]\nmod tests;\nfn z() { \"AFTER\"; }\n", []string{"AFTER"}, nil},
+		{"cfg(all(test, feature)) module is removed", "fn a() { \"REAL\"; }\n#[cfg(all(test, feature = \"parse\"))]\nmod tests {\n    fn t() { \"CARGO_MANIFEST_DIR\"; }\n}\n", []string{"REAL"}, []string{"CARGO_MANIFEST_DIR"}},
+		{"cfg(all(feature, test)) module is removed", "fn a() { \"REAL\"; }\n#[cfg(all(feature = \"parse\", test))]\nmod tests {\n    fn t() { \"FAKE_DIR\"; }\n}\n", []string{"REAL"}, []string{"FAKE_DIR"}},
+		{"cfg(all(not(test), feature)) fails closed and is kept", "#[cfg(all(not(test), feature = \"parse\"))]\nmod prod {\n    fn p() { \"PROD_HOME\"; }\n}\n", []string{"PROD_HOME"}, nil},
+		{"cfg(any(test, feature)) fails closed and is kept", "#[cfg(any(test, feature = \"parse\"))]\nmod shared {\n    fn p() { \"SHARED_DIR\"; }\n}\n", []string{"SHARED_DIR"}, nil},
 	}
 	for _, c := range cases {
 		got := string(stripCfgTestModules([]byte(c.in)))
+		for _, k := range c.keep {
+			if !strings.Contains(got, k) {
+				t.Errorf("%s: %q was removed:\n%s", c.name, k, got)
+			}
+		}
+		for _, d := range c.drop {
+			if strings.Contains(got, d) {
+				t.Errorf("%s: %q survived:\n%s", c.name, d, got)
+			}
+		}
+	}
+}
+
+func TestStripRustComments(t *testing.T) {
+	cases := []struct {
+		name, in string
+		keep     []string
+		drop     []string
+	}{
+		{
+			name: "line and doc comments dropped while code survives",
+			in:   "// e.g. env!(\"CARGO_MANIFEST_DIR\")\n/// \"DOC_HOME\"\nfn f() { env::var(\"CLAUDE_CONFIG_DIR\"); }\n",
+			keep: []string{"CLAUDE_CONFIG_DIR"},
+			drop: []string{"CARGO_MANIFEST_DIR", "DOC_HOME"},
+		},
+		{
+			name: "nested block comments dropped",
+			in:   "/* outer /* \"INNER_DIR\" */ \"OUTER_HOME\" */ fn f() { \"REAL_DIR\"; }\n",
+			keep: []string{"REAL_DIR"},
+			drop: []string{"INNER_DIR", "OUTER_HOME"},
+		},
+		{
+			name: "comment markers inside string and raw string literals preserved",
+			in:   "fn f() { let a = \"// \\\"KEEP_STR_HOME\\\"\"; let b = r#\"/* \"KEEP_RAW_DIR\" */\"#; let c = br#\"// \"KEEP_BR_CONFIG\"\"#; }\n",
+			keep: []string{"KEEP_STR_HOME", "KEEP_RAW_DIR", "KEEP_BR_CONFIG"},
+		},
+		{
+			name: "char literal slash does not start comment",
+			in:   "fn f() { let a = '/'; let b = '/'; let c = \"AFTER_CHAR_DIR\"; }\n",
+			keep: []string{"AFTER_CHAR_DIR"},
+		},
+		{
+			name: "unterminated block comment fails closed",
+			in:   "/* \"UNCLOSED_HOME\"\nfn f() { \"AFTER_DIR\"; }\n",
+			keep: []string{"UNCLOSED_HOME", "AFTER_DIR"},
+		},
+	}
+	for _, c := range cases {
+		got := string(stripRustComments([]byte(c.in)))
 		for _, k := range c.keep {
 			if !strings.Contains(got, k) {
 				t.Errorf("%s: %q was removed:\n%s", c.name, k, got)
@@ -322,7 +457,7 @@ func TestHostConfigEnvCoversWhatDevmapReads(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			body = stripCfgTestModules(body)
+			body = stripRustComments(stripCfgTestModules(body))
 			for _, m := range literal.FindAllSubmatch(body, -1) {
 				seen[string(m[1])] = path
 			}
