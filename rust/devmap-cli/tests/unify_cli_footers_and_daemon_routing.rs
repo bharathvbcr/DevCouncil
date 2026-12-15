@@ -60,7 +60,10 @@ fn run_cli(root: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     cmd.args(["--root", &root.to_string_lossy()])
         .args(args)
         .env_remove("DEVMAP_NO_DAEMON")
-        .env_remove("DEVMAP_AUTOSPAWN");
+        .env_remove("DEVMAP_AUTOSPAWN")
+        // The lazy freshness walk's 30 ms default cancels on a loaded host and
+        // the footer then says "unverified" instead of "stale".
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
