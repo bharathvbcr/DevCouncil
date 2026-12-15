@@ -1354,6 +1354,7 @@ def process_invoices(orders, tax_rate, discount):
     #[test]
     fn group_clones_with_options_supports_multiple_path_prefixes() {
         let mk = |file_path: &str, symbol_name: &str, exact: u64| CloneCandidate {
+            repo: None,
             file_path: file_path.to_string(),
             symbol_name: symbol_name.to_string(),
             qualified_name: format!("{file_path}::{symbol_name}"),
