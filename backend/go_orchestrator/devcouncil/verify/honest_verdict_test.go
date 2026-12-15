@@ -308,3 +308,182 @@ func TestAFileTheTreeCouldNotReadMakesTheRunDegraded(t *testing.T) {
 		t.Fatalf("degraded reasons must name the file and why: %q", joined)
 	}
 }
+
+func writeRepoConfig(t *testing.T, root, body string) {
+	t.Helper()
+	dir := filepath.Join(root, ".devcouncil")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVerifyTaskCollectsCoverageAndEnforcesMinRatioWithoutCallerPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell coverage fixture")
+	}
+	t.Setenv(dcverify.BinaryEnv, testsupport.DCVerify(t))
+	ctx := context.Background()
+	root := modifiedRepo(t)
+	client := plantRepoTask(t, root, "TASK-COV-AUTO", "true")
+
+	// 1. Profile covers the added lines in a.go -> meets min_ratio 0.8 -> verified.
+	writeRepoConfig(t, root, `verification:
+  diff_coverage:
+    enforce: true
+    measure: true
+    min_ratio: 0.8
+    command: "printf 'SF:a.go\nDA:1,1\nDA:2,1\nDA:3,1\nend_of_record\n' > cover.info"
+    profile_path: cover.info
+`)
+	result, gaps, err := verify.VerifyTask(ctx, root, client, "TASK-COV-AUTO", verify.GateState{Mode: "enforce"}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Passed || result.Status != "verified" || !result.CoverageMeasured {
+		t.Fatalf("covered auto-collection should verify: status=%q passed=%v measured=%v skip=%q gaps=%+v",
+			result.Status, result.Passed, result.CoverageMeasured, result.CoverageSkippedReason, gaps)
+	}
+	commandsJSON, _, _ := readRun(t, client.DB, "TASK-COV-AUTO")
+	var cmds []verify.CommandRecord
+	if err := json.Unmarshal([]byte(commandsJSON), &cmds); err != nil {
+		t.Fatalf("commands_json=%s err=%v", commandsJSON, err)
+	}
+	foundCovCmd := false
+	for _, c := range cmds {
+		if strings.Contains(c.Command, "cover.info") && c.ExitCode == 0 {
+			foundCovCmd = true
+		}
+	}
+	if !foundCovCmd {
+		t.Fatalf("expected coverage command in persisted commands_json, got %+v", cmds)
+	}
+
+	// 2. Profile reports 0 hits on added lines -> below min_ratio 0.8 -> blocked with diff_not_exercised.
+	writeRepoConfig(t, root, `verification:
+  diff_coverage:
+    enforce: true
+    measure: true
+    min_ratio: 0.8
+    command: "printf 'SF:a.go\nDA:1,1\nDA:2,0\nDA:3,0\nend_of_record\n' > cover.info"
+    profile_path: cover.info
+`)
+	result, gaps, err = verify.VerifyTask(ctx, root, client, "TASK-COV-AUTO", verify.GateState{Mode: "enforce"}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Passed || result.Status != "blocked" || !result.CoverageMeasured {
+		t.Fatalf("uncovered auto-collection must block: status=%q passed=%v measured=%v gaps=%+v",
+			result.Status, result.Passed, result.CoverageMeasured, gaps)
+	}
+	unexercised := gapsByType(gaps)["diff_not_exercised"]
+	if len(unexercised) != 1 || !unexercised[0].Blocking {
+		t.Fatalf("expected blocking diff_not_exercised gap, got %+v", gaps)
+	}
+}
+
+func TestVerifyTaskFailsClosedWhenCoverageCommandFailsOrOmitsProfile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell coverage fixture")
+	}
+	t.Setenv(dcverify.BinaryEnv, testsupport.DCVerify(t))
+	ctx := context.Background()
+
+	cases := []struct {
+		name    string
+		command string
+	}{
+		{
+			name:    "non-zero exit",
+			command: "echo coverage-boom >&2; exit 2",
+		},
+		{
+			name:    "exits zero without writing profile",
+			command: "true",
+		},
+	}
+
+	for _, tc := range cases {
+		for _, mode := range []string{"enforce", "advisory", "warn"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				root := modifiedRepo(t)
+				client := plantRepoTask(t, root, "TASK-COV-FAIL", "true")
+				writeRepoConfig(t, root, "verification:\n  diff_coverage:\n    enforce: true\n    command: \""+tc.command+"\"\n    profile_path: cover.info\n")
+
+				result, gaps, err := verify.VerifyTask(ctx, root, client, "TASK-COV-FAIL", verify.GateState{Mode: mode}, "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result.Passed || result.Status == "verified" {
+					t.Fatalf("%s (%s): failed coverage collection must never verify: status=%q passed=%v gaps=%+v",
+						tc.name, mode, result.Status, result.Passed, gaps)
+				}
+				unmeasured := gapsByType(gaps)["coverage_unmeasured"]
+				if len(unmeasured) == 0 || !unmeasured[0].Blocking {
+					t.Fatalf("%s (%s): expected blocking coverage_unmeasured gap, got %+v", tc.name, mode, gaps)
+				}
+			})
+		}
+	}
+}
+
+func TestVerifyTaskExplicitCoveragePathBypassesAutoCollection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell coverage fixture")
+	}
+	t.Setenv(dcverify.BinaryEnv, testsupport.DCVerify(t))
+	ctx := context.Background()
+	root := modifiedRepo(t)
+	client := plantRepoTask(t, root, "TASK-COV-OVERRIDE", "true")
+
+	// Configure a failing auto-collection command; passing explicit --coverage should bypass it.
+	writeRepoConfig(t, root, `verification:
+  diff_coverage:
+    enforce: true
+    command: "exit 99"
+    profile_path: cover.info
+`)
+	explicit := filepath.Join(t.TempDir(), "explicit.info")
+	if err := os.WriteFile(explicit, []byte("SF:a.go\nDA:1,1\nDA:2,1\nDA:3,1\nend_of_record\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	result, gaps, err := verify.VerifyTask(ctx, root, client, "TASK-COV-OVERRIDE", verify.GateState{Mode: "enforce"}, "", explicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Passed || result.Status != "verified" || !result.CoverageMeasured {
+		t.Fatalf("explicit coverage path should bypass auto-collection and verify: status=%q passed=%v measured=%v gaps=%+v",
+			result.Status, result.Passed, result.CoverageMeasured, gaps)
+	}
+}
+
+func TestVerifyTaskRefusesSymlinkCoverageProfilePath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink fixture")
+	}
+	t.Setenv(dcverify.BinaryEnv, testsupport.DCVerify(t))
+	ctx := context.Background()
+	root := modifiedRepo(t)
+	client := plantRepoTask(t, root, "TASK-COV-SYMLINK", "true")
+
+	outside := filepath.Join(t.TempDir(), "outside.info")
+	if err := os.WriteFile(outside, []byte("SF:a.go\nDA:1,1\nDA:2,1\nDA:3,1\nend_of_record\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeRepoConfig(t, root, "verification:\n  diff_coverage:\n    enforce: true\n    command: \"ln -sf "+outside+" cover.info\"\n    profile_path: cover.info\n")
+
+	result, gaps, err := verify.VerifyTask(ctx, root, client, "TASK-COV-SYMLINK", verify.GateState{Mode: "enforce"}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Passed || result.Status != "blocked" {
+		t.Fatalf("symlink profile_path must fail closed: status=%q passed=%v gaps=%+v", result.Status, result.Passed, gaps)
+	}
+	unmeasured := gapsByType(gaps)["coverage_unmeasured"]
+	if len(unmeasured) == 0 || !unmeasured[0].Blocking {
+		t.Fatalf("expected blocking coverage_unmeasured gap for symlink profile, got %+v", gaps)
+	}
+}

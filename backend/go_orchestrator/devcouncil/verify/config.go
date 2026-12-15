@@ -11,15 +11,18 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // DiffCoverageConfig controls diff∩coverage measurement and enforcement
 // under `verification.diff_coverage.*` in `.devcouncil/config.yaml`.
 type DiffCoverageConfig struct {
-	Enforce    bool
-	Measure    bool
-	MeasureSet bool
-	MinRatio   float64
+	Enforce     bool
+	Measure     bool
+	MeasureSet  bool
+	MinRatio    float64
+	Command     string
+	ProfilePath string
 }
 
 // ShouldMeasure reports whether diff coverage measurement is enabled.
@@ -112,6 +115,8 @@ var allowedVerificationKeys = map[string]struct{}{
 	"verification.diff_coverage.enforce":                  {},
 	"verification.diff_coverage.measure":                  {},
 	"verification.diff_coverage.min_ratio":                {},
+	"verification.diff_coverage.command":                  {},
+	"verification.diff_coverage.profile_path":             {},
 	"verification.rigor.enabled":                          {},
 	"verification.rigor.coarse_acceptance_proof":          {},
 	"verification.rigor.effort_heuristics":                {},
@@ -284,6 +289,19 @@ func LoadVerificationConfig(root string) VerificationConfig {
 		return f, true, nil
 	}
 
+	parseStringKey := func(key string) (val string, present bool, err error) {
+		raw, hasVal := layer.Values[key]
+		line, hasLine := layer.Lines[key]
+		if !hasVal && !hasLine {
+			return "", false, nil
+		}
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return "", true, fmt.Errorf("%s:%d: %s must be a non-empty string", path, line, key)
+		}
+		return s, true, nil
+	}
+
 	if v, ok, err := parseBoolKey("verification.diff_coverage.enforce"); err != nil {
 		cfg.Err = err.Error()
 		return cfg
@@ -302,6 +320,23 @@ func LoadVerificationConfig(root string) VerificationConfig {
 		return cfg
 	} else if ok {
 		cfg.DiffCoverage.MinRatio = v
+	}
+	if v, ok, err := parseStringKey("verification.diff_coverage.command"); err != nil {
+		cfg.Err = err.Error()
+		return cfg
+	} else if ok {
+		cfg.DiffCoverage.Command = v
+	}
+	if v, ok, err := parseStringKey("verification.diff_coverage.profile_path"); err != nil {
+		cfg.Err = err.Error()
+		return cfg
+	} else if ok {
+		if pathErr := safefile.ValidRepoPath(v); pathErr != nil {
+			line := layer.Lines["verification.diff_coverage.profile_path"]
+			cfg.Err = fmt.Sprintf("%s:%d: verification.diff_coverage.profile_path is invalid: %v", path, line, pathErr)
+			return cfg
+		}
+		cfg.DiffCoverage.ProfilePath = v
 	}
 
 	if v, ok, err := parseBoolKey("verification.rigor.enabled"); err != nil {
@@ -365,6 +400,17 @@ func LoadVerificationConfig(root string) VerificationConfig {
 		return cfg
 	} else if ok {
 		cfg.Execution.CommandTimeoutSeconds = v
+	}
+
+	if !cfg.DiffCoverage.ShouldMeasure() && (cfg.DiffCoverage.Enforce || cfg.Rigor.EnforceCoverageOnHard) {
+		line := layer.Lines["verification.diff_coverage.measure"]
+		cfg.Err = fmt.Sprintf("%s:%d: verification.diff_coverage.measure: false cannot be combined with coverage enforcement (verification.diff_coverage.enforce or verification.rigor.enforce_coverage_on_hard)", path, line)
+		return cfg
+	}
+	if cfg.DiffCoverage.Command != "" && cfg.DiffCoverage.ProfilePath == "" {
+		line := layer.Lines["verification.diff_coverage.command"]
+		cfg.Err = fmt.Sprintf("%s:%d: verification.diff_coverage.command requires verification.diff_coverage.profile_path", path, line)
+		return cfg
 	}
 
 	return cfg

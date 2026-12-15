@@ -128,7 +128,50 @@ func rigorSkipped(reason, coverageReason string) rigorOutcome {
 // Tool state is the only thing the second pass reads, and the secret gate the
 // only gate: see addToolStateSecretScan.
 func runRigorGates(ctx context.Context, in Input, taskID string, planned []string) rigorOutcome {
-	return addToolStateSecretScan(ctx, in, taskID, runDiffRigorGates(ctx, in, taskID, planned))
+	return runRigorGatesWithCoverageErr(ctx, in, taskID, planned, "")
+}
+
+func runRigorGatesWithCoverageErr(ctx context.Context, in Input, taskID string, planned []string, coverageCollectErr string) rigorOutcome {
+	return addToolStateSecretScan(ctx, in, taskID, runDiffRigorGatesWithCoverageErr(ctx, in, taskID, planned, coverageCollectErr))
+}
+
+func coverageEnforced(cfg DiffCoverageConfig, rigor RigorConfig, difficulty string) bool {
+	return cfg.Enforce || (rigor.EnforceCoverageOnHard && strings.EqualFold(strings.TrimSpace(difficulty), "hard"))
+}
+
+func coverageUnmeasuredGap(taskID, reason string, unmeasured []string) Gap {
+	desc := "Diff coverage enforcement is active, but changed executable files were not measured"
+	if len(unmeasured) > 0 {
+		desc += ": " + strings.Join(unmeasured, ", ")
+	}
+	if reason != "" {
+		desc += " (" + reason + ")"
+	}
+	desc += "."
+	evidence := make([]string, 0, len(unmeasured)+1)
+	if reason != "" {
+		evidence = append(evidence, reason)
+	}
+	for _, f := range unmeasured {
+		evidence = append(evidence, "unmeasured: "+f)
+	}
+	fix := "Configure verification.diff_coverage.command and verification.diff_coverage.profile_path " +
+		"in .devcouncil/config.yaml so the verifier collects coverage automatically, or pass " +
+		"--coverage PATH to `devcouncil verify`, then re-verify."
+	if len(unmeasured) > 0 {
+		fix = "Ensure the coverage command or --coverage profile executes and records the changed file(s) (" +
+			strings.Join(unmeasured, ", ") + "), then re-verify."
+	}
+	return Gap{
+		ID:             StableGapID(taskID, "COVERAGE-UNMEASURED"),
+		Severity:       "high",
+		GapType:        "coverage_unmeasured",
+		TaskID:         taskID,
+		Description:    desc,
+		Evidence:       evidence,
+		RecommendedFix: fix,
+		Blocking:       true,
+	}
 }
 
 // runDiffRigorGates spawns dcverify for one task's diff.
@@ -139,10 +182,23 @@ func runRigorGates(ctx context.Context, in Input, taskID string, planned []strin
 // skip, because a verifier that is present and broken is a different situation
 // from one that was never installed.
 func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []string) rigorOutcome {
+	return runDiffRigorGatesWithCoverageErr(ctx, in, taskID, planned, "")
+}
+
+func runDiffRigorGatesWithCoverageErr(ctx context.Context, in Input, taskID string, planned []string, coverageCollectErr string) rigorOutcome {
+	difficulty := in.Difficulty
+	if difficulty == "" && in.Task != nil {
+		difficulty = in.Task.Difficulty
+	}
+	enforcingCoverage := coverageEnforced(in.VerificationConfig.DiffCoverage, in.VerificationConfig.Rigor, difficulty)
+
 	// Coverage's own reason is resolved first, because it is true regardless of
 	// whether the findings gates run: there is nothing to measure in an empty
 	// diff, and nothing to measure against without a profile.
 	coverageReason := "coverage profile not supplied"
+	if coverageCollectErr != "" {
+		coverageReason = coverageCollectErr
+	}
 	if in.DiffEmpty || strings.TrimSpace(in.DiffContent) == "" {
 		coverageReason = "no diff to measure"
 	}
@@ -153,6 +209,9 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 				"or point "+dcverify.BinaryEnv+" at a build",
 			coverageReason)
 		out.unavailable = true
+		if enforcingCoverage && coverageCollectErr == "" && !in.DiffEmpty && strings.TrimSpace(in.DiffContent) != "" && hasCodeChanges(in.ChangedFiles) {
+			out.gaps = append(out.gaps, coverageUnmeasuredGap(taskID, coverageReason, nil))
+		}
 		return out
 	}
 	// A name list with an empty body is not "nothing changed". git diff HEAD
@@ -247,10 +306,6 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 	}
 	if out.coverageMeasured {
 		cov := result.Coverage()
-		difficulty := in.Difficulty
-		if difficulty == "" && in.Task != nil {
-			difficulty = in.Task.Difficulty
-		}
 		out.gaps = append(out.gaps, gapsFromCoverage(taskID, cov, in.VerificationConfig.DiffCoverage, in.VerificationConfig.Rigor, difficulty)...)
 		if len(cov.Unmeasured) > 0 {
 			// A profile that says nothing about a changed executable file has
@@ -260,9 +315,18 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 			out.coverageSkippedReason = "the coverage profile does not cover " + itoa(len(cov.Unmeasured)) +
 				" changed file(s): " + strings.Join(cov.Unmeasured, ", ") +
 				" (path not matched, or not part of the profiled run)"
+			if enforcingCoverage {
+				out.gaps = append(out.gaps, coverageUnmeasuredGap(taskID, out.coverageSkippedReason, cov.Unmeasured))
+			}
 		}
 	} else {
 		out.coverageSkippedReason = coverageReason
+		if enforcingCoverage && coverageCollectErr == "" {
+			unmeasured := result.Coverage().Unmeasured
+			if len(unmeasured) > 0 || hasCodeChanges(in.ChangedFiles) {
+				out.gaps = append(out.gaps, coverageUnmeasuredGap(taskID, coverageReason, unmeasured))
+			}
+		}
 	}
 	if gap, ok := gapFromSubstance(taskID, result.Substance); ok {
 		out.gaps = append(out.gaps, gap)
@@ -597,7 +661,7 @@ func gapsFromFindingsWithWaivers(
 // gaps at all, and emitting nothing from that would be reporting a fully
 // exercised diff for a run that measured nothing.
 func gapsFromCoverage(taskID string, coverage dcverify.Coverage, cfg DiffCoverageConfig, rigor RigorConfig, difficulty string) []Gap {
-	enforcing := cfg.Enforce || (rigor.EnforceCoverageOnHard && strings.EqualFold(strings.TrimSpace(difficulty), "hard"))
+	enforcing := coverageEnforced(cfg, rigor, difficulty)
 	gaps := make([]Gap, 0, len(coverage.Gaps))
 	for _, gap := range coverage.Gaps {
 		lines := make([]string, 0, len(gap.UncoveredLines))

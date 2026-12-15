@@ -19,6 +19,7 @@ var categoryByGapType = map[string]string{
 	"test_failed":                     "fix_code",
 	"invalid_verification_command":    "fix_verification",
 	"acceptance_criteria_unproven":    "add_test",
+	"coverage_unmeasured":             "fix_verification",
 	"diff_not_exercised":              "add_test",
 	"missing_test":                    "add_test",
 	"security_risk":                   "security",

@@ -385,3 +385,141 @@ func slicesContains(haystack []string, needle string) bool {
 	}
 	return false
 }
+
+const cleanRustDiff = `diff --git a/src/handler.rs b/src/handler.rs
+--- a/src/handler.rs
++++ b/src/handler.rs
+@@ -1,0 +1,4 @@
++pub fn add(a: i32, b: i32) -> i32 {
++    let sum = a + b;
++    sum
++}
+`
+
+const docsOnlyDiff = `diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1,0 +1,3 @@
++# Overview
++Documentation update for coverage enforcement.
++
+`
+
+func TestEnforcedCoverageWithoutProfileFailsClosed(t *testing.T) {
+	configs := []struct {
+		name       string
+		cfg        verify.VerificationConfig
+		difficulty string
+	}{
+		{
+			name: "diff_coverage.enforce",
+			cfg: verify.VerificationConfig{
+				DiffCoverage: verify.DiffCoverageConfig{Enforce: true, Measure: true, MeasureSet: true},
+			},
+			difficulty: "easy",
+		},
+		{
+			name: "rigor.enforce_coverage_on_hard",
+			cfg: verify.VerificationConfig{
+				DiffCoverage: verify.DiffCoverageConfig{Measure: true, MeasureSet: true},
+				Rigor:        verify.RigorConfig{Enabled: true, EnabledSet: true, EnforceCoverageOnHard: true},
+			},
+			difficulty: "hard",
+		},
+	}
+
+	for _, tc := range configs {
+		for _, mode := range []string{"enforce", "advisory", "warn"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				in := withRigor(t, "TASK-COV-NOPROFILE", mode)
+				in.DiffContent = cleanRustDiff
+				in.Difficulty = tc.difficulty
+				in.Task.Difficulty = tc.difficulty
+				in.VerificationConfig = tc.cfg
+
+				gaps, meta := verify.Run(context.Background(), in)
+				result := verify.ToMCP("TASK-COV-NOPROFILE", gaps, meta)
+				if result.Passed || result.Status == "verified" {
+					t.Fatalf("enforced coverage without profile passed: status=%q passed=%v gaps=%+v",
+						result.Status, result.Passed, gaps)
+				}
+				unmeasured := gapsByType(gaps)["coverage_unmeasured"]
+				if len(unmeasured) == 0 || !unmeasured[0].Blocking {
+					t.Fatalf("expected blocking coverage_unmeasured gap, got %+v", gaps)
+				}
+				if result.CoverageMeasured {
+					t.Errorf("coverage_measured = true, want false")
+				}
+			})
+		}
+	}
+}
+
+func TestEnforcedCoverageWithUnmeasuredFilesFailsClosed(t *testing.T) {
+	profile := filepath.Join(t.TempDir(), "lcov.info")
+	if err := os.WriteFile(profile, []byte("SF:src/other.rs\nDA:1,1\nend_of_record\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, mode := range []string{"enforce", "advisory", "warn"} {
+		t.Run(mode, func(t *testing.T) {
+			in := withRigor(t, "TASK-COV-UNMEASURED", mode)
+			in.DiffContent = cleanRustDiff
+			in.CoveragePath = profile
+			in.VerificationConfig = verify.VerificationConfig{
+				DiffCoverage: verify.DiffCoverageConfig{Enforce: true, Measure: true, MeasureSet: true},
+			}
+
+			gaps, meta := verify.Run(context.Background(), in)
+			result := verify.ToMCP("TASK-COV-UNMEASURED", gaps, meta)
+			if result.Passed || result.Status == "verified" {
+				t.Fatalf("enforced coverage with unmeasured file passed: status=%q passed=%v gaps=%+v",
+					result.Status, result.Passed, gaps)
+			}
+			unmeasured := gapsByType(gaps)["coverage_unmeasured"]
+			if len(unmeasured) == 0 || !unmeasured[0].Blocking {
+				t.Fatalf("expected blocking coverage_unmeasured gap, got %+v", gaps)
+			}
+			if !strings.Contains(unmeasured[0].Description, "src/handler.rs") {
+				t.Errorf("gap description %q should name unmeasured file src/handler.rs", unmeasured[0].Description)
+			}
+		})
+	}
+}
+
+func TestDocsOnlyDiffSkipsCoverageCollectionAndDoesNotFailClosed(t *testing.T) {
+	ranCommand := false
+	in := withRigor(t, "TASK-DOCS-ONLY", "enforce")
+	in.Task.PlannedFiles = []dc.PlannedFile{{Path: "README.md", AllowedChange: dc.ChangeModify}}
+	in.Task.Difficulty = "hard"
+	in.Difficulty = "hard"
+	in.ChangedFiles = []string{"README.md"}
+	in.DiffContent = docsOnlyDiff
+	in.VerificationConfig = verify.VerificationConfig{
+		DiffCoverage: verify.DiffCoverageConfig{
+			Enforce:     true,
+			Measure:     true,
+			MeasureSet:  true,
+			Command:     "exit 1",
+			ProfilePath: "cover.info",
+		},
+		Rigor: verify.RigorConfig{Enabled: true, EnabledSet: true, EnforceCoverageOnHard: true},
+	}
+	in.RunCommand = func(cmd string) verify.CommandOutcome {
+		ranCommand = true
+		return verify.CommandOutcome{ExitCode: 1, Stderr: "should not run on docs-only diff"}
+	}
+
+	gaps, meta := verify.Run(context.Background(), in)
+	result := verify.ToMCP("TASK-DOCS-ONLY", gaps, meta)
+	if ranCommand {
+		t.Fatal("coverage command should not execute for docs-only diff")
+	}
+	if !result.Passed || result.Status != "verified" {
+		t.Fatalf("docs-only diff failed closed unexpectedly: status=%q passed=%v gaps=%+v degraded=%v",
+			result.Status, result.Passed, gaps, result.DegradedReasons)
+	}
+	if len(gapsByType(gaps)["coverage_unmeasured"]) != 0 {
+		t.Fatalf("docs-only diff should not emit coverage_unmeasured: %+v", gaps)
+	}
+}

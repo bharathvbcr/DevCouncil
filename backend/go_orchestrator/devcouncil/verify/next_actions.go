@@ -68,6 +68,11 @@ func actionText(g Gap, file *string) string {
 			loc += ")"
 		}
 		return "Add or extend a test that executes the changed lines" + loc + ", then re-verify."
+	case "coverage_unmeasured":
+		if g.RecommendedFix != "" {
+			return g.RecommendedFix
+		}
+		return "Configure verification.diff_coverage.command and verification.diff_coverage.profile_path in .devcouncil/config.yaml, or pass --coverage PATH to devcouncil verify, then re-verify."
 	case "acceptance_criteria_unproven", "missing_test":
 		return "Provide a passing verification command that proves this acceptance criterion."
 	case "security_risk":

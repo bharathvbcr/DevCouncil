@@ -303,3 +303,86 @@ func TestGapsFromCoverageEnforcesMinRatioAndHardDifficulty(t *testing.T) {
 		t.Fatalf("easy task with enforce=false = %+v, want non-blocking", gapsEasy)
 	}
 }
+
+func TestLoadVerificationConfigDiffCoverageCommandAndContradictions(t *testing.T) {
+	// Valid command + profile_path.
+	root := t.TempDir()
+	dir := filepath.Join(root, ".devcouncil")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	valid := `verification:
+  diff_coverage:
+    enforce: true
+    measure: true
+    min_ratio: 0.75
+    command: "go test -coverprofile=cover.out ./..."
+    profile_path: cover.out
+`
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(valid), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := LoadVerificationConfig(root)
+	if cfg.Err != "" {
+		t.Fatalf("valid diff_coverage command+profile_path errored: %s", cfg.Err)
+	}
+	if cfg.DiffCoverage.Command != "go test -coverprofile=cover.out ./..." {
+		t.Errorf("DiffCoverage.Command = %q, want %q", cfg.DiffCoverage.Command, "go test -coverprofile=cover.out ./...")
+	}
+	if cfg.DiffCoverage.ProfilePath != "cover.out" {
+		t.Errorf("DiffCoverage.ProfilePath = %q, want %q", cfg.DiffCoverage.ProfilePath, "cover.out")
+	}
+
+	// Invalid / contradictory combinations must be rejected.
+	cases := []struct {
+		name    string
+		body    string
+		wantSub string
+	}{
+		{
+			name:    "command without profile_path",
+			body:    "verification:\n  diff_coverage:\n    command: \"go test -coverprofile=cover.out ./...\"\n",
+			wantSub: "profile_path",
+		},
+		{
+			name:    "measure false with diff_coverage.enforce true",
+			body:    "verification:\n  diff_coverage:\n    measure: false\n    enforce: true\n",
+			wantSub: "measure",
+		},
+		{
+			name:    "measure false with rigor.enforce_coverage_on_hard true",
+			body:    "verification:\n  diff_coverage:\n    measure: false\n  rigor:\n    enforce_coverage_on_hard: true\n",
+			wantSub: "measure",
+		},
+		{
+			name:    "profile_path escapes repo root",
+			body:    "verification:\n  diff_coverage:\n    command: \"true\"\n    profile_path: \"../outside.out\"\n",
+			wantSub: "profile_path",
+		},
+		{
+			name:    "profile_path is absolute",
+			body:    "verification:\n  diff_coverage:\n    command: \"true\"\n    profile_path: \"/tmp/cover.out\"\n",
+			wantSub: "profile_path",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := t.TempDir()
+			d := filepath.Join(r, ".devcouncil")
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(d, "config.yaml"), []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			c := LoadVerificationConfig(r)
+			if c.Err == "" {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+			if !strings.Contains(c.Err, tc.wantSub) {
+				t.Errorf("error %q does not contain %q", c.Err, tc.wantSub)
+			}
+		})
+	}
+}

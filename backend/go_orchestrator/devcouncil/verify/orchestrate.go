@@ -8,10 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -20,7 +21,9 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
 // AllowedNextToolsForVerify names the tools an agent may call after a verify.
@@ -330,11 +333,46 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		}
 	}
 
+	// Automatic in-verifier coverage collection when configured, no explicit
+	// --coverage override was supplied, and the diff has executable code changes.
+	coverageCollectErr := ""
+	if in.CoveragePath == "" &&
+		in.VerificationConfig.Err == "" &&
+		in.VerificationConfig.DiffCoverage.ShouldMeasure() &&
+		strings.TrimSpace(in.VerificationConfig.DiffCoverage.Command) != "" &&
+		!in.DiffEmpty &&
+		strings.TrimSpace(in.DiffContent) != "" &&
+		hasCodeChanges(in.ChangedFiles) &&
+		!verificationSkipped(in.GateMode) &&
+		sandboxInitErr == nil {
+		collectedPath, cleanup, rec, covGap, collectErr := collectCoverageProfile(
+			taskID, in.Root, in.VerificationConfig.DiffCoverage, in.RunCommand,
+		)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if rec != nil {
+			meta.Commands = append(meta.Commands, *rec)
+		}
+		if oracleSnap != nil {
+			if oracleGaps := VerifyOracleSnapshot(taskID, in.Root, *oracleSnap); len(oracleGaps) > 0 {
+				gaps = append(gaps, oracleGaps...)
+			}
+		}
+		if covGap != nil {
+			gaps = append(gaps, *covGap)
+		}
+		if collectedPath != "" {
+			in.CoveragePath = collectedPath
+		}
+		coverageCollectErr = collectErr
+	}
+
 	// Stub detection, secret scanning and diff∩coverage, all of which live in
 	// dcverify. The outcome carries its own account of what ran: never
 	// coverage_measured=true for "could not measure", and never an empty
 	// RigorApplied that a reader could take for "no findings".
-	rigor := runRigorGates(ctx, in, taskID, plannedExpectingChange(planned))
+	rigor := runRigorGatesWithCoverageErr(ctx, in, taskID, plannedExpectingChange(planned), coverageCollectErr)
 	gaps = append(gaps, rigor.gaps...)
 	if len(rigor.orphans) > 0 {
 		gaps = append(gaps, DetectOrphanDiffGapsWith(judge, taskID, planned, rigor.orphans, in.AddedFiles)...)
@@ -1340,6 +1378,249 @@ func allowNoRigor() bool {
 		return true
 	}
 	return false
+}
+
+// maxCoverageProfileBytes bounds a collected coverage profile copied into the
+// verifier's temporary staging file.
+const maxCoverageProfileBytes = 64 << 20
+
+// collectCoverageProfile executes the repository-configured coverage command
+// under the verifier's command runner, validates that profile_path stays within
+// root without following untrusted symlinks, and stages the profile into a
+// verifier-owned temporary file for dcverify.
+func collectCoverageProfile(
+	taskID, root string,
+	cfg DiffCoverageConfig,
+	run func(string) CommandOutcome,
+) (profilePath string, cleanup func(), rec *CommandRecord, gap *Gap, collectErr string) {
+	cmd := strings.TrimSpace(cfg.Command)
+	rel := strings.TrimSpace(cfg.ProfilePath)
+	fail := func(reason, desc, fix string, evidence ...string) (string, func(), *CommandRecord, *Gap, string) {
+		c := cmd
+		g := &Gap{
+			ID:               StableGapID(taskID, "COVERAGE-COLLECT"),
+			Severity:         "high",
+			GapType:          "coverage_unmeasured",
+			TaskID:           taskID,
+			Description:      desc,
+			Evidence:         evidence,
+			RecommendedFix:   fix,
+			Blocking:         true,
+			SuggestedCommand: strPtr(c),
+		}
+		return "", nil, rec, g, reason
+	}
+
+	if rel == "" {
+		reason := "verification.diff_coverage.command is configured without verification.diff_coverage.profile_path"
+		return fail(reason,
+			"Coverage collection could not run: "+reason+".",
+			"Set verification.diff_coverage.profile_path in .devcouncil/config.yaml to the repo-relative profile path written by the coverage command, then re-verify.",
+			reason)
+	}
+	if err := safefile.ValidRepoPath(rel); err != nil {
+		reason := fmt.Sprintf("invalid coverage profile_path %q: %v", rel, err)
+		return fail(reason,
+			"Coverage collection refused an unsafe profile_path: "+reason+".",
+			"Set verification.diff_coverage.profile_path to a relative path inside the repository root, then re-verify.",
+			reason)
+	}
+	cleanRel := filepath.ToSlash(filepath.Clean(rel))
+	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
+		reason := fmt.Sprintf("invalid coverage profile_path %q", rel)
+		return fail(reason,
+			"Coverage collection refused an unsafe profile_path: "+reason+".",
+			"Set verification.diff_coverage.profile_path to a relative file path inside the repository root, then re-verify.",
+			reason)
+	}
+	if root == "" {
+		reason := "repository root is empty, so coverage profile_path cannot be validated"
+		return fail(reason,
+			"Coverage collection could not validate profile_path: "+reason+".",
+			"Run verification from a valid repository root, then re-verify.",
+			reason)
+	}
+	rootFS, err := os.OpenRoot(root)
+	if err != nil {
+		reason := fmt.Sprintf("could not open repository root for coverage profile validation: %v", err)
+		return fail(reason,
+			"Coverage collection could not open repository root: "+err.Error()+".",
+			"Ensure the repository root is readable, then re-verify.",
+			reason)
+	}
+	defer func() { _ = rootFS.Close() }()
+
+	// Pre-run hygiene: refuse pre-existing symlinks/non-regular files at
+	// profile_path and remove any stale regular file so a previous run's output
+	// cannot masquerade as fresh coverage.
+	if info, lerr := rootFS.Lstat(cleanRel); lerr == nil {
+		if !info.Mode().IsRegular() {
+			reason := fmt.Sprintf("coverage profile_path %q is not a regular file (refusing symlinks and special files)", cleanRel)
+			return fail(reason,
+				"Coverage collection refused profile_path "+cleanRel+": not a regular file (symlinks and special files are not allowed).",
+				"Remove the symlink or special file at "+cleanRel+" and ensure the coverage command writes a regular file inside the repository root, then re-verify.",
+				reason)
+		}
+		if rmErr := rootFS.Remove(cleanRel); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
+			reason := fmt.Sprintf("could not clear stale coverage profile %q: %v", cleanRel, rmErr)
+			return fail(reason,
+				"Coverage collection could not clear stale profile "+cleanRel+": "+rmErr.Error()+".",
+				"Ensure "+cleanRel+" is writable or removable inside the repository root, then re-verify.",
+				reason)
+		}
+	} else if !errors.Is(lerr, fs.ErrNotExist) {
+		reason := fmt.Sprintf("coverage profile_path %q failed containment check: %v", cleanRel, lerr)
+		return fail(reason,
+			"Coverage collection refused profile_path "+cleanRel+": "+lerr.Error()+".",
+			"Ensure "+cleanRel+" and its parent directories stay within the repository root without untrusted symlinks, then re-verify.",
+			reason)
+	}
+
+	if run == nil {
+		r := CommandRecord{Command: cmd, ExitCode: -1, Skipped: true, Reason: "command runner unavailable"}
+		rec = &r
+		reason := "coverage collection command could not run: command runner unavailable"
+		return fail(reason,
+			"Coverage collection command '"+cmd+"' could not run: command runner unavailable.",
+			"Run verification with a command runner enabled, or pass --coverage PATH to `devcouncil verify`, then re-verify.",
+			reason)
+	}
+
+	began := time.Now()
+	outcome := run(cmd)
+	r := commandRecord(cmd, outcome, time.Since(began))
+	rec = &r
+
+	if outcome.TimedOut {
+		why := outcome.Reason
+		if why == "" {
+			why = "stopped before it finished"
+		}
+		reason := fmt.Sprintf("coverage collection command timed out (%s)", why)
+		return fail(reason,
+			"Coverage collection command did not finish: '"+cmd+"' ("+why+").",
+			"Fix what hangs or increase execution.command_timeout in .devcouncil/config.yaml, then re-verify.",
+			reason, truncate(outcome.Summary, 500))
+	}
+	if outcome.Skipped {
+		why := outcome.Reason
+		if why == "" {
+			why = "skipped"
+		}
+		if outcome.SandboxUnavailable {
+			c := cmd
+			g := &Gap{
+				ID:               StableGapID(taskID, "ORACLE-SANDBOX-UNAVAILABLE", cmd),
+				Severity:         "critical",
+				GapType:          "rigor_check_unavailable",
+				TaskID:           taskID,
+				Description:      "Read-only verification sandbox unavailable (ORACLE-SANDBOX-UNAVAILABLE); refusing to execute coverage command '" + cmd + "' unsandboxed: " + why + ".",
+				Evidence:         []string{"ORACLE-SANDBOX-UNAVAILABLE", why},
+				RecommendedFix:   "Install and enable the OS read-only verification sandbox (`bwrap` with user/mount namespaces on Linux, or `/usr/bin/sandbox-exec` on macOS) before re-running verification.",
+				Blocking:         true,
+				SuggestedCommand: &c,
+			}
+			return "", nil, rec, g, "coverage collection command skipped: " + why
+		}
+		reason := fmt.Sprintf("coverage collection command skipped (%s)", why)
+		return fail(reason,
+			"Coverage collection command '"+cmd+"' was skipped: "+why+".",
+			"Fix verification.diff_coverage.command in .devcouncil/config.yaml, then re-verify.",
+			reason)
+	}
+	if outcome.ExitCode != 0 {
+		summary := outcome.Summary
+		if summary == "" {
+			summary = strings.TrimSpace(outcome.Stderr)
+		}
+		if summary == "" {
+			summary = strings.TrimSpace(outcome.Stdout)
+		}
+		reason := fmt.Sprintf("coverage collection command failed with exit code %d", outcome.ExitCode)
+		return fail(reason,
+			"Coverage collection command failed: '"+cmd+"' (exit code "+itoa(outcome.ExitCode)+").",
+			"Fix the failing tests or coverage command, then re-verify: "+cmd,
+			"exit code "+itoa(outcome.ExitCode)+": "+truncate(summary, 500))
+	}
+
+	// Post-run validation: verify profile_path exists inside rootFS as a
+	// non-empty regular file (no symlinks) and stage a copy into a
+	// verifier-owned temp file for dcverify.
+	info, err := rootFS.Lstat(cleanRel)
+	if err != nil {
+		reason := fmt.Sprintf("coverage command exited 0 but did not write profile_path %q: %v", cleanRel, err)
+		return fail(reason,
+			"Coverage collection command '"+cmd+"' exited 0 but did not write profile_path "+cleanRel+": "+err.Error()+".",
+			"Ensure verification.diff_coverage.command writes a valid coverage profile to "+cleanRel+", then re-verify.",
+			reason)
+	}
+	if !info.Mode().IsRegular() {
+		reason := fmt.Sprintf("coverage profile_path %q is not a regular file (refusing symlinks and special files)", cleanRel)
+		return fail(reason,
+			"Coverage collection produced a non-regular file at "+cleanRel+" (symlinks and special files are refused).",
+			"Ensure verification.diff_coverage.command writes a regular file directly to "+cleanRel+" inside the repository root, then re-verify.",
+			reason)
+	}
+	f, err := rootFS.Open(cleanRel)
+	if err != nil {
+		reason := fmt.Sprintf("could not open coverage profile %q inside repository root: %v", cleanRel, err)
+		return fail(reason,
+			"Coverage collection could not read profile "+cleanRel+": "+err.Error()+".",
+			"Ensure "+cleanRel+" is a readable regular file inside the repository root, then re-verify.",
+			reason)
+	}
+	defer func() { _ = f.Close() }()
+
+	fInfo, err := f.Stat()
+	if err != nil || !fInfo.Mode().IsRegular() {
+		reason := fmt.Sprintf("coverage profile %q is not a readable regular file", cleanRel)
+		return fail(reason,
+			"Coverage collection refused profile "+cleanRel+": not a readable regular file.",
+			"Ensure verification.diff_coverage.command writes a regular file to "+cleanRel+", then re-verify.",
+			reason)
+	}
+	if fInfo.Size() == 0 {
+		reason := fmt.Sprintf("coverage profile %q is empty", cleanRel)
+		return fail(reason,
+			"Coverage collection command '"+cmd+"' wrote an empty profile at "+cleanRel+".",
+			"Ensure verification.diff_coverage.command produces non-empty coverage output at "+cleanRel+", then re-verify.",
+			reason)
+	}
+	if fInfo.Size() > maxCoverageProfileBytes {
+		reason := fmt.Sprintf("coverage profile %q exceeds size cap (%d bytes)", cleanRel, maxCoverageProfileBytes)
+		return fail(reason,
+			"Coverage collection profile "+cleanRel+" exceeded the maximum allowed size.",
+			"Limit coverage collection to the relevant packages so the profile stays under 64 MiB, then re-verify.",
+			reason)
+	}
+
+	tmp, err := os.CreateTemp("", "devcouncil-coverage-*.profile")
+	if err != nil {
+		reason := fmt.Sprintf("could not create verifier temp file for coverage profile: %v", err)
+		return fail(reason,
+			"Coverage collection could not stage profile "+cleanRel+": "+err.Error()+".",
+			"Ensure the host temporary directory is writable, then re-verify.",
+			reason)
+	}
+	tmpPath := tmp.Name()
+	if _, err := io.Copy(tmp, io.LimitReader(f, maxCoverageProfileBytes+1)); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		reason := fmt.Sprintf("could not copy coverage profile %q: %v", cleanRel, err)
+		return fail(reason,
+			"Coverage collection could not read profile "+cleanRel+": "+err.Error()+".",
+			"Ensure "+cleanRel+" is readable, then re-verify.",
+			reason)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		reason := fmt.Sprintf("could not finalize staged coverage profile: %v", err)
+		return fail(reason,
+			"Coverage collection could not stage profile "+cleanRel+": "+err.Error()+".",
+			"Ensure the host temporary directory is writable, then re-verify.",
+			reason)
+	}
+	return tmpPath, func() { _ = os.Remove(tmpPath) }, rec, nil, ""
 }
 
 // hasCodeChanges reports whether changedFiles contains at least one executable

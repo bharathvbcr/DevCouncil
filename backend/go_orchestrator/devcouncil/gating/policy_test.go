@@ -19,6 +19,7 @@ func TestHardSafety(t *testing.T) {
 	for _, kind := range []string{
 		"acceptance_criteria_unproven",
 		"llm_review_unproven",
+		"coverage_unmeasured",
 		"gate_config_invalid",
 		"verify_env_config_invalid",
 		"verification_config_invalid",

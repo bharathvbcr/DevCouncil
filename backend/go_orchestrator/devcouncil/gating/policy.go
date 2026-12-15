@@ -36,6 +36,10 @@ var HardSafetyGapTypes = map[string]struct{}{
 	"lean_tcb":            {},
 	"unattested_test_run": {},
 	"oracle_tampering":    {},
+	// Enforced diff coverage that could not be measured (missing profile,
+	// incomplete profile, or failed coverage collection) must never be demoted
+	// under advisory/warn modes: absence of coverage evidence is not a pass.
+	"coverage_unmeasured": {},
 	// Invalid gate, verification-environment, or verification-policy config
 	// must never be demoted under advisory/warn modes: a broken config fails
 	// closed.
