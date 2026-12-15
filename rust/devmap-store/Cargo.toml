@@ -225,7 +225,13 @@ required-features = ["parse"]
 name = "v31_edge_snapshot_and_status_summary"
 required-features = ["parse"]
 
-# v35: persisted normalized symbol docstrings on payload_nodes / generation_nodes.
+# Package manifest (schema v39) round-trip and pruning tests build generations from
+# extracted source and write them with `save_generation_with_opts`.
+[[test]]
+name = "package_manifests_roundtrip"
+required-features = ["parse"]
+
+# v40: persisted normalized symbol docstrings on payload_nodes / generation_nodes.
 [[test]]
 name = "v31_persisted_docstrings"
 required-features = ["parse"]

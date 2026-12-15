@@ -123,9 +123,9 @@ fn fresh_v31_store_persists_normalized_docstrings() {
     );
 
     // Verify reader_compat records MIN_READER_SCHEMA_VERSION == 30.
-    assert_eq!(CURRENT_SCHEMA_VERSION, 35);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 40);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
-    assert_eq!(SCHEMA_READER_FLOORS.last(), Some(&(35, 30)));
+    assert_eq!(SCHEMA_READER_FLOORS.last(), Some(&(40, 30)));
     let floor: i32 = conn
         .query_row(
             "SELECT min_reader_schema FROM reader_compat WHERE singleton = 1",
@@ -185,14 +185,14 @@ fn v30_store_migrates_to_v31_and_backfills_docstrings() {
                 ON g.id >= r.valid_from
                AND (r.valid_to IS NULL OR g.id < r.valid_to)
               JOIN payload_nodes n ON n.payload_id = r.payload_id;
-            PRAGMA user_version = 34;
+            PRAGMA user_version = 39;
             ",
         )
-        .expect("downgrade to v34 shape");
+        .expect("downgrade to v39 shape");
     }
 
-    // Re-open as writer: migrates v34 -> v35, backfills docstrings, and passes validate_schema.
-    let migrated = Store::open(&db).expect("migrate v34 to v35");
+    // Re-open as writer: migrates v39 -> v40, backfills docstrings, and passes validate_schema.
+    let migrated = Store::open(&db).expect("migrate v39 to v40");
     let symbols = migrated.all_symbols().expect("all_symbols after migration");
     let by_name: std::collections::HashMap<&str, Option<&str>> = symbols
         .iter()

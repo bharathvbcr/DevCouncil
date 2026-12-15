@@ -13,9 +13,9 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
-/// v35's `payload_nodes.docstring` column and its projection in `generation_nodes`.
+/// v40's `payload_nodes.docstring` column and its projection in `generation_nodes`.
 #[allow(dead_code)]
-pub const REDUCE_V35_TO_V34: &str = "DROP VIEW generation_nodes;
+pub const REDUCE_V40_TO_V39: &str = "DROP VIEW generation_nodes;
      ALTER TABLE payload_nodes DROP COLUMN docstring;
      CREATE VIEW generation_nodes AS
      SELECT g.id AS generation_id,
@@ -35,6 +35,12 @@ pub const REDUCE_V35_TO_V34: &str = "DROP VIEW generation_nodes;
          ON g.id >= r.valid_from
         AND (r.valid_to IS NULL OR g.id < r.valid_to)
        JOIN payload_nodes n ON n.payload_id = r.payload_id;";
+
+/// v39's three generation-scoped package boundary tables.
+#[allow(dead_code)]
+pub const REDUCE_V39_TO_V38: &str = "DROP TABLE IF EXISTS generation_package_deps;
+DROP TABLE IF EXISTS generation_package_members;
+DROP TABLE IF EXISTS generation_packages;";
 
 /// v34's `payload_routes` table.
 #[allow(dead_code)]
