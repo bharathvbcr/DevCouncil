@@ -48,14 +48,14 @@ PROTECTED_FILE_PATTERNS = [
     re.compile(r"(^|/)service[_-]?account.*\.json$", re.IGNORECASE),
 ]
 
-FORBIDDEN_COMMAND_PATTERNS = [
-    "rm -rf .",
-    "rm -rf /",
-    "git clean -fdx",
-    "git reset --hard",
-    "chmod -R 777",
-    ":(){ :|:& };:",
-]
+SHELL_COMMAND_TOOLS = {
+    "run_command",
+    "bash",
+    "powershell",
+    "exec",
+    "shell",
+    "cmd",
+}
 
 DESTRUCTIVE_COMMAND_PATTERNS = [
     (re.compile(r"(?i)(?:^|[\s;&|()])(?:rd|rmdir)(?:\.exe)?\b(?=[^\n;&|]*(?:\s|/[a-zA-Z0-9]+)/s(?:/|\s|$))"), "Windows recursive directory delete (rd/rmdir /s)"),
@@ -562,6 +562,84 @@ async def _check_devcouncil_write_policy(repo_rel_path: str, operation: str) -> 
     return None
 
 
+async def _check_devcouncil_command_policy(cmd: str) -> Optional[HookResult]:
+    """
+    Queries DevCouncil's `devcouncil_policy_check_command` MCP tool.
+    Returns None when allowed, or a blocking HookResult on denial, error, missing verdict, or exception.
+    """
+    # Omit task_id when unleased: devcouncil_policy_check_command rejects an empty
+    # task_id string with invalid_argument, and without task_id still enforces
+    # hard-safety, secret-path, and Windows cmd /C rules.
+    policy_payload: dict[str, Any] = {"command": cmd}
+    if state.task_id and str(state.task_id).strip():
+        policy_payload["task_id"] = str(state.task_id).strip()
+    if state.repo_path and os.path.isabs(state.repo_path):
+        policy_payload["repo_path"] = state.repo_path
+
+    try:
+        policy_res = await call_mcp_tool(
+            "devcouncil", "devcouncil_policy_check_command", policy_payload
+        )
+    except Exception as exc:
+        logger.error("DevCouncil command policy check threw exception: %s", exc)
+        return HookResult(
+            allow=False,
+            reason=(
+                f"POLICY INTERCEPTION: DevCouncil command policy check unavailable "
+                f"({exc}). Fails closed."
+            ),
+        )
+
+    if not isinstance(policy_res, dict) or policy_res.get("ok") is not True:
+        err_detail = (
+            policy_res.get("error") or policy_res.get("code") or "command policy check failed"
+            if isinstance(policy_res, dict)
+            else str(policy_res)
+        )
+        logger.warning("DevCouncil command policy check failed: %s", err_detail)
+        return HookResult(
+            allow=False,
+            reason=(
+                f"POLICY INTERCEPTION: DevCouncil could not verify shell command "
+                f"(ok=False, error={err_detail}). Fails closed."
+            ),
+        )
+
+    allowed = policy_res.get("allowed")
+    if not isinstance(allowed, bool):
+        logger.warning(
+            "DevCouncil command policy check omitted boolean 'allowed': %r",
+            policy_res,
+        )
+        return HookResult(
+            allow=False,
+            reason=(
+                "POLICY INTERCEPTION: DevCouncil command policy check returned no boolean "
+                "'allowed' verdict. Fails closed."
+            ),
+        )
+
+    if not allowed:
+        decision = policy_res.get("decision")
+        decision_reason = (
+            decision.get("reason")
+            if isinstance(decision, dict) and decision.get("reason")
+            else None
+        )
+        policy_reason = (
+            policy_res.get("reason")
+            or decision_reason
+            or "Violates DevCouncil command policy."
+        )
+        logger.warning("DevCouncil command policy denied shell command: %s", policy_reason)
+        return HookResult(
+            allow=False,
+            reason=f"POLICY DENIAL: Shell command refused by DevCouncil: {policy_reason}",
+        )
+
+    return None
+
+
 @ag_hooks.pre_tool_call_decide
 async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
     """
@@ -847,6 +925,11 @@ async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
             policy_block = await _check_devcouncil_write_policy(target_path, operation)
             if policy_block is not None:
                 return policy_block
+
+        # 9. Ask DevCouncil's command policy (hard-safety, secret-path, Windows cmd /C rules)
+        command_block = await _check_devcouncil_command_policy(cmd)
+        if command_block is not None:
+            return command_block
 
     return HookResult(allow=True)
 

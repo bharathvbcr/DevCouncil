@@ -116,6 +116,7 @@ DEVCOUNCIL_TOOLS = [
     "devcouncil_get_gaps",
     "devcouncil_get_diff",
     "devcouncil_policy_check_write",
+    "devcouncil_policy_check_command",
 ]
 
 # Full 21-tool surface published by `devmap mcp` (rust/devmap-serve/src/mcp.rs).
