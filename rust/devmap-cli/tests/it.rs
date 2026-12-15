@@ -109,6 +109,7 @@ mod kernel_defects;
 mod lean_tcb_cli;
 mod license_declarations_agree;
 mod literals_take_a_hyphen_leading_query;
+mod manifest_assets_parity;
 mod manifest_is_written_once;
 mod mcp_over_real_stdio;
 mod min_rung_flag;
