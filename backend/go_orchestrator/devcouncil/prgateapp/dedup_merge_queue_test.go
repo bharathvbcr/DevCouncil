@@ -6,12 +6,16 @@ import (
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -406,4 +410,842 @@ func TestRunManviVerifyStageFailsClosedWithoutDCVerify(t *testing.T) {
 	if cr.Name != VerifyCheckRunName || cr.Conclusion != "failure" {
 		t.Fatalf("degraded devcouncil/verify MUST conclude failure (never neutral/success), got %+v", cr)
 	}
+}
+
+func TestGraphQLBatchedMergeQueueExcludesAllQueuedPRsAndSucceeds(t *testing.T) {
+	fx := newGitHTTPFixture(t, "ghs_mq_test_token")
+	baseSHA := fx.commitFile("shared.go", "package app\n\nconst Version = 1\n", "base commit")
+
+	// Queued PR #42 edits a.go.
+	runGit(t, fx.workDir, "checkout", "--quiet", "-b", "pr-42", baseSHA)
+	pr42SHA := fx.commitFile("a.go", "package app\n\nfunc A() int { return 42 }\n", "pr 42")
+
+	// Queued PR #43 edits b.go.
+	runGit(t, fx.workDir, "checkout", "--quiet", "-b", "pr-43", baseSHA)
+	pr43SHA := fx.commitFile("b.go", "package app\n\nfunc B() int { return 43 }\n", "pr 43")
+
+	// Unqueued open sibling PR #17 edits c.go (non-conflicting).
+	runGit(t, fx.workDir, "checkout", "--quiet", "-b", "pr-17", baseSHA)
+	pr17SHA := fx.commitFile("c.go", "package app\n\nfunc C() int { return 17 }\n", "pr 17")
+
+	// Batched synthetic merge_group commit includes PR #42 and PR #43 changes.
+	runGit(t, fx.workDir, "checkout", "--quiet", "-b", "gh-readonly-queue/main/pr-43", baseSHA)
+	_ = fx.commitFile("a.go", "package app\n\nfunc A() int { return 42 }\n", "batch pr 42")
+	mergeGroupHeadSHA := fx.commitFile("b.go", "package app\n\nfunc B() int { return 43 }\n", "batch pr 43")
+	fx.pushAll()
+
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+
+	var (
+		graphqlCalls atomic.Int64
+		restPRCalls  atomic.Int64
+		checkMu      sync.Mutex
+		checkRuns    = make(map[string]CheckRunRequest)
+	)
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/777/access_tokens":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"token":"ghs_mq_test_token"}`))
+
+		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
+			graphqlCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			resp := map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"mergeQueue": map[string]any{
+							"entries": map[string]any{
+								"nodes": []map[string]any{
+									{"pullRequest": map[string]any{"number": 42}},
+									{"pullRequest": map[string]any{"number": 43}},
+								},
+								"pageInfo": map[string]any{"hasNextPage": false},
+							},
+						},
+						"pullRequests": map[string]any{
+							"nodes": []map[string]any{
+								{
+									"number":     42,
+									"headRefOid": pr42SHA,
+									"baseRefOid": baseSHA,
+									"files": map[string]any{
+										"nodes":    []map[string]any{{"path": "a.go"}},
+										"pageInfo": map[string]any{"hasNextPage": false},
+									},
+								},
+								{
+									"number":     43,
+									"headRefOid": pr43SHA,
+									"baseRefOid": baseSHA,
+									"files": map[string]any{
+										"nodes":    []map[string]any{{"path": "b.go"}},
+										"pageInfo": map[string]any{"hasNextPage": false},
+									},
+								},
+								{
+									"number":     17,
+									"headRefOid": pr17SHA,
+									"baseRefOid": baseSHA,
+									"files": map[string]any{
+										"nodes":    []map[string]any{{"path": "c.go"}},
+										"pageInfo": map[string]any{"hasNextPage": false},
+									},
+								},
+							},
+							"pageInfo": map[string]any{"hasNextPage": false},
+						},
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+
+		case strings.HasPrefix(r.URL.Path, "/repos/acme/widget/pulls"):
+			restPRCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/widget/check-runs":
+			var req CheckRunRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			checkMu.Lock()
+			if req.Status == "completed" {
+				checkRuns[req.Name] = req
+			}
+			id := int64(len(checkRuns) + 1)
+			checkMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(CheckRunResponse{ID: id})
+
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/repos/acme/widget/check-runs/"):
+			var req CheckRunRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			checkMu.Lock()
+			if req.Status == "completed" {
+				checkRuns[req.Name] = req
+			}
+			checkMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(CheckRunResponse{ID: 1})
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	ghClient := &HTTPGitHubClient{
+		AppID:      "123456",
+		PrivateKey: privKey,
+		APIBase:    ghSrv.URL,
+		Now:        func() time.Time { return time.Unix(1_700_000_000, 0) },
+	}
+	cliRunner := &CLIRunner{
+		DevCouncilBin: writeFakeDevCouncil(t),
+		Timeout:       30 * time.Second,
+	}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        ghClient,
+		Runner:        cliRunner,
+	})
+	defer srv.Shutdown(context.Background())
+
+	mgEvent := MergeGroupEvent{
+		Action: "checks_requested",
+		MergeGroup: MergeGroupBody{
+			BaseRef: "refs/heads/main",
+			BaseSHA: baseSHA,
+			HeadRef: "refs/heads/gh-readonly-queue/main/pr-43-deadbeef",
+			HeadSHA: mergeGroupHeadSHA,
+		},
+		Repository: RepositoryBody{
+			ID:         42,
+			Name:       "widget",
+			FullName:   "acme/widget",
+			Private:    false,
+			Visibility: "public",
+			CloneURL:   fx.cloneURL,
+			Owner:      AccountOwner{ID: 1001, Login: "acme", Type: "Organization"},
+		},
+		Installation: InstallationRef{ID: 777},
+	}
+	body, err := json.Marshal(mgEvent)
+	if err != nil {
+		t.Fatalf("marshal merge_group: %v", err)
+	}
+	sig := ComputeWebhookSignature(testSecret, body)
+	rec := postWebhook(srv.Handler(), body, sig, "delivery-mg-batched-1", "merge_group")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	waitIdle(t, srv)
+
+	if got := graphqlCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 GraphQL call, got %d", got)
+	}
+	if got := restPRCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 REST /pulls calls, got %d", got)
+	}
+
+	checkMu.Lock()
+	dedupCR, ok := checkRuns[DedupCheckRunName]
+	checkMu.Unlock()
+	if !ok {
+		t.Fatalf("missing %s check run", DedupCheckRunName)
+	}
+	if dedupCR.Conclusion != "success" {
+		t.Fatalf("expected batched merge_group devcouncil/pr-dedup conclusion=success, got %q (title=%q, summary=%s)",
+			dedupCR.Conclusion, dedupCR.Output.Title, dedupCR.Output.Summary)
+	}
+	if !strings.Contains(dedupCR.Output.Summary, "Open sibling PRs inspected:** 1") {
+		t.Fatalf("expected only unqueued PR #17 inspected (1), got summary:\n%s", dedupCR.Output.Summary)
+	}
+}
+
+func TestGraphQLMergeQueueFallbackWhenNullOrUnsupportedSchema(t *testing.T) {
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+
+	t.Run("merge_queue_null_uses_head_ref_fallback", func(t *testing.T) {
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/graphql" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{
+					"data": {
+						"repository": {
+							"mergeQueue": null,
+							"pullRequests": {
+								"nodes": [
+									{"number": 42, "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "baseRefOid": "1111111111111111111111111111111111111111", "files": {"nodes": [{"path": "a.go"}], "pageInfo": {"hasNextPage": false}}},
+									{"number": 17, "headRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "baseRefOid": "1111111111111111111111111111111111111111", "files": {"nodes": [{"path": "b.go"}], "pageInfo": {"hasNextPage": false}}}
+								],
+								"pageInfo": {"hasNextPage": false}
+							}
+						}
+					}
+				}`))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer ghSrv.Close()
+
+		srv := NewServer(ServerConfig{
+			WebhookSecret: testSecret,
+			GitHub: &HTTPGitHubClient{
+				AppID:      "123",
+				PrivateKey: privKey,
+				APIBase:    ghSrv.URL,
+			},
+		})
+		defer srv.Shutdown(context.Background())
+
+		siblings, inspected, degraded := srv.discoverSiblingPRs(context.Background(), "ghs_tok", prGateJob{
+			eventType: "merge_group",
+			owner:     "acme",
+			repoName:  "widget",
+			baseRef:   "main",
+			baseSHA:   testBaseSHA,
+			headSHA:   testHeadSHA,
+			headRef:   "refs/heads/gh-readonly-queue/main/pr-42-abcdef",
+		})
+		if len(degraded) != 0 {
+			t.Fatalf("unexpected degraded=%v", degraded)
+		}
+		if inspected != 1 || len(siblings) != 1 || siblings[0].Number != 17 {
+			t.Fatalf("expected PR #42 excluded via HeadRef fallback and PR #17 kept; got inspected=%d siblings=%+v", inspected, siblings)
+		}
+	})
+
+	t.Run("merge_queue_field_undefined_retries_without_merge_queue", func(t *testing.T) {
+		var queryCount atomic.Int64
+		ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/graphql" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			queryCount.Add(1)
+			var req struct {
+				Query string `json:"query"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(req.Query, "mergeQueue") {
+				_, _ = w.Write([]byte(`{
+					"errors": [{"type": "FIELD_UNDEFINED", "message": "Field 'mergeQueue' doesn't exist on type 'Repository'"}]
+				}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{
+				"data": {
+					"repository": {
+						"pullRequests": {
+							"nodes": [
+								{"number": 42, "headRefOid": "2222222222222222222222222222222222222222", "baseRefOid": "1111111111111111111111111111111111111111", "files": {"nodes": [{"path": "shared.go"}], "pageInfo": {"hasNextPage": false}}},
+								{"number": 17, "headRefOid": "3333333333333333333333333333333333333333", "baseRefOid": "1111111111111111111111111111111111111111", "files": {"nodes": [{"path": "shared.go"}], "pageInfo": {"hasNextPage": false}}}
+							],
+							"pageInfo": {"hasNextPage": false}
+						}
+					}
+				}
+			}`))
+		}))
+		defer ghSrv.Close()
+
+		srv := NewServer(ServerConfig{
+			WebhookSecret: testSecret,
+			GitHub: &HTTPGitHubClient{
+				AppID:      "123",
+				PrivateKey: privKey,
+				APIBase:    ghSrv.URL,
+			},
+		})
+		defer srv.Shutdown(context.Background())
+
+		// Verify pull_request webhook succeeds cleanly without failing or degrading.
+		siblings, inspected, degraded := srv.discoverSiblingPRs(context.Background(), "ghs_tok", prGateJob{
+			eventType:  "pull_request",
+			pullNumber: 42,
+			owner:      "acme",
+			repoName:   "widget",
+			baseRef:    "main",
+			baseSHA:    testBaseSHA,
+			headSHA:    testHeadSHA,
+		})
+		if len(degraded) != 0 {
+			t.Fatalf("pull_request should not degrade on older GHES without mergeQueue; got %v", degraded)
+		}
+		if inspected != 1 || len(siblings) != 1 || siblings[0].Number != 17 {
+			t.Fatalf("expected sibling PR #17, got inspected=%d siblings=%+v", inspected, siblings)
+		}
+		if queryCount.Load() != 2 {
+			t.Fatalf("expected 2 GraphQL calls (initial + fallback), got %d", queryCount.Load())
+		}
+
+		// Verify merge_group also succeeds via HeadRef fallback.
+		mgSibs, mgInspected, mgDegraded := srv.discoverSiblingPRs(context.Background(), "ghs_tok", prGateJob{
+			eventType: "merge_group",
+			owner:     "acme",
+			repoName:  "widget",
+			baseRef:   "main",
+			baseSHA:   testBaseSHA,
+			headSHA:   testHeadSHA,
+			headRef:   "refs/heads/gh-readonly-queue/main/pr-42",
+		})
+		if len(mgDegraded) != 0 {
+			t.Fatalf("merge_group fallback should not degrade; got %v", mgDegraded)
+		}
+		if mgInspected != 1 || len(mgSibs) != 1 || mgSibs[0].Number != 17 {
+			t.Fatalf("expected PR #42 excluded and PR #17 kept; got inspected=%d siblings=%+v", mgInspected, mgSibs)
+		}
+	})
+}
+
+func TestIdenticalSHADistinctPRsFailWithDuplicatePatch(t *testing.T) {
+	fx := newGitHTTPFixture(t, "")
+	baseSHA := fx.commitFile("shared.go", "package app\n\nconst V = 1\n", "base")
+	runGit(t, fx.workDir, "checkout", "--quiet", "-b", "feat-dup", baseSHA)
+	sharedHeadSHA := fx.commitFile("shared.go", "package app\n\nconst V = 2\n", "identical commit")
+	fx.pushAll()
+
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+
+	var (
+		checkMu   sync.Mutex
+		checkRuns = make(map[string]CheckRunRequest)
+	)
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/777/access_tokens":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"token":"ghs_dup_tok"}`))
+
+		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
+			w.Header().Set("Content-Type", "application/json")
+			resp := map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"mergeQueue": nil,
+						"pullRequests": map[string]any{
+							"nodes": []map[string]any{
+								{
+									"number":     42,
+									"headRefOid": sharedHeadSHA,
+									"baseRefOid": baseSHA,
+									"files": map[string]any{
+										"nodes":    []map[string]any{{"path": "shared.go"}},
+										"pageInfo": map[string]any{"hasNextPage": false},
+									},
+								},
+								{
+									"number":     43,
+									"headRefOid": sharedHeadSHA,
+									"baseRefOid": baseSHA,
+									"files": map[string]any{
+										"nodes":    []map[string]any{{"path": "shared.go"}},
+										"pageInfo": map[string]any{"hasNextPage": false},
+									},
+								},
+							},
+							"pageInfo": map[string]any{"hasNextPage": false},
+						},
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/widget/check-runs":
+			var req CheckRunRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			checkMu.Lock()
+			if req.Status == "completed" {
+				checkRuns[req.Name] = req
+			}
+			id := int64(len(checkRuns) + 1)
+			checkMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(CheckRunResponse{ID: id})
+
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/repos/acme/widget/check-runs/"):
+			var req CheckRunRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			checkMu.Lock()
+			if req.Status == "completed" {
+				checkRuns[req.Name] = req
+			}
+			checkMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(CheckRunResponse{ID: 1})
+
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	cliRunner := &CLIRunner{
+		DevCouncilBin: writeFakeDevCouncil(t),
+		Timeout:       30 * time.Second,
+	}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub: &HTTPGitHubClient{
+			AppID:      "123456",
+			PrivateKey: privKey,
+			APIBase:    ghSrv.URL,
+		},
+		Runner: cliRunner,
+	})
+	defer srv.Shutdown(context.Background())
+
+	ev := PullRequestEvent{
+		Action: "opened",
+		Number: 42,
+		PullRequest: PullRequestBody{
+			Number: 42,
+			State:  "open",
+			Base:   GitCommitRef{Ref: "main", SHA: baseSHA},
+			Head:   GitCommitRef{Ref: "feat-42", SHA: sharedHeadSHA},
+		},
+		Repository: RepositoryBody{
+			ID:         42,
+			Name:       "widget",
+			FullName:   "acme/widget",
+			Private:    false,
+			Visibility: "public",
+			CloneURL:   fx.cloneURL,
+			Owner:      AccountOwner{ID: 1001, Login: "acme", Type: "Organization"},
+		},
+		Installation: InstallationRef{ID: 777},
+	}
+	body, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("marshal pr event: %v", err)
+	}
+	rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "delivery-dup-sha-1", "pull_request")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted, got %d", rec.Code)
+	}
+	waitIdle(t, srv)
+
+	checkMu.Lock()
+	dedupCR, ok := checkRuns[DedupCheckRunName]
+	checkMu.Unlock()
+	if !ok {
+		t.Fatalf("missing %s check run", DedupCheckRunName)
+	}
+	if dedupCR.Conclusion != "failure" {
+		t.Fatalf("expected identical-SHA distinct PR #43 to fail devcouncil/pr-dedup, got %q (%s)", dedupCR.Conclusion, dedupCR.Output.Summary)
+	}
+	if !strings.Contains(dedupCR.Output.Title, "duplicate patch") || !strings.Contains(dedupCR.Output.Summary, "#43") {
+		t.Fatalf("expected duplicate patch failure referencing #43; title=%q summary:\n%s", dedupCR.Output.Title, dedupCR.Output.Summary)
+	}
+}
+
+func TestGraphQLTruncationAndSiblingFetchCapFailClosed(t *testing.T) {
+	cases := []struct {
+		name         string
+		job          prGateJob
+		gh           *fakeGitHub
+		wantDegraded string
+	}{
+		{
+			name: "open_prs_truncated",
+			job:  prGateJob{eventType: "pull_request", pullNumber: 42, owner: "acme", repoName: "widget", baseRef: "main", baseSHA: testBaseSHA, headSHA: testHeadSHA},
+			gh: &fakeGitHub{
+				openPRsHasNextPage: true,
+				openPRs: []OpenPullRequest{
+					{Number: 42, Base: GitCommitRef{SHA: testBaseSHA}, Head: GitCommitRef{SHA: testHeadSHA}},
+				},
+				prFiles: map[int][]PullRequestFile{42: {{Filename: "a.go"}}},
+			},
+			wantDegraded: "open_prs_truncated",
+		},
+		{
+			name: "merge_queue_entries_truncated",
+			job:  prGateJob{eventType: "merge_group", owner: "acme", repoName: "widget", baseRef: "main", baseSHA: testBaseSHA, headSHA: testHeadSHA, headRef: "refs/heads/gh-readonly-queue/main/pr-42"},
+			gh: &fakeGitHub{
+				mergeQueueAvailable:   true,
+				mergeQueuePRNumbers:   []int{42},
+				mergeQueueHasNextPage: true,
+				openPRs: []OpenPullRequest{
+					{Number: 42, Base: GitCommitRef{SHA: testBaseSHA}, Head: GitCommitRef{SHA: testHeadSHA}},
+				},
+			},
+			wantDegraded: "merge_queue_entries_truncated",
+		},
+		{
+			name: "target_pr_files_truncated",
+			job:  prGateJob{eventType: "pull_request", pullNumber: 42, owner: "acme", repoName: "widget", baseRef: "main", baseSHA: testBaseSHA, headSHA: testHeadSHA},
+			gh: &fakeGitHub{
+				openPRs: []OpenPullRequest{
+					{Number: 42, Base: GitCommitRef{SHA: testBaseSHA}, Head: GitCommitRef{SHA: testHeadSHA}},
+					{Number: 17, Base: GitCommitRef{SHA: testBaseSHA}, Head: GitCommitRef{SHA: "3333333333333333333333333333333333333333"}},
+				},
+				prFiles: map[int][]PullRequestFile{
+					42: {{Filename: "a.go"}},
+					17: {{Filename: "b.go"}},
+				},
+				prFilesHasNextPage: map[int]bool{42: true},
+			},
+			wantDegraded: "target_pr_files_truncated",
+		},
+		{
+			name: "sibling_files_truncated",
+			job:  prGateJob{eventType: "pull_request", pullNumber: 42, owner: "acme", repoName: "widget", baseRef: "main", baseSHA: testBaseSHA, headSHA: testHeadSHA},
+			gh: &fakeGitHub{
+				openPRs: []OpenPullRequest{
+					{Number: 42, Base: GitCommitRef{SHA: testBaseSHA}, Head: GitCommitRef{SHA: testHeadSHA}},
+					{Number: 17, Base: GitCommitRef{SHA: testBaseSHA}, Head: GitCommitRef{SHA: "3333333333333333333333333333333333333333"}},
+				},
+				prFiles: map[int][]PullRequestFile{
+					42: {{Filename: "a.go"}},
+					17: {{Filename: "b.go"}},
+				},
+				prFilesHasNextPage: map[int]bool{17: true},
+			},
+			wantDegraded: "sibling_files_truncated_pr_17",
+		},
+	}
+
+	// Add MaxSiblingFetches truncation cases for both pull_request and merge_group.
+	var manyPRs []OpenPullRequest
+	manyFiles := map[int][]PullRequestFile{
+		42: {{Filename: "shared.go"}},
+	}
+	manyPRs = append(manyPRs, OpenPullRequest{Number: 42, Base: GitCommitRef{SHA: testBaseSHA}, Head: GitCommitRef{SHA: testHeadSHA}})
+	for i := 1; i <= MaxSiblingFetches+1; i++ {
+		num := 100 + i
+		sha := fmt.Sprintf("%040x", num)
+		manyPRs = append(manyPRs, OpenPullRequest{Number: num, Base: GitCommitRef{SHA: testBaseSHA}, Head: GitCommitRef{SHA: sha}})
+		manyFiles[num] = []PullRequestFile{{Filename: "shared.go"}}
+	}
+	cases = append(cases,
+		struct {
+			name         string
+			job          prGateJob
+			gh           *fakeGitHub
+			wantDegraded string
+		}{
+			name: "sibling_fetches_truncated_pull_request",
+			job:  prGateJob{eventType: "pull_request", pullNumber: 42, owner: "acme", repoName: "widget", baseRef: "main", baseSHA: testBaseSHA, headSHA: testHeadSHA},
+			gh: &fakeGitHub{
+				openPRs: manyPRs,
+				prFiles: manyFiles,
+			},
+			wantDegraded: "sibling_fetches_truncated",
+		},
+		struct {
+			name         string
+			job          prGateJob
+			gh           *fakeGitHub
+			wantDegraded string
+		}{
+			name: "sibling_fetches_truncated_merge_group",
+			job:  prGateJob{eventType: "merge_group", owner: "acme", repoName: "widget", baseRef: "main", baseSHA: testBaseSHA, headSHA: testHeadSHA, headRef: "refs/heads/gh-readonly-queue/main/pr-42"},
+			gh: &fakeGitHub{
+				mergeQueueAvailable: true,
+				mergeQueuePRNumbers: []int{42},
+				openPRs:             manyPRs,
+				prFiles:             manyFiles,
+			},
+			wantDegraded: "sibling_fetches_truncated",
+		},
+	)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewServer(ServerConfig{
+				WebhookSecret: testSecret,
+				GitHub:        tc.gh,
+			})
+			defer srv.Shutdown(context.Background())
+
+			_, _, degraded := srv.discoverSiblingPRs(context.Background(), "ghs_tok", tc.job)
+			if !slices.Contains(degraded, tc.wantDegraded) {
+				t.Fatalf("expected degraded to contain %q, got %v", tc.wantDegraded, degraded)
+			}
+			cr := srv.buildDedupCheckRun(context.Background(), testHeadSHA, DedupReport{
+				BaseSHA:  testBaseSHA,
+				HeadSHA:  testHeadSHA,
+				Degraded: degraded,
+			})
+			if cr.Conclusion != "failure" {
+				t.Fatalf("expected fail-closed conclusion=failure for %q, got %q", tc.wantDegraded, cr.Conclusion)
+			}
+		})
+	}
+
+	t.Run("sibling_fetches_truncated_cli_runner", func(t *testing.T) {
+		fx := newGitHTTPFixture(t, "")
+		baseSHA := fx.commitFile("base.txt", "base\n", "base")
+		runGit(t, fx.workDir, "checkout", "--quiet", "-b", "target", baseSHA)
+		headSHA := fx.commitFile("target.txt", "target\n", "target")
+
+		var siblings []SiblingPR
+		for i := 1; i <= MaxSiblingFetches+1; i++ {
+			branch := fmt.Sprintf("sib-%d", i)
+			runGit(t, fx.workDir, "checkout", "--quiet", "-b", branch, baseSHA)
+			sibSHA := fx.commitFile(fmt.Sprintf("sib_%d.txt", i), fmt.Sprintf("sib %d\n", i), branch)
+			siblings = append(siblings, SiblingPR{Number: 200 + i, BaseSHA: baseSHA, HeadSHA: sibSHA})
+		}
+		fx.pushAll()
+
+		runner := &CLIRunner{
+			DevCouncilBin: writeFakeDevCouncil(t),
+			Timeout:       30 * time.Second,
+		}
+		suite, err := runner.RunSuite(context.Background(), RunRequest{
+			Owner:    "acme",
+			Repo:     "widget",
+			CloneURL: fx.cloneURL,
+			BaseRef:  "main",
+			BaseSHA:  baseSHA,
+			HeadSHA:  headSHA,
+			Siblings: siblings,
+		})
+		if err != nil {
+			t.Fatalf("RunSuite failed: %v", err)
+		}
+		if !slices.Contains(suite.Dedup.Degraded, "sibling_fetches_truncated") {
+			t.Fatalf("expected sibling_fetches_truncated in Dedup.Degraded, got %v", suite.Dedup.Degraded)
+		}
+		if suite.Dedup.FetchedSiblings != MaxSiblingFetches {
+			t.Fatalf("expected FetchedSiblings=%d, got %d", MaxSiblingFetches, suite.Dedup.FetchedSiblings)
+		}
+	})
+}
+
+func TestStaleSiblingBranchUsesOwnMergeBaseWithZeroFalseConflicts(t *testing.T) {
+	t.Run("local_dedup_stale_sibling_no_false_conflict", func(t *testing.T) {
+		repoDir := t.TempDir()
+		gitExec := func(args ...string) string {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = repoDir
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		gitExec("init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(repoDir, "shared.go"), []byte("package app\n\nconst Version = 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitExec("add", "shared.go")
+		gitExec("commit", "-m", "c0 base")
+		c0SHA := gitExec("rev-parse", "HEAD")
+
+		// Stale sibling PR #20 branches from C0 and edits only sibling_only.go.
+		gitExec("checkout", "-b", "pr-stale-sibling", c0SHA)
+		if err := os.WriteFile(filepath.Join(repoDir, "sibling_only.go"), []byte("package app\n\nfunc Sibling() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitExec("add", "sibling_only.go")
+		gitExec("commit", "-m", "stale sibling change")
+		sibHeadSHA := gitExec("rev-parse", "HEAD")
+
+		// Main advances to C1 and updates shared.go (v1 -> v2).
+		gitExec("checkout", "main")
+		if err := os.WriteFile(filepath.Join(repoDir, "shared.go"), []byte("package app\n\nconst Version = 2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitExec("commit", "-am", "main advances shared.go to v2")
+		mainHeadSHA := gitExec("rev-parse", "HEAD")
+
+		// Target PR #30 branches from updated main (C1) and updates shared.go (v2 -> v3).
+		gitExec("checkout", "-b", "pr-target", mainHeadSHA)
+		if err := os.WriteFile(filepath.Join(repoDir, "shared.go"), []byte("package app\n\nconst Version = 3\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gitExec("commit", "-am", "target updates shared.go to v3")
+		targetHeadSHA := gitExec("rev-parse", "HEAD")
+		gitExec("checkout", "--detach", targetHeadSHA)
+
+		noAuthEnv := append(allowlistedSubprocessEnv(t.TempDir(), t.TempDir()),
+			"GIT_TERMINAL_PROMPT=0",
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+		)
+
+		// Verify both when SiblingPR.BaseSHA is historical C0 and when GitHub
+		// reports updated main tip (mainHeadSHA) as baseRefOid.
+		for _, baseChoice := range []struct {
+			label string
+			sha   string
+		}{
+			{"historical_base", c0SHA},
+			{"updated_main_baseRefOid", mainHeadSHA},
+		} {
+			report := runLocalDedup(
+				context.Background(),
+				repoDir,
+				noAuthEnv,
+				mainHeadSHA,
+				targetHeadSHA,
+				"main",
+				[]SiblingPR{
+					{Number: 20, BaseSHA: baseChoice.sha, HeadSHA: sibHeadSHA},
+				},
+				1,
+				nil,
+			)
+			if len(report.Degraded) != 0 {
+				t.Fatalf("[%s] expected clean non-degraded dedup, got degraded=%v", baseChoice.label, report.Degraded)
+			}
+			if report.HasBlockingCollision() {
+				t.Fatalf("[%s] stale sibling must NOT trigger false conflict/duplicate: %+v", baseChoice.label, report.Overlaps)
+			}
+			if len(report.Overlaps) != 0 {
+				t.Fatalf("[%s] stale sibling must NOT report unrelated file overlap on shared.go: %+v", baseChoice.label, report.Overlaps)
+			}
+		}
+	})
+
+	t.Run("cli_runner_deepens_stale_sibling_and_degrades_on_unresolved_merge_base", func(t *testing.T) {
+		const token = "ghs_stale_sibling_token"
+		fx := newGitHTTPFixture(t, token)
+		c0SHA := fx.commitFile("shared.go", "package app\n\nconst Version = 1\n", "c0 base")
+
+		// Stale sibling PR #20 branches from C0.
+		runGit(t, fx.workDir, "checkout", "--quiet", "-b", "pr-stale", c0SHA)
+		sibHeadSHA := fx.commitFile("sibling_only.go", "package app\n\nfunc Sibling() {}\n", "stale sibling")
+
+		// Main advances 10 commits ahead of C0 (exceeding InitialFetchDepth=3) and edits shared.go.
+		runGit(t, fx.workDir, "checkout", "--quiet", "main")
+		_ = fx.commitN(9, "main_advance")
+		mainHeadSHA := fx.commitFile("shared.go", "package app\n\nconst Version = 2\n", "main updates shared.go")
+
+		// Target PR branches from updated main and edits shared.go.
+		runGit(t, fx.workDir, "checkout", "--quiet", "-b", "pr-target", mainHeadSHA)
+		targetHeadSHA := fx.commitFile("shared.go", "package app\n\nconst Version = 3\n", "target updates shared.go")
+
+		// Orphan sibling PR #99 has unrelated history so merge-base cannot resolve.
+		runGit(t, fx.workDir, "checkout", "--quiet", "--orphan", "pr-orphan")
+		runGit(t, fx.workDir, "rm", "-rf", "--quiet", ".")
+		orphanHeadSHA := fx.commitFile("orphan.go", "package orphan\n", "orphan commit")
+		fx.pushAll()
+
+		runner := &CLIRunner{
+			DevCouncilBin:     writeFakeDevCouncil(t),
+			Timeout:           30 * time.Second,
+			InitialFetchDepth: 3,
+			MaxFetchDepth:     50,
+			MaxDeepenAttempts: 6,
+		}
+
+		// Case 1: Stale sibling resolves via bounded deepening with zero false conflicts.
+		cleanSuite, err := runner.RunSuite(context.Background(), RunRequest{
+			Owner:        "acme",
+			Repo:         "widget",
+			CloneURL:     fx.cloneURL,
+			InstallToken: token,
+			BaseRef:      "main",
+			BaseSHA:      mainHeadSHA,
+			HeadSHA:      targetHeadSHA,
+			Private:      true,
+			Siblings: []SiblingPR{
+				{Number: 20, BaseSHA: c0SHA, HeadSHA: sibHeadSHA},
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunSuite (stale sibling) failed: %v", err)
+		}
+		if len(cleanSuite.Dedup.Degraded) != 0 {
+			t.Fatalf("expected clean dedup after bounded deepening, got degraded=%v", cleanSuite.Dedup.Degraded)
+		}
+		if cleanSuite.Dedup.HasBlockingCollision() || len(cleanSuite.Dedup.Overlaps) != 0 {
+			t.Fatalf("expected zero false conflicts/overlaps for stale sibling, got %+v", cleanSuite.Dedup.Overlaps)
+		}
+		if !fx.authVerified.Load() {
+			t.Fatal("expected HTTP Basic auth token to be used during fetch/deepen")
+		}
+
+		// Case 2: Orphan sibling with unresolved merge-base degrades fail-closed.
+		degradedSuite, err := runner.RunSuite(context.Background(), RunRequest{
+			Owner:        "acme",
+			Repo:         "widget",
+			CloneURL:     fx.cloneURL,
+			InstallToken: token,
+			BaseRef:      "main",
+			BaseSHA:      mainHeadSHA,
+			HeadSHA:      targetHeadSHA,
+			Private:      true,
+			Siblings: []SiblingPR{
+				{Number: 99, BaseSHA: mainHeadSHA, HeadSHA: orphanHeadSHA},
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunSuite (orphan sibling) should degrade dedup rather than abort suite: %v", err)
+		}
+		if !slices.Contains(degradedSuite.Dedup.Degraded, "sibling_merge_base_failed_pr_99") {
+			t.Fatalf("expected sibling_merge_base_failed_pr_99 in Dedup.Degraded, got %v", degradedSuite.Dedup.Degraded)
+		}
+		srv := NewServer(ServerConfig{WebhookSecret: testSecret})
+		defer srv.Shutdown(context.Background())
+		cr := srv.buildDedupCheckRun(context.Background(), targetHeadSHA, degradedSuite.Dedup)
+		if cr.Conclusion != "failure" {
+			t.Fatalf("expected unresolved sibling merge-base to conclude failure, got %q", cr.Conclusion)
+		}
+	})
 }

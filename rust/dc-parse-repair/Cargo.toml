@@ -1,0 +1,14 @@
+[package]
+name = "dc-parse-repair"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Bounded same-width tree-sitter parse repair shared by devmap-extract and dc-verify"
+
+[dependencies]
+tree-sitter.workspace = true
+
+[lints]
+workspace = true

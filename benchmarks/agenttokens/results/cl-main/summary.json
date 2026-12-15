@@ -1,0 +1,101 @@
+{
+  "tag": "cl-main",
+  "provenance": {
+    "source": "benchmarks/agenttokens/PREREG.md#L830-L930",
+    "date": "2026-11-29",
+    "model": "Sonnet 5.5",
+    "claude_code_version": "2.1.332",
+    "reps_per_task": 6,
+    "tasks_file": "benchmarks/agenttokens/tasks-callers.json",
+    "note": "Committed summary reconstructed from the preregistered cl-main analyzer output documented in PREREG.md. Raw per-run transcripts and runs.jsonl stay outside git under ~/.local/share/dc-agent-bench per benchmarks/agenttokens/README.md."
+  },
+  "arm_totals": {
+    "V": [54, 0, 0],
+    "P": [54, 0, 0],
+    "F": [54, 0, 0]
+  },
+  "exercise": {
+    "P": [0, 54],
+    "F": [33, 54]
+  },
+  "estimates": {
+    "callers F/V tokens both-pass": {
+      "tasks": 8,
+      "ratio": 0.917,
+      "ci95_lo": 0.797,
+      "ci95_hi": 1.073,
+      "ci_bonferroni_lo": 0.784,
+      "ci_bonferroni_hi": 1.096,
+      "saving": 0.083,
+      "tasks_where_x_lower": 5
+    },
+    "callers F/V cost both-pass": {
+      "tasks": 8,
+      "ratio": 1.156,
+      "ci95_lo": 1.08,
+      "ci95_hi": 1.23,
+      "saving": -0.156,
+      "tasks_where_x_lower": 1
+    },
+    "callers P/V tokens both-pass": {
+      "tasks": 8,
+      "ratio": 1.259,
+      "ci95_lo": 1.15,
+      "ci95_hi": 1.37,
+      "saving": -0.259
+    },
+    "callers P/V cost both-pass": {
+      "tasks": 8,
+      "ratio": 1.487,
+      "ci95_lo": 1.37,
+      "ci95_hi": 1.61,
+      "saving": -0.487
+    },
+    "callers F/P tokens both-pass": {
+      "tasks": 8,
+      "ratio": 0.728,
+      "ci95_lo": 0.63,
+      "ci95_hi": 0.85,
+      "saving": 0.272
+    },
+    "callers F/P cost both-pass": {
+      "tasks": 8,
+      "ratio": 0.777,
+      "ci95_lo": 0.72,
+      "ci95_hi": 0.84,
+      "saving": 0.223
+    },
+    "all F/V tokens both-pass": {
+      "tasks": 9,
+      "ratio": 0.899,
+      "saving": 0.101
+    }
+  },
+  "pass_rate_delta": {
+    "callers F/V": [0.0, 0.0, 0.0, 0.0, 0.0],
+    "callers P/V": [0.0, 0.0, 0.0, 0.0, 0.0],
+    "callers F/P": [0.0, 0.0, 0.0, 0.0, 0.0]
+  },
+  "per_task_fv": [
+    {"task": "manvi-callers-pathisinside", "stratum": "callers", "tokens_ratio": 0.77, "cost_ratio": 0.97, "f_exercised": 6, "reps": 6},
+    {"task": "manvi-callers-parseplacement", "stratum": "callers", "tokens_ratio": 0.78, "cost_ratio": 1.18, "f_exercised": 6, "reps": 6},
+    {"task": "dc-callers-newgitsession", "stratum": "callers", "tokens_ratio": 0.74, "cost_ratio": 1.13, "f_exercised": 6, "reps": 6},
+    {"task": "dc-rust-callers-worktreeroot", "stratum": "callers", "tokens_ratio": 0.74, "cost_ratio": 1.02, "f_exercised": 2, "reps": 6},
+    {"task": "jarvis-callers-readbounded", "stratum": "callers", "tokens_ratio": 0.91, "cost_ratio": 1.23, "f_exercised": 6, "reps": 6},
+    {"task": "gitpulse-rust-callers-gitobserved", "stratum": "callers", "tokens_ratio": 1.03, "cost_ratio": 1.15, "f_exercised": 0, "reps": 6},
+    {"task": "gitpulse-callers-withdeadline", "stratum": "callers", "tokens_ratio": 1.18, "cost_ratio": 1.25, "f_exercised": 1, "reps": 6},
+    {"task": "manvi-callers-truncaterunes", "stratum": "callers", "tokens_ratio": 1.35, "cost_ratio": 1.27, "f_exercised": 6, "reps": 6},
+    {"task": "manvi-neutral-maxsteps", "stratum": "neutral", "tokens_ratio": 0.77, "cost_ratio": 0.93, "f_exercised": 0, "reps": 6}
+  ],
+  "leave_one_repo_out_range": {
+    "callers F/V tokens": [0.85, 0.95],
+    "all_intervals_include_1": true
+  },
+  "verdicts": {
+    "callers F/V": "no detectable difference (ratio 0.917, 95% CI 0.797–1.073, Bonferroni CI 0.784–1.096); dollar cost +15.6% (1.156, 95% CI 1.08–1.23)",
+    "callers P/V": "COST INCREASE: current release used 25.9% more tokens (1.259) and cost 48.7% more (1.487) with 0/54 DevMap adoption",
+    "callers F/P": "agent build used 27.2% fewer tokens (0.728) and cost 22.3% less (0.777) than current release"
+  },
+  "spent_usd": 23.92,
+  "tag_spent_usd": 7.0
+}

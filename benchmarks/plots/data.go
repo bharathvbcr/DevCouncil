@@ -570,3 +570,37 @@ func loadBuildCost(root string) (coldAB, teardownAB, editLatency, error) {
 	err := readJSON(filepath.Join(dir, "edit-latency/edit-latency.json"), &e)
 	return c, t, e, err
 }
+
+// ---- PR Gate A/B and baseline benchmark -------------------------------------
+
+type prGateArm struct {
+	Name                       string  `json:"name"`
+	TotalPRs                   int     `json:"total_prs"`
+	Degraded                   int     `json:"degraded"`
+	StubASTFallback            int     `json:"stub_ast_fallback"`
+	FalseBlocks                int     `json:"false_blocks"`
+	Precision                  float64 `json:"precision"`
+	Recall                     float64 `json:"recall"`
+	CIMissedRecall             float64 `json:"ci_missed_recall"`
+	F1                         float64 `json:"f1"`
+	FalseBlockRate             float64 `json:"false_block_rate"`
+	DegradedRate               float64 `json:"degraded_rate"`
+	FalseBlockPlusDegradedRate float64 `json:"false_block_plus_degraded_rate"`
+	MedianLatencyMS            float64 `json:"median_latency_ms"`
+	TotalCostUSD               float64 `json:"total_cost_usd"`
+}
+
+type prGateSummary struct {
+	CorpusSize         int       `json:"corpus_size"`
+	Repositories       []string  `json:"repositories"`
+	BaselineUnrepaired prGateArm `json:"baseline_unrepaired"`
+	WithParseRepair    prGateArm `json:"with_parse_repair"`
+	StandardCILinter   prGateArm `json:"standard_ci_linter"`
+	VanillaLLM         prGateArm `json:"vanilla_llm"`
+}
+
+func loadPRGate(root string) (prGateSummary, error) {
+	var s prGateSummary
+	err := readJSON(filepath.Join(root, "benchmarks/results/prgate/summary.json"), &s)
+	return s, err
+}

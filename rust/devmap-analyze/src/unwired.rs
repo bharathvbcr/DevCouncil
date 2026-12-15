@@ -686,4 +686,93 @@ mod tests {
             "older generations without unwired must report None, not empty"
         );
     }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn imported_csharp_protobuf_and_powershell_files_are_not_unwired() {
+        use devmap_extract::extract_file;
+        use devmap_resolve::Resolver;
+
+        let files = [
+            // C# entry point importing non-folder-aligned namespace & static type
+            (
+                "src/Program.cs",
+                "using MyApp.Services;\n\
+                 using static MyApp.Math.MathUtil;\n\
+                 class Program { static void Main(string[] args) {} }\n",
+            ),
+            (
+                "weird/Svc.cs",
+                "namespace MyApp.Services;\npublic class BillingService {}\n",
+            ),
+            (
+                "misc/MathUtil.cs",
+                "namespace MyApp.Math;\npublic static class MathUtil {}\n",
+            ),
+            // Protobuf entry schema importing relative and root-based schemas
+            (
+                "proto/api/v1/service.proto",
+                "syntax = \"proto3\";\n\
+                 import \"./common.proto\";\n\
+                 import \"api/v1/user.proto\";\n\
+                 service Api {}\n",
+            ),
+            (
+                "proto/api/v1/common.proto",
+                "syntax = \"proto3\";\nmessage Common {}\n",
+            ),
+            (
+                "proto/api/v1/user.proto",
+                "syntax = \"proto3\";\nmessage User {}\n",
+            ),
+            // PowerShell entry script dot-sourcing and importing a module
+            (
+                "scripts/run.ps1",
+                ". ./helper.ps1\n\
+                 Import-Module MyMod\n\
+                 Write-Host 'ok'\n",
+            ),
+            ("scripts/helper.ps1", "function Get-Helper { 1 }\n"),
+            ("modules/MyMod/MyMod.psm1", "function Invoke-MyMod { 2 }\n"),
+        ];
+
+        let mut extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, source)| extract_file(path, source))
+            .collect();
+        // Mark the three entry files as live entry points so peeling only tests
+        // whether the imported targets are kept alive by EdgeKind::Imports.
+        for ext in &mut extractions {
+            if matches!(
+                ext.file_path.as_str(),
+                "src/Program.cs" | "proto/api/v1/service.proto" | "scripts/run.ps1"
+            ) {
+                ext.wiring.push(WiringAnnotation {
+                    kind: WiringKind::RuntimeEntryPoint,
+                    target_symbol: ext.file_path.clone(),
+                    details: "test entry point".to_string(),
+                });
+            }
+        }
+
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+        let scan = unwired_candidates(&extractions, &resolved.edges);
+
+        for expected_wired in [
+            "weird/Svc.cs",
+            "misc/MathUtil.cs",
+            "proto/api/v1/common.proto",
+            "proto/api/v1/user.proto",
+            "scripts/helper.ps1",
+            "modules/MyMod/MyMod.psm1",
+        ] {
+            assert!(
+                !scan.paths.iter().any(|p| p == expected_wired),
+                "imported file {expected_wired} must not be reported as unwired: {:?}",
+                scan.paths
+            );
+        }
+    }
 }

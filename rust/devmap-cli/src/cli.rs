@@ -181,39 +181,283 @@ fn env_flag_enabled(name: &str) -> bool {
 }
 
 impl Cli {
-    /// Canonical command name for the shared `devmap-wire-budget` capability
-    /// registry, so `result_truncation.retry_guidance` cites real CLI flags.
-    pub(crate) fn command_budget_name(&self) -> &'static str {
+    /// Declarative wire-budget descriptor for this CLI invocation, owned by
+    /// `Commands` so `result_truncation.retry_guidance` cites real CLI flags.
+    ///
+    /// Intentionally exhaustive across [`Commands`],
+    /// [`commands::federate::FederateAction`], and
+    /// [`commands::workspace::WorkspaceAction`] with no catch-all arm: adding a
+    /// new subcommand fails compilation until its narrowing flags are declared
+    /// here.
+    pub(crate) fn command_budget_spec(&self) -> devmap_wire_budget::ToolBudgetSpec {
+        const fn spec(
+            name: &'static str,
+            narrowing_params: &'static [&'static str],
+        ) -> devmap_wire_budget::ToolBudgetSpec {
+            devmap_wire_budget::ToolBudgetSpec {
+                name,
+                narrowing_params,
+                note: None,
+            }
+        }
+
         match &self.command {
-            Commands::Status(_) => "status",
-            Commands::Routes(_) => "routes",
-            Commands::ApiImpact(_) => "api-impact",
+            Commands::Status(_) => spec("status", &["--summary", "--max-json-bytes"]),
+            Commands::Routes(_) => spec("routes", &["--filter", "--max-json-bytes"]),
+            Commands::ApiImpact(_) => spec("api-impact", &["--max-json-bytes"]),
             Commands::Workspace(args) => match &args.action {
-                commands::workspace::WorkspaceAction::Links { .. } => "workspace links",
-                commands::workspace::WorkspaceAction::Search { .. } => "workspace search",
-                _ => "workspace",
+                commands::workspace::WorkspaceAction::Add { .. } => {
+                    spec("workspace add", &["--max-json-bytes"])
+                }
+                commands::workspace::WorkspaceAction::Remove { .. } => {
+                    spec("workspace remove", &["--max-json-bytes"])
+                }
+                commands::workspace::WorkspaceAction::List { .. } => {
+                    spec("workspace list", &["--max-json-bytes"])
+                }
+                commands::workspace::WorkspaceAction::Sync { .. } => {
+                    spec("workspace sync", &["--max-json-bytes"])
+                }
+                commands::workspace::WorkspaceAction::Search { .. } => {
+                    spec("workspace search", &["--budget", "--max-json-bytes"])
+                }
+                commands::workspace::WorkspaceAction::Links { .. } => {
+                    spec("workspace links", &["--max-json-bytes"])
+                }
             },
-            Commands::Federate(_) => "federate impact",
-            Commands::Blast(_) => "blast",
-            Commands::Suspects(_) => "suspects",
-            Commands::Search(_) => "search",
-            Commands::Explore(_) => "explore",
-            Commands::Cypher(_) => "cypher",
-            Commands::Impact(_) => "impact",
-            Commands::Deps(_) => "dependencies",
-            Commands::Trace(_) => "trace",
-            Commands::Neighbors(_) => "neighbors",
-            Commands::Dead(_) => "dead",
-            Commands::Clones(_) => "clones",
-            Commands::Preview(_) => "preview",
-            Commands::Access(_) => "access",
-            Commands::Writers(_) => "writers",
-            Commands::Literals(_) => "literals",
-            Commands::DocDrift(_) => "doc-drift",
-            Commands::Affected(_) => "affected-tests",
-            Commands::Ask(_) => "ask",
-            Commands::Skeleton(_) => "skeleton",
-            _ => "devmap",
+            Commands::Federate(args) => match &args.action {
+                commands::federate::FederateAction::Status { .. } => {
+                    spec("federate status", &["--max-json-bytes"])
+                }
+                commands::federate::FederateAction::Impact { .. } => spec(
+                    "federate impact",
+                    &["--limit", "--source-repo", "--max-json-bytes"],
+                ),
+                commands::federate::FederateAction::Clones { .. } => spec(
+                    "federate clones",
+                    &[
+                        "--limit",
+                        "--min-nodes",
+                        "--kind",
+                        "--cross-repo-only",
+                        "--max-json-bytes",
+                    ],
+                ),
+                commands::federate::FederateAction::Dead { .. } => spec(
+                    "federate dead",
+                    &["--limit", "--source-repo", "--max-json-bytes"],
+                ),
+            },
+            Commands::Blast(_) => spec("blast", &["--depth", "--max-json-bytes"]),
+            Commands::Suspects(_) => spec("suspects", &["--depth", "--max-json-bytes"]),
+            Commands::Search(_) => spec(
+                "search",
+                &[
+                    "--budget",
+                    "--path",
+                    "--language",
+                    "--kind",
+                    "--max-json-bytes",
+                ],
+            ),
+            Commands::Explore(_) => spec(
+                "explore",
+                &[
+                    "--budget",
+                    "--limit",
+                    "--depth",
+                    "--path",
+                    "--language",
+                    "--kind",
+                    "--max-json-bytes",
+                ],
+            ),
+            Commands::Cypher(_) => spec("cypher", &["--limit", "--max-json-bytes"]),
+            Commands::Impact(_) => spec(
+                "impact",
+                &[
+                    "--budget",
+                    "--depth",
+                    "--min-rung",
+                    "--no-tests",
+                    "--max-json-bytes",
+                ],
+            ),
+            Commands::Deps(_) => spec("dependencies", &["--budget", "--max-json-bytes"]),
+            Commands::Trace(_) => spec("trace", &["--budget", "--depth", "--max-json-bytes"]),
+            Commands::Neighbors(_) => spec(
+                "neighbors",
+                &[
+                    "--budget",
+                    "--depth",
+                    "--min-confidence",
+                    "--max-json-bytes",
+                ],
+            ),
+            Commands::Dead(_) => spec(
+                "dead",
+                &[
+                    "--budget",
+                    "--path",
+                    "--language",
+                    "--kind",
+                    "--min-confidence",
+                    "--max-json-bytes",
+                ],
+            ),
+            Commands::Clones(_) => spec(
+                "clones",
+                &[
+                    "--budget",
+                    "--kind",
+                    "--min-nodes",
+                    "--path",
+                    "--max-json-bytes",
+                ],
+            ),
+            Commands::Preview(_) => spec(
+                "preview",
+                &["--budget", "--min-confidence", "--max-json-bytes"],
+            ),
+            Commands::Access(_) => spec(
+                "access",
+                &["--depth", "--budget", "--limit", "--max-json-bytes"],
+            ),
+            Commands::Writers(_) => spec(
+                "writers",
+                &["--depth", "--budget", "--limit", "--max-json-bytes"],
+            ),
+            Commands::Literals(_) => spec("literals", &["--budget", "--exact", "--max-json-bytes"]),
+            Commands::DocDrift(_) => {
+                spec("doc-drift", &["--budget", "--exclude", "--max-json-bytes"])
+            }
+            Commands::Affected(_) => spec(
+                "affected-tests",
+                &[
+                    "--budget",
+                    "--depth",
+                    "--min-confidence",
+                    "--max-json-bytes",
+                ],
+            ),
+            Commands::Ask(_) => spec(
+                "ask",
+                &[
+                    "--budget",
+                    "--path",
+                    "--language",
+                    "--min-confidence",
+                    "--max-json-bytes",
+                ],
+            ),
+            Commands::AskEvidence(_) => spec(
+                "ask-evidence",
+                &[
+                    "--budget",
+                    "--path",
+                    "--language",
+                    "--min-confidence",
+                    "--max-json-bytes",
+                ],
+            ),
+            Commands::Skeleton(_) => spec("skeleton", &["--budget", "--max-json-bytes"]),
+            Commands::ArchCheck(_) => spec(
+                "arch-check",
+                &["--limit", "--min-confidence", "--max-json-bytes"],
+            ),
+            Commands::Architecture(_) => spec(
+                "architecture",
+                &[
+                    "--budget",
+                    "--subsystem",
+                    "--layer",
+                    "--depth",
+                    "--max-json-bytes",
+                ],
+            ),
+            Commands::Bloat(_) => spec(
+                "bloat",
+                &[
+                    "--budget",
+                    "--min-nodes",
+                    "--min-bytes",
+                    "--path",
+                    "--max-json-bytes",
+                ],
+            ),
+            Commands::BreakingCheck(_) => spec(
+                "breaking-check",
+                &[
+                    "--max-depth",
+                    "--min-confidence",
+                    "--no-routes",
+                    "--max-json-bytes",
+                ],
+            ),
+            Commands::Diagnostics(_) => spec(
+                "diagnostics",
+                &["--budget", "--path", "--no-churn", "--max-json-bytes"],
+            ),
+            Commands::DiffCheck(_) => spec(
+                "diff-check",
+                &[
+                    "--min-confidence",
+                    "--max-files",
+                    "--max-file-bytes",
+                    "--max-json-bytes",
+                ],
+            ),
+            Commands::Intel(_) => spec(
+                "intel",
+                &["--budget", "--kind", "--path", "--max-json-bytes"],
+            ),
+            Commands::SlicePr(_) => spec(
+                "slice-pr",
+                &["--budget", "--depth", "--max-hunks", "--max-json-bytes"],
+            ),
+            Commands::Savings(_) => spec("savings", &["--budget", "--max-json-bytes"]),
+            Commands::History(_) => spec("history", &["--last", "--max-json-bytes"]),
+            Commands::Snapshots(_) => spec("snapshots", &["--budget", "--max-json-bytes"]),
+            Commands::Ast(_) => spec(
+                "ast",
+                &["--limit", "--kind", "--language", "--max-json-bytes"],
+            ),
+            Commands::ShapeCheck(_) => spec(
+                "shape-check",
+                &[
+                    "--filter",
+                    "--max-files",
+                    "--max-file-bytes",
+                    "--max-json-bytes",
+                ],
+            ),
+            Commands::LeanTcb(_) => spec("lean-tcb", &["--max-files", "--max-json-bytes"]),
+            Commands::Logs(_) => spec("logs", &["--tail", "--max-json-bytes"]),
+            Commands::Build(_) => spec("build", &["--max-json-bytes"]),
+            Commands::Cache(_) => spec("cache", &["--max-json-bytes"]),
+            Commands::Seed(_) => spec("seed", &["--max-json-bytes"]),
+            Commands::Manifest(_) => spec("manifest", &["--max-json-bytes"]),
+            Commands::MapHtml(_) => spec("map-html", &["--max-json-bytes"]),
+            Commands::Freshness(_) => spec("freshness", &["--max-json-bytes"]),
+            Commands::Doctor(_) => spec("doctor", &["--max-json-bytes"]),
+            Commands::SessionReport(_) => spec("session-report", &["--max-json-bytes"]),
+            Commands::GapRecord(_) => spec("gap-record", &["--max-json-bytes"]),
+            Commands::Paths(_) => spec("paths", &["--max-json-bytes"]),
+            Commands::Repair(_) => spec("repair", &["--max-json-bytes"]),
+            Commands::Serve(_) => spec("serve", &["--max-json-bytes"]),
+            Commands::Mcp(_) => spec("mcp", &["--max-json-bytes"]),
+            Commands::Pdg(_) => spec("pdg", &["--max-json-bytes"]),
+            Commands::Export(_) => spec("export", &["--max-json-bytes"]),
+            Commands::Html(_) => spec("html", &["--max-json-bytes"]),
+            Commands::Hook(_) => spec("hook", &["--max-json-bytes"]),
+            Commands::Claude(_) => spec("claude", &["--max-json-bytes"]),
+            Commands::Agents(_) => spec("agents", &["--max-json-bytes"]),
+            Commands::Skills(_) => spec("skills", &["--max-json-bytes"]),
+            Commands::Integrate(_) => spec("integrate", &["--max-json-bytes"]),
+            Commands::Version(_) => spec("version", &["--max-json-bytes"]),
+            Commands::SemanticConflicts(_) => {
+                spec("semantic-conflicts", &["--limit", "--max-json-bytes"])
+            }
         }
     }
 }
@@ -838,6 +1082,10 @@ pub(crate) enum Commands {
     #[command(name = "breaking-check")]
     BreakingCheck(commands::breaking_check::Args),
 
+    /// Compare two git branches/revisions or worktrees for semantic conflicts.
+    #[command(name = "semantic-conflicts")]
+    SemanticConflicts(commands::semantic_conflicts::Args),
+
     /// Audit Lean 4 (`.lean`) Trusted Computing Base (TCB) boundaries and soundness holes.
     #[command(name = "lean-tcb")]
     LeanTcb(commands::lean_tcb::Args),
@@ -1308,13 +1556,37 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
         | Commands::Version(_)
         | Commands::Logs(_)
         | Commands::Hook(_) => Ok(()),
-        Commands::ArchCheck(commands::arch_check::Args { min_confidence, .. }) => {
+        Commands::ArchCheck(commands::arch_check::Args {
+            min_confidence,
+            limit,
+            ..
+        }) => {
             if let Some(conf) = min_confidence {
                 if !conf.is_finite() || !(0.0..=1.0).contains(conf) {
                     return Err(format!(
                         "--min-confidence must be a finite number in 0.0..=1.0, got {conf}"
                     ));
                 }
+            }
+            if *limit == Some(0) {
+                return Err("--limit must be at least 1, got 0".to_string());
+            }
+            Ok(())
+        }
+        Commands::SemanticConflicts(commands::semantic_conflicts::Args {
+            target_a,
+            target_b,
+            limit,
+            ..
+        }) => {
+            if target_a.trim().is_empty() || target_b.trim().is_empty() {
+                return Err("semantic-conflicts requires non-empty target_a and target_b".to_string());
+            }
+            if *limit == 0 || *limit > devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT {
+                return Err(format!(
+                    "--limit must be between 1 and {}, got {limit}",
+                    devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT
+                ));
             }
             Ok(())
         }
@@ -1383,6 +1655,7 @@ impl Commands {
             Commands::Cypher(_) => "cypher",
             Commands::Routes(_) => "routes",
             Commands::ApiImpact(_) => "api_impact",
+            Commands::SemanticConflicts(_) => "semantic_conflicts",
             _ => return None,
         })
     }
@@ -1521,6 +1794,11 @@ mod tests {
             ),
             (&["devmap", "access", "foo"], "access", "devmap_access"),
             (&["devmap", "writers", "foo"], "writers", "devmap_writers"),
+            (
+                &["devmap", "semantic-conflicts", "branch-a", "branch-b"],
+                "semantic_conflicts",
+                "devmap_semantic_conflicts",
+            ),
         ];
 
         for (argv, expected_tag, expected_tool) in query_invocations {
@@ -1648,5 +1926,123 @@ mod tests {
             }
             _ => panic!("expected Commands::Neighbors"),
         }
+    }
+
+    #[test]
+    fn command_budget_specs_only_cite_real_clap_flags() {
+        let root_cmd = Cli::command();
+        let global_flags: std::collections::BTreeSet<String> = root_cmd
+            .get_arguments()
+            .filter_map(|arg| arg.get_long().map(|long| format!("--{long}")))
+            .collect();
+
+        let sample_invocations: &[&[&str]] = &[
+            &["devmap", "status"],
+            &["devmap", "routes"],
+            &["devmap", "api-impact", "/api/users"],
+            &["devmap", "workspace", "links"],
+            &["devmap", "workspace", "search", "foo"],
+            &["devmap", "workspace", "list"],
+            &["devmap", "workspace", "sync"],
+            &["devmap", "workspace", "add", "."],
+            &["devmap", "workspace", "remove", "repo"],
+            &["devmap", "federate", "status"],
+            &["devmap", "federate", "impact", "Foo"],
+            &["devmap", "federate", "clones"],
+            &["devmap", "federate", "dead"],
+            &["devmap", "blast", "--since", "HEAD~1"],
+            &["devmap", "suspects", "foo", "--since", "HEAD~1"],
+            &["devmap", "search", "foo"],
+            &["devmap", "explore", "foo"],
+            &["devmap", "cypher", "MATCH (a)->(b) RETURN a, b"],
+            &["devmap", "impact", "foo"],
+            &["devmap", "deps", "foo"],
+            &["devmap", "trace", "foo"],
+            &["devmap", "neighbors", "foo"],
+            &["devmap", "dead"],
+            &["devmap", "clones"],
+            &["devmap", "preview", "--file", "a.rs", "--content", "a.rs"],
+            &["devmap", "access", "foo"],
+            &["devmap", "writers", "foo"],
+            &["devmap", "literals", "foo"],
+            &["devmap", "doc-drift"],
+            &["devmap", "affected", "foo"],
+            &["devmap", "ask", "where is auth"],
+            &["devmap", "ask-evidence", "where is auth"],
+            &["devmap", "skeleton", "a.rs"],
+            &["devmap", "arch-check"],
+            &["devmap", "architecture"],
+            &["devmap", "bloat"],
+            &["devmap", "breaking-check", "--base", "HEAD~1"],
+            &["devmap", "diagnostics"],
+            &["devmap", "diff-check", "--since", "HEAD~1"],
+            &["devmap", "intel"],
+            &["devmap", "slice-pr", "--since", "HEAD~1"],
+            &["devmap", "savings"],
+            &["devmap", "history"],
+            &["devmap", "snapshots"],
+            &["devmap", "ast"],
+            &["devmap", "shape-check"],
+            &["devmap", "lean-tcb"],
+            &["devmap", "logs"],
+        ];
+
+        for argv in sample_invocations {
+            let parsed = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            let spec = parsed.command_budget_spec();
+            assert!(
+                !spec.narrowing_params.is_empty(),
+                "{argv:?} must declare at least one narrowing flag"
+            );
+            assert_ne!(spec.name, "devmap", "{argv:?} must not fall back to devmap");
+
+            // Resolve the matching clap subcommand (supporting 1- and 2-level subcommands).
+            let sub = root_cmd
+                .find_subcommand(argv[1])
+                .unwrap_or_else(|| panic!("subcommand {} not found", argv[1]));
+            let leaf = if argv.len() >= 3 {
+                sub.find_subcommand(argv[2]).unwrap_or(sub)
+            } else {
+                sub
+            };
+            let local_flags: std::collections::BTreeSet<String> = leaf
+                .get_arguments()
+                .filter_map(|arg| arg.get_long().map(|long| format!("--{long}")))
+                .collect();
+
+            for flag in spec.narrowing_params {
+                assert!(
+                    local_flags.contains(*flag) || global_flags.contains(*flag),
+                    "command {:?} (spec {}) cites unknown flag {flag}; local={local_flags:?}",
+                    argv,
+                    spec.name
+                );
+            }
+        }
+
+        // Verify distinct FederateAction specs: status must not cite --limit.
+        let fed_status = Cli::try_parse_from(["devmap", "federate", "status"])
+            .unwrap()
+            .command_budget_spec();
+        assert_eq!(fed_status.name, "federate status");
+        assert!(!fed_status.narrowing_params.contains(&"--limit"));
+
+        let fed_clones = Cli::try_parse_from(["devmap", "federate", "clones"])
+            .unwrap()
+            .command_budget_spec();
+        assert_eq!(fed_clones.name, "federate clones");
+        assert!(fed_clones.narrowing_params.contains(&"--min-nodes"));
+        assert!(fed_clones.narrowing_params.contains(&"--cross-repo-only"));
+
+        let fed_dead = Cli::try_parse_from(["devmap", "federate", "dead"])
+            .unwrap()
+            .command_budget_spec();
+        assert_eq!(fed_dead.name, "federate dead");
+        assert!(fed_dead.narrowing_params.contains(&"--source-repo"));
+
+        // Verify arch-check --limit 0 is rejected.
+        let zero_limit = Cli::try_parse_from(["devmap", "arch-check", "--limit", "0"]).unwrap();
+        assert!(validate_limits(&zero_limit.command).is_err());
     }
 }

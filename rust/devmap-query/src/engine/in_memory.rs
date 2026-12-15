@@ -63,6 +63,7 @@ impl<'a> QueryEngine<'a> {
                 scope: None,
                 recovery: None,
                 access_accounting: None,
+                delta_basis: None,
             };
         }
         let q_lower = req.query.to_lowercase();

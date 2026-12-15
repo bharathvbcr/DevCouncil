@@ -1,14 +1,41 @@
-# DevCouncil Effectiveness Benchmark
+# DevCouncil Benchmarks
 
-A reproducible benchmark that measures whether DevCouncil's gated loop actually
-improves AI-generated code — and whether its **verdict can be trusted** — versus
-running the same coding agent alone.
+This directory holds DevCouncil's reproducible benchmarks and plot generator:
 
-It is deliberately *adversarial*: every task ships a **hidden** ground-truth test
-suite that encodes subtle requirements (edge cases, input mutation, error
-handling) which a terse natural-language goal omits. The agent never sees the
-hidden tests; they are applied only at scoring time. This is what separates
-"passes the happy path" from "actually correct".
+1. **PR Gate Evaluation Harness (`prgate-eval/`)** — a standalone Go harness evaluating `devcouncil pr-gate` / `dcverify` across **120 labeled pull requests** spanning **3 repositories** (`DevCouncil`, `GitPulse`, `Portfolio-VBCR`) against standard CI linter and repeated vanilla LLM baselines, plus a paired A/B comparison (`baseline-unrepaired` vs `with-parse-repair`) and an offline release-blocking CI regression gate in `.github/workflows/ci.yml`. See [`results/prgate/REPORT.md`](results/prgate/REPORT.md).
+2. **DevMap Code-Intelligence Benchmarks** — competitor comparisons (`results/competition/`), indexing/query history (`results/map/`), and native Rust verification (`rust/verify.sh`).
+3. **SVG Plot Generator (`plots/`)** — a stdlib-only Go program that renders every committed result under `results/` into `docs/assets/benchmarks/`.
+
+> **Retired Python effectiveness harness:** `run_bench.py`, `tasks.py`, `analyze.py`, `_validate.py`, and `calibration_dashboard.py` (which drove the retired Python `dev` CLI on 1–11 toy single-module tasks) have been retired and removed from this directory. Their historical result files (`results/2026*.json`, `results/local_monitor_*.json`) remain tracked for historical plotting; `git log -- benchmarks/run_bench.py` preserves the source.
+
+## PR Gate Benchmark & CI Regression Gate (`prgate-eval/`)
+
+The Go harness in [`prgate-eval/`](prgate-eval/) replays a pinned offline corpus of 120 labeled pull requests (`prgate-eval/corpus/corpus.jsonl`) across `DevCouncil` (45 PRs), `GitPulse` (40 PRs), and `Portfolio-VBCR` (35 PRs). Each PR is materialized into a fresh temporary git repository (`base` -> `head`), diffed, and evaluated by the real `dcverify` binary under `devcouncil pr-gate`'s fail-closed verdict rules.
+
+```bash
+# Offline CI regression gate (runs in .github/workflows/ci.yml; zero LLM/network calls)
+cd benchmarks/prgate-eval
+GOWORK=off go test ./... -count=1
+GOWORK=off go run . --mode ci-gate \
+  --corpus corpus/corpus.jsonl \
+  --dcverify ../../rust/target/debug/dcverify \
+  --max-false-block-degraded 0.10 \
+  --min-recall 0.30
+
+# Paired A/B comparison (before vs after same-width parse repair)
+GOWORK=off go run . --mode ab \
+  --corpus corpus/corpus.jsonl \
+  --dcverify-a /path/to/dcverify-baseline \
+  --dcverify-b /path/to/dcverify-repaired \
+  --out ../results/prgate
+```
+
+Latest paired A/B headline ([`results/prgate/REPORT.md`](results/prgate/REPORT.md)):
+- **`baseline-unrepaired`:** 20 `stub_ast_fallback` degraded files, 18 degraded verdicts (`15.00%`, **FAILS** 10% CI gate), 0 false blocks, 44.00% recall (45.83% CI-missed recall), 100.00% precision.
+- **`with-parse-repair`:** 2 `stub_ast_fallback` degraded files (only the 2 genuine syntax errors), 2 degraded verdicts (`1.67%`, **PASSES** 10% CI gate), 0 false blocks, 44.00% recall (45.83% CI-missed recall), 100.00% precision, `4.34 ms` median latency, `$0.00` cost.
+
+![PR Gate parse-repair A/B: degradation vs recall](../docs/assets/benchmarks/prgate-ab-degraded.svg)
+![PR Gate vs standard CI linter and repeated vanilla LLM](../docs/assets/benchmarks/prgate-baselines.svg)
 
 ## What is tracked, and where raw runs live
 
@@ -26,11 +53,11 @@ Status of the Python here under the language policy: the scripts are throwaway
 analysis and reference harnesses, not shipped tooling. `map_bench.py`,
 `competition_bench.py` and the three `*_ab.py` drivers (each carries its own copy
 of the ABBA `schedule()`) produced the published speed claims and stay as the
-provenance of those numbers until a Rust harness reproduces them. The
-effectiveness harness (`run_bench.py`, `tasks.py`, `analyze.py`, `_validate.py`,
-`calibration_dashboard.py`) drives the retired Python `dev` CLI from a project
-`.venv`. Nothing in CI runs any of it; CI runs only the Go plot program in
-`benchmarks/plots`.
+provenance of those numbers until a Rust harness reproduces them. The legacy
+Python effectiveness harness (`run_bench.py`, `tasks.py`, `analyze.py`,
+`_validate.py`, `calibration_dashboard.py`) has been retired in favor of the
+Go PR Gate harness in `benchmarks/prgate-eval/`. CI runs both
+`benchmarks/plots` and the offline `benchmarks/prgate-eval` regression gate.
 
 ## What it measures
 
