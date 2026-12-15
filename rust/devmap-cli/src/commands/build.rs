@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use devmap_extract::collect_project_manifests;
 use devmap_resolve::{ResolutionLimits, Resolver, UnresolvedClass};
 use devmap_store::reuse_cache::{
-    changed_file_state, load_resolution_reuse, persist_resolution_reuse,
-    previous_resolution_disabled_rung, reuse_must_fall_back, unbind_reuse_cache, LoadedReuse,
+    apply_reused_lsp_blobs, changed_file_state, load_resolution_reuse, persist_lsp_reuse,
+    persist_resolution_reuse, previous_resolution_disabled_rung, reuse_must_fall_back,
+    unbind_reuse_cache, LoadedReuse,
 };
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
@@ -97,12 +98,13 @@ pub(crate) struct Args {
     #[arg(long, requires = "artifact_emit", default_value_t = false)]
     pub(crate) force: bool,
     /// Opt-in language-server edges for sites the syntax resolver left
-    /// unresolved. Off unless passed. Servers on PATH (rust-analyzer,
-    /// gopls, pyright, typescript-language-server) may add
-    /// `LanguageServer` / `LanguageServerDispatch` edges; a missing or
-    /// hung server is reported as did-not-run and never as zero edges
-    /// from a run. Unresolved sites stay in the ledger unless a server
-    /// actually names a target inside the repository — there is no
+    /// unresolved. Off unless passed. Configured servers on PATH
+    /// (rust-analyzer, gopls, pyright, typescript-language-server, clangd,
+    /// jdtls, kotlin-language-server, csharp-ls/omnisharp, ruby-lsp/solargraph,
+    /// sourcekit-lsp) may add `LanguageServer` / `LanguageServerDispatch`
+    /// edges; a missing or hung server is reported as did-not-run and never as
+    /// zero edges from a run. Unresolved sites stay in the ledger unless a
+    /// server actually names a target inside the repository — there is no
     /// bare-name fallback.
     #[arg(long)]
     pub(crate) lsp: bool,
@@ -614,6 +616,7 @@ fn run_build(
         Err(_) => false,
     };
     if !*full
+        && !*lsp
         && generation_root_matches
         && !previous.is_empty()
         && previous.len() == scanned.sources.len()
@@ -974,6 +977,7 @@ fn run_build(
     )?;
     let LoadedReuse {
         files: reused_files,
+        lsp_files: mut reused_lsp_files,
         usage: saved_usage,
         diagnostics: reuse_diagnostics,
     } = loaded;
@@ -996,6 +1000,7 @@ fn run_build(
         ));
         drop(outcome);
         reused_any = false;
+        reused_lsp_files.clear();
         outcome = resolver.resolve_all_with_limits_reusing(
             &extractions,
             limits,
@@ -1036,8 +1041,13 @@ fn run_build(
         })
         .collect();
     let mut lsp_report = None;
+    let mut lsp_file_enrichments = std::collections::BTreeMap::new();
     if *lsp {
         progress.display.detail("language-server pass (opt-in)");
+        let applied = apply_reused_lsp_blobs(&mut resolution, &reused_lsp_files);
+        let skip_files: std::collections::BTreeSet<String> =
+            reused_lsp_files.keys().cloned().collect();
+        drop(reused_lsp_files);
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let sources_vec = lsp_sources.expect("--lsp retained the scanned sources");
         let sources: std::collections::BTreeMap<String, String> = sources_vec.into_iter().collect();
@@ -1053,23 +1063,30 @@ fn run_build(
         if let Some(max_files) = lsp_max_files {
             lsp_config.file_budget = *max_files;
         }
-        let report = progress.timed("resolve:lsp", || {
+        let lsp_outcome = progress.timed("resolve:lsp", || {
             Ok::<_, anyhow::Error>(
-                devmap_resolve::lsp::enrich_with_language_servers_configured(
+                devmap_resolve::lsp::enrich_with_language_servers_with_reuse(
                     path,
                     &extractions,
                     &sources,
                     &mut resolution,
                     &lsp_config,
+                    &skip_files,
                     &cancel,
                 ),
             )
         })?;
+        let mut report = lsp_outcome.report;
+        report.edges_added += applied.edges_reused;
+        report.sites_resolved += applied.sites_reused;
+        lsp_file_enrichments = lsp_outcome.file_enrichments;
         for line in report.status_lines() {
             progress.display.diagnostic(format_args!("{line}"));
         }
         lsp_report = Some(report);
         drop(sources);
+    } else {
+        drop(reused_lsp_files);
     }
     progress.stage(
         3,
@@ -1216,7 +1233,11 @@ fn run_build(
             full_resolve,
             &limits,
             usage,
-        )
+        )?;
+        if *lsp {
+            persist_lsp_reuse(path, &extractions, &produced, &lsp_file_enrichments)?;
+        }
+        Ok::<(), String>(())
     }) {
         progress.display.diagnostic(format_args!(
             "resolution reuse: the generation was committed but the reuse cache was not updated: {error}"
@@ -1399,6 +1420,11 @@ fn run_build(
                         "sites_resolved": report.sites_resolved,
                         "sites_left_unresolved": report.sites_left_unresolved,
                         "servers": report.servers.iter().map(lsp_server_json).collect::<Vec<_>>(),
+                        "skipped_languages": report
+                            .skipped_languages
+                            .iter()
+                            .map(lsp_skipped_language_json)
+                            .collect::<Vec<_>>(),
                     })
                 }),
                 "manifest": manifest.as_ref().map(|manifest| &manifest.json),
@@ -1559,6 +1585,16 @@ fn lsp_server_json(server: &devmap_resolve::lsp::LspServerStatus) -> serde_json:
         "files_unaddressable": server.files_unaddressable,
         "locations_undecodable": server.locations_undecodable,
         "locations_outside_repo": server.locations_outside_repo,
+    })
+}
+
+fn lsp_skipped_language_json(
+    skipped: &devmap_resolve::lsp::LspSkippedLanguage,
+) -> serde_json::Value {
+    serde_json::json!({
+        "language": skipped.language,
+        "files": skipped.files,
+        "sites": skipped.sites,
     })
 }
 

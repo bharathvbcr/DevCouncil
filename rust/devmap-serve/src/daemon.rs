@@ -7,10 +7,13 @@ use devmap_extract::{
     collect_project_manifests, collect_sources_with_report, extract_file, source_identity,
     DiscoverySkipReason, PathPolicy, MAX_SOURCE_BYTES,
 };
+use devmap_resolve::lsp::{
+    enrich_with_language_servers_with_reuse, site_is_lsp_eligible, LspEnrichmentConfig, LSP_SERVERS,
+};
 use devmap_resolve::{ResolutionLimits, Resolver};
 use devmap_store::reuse_cache::{
-    changed_file_state, load_resolution_reuse, persist_resolution_reuse, reuse_must_fall_back,
-    unbind_reuse_cache, LoadedReuse,
+    apply_reused_lsp_blobs, changed_file_state, load_resolution_reuse_with_path, persist_lsp_reuse,
+    persist_resolution_reuse, reuse_must_fall_back, unbind_reuse_cache, LoadedReuse,
 };
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
@@ -334,6 +337,9 @@ pub struct Daemon {
     artifact_token: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
     /// Background artifact refreshes started after edit drains settled.
     artifact_refreshes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Opt-in language-server enrichment config for live drains. `None` (the
+    /// default) keeps drains strictly syntax-only.
+    lsp_config: Option<LspEnrichmentConfig>,
     /// Runs at the top of every walk, on the walk's thread.
     #[cfg(test)]
     freshness_probe: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -574,6 +580,7 @@ impl Daemon {
             cache_push_debounce: crate::cache_sync::DEFAULT_CACHE_PUSH_DEBOUNCE,
             artifact_token: Arc::new(std::sync::Mutex::new(None)),
             artifact_refreshes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            lsp_config: None,
             #[cfg(test)]
             freshness_probe: None,
             #[cfg(test)]
@@ -850,6 +857,13 @@ impl Daemon {
     /// [`DEFAULT_MAX_IDLE_SECS`].
     pub fn with_max_idle(mut self, max_idle: Option<Duration>) -> Self {
         self.max_idle = Some(max_idle);
+        self
+    }
+
+    /// Enable opt-in language-server enrichment during live daemon drains with
+    /// the given budgets, or disable it with `None` (the default).
+    pub fn with_lsp_config(mut self, config: Option<LspEnrichmentConfig>) -> Self {
+        self.lsp_config = config;
         self
     }
 
@@ -2011,19 +2025,26 @@ impl Daemon {
         let disabled_rung = resolver_degraded_reason
             .as_deref()
             .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
-        let loaded = load_resolution_reuse(
+        let lsp_enabled = self.lsp_config.is_some();
+        let lsp_path_override = self
+            .lsp_config
+            .as_ref()
+            .and_then(|config| config.path_override.as_deref());
+        let loaded = load_resolution_reuse_with_path(
             &self.root,
             &self.store,
             &resolver,
             &extractions,
             reuse_change_state.as_ref(),
             full_resolve_scope,
-            false,
+            lsp_enabled,
+            lsp_path_override,
             disabled_rung,
             &limits,
         )?;
         let LoadedReuse {
             files: reused_files,
+            lsp_files: mut reused_lsp_files,
             usage: saved_usage,
             diagnostics: reuse_diagnostics,
         } = loaded;
@@ -2038,6 +2059,7 @@ impl Daemon {
             debug!("resolution reuse: daemon drain falling back to full resolve");
             drop(outcome);
             reused_any = false;
+            reused_lsp_files.clear();
             outcome = resolver.resolve_all_with_limits_reusing(
                 &extractions,
                 limits,
@@ -2048,7 +2070,51 @@ impl Daemon {
         let produced = outcome.produced;
         let full_resolve = !reused_any;
         let usage = outcome.budget;
-        let resolution = outcome.result;
+        let mut resolution = outcome.result;
+        let mut lsp_file_enrichments = std::collections::BTreeMap::new();
+        if let Some(lsp_config) = &self.lsp_config {
+            let applied = apply_reused_lsp_blobs(&mut resolution, &reused_lsp_files);
+            let skip_files: std::collections::BTreeSet<String> =
+                reused_lsp_files.keys().cloned().collect();
+            drop(reused_lsp_files);
+            let needs_live_lsp = resolution.unresolved.iter().any(|site| {
+                !skip_files.contains(&site.source_file)
+                    && site_is_lsp_eligible(site)
+                    && LSP_SERVERS
+                        .iter()
+                        .any(|spec| spec.covers_path(&site.source_file))
+            });
+            if needs_live_lsp {
+                let mut sources = std::collections::BTreeMap::new();
+                for extraction in &extractions {
+                    let abs = self.root.join(&extraction.file_path);
+                    if let Ok(source) = devmap_extract::read_source(&abs) {
+                        sources.insert(extraction.file_path.clone(), source);
+                    }
+                }
+                let lsp_outcome = enrich_with_language_servers_with_reuse(
+                    &self.root,
+                    &extractions,
+                    &sources,
+                    &mut resolution,
+                    lsp_config,
+                    &skip_files,
+                    self.build_cancel.flag(),
+                );
+                for line in lsp_outcome.report.status_lines() {
+                    debug!("daemon {line}");
+                }
+                if applied.edges_reused > 0 || lsp_outcome.report.edges_added > 0 {
+                    info!(
+                        "daemon lsp: {} live edge(s), {} reused edge(s) across {} reused file(s)",
+                        lsp_outcome.report.edges_added, applied.edges_reused, applied.files_reused
+                    );
+                }
+                lsp_file_enrichments = lsp_outcome.file_enrichments;
+            }
+        } else {
+            drop(reused_lsp_files);
+        }
         let mut analysis = devmap_analyze::analyze_with_packages(
             &extractions,
             &resolution,
@@ -2140,6 +2206,12 @@ impl Daemon {
             usage,
         ) {
             warn!("resolution reuse: generation {generation_id} committed but reuse cache update failed: {error}");
+        } else if lsp_enabled {
+            if let Err(error) =
+                persist_lsp_reuse(&self.root, &extractions, &produced, &lsp_file_enrichments)
+            {
+                warn!("lsp reuse: generation {generation_id} committed but LSP reuse cache update failed: {error}");
+            }
         }
         drop(produced);
 
