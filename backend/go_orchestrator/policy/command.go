@@ -18,6 +18,8 @@ var (
 	hardResetProtectedRe   = regexp.MustCompile(`\bgit\s+reset\s+--hard\s+(origin/)?(main|master)\b`)
 	forcePushFlagRe        = regexp.MustCompile(`\bgit\s+push\b.*(\s--force(-with-lease)?\b|\s-f\b)`)
 	forcePushPlusRefspecRe = regexp.MustCompile(`\bgit\s+push\s+\S+\s+\+\S`)
+	remotePushRe           = regexp.MustCompile(`\bgit\s+push\b`)
+	pushDryRunFlagRe       = regexp.MustCompile(`(?:^|\s)(?:--dry-run|-n)(?:\s|$)`)
 	protectedBranchPushRe  = regexp.MustCompile(`\bgit\s+push\s+\S+\s+((head:)?(main|master)|(main|master):\S+)\b`)
 
 	uvRunDirFlagRe = regexp.MustCompile(`^(uv\s+run)((?:\s+(?:--project|--directory|-p)\s+\S+)+)(\s+.+)$`)
@@ -296,9 +298,18 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 	// read (see evaluate).
 	var unreadableOperand Decision
 	hasUnreadableOperand := false
+	var softGitSafety *Decision
 	if g.HardRules {
 		if d, fired := gitSafety(normalized, taskID); fired && d.Action == Deny {
-			return d
+			if d.Severity == Hard {
+				return d
+			}
+			// Soft git-safety refusals (e.g. command.remote_push) must not hide
+			// a hard or unreadable refusal evaluated below (such as
+			// `git -C ../sibling push` or `cmd /C '@git push'`), so hold them
+			// until after those rungs and return them ahead of the allowlists.
+			softCopy := d
+			softGitSafety = &softCopy
 		}
 		// What a read-only command is told to do, which the allowlist entry
 		// that admits it never read. Hard and ahead of the allowlists for the
@@ -326,8 +337,9 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 			return g.noteHardRules(deny(RuleCommandHarnessOnly, reason, normalized, taskID))
 		}
 		// Remote pull-request mutations (`gh pr merge|close|ready|reopen` and
-		// mutating `gh api` PR endpoints). Hard and ahead of the allowlists so
-		// default dev/host postures never demote them. See
+		// mutating `gh api` PR endpoints) require explicit operator approval
+		// (a verified single-use signed approval ticket). Hard and ahead of
+		// the allowlists so default dev/host postures never demote them. See
 		// RuleCommandRemotePrMutation.
 		if reason := remotePrMutationViolation(command); reason != "" {
 			return g.noteHardRules(deny(RuleCommandRemotePrMutation, reason, normalized, taskID))
@@ -352,6 +364,9 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 	g.noteUnverifiableOperands(&f, command, normalized, taskID)
 	if d, found := f.verdict(); found {
 		return d
+	}
+	if softGitSafety != nil {
+		return *softGitSafety
 	}
 
 	return g.matchAllowlists(command, raw, normalized, task, taskID)
@@ -969,6 +984,18 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 			return d, true
 		}
 	}
+	if gitCommitShortNoVerify(normalized) {
+		return deny(RuleCommandBypassFlag, "Skipping verification hooks (`git commit -n`) is not allowed.", normalized, taskID), true
+	}
+	if gitConfigWrite(normalized) {
+		return deny(RuleCommandBypassFlag, "Modifying git configuration (`git config`) is not allowed.", normalized, taskID), true
+	}
+	if envClearsGitHooks(normalized) {
+		return deny(RuleCommandBypassFlag, "Clearing the environment before running git (`env -i`) bypasses managed hooks and is not allowed.", normalized, taskID), true
+	}
+	if sub, blocked := gitPlumbingBypass(normalized); blocked {
+		return deny(RuleCommandBypassFlag, fmt.Sprintf("Raw git plumbing (`git %s`) bypasses verification hooks and is not allowed.", sub), normalized, taskID), true
+	}
 	return Decision{}, false
 }
 
@@ -1052,12 +1079,19 @@ func stripGitGlobalOptions(command string) string {
 }
 
 func gitSafetyVariant(lowered, taskID string) (Decision, bool) {
-	// --no-verify is not refused here: skipping the repository's own commit and
-	// push hooks is the person's call (owner decision, 2026-10-24), and an agent
-	// working inside a gate already judged the commands those hooks would have
-	// run. Commit signing is not a hook, and skipping it stays refused.
 	if strings.Contains(lowered, "--no-gpg-sign") {
 		return deny(RuleCommandBypassFlag, "Skipping commit signing (--no-gpg-sign) is not allowed.", lowered, taskID), true
+	}
+	if strings.Contains(lowered, "--no-verify") {
+		return deny(RuleCommandBypassFlag, "Skipping verification hooks (--no-verify) is not allowed.", lowered, taskID), true
+	}
+	if strings.Contains(lowered, "core.hookspath") {
+		return deny(RuleCommandBypassFlag, "Overriding core.hooksPath is not allowed.", lowered, taskID), true
+	}
+	if strings.Contains(lowered, "git_config_parameters") ||
+		strings.Contains(lowered, "git_config_count") ||
+		strings.Contains(lowered, "git_config_key_") {
+		return deny(RuleCommandBypassFlag, "Modifying or unsetting git config environment overrides (GIT_CONFIG_PARAMETERS) is not allowed.", lowered, taskID), true
 	}
 	if hardResetProtectedRe.MatchString(lowered) {
 		return deny(RuleCommandProtectedReset, "Protected branch hard resets are not allowed.", lowered, taskID), true
@@ -1067,11 +1101,218 @@ func gitSafetyVariant(lowered, taskID string) (Decision, bool) {
 	if forcePushFlagRe.MatchString(lowered) || forcePushPlusRefspecRe.MatchString(lowered) {
 		return deny(RuleCommandForcePush, "Force pushes are not allowed.", lowered, taskID), true
 	}
+	// Non-dry-run remote pushes are soft-denied so autonomous agents cannot
+	// push without an explicit human grant.
+	if remotePushRe.MatchString(lowered) && !pushDryRunFlagRe.MatchString(lowered) {
+		return deny(RuleCommandRemotePush, "Remote git pushes require explicit authorization.", lowered, taskID), true
+	}
 	if protectedBranchPushRe.MatchString(lowered) {
 		return warn(RuleCommandProtectedPush,
 			"Direct pushes to protected branches should go through verification gates.", lowered, taskID), true
 	}
 	return Decision{}, false
+}
+
+// gitSubcommandArgs finds each git invocation in command and calls fn with the
+// lowercased subcommand name and the arguments following it.
+func eachGitInvocation(command string, fn func(sub string, args []shellWord) bool) bool {
+	words := shellWords(command)
+	for i := 0; i < len(words); i++ {
+		if !isGitWord(words[i].text) {
+			continue
+		}
+		j := i + 1
+		for j < len(words) && strings.HasPrefix(words[j].text, "-") {
+			_, _, _, next := stepGitGlobalOption(words, j)
+			j = next
+		}
+		if j < len(words) {
+			if fn(strings.ToLower(words[j].text), words[j+1:]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// gitCommitShortNoVerify reports whether a `git commit` invocation carries `-n`
+// (short form of `--no-verify`), standalone or clustered with other short flags
+// (e.g. `-anm`), without false-positiving on `-m` message text or non-commit
+// subcommands like `git log -n 5`.
+func gitCommitShortNoVerify(command string) bool {
+	commitOptionsWithValue := map[string]bool{
+		"--message": true, "--file": true, "--reuse-message": true, "--reedit-message": true,
+		"--author": true, "--date": true, "--cleanup": true, "--fixup": true, "--squash": true,
+		"--untracked-files": true, "--pathspec-from-file": true, "--trailer": true,
+		"--template": true, "--gpg-sign": true,
+	}
+	return eachGitInvocation(command, func(sub string, args []shellWord) bool {
+		if sub != "commit" {
+			return false
+		}
+		skipNext := false
+		for _, w := range args {
+			arg := w.text
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			if arg == "--" {
+				break
+			}
+			if strings.HasPrefix(arg, "--") {
+				if commitOptionsWithValue[arg] {
+					skipNext = true
+				}
+				continue
+			}
+			if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+				for k := 1; k < len(arg); k++ {
+					switch arg[k] {
+					case 'n':
+						return true
+					case 'm', 'F', 'C', 'c', 't', 'u', 'S':
+						if k == len(arg)-1 {
+							skipNext = true
+						}
+						k = len(arg) // rest of cluster is the option's value
+					}
+				}
+			}
+		}
+		return false
+	})
+}
+
+// gitConfigWrite reports whether a `git config` invocation modifies git
+// configuration (including `.git/config`) rather than strictly reading it.
+func gitConfigWrite(command string) bool {
+	writeFlags := map[string]bool{
+		"-e": true, "--edit": true, "--unset": true, "--unset-all": true,
+		"--add": true, "--replace-all": true, "--remove-section": true, "--rename-section": true,
+	}
+	writeSubcommands := map[string]bool{
+		"set": true, "unset": true, "edit": true, "remove-section": true, "rename-section": true,
+	}
+	readFlags := map[string]bool{
+		"-l": true, "--list": true, "--get": true, "--get-all": true,
+		"--get-regexp": true, "--get-urlmatch": true, "--get-color": true, "--get-colorbool": true,
+	}
+	readSubcommands := map[string]bool{
+		"list": true, "get": true,
+	}
+	optionsWithValue := map[string]bool{
+		"-f": true, "--file": true, "--blob": true, "--type": true,
+		"--default": true, "--expiry-date": true, "--value": true,
+	}
+	return eachGitInvocation(command, func(sub string, args []shellWord) bool {
+		if sub != "config" {
+			return false
+		}
+		readOnly := false
+		positionals := 0
+		skipNext := false
+		pastEndOfOpts := false
+		for idx, w := range args {
+			arg := w.text
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			if !pastEndOfOpts {
+				if arg == "--" {
+					pastEndOfOpts = true
+					continue
+				}
+				lower := strings.ToLower(arg)
+				if idx == 0 && writeSubcommands[lower] {
+					return true
+				}
+				if idx == 0 && readSubcommands[lower] {
+					readOnly = true
+					continue
+				}
+				if writeFlags[lower] {
+					return true
+				}
+				if readFlags[lower] {
+					readOnly = true
+					continue
+				}
+				if optionsWithValue[lower] {
+					skipNext = true
+					continue
+				}
+				if strings.HasPrefix(arg, "-") {
+					continue
+				}
+			}
+			positionals++
+		}
+		return !readOnly && positionals >= 2
+	})
+}
+
+// envClearsGitHooks reports whether `env -i` / `env --ignore-environment` is
+// used to invoke git, which would strip the managed GIT_CONFIG_PARAMETERS.
+func envClearsGitHooks(command string) bool {
+	words := shellWords(command)
+	for i := 0; i < len(words); i++ {
+		base := words[i].text
+		if slash := strings.LastIndexAny(base, `/\`); slash >= 0 {
+			base = base[slash+1:]
+		}
+		if base != "env" {
+			continue
+		}
+		clears := false
+		for j := i + 1; j < len(words); j++ {
+			w := words[j].text
+			if w == "-i" || w == "--ignore-environment" || w == "-" {
+				clears = true
+				continue
+			}
+			if strings.HasPrefix(w, "-") {
+				if w == "-u" || w == "--unset" || w == "-C" || w == "--chdir" || w == "-S" || w == "--split-string" {
+					j++
+				}
+				continue
+			}
+			if strings.Contains(w, "=") {
+				continue
+			}
+			if clears && isGitWord(w) {
+				// Read-only git subcommands (show, diff, log, status, whatchanged)
+				// do not execute hooks and have their own argument checks.
+				k := j + 1
+				for k < len(words) && strings.HasPrefix(words[k].text, "-") {
+					_, _, _, next := stepGitGlobalOption(words, k)
+					k = next
+				}
+				if k < len(words) && readOnlyGitSubcommands[strings.ToLower(words[k].text)] {
+					break
+				}
+				return true
+			}
+			break
+		}
+	}
+	return false
+}
+
+// gitPlumbingBypass reports raw git plumbing subcommands that bypass
+// pre-commit / pre-push verification hooks.
+func gitPlumbingBypass(command string) (string, bool) {
+	var hit string
+	blocked := eachGitInvocation(command, func(sub string, _ []shellWord) bool {
+		switch sub {
+		case "update-ref", "send-pack", "commit-tree", "fast-import":
+			hit = sub
+			return true
+		}
+		return false
+	})
+	return hit, blocked
 }
 
 func (g CommandGate) noteHardRules(d Decision) Decision {
@@ -1568,7 +1809,7 @@ func scanShellWords(command string) []shellWordSpan {
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
 		switch {
-		case quote != '\'' && r == '\\' && i+1 < len(runes) && runes[i+1] == '\n':
+		case quote != '\'' && quote != ansiCQuote && r == '\\' && i+1 < len(runes) && runes[i+1] == '\n':
 			// Line continuation: both characters vanish.
 			i++
 		case quote == 0 && r == '\\' && i+1 < len(runes):
@@ -1579,15 +1820,36 @@ func scanShellWords(command string) []shellWordSpan {
 			cur.WriteRune(runes[i+1])
 			i++
 			started = true
-		case quote == 0 && (r == '\'' || r == '"'):
-			if i > 0 && runes[i-1] == '$' && started {
-				ansiC = true
+		case quote == 0 && r == '$' && i+1 < len(runes) && (runes[i+1] == '\'' || runes[i+1] == '"'):
+			expands = true
+			bareExpands = true
+			ansiC = true
+			anyQuoted = true
+			raw.WriteRune(r)
+			raw.WriteRune(runes[i+1])
+			cur.WriteRune(r)
+			if runes[i+1] == '\'' {
+				quote = ansiCQuote
+			} else {
+				quote = '"'
 			}
+			started = true
+			i++
+		case quote == 0 && (r == '\'' || r == '"'):
 			quotedHead = quotedHead || !started
 			anyQuoted = true
 			raw.WriteRune(r)
 			quote = r
 			started = true
+		case quote == ansiCQuote && r == '\\' && i+1 < len(runes):
+			raw.WriteRune(r)
+			raw.WriteRune(runes[i+1])
+			cur.WriteRune(r)
+			cur.WriteRune(runes[i+1])
+			i++
+		case quote == ansiCQuote && r == '\'':
+			raw.WriteRune(r)
+			quote = 0
 		case quote != 0 && r == quote:
 			raw.WriteRune(r)
 			quote = 0
@@ -1669,6 +1931,27 @@ func shellDequote(s string) string {
 				b.WriteRune(runes[i+1])
 				i++
 			}
+		case '$':
+			if i+1 < len(runes) && runes[i+1] == '\'' {
+				j := i + 2
+				for ; j < len(runes); j++ {
+					if runes[j] == '\\' && j+1 < len(runes) {
+						b.WriteRune(runes[j+1])
+						j++
+						continue
+					}
+					if runes[j] == '\'' {
+						break
+					}
+					b.WriteRune(runes[j])
+				}
+				if j >= len(runes) {
+					return b.String()
+				}
+				i = j
+				continue
+			}
+			b.WriteRune(r)
 		case '\'':
 			// Scan for the closing quote in rune space. IndexRune on a
 			// re-encoded substring returns a BYTE offset, and mixing the two

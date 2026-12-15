@@ -149,3 +149,57 @@ func TestBoundsOnlyBindWhereTheyAreDeclared(t *testing.T) {
 		}
 	}
 }
+
+func TestMalformedRetryLimitsRejectZeroNegativeAndOutOfRange(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, value string
+	}{
+		{"consecutive zero", MalformedMaxConsecutive, "0"},
+		{"consecutive negative", MalformedMaxConsecutive, "-1"},
+		{"consecutive past ceiling", MalformedMaxConsecutive, "51"},
+		{"consecutive non-int", MalformedMaxConsecutive, "abc"},
+		{"total zero", MalformedMaxTotal, "0"},
+		{"total negative", MalformedMaxTotal, "-2"},
+		{"total past ceiling", MalformedMaxTotal, "101"},
+		{"total non-int", MalformedMaxTotal, "1.5"},
+	} {
+		t.Run("config/"+tc.name, func(t *testing.T) {
+			reg := New()
+			if err := DefineHarnessFlags(reg); err != nil {
+				t.Fatal(err)
+			}
+			err := reg.LoadConfig(map[string]string{tc.key: tc.value})
+			if err == nil {
+				t.Fatalf("%s = %q was accepted; must be refused at boot", tc.key, tc.value)
+			}
+			if !strings.Contains(err.Error(), tc.key) {
+				t.Errorf("error = %v, want key %q", err, tc.key)
+			}
+		})
+		t.Run("env/"+tc.name, func(t *testing.T) {
+			t.Setenv(EnvKey(tc.key), tc.value)
+			reg := New()
+			if err := DefineHarnessFlags(reg); err != nil {
+				t.Fatal(err)
+			}
+			err := reg.LoadEnv()
+			if err == nil {
+				t.Fatalf("%s = %q was accepted via env; must be refused at boot", EnvKey(tc.key), tc.value)
+			}
+			if !strings.Contains(err.Error(), EnvKey(tc.key)) {
+				t.Errorf("error = %v, want env key %q", err, EnvKey(tc.key))
+			}
+		})
+	}
+
+	reg := New()
+	if err := DefineHarnessFlags(reg); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.LoadConfig(map[string]string{
+		MalformedMaxConsecutive: "1",
+		MalformedMaxTotal:       "100",
+	}); err != nil {
+		t.Fatalf("legal malformed retry bounds were refused: %v", err)
+	}
+}
