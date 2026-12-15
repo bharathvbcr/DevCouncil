@@ -357,6 +357,12 @@ func BuildPlan(in Inputs) Plan {
 		if u.Reason == "file_not_indexed" {
 			return everything("a changed file is not indexed: " + u.Path)
 		}
+		if u.Reason == "file_renamed" {
+			return everything("a changed file was renamed without content edits: " + u.Path)
+		}
+		if u.Reason == "no_post_image_lines" && u.Status == "deleted" {
+			return everything("a changed file was deleted: " + u.Path)
+		}
 		scope, ok := sel.widenOwner(u.Path, u.Reason)
 		if !ok {
 			return everything("a change outside any symbol has no owning test unit: " + u.Path)

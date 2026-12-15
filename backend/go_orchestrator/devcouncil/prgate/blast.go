@@ -2,10 +2,14 @@ package prgate
 
 import (
 	"fmt"
+	"path"
 	"sort"
+	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 )
 
 // Blast error, degraded, and notice codes (fixed vocabulary).
@@ -15,13 +19,20 @@ const (
 	BlastErrUnattributedMismatch = "blast_unattributed_mismatch"
 	BlastErrInvalidPath          = "blast_invalid_path"
 
-	BlastDegFileNotIndexed     = "blast_file_not_indexed"
-	BlastDegBasisMismatch      = "blast_basis_mismatch"
-	BlastDegContentUnavailable = "blast_content_unavailable"
-	BlastDegBeyondEndOfFile    = "blast_beyond_end_of_file"
-	BlastDegPartialCoverage    = "blast_partial_coverage"
-	BlastDegUnknownUnavailable = "blast_unknown_unavailable"
-	BlastDegUnknownUnattrib    = "blast_unknown_unattributed"
+	BlastDegFileNotIndexed        = "blast_file_not_indexed"
+	BlastDegFileRenamed           = "blast_file_renamed"
+	BlastDegFileDeleted           = "blast_file_deleted"
+	BlastDegBasisMismatch         = "blast_basis_mismatch"
+	BlastDegContentUnavailable    = "blast_content_unavailable"
+	BlastDegBeyondEndOfFile       = "blast_beyond_end_of_file"
+	BlastDegPartialCoverage       = "blast_partial_coverage"
+	BlastDegUnknownUnavailable    = "blast_unknown_unavailable"
+	BlastDegUnknownUnattrib       = "blast_unknown_unattributed"
+	BlastDegImpactIncomplete      = "blast_impact_incomplete"
+	BlastDegTestsIncomplete       = "blast_affected_tests_incomplete"
+	BlastDegNoPostImageLines      = "blast_no_post_image_lines"
+	BlastDegOutsideEverySymbol    = "blast_outside_every_symbol"
+	BlastDegIncompleteUnexplained = "blast_incomplete_unexplained"
 
 	BlastNoticeImpactIncomplete   = "blast_impact_incomplete"
 	BlastNoticeTestsIncomplete    = "blast_affected_tests_incomplete"
@@ -32,35 +43,103 @@ const (
 
 // BlastOptions controls optional policy overrides for QualifyBlastWithOptions.
 type BlastOptions struct {
-	// AllowIncompleteBlast downgrades the four blast completeness gaps
+	// AllowIncompleteBlast downgrades waivable blast completeness gaps
 	// (impact_incomplete, affected_tests_incomplete, outside_every_symbol,
 	// no_post_image_lines) from Degraded to Notices. Must only be set from
 	// trusted CLI/workflow configuration, never from the PR tree.
 	AllowIncompleteBlast bool
 }
 
-// QualifyBlast validates a DevMap blast result against headSHA and classifies
-// every completeness signal according to the fail-closed PR Gate contract:
-//
-//   - Decode/invocation failure, Head() != headSHA, invalid repository paths,
-//     or change_unattributed/unattributed list disagreement -> Error.
-//   - owners_unavailable -> Notices only (ownership data is not required).
-//   - impact_incomplete, affected_tests_incomplete, outside_every_symbol,
-//     no_post_image_lines -> Degraded by default (Notices only when
-//     AllowIncompleteBlast is set via QualifyBlastWithOptions).
-//   - file_not_indexed, basis_mismatch, content_unavailable,
-//     beyond_end_of_file, or any unknown unavailable/unattributed kind -> Degraded.
+// BlastPolicy controls the tiered blast completeness policy, trusted
+// full-suite fallback proof, and optional explicit incomplete-blast waiver for
+// QualifyBlastWithPolicy.
+type BlastPolicy struct {
+	// AllowIncompleteBlast downgrades waivable blast completeness gaps
+	// (impact_incomplete, affected_tests_incomplete, outside_every_symbol,
+	// non-deleted no_post_image_lines) from Degraded to Notices. Must only be
+	// set from trusted CLI/workflow configuration, never from the PR tree.
+	AllowIncompleteBlast bool
+	// StrictUnattributed promotes `outside_every_symbol` from an advisory notice
+	// to a hard Degraded item.
+	StrictUnattributed bool
+	// FullSuiteVerifiedSHA is the trusted 40-hex commit SHA verified by a CI
+	// full test suite fallback run. It must equal headSHA for fallback
+	// resolution to apply.
+	FullSuiteVerifiedSHA string
+}
+
+// CompletenessTier returns the canonical fixed-vocabulary tier name for p.
+func (p BlastPolicy) CompletenessTier() string {
+	if p.StrictUnattributed {
+		return BlastCompletenessTierStrict
+	}
+	return BlastCompletenessTierDefault
+}
+
+// QualifyBlast validates a DevMap blast result against headSHA using the
+// default tiered blast completeness policy (no full-suite fallback proof) and
+// directory-derived subsystem summaries.
 func QualifyBlast(blast *devmap.Blast, blastErr error, headSHA string) BlastQualification {
-	return QualifyBlastWithOptions(blast, blastErr, headSHA, BlastOptions{})
+	return QualifyBlastWithPolicyAndMap(blast, blastErr, headSHA, BlastPolicy{}, nil)
 }
 
 // QualifyBlastWithOptions validates a DevMap blast result against headSHA using
 // the provided trusted BlastOptions.
 func QualifyBlastWithOptions(blast *devmap.Blast, blastErr error, headSHA string, opts BlastOptions) BlastQualification {
+	return QualifyBlastWithPolicyAndMap(blast, blastErr, headSHA, BlastPolicy{
+		AllowIncompleteBlast: opts.AllowIncompleteBlast,
+	}, nil)
+}
+
+// QualifyBlastWithMap is QualifyBlast with an authoritative DevMap repo map
+// for subsystem and layer ownership (nil falls back to directory/layer
+// inference).
+func QualifyBlastWithMap(blast *devmap.Blast, blastErr error, headSHA string, m *repomap.Map) BlastQualification {
+	return QualifyBlastWithPolicyAndMap(blast, blastErr, headSHA, BlastPolicy{}, m)
+}
+
+// QualifyBlastWithPolicy is QualifyBlastWithPolicyAndMap without a repo map.
+func QualifyBlastWithPolicy(blast *devmap.Blast, blastErr error, headSHA string, policy BlastPolicy) BlastQualification {
+	return QualifyBlastWithPolicyAndMap(blast, blastErr, headSHA, policy, nil)
+}
+
+// QualifyBlastWithPolicyAndMap validates a DevMap blast result against headSHA, maps
+// ChangedFiles, Seeds, and Impacted symbols to DevMap subsystems and layers
+// (using m when available), and classifies every completeness signal according to the tiered fail-closed
+// PR Gate contract:
+//
+//   - Decode/invocation failure, Head() != headSHA, invalid repository paths,
+//     or change_unattributed/unattributed list disagreement -> Error.
+//   - impact_incomplete, affected_tests_incomplete, and no_post_image_lines
+//     with no binary or deleted status -> hard Degraded by default; converted
+//     to audited Notices when trusted full-suite fallback proof matches headSHA
+//     or when policy.AllowIncompleteBlast is explicitly enabled.
+//   - binary no_post_image_lines -> advisory Notice.
+//   - outside_every_symbol -> advisory Notice by default (or when
+//     policy.AllowIncompleteBlast is enabled), or Degraded when
+//     policy.StrictUnattributed is enabled.
+//   - owners_unavailable -> advisory Notice.
+//   - file_not_indexed, file_renamed, deleted no_post_image_lines,
+//     basis_mismatch, content_unavailable, beyond_end_of_file, unexplained
+//     blast.Complete==false, or any unknown unavailable/unattributed kind ->
+//     non-waivable Degraded.
+func QualifyBlastWithPolicyAndMap(blast *devmap.Blast, blastErr error, headSHA string, policy BlastPolicy, m *repomap.Map) BlastQualification {
+	fullSuiteValid := policy.FullSuiteVerifiedSHA != "" &&
+		gitrev.IsSHA40(policy.FullSuiteVerifiedSHA) &&
+		gitrev.IsSHA40(headSHA) &&
+		policy.FullSuiteVerifiedSHA == headSHA
+
+	fallbackState := FullSuiteFallbackNone
+	if fullSuiteValid {
+		fallbackState = FullSuiteFallbackVerified
+	}
 	q := BlastQualification{
-		AffectedTests: []string{},
-		Degraded:      []DegradedItem{},
-		Notices:       []NoticeItem{},
+		CompletenessTier:  policy.CompletenessTier(),
+		FullSuiteVerified: fullSuiteValid,
+		FullSuiteFallback: fallbackState,
+		AffectedTests:     []string{},
+		Degraded:          []DegradedItem{},
+		Notices:           []NoticeItem{},
 	}
 	if blastErr != nil || blast == nil {
 		q.Error = true
@@ -97,6 +176,13 @@ func QualifyBlastWithOptions(blast *devmap.Blast, blastErr error, headSHA string
 			q.ErrorCode = BlastErrInvalidPath
 			return q
 		}
+		if u.From != "" {
+			if err := gitrev.CheckRepoPath(u.From); err != nil {
+				q.Error = true
+				q.ErrorCode = BlastErrInvalidPath
+				return q
+			}
+		}
 	}
 
 	// Check change_unattributed consistency against the unattributed list.
@@ -120,6 +206,8 @@ func QualifyBlastWithOptions(blast *devmap.Blast, blastErr error, headSHA string
 	q.ImpactedCount = len(blast.Impacted)
 	q.UnattributedCount = len(blast.Unattributed)
 
+	q.AffectedSubsystems, q.AffectedLayers = summarizeBlastSubsystems(blast, m)
+
 	seenTests := make(map[string]struct{}, len(blast.Tests))
 	for _, t := range blast.Tests {
 		if _, dup := seenTests[t.Path]; !dup {
@@ -129,32 +217,56 @@ func QualifyBlastWithOptions(blast *devmap.Blast, blastErr error, headSHA string
 	}
 	sort.Strings(q.AffectedTests)
 
-	addCompletenessGap := func(code, path, msg string) {
-		if opts.AllowIncompleteBlast {
-			q.Notices = append(q.Notices, NoticeItem{
-				Code:    code,
-				Path:    path,
-				Message: msg,
-			})
-			return
-		}
-		q.Degraded = append(q.Degraded, DegradedItem{
-			Code:    code,
-			Path:    path,
-			Message: msg,
-		})
-	}
-
 	for _, u := range blast.Unavailable {
 		switch u.Kind {
 		case "impact_incomplete":
-			msg := "Impact walk stopped at depth limit; impact counts are a lower bound."
-			if u.Depth != nil && u.Reached != nil {
-				msg = fmt.Sprintf("Impact walk stopped at depth %d (%d symbols reached); impact counts are a lower bound.", *u.Depth, *u.Reached)
+			if fullSuiteValid {
+				msg := "Impact walk stopped at depth limit; resolved by full-suite fallback verification."
+				if u.Depth != nil && u.Reached != nil {
+					msg = fmt.Sprintf("Impact walk stopped at depth %d (%d symbols reached); resolved by full-suite fallback verification.", *u.Depth, *u.Reached)
+				}
+				q.Notices = append(q.Notices, NoticeItem{
+					Code:    BlastNoticeImpactIncomplete,
+					Message: msg,
+				})
+				q.FallbackResolved++
+			} else if policy.AllowIncompleteBlast {
+				msg := "Impact walk stopped at depth limit; impact is a lower bound."
+				if u.Depth != nil && u.Reached != nil {
+					msg = fmt.Sprintf("Impact walk stopped at depth %d (%d symbols reached); impact is a lower bound.", *u.Depth, *u.Reached)
+				}
+				q.Notices = append(q.Notices, NoticeItem{
+					Code:    BlastNoticeImpactIncomplete,
+					Message: msg,
+				})
+			} else {
+				msg := "Impact walk stopped at depth limit; full-suite verification is required."
+				if u.Depth != nil && u.Reached != nil {
+					msg = fmt.Sprintf("Impact walk stopped at depth %d (%d symbols reached); full-suite verification is required.", *u.Depth, *u.Reached)
+				}
+				q.Degraded = append(q.Degraded, DegradedItem{
+					Code:    BlastDegImpactIncomplete,
+					Message: msg,
+				})
 			}
-			addCompletenessGap(BlastNoticeImpactIncomplete, "", msg)
 		case "affected_tests_incomplete":
-			addCompletenessGap(BlastNoticeTestsIncomplete, "", "Affected-test walk stopped at limit; test list is a lower bound.")
+			if fullSuiteValid {
+				q.Notices = append(q.Notices, NoticeItem{
+					Code:    BlastNoticeTestsIncomplete,
+					Message: "Affected-test walk stopped at limit; resolved by full-suite fallback verification.",
+				})
+				q.FallbackResolved++
+			} else if policy.AllowIncompleteBlast {
+				q.Notices = append(q.Notices, NoticeItem{
+					Code:    BlastNoticeTestsIncomplete,
+					Message: "Affected-test walk stopped at limit; test list is a lower bound.",
+				})
+			} else {
+				q.Degraded = append(q.Degraded, DegradedItem{
+					Code:    BlastDegTestsIncomplete,
+					Message: "Affected-test walk stopped at limit; full-suite verification is required.",
+				})
+			}
 		case "owners_unavailable":
 			q.Notices = append(q.Notices, NoticeItem{
 				Code:    BlastNoticeOwnersUnavailable,
@@ -178,9 +290,59 @@ func QualifyBlastWithOptions(blast *devmap.Blast, blastErr error, headSHA string
 	for _, u := range blast.Unattributed {
 		switch u.Reason {
 		case "outside_every_symbol":
-			addCompletenessGap(BlastNoticeOutsideEverySymbol, u.Path, "Changed lines lie outside any indexed symbol; impact is a lower bound.")
+			if policy.StrictUnattributed && !policy.AllowIncompleteBlast {
+				q.Degraded = append(q.Degraded, DegradedItem{
+					Code:    BlastDegOutsideEverySymbol,
+					Path:    u.Path,
+					Message: "Changed lines lie outside any indexed symbol; strict unattributed policy requires symbol attribution.",
+				})
+			} else {
+				q.Notices = append(q.Notices, NoticeItem{
+					Code:    BlastNoticeOutsideEverySymbol,
+					Path:    u.Path,
+					Message: "Changed lines lie outside any indexed symbol; impact is a lower bound.",
+				})
+			}
 		case "no_post_image_lines":
-			addCompletenessGap(BlastNoticeNoPostImageLines, u.Path, "Changed hunk has no post-image lines to map to a symbol.")
+			switch {
+			case u.Status == "deleted":
+				q.Degraded = append(q.Degraded, DegradedItem{
+					Code:    BlastDegFileDeleted,
+					Path:    u.Path,
+					Message: "Deleted file has no post-image lines; pre-image importers cannot be fully verified.",
+				})
+			case u.Status == "binary":
+				q.Notices = append(q.Notices, NoticeItem{
+					Code:    BlastNoticeNoPostImageLines,
+					Path:    u.Path,
+					Message: "Changed binary file has no post-image lines to map to a symbol.",
+				})
+			case fullSuiteValid:
+				q.Notices = append(q.Notices, NoticeItem{
+					Code:    BlastNoticeNoPostImageLines,
+					Path:    u.Path,
+					Message: "Changed hunk has no post-image lines to map to a symbol; resolved by full-suite fallback verification.",
+				})
+				q.FallbackResolved++
+			case policy.AllowIncompleteBlast:
+				q.Notices = append(q.Notices, NoticeItem{
+					Code:    BlastNoticeNoPostImageLines,
+					Path:    u.Path,
+					Message: "Changed hunk has no post-image lines to map to a symbol.",
+				})
+			default:
+				q.Degraded = append(q.Degraded, DegradedItem{
+					Code:    BlastDegNoPostImageLines,
+					Path:    u.Path,
+					Message: "Changed hunk has no post-image lines to map to a symbol; full-suite verification is required.",
+				})
+			}
+		case "file_renamed":
+			q.Degraded = append(q.Degraded, DegradedItem{
+				Code:    BlastDegFileRenamed,
+				Path:    u.Path,
+				Message: "File was renamed without content edits; pre-image importers cannot be verified.",
+			})
 		case "file_not_indexed":
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegFileNotIndexed,
@@ -214,7 +376,90 @@ func QualifyBlastWithOptions(blast *devmap.Blast, blastErr error, headSHA string
 		}
 	}
 
+	// Fail closed if DevMap reported Complete=false without any explained cause.
+	if !blast.Complete && len(blast.Unavailable) == 0 && len(blast.Unattributed) == 0 {
+		q.Degraded = append(q.Degraded, DegradedItem{
+			Code:    BlastDegIncompleteUnexplained,
+			Message: "DevMap blast reported incomplete without an explained cause.",
+		})
+	}
+
+	if q.FallbackResolved > 0 {
+		q.FullSuiteFallback = FullSuiteFallbackApplied
+	}
+
 	q.Degraded = sortDegradedItems(q.Degraded)
 	q.Notices = sortNoticeItems(q.Notices)
 	return q
+}
+
+func summarizeBlastSubsystems(blast *devmap.Blast, m *repomap.Map) ([]SubsystemBlast, []string) {
+	bySub := map[string]*SubsystemBlast{}
+	layers := map[string]struct{}{}
+
+	resolve := func(p string) (subsystem, layer string) {
+		if p == "" {
+			return "", ""
+		}
+		if policy.SecretPathSpelling(p) {
+			return policy.WithheldSecretPath, "secret"
+		}
+		if m != nil {
+			if area, l, ok := m.SubsystemForPath(p); ok && area != "" {
+				return area, l
+			}
+		}
+		dir := path.Dir(strings.TrimPrefix(strings.ReplaceAll(p, "\\", "/"), "./"))
+		if dir == "" || dir == "." {
+			dir = "."
+		}
+		return dir, repomap.InferLayer(dir)
+	}
+
+	entry := func(p string) *SubsystemBlast {
+		sub, layer := resolve(p)
+		if sub == "" {
+			return nil
+		}
+		e, ok := bySub[sub]
+		if !ok {
+			e = &SubsystemBlast{Subsystem: sub, Layer: layer}
+			bySub[sub] = e
+		}
+		if layer != "" {
+			layers[layer] = struct{}{}
+		}
+		return e
+	}
+
+	for _, f := range blast.ChangedFiles {
+		if e := entry(f.Path); e != nil {
+			e.ChangedFiles++
+		}
+	}
+	for _, s := range blast.Seeds {
+		if e := entry(s.FilePath); e != nil {
+			e.Seeds++
+		}
+	}
+	for _, imp := range blast.Impacted {
+		if e := entry(imp.FilePath); e != nil {
+			e.Impacted++
+		}
+	}
+
+	subsystems := make([]SubsystemBlast, 0, len(bySub))
+	for _, e := range bySub {
+		subsystems = append(subsystems, *e)
+	}
+	sort.Slice(subsystems, func(i, j int) bool {
+		return subsystems[i].Subsystem < subsystems[j].Subsystem
+	})
+
+	layerList := make([]string, 0, len(layers))
+	for l := range layers {
+		layerList = append(layerList, l)
+	}
+	sort.Strings(layerList)
+	return subsystems, layerList
 }
