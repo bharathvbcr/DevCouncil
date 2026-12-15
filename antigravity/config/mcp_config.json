@@ -58,10 +58,12 @@
         "devmap_workspace_search",
         "devmap_workspace_links",
         "devmap_federate_impact",
+        "devmap_architecture",
+        "devmap_semantic_conflicts",
         "devmap_workspace_clones",
         "devmap_workspace_dead",
-        "devmap_architecture",
-        "devmap_semantic_conflicts"
+        "devmap_access",
+        "devmap_writers"
       ],
       "description": "DevMap high-precision 11-tier code intelligence, AST extraction, and graph search"
     },
