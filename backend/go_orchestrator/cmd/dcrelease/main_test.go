@@ -418,3 +418,51 @@ func TestDanglingLinkThroughAnOutsideLinkIsRefused(t *testing.T) {
 	symlink(t, "s"+string(filepath.Separator)+".."+string(filepath.Separator)+"x", filepath.Join(root, "link"))
 	assertArtifactsRefused(t, root, "link")
 }
+
+func TestTagWithArtifactsRequiresStandaloneBundlesAndChecksums(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	art := filepath.Join(root, "rust", "target", "dcrelease-test-standalone-"+filepath.Base(t.TempDir()))
+	mkdirAll(t, art)
+	t.Cleanup(func() { os.RemoveAll(art) })
+
+	// Discover the repository's current version via a clean run.
+	code, stdout, stderr := runArgs("--root", root)
+	if code != 0 {
+		t.Fatalf("baseline run failed: exit %d, stderr %q", code, stderr)
+	}
+	fields := strings.Fields(stdout)
+	if len(fields) < 4 {
+		t.Fatalf("unexpected stdout: %q", stdout)
+	}
+	tag := "v" + fields[3]
+
+	plantArchives(t, art)
+	for _, name := range []string{"devmap-cli-installer.sh", "devmap-cli-installer.ps1"} {
+		if err := os.WriteFile(filepath.Join(art, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Without standalone bundles, --tag + --artifacts must fail.
+	code, _, stderr = runArgs("--root", root, "--tag", tag, "--artifacts", art)
+	if code != 1 || !strings.Contains(stderr, "required standalone bundles missing") || !strings.Contains(stderr, "devcouncil_"+tag+"_linux_amd64.tar.gz") {
+		t.Fatalf("expected missing standalone bundles failure, got exit %d, stderr %q", code, stderr)
+	}
+
+	// Planting all 3 tarballs and all 3 .sha256 files must pass.
+	for _, target := range []string{"linux_amd64", "darwin_arm64", "darwin_amd64"} {
+		base := "devcouncil_" + tag + "_" + target + ".tar.gz"
+		for _, name := range []string{base, base + ".sha256"} {
+			if err := os.WriteFile(filepath.Join(art, name), []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	code, stdout, stderr = runArgs("--root", root, "--tag", tag, "--artifacts", art)
+	if code != 0 || !strings.HasPrefix(stdout, "OK: product version ") {
+		t.Fatalf("expected OK with full asset set, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+}

@@ -336,3 +336,88 @@ func TestIsPromptInput(t *testing.T) {
 		}
 	}
 }
+
+// Windows extended-length and device prefixes (`\\?\`, `//?/`, `\\.\`, `//./`,
+// and `UNC`) must still be recognised as prompt inputs under yolo posture
+// (HardRules: false), while HardRules: true continues to reject them via
+// malformedPath and outside-root extended paths remain outside under yolo.
+func TestExtendedLengthPathsToPromptInputs(t *testing.T) {
+	inside := []string{
+		`\\?\C:\repo\CLAUDE.md`,
+		`//?/C:/repo/CLAUDE.md`,
+		`\\.\C:\repo\CLAUDE.md`,
+		`\\?\c:\repo\CLAUDE.md`,
+		`//./c:/repo/docs/AGENTS.md`,
+	}
+	outside := []string{
+		`\\?\D:\other\CLAUDE.md`,
+		`\\?\C:\other\CLAUDE.md`,
+		`\\?\C:\repo2\CLAUDE.md`,
+	}
+
+	for _, hard := range []bool{true, false} {
+		gate := FileGate{Root: `C:\repo`, HardRules: hard}
+		for _, p := range inside {
+			d := gate.EvaluateFileChange(p, promptInputTask("**"), dc.OpWrite, false)
+			if hard {
+				if d.Action != Deny || d.Rule != RuleMalformedPath || d.Severity != Hard {
+					t.Errorf("hard=true write %q = %s/%s/%s, want hard %s", p, d.Action, d.Rule, d.Severity, RuleMalformedPath)
+				}
+			} else {
+				if d.Action != Deny || d.Rule != RuleRestrictedPath || d.Severity != Hard {
+					t.Errorf("hard=false write %q = %s/%s/%s, want hard %s", p, d.Action, d.Rule, d.Severity, RuleRestrictedPath)
+				}
+			}
+		}
+		for _, p := range outside {
+			d := gate.EvaluateFileChange(p, promptInputTask("**"), dc.OpWrite, false)
+			if hard {
+				if d.Action != Deny || d.Rule != RuleMalformedPath || d.Severity != Hard {
+					t.Errorf("hard=true outside write %q = %s/%s/%s, want hard %s", p, d.Action, d.Rule, d.Severity, RuleMalformedPath)
+				}
+			} else {
+				if d.Rule == RuleRestrictedPath {
+					t.Errorf("hard=false outside write %q = %s/%s, want prompt-input rung to stay out of it", p, d.Action, d.Rule)
+				}
+			}
+		}
+	}
+
+	// Extended-length UNC paths: inside UNC root is denied under yolo, outside is not.
+	uncGate := FileGate{Root: `\\server\share\repo`, HardRules: false}
+	if d := uncGate.EvaluateFileChange(`\\?\UNC\server\share\repo\CLAUDE.md`, promptInputTask("**"), dc.OpWrite, false); d.Action != Deny || d.Rule != RuleRestrictedPath {
+		t.Errorf("hard=false UNC inside write = %s/%s, want %s", d.Action, d.Rule, RuleRestrictedPath)
+	}
+	if d := uncGate.EvaluateFileChange(`\\?\UNC\server\other\CLAUDE.md`, promptInputTask("**"), dc.OpWrite, false); d.Rule == RuleRestrictedPath {
+		t.Errorf("hard=false UNC outside write = %s/%s, want prompt-input rung to stay out of it", d.Action, d.Rule)
+	}
+}
+
+// Under yolo posture, an extended-length prefix pointing to a symlink or hard
+// link to a prompt input must still resolve through NormalizeRepoPath so link
+// and identity checks run.
+func TestExtendedLengthPrefixSymlinkAndHardLinkToPromptInput(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte("rules"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("AGENTS.md", filepath.Join(root, "sym.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	hasHardLink := os.Link(filepath.Join(root, "AGENTS.md"), filepath.Join(root, "hard.txt")) == nil
+
+	gate := FileGate{Root: root, HardRules: false}
+	symPath := `\\?\` + filepath.Join(root, "sym.txt")
+	if d := gate.EvaluateFileChange(symPath, promptInputTask("**"), dc.OpWrite, false); d.Action != Deny || d.Rule != RuleRestrictedPath {
+		t.Errorf("hard=false extended symlink %q = %s/%s, want %s", symPath, d.Action, d.Rule, RuleRestrictedPath)
+	}
+	if hasHardLink {
+		hardPath := `\\?\` + filepath.Join(root, "hard.txt")
+		if d := gate.EvaluateFileChange(hardPath, promptInputTask("**"), dc.OpWrite, false); d.Action != Deny || d.Rule != RuleRestrictedPath {
+			t.Errorf("hard=false extended hardlink %q = %s/%s, want %s", hardPath, d.Action, d.Rule, RuleRestrictedPath)
+		}
+	}
+}

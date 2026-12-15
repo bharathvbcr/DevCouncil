@@ -1056,3 +1056,117 @@ fn doctor_handles_empty_and_corrupt_receipts_without_silent_failure() {
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&cwd);
 }
+
+#[test]
+fn doctor_fail_on_warnings_exits_one_on_stale_repo_map_and_stacked_lane_error() {
+    // 1. Stale repo_map.json triggers --fail-on-warnings exit 1 and emits repo_map_stale diagnostic.
+    let home = scratch("freshness-fail-home");
+    let repo = scratch("freshness-fail-repo");
+    fs::write(repo.join("lib.py"), "def helper():\n    return 1\n").unwrap();
+    for args in [
+        &["init"][..],
+        &["config", "user.email", "test@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "lib.py"],
+        &["commit", "-m", "init"],
+    ] {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .status()
+            .expect("git runs");
+        assert!(st.success(), "git {args:?} failed");
+    }
+    let build = Command::new(devmap_bin())
+        .args(["build", "."])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("DEVMAP_HOME")
+        .output()
+        .expect("devmap build runs");
+    assert!(
+        build.status.success(),
+        "devmap build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // Write a stale repo_map.json with a bogus generated_head stamp.
+    let repo_map_path = devmap_extract::paths::repo_map_path(&repo);
+    fs::create_dir_all(repo_map_path.parent().unwrap()).unwrap();
+    fs::write(
+        &repo_map_path,
+        r#"{"generated_head":"0000000000000000000000000000000000000000"}"#,
+    )
+    .unwrap();
+
+    let stale_out = Command::new(devmap_bin())
+        .args(["--json", "doctor", "--fail-on-warnings"])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("DEVMAP_HOME")
+        .output()
+        .expect("doctor --fail-on-warnings runs");
+    assert_eq!(
+        stale_out.status.code(),
+        Some(1),
+        "expected exit 1 on stale repo_map.json: stdout={} stderr={}",
+        String::from_utf8_lossy(&stale_out.stdout),
+        String::from_utf8_lossy(&stale_out.stderr)
+    );
+    let stale_payload: Value =
+        serde_json::from_str(String::from_utf8_lossy(&stale_out.stdout).trim())
+            .expect("valid doctor json");
+    assert_eq!(
+        stale_payload["freshness"]["repo_map"]["stale"],
+        Value::Bool(true)
+    );
+    assert!(
+        stale_payload["diagnostics"]
+            .as_array()
+            .is_some_and(|ds| ds.iter().any(|d| d["code"] == "repo_map_stale")),
+        "expected repo_map_stale in diagnostics: {stale_payload}"
+    );
+
+    // 2. Corrupt stacked_lane lease triggers --fail-on-warnings exit 1 and emits stacked_lane_error diagnostic.
+    let stacked_repo = scratch("stacked-fail-repo");
+    let lease_path = devmap_extract::paths::state_dir(&stacked_repo)
+        .join("codeintel")
+        .join("stack_lease.json");
+    fs::create_dir_all(lease_path.parent().unwrap()).unwrap();
+    fs::write(&lease_path, "{corrupt lease json").unwrap();
+
+    let stacked_out = Command::new(devmap_bin())
+        .args(["--json", "doctor", "--fail-on-warnings"])
+        .current_dir(&stacked_repo)
+        .env("HOME", &home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("DEVMAP_HOME")
+        .output()
+        .expect("doctor --fail-on-warnings runs");
+    assert_eq!(
+        stacked_out.status.code(),
+        Some(1),
+        "expected exit 1 on corrupt stacked_lane lease: stdout={} stderr={}",
+        String::from_utf8_lossy(&stacked_out.stdout),
+        String::from_utf8_lossy(&stacked_out.stderr)
+    );
+    let stacked_payload: Value =
+        serde_json::from_str(String::from_utf8_lossy(&stacked_out.stdout).trim())
+            .expect("valid doctor json");
+    assert!(
+        !stacked_payload["freshness"]["stacked_lane"]["error"].is_null(),
+        "expected non-null stacked_lane.error: {stacked_payload}"
+    );
+    assert!(
+        stacked_payload["diagnostics"]
+            .as_array()
+            .is_some_and(|ds| ds.iter().any(|d| d["code"] == "stacked_lane_error")),
+        "expected stacked_lane_error in diagnostics: {stacked_payload}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&repo);
+    let _ = fs::remove_dir_all(&stacked_repo);
+}

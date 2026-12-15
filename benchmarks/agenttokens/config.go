@@ -26,10 +26,26 @@ const (
 	ArmP = "P"
 	ArmE = "E"
 	ArmF = "F"
+	// ArmR is the preregistered discovery arm: DevMap (with devmap ask /
+	// devmap_ask_evidence) plus dcgrep rank indexed and on PATH, with no
+	// prompt-suffix hacks.
+	ArmR = "R"
 )
 
 // AllArms is every arm, in canonical order.
-const AllArms = ArmV + ArmD + ArmP + ArmE + ArmF
+const AllArms = ArmV + ArmD + ArmP + ArmE + ArmF + ArmR
+
+// authorOwnedRepos are the author's own repositories, excluded from
+// third-party generalization headline metrics.
+var authorOwnedRepos = map[string]bool{
+	"DevCouncil": true,
+	"Manvi":      true,
+	"GitPulse":   true,
+	"gusset":     true,
+	"Jarvis":     true,
+}
+
+func isThirdPartyRepo(repo string) bool { return !authorOwnedRepos[repo] }
 
 // treated reports an arm with DevCouncil installed.
 func treated(arm string) bool { return arm != ArmV }
@@ -38,7 +54,10 @@ func treated(arm string) bool { return arm != ArmV }
 func plugin(arm string) bool { return arm == ArmP || arm == ArmF }
 
 // agentBuild reports an arm that installs the agent build of devmap.
-func agentBuild(arm string) bool { return arm == ArmE || arm == ArmF }
+func agentBuild(arm string) bool { return arm == ArmE || arm == ArmF || arm == ArmR }
+
+// retrievalArm reports an arm that also indexes and exposes dcgrep rank.
+func retrievalArm(arm string) bool { return arm == ArmR }
 
 // binFor is the devmap binary an arm installs and runs ("" for V).
 func (c *config) binFor(arm string) string {
@@ -71,8 +90,10 @@ type config struct {
 	claudeBin string
 	baseBin   string // devmap built from the base commit, for arms D and P
 	baseSHA   string // its sha256; a run refuses any other
-	agentBin  string // devmap built from the base commit plus the agent-surface changes (E, F)
+	agentBin  string // devmap built from the base commit plus the agent-surface changes (E, F, R)
 	agentSHA  string
+	dcgrepBin string  // dcgrep binary for ArmR (discovery arm)
+	dcgrepSHA string  // optional sha256 pin for dcgrepBin
 	minFreeGB float64 // a run refuses to start below this much free disk
 	// promptSuffix, when set, is appended to every task prompt of the tag.
 	// It exists for labelled probes (a "directed" arm) and is recorded per
@@ -137,8 +158,10 @@ func (c *config) bind(fs *flag.FlagSet) {
 	fs.StringVar(&c.claudeBin, "claude", c.claudeBin, "Claude Code binary")
 	fs.StringVar(&c.baseBin, "devmap-base", c.baseBin, "base devmap build, installed into arms D and P")
 	fs.StringVar(&c.baseSHA, "devmap-base-sha256", c.baseSHA, "sha256 the base build must have")
-	fs.StringVar(&c.agentBin, "devmap-agent", c.agentBin, "agent devmap build, installed into arms E and F")
+	fs.StringVar(&c.agentBin, "devmap-agent", c.agentBin, "agent devmap build, installed into arms E, F and R")
 	fs.StringVar(&c.agentSHA, "devmap-agent-sha256", c.agentSHA, "sha256 the agent build must have")
+	fs.StringVar(&c.dcgrepBin, "dcgrep", c.dcgrepBin, "dcgrep binary, installed into arm R (discovery)")
+	fs.StringVar(&c.dcgrepSHA, "dcgrep-sha256", c.dcgrepSHA, "optional sha256 the dcgrep binary must have")
 	fs.Float64Var(&c.minFreeGB, "min-free-gb", c.minFreeGB, "free disk (GiB) below which no run starts and the study halts")
 	fs.StringVar(&c.promptSuffix, "prompt-suffix", "", "text appended to every prompt (labelled probes only; recorded per row)")
 	fs.StringVar(&c.overlay, "overlay", "", "directory laid over each restored tree (labelled diagnostics only; recorded per row)")
@@ -151,7 +174,7 @@ func (c *config) bind(fs *flag.FlagSet) {
 	fs.IntVar(&c.jobs, "jobs", c.jobs, "units in flight (each unit runs its two arms in sequence)")
 	fs.IntVar(&c.times, "times", c.times, "validate: repetitions of fail-before / pass-after")
 	fs.BoolVar(&c.force, "force", c.force, "prepare: rebuild sealed trees")
-	fs.StringVar(&c.arms, "arms", AllArms, "which arms to prepare, smoke or run (any of V, D, P, E, F)")
+	fs.StringVar(&c.arms, "arms", AllArms, "which arms to prepare, smoke or run (any of V, D, P, E, F, R)")
 	fs.DurationVar(&c.wall, "wall", c.wall, "wall-clock bound per agent run")
 	fs.DurationVar(&c.testWall, "test-wall", c.testWall, "wall-clock bound per hidden-test run")
 }
@@ -162,13 +185,14 @@ func (c *config) loadTasks() ([]Task, error) {
 		return nil, err
 	}
 	var doc struct {
-		Pins  map[string]string `json:"pins"`
-		Tasks []Task            `json:"tasks"`
+		Pins     map[string]string `json:"pins"`
+		RepoURLs map[string]string `json:"repo_urls,omitempty"`
+		Tasks    []Task            `json:"tasks"`
 	}
 	if err := json.Unmarshal(b, &doc); err != nil {
 		return nil, fmt.Errorf("%s: %w", c.tasksFile, err)
 	}
-	if err := c.checkPins(doc.Pins); err != nil {
+	if err := c.checkPins(doc.Pins, doc.RepoURLs); err != nil {
 		return nil, err
 	}
 	live := doc.Tasks[:0]
@@ -200,12 +224,31 @@ func (c *config) loadTasks() ([]Task, error) {
 
 // checkPins refuses to run when a pristine clone is not at its pinned commit:
 // a task's answer key is only true at the commit it was verified against.
-func (c *config) checkPins(pins map[string]string) error {
+// When a repository is absent from c.devtools and repoURLs names its remote,
+// checkPins fetches the pinned commit from that URL into c.pristine(repo).
+func (c *config) checkPins(pins, repoURLs map[string]string) error {
 	for repo, want := range pins {
 		dir := c.pristine(repo)
 		if _, err := os.Stat(dir); err != nil {
-			if err := run("", nil, "git", "clone", "-q", "--shared", "--no-checkout", filepath.Join(c.devtools, repo), dir); err != nil {
-				return err
+			local := filepath.Join(c.devtools, repo)
+			if _, lerr := os.Stat(local); lerr == nil {
+				if err := run("", nil, "git", "clone", "-q", "--shared", "--no-checkout", local, dir); err != nil {
+					return err
+				}
+			} else if url := repoURLs[repo]; url != "" {
+				if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+					return err
+				}
+				if err := run("", nil, "git", "clone", "-q", "--no-checkout", url, dir); err != nil {
+					return fmt.Errorf("clone %s (%s): %w", repo, url, err)
+				}
+				if err := run(dir, nil, "git", "cat-file", "-e", want+"^{commit}"); err != nil {
+					if ferr := run(dir, nil, "git", "fetch", "-q", "origin", want); ferr != nil {
+						return fmt.Errorf("fetch %s %s: %w", repo, want, ferr)
+					}
+				}
+			} else {
+				return fmt.Errorf("missing local repo %s and no repo_urls entry for %s", local, repo)
 			}
 			if err := run(dir, nil, "git", "checkout", "-q", "--detach", want); err != nil {
 				return err

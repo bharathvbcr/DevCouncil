@@ -775,3 +775,116 @@ fn a_java_or_csharp_throw_is_read_across_lines_and_not_inside_text() {
         );
     }
 }
+
+#[test]
+fn strict_coverage_converts_unmeasured_executable_files_into_gaps() {
+    let files = vec![
+        diff_of("src/covered.go", &[(10, "x := 1"), (11, "return x")]),
+        diff_of(
+            "src/missing.go",
+            &[(20, "y := 2"), (21, "z := y + 1"), (22, "return z")],
+        ),
+        diff_of("README.md", &[(1, "# docs")]),
+    ];
+    let coverage = vec![dc_verify::rigor::FileCoverage {
+        path: "src/covered.go".to_string(),
+        covered_lines: vec![10, 11],
+    }];
+
+    let non_strict = intersect_coverage(&files, &coverage);
+    assert_eq!(non_strict.unmeasured, vec!["src/missing.go".to_string()]);
+    assert!(
+        non_strict.gaps.is_empty(),
+        "non-strict mode must keep existing behavior: {non_strict:#?}"
+    );
+    assert_eq!(non_strict.skipped_by_type, vec!["README.md".to_string()]);
+
+    let strict = dc_verify::rigor::intersect_coverage_strict(&files, &coverage, true);
+    assert_eq!(strict.unmeasured, vec!["src/missing.go".to_string()]);
+    assert_eq!(strict.skipped_by_type, vec!["README.md".to_string()]);
+    assert_eq!(
+        strict.gaps,
+        vec![dc_verify::rigor::CoverageGap {
+            path: "src/missing.go".to_string(),
+            uncovered_lines: vec![20, 21, 22],
+            added_lines: 3,
+        }]
+    );
+}
+
+/// Go composite literals, JSX object props, and inline comments containing `${`
+/// must not suppress `secret_scan` in programming-language diffs, while
+/// dedicated template files keep `{{...}}` suppression and balanced `${...}`
+/// expansions stay unflagged everywhere.
+#[test]
+fn secret_scan_gates_double_brace_templates_by_file_extension() {
+    let go_line = concat!(
+        r#"creds := []Cred{{Password"#,
+        r#": "SuperSecretPassword123!"}}"#,
+    );
+    let tsx_line = concat!(
+        r#"const el = <Client config={{ apiKey"#,
+        r#": "SuperSecretKey12345!" }} />;"#,
+    );
+    let ts_comment_line = concat!(
+        r#"/* ${env */ const cfg = { password"#,
+        r#": "SuperSecretPassword123!" };"#,
+    );
+
+    for (path, line) in [
+        ("pkg/auth/creds.go", go_line),
+        ("web/Client.tsx", tsx_line),
+        ("web/config.ts", ts_comment_line),
+    ] {
+        let findings = scan_secrets(&[diff_of(path, &[(10, line)])]);
+        assert_eq!(
+            findings.len(),
+            1,
+            "{path} should produce one secret_scan finding: {findings:?}"
+        );
+        assert_eq!(findings[0].gate, "secret_scan");
+        assert_eq!(findings[0].severity, Severity::Blocking);
+        assert_eq!(findings[0].path, path);
+    }
+
+    // Dedicated template files suppress interior `:`/`=` inside closed `{{...}}`.
+    let template_expr = concat!(r#"{{ dict "api_key""#, r#": "SuperSecretKey12345!" }}"#);
+    for path in [
+        "charts/app/templates/config.tmpl",
+        "deploy/values.gotmpl",
+        "ansible/config.j2",
+        "views/client.hbs",
+    ] {
+        let findings = scan_secrets(&[diff_of(path, &[(4, template_expr)])]);
+        assert!(
+            findings.is_empty(),
+            "{path} should suppress closed double-brace template syntax: {findings:?}"
+        );
+        // Credentials outside `{{...}}` or hidden behind a comment `{{` are
+        // still blocked even in template files.
+        let leaked = concat!(
+            r#"/* {{ */ password"#,
+            r#" = "SuperSecretPassword123!" /* }} */"#,
+        );
+        let findings = scan_secrets(&[diff_of(path, &[(5, leaked)])]);
+        assert_eq!(
+            findings.len(),
+            1,
+            "{path} must still catch credentials outside real template blocks: {findings:?}"
+        );
+    }
+
+    // Genuine `${API_KEY:?missing}` expansions remain unflagged everywhere.
+    for path in [
+        "pkg/auth/creds.go",
+        "web/Client.tsx",
+        "deploy/app.tmpl",
+        "docker-compose.yml",
+    ] {
+        let findings = scan_secrets(&[diff_of(path, &[(2, "api_key: ${API_KEY:?missing}")])]);
+        assert!(
+            findings.is_empty(),
+            "{path} flagged genuine parameter expansion: {findings:?}"
+        );
+    }
+}

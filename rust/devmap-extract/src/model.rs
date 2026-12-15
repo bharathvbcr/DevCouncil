@@ -1250,21 +1250,85 @@ pub struct KotlinCallTypeArg {
     pub class_arg_types: Vec<(usize, String)>,
 }
 
-/// Whether a dotted receiver chain represents a value/field traversal
-/// (`ctx.engine`) or a package/namespace type qualifier
-/// (`java.util.Collections`, `System.Console`).
+/// Structured template type-parameter list for a C++ template function or
+/// method declaration (`template <typename T, class U> ...`), keyed by its
+/// qualified symbol name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CppTemplateFnFact {
+    pub symbol: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<String>,
+}
+
+/// Explicit template type arguments (`fn<T>()`, `std::make_unique<Service>(1)`)
+/// recorded at a C++ call site, keyed by the call expression's `start_byte`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CppCallTypeArg {
+    pub start_byte: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_args: Vec<String>,
+}
+
+/// Whether a dotted receiver chain represents a value/field/call traversal
+/// (`ctx.engine`, `new ServiceBuilder().client.getStore()`) or a
+/// package/namespace type qualifier (`java.util.Collections`, `System.Console`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReceiverChainKind {
     ValueChain,
     TypeQualifier,
 }
 
-/// Structured segments of a dotted receiver expression, separating nested
-/// field chains from package or namespace qualifiers.
+/// The syntactic kind of one step in a structured [`ReceiverChain`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReceiverChainStepKind {
+    /// Root binding or self/this reference (`ctx`, `this`, `$this`, `@client`, `self`, `Type`).
+    Root,
+    /// Member or property access on the preceding step (`.engine`, `->client`).
+    Field,
+    /// Method or function invocation (`.getStore()`, `->query()`, `getStore()`).
+    MethodCall,
+    /// Constructor expression producing a nominal type directly (`new ServiceBuilder()`, `ServiceBuilder.new`).
+    Constructor,
+}
+
+/// One typed hop of a [`ReceiverChain`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiverChainStep {
+    pub kind: ReceiverChainStepKind,
+    pub name: String,
+}
+
+/// Structured segments of a receiver expression, separating nested value
+/// traversals (fields, method calls, constructors) from package or namespace
+/// qualifiers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiverChain {
     pub kind: ReceiverChainKind,
     pub segments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<ReceiverChainStep>,
+}
+
+impl ReceiverChain {
+    /// Build a `ValueChain` from root-to-leaf typed steps, mirroring step names
+    /// into `segments`.
+    pub fn value_chain(steps: Vec<ReceiverChainStep>) -> Self {
+        let segments = steps.iter().map(|step| step.name.clone()).collect();
+        Self {
+            kind: ReceiverChainKind::ValueChain,
+            segments,
+            steps,
+        }
+    }
+
+    /// Build a `TypeQualifier` chain (package or namespace prefix ending in a type).
+    pub fn type_qualifier(segments: Vec<String>) -> Self {
+        Self {
+            kind: ReceiverChainKind::TypeQualifier,
+            segments,
+            steps: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2328,6 +2392,12 @@ pub struct Extraction {
     /// Explicit type arguments and `T::class.java` arguments at Kotlin call sites.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kotlin_call_type_args: Vec<KotlinCallTypeArg>,
+    /// Structured template type-parameter lists for C++ template functions and methods.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpp_template_fn_facts: Vec<CppTemplateFnFact>,
+    /// Explicit template type arguments recorded at C++ call sites (`fn<T>()`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cpp_call_type_args: Vec<CppCallTypeArg>,
     /// Structured `typealias` records a Swift file declares, sorted. A member
     /// alias (`extension Depot { typealias Stock = Lot }`) stores its owning
     /// type (`Depot`) and target (`Lot`) so the resolver resolves it inside

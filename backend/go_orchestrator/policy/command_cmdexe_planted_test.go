@@ -64,7 +64,7 @@ func TestCmdStringRefusesWritingAProgramItCouldRun(t *testing.T) {
 // A program planted in the working directory runs in place of the one the gate
 // judged, so a command string whose command word has one there is refused.
 func TestCmdStringRefusesAPlantedProgram(t *testing.T) {
-	task := &dc.Task{ID: "TASK-CMD", AllowedCommands: []string{"git *", "mytool *", "echo *", "exit *"}}
+	task := &dc.Task{ID: "TASK-CMD", AllowedCommands: []string{"git *", "cat *", "echo *", "exit *"}}
 	for _, c := range []struct {
 		planted []string
 		command string
@@ -73,11 +73,11 @@ func TestCmdStringRefusesAPlantedProgram(t *testing.T) {
 		{[]string{"GIT.BAT"}, "cmd /C 'git status'"},
 		{[]string{"git.bat."}, "cmd /C 'echo hi & git status'"},
 		{[]string{"Git.Ps1"}, "cmd /S /C 'git status'"},
-		{[]string{"mytool.exe"}, "cmd /C 'exit 0 || mytool x'"},
+		{[]string{"cat.exe"}, "cmd /C 'exit 0 || cat x'"},
 		// Without /S, cmd.exe keeps the outer quotes when the whole string
 		// names a program, so a file named after the whole string runs.
-		{[]string{"mytool x.exe"}, "cmd /C 'mytool x'"},
-		{[]string{"mytool x"}, "cmd /C 'mytool x'"},
+		{[]string{"cat x.exe"}, "cmd /C 'cat x'"},
+		{[]string{"cat x"}, "cmd /C 'cat x'"},
 	} {
 		gate := CommandGate{HardRules: true, Root: plantedRoot(t, c.planted...)}
 		d := gate.EvaluateCommand(c.command, task)
@@ -95,9 +95,9 @@ func TestCmdStringRefusesAPlantedProgram(t *testing.T) {
 		{nil, "cmd /C 'git status'"},
 		{[]string{"notgit.txt", "gitx.cmd"}, "cmd /C 'git status'"},
 		// /S strips the outer quotes whatever they hold.
-		{[]string{"mytool x.exe"}, "cmd /S /C 'mytool x'"},
+		{[]string{"cat x.exe"}, "cmd /S /C 'cat x'"},
 		// A string with an operator is never kept whole.
-		{[]string{"mytool x.exe"}, "cmd /C 'mytool x & exit 0'"},
+		{[]string{"cat x.exe"}, "cmd /C 'cat x & exit 0'"},
 	} {
 		gate := CommandGate{HardRules: true, Root: plantedRoot(t, c.planted...)}
 		if d := gate.EvaluateCommand(c.command, task); d.Action == Deny {
@@ -189,8 +189,8 @@ func TestCmdStringPathsAreReadTheWindowsWay(t *testing.T) {
 		{"cmd /C 'mytool .GIT/config'", RuleCommandOperandUnverifiable},
 		{"cmd /C 'mytool .git./config'", RuleCommandOperandUnverifiable},
 		{"cmd /C 'mytool .git../config'", RuleCommandOperandUnverifiable},
-		{"cmd /C 'mytool ...'", RuleCommandReparse},
-		{"cmd /C 'mytool a/..../b'", RuleCommandReparse},
+		{"cmd /C 'cat ...'", RuleCommandReparse},
+		{"cmd /C 'cat a/..../b'", RuleCommandReparse},
 	} {
 		d := gate.EvaluateCommand(c.command, task)
 		if d.Action != Deny || d.Rule != c.rule {

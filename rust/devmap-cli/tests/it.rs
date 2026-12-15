@@ -91,6 +91,7 @@ mod doctor_gaps;
 #[cfg(unix)]
 mod doctor_host_registry_and_root;
 mod doctor_reports_edge_confidence;
+mod edge_confidence_and_namesakes_text;
 mod every_command_is_in_the_presentation_stress;
 mod every_test_target_declares_its_grammar_need;
 mod export_write_security;
