@@ -512,7 +512,7 @@ pub fn preview_delta_properties() -> Map<String, Value> {
         "ambiguous_callers": {"type": "integer",
             "description": "Call edges below the confidence floor, and so absent from `broken_callers`."},
         "broken_callers": {"type": "object",
-            "description": "A budgeted envelope of calls this edit would break."}
+            "description": "A budgeted envelope of calls this edit would break. Inspect `walk_incomplete`, `honesty`, and `unresolved_namesakes` before treating zero callers as safe."}
     }) else {
         unreachable!("json! object literal is always an object")
     };

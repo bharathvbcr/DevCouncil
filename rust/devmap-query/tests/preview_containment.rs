@@ -396,3 +396,193 @@ fn traversal_and_dependency_queries_normalize_dot_slash_and_absolute_paths() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn store_with_files(root: &Path, files: &[(&str, &str)]) -> Store {
+    let mut extractions = Vec::with_capacity(files.len());
+    for (rel, body) in files {
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&full, body).unwrap();
+        extractions.push(extract_file(rel, body));
+    }
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts {
+                repo_root: Some(root.to_string_lossy().into_owned()),
+                ..GenerationWriteOpts::default()
+            },
+        )
+        .unwrap();
+    store
+}
+
+#[test]
+fn preview_propagates_unresolved_namesakes_for_removed_method() {
+    let dir = scratch("preview_unresolved_namesakes");
+    let root = dir.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let ledger = "\
+class Ledger:
+    def settle_uniquely(self):
+        return 1
+
+    def keep(self):
+        return 2
+";
+    let untyped = "def untyped(book):\n    return book.settle_uniquely()\n";
+    let store = store_with_files(&root, &[("ledger.py", ledger), ("untyped.py", untyped)]);
+
+    let edited = "\
+class Ledger:
+    def keep(self):
+        return 2
+";
+    let report = StoreQueryEngine::new(&store)
+        .preview("ledger.py", edited, 4_000, PREVIEW_CALLER_MIN_CONFIDENCE)
+        .unwrap();
+
+    assert!(report.delta_available);
+    assert_eq!(report.broken_callers.total, 0);
+    let namesakes = report
+        .broken_callers
+        .unresolved_namesakes
+        .as_ref()
+        .expect("preview must attach unresolved_namesakes when at-risk symbols exist");
+    assert_eq!(namesakes.names, vec!["settle_uniquely".to_string()]);
+    assert!(
+        namesakes
+            .sites
+            .iter()
+            .any(|site| site.source_symbol == "untyped.py::untyped"),
+        "expected untyped caller site in unresolved_namesakes: {namesakes:?}"
+    );
+    let walk_note = report
+        .broken_callers
+        .walk_incomplete
+        .as_deref()
+        .unwrap_or_default();
+    assert!(
+        walk_note.contains("unresolved call site(s) name settle_uniquely"),
+        "walk_incomplete must warn about unresolved namesake sites: {walk_note:?}"
+    );
+    assert!(
+        !report.broken_callers.effective_honesty().is_empty(),
+        "honesty caveats must be populated when unresolved namesakes exist"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preview_propagates_corpus_parse_failures() {
+    let dir = scratch("preview_parse_failures");
+    let root = dir.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let lib = "def compute(rows):\n    return sum(rows)\n\ndef keep():\n    return 1\n";
+    std::fs::write(root.join("lib.py"), lib).unwrap();
+    let mut broken_ext = extract_file("broken.py", "");
+    broken_ext.parse_outcome = devmap_extract::ParseOutcome::Failed {
+        reason: "forced parse failure".to_string(),
+    };
+    let extractions = vec![extract_file("lib.py", lib), broken_ext];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts {
+                repo_root: Some(root.to_string_lossy().into_owned()),
+                ..GenerationWriteOpts::default()
+            },
+        )
+        .unwrap();
+
+    let edited = "def keep():\n    return 1\n";
+    let report = StoreQueryEngine::new(&store)
+        .preview("lib.py", edited, 4_000, PREVIEW_CALLER_MIN_CONFIDENCE)
+        .unwrap();
+
+    assert!(report.delta_available);
+    let walk_note = report
+        .broken_callers
+        .walk_incomplete
+        .as_deref()
+        .unwrap_or_default();
+    assert!(
+        walk_note.contains("broken.py") && walk_note.contains("parse"),
+        "walk_incomplete must record corpus parse failures: {walk_note:?}"
+    );
+    assert!(
+        !report.broken_callers.effective_honesty().is_empty(),
+        "honesty caveats must record corpus parse failures"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn preview_clean_corpus_with_no_at_risk_symbols_emits_no_caveats() {
+    let dir = scratch("preview_clean_no_at_risk");
+    let root = dir.join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let lib = "\
+def compute(rows):
+    total = 0
+    for row in rows:
+        total += row
+    return total
+";
+    let untyped = "def untyped(obj):\n    return obj.compute()\n";
+    let broken = "def broken(:\n    pass\n";
+    let store = store_with_files(
+        &root,
+        &[
+            ("lib.py", lib),
+            ("untyped.py", untyped),
+            ("broken.py", broken),
+        ],
+    );
+
+    // Addition only: no at-risk symbols, so preview must skip namesake & parse-gap caveats.
+    let edited = format!("{lib}\ndef added_helper():\n    return 42\n");
+    let report = StoreQueryEngine::new(&store)
+        .preview("lib.py", &edited, 4_000, PREVIEW_CALLER_MIN_CONFIDENCE)
+        .unwrap();
+
+    assert!(report.delta_available);
+    assert_eq!(report.broken_callers.total, 0);
+    assert!(
+        report.broken_callers.unresolved_namesakes.is_none(),
+        "no at-risk symbols must not attach unresolved_namesakes: {:?}",
+        report.broken_callers.unresolved_namesakes
+    );
+    assert!(
+        report.broken_callers.walk_incomplete.is_none(),
+        "no at-risk symbols must not set walk_incomplete: {:?}",
+        report.broken_callers.walk_incomplete
+    );
+    assert!(
+        report.broken_callers.effective_honesty().is_empty(),
+        "no at-risk symbols must not emit honesty caveats"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
