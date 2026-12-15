@@ -913,12 +913,29 @@ fn site_priority(site: &UnresolvedReference) -> Option<u8> {
         UnresolvedClass::Builtin
         | UnresolvedClass::HostGlobal { .. }
         | UnresolvedClass::LocalBinding => None,
-        // Primary semantic enrichment targets: untyped receivers, module paths,
-        // unresolved members, and bare unresolved calls with corpus namesakes.
+        // Primary semantic enrichment targets: untyped receivers, unresolved
+        // members, and bare unresolved calls with corpus namesakes.
         UnresolvedClass::UninferredReceiver
-        | UnresolvedClass::ModulePath
         | UnresolvedClass::Unresolved
         | UnresolvedClass::UnresolvedMember => Some(0),
+        // Module-path calls and type/heritage references keep priority 0 so
+        // finite `file_budget` truncation queries real unattributed calls and
+        // types ahead of terminal `Name` module paths.
+        UnresolvedClass::ModulePath => match site.kind {
+            UnresolvedKind::Call => Some(0),
+            UnresolvedKind::Reference
+                if matches!(
+                    site.resolution.as_ref(),
+                    Resolution::Unresolved { reason }
+                        if reason.contains("Type reference")
+                            || reason.contains("Heritage reference")
+                            || reason.contains("HeritageInterface reference")
+                ) =>
+            {
+                Some(0)
+            }
+            _ => Some(1),
+        },
         // External imports may still be renamed workspace dependencies in Cargo.
         UnresolvedClass::External { .. } => Some(1),
         // Lowest priority: retained for small fixtures and macro-generated names.
@@ -3605,6 +3622,41 @@ mod rust_enrichment {
             Some(1)
         );
         assert_eq!(site_priority(&make(UnresolvedClass::NoNamesake)), Some(2));
+    }
+
+    #[test]
+    fn site_priority_ranks_module_path_call_and_type_above_name() {
+        let make = |kind: UnresolvedKind, reason: &str| UnresolvedReference {
+            source_file: "src/lib.rs".into(),
+            source_symbol: "src/lib.rs::f".into(),
+            callee_name: "target".into(),
+            kind,
+            resolution: std::sync::Arc::new(Resolution::Unresolved {
+                reason: reason.into(),
+            }),
+            class: UnresolvedClass::ModulePath,
+            receiver: Some("crate::mod_a".into()),
+            site: None,
+        };
+        let call_prio = site_priority(&make(UnresolvedKind::Call, ""));
+        let type_prio = site_priority(&make(
+            UnresolvedKind::Reference,
+            "no resolution rung matched Type reference \"Foo\" in src/lib.rs family Rust",
+        ));
+        let name_prio = site_priority(&make(
+            UnresolvedKind::Reference,
+            "no resolution rung matched Name reference \"BAR\" in src/lib.rs family Rust",
+        ));
+        assert_eq!(call_prio, Some(0));
+        assert_eq!(type_prio, Some(0));
+        assert!(
+            name_prio > call_prio,
+            "ModulePath Call ({call_prio:?}) must outrank ModulePath Name ({name_prio:?})"
+        );
+        assert!(
+            name_prio > type_prio,
+            "ModulePath Type ({type_prio:?}) must outrank ModulePath Name ({name_prio:?})"
+        );
     }
 
     #[cfg(all(feature = "parse", unix))]
