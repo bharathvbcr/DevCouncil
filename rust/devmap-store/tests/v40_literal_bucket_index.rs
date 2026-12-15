@@ -1,13 +1,13 @@
-//! Schema v35: payload-bucketed literal value index (`idx_payload_literals_bucket_value`).
+//! Schema v40: payload-bucketed literal value index (`idx_payload_literals_bucket_value`).
 //!
 //! Verifies:
-//! 1. Forward migration from v34 (`idx_payload_literals_value`) to v35 drops the
+//! 1. Forward migration from v39 (`idx_payload_literals_value`) to v40 drops the
 //!    unpartitioned global index, creates `idx_payload_literals_bucket_value`,
 //!    and preserves exact & substring `search_literals` parity.
 //! 2. `EXPLAIN QUERY PLAN` for exact `search_literals` probes
 //!    `idx_payload_literals_bucket_value` rather than scanning `payload_literals`.
 //! 3. A 20-file incremental build on a `Copy`-seeded 16 KiB-page store avoids
-//!    whole-index B-tree page churn compared to the unpartitioned v34 index.
+//!    whole-index B-tree page churn compared to the unpartitioned v39 index.
 
 use std::fs;
 use std::path::PathBuf;
@@ -28,7 +28,7 @@ fn tmp_dir(label: &str) -> PathBuf {
         .expect("clock")
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "devmap-v35-{label}-{}-{unique}",
+        "devmap-v40-{label}-{}-{unique}",
         std::process::id()
     ));
     fs::create_dir_all(&dir).expect("create temp dir");
@@ -93,11 +93,11 @@ fn count_changed_16k_pages(before: &[u8], after: &[u8]) -> usize {
 }
 
 #[test]
-fn v34_store_migrates_cleanly_to_v35_and_preserves_literal_query_parity() {
+fn v39_store_migrates_cleanly_to_v40_and_preserves_literal_query_parity() {
     let dir = tmp_dir("migrate");
     let db = dir.join("devmap.sqlite");
 
-    // Build a populated store, then downgrade it to v34 shape (with unpartitioned
+    // Build a populated store, then downgrade it to v39 shape (with unpartitioned
     // `idx_payload_literals_value`).
     let extractions: Vec<Extraction> = (0..140).map(|i| synthetic_extraction(i, 0, 8)).collect();
     {
@@ -114,13 +114,13 @@ fn v34_store_migrates_cleanly_to_v35_and_preserves_literal_query_parity() {
             "DROP INDEX IF EXISTS idx_payload_literals_bucket_value;
              CREATE INDEX IF NOT EXISTS idx_payload_literals_value
                  ON payload_literals (value);
-             PRAGMA user_version = 34;",
+             PRAGMA user_version = 39;",
         )
-        .expect("downgrade to v34");
+        .expect("downgrade to v39");
     }
 
-    // Re-opening through `Store::open` must migrate v34 -> v35.
-    let migrated = Store::open(&db).expect("migrate v34 -> v35");
+    // Re-opening through `Store::open` must migrate v39 -> v40.
+    let migrated = Store::open(&db).expect("migrate v39 -> v40");
     let exact_page = migrated
         .search_literals(&sample_value, true, 10)
         .expect("exact search")
@@ -145,8 +145,8 @@ fn v34_store_migrates_cleanly_to_v35_and_preserves_literal_query_parity() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("user_version");
     assert_eq!(version, CURRENT_SCHEMA_VERSION);
-    assert_eq!(CURRENT_SCHEMA_VERSION, 35);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 35);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 40);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 40);
 
     let old_idx: i64 = conn
         .query_row(
@@ -221,7 +221,7 @@ fn exact_literal_search_uses_idx_payload_literals_bucket_value_plan() {
 #[test]
 fn copy_seeded_20_file_incremental_build_eliminates_global_literal_index_page_churn() {
     let dir = tmp_dir("copy-divergence");
-    let anchor_v35 = dir.join("anchor_v35.sqlite");
+    let anchor_v40 = dir.join("anchor_v40.sqlite");
 
     // 512 files * 100 scattered literals = 51,200 literals across 8 buckets (64 files/bucket).
     let file_count = 512usize;
@@ -231,17 +231,17 @@ fn copy_seeded_20_file_incremental_build_eliminates_global_literal_index_page_ch
         .collect();
 
     {
-        let store = Store::open(&anchor_v35).expect("open v35 anchor");
+        let store = Store::open(&anchor_v40).expect("open v40 anchor");
         save_all(&store, &base_extractions);
         store.checkpoint_wal().expect("checkpoint anchor");
     }
 
-    // Build an equivalent v34-indexed baseline copy (unpartitioned `idx_payload_literals_value`)
+    // Build an equivalent v39-indexed baseline copy (unpartitioned `idx_payload_literals_value`)
     // from the exact same data so we can compare 16 KiB page divergence apples-to-apples.
-    let anchor_v34_shape = dir.join("anchor_v34_shape.sqlite");
-    fs::copy(&anchor_v35, &anchor_v34_shape).expect("copy to v34 shape");
+    let anchor_v39_shape = dir.join("anchor_v39_shape.sqlite");
+    fs::copy(&anchor_v40, &anchor_v39_shape).expect("copy to v39 shape");
     {
-        let conn = Connection::open(&anchor_v34_shape).expect("open v34 shape");
+        let conn = Connection::open(&anchor_v39_shape).expect("open v39 shape");
         conn.execute_batch(
             "DROP INDEX IF EXISTS idx_payload_literals_bucket_value;
              CREATE INDEX idx_payload_literals_value ON payload_literals (value);
@@ -256,18 +256,18 @@ fn copy_seeded_20_file_incremental_build_eliminates_global_literal_index_page_ch
         *item = synthetic_extraction(i, 1, literals_per_file);
     }
 
-    // Measure v35 Copy-seeded lane page divergence on the 20-file incremental build.
-    let lane_v35 = dir.join("lane_v35.sqlite");
-    fs::copy(&anchor_v35, &lane_v35).expect("seed v35 lane");
-    let v35_before = fs::read(&lane_v35).expect("read v35 before");
+    // Measure v40 Copy-seeded lane page divergence on the 20-file incremental build.
+    let lane_v40 = dir.join("lane_v40.sqlite");
+    fs::copy(&anchor_v40, &lane_v40).expect("seed v40 lane");
+    let v40_before = fs::read(&lane_v40).expect("read v40 before");
     let sample_edited_lit = edited_extractions[19].literals[40].value.clone();
     {
-        let store = Store::open(&lane_v35).expect("open v35 lane");
+        let store = Store::open(&lane_v40).expect("open v40 lane");
         save_all(&store, &edited_extractions);
         let t0 = Instant::now();
         let found = store
             .search_literals(&sample_edited_lit, true, 10)
-            .expect("exact search on v35")
+            .expect("exact search on v40")
             .expect("generation exists");
         let elapsed = t0.elapsed();
         assert_eq!(found.total, 1);
@@ -276,17 +276,17 @@ fn copy_seeded_20_file_incremental_build_eliminates_global_literal_index_page_ch
             elapsed.as_millis() < 500,
             "exact literal search on bucketed index took too long: {elapsed:?}"
         );
-        store.checkpoint_wal().expect("checkpoint v35 lane");
+        store.checkpoint_wal().expect("checkpoint v40 lane");
     }
-    let v35_after = fs::read(&lane_v35).expect("read v35 after");
-    let v35_changed_pages = count_changed_16k_pages(&v35_before, &v35_after);
+    let v40_after = fs::read(&lane_v40).expect("read v40 after");
+    let v40_changed_pages = count_changed_16k_pages(&v40_before, &v40_after);
 
     // Measure legacy unpartitioned index page divergence for the same 20-file literal writes.
-    let lane_v34 = dir.join("lane_v34.sqlite");
-    fs::copy(&anchor_v34_shape, &lane_v34).expect("seed v34 lane");
-    let v34_before = fs::read(&lane_v34).expect("read v34 before");
+    let lane_v39 = dir.join("lane_v39.sqlite");
+    fs::copy(&anchor_v39_shape, &lane_v39).expect("seed v39 lane");
+    let v39_before = fs::read(&lane_v39).expect("read v39 before");
     {
-        let conn = Connection::open(&lane_v34).expect("open v34 lane");
+        let conn = Connection::open(&lane_v39).expect("open v39 lane");
         conn.execute_batch("BEGIN IMMEDIATE;").expect("begin");
         let max_pid: i64 = conn
             .query_row("SELECT MAX(payload_id) FROM file_payloads", [], |r| {
@@ -330,23 +330,86 @@ fn copy_seeded_20_file_incremental_build_eliminates_global_literal_index_page_ch
         drop(insert_fp);
         drop(insert_lit);
         conn.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")
-            .expect("commit v34");
+            .expect("commit v39");
     }
-    let v34_after = fs::read(&lane_v34).expect("read v34 after");
-    let v34_changed_pages = count_changed_16k_pages(&v34_before, &v34_after);
+    let v39_after = fs::read(&lane_v39).expect("read v39 after");
+    let v39_changed_pages = count_changed_16k_pages(&v39_before, &v39_after);
+
+    // Measure apples-to-apples literal-insert page divergence on the v40 bucketed index
+    // (same raw SQL inserts as the v39 baseline, isolating literal-index page churn from
+    // unrelated v36–v39 generation tables written by `save_generation`).
+    let lane_v40_lit = dir.join("lane_v40_lit.sqlite");
+    fs::copy(&anchor_v40, &lane_v40_lit).expect("seed v40 lit lane");
+    let v40_lit_before = fs::read(&lane_v40_lit).expect("read v40 lit before");
+    {
+        let conn = Connection::open(&lane_v40_lit).expect("open v40 lit lane");
+        conn.execute_batch("BEGIN IMMEDIATE;").expect("begin");
+        let max_pid: i64 = conn
+            .query_row("SELECT MAX(payload_id) FROM file_payloads", [], |r| {
+                r.get(0)
+            })
+            .expect("max payload_id");
+        let mut insert_fp = conn
+            .prepare(
+                "INSERT INTO file_payloads
+                    (payload_id, file_id, content_hash, language, parse_outcome_json, engine_json, extraction_json, payload_digest)
+                 SELECT ?1, file_id, content_hash + 999999, language, parse_outcome_json, engine_json, extraction_json, payload_digest
+                   FROM file_payloads WHERE payload_id = ?2",
+            )
+            .expect("prepare fp");
+        let mut insert_lit = conn
+            .prepare(
+                "INSERT OR IGNORE INTO payload_literals
+                    (payload_id, line, span_start, value, qualified_name, symbol_name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .expect("prepare lit");
+        for (offset, ext) in edited_extractions.iter().take(20).enumerate() {
+            let new_pid = max_pid + 1 + offset as i64;
+            let src_pid = (offset + 1) as i64;
+            insert_fp
+                .execute(rusqlite::params![new_pid, src_pid])
+                .expect("fp");
+            for lit in &ext.literals {
+                insert_lit
+                    .execute(rusqlite::params![
+                        new_pid,
+                        i64::from(lit.line),
+                        i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
+                        &lit.value,
+                        &lit.enclosing_qualified_name,
+                        &lit.enclosing_name,
+                    ])
+                    .expect("lit");
+            }
+        }
+        drop(insert_fp);
+        drop(insert_lit);
+        conn.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("commit v40 lit");
+    }
+    let v40_lit_after = fs::read(&lane_v40_lit).expect("read v40 lit after");
+    let v40_lit_changed_pages = count_changed_16k_pages(&v40_lit_before, &v40_lit_after);
 
     eprintln!(
-        "v35 Copy-lane 20-file divergence: {v35_changed_pages} pages ({:.2} MiB) vs v34 unpartitioned literal index: {v34_changed_pages} pages ({:.2} MiB)",
-        (v35_changed_pages * 16) as f64 / 1024.0,
-        (v34_changed_pages * 16) as f64 / 1024.0,
+        "v40 Copy-lane 20-file divergence: full save={v40_changed_pages} pages ({:.2} MiB), \
+         literals-only={v40_lit_changed_pages} pages ({:.2} MiB) vs v39 unpartitioned literal index: \
+         {v39_changed_pages} pages ({:.2} MiB)",
+        (v40_changed_pages * 16) as f64 / 1024.0,
+        (v40_lit_changed_pages * 16) as f64 / 1024.0,
+        (v39_changed_pages * 16) as f64 / 1024.0,
     );
 
     assert!(
-        v35_changed_pages * 2 < v34_changed_pages,
-        "expected v35 bucketed literal index to cut Copy-lane page divergence by >50%: \
-         v35_changed_pages={v35_changed_pages} ({:.2} MiB) vs v34_changed_pages={v34_changed_pages} ({:.2} MiB)",
-        (v35_changed_pages * 16) as f64 / 1024.0,
-        (v34_changed_pages * 16) as f64 / 1024.0,
+        v40_lit_changed_pages * 2 < v39_changed_pages,
+        "expected v40 bucketed literal index to cut Copy-lane literal-insert page divergence by >50%: \
+         v40_lit_changed_pages={v40_lit_changed_pages} ({:.2} MiB) vs v39_changed_pages={v39_changed_pages} ({:.2} MiB)",
+        (v40_lit_changed_pages * 16) as f64 / 1024.0,
+        (v39_changed_pages * 16) as f64 / 1024.0,
+    );
+    assert!(
+        v40_changed_pages < v39_changed_pages,
+        "expected full v40 save_generation ({v40_changed_pages} pages) to stay below v39 literal-only divergence ({v39_changed_pages} pages)"
     );
 
     let _ = fs::remove_dir_all(&dir);

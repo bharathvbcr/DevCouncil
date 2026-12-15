@@ -74,10 +74,10 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
         .unwrap();
     }
 
-    // Re-opening as writer runs migrate_to_v32 (backfilling ask_fts), migrate_to_v33, migrate_to_v34, and migrate_to_v35.
+    // Re-opening as writer runs migrate_to_v32 (backfilling ask_fts) through migrate_to_v40.
     let store = Store::open(&db).unwrap();
-    assert_eq!(CURRENT_SCHEMA_VERSION, 35);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 35);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 40);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 40);
 
     let conn = rusqlite::Connection::open(&db).unwrap();
     let version: i32 = conn
@@ -88,9 +88,9 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(version, 35);
+    assert_eq!(version, CURRENT_SCHEMA_VERSION);
     assert_eq!(
-        floor, 35,
+        floor, MIN_READER_SCHEMA_VERSION,
         "reader floor must match MIN_READER_SCHEMA_VERSION"
     );
 

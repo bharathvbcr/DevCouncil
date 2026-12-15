@@ -308,8 +308,8 @@ fn retention_pruning_removes_superseded_snapshots_and_summaries() {
 
 #[test]
 fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 35);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 35);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 40);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 40);
     assert!(Store::schema_is_migratable(30));
     assert!(Store::schema_is_migratable(32));
 
@@ -324,7 +324,8 @@ fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
             .unwrap();
         assert_eq!(floor, devmap_store::MIN_READER_SCHEMA_VERSION);
 
-        conn.execute_batch(v27_shape::REDUCE_V35_TO_V34).unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V40_TO_V39).unwrap();
+        conn.execute_batch(v27_shape::REDUCE_V39_TO_V38).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V34_TO_V33).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V33_TO_V32).unwrap();
         conn.execute_batch("PRAGMA user_version = 32;").unwrap();
@@ -336,7 +337,7 @@ fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
         .expect("read-only open of unmigrated v32 store must report UnsupportedSchema");
     assert_eq!(
         Store::unsupported_schema_versions(&ro_err),
-        Some((32, devmap_store::CURRENT_SCHEMA_VERSION))
+        Some((32, CURRENT_SCHEMA_VERSION))
     );
 
     // Read-write open migrates v32 -> CURRENT_SCHEMA_VERSION cleanly and preserves full queryability.
