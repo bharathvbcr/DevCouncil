@@ -330,9 +330,9 @@ Waylode's vendored copies record DevCouncil revisions that must be kept aligned.
 
 **The fix has two parts.**
 
-*A compatibility window.* Today `CURRENT_SCHEMA_VERSION` is 39 and `MIN_READER_SCHEMA_VERSION` is 30
-(`rust/devmap-store/src/schema.rs:2092,2124`, V), giving readers a compatibility window across
-schemas 30–39 without forcing every consumer to move on every additive bump. Target:
+*A compatibility window.* Today `CURRENT_SCHEMA_VERSION` is 41 and `MIN_READER_SCHEMA_VERSION` is 30
+(`rust/devmap-store/src/schema.rs:2132,2164`, V), giving readers a compatibility window across
+schemas 30–41 without forcing every consumer to move on every additive bump. Target:
 
 - Each module publishes the schema it writes and the oldest reader it supports. Each consumer
   declares the range it accepts.
