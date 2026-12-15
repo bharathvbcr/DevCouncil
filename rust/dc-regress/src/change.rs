@@ -301,32 +301,79 @@ impl ChangeSet {
 ///
 /// Splits on the **last** colon: a path may contain one, a line range never
 /// does. A bare path means the whole file.
+fn is_windows_drive_colon(prefix: &str, suffix: &str) -> bool {
+    let prefix = prefix
+        .strip_prefix(r"\\?\")
+        .or_else(|| prefix.strip_prefix("//?/"))
+        .unwrap_or(prefix);
+    prefix.len() == 1
+        && prefix.as_bytes()[0].is_ascii_alphabetic()
+        && (suffix.is_empty() || suffix.starts_with(['/', '\\']))
+}
+
+fn normalize_location_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let folded = trimmed.replace('\\', "/");
+    let plain = match folded.strip_prefix("//?/") {
+        Some(rest)
+            if rest.len() >= 2
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':' =>
+        {
+            rest
+        }
+        _ => folded.as_str(),
+    };
+    let (prefix, rest) = if plain.len() >= 3
+        && plain.as_bytes()[0].is_ascii_alphabetic()
+        && plain.as_bytes()[1] == b':'
+        && plain.as_bytes()[2] == b'/'
+    {
+        (&plain[..3], &plain[3..])
+    } else if plain.len() >= 2
+        && plain.as_bytes()[0].is_ascii_alphabetic()
+        && plain.as_bytes()[1] == b':'
+    {
+        (&plain[..2], &plain[2..])
+    } else if let Some(rest) = plain.strip_prefix('/') {
+        ("/", rest)
+    } else {
+        ("", plain)
+    };
+    let segments: Vec<&str> = rest
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if segments.is_empty() {
+        return prefix.to_string();
+    }
+    let joined = segments.join("/");
+    if prefix.is_empty() {
+        joined
+    } else {
+        format!("{prefix}{joined}")
+    }
+}
+
 pub fn parse_location(at: &str) -> Result<(String, u32, u32), String> {
     let at = at.trim();
     if at.is_empty() {
         return Err("a location needs a path, optionally followed by `:start-end`".to_string());
     }
-    fn strip_leading_dot_slash(mut p: &str) -> &str {
-        while let Some(rest) = p.strip_prefix("./").or_else(|| p.strip_prefix(".\\")) {
-            p = rest;
-        }
-        p
-    }
-    let is_windows_drive_colon = |prefix: &str, suffix: &str| -> bool {
-        prefix.len() == 1
-            && prefix.as_bytes()[0].is_ascii_alphabetic()
-            && (suffix.starts_with('/') || suffix.starts_with('\\'))
-    };
-    let Some((path, range)) = at
-        .rsplit_once(':')
-        .filter(|(prefix, suffix)| !is_windows_drive_colon(prefix, suffix))
-    else {
-        let normalized = strip_leading_dot_slash(at);
+    let Some((path, range)) = at.rsplit_once(':') else {
+        let normalized = normalize_location_path(at);
         if normalized.is_empty() {
             return Err("a location needs a path, optionally followed by `:start-end`".to_string());
         }
-        return Ok((normalized.to_string(), 1, WHOLE_FILE_END_LINE));
+        return Ok((normalized, 1, WHOLE_FILE_END_LINE));
     };
+    if is_windows_drive_colon(path, range) {
+        let normalized = normalize_location_path(at);
+        return Ok((normalized, 1, WHOLE_FILE_END_LINE));
+    }
     let parse_line = |field: &str| -> Result<u32, String> {
         let value: u32 = field.trim().parse().map_err(|_| {
             format!(
@@ -352,11 +399,11 @@ pub fn parse_location(at: &str) -> Result<(String, u32, u32), String> {
              names no lines"
         ));
     }
-    let normalized = strip_leading_dot_slash(path);
+    let normalized = normalize_location_path(path);
     if normalized.is_empty() {
         return Err("a location needs a path before the line range".to_string());
     }
-    Ok((normalized.to_string(), start, end))
+    Ok((normalized, start, end))
 }
 
 /// How many parents `commit` has.
@@ -1163,6 +1210,241 @@ fn parse_hunk(header: &str) -> Result<ChangedRange, ChangeRefusal> {
     })
 }
 
+/// A unified diff hunk extracted from `git diff --unified=3` with its
+/// post-image path, line bounds, header, and patch body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffHunk {
+    pub file_path: String,
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub deletion_only: bool,
+    pub header: String,
+    pub patch: String,
+}
+
+/// Extract unified diff hunks between `since` and `until` using `git`.
+///
+/// Shares the same hardened git flags, `DIFF_OUTPUT_CAP`, `--raw -z` path
+/// authority, and refusal rules (`ChangeRefusal`) as [`changes_between`].
+pub fn diff_hunks_between(
+    repo: &Path,
+    since: &str,
+    until: &str,
+) -> Result<Vec<DiffHunk>, ChangeRefusal> {
+    diff_hunks_between_with_program(std::ffi::OsStr::new("git"), repo, since, until)
+}
+
+#[doc(hidden)]
+pub fn diff_hunks_between_with_program(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    since: &str,
+    until: &str,
+) -> Result<Vec<DiffHunk>, ChangeRefusal> {
+    let git_refusal = |refusal: HistoryRefusal| ChangeRefusal::Git {
+        reason: refusal.describe(),
+    };
+    let since = commit_oid(program, repo, since).map_err(git_refusal)?;
+    let until = commit_oid(program, repo, until).map_err(git_refusal)?;
+    let read = |args: &[&str], what: &str| {
+        run_git(program, repo, args, what, DIFF_OUTPUT_CAP).map_err(|refusal| match refusal {
+            HistoryRefusal::OutputCapped { cap, .. } => ChangeRefusal::DiffTooLarge { cap },
+            other => ChangeRefusal::Git {
+                reason: other.describe(),
+            },
+        })
+    };
+    let mut raw_args = vec!["diff", "--raw", "-z"];
+    raw_args.extend(DIFF_SHAPE);
+    raw_args.extend([since.as_str(), until.as_str()]);
+    let raw = read(&raw_args, "git diff --raw")?;
+    let mut patch_args = vec!["-c", "core.quotePath=false", "diff", "--unified=3"];
+    patch_args.extend(DIFF_SHAPE);
+    patch_args.extend([since.as_str(), until.as_str()]);
+    let patch = read(&patch_args, "git diff")?;
+    parse_diff_hunks(&raw.stdout, &patch.stdout_lossy())
+}
+
+#[derive(Default)]
+struct HunkBlock {
+    pre: Option<Side>,
+    post: Option<Side>,
+    binary: bool,
+    hunks: Vec<RawHunk>,
+}
+
+struct RawHunk {
+    old_start: u32,
+    old_lines: u32,
+    new_start: u32,
+    new_lines: u32,
+    deletion_only: bool,
+    header: String,
+    lines: Vec<String>,
+}
+
+fn parse_hunk_coords(header: &str) -> Result<(u32, u32, u32, u32, bool), ChangeRefusal> {
+    let unparsable = || ChangeRefusal::UnparsableHunk {
+        header: header.to_string(),
+    };
+    let body = header.strip_prefix("@@ ").ok_or_else(unparsable)?;
+    let body = body.split(" @@").next().ok_or_else(unparsable)?;
+    let mut old_part = None;
+    let mut new_part = None;
+    for field in body.split_whitespace() {
+        if let Some(rest) = field.strip_prefix('-') {
+            old_part = Some(rest);
+        } else if let Some(rest) = field.strip_prefix('+') {
+            new_part = Some(rest);
+        }
+    }
+    let parse_pair = |raw: &str| -> Result<(u32, u32), ChangeRefusal> {
+        let (start, count) = match raw.split_once(',') {
+            Some((s, c)) => (s, c),
+            None => (raw, "1"),
+        };
+        let start: u32 = start.parse().map_err(|_| unparsable())?;
+        let count: u32 = count.parse().map_err(|_| unparsable())?;
+        Ok((start, count))
+    };
+    let (old_start, old_lines) = parse_pair(old_part.ok_or_else(unparsable)?)?;
+    let (new_start, new_lines) = parse_pair(new_part.ok_or_else(unparsable)?)?;
+    Ok((old_start, old_lines, new_start, new_lines, new_lines == 0))
+}
+
+fn scan_hunk_blocks(diff: &str) -> Result<Vec<HunkBlock>, ChangeRefusal> {
+    let mut blocks: Vec<HunkBlock> = Vec::new();
+    let mut in_hunks = false;
+    for raw in diff.lines() {
+        if raw.starts_with("@@@") {
+            return Err(ChangeRefusal::CombinedDiff);
+        }
+        if raw.starts_with("diff --git ") {
+            blocks.push(HunkBlock::default());
+            in_hunks = false;
+            continue;
+        }
+        let Some(block) = blocks.last_mut() else {
+            continue;
+        };
+        if !in_hunks && (raw.starts_with("Binary files ") || raw.starts_with("GIT binary patch")) {
+            block.binary = true;
+            block.hunks.clear();
+            in_hunks = true;
+            continue;
+        }
+        if !in_hunks {
+            if let Some(rest) = raw.strip_prefix("--- ") {
+                block.pre = Some(side(rest));
+                continue;
+            }
+            if let Some(rest) = raw.strip_prefix("+++ ") {
+                block.post = Some(side(rest));
+                continue;
+            }
+        }
+        if raw.starts_with("@@ ") {
+            in_hunks = true;
+            let (old_start, old_lines, new_start, new_lines, deletion_only) =
+                parse_hunk_coords(raw)?;
+            block.hunks.push(RawHunk {
+                old_start,
+                old_lines,
+                new_start,
+                new_lines,
+                deletion_only,
+                header: raw.to_string(),
+                lines: Vec::new(),
+            });
+            continue;
+        }
+        if in_hunks && !block.binary {
+            if let Some(hunk) = block.hunks.last_mut() {
+                if raw.starts_with('+')
+                    || raw.starts_with('-')
+                    || raw.starts_with(' ')
+                    || raw.starts_with('\\')
+                {
+                    hunk.lines.push(raw.to_string());
+                }
+            }
+        }
+    }
+    Ok(blocks)
+}
+
+/// Parse `--raw -z` and unified patch output into structured [`DiffHunk`]s.
+pub fn parse_diff_hunks(raw: &[u8], patch: &str) -> Result<Vec<DiffHunk>, ChangeRefusal> {
+    let entries = parse_raw(raw)?;
+    let blocks = scan_hunk_blocks(patch)?;
+    let lost = |why: String| ChangeRefusal::Git {
+        reason: format!("the raw and patch forms of the diff do not line up: {why}"),
+    };
+    let expected: usize = entries
+        .iter()
+        .map(|entry| if entry.status == b'T' { 2 } else { 1 })
+        .sum();
+    if expected != blocks.len() {
+        return Err(lost(format!(
+            "{} raw entries expect {expected} patch blocks, the patch has {}",
+            entries.len(),
+            blocks.len()
+        )));
+    }
+    let mut blocks = blocks.into_iter();
+    let mut out = Vec::new();
+    for entry in entries.into_iter().take(MAX_CHANGED_FILES) {
+        let first = blocks.next().unwrap_or_default();
+        let block = if entry.status == b'T' {
+            blocks.next().unwrap_or_default()
+        } else {
+            first
+        };
+        if block.binary {
+            continue;
+        }
+        for header in [&block.pre, &block.post].into_iter().flatten() {
+            if let Ok(Some(stated)) = header {
+                let agrees = [Some(&entry.old), entry.new.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| name == stated.as_bytes());
+                if !agrees {
+                    return Err(lost(format!(
+                        "a patch header names {stated:?}, which is none of this entry's paths"
+                    )));
+                }
+            }
+        }
+        let post = entry.new.as_ref().unwrap_or(&entry.old);
+        let Ok(file_path) = String::from_utf8(post.clone()) else {
+            continue;
+        };
+        for hunk in block.hunks {
+            let mut patch_body =
+                String::with_capacity(hunk.header.len() + 1 + hunk.lines.len() * 40);
+            patch_body.push_str(&hunk.header);
+            for line in &hunk.lines {
+                patch_body.push('\n');
+                patch_body.push_str(line);
+            }
+            out.push(DiffHunk {
+                file_path: file_path.clone(),
+                old_start: hunk.old_start,
+                old_lines: hunk.old_lines,
+                new_start: hunk.new_start,
+                new_lines: hunk.new_lines,
+                deletion_only: hunk.deletion_only,
+                header: hunk.header,
+                patch: patch_body,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Merge overlapping and adjacent ranges, preserving order.
 ///
 /// `deletion_only` survives only when *every* merged part carried it: a range
@@ -1697,11 +1979,11 @@ mod tests {
         );
         assert_eq!(
             parse_location(r"C:\src\f.rs:10-20").expect("parses windows range"),
-            (r"C:\src\f.rs".to_string(), 10, 20)
+            ("C:/src/f.rs".to_string(), 10, 20)
         );
         assert_eq!(
             parse_location(r"C:\src\f.rs").expect("parses bare windows backslash path"),
-            (r"C:\src\f.rs".to_string(), 1, u32::MAX)
+            ("C:/src/f.rs".to_string(), 1, u32::MAX)
         );
         assert_eq!(
             parse_location("C:/src/f.rs").expect("parses bare windows slash path"),
@@ -1721,10 +2003,30 @@ mod tests {
         );
         assert_eq!(
             parse_location(r".\src\f.rs:7").expect("windows .\\ single line"),
-            (r"src\f.rs".to_string(), 7, 7)
+            ("src/f.rs".to_string(), 7, 7)
         );
         assert!(parse_location("./").is_err());
         assert!(parse_location("./:10").is_err());
+    }
+
+    #[test]
+    fn location_normalizes_dot_slash_and_preserves_windows_drive_paths() {
+        assert_eq!(
+            parse_location("./src/lib.rs:10-20").expect("dot-slash range"),
+            ("src/lib.rs".to_string(), 10, 20)
+        );
+        assert_eq!(
+            parse_location(r"C:\repo\src\lib.rs").expect("bare windows drive path"),
+            ("C:/repo/src/lib.rs".to_string(), 1, WHOLE_FILE_END_LINE)
+        );
+        assert_eq!(
+            parse_location(r"C:\repo\src\lib.rs:10-20").expect("windows drive path with range"),
+            ("C:/repo/src/lib.rs".to_string(), 10, 20)
+        );
+        assert_eq!(
+            parse_location(r"\\?\C:\repo\.\src\\lib.rs").expect("verbatim windows drive path"),
+            ("C:/repo/src/lib.rs".to_string(), 1, WHOLE_FILE_END_LINE)
+        );
     }
 
     #[test]
