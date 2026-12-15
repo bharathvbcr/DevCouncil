@@ -166,8 +166,12 @@ pub(crate) fn arch_check_report_on_view(
     }
     cancel.check()?;
 
-    let current_ctx =
-        build_arch_context(view.persisted_store(), None, granularity, default_layer_checks)?;
+    let current_ctx = build_arch_context(
+        view.persisted_store(),
+        None,
+        granularity,
+        default_layer_checks,
+    )?;
     let analysis = analyze_architecture_with_context(
         &current_edges,
         config.as_ref(),
@@ -188,13 +192,12 @@ pub(crate) fn arch_check_report_on_view(
                         resolved_edge_from_stored(edge)
                     })
                     .collect::<anyhow::Result<_>>()?;
-                let baseline_ctx =
-                    build_arch_context(
-                        view.persisted_store(),
-                        Some(since_id),
-                        granularity,
-                        default_layer_checks,
-                    )?;
+                let baseline_ctx = build_arch_context(
+                    view.persisted_store(),
+                    Some(since_id),
+                    granularity,
+                    default_layer_checks,
+                )?;
                 let arch_diff = diff_architecture_with_context(
                     &base_edges,
                     &current_edges,

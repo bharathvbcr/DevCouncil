@@ -455,7 +455,9 @@ impl Cli {
             Commands::Skills(_) => spec("skills", &["--max-json-bytes"]),
             Commands::Integrate(_) => spec("integrate", &["--max-json-bytes"]),
             Commands::Version(_) => spec("version", &["--max-json-bytes"]),
-            Commands::SemanticConflicts(_) => spec("semantic-conflicts", &["--limit", "--max-json-bytes"]),
+            Commands::SemanticConflicts(_) => {
+                spec("semantic-conflicts", &["--limit", "--max-json-bytes"])
+            }
         }
     }
 }
