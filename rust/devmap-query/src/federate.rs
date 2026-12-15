@@ -3065,7 +3065,7 @@ pub fn federate_clones_in_with_options(
             min_similarity: options.min_similarity,
             include_near,
             cross_file_only: false,
-            under: None,
+            under: &[],
         },
     );
 
