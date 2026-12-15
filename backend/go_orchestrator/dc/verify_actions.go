@@ -7,8 +7,9 @@ import (
 
 // Gap types emitted when verification configuration files cannot be read.
 const (
-	GateConfigInvalid      = "gate_config_invalid"
-	VerifyEnvConfigInvalid = "verify_env_config_invalid"
+	GateConfigInvalid         = "gate_config_invalid"
+	VerifyEnvConfigInvalid    = "verify_env_config_invalid"
+	VerificationConfigInvalid = "verification_config_invalid"
 )
 
 var categoryByGapType = map[string]string{
@@ -35,6 +36,8 @@ var categoryByGapType = map[string]string{
 	"unwired_file":                    "fix_code",
 	"dead_symbol":                     "fix_code",
 	"stranded_code":                   "fix_code",
+	"duplicate_code":                  "fix_code",
+	"structural_bloat":                "review",
 	"resolution_regression":           "fix_code",
 	"stale_map":                       "refresh_map",
 	"skipped_verification_command":    "fix_verification",
@@ -49,6 +52,7 @@ var categoryByGapType = map[string]string{
 	"oracle_tampering":                "security",
 	GateConfigInvalid:                 "fix_config",
 	VerifyEnvConfigInvalid:            "fix_config",
+	VerificationConfigInvalid:         "fix_config",
 }
 
 // GapTypeForRigorGate maps a dcverify finding gate name to its canonical

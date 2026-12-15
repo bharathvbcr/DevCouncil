@@ -40,9 +40,6 @@ var safeGitConfigKeys = map[string]bool{
 	"diff.statgraphwidth": true, "diff.suppressblankempty": true,
 	"status.short": true, "status.branch": true, "status.showuntrackedfiles": true,
 	"status.renames": true, "i18n.logoutputencoding": true,
-	// Skipping the repository's own hooks is the person's call (owner
-	// decision, 2026-10-24), as --no-verify is; see gitSafetyVariant.
-	"core.hookspath": true,
 }
 
 // safeGitConfigPrefixes are the key families that only affect presentation.
@@ -290,7 +287,12 @@ func readOnlyOperandViolation(word, root string) string {
 	if carriesSubstitution(word) {
 		return "it carries a command substitution, so the path it names cannot be judged."
 	}
-	pieces := []string{word}
+	var pieces []string
+	if !strings.ContainsRune(word, ':') {
+		pieces = append(pieces, word)
+	} else if SecretPathSpelling(word) {
+		return "it names a path that holds credentials, whose contents would enter the model's context."
+	}
 	for _, piece := range strings.Split(word, ":") {
 		piece = strings.TrimLeft(piece, "!^")
 		if strings.HasPrefix(piece, "(") {
