@@ -139,6 +139,15 @@ func (r ReviewRecord) VerifySignature(trusted ReviewSigners) error {
 	if !ok {
 		return fmt.Errorf("the review is signed by key %q, which %s does not trust", r.KeyID, ReviewSignersRel)
 	}
+	return r.VerifySignatureWithKey(pub)
+}
+
+// VerifySignatureWithKey verifies the record's Ed25519 signature directly
+// against an out-of-band pinned public key. Rejects invalid or all-zero keys.
+func (r ReviewRecord) VerifySignatureWithKey(pub ed25519.PublicKey) error {
+	if len(pub) != ed25519.PublicKeySize || allZero(pub) {
+		return fmt.Errorf("invalid pinned ed25519 public key")
+	}
 	sig, err := base64.StdEncoding.DecodeString(r.Signature)
 	if err != nil || len(sig) != ed25519.SignatureSize {
 		return fmt.Errorf("the review's signature is not a %d-byte ed25519 signature", ed25519.SignatureSize)

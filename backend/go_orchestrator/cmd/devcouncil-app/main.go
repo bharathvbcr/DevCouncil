@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,20 +26,24 @@ import (
 )
 
 type appConfig struct {
-	listenAddr         string
-	appID              string
-	privateKeyFile     string
-	githubAPIBase      string
-	relayURL           string
-	devcouncilBin      string
-	devmapBin          string
-	dcverifyBin        string
-	dcredactBin        string
-	buildIndex         bool
-	gateTimeout        time.Duration
-	workers            int
-	queueCapacity      int
-	rateLimitPerMinute int
+	listenAddr             string
+	appID                  string
+	privateKeyFile         string
+	githubAPIBase          string
+	relayURL               string
+	devcouncilBin          string
+	devmapBin              string
+	dcverifyBin            string
+	dcredactBin            string
+	manviSocket            string
+	manviBin               string
+	reviewSigningPubKey    string
+	reviewSigningPubKeyDir string
+	buildIndex             bool
+	gateTimeout            time.Duration
+	workers                int
+	queueCapacity          int
+	rateLimitPerMinute     int
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
@@ -68,7 +73,10 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		APIBase:    cfg.githubAPIBase,
 	}
 
-	var entChecker prgateapp.EntitlementChecker
+	var (
+		entChecker prgateapp.EntitlementChecker
+		notifier   prgateapp.RelayNotifier
+	)
 	if strings.TrimSpace(cfg.relayURL) != "" {
 		relaySecret := strings.TrimSpace(os.Getenv("GITPULSE_PR_GATE_APP_SECRET"))
 		if relaySecret == "" {
@@ -78,6 +86,48 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 			BaseURL:      strings.TrimSpace(cfg.relayURL),
 			ServiceToken: relaySecret,
 		}
+		if relaySecret != "" {
+			notifier = &prgateapp.HTTPRelayNotifier{
+				BaseURL:      strings.TrimSpace(cfg.relayURL),
+				ServiceToken: relaySecret,
+			}
+		}
+	}
+
+	var (
+		reviewer            prgateapp.AgenticReviewer
+		reviewSigningPubKey ed25519.PublicKey
+		reviewSigningKeyID  string
+	)
+	if sock := strings.TrimSpace(cfg.manviSocket); sock != "" {
+		reviewer = &prgateapp.ManviServeClient{
+			SocketPath: sock,
+			Timeout:    cfg.gateTimeout,
+		}
+	} else if bin := strings.TrimSpace(cfg.manviBin); bin != "" {
+		reviewer = &prgateapp.ManviServeClient{
+			BinaryPath: bin,
+			Timeout:    cfg.gateTimeout,
+		}
+	}
+	rawPubKey := strings.TrimSpace(cfg.reviewSigningPubKey)
+	if rawPubKey == "" && strings.TrimSpace(cfg.reviewSigningPubKeyDir) != "" {
+		b, err := os.ReadFile(strings.TrimSpace(cfg.reviewSigningPubKeyDir))
+		if err != nil {
+			return nil, fmt.Errorf("read review signing public key file: %w", err)
+		}
+		rawPubKey = string(b)
+	}
+	if rawPubKey != "" {
+		pub, kid, err := prgateapp.ParsePinnedEd25519PublicKey(rawPubKey)
+		if err != nil {
+			return nil, fmt.Errorf("parse pinned review signing public key: %w", err)
+		}
+		reviewSigningPubKey = pub
+		reviewSigningKeyID = kid
+	}
+	if reviewer != nil && len(reviewSigningPubKey) != ed25519.PublicKeySize {
+		return nil, errors.New("manvi agentic review requires a pinned Ed25519 public key (--review-signing-pubkey or --review-signing-pubkey-file)")
 	}
 
 	var scrubber *redact.Scrubber
@@ -99,15 +149,19 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 	}
 
 	return prgateapp.NewServer(prgateapp.ServerConfig{
-		WebhookSecret:      webhookSecret,
-		GitHub:             ghClient,
-		Entitlements:       entChecker,
-		Runner:             runner,
-		Scrubber:           scrubber,
-		WorkerCount:        cfg.workers,
-		QueueCapacity:      cfg.queueCapacity,
-		JobTimeout:         cfg.gateTimeout,
-		RateLimitPerMinute: cfg.rateLimitPerMinute,
+		WebhookSecret:          webhookSecret,
+		GitHub:                 ghClient,
+		Entitlements:           entChecker,
+		Runner:                 runner,
+		Notifier:               notifier,
+		Reviewer:               reviewer,
+		ReviewSigningPublicKey: reviewSigningPubKey,
+		ReviewSigningKeyID:     reviewSigningKeyID,
+		Scrubber:               scrubber,
+		WorkerCount:            cfg.workers,
+		QueueCapacity:          cfg.queueCapacity,
+		JobTimeout:             cfg.gateTimeout,
+		RateLimitPerMinute:     cfg.rateLimitPerMinute,
 	}), nil
 }
 
@@ -123,6 +177,10 @@ func run(args []string) int {
 	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("DEVMAP_BIN"), "Path to pinned devmap binary")
 	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Path to pinned dcverify binary")
 	fs.StringVar(&cfg.dcredactBin, "dcredact-bin", os.Getenv("DCREDACT_BIN"), "Optional path to pinned dcredact binary")
+	fs.StringVar(&cfg.manviSocket, "manvi-socket", os.Getenv("MANVI_SERVE_SOCKET"), "Optional absolute Unix socket path for co-located manvi serve --listen sidecar")
+	fs.StringVar(&cfg.manviBin, "manvi-bin", os.Getenv("MANVI_BIN"), "Optional path to pinned manvi binary for stdio work.review.pr fallback")
+	fs.StringVar(&cfg.reviewSigningPubKey, "review-signing-pubkey", os.Getenv("DEVCOUNCIL_REVIEW_SIGNING_PUBKEY"), "Pinned base64 Ed25519 public key (or JSON signer object) for verifying work.review.pr attestations")
+	fs.StringVar(&cfg.reviewSigningPubKeyDir, "review-signing-pubkey-file", os.Getenv("DEVCOUNCIL_REVIEW_SIGNING_PUBKEY_FILE"), "Path to file containing pinned Ed25519 public key for verifying work.review.pr attestations")
 	fs.BoolVar(&cfg.buildIndex, "build-index", true, "Run devmap build before blast")
 	fs.DurationVar(&cfg.gateTimeout, "timeout", 5*time.Minute, "Per-PR background verification timeout")
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")

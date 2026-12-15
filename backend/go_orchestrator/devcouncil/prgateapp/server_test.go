@@ -42,6 +42,10 @@ type fakeGitHub struct {
 	openPRsErr    error
 	prFiles       map[int][]PullRequestFile
 	prFilesErr    error
+	prReviews     map[int][]PullRequestReview
+	prReviewsErr  error
+	reviewCalls   []PullRequestReviewRequest
+	reviewErr     error
 }
 
 func (f *fakeGitHub) ListOpenPullRequests(_ context.Context, _, _, _, _ string, limit int) ([]OpenPullRequest, error) {
@@ -71,6 +75,49 @@ func (f *fakeGitHub) ListPullRequestFiles(_ context.Context, _, _, _ string, pul
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+func (f *fakeGitHub) CreatePullRequestReview(_ context.Context, _, _, _ string, pullNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.reviewErr != nil {
+		return nil, f.reviewErr
+	}
+	f.reviewCalls = append(f.reviewCalls, req)
+	id := int64(500 + len(f.reviewCalls))
+	if f.prReviews == nil {
+		f.prReviews = make(map[int][]PullRequestReview)
+	}
+	f.prReviews[pullNumber] = append(f.prReviews[pullNumber], PullRequestReview{
+		ID:       id,
+		State:    req.Event,
+		Body:     req.Body,
+		CommitID: req.CommitID,
+	})
+	return &PullRequestReviewResponse{ID: id, State: req.Event, CommitID: req.CommitID}, nil
+}
+
+func (f *fakeGitHub) ListPullRequestReviews(_ context.Context, _, _, _ string, pullNumber int, limit int) ([]PullRequestReview, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.prReviewsErr != nil {
+		return nil, f.prReviewsErr
+	}
+	revs := f.prReviews[pullNumber]
+	out := make([]PullRequestReview, len(revs))
+	copy(out, revs)
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (f *fakeGitHub) postedReviews() []PullRequestReviewRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]PullRequestReviewRequest, len(f.reviewCalls))
+	copy(out, f.reviewCalls)
+	return out
 }
 
 func (f *fakeGitHub) CreateInstallationToken(_ context.Context, _ int64, _ string) (string, error) {
@@ -132,10 +179,13 @@ func (f *fakeGitHub) allCompletedCheckRuns() map[string]CheckRunRequest {
 }
 
 type fakeEntitlement struct {
-	mu     sync.Mutex
-	calls  []EntitlementRequest
-	result EntitlementResult
-	err    error
+	mu            sync.Mutex
+	calls         []EntitlementRequest
+	result        EntitlementResult
+	err           error
+	agenticCalls  []AgenticReviewEntitlementRequest
+	agenticResult AgenticReviewEntitlementResult
+	agenticErr    error
 }
 
 func (f *fakeEntitlement) CheckPrivateRepo(_ context.Context, req EntitlementRequest) (EntitlementResult, error) {
@@ -143,6 +193,13 @@ func (f *fakeEntitlement) CheckPrivateRepo(_ context.Context, req EntitlementReq
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, req)
 	return f.result, f.err
+}
+
+func (f *fakeEntitlement) AuthorizeAgenticReview(_ context.Context, req AgenticReviewEntitlementRequest) (AgenticReviewEntitlementResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.agenticCalls = append(f.agenticCalls, req)
+	return f.agenticResult, f.agenticErr
 }
 
 type fakeRunner struct {

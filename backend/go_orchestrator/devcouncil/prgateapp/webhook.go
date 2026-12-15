@@ -65,10 +65,12 @@ type MergeGroupBody struct {
 	BaseRef string `json:"base_ref,omitempty"`
 }
 
-// PullRequestBody carries the PR base and head commits.
+// PullRequestBody carries the PR base and head commits and metadata.
 type PullRequestBody struct {
 	Number int          `json:"number"`
 	State  string       `json:"state"`
+	Title  string       `json:"title,omitempty"`
+	Body   string       `json:"body,omitempty"`
 	Base   GitCommitRef `json:"base"`
 	Head   GitCommitRef `json:"head"`
 }

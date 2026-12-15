@@ -35,6 +35,18 @@ const (
 	MaxCheckRunSummaryBytes = 60_000
 	// MaxGitHubListResponseBytes bounds REST list responses from GitHub.
 	MaxGitHubListResponseBytes = 4 << 20
+	// MaxPRReviewsPerPR bounds how many prior PR reviews are inspected when
+	// looking up the latest DevCouncil reviewed head SHA marker.
+	MaxPRReviewsPerPR = 100
+	// ReviewEventComment posts a non-blocking PR review with inline comments.
+	ReviewEventComment = "COMMENT"
+	// ReviewEventRequestChanges posts a changes-requested PR review.
+	// APPROVE is deliberately never supported (no autonomous PR approval/merge).
+	ReviewEventRequestChanges = "REQUEST_CHANGES"
+	// ReviewMetaSchema is the machine-readable HTML comment marker embedded in
+	// DevCouncil PR reviews so follow-up pushes can extract last_reviewed_sha
+	// without requiring an external database.
+	ReviewMetaSchema = "devcouncil.pr_review_meta/v1"
 )
 
 // CheckRunAnnotation is one GitHub Checks API file annotation.
@@ -88,14 +100,55 @@ type PullRequestFile struct {
 	Status   string `json:"status,omitempty"`
 }
 
-// GitHubClient abstracts GitHub App token exchange, Pull Requests read APIs,
-// and Checks API publishing so unit tests can inject a mock or `httptest` server.
+// PullRequestReviewComment is one anchored inline diff comment in a GitHub PR
+// review (`POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`).
+type PullRequestReviewComment struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Side string `json:"side,omitempty"`
+	Body string `json:"body"`
+}
+
+// PullRequestReviewRequest is the payload sent to
+// `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`.
+// Event is strictly restricted to `COMMENT` or `REQUEST_CHANGES`.
+type PullRequestReviewRequest struct {
+	CommitID string                     `json:"commit_id,omitempty"`
+	Body     string                     `json:"body"`
+	Event    string                     `json:"event"` // COMMENT | REQUEST_CHANGES only
+	Comments []PullRequestReviewComment `json:"comments,omitempty"`
+}
+
+// PullRequestReviewResponse holds the GitHub Pull Request Review response fields.
+type PullRequestReviewResponse struct {
+	ID       int64  `json:"id"`
+	HTMLURL  string `json:"html_url,omitempty"`
+	State    string `json:"state,omitempty"`
+	CommitID string `json:"commit_id,omitempty"`
+}
+
+// PullRequestReview is the subset of GitHub's
+// `GET /repos/{owner}/{repo}/pulls/{pull_number}/reviews` item needed to
+// recover the latest DevCouncil reviewed head SHA marker.
+type PullRequestReview struct {
+	ID          int64  `json:"id"`
+	State       string `json:"state,omitempty"`
+	Body        string `json:"body,omitempty"`
+	CommitID    string `json:"commit_id,omitempty"`
+	SubmittedAt string `json:"submitted_at,omitempty"`
+}
+
+// GitHubClient abstracts GitHub App token exchange, Pull Requests review/read
+// APIs, and Checks API publishing so unit tests can inject a mock or `httptest`
+// server. Merge endpoints and `APPROVE` events are deliberately excluded.
 type GitHubClient interface {
 	CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
 	CreateCheckRun(ctx context.Context, token, owner, repo string, req CheckRunRequest) (*CheckRunResponse, error)
 	UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error)
 	ListOpenPullRequests(ctx context.Context, token, owner, repo, baseBranch string, limit int) ([]OpenPullRequest, error)
 	ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, error)
+	CreatePullRequestReview(ctx context.Context, token, owner, repo string, pullNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error)
+	ListPullRequestReviews(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestReview, error)
 }
 
 // ParseRSAPrivateKeyPEM decodes a PKCS#1 (`RSA PRIVATE KEY`) or PKCS#8
@@ -186,7 +239,8 @@ func (c *HTTPGitHubClient) now() time.Time {
 }
 
 // CreateInstallationToken exchanges an RS256 App JWT for a repository-scoped
-// installation access token (`contents: read`, `checks: write`, `pull_requests: read`).
+// installation access token (`contents: read`, `checks: write`, `pull_requests: write`).
+// `contents: write` is NEVER requested (no autonomous PR merging).
 func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error) {
 	if installationID <= 0 {
 		return "", fmt.Errorf("invalid GitHub installation ID: %d", installationID)
@@ -199,7 +253,7 @@ func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installa
 		"permissions": map[string]string{
 			"contents":      "read",
 			"checks":        "write",
-			"pull_requests": "read",
+			"pull_requests": "write",
 		},
 	}
 	if strings.TrimSpace(repoName) != "" {
@@ -391,6 +445,165 @@ func (c *HTTPGitHubClient) doGetJSON(ctx context.Context, endpoint, token string
 		return fmt.Errorf("decode github API response: %w", err)
 	}
 	return nil
+}
+
+// CreatePullRequestReview publishes a Pull Request Review with optional inline
+// comments on `owner/repo#pullNumber`. Strictly refuses any event other than
+// `COMMENT` or `REQUEST_CHANGES` (never `APPROVE`).
+func (c *HTTPGitHubClient) CreatePullRequestReview(ctx context.Context, token, owner, repo string, pullNumber int, review PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if pullNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", pullNumber)
+	}
+	event := strings.ToUpper(strings.TrimSpace(review.Event))
+	if event != ReviewEventComment && event != ReviewEventRequestChanges {
+		return nil, fmt.Errorf("unsupported pull request review event %q (only COMMENT or REQUEST_CHANGES are permitted)", review.Event)
+	}
+	review.Event = event
+
+	payload, err := json.Marshal(review)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews",
+		c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("POST pull request review: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read pull request review response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github POST pull request review failed (HTTP %d)", resp.StatusCode)
+	}
+	var out PullRequestReviewResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode pull request review response: %w", err)
+	}
+	return &out, nil
+}
+
+// ListPullRequestReviews returns up to `limit` reviews on `owner/repo#pullNumber`.
+func (c *HTTPGitHubClient) ListPullRequestReviews(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestReview, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if pullNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", pullNumber)
+	}
+	if limit <= 0 {
+		limit = MaxPRReviewsPerPR
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews?per_page=%d",
+		c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber, limit)
+	var out []PullRequestReview
+	if err := c.doGetJSON(ctx, endpoint, token, &out); err != nil {
+		return nil, fmt.Errorf("list pull request #%d reviews: %w", pullNumber, err)
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+const (
+	reviewMetaBlockOpen  = "<!-- " + ReviewMetaSchema + "\n"
+	reviewMetaBlockClose = "\n-->"
+)
+
+type reviewMetaMarker struct {
+	Schema          string `json:"schema"`
+	ReviewedHeadSHA string `json:"reviewed_head_sha"`
+}
+
+// FormatReviewMetaMarker encodes a hidden HTML comment carrying reviewedHeadSHA
+// so follow-up pushes can discover last_reviewed_sha via ListPullRequestReviews.
+func FormatReviewMetaMarker(reviewedHeadSHA string) string {
+	raw, err := json.Marshal(reviewMetaMarker{
+		Schema:          ReviewMetaSchema,
+		ReviewedHeadSHA: strings.TrimSpace(reviewedHeadSHA),
+	})
+	if err != nil {
+		return ""
+	}
+	safeJSON := strings.ReplaceAll(string(raw), "-->", "--\\u003e")
+	return reviewMetaBlockOpen + safeJSON + reviewMetaBlockClose
+}
+
+// ParseReviewMetaMarker extracts the reviewed_head_sha from a DevCouncil review
+// body if a valid devcouncil.pr_review_meta/v1 marker is present.
+func ParseReviewMetaMarker(body string) (string, bool) {
+	start := strings.Index(body, reviewMetaBlockOpen)
+	if start < 0 {
+		return "", false
+	}
+	rest := body[start+len(reviewMetaBlockOpen):]
+	end := strings.Index(rest, reviewMetaBlockClose)
+	if end < 0 {
+		return "", false
+	}
+	var m reviewMetaMarker
+	if err := json.Unmarshal([]byte(strings.TrimSpace(rest[:end])), &m); err != nil {
+		return "", false
+	}
+	if m.Schema != ReviewMetaSchema || !isSHA40Hex(m.ReviewedHeadSHA) {
+		return "", false
+	}
+	return strings.ToLower(m.ReviewedHeadSHA), true
+}
+
+// ExtractLastReviewedSHA scans PR reviews from latest to earliest and returns
+// the most recent DevCouncil reviewed_head_sha distinct from baseSHA and headSHA.
+func ExtractLastReviewedSHA(reviews []PullRequestReview, baseSHA, headSHA string) string {
+	for i := len(reviews) - 1; i >= 0; i-- {
+		sha, ok := ParseReviewMetaMarker(reviews[i].Body)
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(sha, headSHA) || strings.EqualFold(sha, baseSHA) {
+			continue
+		}
+		return sha
+	}
+	return ""
+}
+
+func isSHA40Hex(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeBranchRef(ref string) string {

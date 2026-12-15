@@ -2,6 +2,7 @@ package prgateapp
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -31,10 +32,13 @@ const (
 type ServerConfig struct {
 	WebhookSecret      string
 	GitHub             GitHubClient
-	Entitlements       EntitlementChecker
-	Runner             Runner
-	Notifier           RelayNotifier
-	Scrubber           *redact.Scrubber
+	Entitlements           EntitlementChecker
+	Runner                 Runner
+	Notifier               RelayNotifier
+	Reviewer               AgenticReviewer
+	ReviewSigningPublicKey ed25519.PublicKey
+	ReviewSigningKeyID     string
+	Scrubber               *redact.Scrubber
 	Deliveries         *DeliveryCache
 	RateLimiter        *KeyedRateLimiter
 	WorkerCount        int
@@ -54,9 +58,11 @@ type prGateJob struct {
 	installation InstallationRef
 	owner        string
 	repoName     string
-	// headRef and crossRepository describe the pull request head branch for
-	// auto-fix intents; both are zero for merge_group jobs.
+	// headRef, prTitle, prBody, and crossRepository describe the pull request
+	// for auto-fix intents and agentic reviews; zero for merge_group jobs.
 	headRef         string
+	prTitle         string
+	prBody          string
 	crossRepository bool
 }
 
@@ -228,6 +234,8 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		headSHA         string
 		pullNumber      int
 		headRef         string
+		prTitle         string
+		prBody          string
 		crossRepository bool
 		repository      RepositoryBody
 		installation    InstallationRef
@@ -254,6 +262,8 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 			pullNumber = ev.Number
 		}
 		headRef = strings.TrimSpace(ev.PullRequest.Head.Ref)
+		prTitle = ev.PullRequest.Title
+		prBody = ev.PullRequest.Body
 		crossRepository = ev.IsCrossRepository()
 		repository = ev.Repository
 		installation = ev.Installation
@@ -335,6 +345,8 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		owner:           owner,
 		repoName:        repoName,
 		headRef:         headRef,
+		prTitle:         prTitle,
+		prBody:          prBody,
 		crossRepository: crossRepository,
 	}) {
 		s.deliveries.Remove(deliveryID)
@@ -434,11 +446,27 @@ func (s *Server) processJob(job prGateJob) {
 	// before purging installation credentials.
 	siblings, inspectedCount, dedupDegraded := s.discoverSiblingPRs(ctx, installToken, job)
 
+	// If agentic review is configured for this pull_request, inspect prior
+	// DevCouncil review markers BEFORE cloning so prepareCheckout can fetch
+	// last_reviewed_sha while GitHub credentials are still present.
+	var lastReviewedSHA string
+	if job.eventType == "pull_request" && job.pullNumber > 0 && s.agenticReviewConfigured() {
+		if reviews, revErr := s.cfg.GitHub.ListPullRequestReviews(ctx, installToken, job.owner, job.repoName, job.pullNumber, MaxPRReviewsPerPR); revErr == nil {
+			lastReviewedSHA = ExtractLastReviewedSHA(reviews, job.baseSHA, job.headSHA)
+		}
+	}
+
 	var (
-		prGateReq CheckRunRequest
-		verifyReq CheckRunRequest
-		dedupReq  CheckRunRequest
+		prGateReq      CheckRunRequest
+		verifyReq      CheckRunRequest
+		dedupReq       CheckRunRequest
+		checkoutHandle *CheckoutHandle
 	)
+	defer func() {
+		if checkoutHandle != nil {
+			checkoutHandle.Cleanup()
+		}
+	}()
 
 	var runReport *prgate.Report
 	if s.cfg.Runner == nil {
@@ -458,6 +486,7 @@ func (s *Server) processJob(job prGateJob) {
 			BaseRef:           job.baseRef,
 			BaseSHA:           job.baseSHA,
 			HeadSHA:           job.headSHA,
+			LastReviewedSHA:   lastReviewedSHA,
 			PullNumber:        job.pullNumber,
 			EventType:         job.eventType,
 			Private:           !job.repository.IsPublic(),
@@ -466,7 +495,25 @@ func (s *Server) processJob(job prGateJob) {
 			DedupDegraded:     dedupDegraded,
 		}
 
-		if suiteRunner, ok := s.cfg.Runner.(SuiteRunner); ok {
+		if checkoutRunner, ok := s.cfg.Runner.(CheckoutSuiteRunner); ok {
+			suite, handle, runErr := checkoutRunner.RunSuiteKeepCheckout(ctx, runReq)
+			checkoutHandle = handle
+			if runErr != nil {
+				prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+				verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification failed to complete cleanly; failing closed")
+				dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
+			} else {
+				if suite.PRGateErr != nil {
+					prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
+				} else {
+					suiteReport := suite.PRGate
+					runReport = &suiteReport
+					prGateReq = s.buildReportCheckRun(ctx, job.headSHA, suite.PRGate)
+				}
+				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, suite.Verify)
+				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
+			}
+		} else if suiteRunner, ok := s.cfg.Runner.(SuiteRunner); ok {
 			suite, runErr := suiteRunner.RunSuite(ctx, runReq)
 			if runErr != nil {
 				prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
@@ -535,6 +582,130 @@ func (s *Server) processJob(job prGateJob) {
 		_ = s.cfg.Notifier.NotifyAutoFixIntent(notifyCtx, *intent)
 		notifyCancel()
 	}
+
+	// Metered multi-persona agentic PR review (flex tier) runs strictly AFTER
+	// all three deterministic check runs are published so base-tier checks are
+	// never blocked or failed by agentic review availability or budget limits.
+	if job.eventType == "pull_request" && job.pullNumber > 0 && s.agenticReviewConfigured() {
+		s.runAgenticReview(ctx, installToken, job, lastReviewedSHA, checkoutHandle)
+	}
+}
+
+func (s *Server) agenticReviewConfigured() bool {
+	return s.cfg.Reviewer != nil &&
+		s.cfg.Entitlements != nil &&
+		len(s.cfg.ReviewSigningPublicKey) == ed25519.PublicKeySize &&
+		!isAllZeroKey(s.cfg.ReviewSigningPublicKey)
+}
+
+func (s *Server) runAgenticReview(ctx context.Context, installToken string, job prGateJob, lastReviewedSHA string, checkout *CheckoutHandle) {
+	entRes, err := s.cfg.Entitlements.AuthorizeAgenticReview(ctx, AgenticReviewEntitlementRequest{
+		HeadSHA:              job.headSHA,
+		BaseSHA:              job.baseSHA,
+		PullNumber:           job.pullNumber,
+		InstallationID:       job.installation.ID,
+		RepositoryID:         fmt.Sprintf("%d", job.repository.ID),
+		RepositoryName:       job.owner + "/" + job.repoName,
+		RepositoryOwnerID:    job.repository.Owner.ID,
+		RepositoryVisibility: job.repository.NormalizedVisibility(),
+	})
+	if err != nil || !entRes.Allowed || entRes.BudgetEnvelope == nil || entRes.BudgetEnvelope.MaxSpendNanoUSD <= 0 {
+		// Unentitled, exhausted credits, or missing positive budget envelope:
+		// skip agentic review cleanly while deterministic checks remain published.
+		return
+	}
+
+	var checkoutPath string
+	var devMapSlices []PRDevMapSlice
+	if checkout != nil {
+		checkoutPath = checkout.RepoDir
+		if slices, sliceErr := checkout.BuildDevMapSlices(ctx, job.baseSHA, job.headSHA, lastReviewedSHA); sliceErr == nil {
+			devMapSlices = slices
+		}
+	}
+
+	params := PRReviewParams{
+		CheckoutPath:    checkoutPath,
+		BaseSHA:         job.baseSHA,
+		HeadSHA:         job.headSHA,
+		LastReviewedSHA: lastReviewedSHA,
+		Repository:      job.owner + "/" + job.repoName,
+		PullNumber:      job.pullNumber,
+		Title:           job.prTitle,
+		Description:     job.prBody,
+		DevMapSlices:    devMapSlices,
+		BudgetEnvelope:  *entRes.BudgetEnvelope,
+	}
+
+	reviewRes, err := s.cfg.Reviewer.ReviewPR(ctx, params)
+	if err != nil {
+		return
+	}
+
+	// Fail closed: verify both dc.ReviewRecord and PRReviewAttestation against
+	// the operator-pinned Ed25519 public key before publishing anything.
+	if err := VerifyPRReviewResult(reviewRes, job.baseSHA, job.headSHA, s.cfg.ReviewSigningPublicKey, s.cfg.ReviewSigningKeyID); err != nil {
+		return
+	}
+
+	// Scrub review summary and every inline comment through redact.Scrubber,
+	// failing closed if scrubbing fails.
+	scrubber := s.cfg.Scrubber
+	if scrubber == nil {
+		scrubber = &redact.Scrubber{}
+	}
+	scrubbedBody, err := scrubber.Scrub(ctx, reviewRes.Summary)
+	if err != nil {
+		return
+	}
+	var comments []PullRequestReviewComment
+	for _, c := range reviewRes.Comments {
+		if strings.TrimSpace(c.Path) == "" || c.Line <= 0 {
+			continue
+		}
+		if err := gitrev.CheckRepoPath(c.Path); err != nil {
+			continue
+		}
+		scrubbedComment, scrubErr := scrubber.Scrub(ctx, c.Body)
+		if scrubErr != nil {
+			// Fail closed: do not publish any review if any comment fails scrubbing.
+			return
+		}
+		side := strings.ToUpper(strings.TrimSpace(c.Side))
+		if side != "LEFT" && side != "RIGHT" {
+			side = "RIGHT"
+		}
+		comments = append(comments, PullRequestReviewComment{
+			Path: c.Path,
+			Line: c.Line,
+			Side: side,
+			Body: scrubbedComment,
+		})
+	}
+
+	// Embed the DevCouncil review metadata marker so subsequent pushes can
+	// extract last_reviewed_sha via ListPullRequestReviews without a database.
+	marker := FormatReviewMetaMarker(job.headSHA)
+	if marker != "" {
+		if scrubbedBody != "" {
+			scrubbedBody += "\n\n" + marker
+		} else {
+			scrubbedBody = marker
+		}
+	}
+
+	// Strictly restrict review event to COMMENT or REQUEST_CHANGES (never APPROVE).
+	event := ReviewEventComment
+	if reviewRes.Verdict != nil && reviewRes.Verdict.Recommendation == "changes_required" {
+		event = ReviewEventRequestChanges
+	}
+
+	_, _ = s.cfg.GitHub.CreatePullRequestReview(ctx, installToken, job.owner, job.repoName, job.pullNumber, PullRequestReviewRequest{
+		CommitID: job.headSHA,
+		Body:     scrubbedBody,
+		Event:    event,
+		Comments: comments,
+	})
 }
 
 func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGateJob) ([]SiblingPR, int, []string) {

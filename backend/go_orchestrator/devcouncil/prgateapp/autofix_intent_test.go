@@ -232,9 +232,10 @@ func TestCreateInstallationTokenRemainsStrictlyReadOnlyContents(t *testing.T) {
 	if gotPerms["checks"] != "write" {
 		t.Fatalf("checks permission = %q, want \"write\"", gotPerms["checks"])
 	}
-	// #342 deliberately adds read-only pull_requests for sibling PR dedup.
-	if gotPerms["pull_requests"] != "read" {
-		t.Fatalf("pull_requests permission = %q, must stay strictly \"read\"", gotPerms["pull_requests"])
+	// Flex-tier PR reviews require pull_requests:write (COMMENT / REQUEST_CHANGES
+	// only; contents stays strictly read-only with zero merge endpoints).
+	if gotPerms["pull_requests"] != "write" {
+		t.Fatalf("pull_requests permission = %q, want \"write\"", gotPerms["pull_requests"])
 	}
 	if len(gotPerms) != 3 {
 		t.Fatalf("unexpected extra permissions requested: %+v", gotPerms)

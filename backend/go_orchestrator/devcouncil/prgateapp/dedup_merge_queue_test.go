@@ -86,8 +86,8 @@ func TestCreateInstallationTokenIncludesPullRequestsReadAndListAPIs(t *testing.T
 	if err != nil {
 		t.Fatalf("CreateInstallationToken: %v", err)
 	}
-	if gotPermissions["contents"] != "read" || gotPermissions["checks"] != "write" || gotPermissions["pull_requests"] != "read" {
-		t.Fatalf("expected contents:read, checks:write, pull_requests:read; got %+v", gotPermissions)
+	if gotPermissions["contents"] != "read" || gotPermissions["checks"] != "write" || gotPermissions["pull_requests"] != "write" {
+		t.Fatalf("expected contents:read, checks:write, pull_requests:write; got %+v", gotPermissions)
 	}
 
 	prs, err := client.ListOpenPullRequests(context.Background(), token, "acme", "widget", "refs/heads/main", 50)
