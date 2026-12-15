@@ -1,6 +1,9 @@
 package policy
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // withoutRedirections returns text with every redirection the shell would
 // perform removed, as the shell reads the words of a simple command: a
@@ -23,6 +26,18 @@ import "strings"
 // replacement for the line: a target the scan misjudges can only drop words
 // from this reading, never from the line as written.
 func withoutRedirections(text string, bash bool) string {
+	// Every redirection, heredoc and process substitution starts at a `<` or
+	// a `>`, and without one the scan below copies each rune it reads, so the
+	// result is the text itself whenever re-encoding its runes leaves it
+	// unchanged (valid UTF-8).
+	if !strings.ContainsAny(text, "<>") && utf8.ValidString(text) {
+		return text
+	}
+	return withoutRedirectionsScan(text, bash)
+}
+
+// withoutRedirectionsScan is withoutRedirections without its shortcut.
+func withoutRedirectionsScan(text string, bash bool) string {
 	runes := []rune(text)
 	n := len(runes)
 	out := make([]rune, 0, n)
@@ -298,18 +313,41 @@ func redirectionReadings(text string) []string {
 		}
 		readings = append(readings, v)
 	}
+	// The skipped calls below are the ones whose result is already a reading,
+	// so add would drop it: the bash reading differs from the sh one only at
+	// an `&>`, the joined line differs from the line only at a backslash (and
+	// its runes are the line's otherwise), and withoutSubstitutions returns
+	// its input, or nothing, when there is no span for it to cut.
 	add(withoutRedirections(text, false))
-	add(withoutRedirections(text, true))
-	if joined := withoutLineContinuations(text); joined != text {
-		add(withoutRedirections(joined, false))
-		add(withoutRedirections(joined, true))
+	if strings.Contains(text, "&>") {
+		add(withoutRedirections(text, true))
+	}
+	if strings.ContainsRune(text, '\\') {
+		if joined := withoutLineContinuations(text); joined != text {
+			add(withoutRedirections(joined, false))
+			if strings.Contains(joined, "&>") {
+				add(withoutRedirections(joined, true))
+			}
+		}
 	}
 	for _, r := range append([]string(nil), readings...) {
+		if !mayHoldSubstitution(r) {
+			continue
+		}
 		if cut, ok := withoutSubstitutions(r); ok {
 			add(cut)
 		}
 	}
 	return readings
+}
+
+// mayHoldSubstitution reports whether withoutSubstitutions could return
+// anything but text itself: every span it cuts starts at a `$`, a backtick,
+// `<(` or `>(`, and without one it copies each rune it reads, which leaves
+// valid UTF-8 unchanged.
+func mayHoldSubstitution(text string) bool {
+	return strings.ContainsAny(text, "$`") || strings.Contains(text, "<(") ||
+		strings.Contains(text, ">(") || !utf8.ValidString(text)
 }
 
 // computedGitSubcommand reports whether a git invocation in command position
@@ -319,6 +357,17 @@ func redirectionReadings(text string) []string {
 // command runs is not in the line, so it may be a push. Redirections between
 // the words are stepped over.
 func computedGitSubcommand(text string) bool {
+	// A word is not literal only through an expansion character, `$'…'` or a
+	// leading `~` (literalShellWord), and shellWords reads every one of them
+	// from a character of the line.
+	if !strings.ContainsAny(text, "$`{}*?[~") {
+		return false
+	}
+	return computedGitSubcommandScan(text)
+}
+
+// computedGitSubcommandScan is computedGitSubcommand without its shortcut.
+func computedGitSubcommandScan(text string) bool {
 	for _, segments := range [][]string{commandSegments(text), bashCommandSegments(text)} {
 		for _, segment := range segments {
 			words := shellWords(segment)

@@ -15,6 +15,7 @@ import (
 // Git-safety patterns, ported from DevCouncil. Compiled once: they are checked
 // on every shell command the harness runs.
 var (
+	// Each one starts with the literal `git` (gitSafetyVariant relies on it).
 	hardResetProtectedRe   = regexp.MustCompile(`\bgit\s+reset\s+--hard\s+(origin/)?(main|master)\b`)
 	forcePushFlagRe        = regexp.MustCompile(`\bgit\s+push\b.*(\s--force(-with-lease)?\b|\s-f\b)`)
 	forcePushPlusRefspecRe = regexp.MustCompile(`\bgit\s+push\s+\S+\s+\+\S`)
@@ -1049,7 +1050,8 @@ func gitSafetyLine(normalized, taskID string) (Decision, bool) {
 	// binary word (`'git' 2>&1 push`, `g''it >/dev/null push`) is read as git;
 	// the line is never dequoted before they are removed, because a quoted
 	// `'>'` is a literal argument, not an operator to remove.
-	for _, v := range redirectionReadings(normalized)[1:] {
+	readings := redirectionReadings(normalized)
+	for _, v := range readings[1:] {
 		add(v)
 		add(shellDequote(v))
 	}
@@ -1080,7 +1082,7 @@ func gitSafetyLine(normalized, taskID string) (Decision, bool) {
 	// removes its quotes, so they are not asked of the dequoted readings: those
 	// split a quoted message (`git commit -m 'fix -n'`) into words git never
 	// sees. Each reading can only add a refusal.
-	for _, variant := range redirectionReadings(normalized) {
+	for _, variant := range readings {
 		if gitCommitShortNoVerify(variant) {
 			return deny(RuleCommandBypassFlag, "Skipping verification hooks (`git commit -n`) is not allowed.", normalized, taskID), true
 		}
@@ -1191,17 +1193,20 @@ func gitSafetyVariant(lowered, taskID string) (Decision, bool) {
 		strings.Contains(lowered, "git_config_key_") {
 		return deny(RuleCommandBypassFlag, "Modifying or unsetting git config environment overrides (GIT_CONFIG_PARAMETERS) is not allowed.", lowered, taskID), true
 	}
-	if hardResetProtectedRe.MatchString(lowered) {
+	// Each git-safety pattern starts with the literal `git`, so on a line
+	// without it none of them can match and none is run.
+	namesGit := strings.Contains(lowered, "git")
+	if namesGit && hardResetProtectedRe.MatchString(lowered) {
 		return deny(RuleCommandProtectedReset, "Protected branch hard resets are not allowed.", lowered, taskID), true
 	}
 	// The refspec form (`git push origin +HEAD:master`) forces a
 	// non-fast-forward update without carrying --force.
-	if forcePushFlagRe.MatchString(lowered) || forcePushPlusRefspecRe.MatchString(lowered) {
+	if namesGit && (forcePushFlagRe.MatchString(lowered) || forcePushPlusRefspecRe.MatchString(lowered)) {
 		return deny(RuleCommandForcePush, "Force pushes are not allowed.", lowered, taskID), true
 	}
 	// Non-dry-run remote pushes are soft-denied so autonomous agents cannot
 	// push without an explicit human grant.
-	if remotePushRe.MatchString(lowered) && !everyGitPushIsDryRun(lowered) {
+	if namesGit && remotePushRe.MatchString(lowered) && !everyGitPushIsDryRun(lowered) {
 		return deny(RuleCommandRemotePush, "Remote git pushes require explicit authorization.", lowered, taskID), true
 	}
 	// A git subcommand the shell computes (`git $(echo push)`, `git ${x:-push}`)
@@ -1211,7 +1216,7 @@ func gitSafetyVariant(lowered, taskID string) (Decision, bool) {
 			"The git subcommand is computed by the shell, so the gate cannot tell it is not a push; "+
 				"remote git pushes require explicit authorization. Spell the subcommand out.", lowered, taskID), true
 	}
-	if protectedBranchPushRe.MatchString(lowered) {
+	if namesGit && protectedBranchPushRe.MatchString(lowered) {
 		return warn(RuleCommandProtectedPush,
 			"Direct pushes to protected branches should go through verification gates.", lowered, taskID), true
 	}
