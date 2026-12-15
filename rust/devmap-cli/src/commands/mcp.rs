@@ -56,6 +56,32 @@ pub(crate) struct Args {
     /// tools without this flag.
     #[arg(long)]
     pub(crate) workspace_tools: bool,
+
+    /// Opt in to MCP symbol-edit write tools (`devmap_replace_symbol_body`,
+    /// `devmap_insert_after_symbol`, `devmap_rename_symbol`,
+    /// `devmap_safe_delete_symbol`). Disabled by default (fail-closed).
+    #[arg(long, env = "DEVMAP_MCP_ALLOW_WRITES", default_value_t = false)]
+    pub(crate) allow_writes: bool,
+
+    /// Glob pattern(s) of repository-relative paths allowed for MCP symbol-edit
+    /// writes when `--allow-writes` is enabled. When omitted, all non-secret
+    /// repository paths are eligible unless matched by `--write-deny`.
+    #[arg(
+        long = "write-allow",
+        env = "DEVMAP_MCP_WRITE_ALLOW",
+        value_delimiter = ','
+    )]
+    pub(crate) write_allow: Vec<String>,
+
+    /// Glob pattern(s) of repository-relative paths denied for MCP symbol-edit
+    /// writes. Deny always wins over allow; secret paths and `.git`/`.devmap`
+    /// are unconditionally denied.
+    #[arg(
+        long = "write-deny",
+        env = "DEVMAP_MCP_WRITE_DENY",
+        value_delimiter = ','
+    )]
+    pub(crate) write_deny: Vec<String>,
 }
 
 /// `--tools`: see [`devmap_serve::mcp::ToolSet`].
@@ -80,6 +106,9 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         print_config,
         tools,
         workspace_tools,
+        allow_writes,
+        write_allow,
+        write_deny,
     } = args;
     // Nothing but JSON-RPC frames may reach stdout on this transport.
     // `main` installs the tracing subscriber before this match, and
@@ -122,10 +151,21 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let cwd = std::env::current_dir()
         .ok()
         .unwrap_or_else(|| PathBuf::from("."));
+    let write_policy = if *allow_writes {
+        let allow = if write_allow.is_empty() {
+            vec!["**".to_string()]
+        } else {
+            write_allow.clone()
+        };
+        devmap_serve::WritePolicy::new(allow, write_deny.clone())
+    } else {
+        devmap_serve::WritePolicy::disabled()
+    };
     let slot = std::sync::Arc::new(
         devmap_serve::StoreSlot::resolving(cli.db.clone(), cwd, cli.root.clone())
             .with_tool_set((*tools).into())
-            .with_workspace_tools(*workspace_tools),
+            .with_workspace_tools(*workspace_tools)
+            .with_write_policy(write_policy),
     );
     match http {
         Some(address) => {

@@ -4332,6 +4332,57 @@ impl<'a> StoreQueryEngine<'a> {
         })
     }
 
+    /// Whole-repository token-budgeted PageRank symbol map.
+    ///
+    /// Ranks symbols across the repository via [`crate::ask::personalized_pagerank`]
+    /// (optionally boosted by `query.focus_paths`) and formats signatures using
+    /// [`Self::skeleton`]-style metadata strictly fitted to `query.budget`.
+    pub fn repo_map(
+        &self,
+        query: &crate::repo_map::RepoMapQuery,
+    ) -> anyhow::Result<crate::repo_map::RepoMapReport> {
+        self.exit(|| {
+            self.cancel.check()?;
+            let source_root = self.latest_repo_root()?;
+            let freshness = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+                stacked.delta_source_freshness()
+            } else {
+                SourceFreshness::from_store(self.store.query_source_freshness())
+            };
+            let budget = query.budget.min(MAX_TOKEN_BUDGET);
+            let Some(_gen_id) = self.require_built_generation()? else {
+                return Ok(crate::repo_map::RepoMapReport {
+                    index_state: IndexState::Unbuilt,
+                    recovery_action: Some(self.index_recovery_action()),
+                    focus_paths: query.focus_paths.clone(),
+                    budget,
+                    estimated_tokens: 0,
+                    items: Vec::new(),
+                    shown: 0,
+                    hidden: 0,
+                    total: 0,
+                    truncated: false,
+                    walk_incomplete: None,
+                    source_freshness: freshness,
+                    resolution: ResolutionAvailability::Unavailable {
+                        reason: "no persisted generation is available".to_string(),
+                    },
+                });
+            };
+
+            let extractions = latest_extractions_cancellable(self.store, &self.cancel)?;
+            let edges = self.generation_edges()?;
+            crate::repo_map::build_repo_map(
+                &extractions,
+                edges.as_deref(),
+                source_root.as_deref(),
+                query,
+                freshness,
+                &self.cancel,
+            )
+        })
+    }
+
     /// Rank symbols by TF-IDF similarity of their names to `query`.
     ///
     /// Complements `search`, which is FTS5 prefix matching: that finds symbols

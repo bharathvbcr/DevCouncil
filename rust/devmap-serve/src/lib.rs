@@ -11,6 +11,7 @@ pub mod protocol;
 pub mod repo_scope;
 pub mod root_resolve;
 pub mod session_log;
+pub mod symbol_edit;
 pub mod watcher;
 mod workspace_tools;
 
@@ -18,6 +19,7 @@ pub use admission::{Admission, Admitted};
 pub use daemon::{default_ipc_path_for, Daemon, ShutdownSignals, DEFAULT_DRAIN_BATCH_LIMIT};
 pub use mcp::{serve_stdio, tool_for_command, tool_specs, StoreSlot};
 pub use mcp_http::serve_http;
+pub use symbol_edit::WritePolicy;
 pub use protocol::{
     coverage_gaps_json, coverage_gaps_json_with_summary, freshness_degraded_reason, handle_stream,
     index_is_fresh, source_delta_json, store_degraded_reason, IpcCommand, IpcRequest,

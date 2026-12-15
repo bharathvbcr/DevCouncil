@@ -376,6 +376,7 @@ async fn every_published_default_is_the_default_that_is_applied() {
             "devmap_explore" => json!({"query": "helper"}),
             "devmap_literals" => json!({"query": "session."}),
             "devmap_doc_drift" => json!({}),
+            "devmap_arch_check" => json!({}),
             "devmap_affected_tests" => json!({"targets": ["helper"]}),
             // Same base shapes as `mcp_protocol` / `mcp_spec_conformance`: ask
             // needs a query; skeleton needs a path the corpus may or may not
@@ -413,6 +414,30 @@ async fn every_published_default_is_the_default_that_is_applied() {
             "devmap_semantic_conflicts" => json!({"target_a": "main", "target_b": "HEAD"}),
             "devmap_workspace_clones" => json!({"repo_path": app}),
             "devmap_workspace_dead" => json!({"repo_path": app}),
+            "devmap_repo_map" => json!({}),
+            "devmap_replace_symbol_body" => json!({
+                "file": "core.py",
+                "symbol": "core.py::helper",
+                "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+                "new_body": "def helper(rows):\n    return 0\n"
+            }),
+            "devmap_insert_after_symbol" => json!({
+                "file": "core.py",
+                "symbol": "core.py::helper",
+                "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+                "content": "\ndef extra():\n    return 1\n"
+            }),
+            "devmap_rename_symbol" => json!({
+                "file": "core.py",
+                "symbol": "core.py::helper",
+                "new_name": "helper_v2",
+                "content_hash": "0000000000000000000000000000000000000000000000000000000000000000"
+            }),
+            "devmap_safe_delete_symbol" => json!({
+                "file": "core.py",
+                "symbol": "core.py::helper",
+                "content_hash": "0000000000000000000000000000000000000000000000000000000000000000"
+            }),
             other => panic!("tool {other} has no fixture in this gate"),
         };
 

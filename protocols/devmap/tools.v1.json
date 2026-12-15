@@ -2,8 +2,8 @@
   "schema_version": 1,
   "description": "Canonical manifest of every devmap_* MCP tool, its IPC command tag, its CLI fallback command, its server profile tags (all, core, waylode), and its key input parameters. Owned by DevCouncil; vendored byte-for-byte into GitPulse (protocols/devmap/tools.v1.json) and validated by DevCouncil Rust tests and GitPulse scripts/check-schema-parity.mjs.",
   "profiles": {
-    "all": "Standalone `devmap mcp` server (default `DEVMAP_MCP_TOOLS=all`). Serves all 30 `devmap_*` tools.",
-    "core": "DevMap Claude/Agent plugin (`DEVMAP_MCP_TOOLS=core`). Serves the 11 core tools (7 navigation tools plus `devmap_architecture`, `devmap_dead_symbols`, `devmap_clones` and `devmap_diagnostics`); the `devmap` CLI answers the rest.",
+    "all": "Standalone `devmap mcp` server (default `DEVMAP_MCP_TOOLS=all`). Serves all 37 `devmap_*` tools.",
+    "core": "DevMap Claude/Agent plugin (`DEVMAP_MCP_TOOLS=core`). Serves the 12 core tools (7 navigation tools plus `devmap_repo_map`, `devmap_architecture`, `devmap_dead_symbols`, `devmap_clones` and `devmap_diagnostics`); the `devmap` CLI answers the rest.",
     "waylode": "Embedded `waylode-mcp` server in Waylode/GitPulse. Serves the in-process codeintel parity subset; the `devmap` CLI or standalone `devmap mcp` answers the rest."
   },
   "guide_recommended": [
@@ -114,7 +114,7 @@
       "name": "devmap_diagnostics",
       "ipc_cmd": "diagnostics",
       "cli": "devmap dead | devmap clones | devmap intel",
-      "profiles": ["all", "core"],
+      "profiles": ["all", "core", "waylode"],
       "key_params": ["check", "budget", "kind", "min_nodes", "path"]
     },
     {
@@ -216,6 +216,20 @@
       "key_params": ["symbol", "source_repo", "limit"]
     },
     {
+      "name": "devmap_architecture",
+      "ipc_cmd": "architecture",
+      "cli": "devmap architecture",
+      "profiles": ["all", "core", "waylode"],
+      "key_params": ["subsystem", "layer", "depth", "budget"]
+    },
+    {
+      "name": "devmap_semantic_conflicts",
+      "ipc_cmd": "semantic_conflicts",
+      "cli": "devmap mcp --tools all",
+      "profiles": ["all"],
+      "key_params": ["target_a", "target_b", "base_ref", "limit"]
+    },
+    {
       "name": "devmap_workspace_clones",
       "ipc_cmd": "workspace_clones",
       "cli": "devmap federate clones",
@@ -230,18 +244,39 @@
       "key_params": ["source_repo", "limit"]
     },
     {
-      "name": "devmap_architecture",
-      "ipc_cmd": "architecture",
-      "cli": "devmap architecture",
-      "profiles": ["all", "core"],
-      "key_params": ["subsystem", "layer", "depth", "budget"]
+      "name": "devmap_repo_map",
+      "ipc_cmd": "repo_map",
+      "cli": "devmap repo-map",
+      "profiles": ["all", "core", "waylode"],
+      "key_params": ["budget", "focus_paths", "languages", "include_tests", "min_confidence"]
     },
     {
-      "name": "devmap_semantic_conflicts",
-      "ipc_cmd": "semantic_conflicts",
-      "cli": "devmap mcp --tools all",
+      "name": "devmap_replace_symbol_body",
+      "ipc_cmd": "replace_symbol_body",
+      "cli": "devmap mcp --tools all --allow-writes",
       "profiles": ["all"],
-      "key_params": ["target_a", "target_b", "base_ref", "limit"]
+      "key_params": ["file", "symbol", "content_hash", "new_body"]
+    },
+    {
+      "name": "devmap_insert_after_symbol",
+      "ipc_cmd": "insert_after_symbol",
+      "cli": "devmap mcp --tools all --allow-writes",
+      "profiles": ["all"],
+      "key_params": ["file", "symbol", "content_hash", "content"]
+    },
+    {
+      "name": "devmap_rename_symbol",
+      "ipc_cmd": "rename_symbol",
+      "cli": "devmap mcp --tools all --allow-writes",
+      "profiles": ["all"],
+      "key_params": ["file", "symbol", "new_name", "content_hash", "content_hashes"]
+    },
+    {
+      "name": "devmap_safe_delete_symbol",
+      "ipc_cmd": "safe_delete_symbol",
+      "cli": "devmap mcp --tools all --allow-writes",
+      "profiles": ["all"],
+      "key_params": ["file", "symbol", "content_hash"]
     }
   ]
 }

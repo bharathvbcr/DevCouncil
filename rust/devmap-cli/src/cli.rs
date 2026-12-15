@@ -213,6 +213,7 @@ impl Cli {
             Commands::Affected(_) => "affected-tests",
             Commands::Ask(_) => "ask",
             Commands::Skeleton(_) => "skeleton",
+            Commands::RepoMap(_) => "repo-map",
             _ => "devmap",
         }
     }
@@ -551,6 +552,8 @@ pub(crate) enum Commands {
     /// different envelopes (`presence`), so "nothing here" is never confused
     /// with "not examined".
     Skeleton(commands::skeleton::Args),
+    /// Token-budgeted, PageRank-ranked whole-repository symbol map.
+    RepoMap(commands::repo_map::Args),
     /// Which commits since `--since` could have caused a symptom.
     ///
     /// Runs the graph first and git second: the symptom names a symbol, the
@@ -1001,6 +1004,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_confidence(*min_confidence)
         }
         Commands::Skeleton(commands::skeleton::Args { budget, .. }) => check_budget(*budget),
+        Commands::RepoMap(commands::repo_map::Args { budget, .. }) => check_budget(*budget),
         Commands::Suspects(commands::suspects::Args { since, depth, .. }) => {
             // A blank revision would make the window `..HEAD`, which git reads
             // as every commit ever — the opposite of the bounded question this
@@ -1363,6 +1367,7 @@ impl Commands {
             Commands::Trace(_) => "trace",
             Commands::Dead(_) => "dead",
             Commands::Skeleton(_) => "skeleton",
+            Commands::RepoMap(_) => "repo_map",
             Commands::Suspects(_) => "suspects",
             Commands::Blast(_) => "blast",
             Commands::DiffCheck(_) => "diff_check",

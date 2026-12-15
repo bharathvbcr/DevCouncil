@@ -143,11 +143,24 @@ pub struct StoreSlot {
     /// repository its registry lists. `devmap mcp --workspace-tools` opts in.
     /// An unpinned server is not affected.
     workspace_tools_on_pin: bool,
+    /// Fail-closed write policy governing symbol-level edit tools.
+    /// Disabled by default; operators opt in explicitly.
+    write_policy: crate::symbol_edit::WritePolicy,
     #[cfg(test)]
     stat_probes: AtomicUsize,
 }
 
 impl StoreSlot {
+    /// Configure the fail-closed write policy for symbol edit tools.
+    pub fn with_write_policy(mut self, policy: crate::symbol_edit::WritePolicy) -> Self {
+        self.write_policy = policy;
+        self
+    }
+
+    /// The write policy governing symbol edit tools on this server.
+    pub fn write_policy(&self) -> &crate::symbol_edit::WritePolicy {
+        &self.write_policy
+    }
     /// Let a `--root`-pinned server answer the workspace tools
     /// (`devmap mcp --workspace-tools`). No effect on an unpinned server, which
     /// answers them already.
@@ -191,6 +204,7 @@ untracked registry lists, or call through an unpinned server.",
             started_as: crate::binary_identity::executable_identity(),
             tool_set: ToolSet::All,
             workspace_tools_on_pin: false,
+            write_policy: crate::symbol_edit::WritePolicy::disabled(),
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
         }
@@ -231,6 +245,7 @@ untracked registry lists, or call through an unpinned server.",
             started_as: crate::binary_identity::executable_identity(),
             tool_set: ToolSet::All,
             workspace_tools_on_pin: false,
+            write_policy: crate::symbol_edit::WritePolicy::disabled(),
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
         }
@@ -262,6 +277,7 @@ untracked registry lists, or call through an unpinned server.",
             started_as: crate::binary_identity::executable_identity(),
             tool_set: ToolSet::All,
             workspace_tools_on_pin: false,
+            write_policy: crate::symbol_edit::WritePolicy::disabled(),
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
         }
@@ -1556,6 +1572,11 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_semantic_conflicts", "semantic_conflicts"),
     ("devmap_workspace_clones", "workspace_clones"),
     ("devmap_workspace_dead", "workspace_dead"),
+    ("devmap_repo_map", "repo_map"),
+    ("devmap_replace_symbol_body", "replace_symbol_body"),
+    ("devmap_insert_after_symbol", "insert_after_symbol"),
+    ("devmap_rename_symbol", "rename_symbol"),
+    ("devmap_safe_delete_symbol", "safe_delete_symbol"),
 ];
 
 /// The declared tool names, in published order.
@@ -1609,6 +1630,7 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "devmap_diagnostics",
     "devmap_dead_symbols",
     "devmap_clones",
+    "devmap_repo_map",
 ];
 
 /// Shared DevMap tool catalog manifest (`protocols/devmap/tools.v1.json`).
@@ -2177,6 +2199,109 @@ and a path the index does not contain are different envelopes (`presence`: `inde
                     "budget": budget_prop(2000)
                 },
                 "required": ["file"],
+                "additionalProperties": false
+            }),
+        ),
+        "repo_map" => (
+            "Whole-repository token-budgeted PageRank symbol map. Ranks symbols across the \
+repository using personalized PageRank over cross-file references and calls (optionally \
+boosted by `focus_paths`) and returns signature skeletons strictly fitted to `budget`.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "focus_paths": scope_paths_prop("the repository map personalization boost"),
+                    "languages": scope_languages_prop("the repository map"),
+                    "include_tests": {"type": "boolean",
+                        "description": "Include test files in the ranked symbol map (excluded by default)."},
+                    "min_confidence": confidence_prop(),
+                    "budget": budget_prop(2000)
+                },
+                "additionalProperties": false
+            }),
+        ),
+        "replace_symbol_body" => (
+            "Replace the full span of a uniquely identified symbol in a repository file. \
+Disabled by default; requires explicit write mode (`--allow-writes`), a matching write policy \
+allowlist, repository root containment, optimistic `content_hash` verification, and fresh \
+indexed spans.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Repository-relative path of the file containing the symbol."},
+                    "symbol": {"type": "string", "minLength": 1, "maxLength": 1024,
+                        "description": "Qualified name (preferred) or unique bare name of the symbol in `file`."},
+                    "content_hash": {"type": "string", "minLength": 64, "maxLength": 71,
+                        "description": "Expected 64-char hex BLAKE3 digest of the current on-disk file bytes (optionally prefixed with `blake3:`)."},
+                    "new_body": {"type": "string",
+                        "description": "Replacement source text for the symbol's byte span."}
+                },
+                "required": ["file", "symbol", "content_hash", "new_body"],
+                "additionalProperties": false
+            }),
+        ),
+        "insert_after_symbol" => (
+            "Insert new source code immediately after a uniquely identified symbol's span in a \
+repository file. Disabled by default; requires explicit write mode, a matching write policy \
+allowlist, repository root containment, optimistic `content_hash` verification, and fresh \
+indexed spans.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Repository-relative path of the file containing the anchor symbol."},
+                    "symbol": {"type": "string", "minLength": 1, "maxLength": 1024,
+                        "description": "Qualified name (preferred) or unique bare name of the anchor symbol in `file`."},
+                    "content_hash": {"type": "string", "minLength": 64, "maxLength": 71,
+                        "description": "Expected 64-char hex BLAKE3 digest of the current on-disk file bytes (optionally prefixed with `blake3:`)."},
+                    "content": {"type": "string",
+                        "description": "Source text to insert immediately after the symbol's span."}
+                },
+                "required": ["file", "symbol", "content_hash", "content"],
+                "additionalProperties": false
+            }),
+        ),
+        "rename_symbol" => (
+            "Atomically rename a symbol across its definition and all verified reference/call \
+sites. Refuses the entire operation without touching disk if any affected file fails write \
+policy, has an unverified span, has a missing/stale content hash, or has an ambiguous/low-confidence \
+reference.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Repository-relative path of the file defining the symbol."},
+                    "symbol": {"type": "string", "minLength": 1, "maxLength": 1024,
+                        "description": "Qualified name (preferred) or unique bare name of the symbol to rename."},
+                    "new_name": {"type": "string", "minLength": 1, "maxLength": 256,
+                        "description": "New ASCII identifier name for the symbol."},
+                    "content_hash": {"type": "string", "minLength": 64, "maxLength": 71,
+                        "description": "Expected BLAKE3 content hash for the defining file (for single-file renames)."},
+                    "content_hashes": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string", "minLength": 64, "maxLength": 71},
+                        "description": "Map of repository-relative file path to expected BLAKE3 content hash for every affected file."
+                    }
+                },
+                "required": ["file", "symbol", "new_name"],
+                "additionalProperties": false
+            }),
+        ),
+        "safe_delete_symbol" => (
+            "Delete a symbol's span from its defining file only when zero live callers or \
+references exist in the index. Refuses deletion whenever any live caller or reference is found, \
+leaving disk untouched. Disabled by default; requires explicit write mode and write policy.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Repository-relative path of the file containing the symbol."},
+                    "symbol": {"type": "string", "minLength": 1, "maxLength": 1024,
+                        "description": "Qualified name (preferred) or unique bare name of the symbol to delete."},
+                    "content_hash": {"type": "string", "minLength": 64, "maxLength": 71,
+                        "description": "Expected 64-char hex BLAKE3 digest of the current on-disk file bytes (optionally prefixed with `blake3:`)."}
+                },
+                "required": ["file", "symbol", "content_hash"],
                 "additionalProperties": false
             }),
         ),
@@ -3338,6 +3463,62 @@ Candidate list to verify, not a delete list.",
             ],
             "additionalProperties": true
         }),
+        "repo_map" => json!({
+            "type": "object",
+            "properties": {
+                "focus_paths": {"type": "array"},
+                "budget": {"type": "integer"},
+                "estimated_tokens": {"type": "integer"},
+                "items": {"type": "array",
+                    "description": "Ranked symbol signatures (`file_path`, `qualified_name`, `kind`, `start_line`, `end_line`, `start_byte`, `end_byte`, `signature`, `rank`)."},
+                "shown": {"type": "integer"},
+                "hidden": {"type": "integer"},
+                "total": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "source_freshness": {"type": "object"},
+                "resolution": {"type": ["string", "object"]}
+            },
+            "required": [
+                "focus_paths", "budget", "estimated_tokens", "items",
+                "shown", "hidden", "total", "truncated", "source_freshness", "resolution"
+            ],
+            "additionalProperties": true
+        }),
+        "replace_symbol_body" | "insert_after_symbol" | "safe_delete_symbol" => json!({
+            "type": "object",
+            "properties": {
+                "operation": {"type": "string"},
+                "file": {"type": "string"},
+                "symbol": {"type": "string"},
+                "previous_content_hash": {"type": "string"},
+                "new_content_hash": {"type": "string"},
+                "bytes_written": {"type": "integer"},
+                "delta_enqueued": {"type": "boolean"}
+            },
+            "required": [
+                "operation", "file", "symbol",
+                "previous_content_hash", "new_content_hash",
+                "bytes_written", "delta_enqueued"
+            ],
+            "additionalProperties": true
+        }),
+        "rename_symbol" => json!({
+            "type": "object",
+            "properties": {
+                "operation": {"type": "string"},
+                "symbol": {"type": "string"},
+                "old_name": {"type": "string"},
+                "new_name": {"type": "string"},
+                "files_modified": {"type": "array"},
+                "total_replacements": {"type": "integer"},
+                "delta_enqueued": {"type": "boolean"}
+            },
+            "required": [
+                "operation", "symbol", "old_name", "new_name",
+                "files_modified", "total_replacements", "delta_enqueued"
+            ],
+            "additionalProperties": true
+        }),
         "federate_impact" => json!({
             "type": "object",
             "properties": {
@@ -3679,6 +3860,25 @@ pub fn mcp_contract_json() -> Value {
     })
 }
 
+/// Per-tool MCP safety annotations (`readOnlyHint`, `destructiveHint`,
+/// `idempotentHint`, `openWorldHint`).
+fn tool_annotations(cmd: &str) -> Value {
+    let (read_only, destructive) = match cmd {
+        "replace_symbol_body" | "insert_after_symbol" => (false, false),
+        "rename_symbol" | "safe_delete_symbol" => (false, true),
+        _ => (true, false),
+    };
+    json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        // Not idempotent in the strict sense: the index moves as the
+        // repository changes, so the same question can get a different answer
+        // tomorrow, and edits depend on the current file content hash.
+        "idempotentHint": false,
+        "openWorldHint": false
+    })
+}
+
 /// The specs of the tools `tool_set` serves, in [`TOOLS`] order.
 pub fn tool_specs_in(tool_set: ToolSet) -> Vec<Value> {
     TOOLS
@@ -3697,21 +3897,7 @@ pub fn tool_specs_in(tool_set: ToolSet) -> Vec<Value> {
                 // results that conform to this schema" — is enforced in
                 // `tool_success` rather than trusted.
                 "outputSchema": describe_output(cmd),
-                "annotations": {
-                    // Every tool here reads the index and returns an answer.
-                    // `preview` takes file content as an argument but writes
-                    // nothing — it is a question about a hypothetical edit, not
-                    // the edit. Annotating it read-only is a statement about
-                    // what it does, and `dispatch` is where that stays true.
-                    "readOnlyHint": true,
-                    "destructiveHint": false,
-                    // Not idempotent in the strict sense: the index moves as the
-                    // repository changes, so the same question can get a
-                    // different answer tomorrow. Claiming idempotence would tell
-                    // a client it may cache indefinitely.
-                    "idempotentHint": false,
-                    "openWorldHint": false
-                }
+                "annotations": tool_annotations(cmd)
             })
         })
         .collect()
@@ -4308,6 +4494,25 @@ async fn call_tool(
         }
     }
 
+    // Fail-closed write-mode gate before opening any store: symbol edit tools
+    // are disabled by default unless the operator explicitly enabled writes
+    // and configured an allowlist policy.
+    let is_symbol_edit = matches!(
+        request.command,
+        IpcCommand::ReplaceSymbolBody { .. }
+            | IpcCommand::InsertAfterSymbol { .. }
+            | IpcCommand::RenameSymbol { .. }
+            | IpcCommand::SafeDeleteSymbol { .. }
+    );
+    if is_symbol_edit && !store.write_policy().enabled {
+        let reason = store
+            .write_policy()
+            .check_write("")
+            .expect_err("disabled write policy must return an error");
+        log_err(&PathBuf::new(), &reason);
+        return Ok(tool_error(reason));
+    }
+
     // The engine is synchronous and holds a mutex; running it on the runtime
     // thread would stall every other connection task for the duration. The
     // cancel flag is what actually stops the work when the timeout fires —
@@ -4339,15 +4544,86 @@ async fn call_tool(
     // Dropping a blocking task's handle only detaches it; the flag is the only
     // thing that actually stops the traversal.
     let attr_root = attribution.root.clone();
-    let mut outcome = run_dispatch(
-        engine,
-        store.lanes.clone(),
-        attr_root.clone(),
-        request,
-        &cancel,
-        CALL_TIMEOUT.saturating_sub(started.elapsed()),
-    )
-    .await;
+    let mut outcome = if is_symbol_edit {
+        let policy = store.write_policy().clone();
+        let root_for_edit = attr_root.clone();
+        let command = request.command;
+        let budget = CALL_TIMEOUT.saturating_sub(started.elapsed());
+        let handle = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+            let engine = engine;
+            let res = match command {
+                IpcCommand::ReplaceSymbolBody {
+                    file,
+                    symbol,
+                    content_hash,
+                    new_body,
+                } => crate::symbol_edit::replace_symbol_body(
+                    &engine,
+                    &policy,
+                    Some(&root_for_edit),
+                    &file,
+                    &symbol,
+                    &content_hash,
+                    &new_body,
+                ),
+                IpcCommand::InsertAfterSymbol {
+                    file,
+                    symbol,
+                    content_hash,
+                    content,
+                } => crate::symbol_edit::insert_after_symbol(
+                    &engine,
+                    &policy,
+                    Some(&root_for_edit),
+                    &file,
+                    &symbol,
+                    &content_hash,
+                    &content,
+                ),
+                IpcCommand::RenameSymbol {
+                    file,
+                    symbol,
+                    new_name,
+                    content_hash,
+                    content_hashes,
+                } => crate::symbol_edit::rename_symbol(
+                    &engine,
+                    &policy,
+                    Some(&root_for_edit),
+                    &file,
+                    &symbol,
+                    &new_name,
+                    content_hash.as_deref(),
+                    &content_hashes,
+                ),
+                IpcCommand::SafeDeleteSymbol {
+                    file,
+                    symbol,
+                    content_hash,
+                } => crate::symbol_edit::safe_delete_symbol(
+                    &engine,
+                    &policy,
+                    Some(&root_for_edit),
+                    &file,
+                    &symbol,
+                    &content_hash,
+                ),
+                _ => unreachable!("is_symbol_edit matched only symbol edit commands"),
+            };
+            res.map_err(anyhow::Error::msg)
+        });
+        tokio::time::timeout(budget, handle).await
+    } else {
+        run_dispatch(
+            engine,
+            store.lanes.clone(),
+            attr_root.clone(),
+            request,
+            &cancel,
+            CALL_TIMEOUT.saturating_sub(started.elapsed()),
+        )
+        .await
+    };
 
     // The one seam every tool call passes through. A query that reports
     // `SQLITE_CORRUPT` on a cached connection is never answered from that
@@ -7804,7 +8080,7 @@ mod cache_open_stat_and_poison_tests {
             .copied()
             .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
             .collect();
-        assert_eq!(non_core.len(), 21, "expected 21 non-core tools");
+        assert_eq!(non_core.len(), 25, "expected 25 non-core tools");
 
         for tool_name in non_core {
             let expected_cli = super::cli_command_for_tool(tool_name)
@@ -8270,8 +8546,8 @@ pub fn entry() -> i32 {
         );
         assert_eq!(
             super::CORE_TOOL_NAMES.len(),
-            11,
-            "ToolSet::Core must stay at 11 tools"
+            12,
+            "ToolSet::Core must stay at 12 tools"
         );
 
         let specs = super::tool_specs();

@@ -23,6 +23,7 @@ use devmap_serve::mcp::{
     codes, handle_line, oversized_result_refusal, serve_streams, structured_content_violation,
     tool_specs, StoreSlot, MAX_IN_FLIGHT_REQUESTS, MODERN_PROTOCOL_VERSIONS, TOOL_NAMES,
 };
+use devmap_serve::WritePolicy;
 use devmap_store::Store;
 use serde_json::{json, Value};
 
@@ -608,6 +609,91 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
         ),
         ("devmap_workspace_clones", json!({"repo_path": app})),
         ("devmap_workspace_dead", json!({"repo_path": app})),
+        ("devmap_repo_map", json!({})),
+    ];
+
+    // Symbol edit tools write to disk under an explicit opt-in WritePolicy and
+    // verify blake3 content hashes, so they run against a dedicated temporary
+    // workspace on disk with distinct files so each tool succeeds cleanly.
+    let edit_dir = tempdir::Dir::new("mcp-edit-corpus").expect("temp dir");
+    let edit_root = edit_dir.path().to_path_buf();
+    let replace_src = "def target_replace(x):\n    return x + 1\n";
+    let insert_src = "def target_insert(x):\n    return x * 2\n";
+    let rename_src = "def target_rename(x):\n    return x - 1\n";
+    let delete_src = "def target_delete(x):\n    return x\n";
+    std::fs::write(edit_root.join("replace.py"), replace_src).expect("write replace.py");
+    std::fs::write(edit_root.join("insert.py"), insert_src).expect("write insert.py");
+    std::fs::write(edit_root.join("rename.py"), rename_src).expect("write rename.py");
+    std::fs::write(edit_root.join("delete.py"), delete_src).expect("write delete.py");
+    let edit_extractions: Vec<_> = [
+        ("replace.py", replace_src),
+        ("insert.py", insert_src),
+        ("rename.py", rename_src),
+        ("delete.py", delete_src),
+    ]
+    .iter()
+    .map(|(path, source)| devmap_extract::extract_file(path, source))
+    .collect();
+    let mut edit_resolver = devmap_resolve::Resolver::new();
+    edit_resolver.index_extractions(&edit_extractions);
+    let edit_resolution = edit_resolver.resolve_all(&edit_extractions).unwrap();
+    let edit_analysis = devmap_analyze::analyze(&edit_extractions, &edit_resolution);
+    let edit_store_raw = Store::open_in_memory().expect("in-memory store");
+    edit_store_raw
+        .save_generation_with_opts(
+            &edit_extractions,
+            &edit_resolution,
+            &edit_analysis,
+            devmap_store::GenerationWriteOpts {
+                repo_root: Some(edit_root.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("edit generation");
+    let edit_store = Arc::new(
+        StoreSlot::ready(edit_root.display().to_string(), Arc::new(edit_store_raw))
+            .with_write_policy(WritePolicy::new(vec!["**".to_string()], vec![])),
+    );
+    let replace_hash = devmap_serve::symbol_edit::content_hash(replace_src.as_bytes());
+    let insert_hash = devmap_serve::symbol_edit::content_hash(insert_src.as_bytes());
+    let rename_hash = devmap_serve::symbol_edit::content_hash(rename_src.as_bytes());
+    let delete_hash = devmap_serve::symbol_edit::content_hash(delete_src.as_bytes());
+    let edit_arguments: Vec<(&str, Value)> = vec![
+        (
+            "devmap_replace_symbol_body",
+            json!({
+                "file": "replace.py",
+                "symbol": "replace.py::target_replace",
+                "content_hash": replace_hash,
+                "new_body": "def target_replace(x):\n    return x + 2\n"
+            }),
+        ),
+        (
+            "devmap_insert_after_symbol",
+            json!({
+                "file": "insert.py",
+                "symbol": "insert.py::target_insert",
+                "content_hash": insert_hash,
+                "content": "\ndef added_helper():\n    return 0\n"
+            }),
+        ),
+        (
+            "devmap_rename_symbol",
+            json!({
+                "file": "rename.py",
+                "symbol": "rename.py::target_rename",
+                "new_name": "renamed_target",
+                "content_hash": rename_hash
+            }),
+        ),
+        (
+            "devmap_safe_delete_symbol",
+            json!({
+                "file": "delete.py",
+                "symbol": "delete.py::target_delete",
+                "content_hash": delete_hash
+            }),
+        ),
     ];
 
     // The two git-joined tools need a checkout, and the two route views need
@@ -636,29 +722,30 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
     );
 
     assert_eq!(
-        arguments.len() + git_arguments.len(),
+        arguments.len() + git_arguments.len() + edit_arguments.len(),
         TOOL_NAMES.len(),
         "this test must exercise every declared tool; {} declared, {} exercised",
         TOOL_NAMES.len(),
-        arguments.len() + git_arguments.len()
+        arguments.len() + git_arguments.len() + edit_arguments.len()
     );
 
     let git_store = git.as_ref().map(|(store, _, _)| store);
     let mut checked = 0usize;
-    for (tool, args) in arguments.iter().chain(git_arguments.iter()) {
-        let target = match git_store {
-            Some(git_store)
-                if matches!(
-                    *tool,
-                    "devmap_suspects"
-                        | "devmap_blast"
-                        | "devmap_routes"
-                        | "devmap_api_impact"
-                        | "devmap_semantic_conflicts"
-                ) =>
-            {
-                git_store
-            }
+    for (tool, args) in arguments
+        .iter()
+        .chain(git_arguments.iter())
+        .chain(edit_arguments.iter())
+    {
+        let target = match *tool {
+            "devmap_suspects"
+            | "devmap_blast"
+            | "devmap_routes"
+            | "devmap_api_impact"
+            | "devmap_semantic_conflicts" => git_store.expect("git store"),
+            "devmap_replace_symbol_body"
+            | "devmap_insert_after_symbol"
+            | "devmap_rename_symbol"
+            | "devmap_safe_delete_symbol" => &edit_store,
             _ => &store,
         };
         let frame = json!({

@@ -1021,6 +1021,49 @@ pub enum IpcCommand {
         #[serde(default = "default_semantic_conflicts_limit")]
         limit: usize,
     },
+    /// Whole-repository token-budgeted PageRank symbol map.
+    RepoMap {
+        #[serde(default)]
+        focus_paths: Vec<String>,
+        #[serde(default)]
+        languages: Vec<String>,
+        #[serde(default)]
+        include_tests: bool,
+        #[serde(default)]
+        min_confidence: f32,
+        #[serde(default = "default_budget")]
+        budget: u32,
+    },
+    /// Guarded symbol body replacement (requires explicit MCP WritePolicy).
+    ReplaceSymbolBody {
+        file: String,
+        symbol: String,
+        content_hash: String,
+        new_body: String,
+    },
+    /// Guarded insertion immediately after a symbol (requires explicit MCP WritePolicy).
+    InsertAfterSymbol {
+        file: String,
+        symbol: String,
+        content_hash: String,
+        content: String,
+    },
+    /// Guarded symbol rename across definition and verified references (requires explicit MCP WritePolicy).
+    RenameSymbol {
+        file: String,
+        symbol: String,
+        new_name: String,
+        #[serde(default)]
+        content_hash: Option<String>,
+        #[serde(default)]
+        content_hashes: std::collections::BTreeMap<String, String>,
+    },
+    /// Guarded symbol deletion refused when live callers or references exist (requires explicit MCP WritePolicy).
+    SafeDeleteSymbol {
+        file: String,
+        symbol: String,
+        content_hash: String,
+    },
 }
 
 fn default_semantic_conflicts_limit() -> usize {
@@ -1501,6 +1544,91 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             ..
         } => ("", *budget, 1, Some(*min_confidence)),
         IpcCommand::Skeleton { file, budget } => (file.as_str(), *budget, 1, None),
+        IpcCommand::RepoMap {
+            focus_paths,
+            languages,
+            min_confidence,
+            budget,
+            ..
+        } => {
+            if focus_paths.len() > devmap_query::MAX_SCOPE_PATHS {
+                return Err(format!(
+                    "repo_map accepts at most {} focus_paths, got {}",
+                    devmap_query::MAX_SCOPE_PATHS,
+                    focus_paths.len()
+                ));
+            }
+            if languages.len() > devmap_query::MAX_SCOPE_LANGUAGES {
+                return Err(format!(
+                    "repo_map accepts at most {} languages, got {}",
+                    devmap_query::MAX_SCOPE_LANGUAGES,
+                    languages.len()
+                ));
+            }
+            ("", *budget, 1, Some(*min_confidence))
+        }
+        IpcCommand::ReplaceSymbolBody {
+            file,
+            symbol,
+            content_hash,
+            ..
+        } => {
+            if file.trim().is_empty() || symbol.trim().is_empty() || content_hash.trim().is_empty() {
+                return Err(
+                    "replace_symbol_body requires non-empty file, symbol, and content_hash"
+                        .to_string(),
+                );
+            }
+            (file.as_str(), 1, 1, None)
+        }
+        IpcCommand::InsertAfterSymbol {
+            file,
+            symbol,
+            content_hash,
+            ..
+        } => {
+            if file.trim().is_empty() || symbol.trim().is_empty() || content_hash.trim().is_empty() {
+                return Err(
+                    "insert_after_symbol requires non-empty file, symbol, and content_hash"
+                        .to_string(),
+                );
+            }
+            (file.as_str(), 1, 1, None)
+        }
+        IpcCommand::RenameSymbol {
+            file,
+            symbol,
+            new_name,
+            content_hash,
+            content_hashes,
+        } => {
+            if file.trim().is_empty() || symbol.trim().is_empty() || new_name.trim().is_empty() {
+                return Err(
+                    "rename_symbol requires non-empty file, symbol, and new_name".to_string(),
+                );
+            }
+            if content_hash.as_deref().map(str::trim).unwrap_or("").is_empty()
+                && content_hashes.is_empty()
+            {
+                return Err(
+                    "rename_symbol requires content_hash or content_hashes".to_string(),
+                );
+            }
+            (file.as_str(), 1, 1, None)
+        }
+        IpcCommand::SafeDeleteSymbol {
+            file,
+            symbol,
+            content_hash,
+        } => {
+            if file.trim().is_empty() || symbol.trim().is_empty() || content_hash.trim().is_empty() {
+                return Err(
+                    "safe_delete_symbol requires non-empty file, symbol, and content_hash"
+                        .to_string(),
+                );
+            }
+            (file.as_str(), 1, 1, None)
+        }
         IpcCommand::Explore {
             query,
             limit,
@@ -2544,6 +2672,31 @@ pub(crate) fn dispatch_with_stacked(
         }
         IpcCommand::Skeleton { file, budget } => {
             Ok(serde_json::to_value(engine.skeleton(&file, budget)?)?)
+        }
+        IpcCommand::RepoMap {
+            focus_paths,
+            languages,
+            include_tests,
+            min_confidence,
+            budget,
+        } => {
+            let query = devmap_query::RepoMapQuery {
+                focus_paths,
+                languages,
+                include_tests,
+                min_confidence,
+                budget,
+            };
+            Ok(serde_json::to_value(engine.repo_map(&query)?)?)
+        }
+        IpcCommand::ReplaceSymbolBody { .. }
+        | IpcCommand::InsertAfterSymbol { .. }
+        | IpcCommand::RenameSymbol { .. }
+        | IpcCommand::SafeDeleteSymbol { .. } => {
+            anyhow::bail!(
+                "write_policy_disabled: symbol edit commands are disabled on the read-only IPC \
+                 dispatcher and require MCP write mode with an explicit WritePolicy"
+            )
         }
         IpcCommand::Explore {
             query,

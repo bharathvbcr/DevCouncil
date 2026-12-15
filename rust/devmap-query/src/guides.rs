@@ -2830,8 +2830,8 @@ mod tests {
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(
             manifest.tools.len(),
-            32,
-            "manifest must declare all 32 tools"
+            37,
+            "manifest must declare all 37 tools"
         );
 
         let core_count = manifest
@@ -2839,7 +2839,7 @@ mod tests {
             .iter()
             .filter(|t| t.profiles.iter().any(|p| p == "core"))
             .count();
-        assert_eq!(core_count, 11, "core profile must stay at 11 tools");
+        assert_eq!(core_count, 12, "core profile must stay at 12 tools");
 
         let impact = manifest
             .tools
