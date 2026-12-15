@@ -592,6 +592,12 @@ impl Resolver {
                                 .import_bindings
                                 .get(file_path)
                                 .is_some_and(|m| m.contains_key(callee_name))
+                            && !self.symbol_index.get(callee_name).is_some_and(|defs| {
+                                defs.iter().any(|(f, _, fam, _)| {
+                                    *fam == LangFamily::Rust
+                                        && self.rust_crate_can_reach(file_path, f)
+                                })
+                            })
                             && matches!(
                                 self.rust_origin_at(
                                     file_path,

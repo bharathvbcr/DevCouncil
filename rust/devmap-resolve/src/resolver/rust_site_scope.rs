@@ -2141,15 +2141,18 @@ impl Resolver {
             .module_scope_for_path_str(module_path)
             .unwrap_or(0);
         let site_pos = site_scope.scopes.get(scope_id).map_or(0, |s| s.start);
-        let home = match self
-            .rust_resolve_type_path_origin(file, site_pos, scope_id, type_path)
-            .one()
-        {
-            Some(home) => home,
-            None if !type_path.contains("::")
-                && !self.names_a_non_local_import(file, type_path) =>
+        let home = match self.rust_resolve_type_path_origin(file, site_pos, scope_id, type_path) {
+            RustOriginOutcome::One(home) => home,
+            RustOriginOutcome::Abstain(_) => return None,
+            RustOriginOutcome::Unknown
+                if !type_path.contains("::") && !self.names_a_non_local_import(file, type_path) =>
             {
-                if hits.iter().any(|(f, _)| f == file) {
+                let file_declares_type = |f: &str| {
+                    self.rust_site_scope
+                        .get(f)
+                        .is_some_and(|s| s.declares_anywhere(type_path))
+                };
+                if hits.iter().any(|(f, _)| f == file) && !file_declares_type(file) {
                     (file.to_string(), type_path.to_string())
                 } else {
                     let same_crate_files: BTreeSet<&str> = hits
@@ -2158,16 +2161,17 @@ impl Resolver {
                         .map(|(f, _)| f.as_str())
                         .collect();
                     if same_crate_files.len() == 1 {
-                        (
-                            same_crate_files.into_iter().next().unwrap().to_string(),
-                            type_path.to_string(),
-                        )
+                        let target_file = same_crate_files.into_iter().next().unwrap();
+                        if file_declares_type(target_file) {
+                            return None;
+                        }
+                        (target_file.to_string(), type_path.to_string())
                     } else {
                         return None;
                     }
                 }
             }
-            None => return None,
+            RustOriginOutcome::Unknown => return None,
         };
         match self.rust_pick_method(&home, hits, method, file, scope_id) {
             RustPick::One(picked) => Some(picked),
@@ -3081,8 +3085,13 @@ impl Resolver {
                     lookup_name.clone(),
                     call.callee_name.clone(),
                 ))?;
+                let file_declares_type = |f: &str| {
+                    self.rust_site_scope
+                        .get(f)
+                        .is_some_and(|s| s.declares_anywhere(&lookup_name))
+                };
                 macro_fallback = true;
-                if hits.iter().any(|(f, _)| f == file) {
+                if hits.iter().any(|(f, _)| f == file) && !file_declares_type(file) {
                     (file.to_string(), lookup_name.clone())
                 } else {
                     let same_crate_files: BTreeSet<&str> = hits
@@ -3091,10 +3100,11 @@ impl Resolver {
                         .map(|(f, _)| f.as_str())
                         .collect();
                     if same_crate_files.len() == 1 {
-                        (
-                            same_crate_files.into_iter().next().unwrap().to_string(),
-                            lookup_name.clone(),
-                        )
+                        let target_file = same_crate_files.into_iter().next().unwrap();
+                        if file_declares_type(target_file) {
+                            return None;
+                        }
+                        (target_file.to_string(), lookup_name.clone())
                     } else {
                         return None;
                     }

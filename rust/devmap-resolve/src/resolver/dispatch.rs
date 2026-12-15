@@ -916,25 +916,34 @@ impl Resolver {
                         return None;
                     }
                     let lookup_path = written_path.as_deref().unwrap_or(class_type);
-                    let home = match self
-                        .rust_resolve_type_path_origin(
-                            &ext.file_path,
-                            site_pos,
-                            site_scope_id,
-                            lookup_path,
-                        )
-                        .one()
-                    {
-                        Some(home) => home,
-                        None if !lookup_path.contains("::") => {
+                    let home = match self.rust_resolve_type_path_origin(
+                        &ext.file_path,
+                        site_pos,
+                        site_scope_id,
+                        lookup_path,
+                    ) {
+                        super::rust_site_scope::RustOriginOutcome::One(home) => home,
+                        super::rust_site_scope::RustOriginOutcome::Abstain(_) => return None,
+                        super::rust_site_scope::RustOriginOutcome::Unknown
+                            if !lookup_path.contains("::") =>
+                        {
                             // Macro-generated types (e.g. `glib::wrapper!`,
                             // `gen_wrappers!`, `unstable_struct!`) have no
                             // `struct_item` in `rust_site_scope`, yet their
                             // `impl` blocks are indexed in this file or crate.
+                            // Never bypass `rust_site_scope` when the type is
+                            // declared in AST (e.g. `pub(super)`, inline `mod`,
+                            // or out-of-scope `use`).
+                            let file_declares_type = |f: &str| {
+                                self.rust_site_scope
+                                    .get(f)
+                                    .is_some_and(|s| s.declares_anywhere(class_type))
+                            };
                             if (Self::receiver_is_self(receiver)
                                 || receiver == "Self"
                                 || receiver == class_type)
                                 && hits.iter().any(|(f, _)| f == &ext.file_path)
+                                && !file_declares_type(&ext.file_path)
                             {
                                 (ext.file_path.clone(), class_type.to_string())
                             } else {
@@ -947,16 +956,17 @@ impl Resolver {
                                     .map(|(f, _)| f.as_str())
                                     .collect();
                                 if same_crate_files.len() == 1 {
-                                    (
-                                        same_crate_files.into_iter().next().unwrap().to_string(),
-                                        class_type.to_string(),
-                                    )
+                                    let target_file = same_crate_files.into_iter().next().unwrap();
+                                    if file_declares_type(target_file) {
+                                        return None;
+                                    }
+                                    (target_file.to_string(), class_type.to_string())
                                 } else {
                                     return None;
                                 }
                             }
                         }
-                        None => return None,
+                        super::rust_site_scope::RustOriginOutcome::Unknown => return None,
                     };
                     return match self.rust_pick_method(
                         &home,

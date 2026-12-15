@@ -12,7 +12,7 @@ use super::*;
 /// 64 characters holds every receiver that is genuinely a path of names, which
 /// is what this field is for. Past it the value is cut and **marked** cut, so a
 /// truncated string can never be read as a whole expression.
-pub(super) const MAX_RECEIVER_CHARS: usize = 256;
+pub(super) const MAX_RECEIVER_CHARS: usize = 64;
 
 /// A receiver expression reduced to something a reader can group by.
 ///

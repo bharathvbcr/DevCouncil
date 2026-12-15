@@ -107,7 +107,7 @@ func devmapCrateSources(t *testing.T) []string {
 }
 
 var (
-	cfgTestMarker = regexp.MustCompile(`#\[cfg\(test\)\]`)
+	cfgTestMarker = regexp.MustCompile(`#\[cfg\((?:test|all\([^)]*\btest\b[^)]*\))\)\]`)
 	// After the marker: more attributes, an optional visibility, then a
 	// module with an inline body. "mod tests;" (no brace) is not matched.
 	cfgTestModHead = regexp.MustCompile(`^(?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{`)
@@ -279,6 +279,7 @@ func TestStripCfgTestModules(t *testing.T) {
 		{"unicode escape char literal", lexerCase("let p = '\\u{7b}'; let q = '\\x7b';"), []string{"AFTER_DIR"}, []string{"FAKE_HOME"}},
 		{"unterminated raw string keeps the module", "#[cfg(test)]\nmod tests { fn t() { r#\"oops; \"KEPT_HOME\"; } }\nfn z() { \"AFTER_DIR\"; }\n", []string{"AFTER_DIR", "KEPT_HOME"}, nil},
 		{"external test module has no body to remove", "#[cfg(test)]\nmod tests;\nfn z() { \"AFTER\"; }\n", []string{"AFTER"}, nil},
+		{"cfg(all(test, ...)) module is removed", "fn a() { \"REAL\"; }\n#[cfg(all(test, feature = \"parse\"))]\nmod tests {\n    fn t() { env!(\"CARGO_MANIFEST_DIR\"); }\n}\n", []string{"REAL"}, []string{"CARGO_MANIFEST_DIR"}},
 	}
 	for _, c := range cases {
 		got := string(stripCfgTestModules([]byte(c.in)))

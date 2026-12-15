@@ -372,6 +372,15 @@ impl Resolver {
         name: &str,
         binding: Option<&devmap_extract::model::LocalBinding>,
     ) -> Option<String> {
+        // `w.upgrade().unwrap().m()`: what the upgraded `Arc` derefs to, from
+        // the `Weak<T>` slot `w`'s declaration recorded. Checked before
+        // `rust_wrapper_chain_root` so `.upgrade.unwrap` is not intercepted as
+        // a plain `.unwrap` wrapper chain.
+        if let Some(chain) = Self::rust_weak_upgrade_chain(name) {
+            if self.family_of_file(file) == Some(LangFamily::Rust) {
+                return self.rust_weak_upgrade_target(file, scope, chain);
+            }
+        }
         // `rc.borrow_mut().m()`, `self.platform.borrow_mut().m()`,
         // `self.state.lock().unwrap().m()`, `self.inner.as_ref().unwrap().m()`:
         // the method the wrapper's guard/unwrap hands out is the wrapped
@@ -385,19 +394,11 @@ impl Resolver {
                 {
                     return Some(inner);
                 }
-                return self.receiver_type_for(
-                    file,
-                    scope,
-                    root,
-                    binding.filter(|b| b.name == root),
-                );
-            }
-        }
-        // `w.upgrade().unwrap().m()`: what the upgraded `Arc` derefs to, from
-        // the `Weak<T>` slot `w`'s declaration recorded.
-        if let Some(chain) = Self::rust_weak_upgrade_chain(name) {
-            if self.family_of_file(file) == Some(LangFamily::Rust) {
-                return self.rust_weak_upgrade_target(file, scope, chain);
+                if let Some(ty) =
+                    self.receiver_type_for(file, scope, root, binding.filter(|b| b.name == root))
+                {
+                    return Some(ty);
+                }
             }
         }
         // A Rust `self` / `Self` is the type the call is written inside, which

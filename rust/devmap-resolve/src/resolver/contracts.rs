@@ -207,7 +207,7 @@ fn resolve_path_literal(
     }
 
     // 3. Root/manifest-dir anchored path with leading `/` and/or `../`
-    //    (e.g. `concat!(env!("CARGO_MANIFEST_DIR"), "/../../protocols/schema-versions/v1.json")`).
+    //    (e.g. `concat!(env!(CARGO_MANIFEST_DIR), "/../../protocols/schema-versions/v1.json")`).
     let had_leading_slash = normalized.starts_with('/');
     let mut rest = normalized.trim_start_matches('/');
     let mut stripped_parent = false;
