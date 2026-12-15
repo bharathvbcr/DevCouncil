@@ -192,6 +192,10 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	if in.VerificationConfig.Err != "" {
 		gaps = append(gaps, verificationConfigGap(taskID, in.VerificationConfig.ConfigPath, in.VerificationConfig.Err))
 	}
+	if !in.VerificationConfig.Rigor.IsEnabled() {
+		meta.DegradedReasons = append(meta.DegradedReasons,
+			"configurable rigor checks suppressed by verification.rigor.enabled: false (hard-safety scans remain active)")
+	}
 
 	workPresent := in.WorkPresent || (!in.DiffEmpty && len(in.ChangedFiles) > 0)
 	if g := DetectNoWorkGap(taskID, planned, workPresent); g != nil {
@@ -318,10 +322,56 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	commandsPassed := len(commands) > 0 && len(commandGaps) == 0
 	criteriaGaps := dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr, commands, commandsPassed, in.Reviews)
 	gaps = append(gaps, criteriaGaps...)
-	if modeEnforces(in.GateMode) {
+	if in.VerificationConfig.Rigor.IsEnabled() &&
+		in.VerificationConfig.Rigor.ReviewerRequiredOnHard &&
+		strings.EqualFold(strings.TrimSpace(meta.Difficulty), "hard") {
+		alreadyBlockedReview := false
 		for _, g := range criteriaGaps {
-			if g.GapType == "coarse_acceptance_proof" {
-				meta.DegradedReasons = append(meta.DegradedReasons, "coarse_acceptance_proof: "+g.Description)
+			if g.GapType == "llm_review_unproven" && g.Blocking {
+				alreadyBlockedReview = true
+				break
+			}
+		}
+		if !alreadyBlockedReview {
+			reasons, record := judgeTaskReview(taskID, in.Reviews)
+			if len(reasons) > 0 {
+				gaps = append(gaps, Gap{
+					ID:       StableGapID(taskID, "HARDREVIEW"),
+					Severity: "high",
+					GapType:  "llm_review_unproven",
+					TaskID:   taskID,
+					Description: "Hard task requires an independent signed review " +
+						"(verification.rigor.reviewer_required_on_hard: true), but no valid signed review " +
+						"of the content under verification is recorded.",
+					Evidence: reasons,
+					RecommendedFix: "Have the harness run independent reviewers on this content and record " +
+						"a signed review; resolve any open blocker it finds.",
+					Blocking: true,
+				})
+			} else if record != nil {
+				if fg := reviewFindingsGap(taskID, record.AcceptanceCriterionID, nil, record); fg != nil {
+					alreadyReported := false
+					for _, g := range criteriaGaps {
+						if g.ID == fg.ID {
+							alreadyReported = true
+							break
+						}
+					}
+					if !alreadyReported {
+						gaps = append(gaps, *fg)
+					}
+				}
+			}
+		}
+	}
+	coarseActive := in.VerificationConfig.Rigor.IsEnabled() &&
+		rigorModeActive(in.VerificationConfig.Rigor.CoarseAcceptanceProof, meta.Difficulty, true)
+	if modeEnforces(in.GateMode) {
+		if coarseActive {
+			for _, g := range criteriaGaps {
+				if g.GapType == "coarse_acceptance_proof" {
+					meta.DegradedReasons = append(meta.DegradedReasons, "coarse_acceptance_proof: "+g.Description)
+				}
 			}
 		}
 		if len(commands) == 0 && len(claimed) == 0 && hasCodeChanges(in.ChangedFiles) {
@@ -1244,18 +1294,24 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 	if len(task.AcceptanceCriterionIDs) > 0 {
 		linked, linkedErr = client.Requirements(ctx, taskID)
 	}
-	// The subject and the reviews are read only for a task that claims an
-	// llm_review criterion: naming the working tree stages it into a scratch
-	// index, which a task with nothing to review should not pay for.
-	var reviews ReviewEvidence
-	if linkedErr == nil {
-		if ids := ReviewsNeeded(task.AcceptanceCriterionIDs, linked); len(ids) > 0 {
-			reviews = LoadReviewEvidence(ctx, root, client, taskID, ids)
-			reviews.Recheck = func() (string, error) { return WorkingTreeSubject(ctx, root) }
-		}
-	}
 	envPolicy := LoadEnvPolicy(root)
 	verifyCfg := LoadVerificationConfig(root)
+	// The subject and the reviews are read when the task claims an llm_review
+	// criterion OR when verification.rigor.reviewer_required_on_hard applies to
+	// this hard task: naming the working tree stages it into a scratch index,
+	// which a task with nothing to review should not pay for.
+	var reviewIDs []string
+	if linkedErr == nil {
+		reviewIDs = ReviewsNeeded(task.AcceptanceCriterionIDs, linked)
+	}
+	reviewerRequired := verifyCfg.Rigor.IsEnabled() &&
+		verifyCfg.Rigor.ReviewerRequiredOnHard &&
+		strings.EqualFold(strings.TrimSpace(task.Difficulty), "hard")
+	var reviews ReviewEvidence
+	if len(reviewIDs) > 0 || reviewerRequired {
+		reviews = LoadReviewEvidence(ctx, root, client, taskID, reviewIDs)
+		reviews.Recheck = func() (string, error) { return WorkingTreeSubject(ctx, root) }
+	}
 	runCmd := RunCommandWithEnvAndTimeout(ctx, root, envPolicy, verifyCfg.Execution.CommandTimeoutDuration())
 	if resolvedSandbox == SandboxSeatbeltRO || resolvedSandbox == SandboxBwrapRO {
 		runCmd = RunSandboxedCommandWithEnv(ctx, root, envPolicy)

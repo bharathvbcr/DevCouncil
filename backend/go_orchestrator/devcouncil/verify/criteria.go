@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -79,6 +80,10 @@ type ReviewEvidence struct {
 	Recheck func() (string, error)
 	// ByCriterion is each llm_review criterion's reviews, newest first.
 	ByCriterion map[string][]store.StoredReview
+	// TaskReviews holds all reviews recorded for the task (newest first) when
+	// loaded for task-level review gating (reviewer_required_on_hard) without
+	// per-criterion llm_review entries.
+	TaskReviews []store.StoredReview
 	ReadErr     error
 	// Root is where the rubric a review names is read from.
 	Root string
@@ -118,6 +123,15 @@ func LoadReviewEvidence(ctx context.Context, root string, client *store.Client, 
 	ev.Signers, ev.SignersErr = dc.LoadReviewSigners(root)
 	if client == nil {
 		ev.ReadErr = fmt.Errorf("store unavailable")
+		return ev
+	}
+	if len(criteria) == 0 {
+		reviews, err := client.Reviews(ctx, taskID, "")
+		if err != nil {
+			ev.ReadErr = err
+			return ev
+		}
+		ev.TaskReviews = reviews
 		return ev
 	}
 	for _, id := range criteria {
@@ -201,6 +215,103 @@ func judgeReview(taskID string, criterion dc.AcceptanceCriterion, ev ReviewEvide
 	if want := dc.CriterionDigest(criterion); r.CriterionSHA256 != want {
 		reasons = append(reasons, fmt.Sprintf("review %d answered a different version of %s (criterion "+
 			"sha256 %s, now %s): it was re-planned after the review", match.ID, acID, r.CriterionSHA256, want))
+	}
+	if r.Isolation.Probe != dc.IsolationPassed {
+		reasons = append(reasons, fmt.Sprintf("review %d: the isolation probe %s (%s), so the "+
+			"reviewers may have seen the author's context", match.ID, r.Isolation.Probe, r.Isolation.Detail))
+	}
+	if n := r.CompletedReviewers(); n < dc.MinIndependentReviewers {
+		reasons = append(reasons, fmt.Sprintf("review %d: %d of %d reviewers completed; at least %d "+
+			"independent reviewers must", match.ID, n, len(r.Reviewers), dc.MinIndependentReviewers))
+	}
+	if why := checkRubric(ev.Root, r.Rubric); why != "" {
+		reasons = append(reasons, fmt.Sprintf("review %d: %s", match.ID, why))
+	}
+	var blockers []string
+	for _, f := range r.Findings {
+		if f.Severity == dc.SeverityBlocker && f.Resolution == dc.ResolutionOpen {
+			blockers = append(blockers, f.ID+" ("+f.Summary+")")
+		}
+	}
+	if len(blockers) > 0 {
+		reasons = append(reasons, fmt.Sprintf("review %d left blocker findings open: %s",
+			match.ID, strings.Join(blockers, "; ")))
+	}
+	return reasons, &r
+}
+
+// judgeTaskReview decides whether any recorded review for taskID discharges
+// task-level review gating (verification.rigor.reviewer_required_on_hard) for
+// the content under verification. It checks ev.TaskReviews and all slices in
+// ev.ByCriterion, enforcing the same signature, isolation, independent-reviewer,
+// rubric, and open-blocker invariants as judgeReview.
+func judgeTaskReview(taskID string, ev ReviewEvidence) (reasons []string, record *dc.ReviewRecord) {
+	if ev.ReadErr != nil {
+		return []string{"the reviews could not be read: " + ev.ReadErr.Error()}, nil
+	}
+	if ev.SubjectErr != nil {
+		return []string{"the content under verification could not be named, so no review can be " +
+			"matched to it: " + ev.SubjectErr.Error()}, nil
+	}
+	if ev.Subject == "" {
+		return []string{"the content under verification was not named, so no review can be matched to it"}, nil
+	}
+	var candidates []store.StoredReview
+	seenID := make(map[int64]struct{})
+	appendUnique := func(list []store.StoredReview) {
+		for _, sr := range list {
+			if sr.ID != 0 {
+				if _, dup := seenID[sr.ID]; dup {
+					continue
+				}
+				seenID[sr.ID] = struct{}{}
+			}
+			candidates = append(candidates, sr)
+		}
+	}
+	appendUnique(ev.TaskReviews)
+	if len(ev.ByCriterion) > 0 {
+		keys := make([]string, 0, len(ev.ByCriterion))
+		for k := range ev.ByCriterion {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			appendUnique(ev.ByCriterion[k])
+		}
+	}
+	var match *store.StoredReview
+	for i := range candidates {
+		if candidates[i].SubjectHash == ev.Subject {
+			match = &candidates[i]
+			break
+		}
+	}
+	if match == nil {
+		why := "no review of this content (" + ev.Subject + ") is recorded"
+		if len(candidates) > 0 {
+			why += fmt.Sprintf("; the newest, review %d recorded %s, reviewed %s",
+				candidates[0].ID, candidates[0].RecordedAt, candidates[0].SubjectHash)
+		}
+		return []string{why}, nil
+	}
+	if match.Err != nil {
+		return []string{fmt.Sprintf("review %d of this content cannot be read: %v", match.ID, match.Err)}, nil
+	}
+	r := match.Record
+	if err := r.Validate(); err != nil {
+		return []string{fmt.Sprintf("review %d is not a valid record: %v", match.ID, err)}, nil
+	}
+	if r.SubjectHash != match.SubjectHash || r.TaskID != taskID {
+		return []string{fmt.Sprintf("review %d names %s/%s but is filed under %s/%s",
+			match.ID, r.TaskID, r.SubjectHash, taskID, match.SubjectHash)}, nil
+	}
+	if ev.SignersErr != nil {
+		return []string{fmt.Sprintf("the trusted review signers could not be read, so review %d cannot be "+
+			"trusted: %v", match.ID, ev.SignersErr)}, nil
+	}
+	if err := r.VerifySignature(ev.Signers); err != nil {
+		return []string{fmt.Sprintf("review %d is not a trusted review: %v", match.ID, err)}, nil
 	}
 	if r.Isolation.Probe != dc.IsolationPassed {
 		reasons = append(reasons, fmt.Sprintf("review %d: the isolation probe %s (%s), so the "+

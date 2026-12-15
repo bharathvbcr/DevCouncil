@@ -41,18 +41,34 @@ type RigorConfig struct {
 	StubDetection               string
 	EnforceCoverageOnHard       bool
 	ReviewerRequiredOnHard      bool
-	AcceptanceSamplesOnHard     int
-	ExtraRepairAttemptsOnHard   int
 	MinAddedLinesPerPlannedFile int
 }
 
-// IsEnabled reports whether rigor checks are enabled.
+// IsEnabled reports whether configurable rigor checks are enabled.
 // Defaults to true when Enabled was not explicitly configured.
 func (c RigorConfig) IsEnabled() bool {
 	if !c.EnabledSet {
 		return true
 	}
 	return c.Enabled
+}
+
+// rigorModeActive reports whether a rigor mode ("off", "never", "hard",
+// "always") applies to the given task difficulty. An empty mode falls back to
+// defaultWhenEmpty so zero-valued structs preserve caller compatibility.
+func rigorModeActive(mode, difficulty string, defaultWhenEmpty bool) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "":
+		return defaultWhenEmpty
+	case "always":
+		return true
+	case "hard":
+		return strings.EqualFold(strings.TrimSpace(difficulty), "hard")
+	case "off", "never":
+		return false
+	default:
+		return false
+	}
 }
 
 // ExecutionConfig controls execution settings under `execution.*` in
@@ -95,11 +111,9 @@ func DefaultVerificationConfig() VerificationConfig {
 			EnabledSet:                  true,
 			CoarseAcceptanceProof:       "off",
 			EffortHeuristics:            "off",
-			StubDetection:               "hard",
+			StubDetection:               "always",
 			EnforceCoverageOnHard:       false,
 			ReviewerRequiredOnHard:      false,
-			AcceptanceSamplesOnHard:     2,
-			ExtraRepairAttemptsOnHard:   1,
 			MinAddedLinesPerPlannedFile: 5,
 		},
 		Execution: ExecutionConfig{
@@ -118,9 +132,12 @@ var allowedVerificationKeys = map[string]struct{}{
 	"verification.rigor.stub_detection":                   {},
 	"verification.rigor.enforce_coverage_on_hard":         {},
 	"verification.rigor.reviewer_required_on_hard":        {},
-	"verification.rigor.acceptance_samples_on_hard":       {},
-	"verification.rigor.extra_repair_attempts_on_hard":    {},
 	"verification.rigor.min_added_lines_per_planned_file": {},
+}
+
+var retiredVerificationKeys = map[string]string{
+	"verification.rigor.acceptance_samples_on_hard":    "retired; devcouncil/verify is a single-shot verifier and does not run multi-sample acceptance re-execution, remove this key from .devcouncil/config.yaml",
+	"verification.rigor.extra_repair_attempts_on_hard": "retired; devcouncil/verify is a single-shot verifier and does not own a repair loop, remove this key from .devcouncil/config.yaml",
 }
 
 var allowedExecutionKeys = map[string]struct{}{
@@ -187,7 +204,9 @@ func LoadVerificationConfig(root string) VerificationConfig {
 				recordErr(k, fmt.Sprintf("%s must be a mapping, not a scalar or empty section", formatKey(k, line)))
 			}
 		case strings.HasPrefix(k, "verification."):
-			if _, ok := allowedVerificationKeys[k]; !ok {
+			if why, retired := retiredVerificationKeys[k]; retired {
+				recordErr(k, fmt.Sprintf("retired verification config key %s: %s", formatKey(k, line), why))
+			} else if _, ok := allowedVerificationKeys[k]; !ok {
 				recordErr(k, fmt.Sprintf("unknown verification config key %s", formatKey(k, line)))
 			} else if isList {
 				recordErr(k, fmt.Sprintf("%s must be a scalar, not a block list", formatKey(k, line)))
@@ -327,6 +346,14 @@ func LoadVerificationConfig(root string) VerificationConfig {
 		cfg.Err = err.Error()
 		return cfg
 	} else if ok {
+		if v == "off" || v == "never" {
+			line := layer.Lines["verification.rigor.stub_detection"]
+			cfg.Err = fmt.Sprintf(
+				"%s:%d: verification.rigor.stub_detection cannot be set to %q because stub_detection is a hard-safety gate that runs unconditionally; set it to \"always\" or remove the key",
+				path, line, v,
+			)
+			return cfg
+		}
 		cfg.Rigor.StubDetection = v
 	}
 	if v, ok, err := parseBoolKey("verification.rigor.enforce_coverage_on_hard"); err != nil {
@@ -340,18 +367,6 @@ func LoadVerificationConfig(root string) VerificationConfig {
 		return cfg
 	} else if ok {
 		cfg.Rigor.ReviewerRequiredOnHard = v
-	}
-	if v, ok, err := parseIntKey("verification.rigor.acceptance_samples_on_hard", 0); err != nil {
-		cfg.Err = err.Error()
-		return cfg
-	} else if ok {
-		cfg.Rigor.AcceptanceSamplesOnHard = v
-	}
-	if v, ok, err := parseIntKey("verification.rigor.extra_repair_attempts_on_hard", 0); err != nil {
-		cfg.Err = err.Error()
-		return cfg
-	} else if ok {
-		cfg.Rigor.ExtraRepairAttemptsOnHard = v
 	}
 	if v, ok, err := parseIntKey("verification.rigor.min_added_lines_per_planned_file", 0); err != nil {
 		cfg.Err = err.Error()
