@@ -2041,12 +2041,92 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "kind": {
+            "description": "One symbol kind, ignoring case. Same as a single entry of kinds.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "kinds": {
+            "description": "Restrict the name query to these symbol kinds (`function`, `struct`, `method`). Matched ignoring case and echoed in canonical spelling. One unknown entry refuses the call and lists the known kinds. Combined with paths and languages, a symbol must pass all three. total counts only matches that pass.",
+            "items": {
+              "enum": [
+                "file",
+                "module",
+                "class",
+                "struct",
+                "enum",
+                "interface",
+                "trait",
+                "function",
+                "method",
+                "field",
+                "variable",
+                "route",
+                "endpoint",
+                "eventsubscriber",
+                "markupanchor",
+                "stylerule",
+                "macro",
+                "dependency",
+                "subsystem",
+                "community"
+              ],
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
+          "language": {
+            "description": "One language, as the index labels it. Same as a single entry of languages.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "languages": {
+            "description": "Restrict the workspace dead-code query to files in these languages, as the index labels them (`go`, `python`, `typescript`, `tsx` — `.tsx` is its own label). Combined with `paths`, a file must satisfy both. A language no indexed file has is refused, and the refusal lists the ones there are.",
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 16,
+            "minItems": 1,
+            "type": "array"
+          },
           "limit": {
             "default": 100,
-            "description": "Exported symbols to return across `unused_exports` and `active_exports`; `total` still counts all examined exports.",
+            "description": "Symbols to return across `unused_exports` and `active_exports` (and cap for `internal_dead_symbols`); `total` still counts all examined exports.",
             "maximum": 1000,
             "minimum": 1,
             "type": "integer"
+          },
+          "min_confidence": {
+            "default": 0.0,
+            "description": "Minimum edge confidence, in [0,1]. Non-finite values are refused rather than coerced.",
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "path": {
+            "description": "One path prefix (repo-relative or `<repo>::<path>`). Same as a single entry of paths.",
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          },
+          "paths": {
+            "description": "Restrict the workspace dead-code query to files under these repository-relative path prefixes (`frontend/`, `src/app.tsx`); an absolute path inside the repository is accepted. A prefix matches at a path segment, so `frontend` does not admit `frontend2/`. Applied before ranking, so term weights and the call graph are the scope's own. A prefix that matches no indexed file is refused, never answered empty. The answer's `scope` reports the scoped and whole corpus sizes.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
           },
           "repo_path": {
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
@@ -2055,7 +2135,7 @@
             "type": "string"
           },
           "source_repo": {
-            "description": "Optional registered repository to restrict candidate exported symbols to; every declared repository is still scanned as a consumer.",
+            "description": "Optional registered repository to restrict candidate symbols and files to; every declared repository is still scanned as a consumer.",
             "maxLength": 4096,
             "type": "string"
           }
