@@ -1464,6 +1464,15 @@ pub(super) fn extract_treesitter_before_deadline(
                 } else {
                     Vec::new()
                 };
+                let (cpp_template_fn_facts, cpp_call_type_args) =
+                    if matches!(effective_lang, "cpp" | "cuda") {
+                        (
+                            collect_cpp_template_fn_facts(&symbols, root, source),
+                            collect_cpp_call_type_args(root, source),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
                 // Bound rather than returned: the embedded-script merge below
                 // still has to run, and it mutates this value in place.
                 let mut extraction = Extraction {
@@ -1497,6 +1506,8 @@ pub(super) fn extract_treesitter_before_deadline(
                     } else {
                         Vec::new()
                     },
+                    cpp_template_fn_facts,
+                    cpp_call_type_args,
                     swift_type_aliases: if lang == "swift" {
                         crate::swiftscope::declared_aliases(root, source)
                     } else {

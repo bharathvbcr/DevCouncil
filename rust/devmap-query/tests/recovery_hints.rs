@@ -340,3 +340,86 @@ fn non_miss_responses_omit_recovery_field_on_the_wire() {
         "recovery must be omitted when None: {val}"
     );
 }
+
+#[test]
+fn qualified_moved_file_miss_ranks_closest_file_first_across_graph_queries() {
+    let store = build_store(&[
+        (
+            "src-tauri/src/ipc_error.rs",
+            "pub struct CommandError;\n\n\
+             pub fn format_ipc_error(err: CommandError) -> CommandError {\n    err\n}\n",
+        ),
+        (
+            "src-tauri/src/runner/error.rs",
+            "pub struct CommandError;\n\n\
+             pub fn wrap_runner_error(err: CommandError) -> CommandError {\n    err\n}\n",
+        ),
+        (
+            "crates/other/src/errors.rs",
+            "pub struct CommandError;\n\n\
+             pub fn wrap_other_error(err: CommandError) -> CommandError {\n    err\n}\n",
+        ),
+        (
+            "src-tauri/src/commands.rs",
+            "use crate::ipc_error::{CommandError, format_ipc_error};\n\n\
+             pub fn run_command(err: CommandError) -> CommandError {\n    format_ipc_error(err)\n}\n",
+        ),
+    ]);
+    let engine = StoreQueryEngine::new(&store);
+    let stale_query = "src-tauri/src/error.rs::CommandError";
+
+    for (label, resp) in [
+        ("deps", engine.dependencies(req(stale_query, 1)).unwrap()),
+        ("impact", engine.impact(req(stale_query, 3)).unwrap()),
+        ("trace", engine.trace(req(stale_query, 3)).unwrap()),
+    ] {
+        let ResolutionAvailability::Unavailable { reason } = &resp.resolution else {
+            panic!("{label}: expected Unavailable, got {:?}", resp.resolution);
+        };
+        let recovery = resp
+            .recovery
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: expected recovery hint"));
+        assert_eq!(recovery.kind, RecoveryKind::SymbolNotFound, "{label}");
+        assert_eq!(
+            recovery.suggestions.first().map(String::as_str),
+            Some("src-tauri/src/ipc_error.rs::CommandError"),
+            "{label}: expected moved file path ranked first, got {:?}",
+            recovery.suggestions
+        );
+        assert!(
+            reason.contains("src-tauri/src/ipc_error.rs::CommandError"),
+            "{label}: inline reason should include top candidate: {reason}"
+        );
+    }
+
+    // trace_between with a qualified moved-file miss also ranks it first.
+    let trace_miss = engine
+        .trace_between(Request {
+            query: (stale_query.into(), "run_command".into()),
+            token_budget: 4_000,
+            min_confidence: 0.0,
+            max_depth: 5,
+        })
+        .unwrap();
+    let recovery = trace_miss.recovery.as_ref().expect("recovery hint");
+    assert_eq!(recovery.kind, RecoveryKind::EndpointNotFound);
+    assert_eq!(
+        recovery.suggestions.first().map(String::as_str),
+        Some("src-tauri/src/ipc_error.rs::CommandError"),
+        "trace_between: expected moved file path ranked first, got {:?}",
+        recovery.suggestions
+    );
+}
+
+#[test]
+fn symbol_miss_recovery_respects_cancellation() {
+    let store = corpus_store();
+    let cancel = devmap_query::cancel::Cancel::new();
+    cancel.cancel();
+    let engine = StoreQueryEngine::new(&store).with_cancel(cancel);
+
+    assert!(engine.dependencies(req("handle_requst", 1)).is_err());
+    assert!(engine.impact(req("handle_requst", 3)).is_err());
+    assert!(engine.trace(req("handle_requst", 3)).is_err());
+}

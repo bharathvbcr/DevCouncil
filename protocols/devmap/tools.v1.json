@@ -216,20 +216,6 @@
       "key_params": ["symbol", "source_repo", "limit"]
     },
     {
-      "name": "devmap_architecture",
-      "ipc_cmd": "architecture",
-      "cli": "devmap architecture",
-      "profiles": ["all", "core", "waylode"],
-      "key_params": ["subsystem", "layer", "depth", "budget"]
-    },
-    {
-      "name": "devmap_semantic_conflicts",
-      "ipc_cmd": "semantic_conflicts",
-      "cli": "devmap mcp --tools all",
-      "profiles": ["all"],
-      "key_params": ["target_a", "target_b", "base_ref", "limit"]
-    },
-    {
       "name": "devmap_workspace_clones",
       "ipc_cmd": "workspace_clones",
       "cli": "devmap federate clones",
@@ -242,6 +228,20 @@
       "cli": "devmap federate dead",
       "profiles": ["all"],
       "key_params": ["source_repo", "limit"]
+    },
+    {
+      "name": "devmap_architecture",
+      "ipc_cmd": "architecture",
+      "cli": "devmap architecture",
+      "profiles": ["all", "core", "waylode"],
+      "key_params": ["subsystem", "layer", "depth", "budget"]
+    },
+    {
+      "name": "devmap_semantic_conflicts",
+      "ipc_cmd": "semantic_conflicts",
+      "cli": "devmap mcp --tools all",
+      "profiles": ["all"],
+      "key_params": ["target_a", "target_b", "base_ref", "limit"]
     },
     {
       "name": "devmap_repo_map",

@@ -1704,11 +1704,14 @@ pub fn hooks_block(executable: &Path, subcommands: &[String]) -> anyhow::Result<
     hooks_block_without(executable, subcommands, &[])
 }
 
-/// Events in [`DEVMAP_HOOKS`] that Codex does not document; the documented
-/// list and its source page are `CODEX_DOCUMENTED_EVENTS` below. Codex has no
-/// failure event; it runs `PostToolUse` for Bash after a non-zero exit too
-/// (same page), so a failed shell write is still refreshed.
-const CODEX_UNSUPPORTED_EVENTS: &[&str] = &["PostToolUseFailure"];
+/// Events in [`DEVMAP_HOOKS`] omitted from Codex's `hooks.json`:
+/// - `PostToolUseFailure`: Codex does not document a failure event (the
+///   documented list is `CODEX_DOCUMENTED_EVENTS` below); it runs `PostToolUse`
+///   for Bash after a non-zero exit too, so failed shell writes still refresh.
+/// - `UserPromptSubmit`: Codex does not export a runtime-verified host session
+///   environment variable to MCP servers, so `attribution_seen` would remain
+///   false and the nudge hook would stay permanently silent.
+const CODEX_UNSUPPORTED_EVENTS: &[&str] = &["PostToolUseFailure", "UserPromptSubmit"];
 
 /// The hook events Codex documents (https://learn.chatgpt.com/docs/hooks, read
 /// 2026-11-22). A test holds every rendered Codex `hooks.json` to this list, so
@@ -2594,9 +2597,16 @@ pub struct ClaudeProfile {
 /// sibling `~/.claude-*` directory holding `.claude.json`, `settings.json`, or
 /// `plugins/`.
 pub fn claude_profiles(home: &Path) -> Vec<ClaudeProfile> {
+    claude_profiles_from(home, std::env::var_os("CLAUDE_CONFIG_DIR"))
+}
+
+/// [`claude_profiles`] with `CLAUDE_CONFIG_DIR` passed in rather than read
+/// from the process environment, so a caller (a test above all) that names
+/// `home` reaches only profiles under it.
+fn claude_profiles_from(home: &Path, config_env: Option<std::ffi::OsString>) -> Vec<ClaudeProfile> {
     let canonical_key = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let active_dir = claude_config_dir(home);
-    let active_global = claude_global_config(home);
+    let active_dir = config_dir_from(home, config_env.clone());
+    let active_global = global_config_from(home, config_env);
     let mut seen = vec![canonical_key(&active_dir)];
     let mut profiles = vec![ClaudeProfile {
         host_label: "claude-code".to_string(),
@@ -2757,33 +2767,12 @@ pub fn claude_plugin_install_in(config_dir: &Path) -> ClaudePluginInstall {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => record_error = Some(format!("{}: {error}", record.display())),
     }
-    let (in_place, load_error) = match in_place_plugin_dir(&plugins) {
-        Ok(dir) => (dir, None),
-        Err(error) => (None, Some(error)),
-    };
-    let loaded = match in_place {
-        Some(dir) => {
-            // An in-place plugin may have no record at all; its enabled flag
-            // is still keyed `<plugin>@<marketplace>`.
-            let key = format!("{PLUGIN_NAME}@{MARKETPLACE_NAME}");
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
-            vec![LoadedPlugin {
-                version: manifest_version(&dir),
-                dir,
-                origin: LoadOrigin::InPlace,
-            }]
-        }
-        None => recorded
-            .iter()
-            .map(|dir| LoadedPlugin {
-                dir: dir.clone(),
-                version: dir.file_name().and_then(|n| n.to_str()).map(str::to_string),
-                origin: LoadOrigin::InstallRecord,
-            })
-            .collect(),
-    };
+    // An in-place plugin may have no install record at all; its enabled flag
+    // is still keyed `<plugin>@<marketplace>`.
+    let default_key = format!("{PLUGIN_NAME}@{MARKETPLACE_NAME}");
+    if !keys.contains(&default_key) {
+        keys.push(default_key);
+    }
     let enabled = std::fs::read_to_string(config_dir.join("settings.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -2795,6 +2784,31 @@ pub fn claude_plugin_install_in(config_dir: &Path) -> ClaudePluginInstall {
                 .collect();
             (!flags.is_empty()).then(|| flags.contains(&true))
         });
+    let should_probe_in_place =
+        enabled == Some(true) || (!recorded.is_empty() && enabled != Some(false));
+    let (in_place, load_error) = if should_probe_in_place {
+        match in_place_plugin_dir(&plugins) {
+            Ok(dir) => (dir, None),
+            Err(error) => (None, Some(error)),
+        }
+    } else {
+        (None, None)
+    };
+    let loaded = match in_place {
+        Some(dir) => vec![LoadedPlugin {
+            version: manifest_version(&dir),
+            dir,
+            origin: LoadOrigin::InPlace,
+        }],
+        None => recorded
+            .iter()
+            .map(|dir| LoadedPlugin {
+                dir: dir.clone(),
+                version: dir.file_name().and_then(|n| n.to_str()).map(str::to_string),
+                origin: LoadOrigin::InstallRecord,
+            })
+            .collect(),
+    };
     let mut leftovers: Vec<PathBuf> = std::fs::read_dir(&cache)
         .map(|entries| {
             entries
@@ -2884,6 +2898,169 @@ pub fn claude_enabled_other_plugin_mcps_in(config_dir: &Path) -> Vec<(String, Pa
     out
 }
 
+/// Structured report returned by [`refresh_claude_plugins`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PluginRefreshReport {
+    /// Local marketplace directories rewritten (or that would be rewritten in
+    /// dry-run mode).
+    pub refreshed: Vec<PathBuf>,
+    /// Structured guidance notes (for example, cached `LoadOrigin::InstallRecord`
+    /// installs that require `claude plugin update`).
+    pub notes: Vec<String>,
+    /// Errors encountered while rewriting an in-place marketplace bundle.
+    pub errors: Vec<String>,
+    pub check_ok: bool,
+}
+
+/// Inspect every Claude Code profile under `home` through
+/// [`claude_plugin_install_in`], rewrite in-place local-directory marketplace
+/// bundles, and emit structured refresh notes for stale cached
+/// [`LoadOrigin::InstallRecord`] installs without mutating
+/// `installed_plugins.json`.
+pub fn refresh_claude_plugins(
+    home: &Path,
+    executable: &Path,
+    db: &Path,
+    version: Option<&str>,
+    subcommands: &[String],
+    dry_run: bool,
+) -> PluginRefreshReport {
+    refresh_claude_plugins_for(
+        claude_profiles(home),
+        executable,
+        db,
+        version,
+        subcommands,
+        dry_run,
+    )
+}
+
+/// [`refresh_claude_plugins`] over an explicit profile list.
+fn refresh_claude_plugins_for(
+    profiles: Vec<ClaudeProfile>,
+    executable: &Path,
+    db: &Path,
+    version: Option<&str>,
+    subcommands: &[String],
+    dry_run: bool,
+) -> PluginRefreshReport {
+    let mut refreshed = Vec::new();
+    let mut notes = Vec::new();
+    let mut errors = Vec::new();
+    let mut seen_marketplaces = std::collections::BTreeSet::new();
+    let mut seen_cached = std::collections::BTreeSet::new();
+    let binary_version = version.unwrap_or(env!("CARGO_PKG_VERSION"));
+
+    for profile in profiles {
+        let prefix = if profile.is_active {
+            String::new()
+        } else {
+            format!("[{}] ", profile.host_label)
+        };
+        let install = claude_plugin_install_in(&profile.config_dir);
+        if let Some(error) = &install.record_error {
+            notes.push(format!(
+                "{prefix}cannot inspect cached Dev Map plugin installs ({error})"
+            ));
+        }
+        if let Some(error) = &install.load_error {
+            notes.push(format!(
+                "{prefix}cannot resolve in-place Dev Map marketplace ({error})"
+            ));
+        }
+        if install.enabled == Some(false) {
+            continue;
+        }
+        let plugins_dir = profile.config_dir.join("plugins");
+        let in_place_marketplace = in_place_marketplace_and_plugin_dir(&plugins_dir)
+            .ok()
+            .flatten()
+            .map(|(root, _)| root);
+
+        for plugin in &install.loaded {
+            match plugin.origin {
+                LoadOrigin::InPlace => {
+                    let Some(marketplace_root) = in_place_marketplace.as_ref() else {
+                        continue;
+                    };
+                    let key = marketplace_root
+                        .canonicalize()
+                        .unwrap_or_else(|_| marketplace_root.clone());
+                    if !seen_marketplaces.insert(key) {
+                        continue;
+                    }
+                    if dry_run {
+                        refreshed.push(marketplace_root.clone());
+                        continue;
+                    }
+                    match write_plugin_bundle(
+                        marketplace_root,
+                        executable,
+                        db,
+                        version,
+                        subcommands,
+                    ) {
+                        Ok(_) => refreshed.push(marketplace_root.clone()),
+                        Err(err) => {
+                            errors.push(format!("{prefix}{}: {err}", marketplace_root.display()))
+                        }
+                    }
+                }
+                LoadOrigin::InstallRecord => {
+                    let dir = &plugin.dir;
+                    let key = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                    if !seen_cached.insert(key) {
+                        continue;
+                    }
+                    let stale_reason = if !dir.is_dir() {
+                        Some("cached plugin directory does not exist".to_string())
+                    } else if !dir.join("hooks").join("hooks.json").is_file()
+                        || !dir.join(".mcp.json").is_file()
+                    {
+                        Some(
+                            "cached plugin directory is missing hooks/hooks.json or .mcp.json"
+                                .to_string(),
+                        )
+                    } else {
+                        match plugin.version.as_deref() {
+                            Some(ver) if ver == binary_version => {
+                                let drifted = crate::installation::plugin_content_digest_drift(dir);
+                                if drifted.is_empty() {
+                                    None
+                                } else {
+                                    Some(format!(
+                                        "cached plugin content differs from binary {binary_version} ({} drifted file(s))",
+                                        drifted.len()
+                                    ))
+                                }
+                            }
+                            Some(ver) => Some(format!(
+                                "cached plugin version {ver} differs from binary {binary_version}"
+                            )),
+                            None => Some("cached plugin version could not be read".to_string()),
+                        }
+                    };
+                    if let Some(reason) = stale_reason {
+                        notes.push(format!(
+                            "{prefix}cached Claude plugin at {} is managed by Claude Code ({reason}); \
+                             run `claude plugin update {PLUGIN_NAME}@{MARKETPLACE_NAME}` to refresh the cached copy",
+                            dir.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let check_ok = errors.is_empty();
+    PluginRefreshReport {
+        refreshed,
+        notes,
+        errors,
+        check_ok,
+    }
+}
+
 /// The in-place plugin directory, when the Dev Map marketplace is a local
 /// directory whose entry for the plugin is a relative path.
 ///
@@ -2891,7 +3068,13 @@ pub fn claude_enabled_other_plugin_mcps_in(config_dir: &Path) -> Vec<(String, Pa
 /// remote source whose plugins are copied into the cache, or its entry is not
 /// a relative path. `Err` means the question could not be answered.
 fn in_place_plugin_dir(plugins: &Path) -> Result<Option<PathBuf>, String> {
-    in_place_named_plugin_dir(plugins, MARKETPLACE_NAME, PLUGIN_NAME)
+    in_place_marketplace_and_plugin_dir(plugins).map(|opt| opt.map(|(_, plugin_dir)| plugin_dir))
+}
+
+fn in_place_marketplace_and_plugin_dir(
+    plugins: &Path,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    in_place_named_marketplace_and_plugin_dir(plugins, MARKETPLACE_NAME, PLUGIN_NAME)
 }
 
 fn in_place_named_plugin_dir(
@@ -2899,6 +3082,15 @@ fn in_place_named_plugin_dir(
     marketplace_name: &str,
     plugin_name: &str,
 ) -> Result<Option<PathBuf>, String> {
+    in_place_named_marketplace_and_plugin_dir(plugins, marketplace_name, plugin_name)
+        .map(|opt| opt.map(|(_, plugin_dir)| plugin_dir))
+}
+
+fn in_place_named_marketplace_and_plugin_dir(
+    plugins: &Path,
+    marketplace_name: &str,
+    plugin_name: &str,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
     let known = plugins.join("known_marketplaces.json");
     let text = match std::fs::read_to_string(&known) {
         Ok(text) => text,
@@ -2957,7 +3149,8 @@ fn in_place_named_plugin_dir(
         .components()
         .filter(|part| !matches!(part, std::path::Component::CurDir))
         .collect();
-    Ok(Some(root.join(relative)))
+    let plugin_dir = root.join(relative);
+    Ok(Some((root, plugin_dir)))
 }
 
 /// `version` from a plugin directory's `.claude-plugin/plugin.json`.
@@ -2965,6 +3158,203 @@ fn manifest_version(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join(".claude-plugin").join("plugin.json")).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
     value.get("version")?.as_str().map(str::to_string)
+}
+
+/// Shared scope-traversal and project-key-matching helpers for Claude Code's
+/// global config documents (`~/.claude.json` and sibling profile
+/// `~/.claude-*/.claude.json`).
+///
+/// Claude Code stores user-scope MCP servers under top-level `mcpServers` and
+/// local-scope per-repository MCP servers under
+/// `projects.<repo>.mcpServers`. Every diagnostic reader in `installation.rs`
+/// and every mutator in `integrate.rs` goes through this module so project-key
+/// normalization, symlink matching, and scope labeling never drift apart.
+pub mod config_scope {
+    use std::path::{Path, PathBuf};
+
+    use serde_json::{Map, Value};
+
+    /// Which scope inside a Claude Code `.claude.json` document an MCP map or
+    /// server entry came from.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum McpScope {
+        /// Top-level `mcpServers`.
+        User,
+        /// Per-repository local scope `projects.<project_key>.mcpServers`.
+        Project(String),
+    }
+
+    impl McpScope {
+        /// Format `base_label` with `[project: <key>]` for local-scope entries,
+        /// or unchanged for top-level user-scope entries.
+        pub fn label_for(&self, base_label: &str) -> String {
+            match self {
+                McpScope::User => base_label.to_string(),
+                McpScope::Project(key) => format!("{base_label} [project: {key}]"),
+            }
+        }
+
+        /// The `projects.<key>` key for local-scope entries, or `None` for
+        /// top-level user scope.
+        pub fn project_key(&self) -> Option<&str> {
+            match self {
+                McpScope::User => None,
+                McpScope::Project(key) => Some(key.as_str()),
+            }
+        }
+    }
+
+    /// Which `projects.<repo>.mcpServers` entries to include alongside
+    /// top-level `mcpServers`.
+    #[derive(Debug, Clone, Copy)]
+    pub enum ProjectFilter<'a> {
+        /// Inspect only top-level `mcpServers`.
+        None,
+        /// Inspect top-level `mcpServers` plus `projects.<key>.mcpServers`
+        /// entries matching `root` (raw or canonicalized, ignoring trailing
+        /// path separators).
+        Matching(&'a Path),
+        /// Inspect top-level `mcpServers` plus every
+        /// `projects.<key>.mcpServers` entry in deterministic key order.
+        All,
+    }
+
+    /// One `mcpServers` object map paired with its [`McpScope`].
+    #[derive(Debug, Clone)]
+    pub struct ScopedMcpServers<'a> {
+        pub scope: McpScope,
+        pub servers: &'a Map<String, Value>,
+    }
+
+    /// One named server entry paired with its [`McpScope`].
+    #[derive(Debug, Clone)]
+    pub struct ScopedServerEntry<'a> {
+        pub scope: McpScope,
+        pub entry: &'a Value,
+    }
+
+    /// Normalize a path's lexical representation by collecting its components,
+    /// which strips trailing path separators and redundant `.` segments while
+    /// preserving root and drive prefixes.
+    fn normalize_lexical(path: &Path) -> PathBuf {
+        path.components().collect()
+    }
+
+    /// Whether a `projects.<project_key>` key in `~/.claude.json` refers to the
+    /// repository at `root`, matching both raw and canonicalized paths and
+    /// ignoring trailing path separators.
+    pub fn project_key_matches(project_key: &str, root: &Path) -> bool {
+        if project_key.is_empty() {
+            return false;
+        }
+        let key_path = Path::new(project_key);
+        let norm_key = normalize_lexical(key_path);
+        let norm_root = normalize_lexical(root);
+        if norm_key == norm_root {
+            return true;
+        }
+        let canon_root = root.canonicalize().ok().map(|p| normalize_lexical(&p));
+        if canon_root.as_deref() == Some(norm_key.as_path()) {
+            return true;
+        }
+        let canon_key = key_path.canonicalize().ok().map(|p| normalize_lexical(&p));
+        if let Some(canon_key) = canon_key {
+            if canon_key == norm_root || canon_root.as_deref() == Some(canon_key.as_path()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Deterministically sorted keys under `document["projects"]` that match
+    /// `root` according to [`project_key_matches`].
+    pub fn matching_project_keys(document: &Value, root: &Path) -> Vec<String> {
+        let Some(projects) = document.get("projects").and_then(Value::as_object) else {
+            return Vec::new();
+        };
+        let mut keys: Vec<String> = projects
+            .keys()
+            .filter(|key| project_key_matches(key, root))
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Return every `mcpServers` map in `document` selected by `filter`:
+    /// top-level `mcpServers` (if present and an object) followed by matching
+    /// `projects.<key>.mcpServers` maps sorted by `key`.
+    pub fn mcp_server_maps<'a>(
+        document: &'a Value,
+        filter: ProjectFilter<'_>,
+    ) -> Vec<ScopedMcpServers<'a>> {
+        let mut out = Vec::new();
+        if let Some(servers) = document.get("mcpServers").and_then(Value::as_object) {
+            out.push(ScopedMcpServers {
+                scope: McpScope::User,
+                servers,
+            });
+        }
+        let Some(projects) = document.get("projects").and_then(Value::as_object) else {
+            return out;
+        };
+        let mut keys: Vec<&String> = match filter {
+            ProjectFilter::None => return out,
+            ProjectFilter::Matching(root) => projects
+                .keys()
+                .filter(|key| project_key_matches(key, root))
+                .collect(),
+            ProjectFilter::All => projects.keys().collect(),
+        };
+        keys.sort();
+        for key in keys {
+            if let Some(servers) = projects
+                .get(key)
+                .and_then(|project| project.get("mcpServers"))
+                .and_then(Value::as_object)
+            {
+                out.push(ScopedMcpServers {
+                    scope: McpScope::Project(key.clone()),
+                    servers,
+                });
+            }
+        }
+        out
+    }
+
+    /// Return every entry named `server_name` across the scopes selected by
+    /// `filter`.
+    pub fn server_entries<'a>(
+        document: &'a Value,
+        server_name: &str,
+        filter: ProjectFilter<'_>,
+    ) -> Vec<ScopedServerEntry<'a>> {
+        mcp_server_maps(document, filter)
+            .into_iter()
+            .filter_map(|scoped| {
+                scoped
+                    .servers
+                    .get(server_name)
+                    .map(|entry| ScopedServerEntry {
+                        scope: scoped.scope,
+                        entry,
+                    })
+            })
+            .collect()
+    }
+
+    /// Mutable access to `projects.<project_key>.mcpServers` when it exists and
+    /// is a JSON object.
+    pub fn project_mcp_servers_mut<'a>(
+        document: &'a mut Value,
+        project_key: &str,
+    ) -> Option<&'a mut Map<String, Value>> {
+        document
+            .get_mut("projects")?
+            .get_mut(project_key)?
+            .get_mut("mcpServers")?
+            .as_object_mut()
+    }
 }
 
 #[cfg(test)]
@@ -3763,6 +4153,7 @@ mod tests {
             if is_codex {
                 codex += 1;
                 assert!(document["hooks"].get("PostToolUseFailure").is_none());
+                assert!(document["hooks"].get("UserPromptSubmit").is_none());
                 assert!(document["hooks"]["PostToolUse"].is_array());
                 for event in document["hooks"].as_object().unwrap().keys() {
                     assert!(
@@ -3772,6 +4163,7 @@ mod tests {
                 }
             } else {
                 assert!(document["hooks"]["PostToolUseFailure"].is_array());
+                assert!(document["hooks"]["UserPromptSubmit"].is_array());
             }
         }
         assert_eq!(codex, 1);
@@ -4405,5 +4797,201 @@ mod tests {
         assert!(command_word_defect("'$CLAUDE_PROJECT_DIR'/devmap hook x").is_some());
         assert!(command_word_defect(&format!("'{usr_bin}' hook x")).is_none());
         assert!(command_word_defect("devmap hook x").is_some());
+    }
+
+    #[test]
+    fn config_scope_matches_raw_trailing_slash_and_symlinked_project_paths() {
+        let base =
+            std::env::temp_dir().join(format!("devmap-claude-scope-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_repo = base.join("real-repo");
+        let other_repo = base.join("other-repo");
+        std::fs::create_dir_all(&real_repo).unwrap();
+        std::fs::create_dir_all(&other_repo).unwrap();
+
+        let real_str = real_repo.to_string_lossy().to_string();
+        let real_trailing = format!("{real_str}/");
+        let other_str = other_repo.to_string_lossy().to_string();
+
+        assert!(config_scope::project_key_matches(&real_str, &real_repo));
+        assert!(config_scope::project_key_matches(
+            &real_trailing,
+            &real_repo
+        ));
+        assert!(config_scope::project_key_matches(
+            &real_str,
+            Path::new(&real_trailing)
+        ));
+        assert!(!config_scope::project_key_matches(&other_str, &real_repo));
+        assert!(!config_scope::project_key_matches("", &real_repo));
+
+        #[cfg(unix)]
+        {
+            let link_repo = base.join("link-repo");
+            std::os::unix::fs::symlink(&real_repo, &link_repo).unwrap();
+            let link_str = link_repo.to_string_lossy().to_string();
+
+            assert!(config_scope::project_key_matches(&real_str, &link_repo));
+            assert!(config_scope::project_key_matches(&link_str, &real_repo));
+            assert!(config_scope::project_key_matches(
+                &format!("{link_str}/"),
+                &real_repo
+            ));
+
+            let doc = json!({
+                "mcpServers": {
+                    "devmap": { "command": "/opt/user/devmap", "args": ["mcp"] }
+                },
+                "projects": {
+                    link_str.clone(): {
+                        "mcpServers": {
+                            "devmap": { "command": "/opt/link/devmap", "args": ["mcp"] }
+                        }
+                    },
+                    other_str.clone(): {
+                        "mcpServers": {
+                            "devmap": { "command": "/opt/other/devmap", "args": ["mcp"] }
+                        }
+                    }
+                }
+            });
+
+            let matched = config_scope::server_entries(
+                &doc,
+                MCP_SERVER_NAME,
+                config_scope::ProjectFilter::Matching(&real_repo),
+            );
+            assert_eq!(matched.len(), 2);
+            assert_eq!(matched[0].scope, config_scope::McpScope::User);
+            assert_eq!(
+                matched[1].scope,
+                config_scope::McpScope::Project(link_str.clone())
+            );
+            assert_eq!(
+                matched[1].scope.label_for("~/.claude.json"),
+                format!("~/.claude.json [project: {link_str}]")
+            );
+
+            let all = config_scope::server_entries(
+                &doc,
+                MCP_SERVER_NAME,
+                config_scope::ProjectFilter::All,
+            );
+            assert_eq!(all.len(), 3);
+
+            let user_only = config_scope::server_entries(
+                &doc,
+                MCP_SERVER_NAME,
+                config_scope::ProjectFilter::None,
+            );
+            assert_eq!(user_only.len(), 1);
+            assert_eq!(user_only[0].scope, config_scope::McpScope::User);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn refresh_claude_plugins_rewrites_in_place_and_notes_stale_cached() {
+        let home = std::env::temp_dir().join(format!(
+            "devmap-plugin-refresh-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+
+        let exe = absolute_fixture("/usr/local/bin/devmap");
+        let db = home.join("devmap.sqlite");
+        let subcommands = vec!["hook".to_string(), "mcp".to_string()];
+
+        // 1. Sibling profile ~/.claude-work with an in-place local-directory marketplace.
+        let marketplace = home.join("my-devmap-marketplace");
+        write_plugin_bundle(&marketplace, &exe, &db, Some("0.0.1"), &subcommands).unwrap();
+        let work_plugins = home.join(".claude-work").join("plugins");
+        std::fs::create_dir_all(&work_plugins).unwrap();
+        let known = serde_json::json!({
+            MARKETPLACE_NAME: {
+                "source": {
+                    "source": "directory",
+                    "path": marketplace.display().to_string(),
+                },
+                "installLocation": marketplace.display().to_string(),
+            }
+        });
+        std::fs::write(
+            work_plugins.join("known_marketplaces.json"),
+            serde_json::to_string_pretty(&known).unwrap(),
+        )
+        .unwrap();
+        // #439 probes an in-place marketplace only when the plugin is enabled
+        // or recorded as installed, so this profile enables it.
+        std::fs::write(
+            home.join(".claude-work").join("settings.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "enabledPlugins": { format!("{PLUGIN_NAME}@{MARKETPLACE_NAME}"): true }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 2. Sibling profile ~/.claude-cached with a stale cached LoadOrigin::InstallRecord install.
+        let cached_plugins = home.join(".claude-cached").join("plugins");
+        let cached_dir = cached_plugins
+            .join("cache")
+            .join(MARKETPLACE_NAME)
+            .join(PLUGIN_NAME)
+            .join("0.0.1");
+        std::fs::create_dir_all(cached_dir.join("hooks")).unwrap();
+        std::fs::write(cached_dir.join("hooks").join("hooks.json"), "{}").unwrap();
+        std::fs::write(cached_dir.join(".mcp.json"), "{}").unwrap();
+        let installed_json = serde_json::json!({
+            "plugins": {
+                format!("{PLUGIN_NAME}@{MARKETPLACE_NAME}"): [
+                    { "installPath": cached_dir.display().to_string() }
+                ]
+            }
+        });
+        let installed_path = cached_plugins.join("installed_plugins.json");
+        let installed_raw = serde_json::to_string_pretty(&installed_json).unwrap();
+        std::fs::write(&installed_path, &installed_raw).unwrap();
+
+        // CLAUDE_CONFIG_DIR is not read here: an inherited value would add
+        // the real active profile and rewrite its marketplace in place.
+        let report = refresh_claude_plugins_for(
+            claude_profiles_from(&home, None),
+            &exe,
+            &db,
+            Some("9.9.9"),
+            &subcommands,
+            false,
+        );
+        assert!(report.check_ok, "errors: {:?}", report.errors);
+        assert_eq!(report.refreshed.len(), 1);
+        assert_eq!(report.refreshed[0], marketplace);
+
+        // In-place marketplace manifest should now carry version 9.9.9.
+        let updated_version = manifest_version(&marketplace.join(PLUGIN_NAME));
+        assert_eq!(updated_version.as_deref(), Some("9.9.9"));
+
+        // Cached install should emit a note with `claude plugin update` and never mutate installed_plugins.json.
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("claude plugin update") && n.contains("0.0.1")),
+            "expected stale cached plugin note, got: {:?}",
+            report.notes
+        );
+        assert_eq!(
+            std::fs::read_to_string(&installed_path).unwrap(),
+            installed_raw,
+            "installed_plugins.json must not be mutated"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -321,13 +321,25 @@ pub(super) fn split_call_target_inner(
             }
             None => (get_node_text(function_node, source), None),
         },
-        // C++ template call: `tmplFn<int>(5)`, `std::make_unique<S>()`. The
-        // type arguments are not part of the callee's identity, exactly as
-        // SC26 established for Rust's turbofish.
-        "template_function" => match function_node.child_by_field_name("name") {
-            Some(name) => split_call_target_inner(name, source, depth + 1),
-            None => (get_node_text(function_node, source), None),
-        },
+        // C++ template call or type: `tmplFn<int>(5)`, `std::make_unique<S>()`,
+        // `obj.build<S>()`, `Box<S>{1}`. The type arguments are captured
+        // separately in `cpp_call_type_args` and are not part of the callee's
+        // identity, exactly as SC26 established for Rust's turbofish.
+        "template_function" | "template_method" | "template_type" => {
+            match function_node.child_by_field_name("name") {
+                Some(name) => split_call_target_inner(name, source, depth + 1),
+                None => (get_node_text(function_node, source), None),
+            }
+        }
+        // Elaborated C/C++ type specifier (`struct Service s(1)`, `(struct Service){1}`).
+        "struct_specifier" | "class_specifier"
+            if function_node.child_by_field_name("body").is_none() =>
+        {
+            match function_node.child_by_field_name("name") {
+                Some(name) => split_call_target_inner(name, source, depth + 1),
+                None => (get_node_text(function_node, source), None),
+            }
+        }
         // C call through a dereferenced function pointer: `(*fp)(3)`. The
         // surrounding `parenthesized_expression` is already unwrapped above,
         // which leaves the `pointer_expression` between the call and the name.
@@ -343,7 +355,15 @@ pub(super) fn split_call_target_inner(
         // silently dropped for the entire C family. Rust has no `argument`
         // field here, so the fallback cannot change a Rust split.
         "field_expression" => {
-            let field = get_child_text(function_node, "field", source);
+            let field = function_node.child_by_field_name("field").map(|f| {
+                if f.kind() == "template_method" {
+                    f.child_by_field_name("name")
+                        .map(|n| get_node_text(n, source))
+                        .unwrap_or_else(|| get_node_text(f, source))
+                } else {
+                    get_node_text(f, source)
+                }
+            });
             let value = receiver_from_field(function_node, "value", source, depth)
                 .or_else(|| receiver_from_field(function_node, "argument", source, depth));
             match (field, value) {

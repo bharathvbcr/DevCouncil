@@ -120,13 +120,19 @@ describe("check:workflows", () => {
       assert.ok(matched, name);
       return matched[1];
     };
-    for (const name of ["identity", "plan", "build-local-artifacts", "build-global-artifacts", "announce"]) {
+    for (const name of ["identity", "ci-gate", "plan", "build-local-artifacts", "build-global-artifacts", "verify-standalone-bundles", "announce"]) {
       assert.match(job(name), /"contents": "read"/, name);
       assert.doesNotMatch(job(name), /"contents": "write"/, name);
     }
+    assert.match(job("ci-gate"), /"actions": "read"/, "ci-gate must grant actions: read");
+    assert.doesNotMatch(head, /"actions": "read"/, "workflow-level permissions must not grant actions: read");
     for (const name of ["create-release", "host"]) {
       assert.match(job(name), /"contents": "write"/, name);
     }
+    assert.ok(source.includes("workflow_dispatch:"), "release.yml must support workflow_dispatch dry-run");
+    assert.ok(!source.includes("store schema 30"), "release.yml must not hardcode store schema 30");
+    assert.ok(!source.includes("(schema 30)"), "release.yml must not hardcode schema 30 in step names");
+    assert.ok(source.includes("protocols/schema-versions/v1.json"), "release.yml must read schema version from protocols/schema-versions/v1.json");
     assert.ok(source.includes("persist-credentials: false"));
     assert.ok(source.includes("dist host --steps=create"));
     assert.ok(source.includes('dist host --steps=upload --steps=release --tag="$DIST_TAG"'));

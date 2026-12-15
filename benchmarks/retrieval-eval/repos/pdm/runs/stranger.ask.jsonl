@@ -1,0 +1,15 @@
+{"id":"pd01","ranked":["src/pdm/cli/actions.py","src/pdm/project/core.py","src/pdm/project/lockfile/__init__.py","src/pdm/models/repositories/lock.py","src/pdm/utils.py"]}
+{"id":"pd02","ranked":["src/pdm/environments/base.py","src/pdm/environments/local.py","src/pdm/resolver/providers.py","src/pdm/utils.py","src/pdm/environments/python.py"]}
+{"id":"pd03","ranked":["src/pdm/utils.py","src/pdm/models/venv.py","src/pdm/project/core.py","src/pdm/models/in_process/sysconfig_get_paths.py","src/pdm/models/backends.py"]}
+{"id":"pd04","ranked":["src/pdm/formats/poetry.py","src/pdm/formats/__init__.py","tasks/render_reference_docs.py"]}
+{"id":"pd05","ranked":["src/pdm/environments/local.py","src/pdm/utils.py","src/pdm/cli/completions/__init__.py","src/pdm/builders/editable.py"]}
+{"id":"pd06","ranked":["src/pdm/installers/installers.py","src/pdm/pytest.py","src/pdm/models/working_set.py","src/pdm/cli/commands/self_cmd.py","docs/index.md","src/pdm/models/repositories/pypi.py","src/pdm/project/config.py","src/pdm/utils.py"]}
+{"id":"pd07","ranked":["src/pdm/pytest.py","src/pdm/cli/commands/publish/repository.py","src/pdm/models/auth.py","src/pdm/_types.py","src/pdm/cli/commands/publish/package.py","src/pdm/cli/utils.py"]}
+{"id":"pd08","ranked":["src/pdm/models/markers.py","src/pdm/models/repositories/lock.py","src/pdm/formats/poetry.py","src/pdm/environments/local.py","install-pdm.ps1","install-pdm.sh"]}
+{"id":"pd09","ranked":["src/pdm/models/in_process/parse_setup.py","src/pdm/cli/commands/publish/package.py","install-pdm.py","src/pdm/models/in_process/__init__.py"]}
+{"id":"pd10","ranked":["src/pdm/project/core.py","src/pdm/utils.py","docs/usage/scripts.md","src/pdm/cli/completions/__init__.py","src/pdm/environments/local.py","src/pdm/models/in_process/sysconfig_get_paths.py","src/pdm/models/session.py","docs/usage/hooks.md"]}
+{"id":"pd11","ranked":["src/pdm/project/toml_file.py","src/pdm/models/repositories/lock.py","src/pdm/models/setup.py","src/pdm/utils.py"]}
+{"id":"pd12","ranked":["src/pdm/models/cached_package.py","src/pdm/models/working_set.py","src/pdm/cli/commands/self_cmd.py"]}
+{"id":"pd13","ranked":["src/pdm/cli/commands/use.py",".github/workflows/release.yml"]}
+{"id":"pd14","ranked":["src/pdm/cli/completions/__init__.py","src/pdm/project/workspace.py","src/pdm/project/core.py","src/pdm/cli/options.py","src/pdm/project/lockfile/freshness.py","docs/usage/workspace.md","src/pdm/models/caches.py","src/pdm/environments/local.py"]}
+{"id":"pd15","ranked":["src/pdm/formats/requirements.py","src/pdm/models/requirements.py"]}

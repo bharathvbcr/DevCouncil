@@ -625,9 +625,9 @@ fn agent_guide_body(_map: &Value, map_rel: &str, _graph_rel: &str, _store_rel: &
     let mut lines: Vec<String> = vec![
         "# Agent Workspace Guide".to_string(),
         String::new(),
-        "This repository has a DevMap code graph. `devmap` answers a code-structure question \
-in one command that otherwise takes a grep and a read of every match. Use it before searching \
-or reading files:"
+        "This repository has a DevMap code graph covering every indexed language. \
+For any code-navigation, caller, or definition question, run `devmap` via Bash first \
+(one command, no ToolSearch) before Grep, Glob, or Read:"
             .to_string(),
         String::new(),
     ];
@@ -2054,6 +2054,12 @@ mod tests {
             "s.sqlite",
         );
         assert!(text.len() < 2_000, "{} bytes: {text}", text.len());
+        assert!(
+            text.contains("covering every indexed language")
+                && text.contains("run `devmap` via Bash first")
+                && text.contains("before Grep, Glob, or Read"),
+            "the guide must direct Bash-first devmap invocation before grep/read across all languages: {text}"
+        );
     }
 
     #[test]

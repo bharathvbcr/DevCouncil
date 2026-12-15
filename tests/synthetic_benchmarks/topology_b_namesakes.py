@@ -1,95 +1,180 @@
 """Topology-B: Dense Namesake Matrix.
 
-10 packages * 50 structs = 500 types.
-Every type declares identical methods: execute, render, validate, close.
-Asserts:
-- Zero false UniqueGlobal bindings across namesake methods.
-- Untyped bare calls are relegated to AmbiguousGlobal or Unresolved without fabricating edges.
-- Typed receiver calls correctly bind to ReceiverType (Tier 4).
+Generates 10 Go packages * 50 structs = 500 types, each declaring identical
+methods (`Execute`, `Render`, `Validate`, `Close` -> 2,000 namesake methods).
+Builds the repository with `devmap build` and queries `devmap deps` to assert:
+- Zero false `UniqueGlobal` bindings across namesake methods.
+- Untyped calls to namesake methods do not fabricate false edges and report
+  a coverage gap (`walk_incomplete`).
+- Statically typed receiver calls resolve cleanly to `ReceiverType` (1.0).
 """
 
-from typing import Dict, List, Set, Tuple
+from __future__ import annotations
 
+from pathlib import Path
+import tempfile
+from typing import Any, Dict, List, Optional
 
-COMMON_METHODS = ["execute", "render", "validate", "close"]
+from devmap_runner import build_index, resolve_devmap_bin, run_devmap
 
-
-class StructType:
-    def __init__(self, package: str, name: str):
-        self.package = package
-        self.name = name
-        self.qualified_name = f"{package}::{name}"
-        self.methods = list(COMMON_METHODS)
+COMMON_METHODS = ["Execute", "Render", "Validate", "Close"]
 
 
 class TopologyBNamesakes:
-    def __init__(self, num_packages: int = 10, structs_per_pkg: int = 50):
+    def __init__(
+        self,
+        num_packages: int = 10,
+        structs_per_pkg: int = 50,
+        devmap_bin: Optional[str] = None,
+    ):
         self.num_packages = num_packages
         self.structs_per_pkg = structs_per_pkg
-        self.types: Dict[str, StructType] = {}
-        self.namesake_index: Dict[str, List[str]] = {m: [] for m in COMMON_METHODS}
-        self.build()
+        self.devmap_bin = resolve_devmap_bin(devmap_bin)
 
-    def build(self):
-        for p in range(self.num_packages):
-            pkg = f"pkg_{p}"
-            for s in range(self.structs_per_pkg):
-                name = f"Type_{s}"
-                st = StructType(package=pkg, name=name)
-                self.types[st.qualified_name] = st
-                for m in COMMON_METHODS:
-                    self.namesake_index[m].append(f"{st.qualified_name}::{m}")
+    def _generate_repo(self, repo_dir: Path) -> None:
+        (repo_dir / "go.mod").write_text(
+            "module bench.local/namesakes\n\ngo 1.22\n",
+            encoding="utf-8",
+        )
 
-    def resolve_call(self, method_name: str, receiver_type: str = None) -> Tuple[str, str, float]:
-        """Resolves a call according to DevCouncil 11-tier resolution ladder rules.
-        
-        Returns: (tier_name, bound_target, confidence)
-        """
-        if receiver_type:
-            # Statically typed receiver: Tier 4 (ReceiverType, 1.0)
-            target = f"{receiver_type}::{method_name}"
-            if receiver_type in self.types and method_name in self.types[receiver_type].methods:
-                return "ReceiverType", target, 1.0
-            return "Unresolved", "", 0.1
+        for p_idx in range(self.num_packages):
+            pkg_name = f"pkg_{p_idx}"
+            pkg_dir = repo_dir / pkg_name
+            pkg_dir.mkdir(parents=True, exist_ok=True)
+            lines: List[str] = [f"package {pkg_name}", ""]
+            for s_idx in range(self.structs_per_pkg):
+                type_name = f"Type_{s_idx}"
+                lines.append(f"type {type_name} struct {{ id int }}")
+                for m_idx, method in enumerate(COMMON_METHODS):
+                    lines.append(
+                        f"func (t *{type_name}) {method}() int {{ return t.id + {m_idx} }}"
+                    )
+                lines.append("")
+            (pkg_dir / "types.go").write_text("\n".join(lines), encoding="utf-8")
 
-        # Untyped call:
-        candidates = self.namesake_index.get(method_name, [])
-        if len(candidates) == 1:
-            return "UniqueGlobal", candidates[0], 0.9
-        elif len(candidates) > 1:
-            # Over-subscribed namesakes: Tier 7 (AmbiguousGlobal, 0.1)
-            return "AmbiguousGlobal", f"{len(candidates)} candidates", 0.1
-        else:
-            return "Unresolved", "", 0.0
+        # Driver file with both typed receiver calls and untyped bare namesake calls.
+        caller_lines = [
+            "package main",
+            "",
+            'import "bench.local/namesakes/pkg_0"',
+            "",
+            "func typedCaller() int {",
+            "    t := &pkg_0.Type_0{}",
+            "    return t.Execute()",
+            "}",
+            "",
+            "func untypedCaller(x any) int {",
+            "    a := x.Execute()",
+            "    b := x.Render()",
+            "    c := x.Validate()",
+            "    d := x.Close()",
+            "    return a + b + c + d",
+            "}",
+            "",
+        ]
+        (repo_dir / "caller.go").write_text("\n".join(caller_lines), encoding="utf-8")
 
-    def verify(self) -> Dict[str, any]:
-        total_types = len(self.types)
-        assert total_types == self.num_packages * self.structs_per_pkg, f"Expected {self.num_packages * self.structs_per_pkg} types"
+    def verify(self) -> Dict[str, Any]:
+        expected_types = self.num_packages * self.structs_per_pkg
+        expected_methods = expected_types * len(COMMON_METHODS)
 
-        # Verify that each common method has exactly total_types implementations
-        for m in COMMON_METHODS:
-            assert len(self.namesake_index[m]) == total_types
+        with tempfile.TemporaryDirectory(prefix="devmap_topo_b_") as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            db_path = Path(tmp) / "devmap.sqlite"
 
-        # Test untyped calls: MUST NEVER resolve to UniqueGlobal!
-        false_unique_globals = 0
-        for m in COMMON_METHODS:
-            tier, target, conf = self.resolve_call(m, receiver_type=None)
-            if tier == "UniqueGlobal":
-                false_unique_globals += 1
-            assert tier == "AmbiguousGlobal", f"Expected AmbiguousGlobal for {m}, got {tier}"
-            assert conf == 0.1
+            self._generate_repo(repo_dir)
+            build_index(repo_dir, db_path, devmap_bin=self.devmap_bin)
 
-        # Test typed calls: MUST resolve to ReceiverType (1.0)
-        sample_type = "pkg_0::Type_0"
-        tier, target, conf = self.resolve_call("execute", receiver_type=sample_type)
-        assert tier == "ReceiverType"
-        assert target == f"{sample_type}::execute"
-        assert conf == 1.0
+            # Confirm the index actually extracted all 500 structs + 2,000 methods.
+            status = run_devmap(
+                ["status", "--root", str(repo_dir), "--db", str(db_path), "--json"],
+                cwd=repo_dir,
+                devmap_bin=self.devmap_bin,
+            ).payload
+            assert status is not None
+            symbol_count = int(status.get("node_count", 0))
+            assert symbol_count >= expected_types + expected_methods, (
+                f"Expected at least {expected_types + expected_methods} indexed symbols, "
+                f"got {symbol_count} (status={status})"
+            )
 
-        return {
-            "status": "PASS",
-            "total_types": total_types,
-            "total_methods": total_types * len(COMMON_METHODS),
-            "false_unique_globals": false_unique_globals,
-            "zero_false_unique_globals": (false_unique_globals == 0),
-        }
+            # Untyped calls to namesake methods must produce ZERO UniqueGlobal
+            # edges and zero fabricated Call edges to any Type_* method.
+            untyped_deps = run_devmap(
+                [
+                    "deps",
+                    "--root",
+                    str(repo_dir),
+                    "--db",
+                    str(db_path),
+                    "--budget",
+                    "50000",
+                    "--json",
+                    "untypedCaller",
+                ],
+                cwd=repo_dir,
+                devmap_bin=self.devmap_bin,
+            ).payload
+            assert untyped_deps is not None
+            untyped_items = untyped_deps.get("items")
+            assert isinstance(untyped_items, list)
+
+            false_unique_globals = [
+                edge
+                for edge in untyped_items
+                if (edge.get("evidence") or {}).get("kind") == "UniqueGlobal"
+            ]
+            assert len(false_unique_globals) == 0, (
+                f"Detected false UniqueGlobal edges for untyped namesake calls: {false_unique_globals}"
+            )
+            fabricated_calls = [
+                edge
+                for edge in untyped_items
+                if edge.get("edge_kind") == "Calls"
+            ]
+            assert len(fabricated_calls) == 0, (
+                f"Untyped namesake calls fabricated call edges: {fabricated_calls}"
+            )
+            assert untyped_deps.get("walk_incomplete"), (
+                f"Expected walk_incomplete coverage gap for untyped namesake calls, got: {untyped_deps}"
+            )
+
+            # Statically typed receiver call must resolve to pkg_0/types.go::Type_0.Execute
+            # at ReceiverType (confidence 1.0).
+            typed_deps = run_devmap(
+                [
+                    "deps",
+                    "--root",
+                    str(repo_dir),
+                    "--db",
+                    str(db_path),
+                    "--budget",
+                    "50000",
+                    "--json",
+                    "typedCaller",
+                ],
+                cwd=repo_dir,
+                devmap_bin=self.devmap_bin,
+            ).payload
+            assert typed_deps is not None
+            typed_calls = [
+                edge
+                for edge in typed_deps.get("items", [])
+                if edge.get("edge_kind") == "Calls"
+            ]
+            assert any(
+                str(edge.get("target_symbol", "")).endswith("pkg_0/types.go::Type_0.Execute")
+                and (edge.get("evidence") or {}).get("kind") == "ReceiverType"
+                and float(edge.get("confidence", 0.0)) == 1.0
+                for edge in typed_calls
+            ), f"Expected deterministic ReceiverType call to pkg_0/types.go::Type_0.Execute, got: {typed_calls}"
+
+            return {
+                "status": "PASS",
+                "total_types": expected_types,
+                "total_methods": expected_methods,
+                "indexed_symbols": symbol_count,
+                "false_unique_globals": len(false_unique_globals),
+                "zero_false_unique_globals": len(false_unique_globals) == 0,
+            }

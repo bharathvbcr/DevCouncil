@@ -51,9 +51,9 @@ One canonical owner per concern. Other repos hold thin adapters only.
 
 | Concern | Today | Target owner | Gap to close |
 |---|---|---|---|
-| Code graph, impact, affected tests | DevCouncil `devmap` (21 MCP tools). Waylode vendors the readers and serves 11 of them through `gitpulse-mcp` (legacy MCP server binary name); `devmap_parity.rs` checks parity | DevCouncil | Waylode does not vendor `devmap-serve`, so `check:schema-parity` reads upstream `TOOL_NAMES` at the vendored DevCouncil commit and checks Waylode's subset |
+| Code graph, impact, affected tests | DevCouncil `devmap` (32 MCP tools). Waylode vendors the readers and serves 11 of them through `gitpulse-mcp` (legacy MCP server binary name); `devmap_parity.rs` checks parity | DevCouncil | Waylode does not vendor `devmap-serve`, so `check:schema-parity` reads upstream `TOOL_NAMES` at the vendored DevCouncil commit and checks Waylode's subset |
 | Verification and evidence | `dc-verify` / `dc-evidence`. Manvi has its own `serve/verify.go` checks (V, overlap extent U) | DevCouncil | Manvi's `work.verify.task` delegates to dcverify, keeping only orchestration |
-| Task and lease state | `dc-store` defines `SCHEMA_VERSION` 11 and `WORKBENCH_SCHEMA` 17 (V). Waylode reads execution tasks read-only and vendors the workbench API; `tasks/file_tasks.rs` reads Markdown briefs, it is not a store (V) | DevCouncil schema; Manvi's `work.*` is a client; Waylode is the board UI | Keep schema ownership clear across consumer manifests |
+| Task and lease state | `dc-store` defines `SCHEMA_VERSION` 11 and `WORKBENCH_SCHEMA` 19 (V). Waylode reads execution tasks read-only and vendors the workbench API; `tasks/file_tasks.rs` reads Markdown briefs, it is not a store (V) | DevCouncil schema; Manvi's `work.*` is a client; Waylode is the board UI | Keep schema ownership clear across consumer manifests |
 | Policy decisions (command/write gate, grants) | Code in DevCouncil `backend/go_orchestrator/policy`, `gate`, `grants` (V). Manvi wraps it (`serve/policy.go`, V). Waylode hooks reach it through Waylode's harness "guard_command" helper in its `src-tauri/` crate → `manvi serve` (I) | DevCouncil decides; Manvi and Waylode enforce | Marketing calls it "Manvi's command gate". Say "DevCouncil policy, enforced by Manvi and Waylode" |
 | `devcouncil_*` task tools (checkout, renew, verify, release, …) | DevCouncil's MCP registry has 8 tools; Manvi's native table has ~54, of which ~8 share names with DevCouncil's. Manvi's other tools are harness tools (exec, write_file, subagents) | DevCouncil owns the shared task tools; Manvi owns its harness tools | Give the ~8 shared tools one implementation in a DevCouncil Go package that both register |
 | Agent runtime: turn loop, providers, local models, managed runs, TUI | Manvi (V) | Manvi | None |
@@ -330,10 +330,9 @@ Waylode's vendored copies record DevCouncil revisions that must be kept aligned.
 
 **The fix has two parts.**
 
-*A compatibility window.* Today `CURRENT_SCHEMA_VERSION` and `MIN_READER_SCHEMA_VERSION` are both 29
-(`rust/devmap-store/src/schema.rs:1773,1805`, V), so the window is zero: any schema bump forces every
-consumer to move at once. That makes "install only the modules you need" a packaging claim and not
-an operational one. Target:
+*A compatibility window.* Today `CURRENT_SCHEMA_VERSION` is 41 and `MIN_READER_SCHEMA_VERSION` is 30
+(`rust/devmap-store/src/schema.rs:2132,2164`, V), giving readers a compatibility window across
+schemas 30–41 without forcing every consumer to move on every additive bump. Target:
 
 - Each module publishes the schema it writes and the oldest reader it supports. Each consumer
   declares the range it accepts.
