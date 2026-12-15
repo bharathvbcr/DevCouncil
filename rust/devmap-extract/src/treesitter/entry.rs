@@ -938,6 +938,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     declaration_hash: None,
                     return_type: None,
                     php_namespace: None,
+                    is_test_scoped: false,
                 });
 
                 // File-level wiring first, so a file-scoped exemption always
@@ -1682,6 +1683,26 @@ pub(super) fn extract_treesitter_before_deadline(
                         over_budget("splitting cfg copies"),
                     );
                 }
+                let (rust_cfg_test_spans, rust_file_is_cfg_test) = if effective_lang == "rust" {
+                    match super::rust_use::collect_rust_cfg_test_spans(root, source) {
+                        Some(result) => result,
+                        None => {
+                            return refused_extraction(
+                                path,
+                                lang,
+                                source,
+                                over_budget("tagging Rust #[cfg(test)] scopes"),
+                            );
+                        }
+                    }
+                } else {
+                    (Vec::new(), false)
+                };
+                super::rust_use::stamp_test_scopes(
+                    &mut extraction,
+                    &rust_cfg_test_spans,
+                    rust_file_is_cfg_test,
+                );
                 if !tu_private_static_spans.is_empty() {
                     let mut statics: Vec<String> = tu_private_static_spans
                         .into_iter()

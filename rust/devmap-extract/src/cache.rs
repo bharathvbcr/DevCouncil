@@ -1071,7 +1071,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `IsPackable != true`), and recognizes `CMakeLists.txt` and `*.csproj` as
 /// config manifests. A v122 row for those manifests lacks `ModulePrivateScope`
 /// wiring annotations. (Its branch stamped 119; the merge takes 123.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "123";
+///
+/// v124 adds AST-level `ExtractedSymbol::is_test_scoped` tagging for symbols
+/// inside test files (`WiringKind::TestFile`), Rust `#[cfg(test)]` modules and
+/// items (excluding `#[cfg(not(test))]`), and test-harness entry points
+/// (`is_test_harness_reason`). A v123 payload lacks `is_test_scoped` on inline
+/// test helpers and test-scoped symbols.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "124";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

@@ -33,7 +33,7 @@ struct ExtractionV30Reader {
 /// changes in this tree set (v121 #332, v122 #355, v123 #370).
 #[test]
 fn extraction_schema_version_is_not_moved_by_access_mode() {
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "123");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "124");
 }
 
 #[test]

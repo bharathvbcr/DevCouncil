@@ -8,6 +8,8 @@ pub(super) fn unparsed_extraction(
     engine: ExtractionEngine,
     parse_outcome: ParseOutcome,
 ) -> Extraction {
+    let wiring = extract_wiring_annotations(path, source);
+    let is_test_file = wiring.iter().any(|w| w.kind == WiringKind::TestFile);
     Extraction {
         file_path: path.to_string(),
         language: lang.to_string(),
@@ -32,6 +34,7 @@ pub(super) fn unparsed_extraction(
             declaration_hash: None,
             return_type: None,
             php_namespace: None,
+            is_test_scoped: is_test_file,
         }],
         imports: Vec::new(),
         calls: Vec::new(),
@@ -39,7 +42,7 @@ pub(super) fn unparsed_extraction(
         references: Vec::new(),
         diagnostics: Vec::new(),
         routes: Vec::new(),
-        wiring: extract_wiring_annotations(path, source),
+        wiring,
         go_package: None,
         jvm_package: None,
         scope_receivers: Vec::new(),
@@ -148,6 +151,8 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
     // dead-symbol sweep) and are skipped as `Contains` sources in the resolver,
     // so this widens what the graph can address without adding a single
     // dead-symbol candidate.
+    let wiring = extract_wiring_annotations(path, source);
+    let is_test_file = wiring.iter().any(|w| w.kind == WiringKind::TestFile);
     let mut symbols = Vec::with_capacity(scan.symbols.len() + 1);
     symbols.push(ExtractedSymbol {
         name: path.rsplit('/').next().unwrap_or(path).to_string(),
@@ -167,8 +172,14 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         declaration_hash: None,
         return_type: None,
         php_namespace: None,
+        is_test_scoped: is_test_file,
     });
     symbols.extend(scan.symbols);
+    if is_test_file {
+        for sym in &mut symbols {
+            sym.is_test_scoped = true;
+        }
+    }
     let mut diagnostics: Vec<String> = Vec::new();
     if scan.truncated > 0 {
         // Reported, not silently dropped: the symbol list is a prefix, and a
@@ -316,7 +327,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         },
         diagnostics,
         routes: Vec::new(),
-        wiring: extract_wiring_annotations(path, source),
+        wiring,
         go_package: None,
         jvm_package: None,
         scope_receivers: Vec::new(),

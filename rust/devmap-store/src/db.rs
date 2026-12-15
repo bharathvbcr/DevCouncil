@@ -3220,6 +3220,8 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "evidence_sites",
             "evidence_path",
             "evidence_byte",
+            "test_reachability",
+            "test_caller_count",
         ],
     ),
     (

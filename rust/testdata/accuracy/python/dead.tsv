@@ -25,6 +25,7 @@ truly_dead	lib/pkg/numeric.py::filter	C16: the chain calls polars, not this
 truly_dead	lib/pkg/numeric.py::select	C16: the chain calls polars, not this
 truly_dead	lib/pkg/models.py::Item	pydantic model nothing references
 truly_dead	lib/pkg/models.py::Item.label	method of an unreferenced model
+truly_dead	lib/pkg/models.py::build_config	only called from tests/test_core.py::test_config (production-unreachable, tested_only)
 truly_dead	lib/pkg/sub/deep.py::forms	caller probe nothing calls
 truly_dead	other/dup.py::split	C25
 truly_dead	other/dup.py::helper	C25
