@@ -106,6 +106,17 @@ const CALL_SNIPPETS: &[(&str, &str, &str)] = &[
         "contract D { function g(H r) public { r.zzuniq(); } }",
     ),
     ("nix", "a.nix", "{ zzmod }: zzmod.zzuniq 1\n"),
+    ("hcl", "a.tf", "locals {\n  x = zzuniq(\"a\")\n}\n"),
+    (
+        "protobuf",
+        "a.proto",
+        "syntax = \"proto3\";\nmessage Req {}\nmessage zzuniq {}\nservice S {\n  rpc Call(Req) returns (zzuniq);\n}\n",
+    ),
+    (
+        "powershell",
+        "a.ps1",
+        "function Run {\n  zzuniq -Name x\n}\n",
+    ),
     ("bash", "a.sh", "#!/bin/bash\ng() {\n  zzuniq \"$1\"\n}\n"),
     ("sequel", "a.sql", "SELECT zzuniq(id) FROM t;\n"),
 ];

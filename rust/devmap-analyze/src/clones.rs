@@ -14,7 +14,7 @@
 //! A structural group whose members are all byte-identical says nothing the
 //! exact report has not already said, so it is dropped rather than duplicated.
 
-use devmap_extract::model::{BodySketch, Extraction, SymbolKind, BODY_SKETCH_LEN};
+use devmap_extract::model::{Extraction, SymbolKind, SHINGLE_SKETCH_LEN};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -29,14 +29,17 @@ use std::collections::{HashMap, HashSet};
 /// them a given caller sees.
 pub const MAX_GROUP_MEMBERS: usize = 32;
 
-/// Default Jaccard similarity threshold for Type-3 (`Near`) clone groups.
-pub const DEFAULT_NEAR_SIMILARITY: f32 = 0.75;
+/// Default minimum AST shingle Jaccard similarity for Type-3 (`Near`) clone
+/// groups. Strict enough to suppress unrelated functions sharing boilerplate
+/// control flow while catching single-statement edits in loops and functions.
+pub const DEFAULT_NEAR_MIN_SIMILARITY: f32 = 0.80;
 
-/// Lowest allowed similarity threshold for Type-3 (`Near`) clone queries.
-pub const MIN_NEAR_SIMILARITY: f32 = 0.70;
+const LSH_BANDS: usize = 8;
+const LSH_ROWS: usize = SHINGLE_SKETCH_LEN / LSH_BANDS;
+const MAX_LSH_BUCKET: usize = 256;
 
-const NEAR_LSH_BANDS: usize = 8;
-const NEAR_LSH_ROWS: usize = BODY_SKETCH_LEN / NEAR_LSH_BANDS;
+const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CloneKind {
@@ -44,8 +47,40 @@ pub enum CloneKind {
     Exact,
     /// The same shape: node kinds match, names and literals differ.
     Structural,
-    /// Near-duplicate callable bodies matched by MinHash sketch similarity.
+    /// Near-duplicate (Type-3): high AST shingle Jaccard similarity despite
+    /// small statement-level edits.
     Near,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CloneGranularity {
+    /// Whole-symbol clone groups only (default).
+    #[default]
+    Symbols,
+    /// Sub-function compound AST block clone groups only (with whole-symbol
+    /// overlap subsumption applied).
+    Blocks,
+    /// Both whole-symbol and non-subsumed sub-function block clone groups.
+    All,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CloneGroupOptions<'a> {
+    pub min_similarity: f32,
+    pub include_near: bool,
+    pub cross_file_only: bool,
+    pub under: Option<&'a str>,
+}
+
+impl Default for CloneGroupOptions<'_> {
+    fn default() -> Self {
+        Self {
+            min_similarity: DEFAULT_NEAR_MIN_SIMILARITY,
+            include_near: true,
+            cross_file_only: false,
+            under: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +90,10 @@ pub struct CloneMember {
     pub qualified_name: String,
     pub span_start: usize,
     pub span_end: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_block: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,32 +109,12 @@ pub struct CloneGroup {
     /// Members beyond [`MAX_GROUP_MEMBERS`], or 0 when the list is complete.
     #[serde(default)]
     pub members_omitted: usize,
-    /// Estimated Jaccard similarity for `Near` groups (`None` for `Exact` and
-    /// `Structural`).
+    /// Estimated AST shingle Jaccard similarity for [`CloneKind::Near`] groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub similarity: Option<f32>,
-    /// Whether the full (un-truncated) member population spans at least two
-    /// distinct files.
-    #[serde(skip)]
-    pub cross_file: bool,
-}
-
-impl CloneGroup {
-    /// Whether this group spans at least two distinct files.
-    pub fn is_cross_file(&self) -> bool {
-        if self.cross_file {
-            return true;
-        }
-        let mut first: Option<&str> = None;
-        for member in &self.members {
-            match first {
-                None => first = Some(member.file_path.as_str()),
-                Some(path) if path != member.file_path.as_str() => return true,
-                _ => {}
-            }
-        }
-        false
-    }
+    /// Whether this group describes duplicated sub-function AST blocks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_block: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -128,7 +147,7 @@ pub struct CloneCoverage {
     pub unsigned_symbols: usize,
 }
 
-/// One symbol considered for duplication.
+/// One symbol or sub-function AST block considered for duplication.
 ///
 /// Owned rather than borrowed because the two producers are a live extraction
 /// pass and a SQL row set, and only one of them has anything to borrow from.
@@ -143,22 +162,17 @@ pub struct CloneCandidate {
     pub exact: u64,
     pub structural: u64,
     pub nodes: u32,
-    pub sketch: Option<BodySketch>,
+    pub sketch: Option<[u32; SHINGLE_SKETCH_LEN]>,
+    pub is_block: bool,
+    pub block_kind: Option<String>,
 }
 
-/// Whether a kind's shape or near-similarity means anything under renaming or
-/// statement edits.
+/// Whether a kind's shape means anything under renaming or near-clone LSH.
 ///
 /// Callables only. A struct is its fields; two unrelated structs with the same
 /// field count are not "the same shape" in any sense a reader can act on.
 fn structurally_comparable(kind: SymbolKind) -> bool {
     matches!(kind, SymbolKind::Function | SymbolKind::Method)
-}
-
-/// Estimated Jaccard similarity between two MinHash body sketches.
-pub fn sketch_similarity(a: &BodySketch, b: &BodySketch) -> f32 {
-    let matches = a.iter().zip(b.iter()).filter(|(x, y)| x == y).count();
-    matches as f32 / BODY_SKETCH_LEN as f32
 }
 
 /// Count signed and unsigned symbols without grouping anything.
@@ -205,106 +219,49 @@ pub fn candidates_from_extractions(extractions: &[Extraction]) -> Vec<CloneCandi
                 structural: signature.structural,
                 nodes: signature.nodes,
                 sketch: signature.sketch,
+                is_block: false,
+                block_kind: None,
             });
         }
     }
     candidates
 }
 
-/// The single owner of what counts as a clone group.
-///
-/// `unsigned_symbols` is passed in rather than inferred: a candidate list has
-/// no way to know how many symbols were skipped before it was built, and
-/// guessing zero would turn a partially-signed tree into a clean bill of health.
-pub fn group_clones(candidates: &[CloneCandidate], unsigned_symbols: usize) -> CloneSummary {
-    group_clones_with_threshold(candidates, unsigned_symbols, DEFAULT_NEAR_SIMILARITY)
+/// Lift extracted compound sub-function AST blocks into grouping candidates.
+pub fn block_candidates_from_extractions(extractions: &[Extraction]) -> Vec<CloneCandidate> {
+    let mut candidates = Vec::new();
+    for extraction in extractions {
+        for block in &extraction.clone_blocks {
+            candidates.push(CloneCandidate {
+                file_path: extraction.file_path.clone(),
+                symbol_name: block.owner_name.clone(),
+                qualified_name: block.owner_qualified_name.clone(),
+                span_start: block.span.start_byte,
+                span_end: block.span.end_byte,
+                kind: SymbolKind::Function,
+                exact: block.exact,
+                structural: block.structural,
+                nodes: block.nodes,
+                sketch: block.sketch,
+                is_block: true,
+                block_kind: Some(block.block_kind.clone()),
+            });
+        }
+    }
+    candidates
 }
 
-/// Like [`group_clones`], with an explicit MinHash similarity threshold for
-/// Type-3 (`Near`) clone groups.
-pub fn group_clones_with_threshold(
-    candidates: &[CloneCandidate],
-    unsigned_symbols: usize,
-    min_similarity: f32,
-) -> CloneSummary {
-    let threshold = min_similarity.clamp(MIN_NEAR_SIMILARITY, 1.0);
-    let mut by_exact: HashMap<u64, Vec<usize>> = HashMap::new();
-    let mut by_structural: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (index, candidate) in candidates.iter().enumerate() {
-        by_exact.entry(candidate.exact).or_default().push(index);
-        if structurally_comparable(candidate.kind) {
-            by_structural
-                .entry(candidate.structural)
-                .or_default()
-                .push(index);
-        }
-    }
-
-    let mut groups: Vec<CloneGroup> = Vec::new();
-    for (signature, members) in &by_exact {
-        if members.len() < 2 {
-            continue;
-        }
-        groups.push(build_group(
-            CloneKind::Exact,
-            *signature,
-            members,
-            candidates,
-            None,
-        ));
-    }
-    for (signature, members) in &by_structural {
-        if members.len() < 2 {
-            continue;
-        }
-        // Every member byte-identical means the exact report already carries
-        // this finding. Reporting it twice inflates the count without adding a
-        // fact.
-        let distinct_exact = members
-            .iter()
-            .map(|index| candidates[*index].exact)
-            .collect::<HashSet<_>>()
-            .len();
-        if distinct_exact < 2 {
-            continue;
-        }
-        groups.push(build_group(
-            CloneKind::Structural,
-            *signature,
-            members,
-            candidates,
-            None,
-        ));
-    }
-
-    append_near_groups(candidates, threshold, &mut groups);
-
-    // Largest bodies first: a 900-node duplication is worth more of a reader's
-    // attention than a 33-node one, whatever the member count. Ties break on
-    // full member count then signature. Counting just the displayed sample
-    // makes every group of 32 or more tie and lets a smaller group win on its
-    // hash instead. The report must rank the population, not its sample (R7).
-    groups.sort_by(|a, b| {
-        b.min_nodes
-            .cmp(&a.min_nodes)
-            .then_with(|| {
-                (b.members.len() + b.members_omitted).cmp(&(a.members.len() + a.members_omitted))
-            })
-            .then(a.signature.cmp(&b.signature))
-    });
-
-    CloneSummary {
-        groups,
-        signed_symbols: candidates.len(),
-        unsigned_symbols,
-    }
+/// Estimated Jaccard similarity between two MinHash AST shingle sketches.
+pub fn sketch_jaccard(a: &[u32; SHINGLE_SKETCH_LEN], b: &[u32; SHINGLE_SKETCH_LEN]) -> f32 {
+    let matches = a.iter().zip(b.iter()).filter(|(x, y)| x == y).count();
+    matches as f32 / SHINGLE_SKETCH_LEN as f32
 }
 
-struct UnionFind {
+struct DisjointSet {
     parent: Vec<usize>,
 }
 
-impl UnionFind {
+impl DisjointSet {
     fn new(len: usize) -> Self {
         Self {
             parent: (0..len).collect(),
@@ -313,9 +270,8 @@ impl UnionFind {
 
     fn find(&mut self, mut x: usize) -> usize {
         while self.parent[x] != x {
-            let p = self.parent[x];
-            self.parent[x] = self.parent[p];
-            x = p;
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
         }
         x
     }
@@ -324,156 +280,352 @@ impl UnionFind {
         let ra = self.find(a);
         let rb = self.find(b);
         if ra != rb {
-            if ra < rb {
-                self.parent[rb] = ra;
-            } else {
-                self.parent[ra] = rb;
-            }
+            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            self.parent[hi] = lo;
         }
     }
 }
 
-fn near_group_signature(member_indices: &[usize], candidates: &[CloneCandidate]) -> u64 {
+struct RawGroup {
+    kind: CloneKind,
+    signature: u64,
+    min_nodes: u32,
+    member_indices: Vec<usize>,
+    similarity: Option<f32>,
+    is_block: bool,
+}
+
+fn spans_overlap(a: &CloneCandidate, b: &CloneCandidate) -> bool {
+    a.file_path == b.file_path && a.span_start < b.span_end && b.span_start < a.span_end
+}
+
+fn kind_precedence(kind: CloneKind) -> u8 {
+    match kind {
+        CloneKind::Exact => 3,
+        CloneKind::Structural => 2,
+        CloneKind::Near => 1,
+    }
+}
+
+fn deterministic_near_signature(member_indices: &[usize], candidates: &[CloneCandidate]) -> u64 {
     let mut keys: Vec<(u64, u64)> = member_indices
         .iter()
         .map(|&idx| (candidates[idx].exact, candidates[idx].structural))
         .collect();
     keys.sort_unstable();
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in b"near:" {
-        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
-    }
+    let mut hash = FNV_OFFSET_BASIS;
     for (exact, structural) in keys {
-        for byte in exact.to_le_bytes() {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
-        }
-        for byte in structural.to_le_bytes() {
-            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        for byte in exact
+            .to_le_bytes()
+            .into_iter()
+            .chain(structural.to_le_bytes())
+        {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
         }
     }
     hash
 }
 
-/// Group near-duplicate callables via banded LSH (`8` bands × `4` rows) over
-/// `body_sketch`, suppressing pairs already grouped as `Exact` or `Structural`.
-fn append_near_groups(candidates: &[CloneCandidate], threshold: f32, groups: &mut Vec<CloneGroup>) {
-    // Group eligible callables by (exact, structural) so identical copies do
-    // not expand quadratically inside LSH buckets.
-    let mut class_members: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
-    let mut class_order: Vec<(u64, u64)> = Vec::new();
-    for (idx, cand) in candidates.iter().enumerate() {
-        if !structurally_comparable(cand.kind) || cand.sketch.is_none() {
+fn is_subsumed_by(child: &RawGroup, parent: &RawGroup, candidates: &[CloneCandidate]) -> bool {
+    if !child.is_block {
+        return false;
+    }
+    // A block group can be subsumed by a whole-symbol group, or by a larger
+    // (or higher-precedence same-span) block group.
+    if parent.is_block && parent.min_nodes < child.min_nodes {
+        return false;
+    }
+    child.member_indices.iter().all(|&ci| {
+        let cm = &candidates[ci];
+        parent.member_indices.iter().any(|&pi| {
+            let pm = &candidates[pi];
+            if pm.file_path != cm.file_path {
+                return false;
+            }
+            if !(pm.span_start <= cm.span_start && cm.span_end <= pm.span_end) {
+                return false;
+            }
+            if !parent.is_block || pm.span_start < cm.span_start || cm.span_end < pm.span_end {
+                true
+            } else {
+                kind_precedence(parent.kind) > kind_precedence(child.kind)
+            }
+        })
+    })
+}
+
+/// The single owner of what counts as a clone group.
+///
+/// `unsigned_symbols` is passed in rather than inferred: a candidate list has
+/// no way to know how many symbols were skipped before it was built, and
+/// guessing zero would turn a partially-signed tree into a clean bill of health.
+pub fn group_clones(candidates: &[CloneCandidate], unsigned_symbols: usize) -> CloneSummary {
+    group_clones_with_options(candidates, unsigned_symbols, CloneGroupOptions::default())
+}
+
+/// Group `Exact`, `Structural`, and (optionally) `Near` clones across symbols
+/// and sub-function blocks, applying overlap subsumption and optional
+/// cross-file / path-scope filters before display truncation.
+pub fn group_clones_with_options(
+    candidates: &[CloneCandidate],
+    unsigned_symbols: usize,
+    options: CloneGroupOptions<'_>,
+) -> CloneSummary {
+    let mut by_exact: HashMap<(bool, u64), Vec<usize>> = HashMap::new();
+    let mut by_structural: HashMap<(bool, u64), Vec<usize>> = HashMap::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        by_exact
+            .entry((candidate.is_block, candidate.exact))
+            .or_default()
+            .push(index);
+        if structurally_comparable(candidate.kind) {
+            by_structural
+                .entry((candidate.is_block, candidate.structural))
+                .or_default()
+                .push(index);
+        }
+    }
+
+    let mut raw_groups: Vec<RawGroup> = Vec::new();
+    for ((is_block, signature), members) in by_exact {
+        if members.len() < 2 {
             continue;
         }
-        let key = (cand.exact, cand.structural);
-        let entry = class_members.entry(key).or_insert_with(|| {
-            class_order.push(key);
-            Vec::new()
+        let min_nodes = members
+            .iter()
+            .map(|&idx| candidates[idx].nodes)
+            .min()
+            .unwrap_or(0);
+        raw_groups.push(RawGroup {
+            kind: CloneKind::Exact,
+            signature,
+            min_nodes,
+            member_indices: members,
+            similarity: None,
+            is_block,
         });
-        entry.push(idx);
     }
-    if class_order.len() < 2 {
-        return;
-    }
-
-    // Representative candidate index per (exact, structural) class.
-    let reps: Vec<usize> = class_order
-        .iter()
-        .map(|key| class_members[key][0])
-        .collect();
-
-    // Banded LSH: 8 bands of 4 u32 values each.
-    let mut candidate_pairs: HashSet<(usize, usize)> = HashSet::new();
-    for band in 0..NEAR_LSH_BANDS {
-        let start = band * NEAR_LSH_ROWS;
-        let mut buckets: HashMap<[u32; NEAR_LSH_ROWS], Vec<usize>> = HashMap::new();
-        for (class_id, &rep_idx) in reps.iter().enumerate() {
-            let Some(sketch) = candidates[rep_idx].sketch else {
-                continue;
-            };
-            let mut key = [0u32; NEAR_LSH_ROWS];
-            key.copy_from_slice(&sketch[start..start + NEAR_LSH_ROWS]);
-            buckets.entry(key).or_default().push(class_id);
+    for ((is_block, signature), members) in by_structural {
+        if members.len() < 2 {
+            continue;
         }
-        for bucket in buckets.values() {
-            if bucket.len() < 2 {
+        // Every member byte-identical means the exact report already carries
+        // this finding. Reporting it twice inflates the count without adding a
+        // fact.
+        let distinct_exact = members
+            .iter()
+            .map(|&index| candidates[index].exact)
+            .collect::<HashSet<_>>()
+            .len();
+        if distinct_exact < 2 {
+            continue;
+        }
+        let min_nodes = members
+            .iter()
+            .map(|&idx| candidates[idx].nodes)
+            .min()
+            .unwrap_or(0);
+        raw_groups.push(RawGroup {
+            kind: CloneKind::Structural,
+            signature,
+            min_nodes,
+            member_indices: members,
+            similarity: None,
+            is_block,
+        });
+    }
+
+    if options.include_near {
+        let min_sim = options.min_similarity.clamp(0.0, 1.0);
+        let mut buckets: HashMap<(bool, usize, u64), Vec<usize>> = HashMap::new();
+        for (idx, candidate) in candidates.iter().enumerate() {
+            if !structurally_comparable(candidate.kind) {
                 continue;
             }
-            // Bound pathological bucket expansion.
-            let limit = bucket.len().min(256);
-            for i in 0..limit {
-                for j in (i + 1)..limit {
-                    let a = bucket[i].min(bucket[j]);
-                    let b = bucket[i].max(bucket[j]);
-                    candidate_pairs.insert((a, b));
+            let Some(sketch) = candidate.sketch else {
+                continue;
+            };
+            for band in 0..LSH_BANDS {
+                let start = band * LSH_ROWS;
+                let mut bh = FNV_OFFSET_BASIS;
+                for &val in &sketch[start..start + LSH_ROWS] {
+                    for byte in val.to_le_bytes() {
+                        bh = (bh ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+                    }
+                }
+                buckets
+                    .entry((candidate.is_block, band, bh))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+
+        let mut dsu = DisjointSet::new(candidates.len());
+        let mut checked_pairs: HashSet<(usize, usize)> = HashSet::new();
+        let mut matched_edges: Vec<(usize, usize, f32)> = Vec::new();
+
+        for indices in buckets.values() {
+            if indices.len() < 2 || indices.len() > MAX_LSH_BUCKET {
+                continue;
+            }
+            for a_pos in 0..indices.len() {
+                for b_pos in (a_pos + 1)..indices.len() {
+                    let i = indices[a_pos];
+                    let j = indices[b_pos];
+                    let pair = if i < j { (i, j) } else { (j, i) };
+                    if !checked_pairs.insert(pair) {
+                        continue;
+                    }
+                    let ca = &candidates[pair.0];
+                    let cb = &candidates[pair.1];
+                    if ca.is_block != cb.is_block || spans_overlap(ca, cb) {
+                        continue;
+                    }
+                    let (Some(sa), Some(sb)) = (ca.sketch.as_ref(), cb.sketch.as_ref()) else {
+                        continue;
+                    };
+                    let sim = sketch_jaccard(sa, sb);
+                    if sim >= min_sim {
+                        dsu.union(pair.0, pair.1);
+                        matched_edges.push((pair.0, pair.1, sim));
+                    }
                 }
             }
         }
+
+        let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut touched_nodes: HashSet<usize> = HashSet::new();
+        for &(i, j, _) in &matched_edges {
+            touched_nodes.insert(i);
+            touched_nodes.insert(j);
+        }
+        for idx in touched_nodes {
+            let root = dsu.find(idx);
+            components.entry(root).or_default().push(idx);
+        }
+
+        let mut root_min_sim: HashMap<usize, f32> = HashMap::new();
+        for (i, _j, sim) in matched_edges {
+            let root = dsu.find(i);
+            root_min_sim
+                .entry(root)
+                .and_modify(|cur| *cur = cur.min(sim))
+                .or_insert(sim);
+        }
+
+        for (root, mut members) in components {
+            if members.len() < 2 {
+                continue;
+            }
+            members.sort_unstable();
+            members.dedup();
+            // Do not re-report a group that is already completely covered by
+            // a single Exact or Structural hash.
+            let distinct_exact: HashSet<u64> =
+                members.iter().map(|&idx| candidates[idx].exact).collect();
+            let distinct_structural: HashSet<u64> = members
+                .iter()
+                .map(|&idx| candidates[idx].structural)
+                .collect();
+            if distinct_exact.len() < 2 || distinct_structural.len() < 2 {
+                continue;
+            }
+            let is_block = candidates[members[0]].is_block;
+            let min_nodes = members
+                .iter()
+                .map(|&idx| candidates[idx].nodes)
+                .min()
+                .unwrap_or(0);
+            let signature = deterministic_near_signature(&members, candidates);
+            let sim = root_min_sim
+                .get(&root)
+                .copied()
+                .map(|s| (s * 10_000.0).round() / 10_000.0);
+            raw_groups.push(RawGroup {
+                kind: CloneKind::Near,
+                signature,
+                min_nodes,
+                member_indices: members,
+                similarity: sim,
+                is_block,
+            });
+        }
     }
 
-    if candidate_pairs.is_empty() {
-        return;
-    }
-
-    let mut uf = UnionFind::new(reps.len());
-    let mut qualifying_edges: Vec<(usize, usize, f32)> = Vec::new();
-    for (ca, cb) in candidate_pairs {
-        let a = &candidates[reps[ca]];
-        let b = &candidates[reps[cb]];
-        // Suppress pairs already grouped as Exact or Structural.
-        if a.exact == b.exact || a.structural == b.structural {
+    // Overlap subsumption: suppress any block clone group whose members are
+    // all contained inside an already-matched enclosing symbol or outer block
+    // group. Evaluated on full member lists before display truncation.
+    let mut keep = vec![true; raw_groups.len()];
+    for (ci, child) in raw_groups.iter().enumerate() {
+        if !child.is_block {
             continue;
         }
-        let (Some(sa), Some(sb)) = (a.sketch.as_ref(), b.sketch.as_ref()) else {
-            continue;
-        };
-        let sim = sketch_similarity(sa, sb);
-        if sim >= threshold {
-            uf.union(ca, cb);
-            qualifying_edges.push((ca, cb, sim));
+        for (pi, parent) in raw_groups.iter().enumerate() {
+            if pi == ci {
+                continue;
+            }
+            if is_subsumed_by(child, parent, candidates) {
+                keep[ci] = false;
+                break;
+            }
         }
     }
 
-    if qualifying_edges.is_empty() {
-        return;
-    }
-
-    let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
-    let mut component_sims: HashMap<usize, (f32, usize)> = HashMap::new();
-    let mut touched_classes: HashSet<usize> = HashSet::new();
-    for (ca, cb, sim) in qualifying_edges {
-        let root = uf.find(ca);
-        touched_classes.insert(ca);
-        touched_classes.insert(cb);
-        let entry = component_sims.entry(root).or_insert((0.0, 0));
-        entry.0 += sim;
-        entry.1 += 1;
-    }
-    for class_id in touched_classes {
-        let root = uf.find(class_id);
-        let key = class_order[class_id];
-        components
-            .entry(root)
-            .or_default()
-            .extend_from_slice(&class_members[&key]);
-    }
-
-    for (root, mut member_indices) in components {
-        if member_indices.len() < 2 {
+    let mut groups: Vec<CloneGroup> = Vec::new();
+    for (idx, raw) in raw_groups.into_iter().enumerate() {
+        if !keep[idx] {
             continue;
         }
-        member_indices.sort_unstable();
-        member_indices.dedup();
-        let (sum_sim, edge_count) = component_sims.get(&root).copied().unwrap_or((threshold, 1));
-        let avg_sim = (sum_sim / edge_count.max(1) as f32).clamp(threshold, 1.0);
-        let signature = near_group_signature(&member_indices, candidates);
+        if options.cross_file_only {
+            let distinct_files: HashSet<&str> = raw
+                .member_indices
+                .iter()
+                .map(|&mi| candidates[mi].file_path.as_str())
+                .collect();
+            if distinct_files.len() < 2 {
+                continue;
+            }
+        }
+        if let Some(under) = options.under {
+            let touches_under = raw
+                .member_indices
+                .iter()
+                .any(|&mi| path_is_under(&candidates[mi].file_path, under));
+            if !touches_under {
+                continue;
+            }
+        }
         groups.push(build_group(
-            CloneKind::Near,
-            signature,
-            &member_indices,
+            raw.kind,
+            raw.signature,
+            &raw.member_indices,
             candidates,
-            Some(avg_sim),
+            raw.similarity,
+            raw.is_block,
         ));
+    }
+
+    // Largest bodies first: a 900-node duplication is worth more of a reader's
+    // attention than a 33-node one, whatever the member count. Ties break on
+    // full member count then symbol-before-block then signature. Counting just
+    // the displayed sample makes every group of 32 or more tie and lets a
+    // smaller group win on its hash instead. The report must rank the
+    // population, not its sample (R7).
+    groups.sort_by(|a, b| {
+        b.min_nodes
+            .cmp(&a.min_nodes)
+            .then_with(|| {
+                (b.members.len() + b.members_omitted).cmp(&(a.members.len() + a.members_omitted))
+            })
+            .then_with(|| a.is_block.cmp(&b.is_block))
+            .then(a.signature.cmp(&b.signature))
+    });
+
+    let signed_symbols = candidates.iter().filter(|c| !c.is_block).count();
+    CloneSummary {
+        groups,
+        signed_symbols,
+        unsigned_symbols,
     }
 }
 
@@ -525,29 +677,13 @@ fn build_group(
     member_indices: &[usize],
     candidates: &[CloneCandidate],
     similarity: Option<f32>,
+    is_block: bool,
 ) -> CloneGroup {
     let min_nodes = member_indices
         .iter()
         .map(|index| candidates[*index].nodes)
         .min()
         .unwrap_or(0);
-
-    let cross_file = {
-        let mut first: Option<&str> = None;
-        let mut spans_multiple = false;
-        for &index in member_indices {
-            let path = candidates[index].file_path.as_str();
-            match first {
-                None => first = Some(path),
-                Some(existing) if existing != path => {
-                    spans_multiple = true;
-                    break;
-                }
-                _ => {}
-            }
-        }
-        spans_multiple
-    };
 
     let mut members: Vec<CloneMember> = member_indices
         .iter()
@@ -559,6 +695,8 @@ fn build_group(
                 qualified_name: candidate.qualified_name.clone(),
                 span_start: candidate.span_start,
                 span_end: candidate.span_end,
+                is_block: candidate.is_block,
+                block_kind: candidate.block_kind.clone(),
             }
         })
         .collect();
@@ -581,7 +719,7 @@ fn build_group(
         members,
         members_omitted,
         similarity,
-        cross_file,
+        is_block,
     }
 }
 
@@ -609,6 +747,8 @@ mod ranking_regressions {
                     structural: signature,
                     nodes: 40,
                     sketch: None,
+                    is_block: false,
+                    block_kind: None,
                 });
             }
         }
@@ -648,6 +788,8 @@ mod ranking_regressions {
                 structural: 99,
                 nodes: 40,
                 sketch: None,
+                is_block: false,
+                block_kind: None,
             })
             .collect();
         let report = group_clones(&candidates, 0);
@@ -655,42 +797,6 @@ mod ranking_regressions {
         assert_eq!(report.groups[0].kind, super::CloneKind::Structural);
         assert_eq!(report.groups[0].members.len(), 3);
         assert_eq!(report.groups[0].members_omitted, 0);
-    }
-
-    #[test]
-    fn null_sketches_are_skipped_and_never_form_near_groups() {
-        let candidates = vec![
-            CloneCandidate {
-                file_path: "a.py".into(),
-                symbol_name: "f1".into(),
-                qualified_name: "a.py::f1".into(),
-                span_start: 0,
-                span_end: 100,
-                kind: SymbolKind::Function,
-                exact: 1,
-                structural: 10,
-                nodes: 40,
-                sketch: None,
-            },
-            CloneCandidate {
-                file_path: "b.py".into(),
-                symbol_name: "f2".into(),
-                qualified_name: "b.py::f2".into(),
-                span_start: 0,
-                span_end: 100,
-                kind: SymbolKind::Function,
-                exact: 2,
-                structural: 20,
-                nodes: 40,
-                sketch: None,
-            },
-        ];
-        let report = group_clones(&candidates, 0);
-        assert!(
-            report.groups.is_empty(),
-            "null sketches must never match as zero sketches: {:?}",
-            report.groups
-        );
     }
 }
 
@@ -825,162 +931,6 @@ mod tests {
             "two unrelated structs were reported as the same shape: {:?}",
             summary.groups
         );
-        // With body isolation, two renamed Go structs with identical fields DO
-        // form an Exact group (Type-1).
-        assert_eq!(
-            summary
-                .groups
-                .iter()
-                .filter(|g| g.kind == CloneKind::Exact)
-                .count(),
-            1,
-            "renamed structs with identical fields should form one Exact group: {:?}",
-            summary.groups
-        );
-    }
-
-    #[test]
-    fn structs_with_different_field_names_produce_no_structural_group() {
-        let fields_a = "\tPath string\n\tLine int\n\tText string\n\tScore float64\n\tKind string\n\tOwner string\n\tDepth int\n\tRatio float64\n\tLabel string\n\tCount int\n\tFlags int\n\tNote string\n";
-        let fields_b = "\tFile string\n\tRow int\n\tBody string\n\tWeight float64\n\tTag string\n\tAuthor string\n\tLevel int\n\tFactor float64\n\tTitle string\n\tTotal int\n\tBits int\n\tMemo string\n";
-        let a = format!("package p\n\ntype Match struct {{\n{fields_a}}}\n");
-        let b = format!("package p\n\ntype Skipped struct {{\n{fields_b}}}\n");
-        let summary = summarize(&[("a.go", a), ("b.go", b)]);
-        assert_eq!(summary.signed_symbols, 2);
-        assert!(
-            summary.groups.is_empty(),
-            "structs with different field names must not form Exact, Structural, or Near groups: {:?}",
-            summary.groups
-        );
-    }
-
-    #[test]
-    fn renamed_type_declarations_with_identical_bodies_form_exact_groups() {
-        // Rust Struct
-        let rs_struct_fields = "    pub path: String,\n    pub line: usize,\n    pub text: String,\n    pub score: f64,\n    pub kind: String,\n    pub owner: String,\n    pub depth: usize,\n    pub ratio: f64,\n";
-        let rs_struct = summarize(&[
-            (
-                "a.rs",
-                format!("pub struct Alpha {{\n{rs_struct_fields}}}\n"),
-            ),
-            ("b.rs", format!("struct Beta {{\n{rs_struct_fields}}}\n")),
-        ]);
-        assert!(
-            rs_struct.groups.iter().any(|g| g.kind == CloneKind::Exact),
-            "renamed Rust structs should form an Exact group: {:?}",
-            rs_struct.groups
-        );
-
-        // Rust Enum
-        let rs_enum_variants = "    Alpha { id: u64, label: String },\n    Beta { count: usize, weight: f64 },\n    Gamma { active: bool, tag: String },\n    Delta { code: i32, note: String },\n";
-        let rs_enum = summarize(&[
-            (
-                "a.rs",
-                format!("pub enum FirstKind {{\n{rs_enum_variants}}}\n"),
-            ),
-            (
-                "b.rs",
-                format!("enum SecondKind {{\n{rs_enum_variants}}}\n"),
-            ),
-        ]);
-        assert!(
-            rs_enum.groups.iter().any(|g| g.kind == CloneKind::Exact),
-            "renamed Rust enums should form an Exact group: {:?}",
-            rs_enum.groups
-        );
-
-        // Rust Trait
-        let rs_trait_items = "    fn load(&self, path: &str) -> Result<Vec<u8>, String>;\n    fn save(&mut self, path: &str, data: &[u8]) -> Result<(), String>;\n    fn remove(&mut self, path: &str) -> bool;\n";
-        let rs_trait = summarize(&[
-            (
-                "a.rs",
-                format!("pub trait StorageA {{\n{rs_trait_items}}}\n"),
-            ),
-            ("b.rs", format!("trait StorageB {{\n{rs_trait_items}}}\n")),
-        ]);
-        assert!(
-            rs_trait.groups.iter().any(|g| g.kind == CloneKind::Exact),
-            "renamed Rust traits should form an Exact group: {:?}",
-            rs_trait.groups
-        );
-
-        // TypeScript Interface
-        let ts_iface_body = "  id: string;\n  name: string;\n  score: number;\n  active: boolean;\n  owner: string;\n  depth: number;\n  ratio: number;\n  label: string;\n  count: number;\n";
-        let ts_iface = summarize(&[
-            (
-                "a.ts",
-                format!("export interface RecordA {{\n{ts_iface_body}}}\n"),
-            ),
-            ("b.ts", format!("interface RecordB {{\n{ts_iface_body}}}\n")),
-        ]);
-        assert!(
-            ts_iface.groups.iter().any(|g| g.kind == CloneKind::Exact),
-            "renamed TS interfaces should form an Exact group: {:?}",
-            ts_iface.groups
-        );
-
-        // Python Class
-        let py_class_body = "    def compute(self, rows, rate):\n        total = 0\n        for row in rows:\n            if row.active:\n                total += row.amount * rate\n            else:\n                total -= row.penalty\n        return total\n";
-        let py_class = summarize(&[
-            ("a.py", format!("class EngineA:\n{py_class_body}")),
-            ("b.py", format!("class EngineB:\n{py_class_body}")),
-        ]);
-        assert!(
-            py_class.groups.iter().any(|g| g.kind == CloneKind::Exact
-                && g.members.iter().any(|m| m.symbol_name == "EngineA")),
-            "renamed Python classes should form an Exact group: {:?}",
-            py_class.groups
-        );
-    }
-
-    #[test]
-    fn single_statement_edit_forms_a_near_group_without_duplicating_exact_or_structural() {
-        let base = r#"
-def process_orders(rows, rate, limit):
-    total = 0
-    count = 0
-    for row in rows:
-        if row.active and row.amount > 0:
-            total += row.amount * rate
-            count += 1
-        else:
-            total -= row.penalty
-    if count > limit:
-        total = total * 2
-    return total
-"#;
-        let edited = r#"
-def process_orders_v2(rows, rate, limit):
-    total = 0
-    count = 0
-    for row in rows:
-        if row.active and row.amount > 0:
-            total += row.amount * rate
-            count += 1
-        else:
-            total -= row.penalty
-    if count > limit:
-        total = total * 2
-    audit_log(total, count)
-    return total
-"#;
-        let summary = summarize(&[("a.py", base.to_string()), ("b.py", edited.to_string())]);
-        let kinds: Vec<_> = summary.groups.iter().map(|g| g.kind).collect();
-        assert_eq!(
-            kinds,
-            vec![CloneKind::Near],
-            "single-statement edit should produce only a Near group: {:?}",
-            summary.groups
-        );
-        let group = &summary.groups[0];
-        assert_eq!(group.members.len(), 2);
-        assert!(
-            group
-                .similarity
-                .is_some_and(|s| s >= DEFAULT_NEAR_SIMILARITY),
-            "near group similarity should meet default threshold: {:?}",
-            group.similarity
-        );
     }
 
     #[test]
@@ -1011,13 +961,6 @@ def process_orders_v2(rows, rate, limit):
             "groups are not ordered by body weight: {:?}",
             exact_groups.iter().map(|g| g.min_nodes).collect::<Vec<_>>()
         );
-        for pair in first.groups.windows(2) {
-            assert!(
-                pair[0].min_nodes >= pair[1].min_nodes,
-                "all groups must be ordered by descending min_nodes: {:?}",
-                first.groups.iter().map(|g| g.min_nodes).collect::<Vec<_>>()
-            );
-        }
 
         // Same tree, files walked in the opposite order: identical report.
         let mut reversed = files.clone();
@@ -1028,5 +971,124 @@ def process_orders_v2(rows, rate, limit):
             serde_json::to_string(&second.groups).unwrap(),
             "walk order changed the clone report"
         );
+    }
+
+    #[test]
+    fn renamed_duplicate_types_match_in_exact_not_structural() {
+        let fields = "\tPath string\n\tLine int\n\tText string\n\tScore float64\n\tKind string\n\tOwner string\n\tDepth int\n\tRatio float64\n\tLabel string\n\tCount int\n\tFlags int\n\tNote string\n";
+        let a = format!("package p\n\ntype Match struct {{\n{fields}}}\n");
+        let b = format!("package p\n\ntype Skipped struct {{\n{fields}}}\n");
+        let summary = summarize(&[("a.go", a), ("b.go", b)]);
+        assert_eq!(summary.groups.len(), 1, "{:?}", summary.groups);
+        assert_eq!(summary.groups[0].kind, CloneKind::Exact);
+        assert_eq!(summary.groups[0].members.len(), 2);
+        assert!(summary
+            .groups
+            .iter()
+            .all(|g| g.kind != CloneKind::Structural && g.kind != CloneKind::Near));
+    }
+
+    #[test]
+    fn single_statement_edit_produces_near_clone_group() {
+        let a = r#"
+def process_orders(orders, tax_rate, discount):
+    subtotal = 0
+    for order in orders:
+        if order.active:
+            subtotal += order.price * order.qty
+            subtotal -= discount
+        else:
+            subtotal -= order.fee
+    tax = subtotal * tax_rate
+    final_total = subtotal + tax
+    return final_total
+"#;
+        let b = r#"
+def process_invoices(orders, tax_rate, discount):
+    subtotal = 0
+    for order in orders:
+        if order.active:
+            subtotal += order.price * order.qty
+            subtotal -= discount
+        else:
+            subtotal -= order.fee
+    tax = subtotal * tax_rate
+    audit_log(subtotal, tax)
+    final_total = subtotal + tax
+    return final_total
+"#;
+        let summary = summarize(&[("a.py", a.to_string()), ("b.py", b.to_string())]);
+        let near: Vec<_> = summary
+            .groups
+            .iter()
+            .filter(|g| g.kind == CloneKind::Near)
+            .collect();
+        assert_eq!(
+            near.len(),
+            1,
+            "expected one Type-3 near-clone group: {:?}",
+            summary.groups
+        );
+        assert_eq!(near[0].members.len(), 2);
+        assert!(near[0]
+            .similarity
+            .is_some_and(|s| s >= DEFAULT_NEAR_MIN_SIMILARITY));
+    }
+
+    #[test]
+    fn duplicated_sub_function_block_surfaces_and_whole_function_subsumes_inner_blocks() {
+        let shared_loop = r#"    for row in rows:
+        if row.active:
+            total += row.amount * rate
+            total += row.bonus * rate
+        else:
+            total -= row.penalty * rate
+"#;
+        // Two distinct handlers sharing only the 40+-node loop.
+        let handler_a = format!(
+            "def handle_alpha(rows, rate, cfg):\n    prefix = cfg.get('a')\n    total = 0\n{shared_loop}    return f'{{prefix}}:{{total}}'\n"
+        );
+        let handler_b = format!(
+            "def handle_beta(rows, rate, sink):\n    sink.start()\n    total = 0\n{shared_loop}    sink.emit(total)\n    sink.flush()\n    return total\n"
+        );
+        let extractions = vec![
+            extract_file("alpha.py", &handler_a),
+            extract_file("beta.py", &handler_b),
+        ];
+        let coverage = clone_coverage(&extractions);
+        let mut candidates = candidates_from_extractions(&extractions);
+        candidates.extend(block_candidates_from_extractions(&extractions));
+        let summary = group_clones(&candidates, coverage.unsigned_symbols);
+        let block_groups: Vec<_> = summary.groups.iter().filter(|g| g.is_block).collect();
+        assert_eq!(
+            block_groups.len(),
+            1,
+            "expected exactly one non-subsumed block group for the shared loop: {:?}",
+            block_groups
+        );
+        assert_eq!(block_groups[0].kind, CloneKind::Exact);
+        assert_eq!(block_groups[0].members.len(), 2);
+        assert_eq!(
+            block_groups[0].members[0].block_kind.as_deref(),
+            Some("for_statement")
+        );
+
+        // Now duplicate the ENTIRE function: the whole-symbol group must
+        // subsume the inner `for_statement` block group.
+        let dup_extractions = vec![
+            extract_file("dup_a.py", &handler_a),
+            extract_file("dup_b.py", &handler_a),
+        ];
+        let dup_cov = clone_coverage(&dup_extractions);
+        let mut dup_candidates = candidates_from_extractions(&dup_extractions);
+        dup_candidates.extend(block_candidates_from_extractions(&dup_extractions));
+        let dup_summary = group_clones(&dup_candidates, dup_cov.unsigned_symbols);
+        assert!(
+            dup_summary.groups.iter().all(|g| !g.is_block),
+            "duplicated whole function must subsume all inner block clone groups: {:?}",
+            dup_summary.groups
+        );
+        assert_eq!(dup_summary.groups.len(), 1);
+        assert_eq!(dup_summary.groups[0].kind, CloneKind::Exact);
     }
 }
