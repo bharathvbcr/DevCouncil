@@ -12,7 +12,8 @@ use crate::schema::{
     MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
     MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V31_TO_V32,
     MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34, MIGRATION_V34_TO_V35, MIGRATION_V35_TO_V36,
-    MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V3_TO_V4,
+    MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
+    MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41,
     MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
     MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
     READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
@@ -520,13 +521,32 @@ impl Store {
         conn.execute_batch(MIGRATION_V38_TO_V39)
     }
 
-    /// The v40 rung: add `file_payloads.index_stub_json`,
+    /// The v40 rung: create `payload_route_sites` and `idx_payload_nodes_name`
+    /// ([`MIGRATION_V39_TO_V40`]) and add nullable `file_payloads.route_sites_bytes`
+    /// ([`MIGRATION_V39_TO_V40_BYTES_COLUMN`]). Existing pre-v40 payloads keep
+    /// `route_sites_bytes = NULL` because durable payloads strip `source_code`,
+    /// so `route_map_from_store` falls back cleanly until those payloads are rebuilt.
+    fn migrate_to_v40(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V39_TO_V40)?;
+        if !Self::has_column(conn, "file_payloads", "route_sites_bytes")? {
+            conn.execute_batch(MIGRATION_V39_TO_V40_BYTES_COLUMN)?;
+        }
+        Ok(())
+    }
+
+    /// The v41 rung: create `generation_summary_snapshots` ([`MIGRATION_V40_TO_V41`]).
+    fn migrate_to_v41(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V40_TO_V41)?;
+        Ok(())
+    }
+
+    /// The v42 rung: add `file_payloads.index_stub_json`,
     /// `generations.resolution_budget_json`, and `analysis_contribution_rows`
-    /// ([`crate::schema::MIGRATION_V39_TO_V40`]).
+    /// ([`crate::schema::MIGRATION_V41_TO_V42`]).
     ///
     /// Each `ADD COLUMN` is probed individually so a partially migrated store
     /// or re-entrant opener converges cleanly.
-    fn migrate_to_v40(conn: &Connection) -> Result<()> {
+    fn migrate_to_v42(conn: &Connection) -> Result<()> {
         if !Self::has_column(conn, "file_payloads", "index_stub_json")? {
             conn.execute_batch("ALTER TABLE file_payloads ADD COLUMN index_stub_json BLOB;")?;
         }
@@ -1097,6 +1117,8 @@ impl Store {
             Self::migrate_to_v38(tx)?;
             Self::migrate_to_v39(tx)?;
             Self::migrate_to_v40(tx)?;
+            Self::migrate_to_v41(tx)?;
+            Self::migrate_to_v42(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1574,6 +1596,16 @@ impl Store {
             Self::migrate_to_v40(conn)?;
             conn.execute("PRAGMA user_version = 40", [])?;
             version = 40;
+        }
+        if version == 40 {
+            Self::migrate_to_v41(conn)?;
+            conn.execute("PRAGMA user_version = 41", [])?;
+            version = 41;
+        }
+        if version == 41 {
+            Self::migrate_to_v42(conn)?;
+            conn.execute("PRAGMA user_version = 42", [])?;
+            version = 42;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

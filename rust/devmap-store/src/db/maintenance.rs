@@ -951,6 +951,8 @@ impl Store {
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_routes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
+        tx.prepare_cached("DELETE FROM payload_route_sites WHERE payload_id = ?1")?
+            .execute(params![payload_id])?;
         Ok(fts)
     }
 
@@ -1064,6 +1066,10 @@ impl Store {
             )?;
             tx.execute(
                 "DELETE FROM generation_edge_snapshots WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_summary_snapshots WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(

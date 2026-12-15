@@ -1537,3 +1537,281 @@ void use_unique() {
         );
     }
 }
+
+#[test]
+fn cpp_stdlib_smart_pointer_factories_resolve_methods_and_constructor_edges() {
+    let source = "\
+struct Service {
+    explicit Service(int id) {}
+    void zzrun() {}
+};
+
+void use_unique() {
+    auto p = std::make_unique<Service>(1);
+    p->zzrun();
+}
+
+void use_shared() {
+    auto q = std::make_shared<Service>(1);
+    q->zzrun();
+}
+
+void use_unqualified() {
+    using namespace std;
+    auto r = make_unique<Service>(1);
+    r->zzrun();
+}
+";
+    for caller in [
+        "a.cpp::use_unique",
+        "a.cpp::use_shared",
+        "a.cpp::use_unqualified",
+    ] {
+        let targets = calls_from(&[("a.cpp", source)], caller);
+        assert!(
+            targets.iter().any(|t| t == "a.cpp::Service.zzrun"),
+            "{caller}: expected method edge a.cpp::Service.zzrun, got {targets:?}"
+        );
+        assert!(
+            targets.iter().any(|t| t == "a.cpp::Service"),
+            "{caller}: expected constructor edge a.cpp::Service, got {targets:?}"
+        );
+    }
+}
+
+#[test]
+fn cpp_in_repo_template_factory_resolves_auto_receiver_methods() {
+    let header = "\
+struct Service {
+    explicit Service(int id) {}
+    void zzrun() {}
+};
+
+template <typename T>
+std::unique_ptr<T> build() {
+    return std::make_unique<T>(1);
+}
+
+namespace fac {
+template <class T>
+std::shared_ptr<T> create(int id) {
+    return std::make_shared<T>(id);
+}
+}
+";
+    let main_src = "\
+#include \"service.hpp\"
+
+void use_build() {
+    auto p = build<Service>();
+    p->zzrun();
+}
+
+void use_ns_create() {
+    auto q = fac::create<Service>(1);
+    q->zzrun();
+}
+";
+    let files = [("service.hpp", header), ("main.cpp", main_src)];
+    for caller in ["main.cpp::use_build", "main.cpp::use_ns_create"] {
+        let targets = calls_from(&files, caller);
+        assert!(
+            targets.iter().any(|t| t == "service.hpp::Service.zzrun"),
+            "{caller}: expected service.hpp::Service.zzrun, got {targets:?}"
+        );
+    }
+}
+
+#[test]
+fn cpp_raii_stack_and_brace_constructors_emit_calls_and_resolve_auto_brace() {
+    let source = "\
+struct Service {
+    explicit Service(int id) {}
+    void zzrun() {}
+};
+
+void auto_brace() {
+    auto s = Service{1};
+    s.zzrun();
+}
+
+void stack_direct() {
+    Service s(1);
+    s.zzrun();
+}
+
+void stack_brace() {
+    Service s{1};
+    s.zzrun();
+}
+
+Service return_brace() {
+    return Service{1};
+}
+
+void copy_brace_no_duplicate() {
+    Service s = Service{1};
+    s.zzrun();
+}
+";
+    for caller in [
+        "a.cpp::auto_brace",
+        "a.cpp::stack_direct",
+        "a.cpp::stack_brace",
+        "a.cpp::copy_brace_no_duplicate",
+    ] {
+        let targets = calls_from(&[("a.cpp", source)], caller);
+        assert!(
+            targets.iter().any(|t| t == "a.cpp::Service"),
+            "{caller}: expected constructor edge a.cpp::Service, got {targets:?}"
+        );
+        assert!(
+            targets.iter().any(|t| t == "a.cpp::Service.zzrun"),
+            "{caller}: expected method edge a.cpp::Service.zzrun, got {targets:?}"
+        );
+    }
+
+    let ret_targets = calls_from(&[("a.cpp", source)], "a.cpp::return_brace");
+    assert!(
+        ret_targets.iter().any(|t| t == "a.cpp::Service"),
+        "return_brace: expected constructor edge a.cpp::Service, got {ret_targets:?}"
+    );
+
+    let ext = devmap_extract::extract_file("a.cpp", source);
+    let copy_ctor_calls = ext
+        .calls
+        .iter()
+        .filter(|c| {
+            c.caller_symbol.as_deref() == Some("a.cpp::copy_brace_no_duplicate")
+                && c.callee_name == "Service"
+        })
+        .count();
+    assert_eq!(
+        copy_ctor_calls, 1,
+        "Service s = Service{{1}} must emit exactly one constructor call, got {copy_ctor_calls}"
+    );
+}
+
+#[test]
+fn cpp_template_and_stack_constructor_guardrails_abstain_cleanly() {
+    let source = "\
+struct Service {
+    explicit Service(int id) {}
+    void zzrun() {}
+};
+
+template <typename... Ts>
+std::unique_ptr<Service> variadic_factory() { return nullptr; }
+
+template <int N, typename T>
+std::unique_ptr<T> nontype_param_factory() { return nullptr; }
+
+template <>
+std::unique_ptr<Service> specialized_factory<Service>() { return nullptr; }
+
+void refused_constructions() {
+    int a(1);
+    int b{2};
+    auto c = int{3};
+    Service arr[2] = {};
+    Service* ptr(nullptr);
+    Service proto(int);
+    Service vexing();
+    struct { int x; } anon{1};
+}
+
+void refused_template_calls() {
+    auto x = nontype_param_factory<42, Service>();
+    x->zzrun();
+}
+";
+    let ext = devmap_extract::extract_file("a.cpp", source);
+    assert!(
+        ext.cpp_template_fn_facts.is_empty(),
+        "variadic, non-type, and specialized templates must abstain, got {:?}",
+        ext.cpp_template_fn_facts
+    );
+    assert!(
+        ext.cpp_call_type_args.is_empty(),
+        "calls with non-type template args must abstain, got {:?}",
+        ext.cpp_call_type_args
+    );
+    let refused_calls: Vec<_> = ext
+        .calls
+        .iter()
+        .filter(|c| c.caller_symbol.as_deref() == Some("a.cpp::refused_constructions"))
+        .collect();
+    assert!(
+        refused_calls.is_empty(),
+        "primitives, arrays, pointers, prototypes, and anonymous structs must emit no constructor calls, got {refused_calls:?}"
+    );
+
+    let targets = calls_from(&[("a.cpp", source)], "a.cpp::refused_template_calls");
+    assert!(
+        !targets.iter().any(|t| t == "a.cpp::Service.zzrun"),
+        "non-type template call must not guess Service.zzrun, got {targets:?}"
+    );
+
+    // Non-C++ files must omit the new fields from serialized JSON (zero payload growth).
+    let py_ext = devmap_extract::extract_file("a.py", "def f():\n    return 1\n");
+    let py_json = serde_json::to_string(&py_ext).expect("serialize python extraction");
+    assert!(
+        !py_json.contains("cpp_template_fn_facts") && !py_json.contains("cpp_call_type_args"),
+        "non-C++ payloads must omit C++ template fields"
+    );
+}
+
+#[test]
+fn cpp_template_facts_participate_in_deterministic_resolver_fingerprints() {
+    let base_src = "\
+struct Service { void zzrun() {} };
+template <typename T> std::unique_ptr<T> build() { return std::make_unique<T>(); }
+void f() { auto p = build<Service>(); p->zzrun(); }
+";
+    let changed_src = "\
+struct Service { void zzrun() {} };
+struct Other { void zzrun() {} };
+template <typename T> std::unique_ptr<T> build() { return std::make_unique<T>(); }
+void f() { auto p = build<Other>(); p->zzrun(); }
+";
+    let ext1 = devmap_extract::extract_file("a.cpp", base_src);
+    let ext2 = devmap_extract::extract_file("a.cpp", changed_src);
+
+    let mut r1 = Resolver::new();
+    r1.index_extractions(std::slice::from_ref(&ext1));
+    let res1_a = r1
+        .resolve_all_with_limits_reusing(
+            std::slice::from_ref(&ext1),
+            devmap_resolve::ResolutionLimits::default(),
+            std::collections::BTreeMap::new(),
+        )
+        .expect("resolve 1a");
+
+    let mut r1_repeat = Resolver::new();
+    r1_repeat.index_extractions(std::slice::from_ref(&ext1));
+    let res1_b = r1_repeat
+        .resolve_all_with_limits_reusing(
+            std::slice::from_ref(&ext1),
+            devmap_resolve::ResolutionLimits::default(),
+            std::collections::BTreeMap::new(),
+        )
+        .expect("resolve 1b");
+    assert_eq!(
+        res1_a.produced["a.cpp"].index_deps, res1_b.produced["a.cpp"].index_deps,
+        "per-file dependency fingerprints must be deterministic"
+    );
+
+    let mut r2 = Resolver::new();
+    r2.index_extractions(std::slice::from_ref(&ext2));
+    let res2 = r2
+        .resolve_all_with_limits_reusing(
+            std::slice::from_ref(&ext2),
+            devmap_resolve::ResolutionLimits::default(),
+            std::collections::BTreeMap::new(),
+        )
+        .expect("resolve 2");
+    assert_ne!(
+        res1_a.produced["a.cpp"].index_deps, res2.produced["a.cpp"].index_deps,
+        "changing C++ call-site template args must change per-file dependency fingerprints"
+    );
+}

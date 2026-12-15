@@ -311,6 +311,18 @@ impl Fingerprint for devmap_extract::model::KotlinCallTypeArg {
     }
 }
 
+impl Fingerprint for devmap_extract::model::CppTemplateFnFact {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
+impl Fingerprint for devmap_extract::model::CppCallTypeArg {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
 impl Fingerprint for PythonImportBind {
     fn fingerprint(&self, h: &mut deps::DetHasher) {
         deps::fingerprint_debug(self, h);
@@ -863,6 +875,14 @@ pub struct Resolver {
     /// `Class<T>` arguments recorded on the Kotlin call initializing that binding.
     kotlin_binding_type_args:
         TrackedMap<(String, String, String), devmap_extract::model::KotlinCallTypeArg>,
+    /// `(file, symbol qualified name)` -> C++ template function type-parameter
+    /// list (`Extraction::cpp_template_fn_facts`).
+    cpp_template_fn_facts: TrackedMap<(String, String), devmap_extract::model::CppTemplateFnFact>,
+    /// `(file, scope, local_or_field_name)` -> explicit C++ template type
+    /// arguments recorded on the call initializing that binding (`None` when
+    /// conflicting type argument lists bind the same name in one scope).
+    cpp_binding_type_args:
+        TrackedMap<(String, String, String), Option<devmap_extract::model::CppCallTypeArg>>,
     /// `(file, enclosing symbol, bare type name)` to how many `Type`
     /// references with no assigned name a Swift declaration makes of it. A
     /// callable that writes `-> Inner` makes one; a generic clause adds another.
@@ -1223,6 +1243,8 @@ impl Resolver {
             swift_type_aliases: TrackedMap::new(TableId::SwiftTypeAliases),
             kotlin_fn_facts: TrackedMap::new(TableId::KotlinFnFacts),
             kotlin_binding_type_args: TrackedMap::new(TableId::KotlinBindingTypeArgs),
+            cpp_template_fn_facts: TrackedMap::new(TableId::CppTemplateFnFacts),
+            cpp_binding_type_args: TrackedMap::new(TableId::CppBindingTypeArgs),
             swift_unassigned_type_mentions: TrackedMap::new(TableId::SwiftUnassignedTypeMentions),
             swift_type_header_mentions: TrackedSet::new(TableId::SwiftTypeHeaderMentions),
             jvm_package_symbols: TrackedMap::new(TableId::JvmPackageSymbols),
@@ -1392,6 +1414,8 @@ impl Resolver {
         self.swift_type_aliases.write_fingerprints(&mut out);
         self.kotlin_fn_facts.write_fingerprints(&mut out);
         self.kotlin_binding_type_args.write_fingerprints(&mut out);
+        self.cpp_template_fn_facts.write_fingerprints(&mut out);
+        self.cpp_binding_type_args.write_fingerprints(&mut out);
         self.swift_unassigned_type_mentions
             .write_fingerprints(&mut out);
         self.swift_type_header_mentions.write_fingerprints(&mut out);
@@ -1603,6 +1627,7 @@ mod references;
 mod seams;
 
 mod import_path;
+use import_path::{ImportMatchKind, ResolvedImportTarget};
 
 mod java_routes;
 mod jvm_imports;

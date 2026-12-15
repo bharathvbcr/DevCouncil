@@ -2089,7 +2089,47 @@ CREATE INDEX IF NOT EXISTS idx_generation_package_deps_target
     ON generation_package_deps(generation_id, target_package_id);
 "#;
 
-/// v40: proportional incremental resolution with store splicing and per-file
+/// v40: store extracted HTTP client call sites per payload (`payload_route_sites`)
+/// so `routes`, `shape-check`, and `api-impact` avoid per-call full-tree disk scans,
+/// and add `idx_payload_nodes_name` on `payload_nodes(name)` so `doc-drift` can
+/// query only referenced symbol names without loading the entire symbol table.
+pub const MIGRATION_V39_TO_V40: &str = r#"
+CREATE TABLE IF NOT EXISTS payload_route_sites (
+    payload_id       INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file      INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    line             INTEGER NOT NULL,
+    url              TEXT NOT NULL,
+    verb             TEXT NOT NULL,
+    response_var     TEXT NOT NULL,
+    keys_json        TEXT NOT NULL,
+    unreadable_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_payload_nodes_name
+    ON payload_nodes(name);
+"#;
+
+/// v40: nullable per-payload byte count recorded when HTTP client call sites
+/// were scanned from source text; `NULL` means the payload has no indexed
+/// client site data (e.g. migrated from v39) and readers fall back to disk.
+pub const MIGRATION_V39_TO_V40_BYTES_COLUMN: &str = r#"
+ALTER TABLE file_payloads ADD COLUMN route_sites_bytes INTEGER;
+"#;
+
+/// v41: persist precomputed per-generation symbol-name, file-metadata, and
+/// bounded unattributed-site summary snapshots so `explore`, `neighbors`, and
+/// `impact` avoid live `payload_nodes`, `unresolved_rows`, and `file_payloads`
+/// scans. Additive table only, so `MIN_READER_SCHEMA_VERSION` stays at 30.
+pub const MIGRATION_V40_TO_V41: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_summary_snapshots (
+    generation_id  INTEGER PRIMARY KEY,
+    format_version INTEGER NOT NULL,
+    snapshot_blob  BLOB NOT NULL
+) WITHOUT ROWID;
+"#;
+
+/// v42: proportional incremental resolution with store splicing and per-file
 /// analysis contributions.
 ///
 /// - `file_payloads.index_stub_json`: zstd-compressed `ExtractionIndexStub`
@@ -2104,7 +2144,7 @@ CREATE INDEX IF NOT EXISTS idx_generation_package_deps_target
 ///
 /// Purely additive (nullable columns and a new table that v30 readers never
 /// select), so `MIN_READER_SCHEMA_VERSION` stays 30.
-pub const MIGRATION_V39_TO_V40: &str = r#"
+pub const MIGRATION_V41_TO_V42: &str = r#"
 ALTER TABLE file_payloads ADD COLUMN index_stub_json BLOB;
 ALTER TABLE generations ADD COLUMN resolution_budget_json TEXT;
 CREATE TABLE IF NOT EXISTS analysis_contribution_rows (
@@ -2120,7 +2160,7 @@ CREATE INDEX IF NOT EXISTS idx_analysis_contribution_rows_closed
     ON analysis_contribution_rows(valid_to) WHERE valid_to IS NOT NULL;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 40;
+pub const CURRENT_SCHEMA_VERSION: i32 = 42;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2174,6 +2214,8 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (38, 30),
     (39, 30),
     (40, 30),
+    (41, 30),
+    (42, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2272,9 +2314,15 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V37_TO_V38,
     // v39 adds generation-scoped package boundary tables.
     MIGRATION_V38_TO_V39,
-    // v40 adds `index_stub_json`, `resolution_budget_json`, and
-    // `analysis_contribution_rows`.
+    // v40 adds `payload_route_sites`, `idx_payload_nodes_name`, and
+    // `file_payloads.route_sites_bytes`.
     MIGRATION_V39_TO_V40,
+    MIGRATION_V39_TO_V40_BYTES_COLUMN,
+    // v41 adds `generation_summary_snapshots` for precomputed symbol, file, and ledger summaries.
+    MIGRATION_V40_TO_V41,
+    // v42 adds `index_stub_json`, `resolution_budget_json`, and
+    // `analysis_contribution_rows`.
+    MIGRATION_V41_TO_V42,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

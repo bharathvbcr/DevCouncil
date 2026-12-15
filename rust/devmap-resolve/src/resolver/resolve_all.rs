@@ -421,14 +421,17 @@ impl Resolver {
                 // returns it — but it is one dependency, so one edge.
                 let mut path_loaded: BTreeSet<String> = BTreeSet::new();
                 for imp in &ext.imports {
-                    let targets = match &imp.path_load {
+                    let targets: Vec<ResolvedImportTarget> = match &imp.path_load {
                         // A `sys.path` entry is not an import of anything.
                         Some(load) if load.kind == PathLoadKind::SearchDirectory => continue,
                         Some(load) => match self.resolve_loaded_module(ext, imp, load) {
                             // Already linked: neither a second edge nor a
                             // spurious "resolved to nothing" row.
                             Some(target) if !path_loaded.insert(target.clone()) => continue,
-                            resolved => resolved.into_iter().collect(),
+                            resolved => resolved
+                                .into_iter()
+                                .map(ResolvedImportTarget::exact)
+                                .collect(),
                         },
                         None => self.resolve_import_targets_or_search_dirs(ext, imp),
                     };
@@ -463,14 +466,25 @@ impl Resolver {
                             site: None,
                         });
                     }
-                    let edge_targets = if ext.language == "go" {
-                        self.go_import_edge_targets(&targets)
+                    let edge_targets: Vec<ResolvedImportTarget> = if ext.language == "go" {
+                        let paths: Vec<String> = targets
+                            .into_iter()
+                            .map(ResolvedImportTarget::into_path)
+                            .collect();
+                        self.go_import_edge_targets(&paths)
+                            .into_iter()
+                            .map(ResolvedImportTarget::exact)
+                            .collect()
                     } else if ext.language == "swift" {
                         self.swift_import_edge_targets(&imp.module_specifier)
+                            .into_iter()
+                            .map(ResolvedImportTarget::exact)
+                            .collect()
                     } else {
                         targets
                     };
-                    for target_f in edge_targets {
+                    for target in edge_targets {
+                        let target_f = target.path;
                         // X41. An import that names the file it is written in
                         // is a real statement about the module tree — `mod
                         // tests { use super::*; }` — and not a dependency
@@ -484,17 +498,27 @@ impl Resolver {
                         if target_f == ext.file_path {
                             continue;
                         }
+                        let resolution = match target.kind {
+                            ImportMatchKind::Exact => Arc::new(Resolution::ImportScoped {
+                                target_symbol: target_f.clone(),
+                                target_file: target_f.clone(),
+                                imported_from: imp.module_specifier.clone(),
+                            }),
+                            ImportMatchKind::BasenameFallback => {
+                                Arc::new(Resolution::UniqueGlobal {
+                                    target_symbol: target_f.clone(),
+                                    target_file: target_f.clone(),
+                                    family,
+                                })
+                            }
+                        };
                         edges.push(ResolvedEdge::resolved(
                             ext.file_path.clone(),
                             target_f.clone(),
                             ext.file_path.clone(),
-                            target_f.clone(),
+                            target_f,
                             EdgeKind::Imports,
-                            Arc::new(Resolution::ImportScoped {
-                                target_symbol: target_f.clone(),
-                                target_file: target_f,
-                                imported_from: imp.module_specifier.clone(),
-                            }),
+                            resolution,
                             Some(imp.raw_import.clone()),
                         ));
                     }
@@ -1271,8 +1295,9 @@ impl Resolver {
 
                     // 1c. `super.m()` names the nearest supertype that declares
                     // `m` — static dispatch, so an override in a subtype is not a
-                    // candidate. Kotlin records the receiver as `super`; every
-                    // other family keeps the refusal below.
+                    // candidate. Kotlin uses `super_method_target`; Java uses its
+                    // package-aware `jvm_heritage` route (`java_super_call_resolution`),
+                    // leaving abstentions to the fail-closed super guard below.
                     if resolution.is_none()
                         && family == LangFamily::Kotlin
                         && call.receiver_expr.as_deref() == Some("super")
@@ -1287,6 +1312,14 @@ impl Resolver {
                                     receiver_type,
                                 }));
                             }
+                        }
+                    }
+                    if resolution.is_none()
+                        && ext.language == "java"
+                        && call.receiver_expr.as_deref() == Some("super")
+                    {
+                        if let Some(found) = self.java_super_call_resolution(ext, call) {
+                            resolution = Some(Arc::new(found));
                         }
                     }
 
@@ -1372,7 +1405,10 @@ impl Resolver {
                     // Java. The two languages sit in different families, so the
                     // typed-receiver map cannot join them; the package headers
                     // and the member's own declaration can.
-                    if resolution.is_none() && (family == LangFamily::Kotlin || ext.language == "java") {
+                    if resolution.is_none()
+                        && (family == LangFamily::Kotlin || ext.language == "java")
+                        && call.receiver_expr.as_deref() != Some("super")
+                    {
                         let qualified_recv = call
                             .receiver_chain
                             .as_ref()
@@ -1846,6 +1882,23 @@ impl Resolver {
                                 }
                                 cpp_using::CppQualifiedVerdict::Unmatched => {}
                             }
+                        }
+                    }
+
+                    // 2c''-smartptr. C++ stdlib smart-pointer factories
+                    // (`std::make_unique<Service>(...)`, `std::make_shared<Service>(...)`):
+                    // emit a constructor `Calls -> Service` edge when the explicit
+                    // template type argument resolves unambiguously to an in-repo
+                    // nominal type and no in-repo function of that name bound.
+                    if family == LangFamily::CStyle
+                        && cpp_using::is_cpp_extraction(ext)
+                        && resolution
+                            .as_deref()
+                            .is_none_or(|r| matches!(r, Resolution::Unresolved { .. }))
+                    {
+                        if let Some(found) = self.resolve_cpp_stdlib_smart_ptr_ctor(ext, call) {
+                            resolution = Some(Arc::new(found));
+                            cpp_class = None;
                         }
                     }
 

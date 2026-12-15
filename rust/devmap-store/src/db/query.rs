@@ -1,11 +1,11 @@
 use super::{
     append_kinds, append_languages, append_narrowing, append_paths, checked_min_confidence,
     checked_span, decode_stored_outcome, distinct_kinds, fts_match_query, literal_predicate,
-    lock_conn, refusal, sqlite_limit, stored_symbol_from_row, AskFtsCandidate, AskFtsPage,
-    CallersPage, DeadFilter, DeadPage, EdgeSide, FileEdges, IndexedFiles, KeywordNarrowing,
-    LiteralPage, PathRanks, SearchNarrowing, SearchPage, Store, StoredEdge, StoredFile,
-    StoredLiteral, StoredSymbol, StoredSymbolDefinition, ASK_FTS_ORD_SQL, ASK_FTS_PAYLOAD_SQL,
-    FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
+    lock_conn, refusal, sqlite_limit, stored_symbol_from_row, AskFtsCandidate, AskFtsOptions,
+    AskFtsPage, CallersPage, DeadFilter, DeadPage, EdgeSide, FileEdges, GenerationKindStats,
+    IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, SearchNarrowing, SearchPage, Store,
+    StoredEdge, StoredFile, StoredLiteral, StoredSymbol, StoredSymbolDefinition, ASK_FTS_ORD_SQL,
+    ASK_FTS_PAYLOAD_SQL, FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::bloat::SymbolSizeRecord;
@@ -136,6 +136,122 @@ impl Store {
             },
             files,
         )))
+    }
+
+    /// Lightweight metadata for the latest generation: generation ID, `repo_root`,
+    /// and sorted `(path, language)` list without loading any symbol rows.
+    pub fn latest_generation_files_and_root(
+        &self,
+    ) -> Result<Option<(u32, Option<String>, IndexedFiles)>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot_paused(&conn)? else {
+            return Ok(None);
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT p.path, f.language
+             FROM generation_files f
+             JOIN paths p ON p.id = f.file_id
+             WHERE f.generation_id = ?1
+             ORDER BY p.path",
+        )?;
+        let files = stmt
+            .query_map(params![generation], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<(String, String)>>>()?;
+        let repo_root = self.generation_repo_root_in(&snapshot, generation)?;
+        Ok(Some((generation, repo_root, files)))
+    }
+
+    /// Symbols in `generation` whose exact `name` is in `names`, ordered by
+    /// `(file_rows.row_id, payload_nodes.ord_in_file)` to match
+    /// [`Self::all_symbols_page_with_files`].
+    ///
+    /// Uses `idx_payload_nodes_name` on v40+ stores; falls back to scanning the
+    /// generation once on older read-only stores that lack that index.
+    pub fn symbols_by_names_in_generation(
+        &self,
+        generation: u32,
+        names: &[&str],
+    ) -> Result<Vec<StoredSymbol>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique: Vec<&str> = names.iter().copied().filter(|n| !n.is_empty()).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let conn = lock_conn(&self.conn)?;
+        let has_name_index: bool = conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM sqlite_master
+                  WHERE type = 'index' AND name = 'idx_payload_nodes_name'
+             )",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_name_index {
+            let wanted: std::collections::HashSet<&str> = unique.into_iter().collect();
+            let all = Self::all_symbols_in(&conn, generation)?;
+            return Ok(all
+                .into_iter()
+                .filter(|sym| wanted.contains(sym.name.as_str()))
+                .collect());
+        }
+
+        const CHUNK_SIZE: usize = 500;
+        let mut keyed: Vec<(i64, i64, StoredSymbol)> = Vec::new();
+        for chunk in unique.chunks(CHUNK_SIZE) {
+            let placeholders = (0..chunk.len())
+                .map(|idx| format!("?{}", idx + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT r.row_id, n.ord_in_file, n.name, n.qualified_name, n.kind, p.path,
+                        n.span_start, n.span_end, n.is_exported, f.content_hash
+                 FROM payload_nodes n
+                 JOIN file_rows r
+                   ON r.payload_id = n.payload_id
+                  AND ?1 >= r.valid_from AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                 JOIN file_payloads f ON f.payload_id = r.payload_id
+                 JOIN paths p ON p.id = r.file_id
+                 WHERE n.name IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let gen_param = i64::from(generation);
+            let mut param_values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            param_values.push(&gen_param);
+            for name in chunk {
+                param_values.push(name);
+            }
+            let rows = stmt.query_map(rusqlite::params_from_iter(param_values), |row| {
+                let row_id: i64 = row.get(0)?;
+                let ord_in_file: i64 = row.get(1)?;
+                let name: String = row.get(2)?;
+                let path: String = row.get(5)?;
+                let (span_start, span_end) = checked_span(&path, &name, row.get(6)?, row.get(7)?)?;
+                Ok((
+                    row_id,
+                    ord_in_file,
+                    StoredSymbol {
+                        name,
+                        qualified_name: row.get(3)?,
+                        kind: row.get(4)?,
+                        path,
+                        span_start,
+                        span_end,
+                        is_exported: row.get::<_, i64>(8)? != 0,
+                        content_hash: row.get::<_, i64>(9)? as u64,
+                    },
+                ))
+            })?;
+            for item in rows {
+                keyed.push(item?);
+            }
+        }
+        keyed.sort_unstable_by_key(|(row_id, ord_in_file, _)| (*row_id, *ord_in_file));
+        Ok(keyed.into_iter().map(|(_, _, sym)| sym).collect())
     }
 
     fn all_symbols_in(snapshot: &Connection, gen: u32) -> Result<Vec<StoredSymbol>> {
@@ -2028,6 +2144,81 @@ impl Store {
         Ok(Some((gen, index)))
     }
 
+    /// Load and decode the precomputed [`crate::summary_snapshot::GenerationSummarySnapshot`]
+    /// for `generation`, caching the most recently loaded generation in memory.
+    ///
+    /// Returns `Ok(None)` when `generation` does not exist (e.g. pruned mid-query),
+    /// when `generation_summary_snapshots` is absent (pre-v41 store), when no
+    /// snapshot row exists for `generation`, or when the stored blob fails
+    /// format/integrity validation — in all such cases callers fall back cleanly
+    /// to live SQLite queries.
+    pub fn generation_summary_snapshot(
+        &self,
+        generation: u32,
+    ) -> Result<Option<std::sync::Arc<crate::summary_snapshot::GenerationSummarySnapshot>>> {
+        // Fast path: return cached snapshot if it matches `generation` AND
+        // `generation` still exists in `generations` (so a pruned generation
+        // never serves a stale cached summary).
+        if let Ok(cache) = self.summary_snapshot.lock() {
+            if let Some((cached_gen, snapshot)) = cache.as_ref() {
+                if *cached_gen == generation {
+                    let conn = lock_conn(&self.conn)?;
+                    let exists: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM generations WHERE id = ?1)",
+                        params![generation],
+                        |row| row.get(0),
+                    )?;
+                    if exists {
+                        return Ok(Some(std::sync::Arc::clone(snapshot)));
+                    }
+                    drop(conn);
+                    drop(cache);
+                    if let Ok(mut cache) = self.summary_snapshot.lock() {
+                        *cache = None;
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+
+        let decoded = {
+            let conn = lock_conn(&self.conn)?;
+            let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+                return Ok(None);
+            };
+            if !Self::relation_is_table(&snapshot, "generation_summary_snapshots")? {
+                return Ok(None);
+            }
+            let row: Option<(i64, Vec<u8>)> = snapshot
+                .query_row(
+                    "SELECT format_version, snapshot_blob
+                       FROM generation_summary_snapshots
+                      WHERE generation_id = ?1",
+                    params![generation],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((format_version, blob)) = row else {
+                return Ok(None);
+            };
+            if format_version != i64::from(crate::summary_snapshot::SUMMARY_SNAPSHOT_FORMAT_VERSION)
+            {
+                return Ok(None);
+            }
+            match crate::summary_snapshot::GenerationSummarySnapshot::decode_snapshot(
+                &blob, generation,
+            ) {
+                Ok(parsed) => std::sync::Arc::new(parsed),
+                Err(_) => return Ok(None),
+            }
+        };
+
+        if let Ok(mut cache) = self.summary_snapshot.lock() {
+            *cache = Some((generation, std::sync::Arc::clone(&decoded)));
+        }
+        Ok(Some(decoded))
+    }
+
     /// Refuse a decoded edge snapshot that names a file with no `paths` row.
     fn refuse_snapshot_files_missing_from_paths(
         snapshot: &Connection,
@@ -3266,33 +3457,219 @@ impl Store {
         Ok(Some((generation, repo_root, files)))
     }
 
-    /// Seed `devmap ask` candidates directly from `ask_fts` using SQLite BM25,
-    /// bypassing full-corpus `file_payloads` deserialization and in-memory
-    /// TF-IDF index construction.
+    /// Lightweight per-generation kind summary used to validate requested kinds
+    /// and populate `ScopeReport` counts without loading symbol rows.
+    pub fn generation_kind_stats(
+        &self,
+        allowed_paths: Option<&std::collections::HashSet<String>>,
+        allowed_kinds: Option<&std::collections::HashSet<String>>,
+    ) -> Result<Option<GenerationKindStats>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot_paused(&conn)? else {
+            return Ok(None);
+        };
+        let analysis = Self::analysis_disclosure_in(&snapshot, generation)?;
+
+        if let Some(paths) = allowed_paths {
+            let mut stmt = snapshot.prepare(
+                "SELECT p.path, n.kind, COUNT(*)
+                   FROM generations g
+                   JOIN file_rows r
+                     ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                   JOIN paths p ON p.id = r.file_id
+                  WHERE g.id = ?1
+                  GROUP BY p.path, n.kind",
+            )?;
+            let mut present_kinds = BTreeSet::new();
+            let mut total_symbols: u64 = 0;
+            let mut scoped_symbols: u64 = 0;
+            let mut total_files_set: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut scoped_files_set: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let rows = stmt.query_map(params![generation], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (path, kind, count) = row?;
+                let c = u64::try_from(count).unwrap_or(0);
+                total_symbols = total_symbols.saturating_add(c);
+                total_files_set.insert(path.clone());
+                if paths.contains(&path) {
+                    present_kinds.insert(kind.clone());
+                    if allowed_kinds.is_none_or(|kinds| kinds.contains(&kind)) {
+                        scoped_symbols = scoped_symbols.saturating_add(c);
+                        scoped_files_set.insert(path);
+                    }
+                }
+            }
+            return Ok(Some(GenerationKindStats {
+                present_kinds,
+                total_symbols: u32::try_from(total_symbols).unwrap_or(u32::MAX),
+                total_symbol_files: u32::try_from(total_files_set.len()).unwrap_or(u32::MAX),
+                scoped_symbols: u32::try_from(scoped_symbols).unwrap_or(u32::MAX),
+                scoped_kind_files: u32::try_from(scoped_files_set.len()).unwrap_or(u32::MAX),
+                analysis,
+            }));
+        }
+
+        let mut stmt = snapshot.prepare(
+            "SELECT n.kind, COUNT(*)
+               FROM generations g
+               JOIN file_rows r
+                 ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+               JOIN payload_nodes n ON n.payload_id = r.payload_id
+              WHERE g.id = ?1
+              GROUP BY n.kind",
+        )?;
+        let mut present_kinds = BTreeSet::new();
+        let mut total_symbols: u64 = 0;
+        let mut scoped_symbols: u64 = 0;
+        let rows = stmt.query_map(params![generation], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (kind, count) = row?;
+            let c = u64::try_from(count).unwrap_or(0);
+            total_symbols = total_symbols.saturating_add(c);
+            if allowed_kinds.is_none_or(|kinds| kinds.contains(&kind)) {
+                scoped_symbols = scoped_symbols.saturating_add(c);
+            }
+            present_kinds.insert(kind);
+        }
+        drop(stmt);
+
+        let total_symbol_files: u32 =
+            if analysis.as_ref().is_some_and(|d| d.total_files > 0) && allowed_kinds.is_some() {
+                0
+            } else {
+                let count: i64 = snapshot.query_row(
+                    "SELECT COUNT(DISTINCT r.file_id)
+                   FROM generations g
+                   JOIN file_rows r
+                     ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE g.id = ?1",
+                    params![generation],
+                    |row| row.get(0),
+                )?;
+                u32::try_from(count).unwrap_or(u32::MAX)
+            };
+
+        let scoped_kind_files: u32 = match allowed_kinds {
+            None => total_symbol_files,
+            Some(kinds) if kinds.is_empty() => 0,
+            Some(kinds) => {
+                let mut sorted: Vec<&str> = kinds.iter().map(String::as_str).collect();
+                sorted.sort_unstable();
+                let placeholders: Vec<String> = (0..sorted.len())
+                    .map(|idx| format!("?{}", idx + 2))
+                    .collect();
+                let sql = format!(
+                    "SELECT COUNT(DISTINCT r.file_id)
+                       FROM generations g
+                       JOIN file_rows r
+                         ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                       JOIN payload_nodes n ON n.payload_id = r.payload_id
+                      WHERE g.id = ?1
+                        AND n.kind IN ({})",
+                    placeholders.join(", ")
+                );
+                let mut bind_params: Vec<Box<dyn ToSql>> = Vec::with_capacity(1 + sorted.len());
+                bind_params.push(Box::new(i64::from(generation)));
+                for kind in sorted {
+                    bind_params.push(Box::new(kind.to_string()));
+                }
+                let count: i64 = snapshot.query_row(
+                    &sql,
+                    params_from_iter(bind_params.iter().map(|p| p.as_ref())),
+                    |row| row.get(0),
+                )?;
+                u32::try_from(count).unwrap_or(u32::MAX)
+            }
+        };
+
+        Ok(Some(GenerationKindStats {
+            present_kinds,
+            total_symbols: u32::try_from(total_symbols).unwrap_or(u32::MAX),
+            total_symbol_files,
+            scoped_symbols: u32::try_from(scoped_symbols).unwrap_or(u32::MAX),
+            scoped_kind_files,
+            analysis,
+        }))
+    }
+
+    /// Per-`(path, kind)` symbol counts for the latest generation, used by
+    /// `StackedQueryEngine` to compute merged kind stats without loading
+    /// symbol rows or payloads.
+    #[allow(clippy::type_complexity)]
+    pub fn generation_path_kind_counts(
+        &self,
+    ) -> Result<Option<(Option<AnalysisDisclosure>, Vec<(String, String, u32)>)>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot_paused(&conn)? else {
+            return Ok(None);
+        };
+        let analysis = Self::analysis_disclosure_in(&snapshot, generation)?;
+        let mut stmt = snapshot.prepare(
+            "SELECT p.path, n.kind, COUNT(*)
+               FROM generations g
+               JOIN file_rows r
+                 ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+               JOIN payload_nodes n ON n.payload_id = r.payload_id
+               JOIN paths p ON p.id = r.file_id
+              WHERE g.id = ?1
+              GROUP BY p.path, n.kind",
+        )?;
+        let rows = stmt.query_map(params![generation], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                u32::try_from(row.get::<_, i64>(2)?).unwrap_or(u32::MAX),
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(Some((analysis, out)))
+    }
+
+    /// Seed `devmap ask` and semantic search candidates directly from `ask_fts`
+    /// using SQLite BM25, bypassing full-corpus `file_payloads` deserialization
+    /// and in-memory TF-IDF index construction.
     ///
     /// - `query_terms`: pre-tokenized terms to match (OR-ed in `ask_fts`).
     /// - `coverage_probe_terms`: stopword-filtered query terms whose corpus
     ///   presence is probed for `coverage_note`.
     /// - `limit`: maximum number of top-ranked candidates to return.
-    /// - `allowed_paths`: when `Some`, restricts both candidates and BM25 IDF
-    ///   scoring / term-presence probes to the scoped file set.
-    /// - `need_bm25_stats`: when `true` (stacked worktree delta merging),
-    ///   populates `doc_freqs` and `avg_doc_len` so delta candidates can be
-    ///   scored on the same BM25 scale.
+    /// - `opts`: path/kind filters, names-only mode, and BM25 stat collection.
     pub fn ask_fts_candidates(
         &self,
         query_terms: &[String],
         coverage_probe_terms: &[String],
         limit: usize,
-        allowed_paths: Option<&std::collections::HashSet<String>>,
-        need_bm25_stats: bool,
+        opts: AskFtsOptions<'_>,
     ) -> Result<Option<AskFtsPage>> {
         use crate::ask_fts::{
-            bm25_score_columns, build_ask_match_query, build_single_term_match_query,
+            bm25_score_columns, build_ask_match_query, build_ask_names_only_match_query,
+            build_single_term_match_query, build_single_term_names_only_match_query,
             positive_bm25_score, ASK_FTS_BM25_WEIGHT_DOCSTRING, ASK_FTS_BM25_WEIGHT_NAME,
             ASK_FTS_BM25_WEIGHT_QUALIFIED_NAME,
         };
         use std::collections::HashMap;
+
+        let AskFtsOptions {
+            allowed_paths,
+            allowed_kinds,
+            names_only,
+            need_bm25_stats,
+        } = opts;
 
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, generation)) = Self::latest_snapshot_paused(&conn)? else {
@@ -3303,14 +3680,46 @@ impl Store {
 
         let (corpus_symbols, scoped_symbols) = if let Some(paths) = allowed_paths {
             let mut stmt = snapshot.prepare(
-                "SELECT p.path, COUNT(*)
+                "SELECT p.path, n.kind, COUNT(*)
                    FROM generations g
                    JOIN file_rows r
                      ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
                    JOIN payload_nodes n ON n.payload_id = r.payload_id
                    JOIN paths p ON p.id = r.file_id
                   WHERE g.id = ?1
-                  GROUP BY p.path",
+                  GROUP BY p.path, n.kind",
+            )?;
+            let mut corpus: u64 = 0;
+            let mut scoped: u64 = 0;
+            let rows = stmt.query_map(params![generation], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (path, kind, count) = row?;
+                let c = u64::try_from(count).unwrap_or(0);
+                corpus = corpus.saturating_add(c);
+                if paths.contains(&path) && allowed_kinds.is_none_or(|kinds| kinds.contains(&kind))
+                {
+                    scoped = scoped.saturating_add(c);
+                }
+            }
+            (
+                u32::try_from(corpus).unwrap_or(u32::MAX),
+                u32::try_from(scoped).unwrap_or(u32::MAX),
+            )
+        } else if let Some(kinds) = allowed_kinds {
+            let mut stmt = snapshot.prepare(
+                "SELECT n.kind, COUNT(*)
+                   FROM generations g
+                   JOIN file_rows r
+                     ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE g.id = ?1
+                  GROUP BY n.kind",
             )?;
             let mut corpus: u64 = 0;
             let mut scoped: u64 = 0;
@@ -3318,10 +3727,10 @@ impl Store {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?;
             for row in rows {
-                let (path, count) = row?;
+                let (kind, count) = row?;
                 let c = u64::try_from(count).unwrap_or(0);
                 corpus = corpus.saturating_add(c);
-                if paths.contains(&path) {
+                if kinds.contains(&kind) {
                     scoped = scoped.saturating_add(c);
                 }
             }
@@ -3359,7 +3768,12 @@ impl Store {
             }));
         }
 
-        let Some(match_query) = build_ask_match_query(query_terms) else {
+        let match_query = if names_only {
+            build_ask_names_only_match_query(query_terms)
+        } else {
+            build_ask_match_query(query_terms)
+        };
+        let Some(match_query) = match_query else {
             return Ok(Some(AskFtsPage {
                 generation,
                 total_matches: 0,
@@ -3374,6 +3788,14 @@ impl Store {
             }));
         };
 
+        let single_term_query = |term: &str| {
+            if names_only {
+                build_single_term_names_only_match_query(term)
+            } else {
+                build_single_term_match_query(term)
+            }
+        };
+
         let read = || -> Result<AskFtsPage> {
             let mut present_terms = BTreeSet::new();
             let mut doc_freqs: HashMap<String, f64> = HashMap::new();
@@ -3381,8 +3803,9 @@ impl Store {
 
             if let Some(paths) = allowed_paths {
                 // Scoped path: stream matching ask_fts rows in the generation,
-                // filter to `paths`, compute scoped document frequencies so IDF
-                // reflects the scoped corpus, then score with BM25.
+                // filter to `paths` (and `allowed_kinds` if set), compute scoped
+                // document frequencies so IDF reflects the scoped corpus, then
+                // score with BM25.
                 let mut stmt = snapshot.prepare(&format!(
                     "SELECT n.name, n.qualified_name, n.kind, p.path,
                             n.span_start, n.span_end, n.is_exported, fp.content_hash,
@@ -3420,13 +3843,19 @@ impl Store {
                     if !paths.contains(&path) {
                         continue;
                     }
+                    let kind: String = row.get(2)?;
+                    if let Some(kinds) = allowed_kinds {
+                        if !kinds.contains(&kind) {
+                            continue;
+                        }
+                    }
                     let name: String = row.get(0)?;
                     let (span_start, span_end) =
                         checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
                     let symbol = StoredSymbol {
                         name,
                         qualified_name: row.get(1)?,
-                        kind: row.get(2)?,
+                        kind,
                         path,
                         span_start,
                         span_end,
@@ -3435,7 +3864,11 @@ impl Store {
                     };
                     let name_tokens: String = row.get(8)?;
                     let qualified_name_tokens: String = row.get(9)?;
-                    let docstring_tokens: String = row.get(10)?;
+                    let docstring_tokens: String = if names_only {
+                        String::new()
+                    } else {
+                        row.get(10)?
+                    };
 
                     total_matches = total_matches.saturating_add(1);
                     let mut doc_term_set: std::collections::HashSet<&str> =
@@ -3475,27 +3908,59 @@ impl Store {
                 }
 
                 // Probe any coverage term not already found in the query-matched rows.
-                let mut probe_stmt = snapshot.prepare(&format!(
-                    "SELECT p.path
-                       FROM ask_fts
-                       CROSS JOIN file_rows r
-                         ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
-                        AND ?1 >= r.valid_from
-                        AND (r.valid_to IS NULL OR ?1 < r.valid_to)
-                       JOIN paths p ON p.id = r.file_id
-                      WHERE ask_fts MATCH ?2"
-                ))?;
-                for &term in &unique_probe_terms {
-                    if present_terms.contains(term) {
-                        continue;
+                if let Some(kinds) = allowed_kinds {
+                    let mut probe_stmt = snapshot.prepare(&format!(
+                        "SELECT p.path, n.kind
+                           FROM ask_fts
+                           CROSS JOIN file_rows r
+                             ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                            AND ?1 >= r.valid_from
+                            AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                           JOIN payload_nodes n
+                             ON n.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                            AND n.ord_in_file = {ASK_FTS_ORD_SQL}
+                           JOIN paths p ON p.id = r.file_id
+                          WHERE ask_fts MATCH ?2"
+                    ))?;
+                    for &term in &unique_probe_terms {
+                        if present_terms.contains(term) {
+                            continue;
+                        }
+                        if let Some(single_q) = single_term_query(term) {
+                            let mut probe_rows = probe_stmt.query(params![generation, single_q])?;
+                            while let Some(prow) = probe_rows.next()? {
+                                let p: String = prow.get(0)?;
+                                let k: String = prow.get(1)?;
+                                if paths.contains(&p) && kinds.contains(&k) {
+                                    present_terms.insert(term.to_string());
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    if let Some(single_q) = build_single_term_match_query(term) {
-                        let mut probe_rows = probe_stmt.query(params![generation, single_q])?;
-                        while let Some(prow) = probe_rows.next()? {
-                            let p: String = prow.get(0)?;
-                            if paths.contains(&p) {
-                                present_terms.insert(term.to_string());
-                                break;
+                } else {
+                    let mut probe_stmt = snapshot.prepare(&format!(
+                        "SELECT p.path
+                           FROM ask_fts
+                           CROSS JOIN file_rows r
+                             ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                            AND ?1 >= r.valid_from
+                            AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                           JOIN paths p ON p.id = r.file_id
+                          WHERE ask_fts MATCH ?2"
+                    ))?;
+                    for &term in &unique_probe_terms {
+                        if present_terms.contains(term) {
+                            continue;
+                        }
+                        if let Some(single_q) = single_term_query(term) {
+                            let mut probe_rows = probe_stmt.query(params![generation, single_q])?;
+                            while let Some(prow) = probe_rows.next()? {
+                                let p: String = prow.get(0)?;
+                                if paths.contains(&p) {
+                                    present_terms.insert(term.to_string());
+                                    break;
+                                }
                             }
                         }
                     }
@@ -3514,6 +3979,7 @@ impl Store {
                                 f64::from(scoped_symbols),
                                 avg_doc_len,
                                 &doc_freqs,
+                                names_only,
                             );
                             (
                                 idx,
@@ -3559,7 +4025,39 @@ impl Store {
             }
 
             // Unscoped path: let SQLite FTS5 evaluate `bm25()` and return the
-            // top `limit` candidates directly.
+            // top `limit` candidates directly (optionally filtered by `allowed_kinds`).
+            let sorted_kinds: Option<Vec<&str>> = allowed_kinds.map(|kinds| {
+                let mut list: Vec<&str> = kinds.iter().map(String::as_str).collect();
+                list.sort_unstable();
+                list
+            });
+            let kind_clause_from = |start_idx: usize| -> String {
+                match sorted_kinds.as_ref() {
+                    Some(list) if !list.is_empty() => {
+                        let ph: Vec<String> = (0..list.len())
+                            .map(|i| format!("?{}", start_idx + i))
+                            .collect();
+                        format!(" AND n.kind IN ({})", ph.join(", "))
+                    }
+                    _ => String::new(),
+                }
+            };
+            let kind_join = if sorted_kinds.is_some() {
+                format!(
+                    " JOIN payload_nodes n
+                         ON n.payload_id = {ASK_FTS_PAYLOAD_SQL}
+                        AND n.ord_in_file = {ASK_FTS_ORD_SQL}"
+                )
+            } else {
+                String::new()
+            };
+
+            let doc_weight = if names_only {
+                0.0
+            } else {
+                ASK_FTS_BM25_WEIGHT_DOCSTRING
+            };
+            let main_kind_clause = kind_clause_from(7);
             let mut stmt = snapshot.prepare(&format!(
                 "SELECT n.name, n.qualified_name, n.kind, p.path,
                         n.span_start, n.span_end, n.is_exported, fp.content_hash,
@@ -3575,19 +4073,25 @@ impl Store {
                     AND n.ord_in_file = {ASK_FTS_ORD_SQL}
                    JOIN file_payloads fp ON fp.payload_id = r.payload_id
                    JOIN paths p ON p.id = r.file_id
-                  WHERE ask_fts MATCH ?2
+                  WHERE ask_fts MATCH ?2{main_kind_clause}
                   ORDER BY rank ASC, ask_fts.rowid ASC
                   LIMIT ?6"
             ))?;
+            let mut main_params: Vec<Box<dyn ToSql>> = vec![
+                Box::new(i64::from(generation)),
+                Box::new(match_query.clone()),
+                Box::new(ASK_FTS_BM25_WEIGHT_NAME),
+                Box::new(ASK_FTS_BM25_WEIGHT_QUALIFIED_NAME),
+                Box::new(doc_weight),
+                Box::new(sqlite_limit(limit)),
+            ];
+            if let Some(ref list) = sorted_kinds {
+                for &k in list {
+                    main_params.push(Box::new(k.to_string()));
+                }
+            }
             let rows = stmt.query_map(
-                params![
-                    generation,
-                    match_query,
-                    ASK_FTS_BM25_WEIGHT_NAME,
-                    ASK_FTS_BM25_WEIGHT_QUALIFIED_NAME,
-                    ASK_FTS_BM25_WEIGHT_DOCSTRING,
-                    sqlite_limit(limit),
-                ],
+                params_from_iter(main_params.iter().map(|p| p.as_ref())),
                 |row| {
                     let name: String = row.get(0)?;
                     let path: String = row.get(3)?;
@@ -3608,7 +4112,11 @@ impl Store {
                         score: positive_bm25_score(raw_bm25),
                         name_tokens: row.get(9)?,
                         qualified_name_tokens: row.get(10)?,
-                        docstring_tokens: row.get(11)?,
+                        docstring_tokens: if names_only {
+                            String::new()
+                        } else {
+                            row.get(11)?
+                        },
                     })
                 },
             )?;
@@ -3616,10 +4124,15 @@ impl Store {
             let mut token_sum: u64 = 0;
             for r in rows {
                 let c = r?;
+                let doc_count = if names_only {
+                    0
+                } else {
+                    c.docstring_tokens.split_whitespace().count()
+                };
                 token_sum = token_sum.saturating_add(
                     (c.name_tokens.split_whitespace().count()
                         + c.qualified_name_tokens.split_whitespace().count()
-                        + c.docstring_tokens.split_whitespace().count()) as u64,
+                        + doc_count) as u64,
                 );
                 candidates.push(c);
             }
@@ -3629,9 +4142,19 @@ impl Store {
                 avg_doc_len = (token_sum as f64 / candidates.len() as f64).max(1.0);
             }
 
+            let aux_kind_clause = kind_clause_from(3);
             let total_matches = if candidates.len() < limit {
                 u32::try_from(candidates.len()).unwrap_or(u32::MAX)
             } else {
+                let mut count_params: Vec<Box<dyn ToSql>> = vec![
+                    Box::new(i64::from(generation)),
+                    Box::new(match_query.clone()),
+                ];
+                if let Some(ref list) = sorted_kinds {
+                    for &k in list {
+                        count_params.push(Box::new(k.to_string()));
+                    }
+                }
                 let count: i64 = snapshot.query_row(
                     &format!(
                         "SELECT COUNT(*)
@@ -3640,9 +4163,10 @@ impl Store {
                              ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
                             AND ?1 >= r.valid_from
                             AND (r.valid_to IS NULL OR ?1 < r.valid_to)
-                          WHERE ask_fts MATCH ?2"
+                          {kind_join}
+                          WHERE ask_fts MATCH ?2{aux_kind_clause}"
                     ),
-                    params![generation, match_query],
+                    params_from_iter(count_params.iter().map(|p| p.as_ref())),
                     |row| row.get(0),
                 )?;
                 u32::try_from(count).unwrap_or(u32::MAX)
@@ -3656,7 +4180,8 @@ impl Store {
                      ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
                     AND ?1 >= r.valid_from
                     AND (r.valid_to IS NULL OR ?1 < r.valid_to)
-                  WHERE ask_fts MATCH ?2
+                  {kind_join}
+                  WHERE ask_fts MATCH ?2{aux_kind_clause}
                   LIMIT 1"
             ))?;
             let mut seen_probes = BTreeSet::new();
@@ -3664,9 +4189,19 @@ impl Store {
                 if !seen_probes.insert(term.as_str()) {
                     continue;
                 }
-                if let Some(single_q) = build_single_term_match_query(term) {
+                if let Some(single_q) = single_term_query(term) {
+                    let mut probe_params: Vec<Box<dyn ToSql>> =
+                        vec![Box::new(i64::from(generation)), Box::new(single_q)];
+                    if let Some(ref list) = sorted_kinds {
+                        for &k in list {
+                            probe_params.push(Box::new(k.to_string()));
+                        }
+                    }
                     let found: Option<i64> = probe_stmt
-                        .query_row(params![generation, single_q], |row| row.get(0))
+                        .query_row(
+                            params_from_iter(probe_params.iter().map(|p| p.as_ref())),
+                            |row| row.get(0),
+                        )
                         .optional()?;
                     if found.is_some() {
                         present_terms.insert(term.clone());
@@ -3683,16 +4218,26 @@ impl Store {
                          ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
                         AND ?1 >= r.valid_from
                         AND (r.valid_to IS NULL OR ?1 < r.valid_to)
-                      WHERE ask_fts MATCH ?2"
+                      {kind_join}
+                      WHERE ask_fts MATCH ?2{aux_kind_clause}"
                 ))?;
                 let mut seen_df = BTreeSet::new();
                 for term in query_terms {
                     if !seen_df.insert(term.as_str()) {
                         continue;
                     }
-                    if let Some(single_q) = build_single_term_match_query(term) {
-                        let df: i64 =
-                            df_stmt.query_row(params![generation, single_q], |row| row.get(0))?;
+                    if let Some(single_q) = single_term_query(term) {
+                        let mut df_params: Vec<Box<dyn ToSql>> =
+                            vec![Box::new(i64::from(generation)), Box::new(single_q)];
+                        if let Some(ref list) = sorted_kinds {
+                            for &k in list {
+                                df_params.push(Box::new(k.to_string()));
+                            }
+                        }
+                        let df: i64 = df_stmt.query_row(
+                            params_from_iter(df_params.iter().map(|p| p.as_ref())),
+                            |row| row.get(0),
+                        )?;
                         doc_freqs.insert(term.clone(), (df as f64).max(0.0));
                     }
                 }
@@ -3862,6 +4407,77 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![gen_id], |row| row.get::<_, String>(0))?;
         rows.collect()
+    }
+
+    /// Indexed HTTP client call sites for the latest generation from
+    /// `payload_route_sites`, ordered by `path ASC, ord_in_file ASC`.
+    ///
+    /// Returns `Ok(None)` when `stop` triggers, when the store predates v40
+    /// (`payload_route_sites` or `file_payloads.route_sites_bytes` absent), or
+    /// when any live file payload in the latest generation has
+    /// `route_sites_bytes IS NULL` (e.g. a store migrated from v39 that has not
+    /// been rebuilt yet), signaling the caller to fall back to disk scanning.
+    pub fn latest_route_sites_until(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<super::StoredRouteSiteScan>> {
+        if stop() {
+            return Ok(None);
+        }
+        let conn = lock_conn(&self.conn)?;
+        if !Self::relation_is_table(&conn, "payload_route_sites")?
+            || !Self::has_column(&conn, "file_payloads", "route_sites_bytes")?
+        {
+            return Ok(None);
+        }
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(Some(super::StoredRouteSiteScan::default()));
+        };
+        let (files_eligible, unindexed, source_bytes_read): (i64, i64, i64) = conn.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN fp.route_sites_bytes IS NULL THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(fp.route_sites_bytes), 0)
+               FROM file_rows r
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)",
+            params![gen_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if unindexed > 0 {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT p.path, prs.line, prs.url, prs.verb, prs.response_var,
+                    prs.keys_json, prs.unreadable_count
+               FROM file_rows r
+               JOIN paths p ON p.id = r.file_id
+               JOIN payload_route_sites prs ON prs.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+              ORDER BY p.path ASC, prs.ord_in_file ASC",
+        )?;
+        let mut rows_iter = stmt.query(params![gen_id])?;
+        let mut rows = Vec::new();
+        let mut seen = 0usize;
+        while let Some(row) = rows_iter.next()? {
+            seen += 1;
+            if seen.is_multiple_of(256) && stop() {
+                return Ok(None);
+            }
+            rows.push(super::StoredRouteSite {
+                path: row.get(0)?,
+                line: usize::try_from(row.get::<_, i64>(1)?.max(0)).unwrap_or(0),
+                url: row.get(2)?,
+                verb: row.get(3)?,
+                response_var: row.get(4)?,
+                keys_json: row.get(5)?,
+                unreadable_count: usize::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0),
+            });
+        }
+        Ok(Some(super::StoredRouteSiteScan {
+            files_eligible: usize::try_from(files_eligible.max(0)).unwrap_or(0),
+            source_bytes_read: u64::try_from(source_bytes_read.max(0)).unwrap_or(0),
+            rows,
+        }))
     }
 
     /// Resolve only the symbols whose `qualified_name` is in `ids` or whose

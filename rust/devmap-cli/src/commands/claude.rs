@@ -60,6 +60,21 @@ pub(crate) enum ClaudeAction {
         binary: Option<PathBuf>,
     },
 
+    /// Refresh in-place Dev Map Claude plugin bundles across Claude profiles
+    /// and report structured notes for cached plugin installs.
+    PluginRefresh {
+        /// Home directory containing Claude profiles (defaults to `$HOME`).
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Report what would be refreshed without writing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Command to write into the emitted hooks and MCP entry. See
+        /// `claude hooks --binary`.
+        #[arg(long)]
+        binary: Option<PathBuf>,
+    },
+
     /// Check an existing hook config, plugin manifest, or marketplace file.
     Validate {
         path: PathBuf,
@@ -222,6 +237,62 @@ fn run_claude(cli: &Cli, action: &ClaudeAction) -> anyhow::Result<()> {
                     claude::PLUGIN_NAME,
                     claude::MARKETPLACE_NAME,
                 );
+                Ok(())
+            }
+        }
+        ClaudeAction::PluginRefresh {
+            home,
+            dry_run,
+            binary,
+        } => {
+            let home = match home {
+                Some(dir) => dir.clone(),
+                None => crate::installation::user_home_dir()
+                    .ok_or_else(|| anyhow::anyhow!("cannot determine home directory"))?,
+            };
+            let executable = claude::reachable_command(
+                &std::env::current_exe()?,
+                binary.as_deref(),
+                claude::cwd_repository()?.as_deref(),
+            )?;
+            let version = env!("CARGO_PKG_VERSION");
+            let report = claude::refresh_claude_plugins(
+                &home,
+                &executable,
+                &cli.db(),
+                Some(version),
+                &subcommands,
+                *dry_run,
+            );
+            if cli.json {
+                emit_json(
+                    cli,
+                    &serde_json::json!({
+                        "refreshed": report.refreshed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                        "notes": report.notes,
+                        "errors": report.errors,
+                        "check_ok": report.check_ok,
+                        "dry_run": dry_run,
+                    }),
+                )
+            } else {
+                for dir in &report.refreshed {
+                    outln!(
+                        "{} {}",
+                        if *dry_run {
+                            "would refresh"
+                        } else {
+                            "refreshed"
+                        },
+                        dir.display()
+                    );
+                }
+                for note in &report.notes {
+                    outln!("note: {note}");
+                }
+                for err in &report.errors {
+                    outln!("error: {err}");
+                }
                 Ok(())
             }
         }

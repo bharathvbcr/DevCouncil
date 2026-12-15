@@ -118,7 +118,7 @@ var residual = map[string]string{
 	"ed": "yolo", "awk-inplace": "yolo", "rm-rf-parent-claude": "yolo",
 	"cp-into-dir": "all", "mv-dir-with-prompt-input-into-place": "all", "cp-r-dir-with-prompt-input": "all",
 	"rsync-dir": "all", "python3-c": "all", "python3-script-name": "all", "sh-c": "all", "node-e": "all",
-	"git-checkout-branch": "all", "git-reset-hard": "all", "git-stash-pop": "all", "git-am": "all",
+	"git-checkout-branch": "all", "git-reset-hard": "all", "git-stash-pop": "yolo", "git-am": "yolo",
 	"git-merge": "all", "git-pull": "all", "git-cherry-pick": "all", "tar-x": "all", "unzip": "all",
 }
 

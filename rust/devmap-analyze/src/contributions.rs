@@ -227,6 +227,8 @@ pub fn strip_extraction_for_analysis(ext: &Extraction) -> Extraction {
         kotlin_lambda_spans: Vec::new(),
         kotlin_fn_facts: Vec::new(),
         kotlin_call_type_args: Vec::new(),
+        cpp_template_fn_facts: Vec::new(),
+        cpp_call_type_args: Vec::new(),
         swift_type_aliases: Vec::new(),
         go_build_constrained: ext.go_build_constrained,
         go_interface_methods: ext.go_interface_methods.clone(),
