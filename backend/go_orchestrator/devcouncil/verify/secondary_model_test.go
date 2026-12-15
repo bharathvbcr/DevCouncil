@@ -3,10 +3,16 @@ package verify_test
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 )
 
@@ -100,99 +106,392 @@ func TestParseSecondaryJudgeOutput(t *testing.T) {
 	}
 }
 
-func TestCreateSignedReviewRecord(t *testing.T) {
+func setupDelegatedReviewFixture(t *testing.T) (
+	root string,
+	priv ed25519.PrivateKey,
+	keyID string,
+	signers dc.ReviewSigners,
+	rubric dc.ReviewRubric,
+	criterion dc.AcceptanceCriterion,
+	params verify.DelegatedReviewParams,
+) {
+	t.Helper()
+	root = t.TempDir()
 	_, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	resp := &verify.SecondaryJudgeResponse{
-		AllPassed: true,
-		Summary:   "Spec compliance verified",
-	}
-
-	record, err := verify.CreateSignedReviewRecord(
-		"TASK-101",
-		"AC-1",
-		"tree-sha256:abc1234",
-		strings.Repeat("a", 64),
-		"docs/rubric.md",
-		[]byte("Rubric standard prose"),
-		"test-signer",
-		priv,
-		resp,
-	)
+	keyID = "manvi-serve-test"
+	writeSigners(t, root, keyID, priv)
+	signers, err = dc.LoadReviewSigners(root)
 	if err != nil {
-		t.Fatalf("failed to create signed review record: %v", err)
+		t.Fatal(err)
 	}
+	rubricBody := "# Review rubric\nVerify correctness and invariants.\n"
+	if err := os.MkdirAll(filepath.Join(root, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "docs", "rubric.md"), []byte(rubricBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(rubricBody))
+	rubric = dc.ReviewRubric{
+		Path:   "docs/rubric.md",
+		SHA256: hex.EncodeToString(sum[:]),
+	}
+	criterion = dc.AcceptanceCriterion{
+		ID:          "AC-1",
+		Description: "Independent reviewers verify correctness",
+		Method:      dc.VerifyLLMReview,
+		Required:    true,
+	}
+	params = verify.DelegatedReviewParams{
+		CheckoutPath: root,
+		BaseSHA:      strings.Repeat("1", 40),
+		HeadSHA:      strings.Repeat("2", 40),
+		TaskID:       "TASK-101",
+		Criterion:    criterion,
+		SubjectHash:  "tree-sha256:abc1234",
+		Rubric:       &rubric,
+		BudgetEnvelope: verify.ManviReviewBudgetEnvelope{
+			MaxSpendNanoUSD: 5_000_000_000,
+		},
+		Signers: signers,
+	}
+	return root, priv, keyID, signers, rubric, criterion, params
+}
 
-	if record.TaskID != "TASK-101" || record.AcceptanceCriterionID != "AC-1" {
-		t.Fatalf("record fields incorrect: %+v", record)
+func makeManviSignedRecord(
+	t *testing.T,
+	priv ed25519.PrivateKey,
+	keyID string,
+	params verify.DelegatedReviewParams,
+	mutate func(*dc.ReviewRecord),
+) dc.ReviewRecord {
+	t.Helper()
+	rec := dc.ReviewRecord{
+		Schema:                dc.ReviewRecordSchema,
+		TaskID:                params.TaskID,
+		AcceptanceCriterionID: params.Criterion.ID,
+		SubjectHash:           params.SubjectHash,
+		CriterionSHA256:       dc.CriterionDigest(params.Criterion),
+		Harness:               verify.ManviReviewHarness,
+		Rubric:                *params.Rubric,
+		Isolation: dc.ReviewIsolation{
+			Probe:  dc.IsolationPassed,
+			Detail: "Each reviewer executed in a fresh single-turn read-only context.",
+		},
+		Reviewers: []dc.ReviewerRun{
+			{ID: "security-auditor-1", Persona: "security-auditor", Model: "claude", Status: dc.ReviewerCompleted},
+			{ID: "correctness-reviewer-1", Persona: "correctness-reviewer", Model: "claude", Status: dc.ReviewerCompleted},
+		},
 	}
-	if record.Signature == "" {
-		t.Fatal("record missing cryptographic signature")
+	if mutate != nil {
+		mutate(&rec)
 	}
-	if len(record.Reviewers) < dc.MinIndependentReviewers {
-		t.Fatalf("record must have at least %d reviewers, got %d", dc.MinIndependentReviewers, len(record.Reviewers))
+	if err := rec.Sign(keyID, priv); err != nil {
+		t.Fatalf("sign record: %v", err)
+	}
+	return rec
+}
+
+func TestSecondaryModelRetiresLocalSigningShim(t *testing.T) {
+	src, err := os.ReadFile("secondary_model.go")
+	if err != nil {
+		t.Fatalf("read secondary_model.go: %v", err)
+	}
+	body := string(src)
+	for _, forbidden := range []string{
+		"devcouncil_secondary_judge",
+		"CreateSignedReviewRecord",
+		"ed25519.PrivateKey",
+		".Sign(",
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("secondary_model.go must not retain local signing shim symbol %q", forbidden)
+		}
 	}
 }
 
-func TestExecuteSecondaryJudgeVerificationWithGaps(t *testing.T) {
-	_, priv, err := ed25519.GenerateKey(nil)
+func TestExecuteSecondaryJudgeVerificationDelegatesToManvi(t *testing.T) {
+	root, priv, keyID, signers, _, criterion, params := setupDelegatedReviewFixture(t)
+
+	t.Run("clean manvi-serve review passes judgeReview", func(t *testing.T) {
+		var captured verify.ManviReviewRequest
+		invoker := func(_ context.Context, req verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
+			captured = req
+			return &verify.ManviReviewResponse{
+				OK:           true,
+				ReviewRecord: makeManviSignedRecord(t, priv, keyID, params, nil),
+			}, nil
+		}
+
+		record, gaps, err := verify.ExecuteSecondaryJudgeVerification(context.Background(), nil, params, invoker)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(gaps) != 0 {
+			t.Fatalf("expected 0 gaps, got %+v", gaps)
+		}
+		if captured.TaskID != params.TaskID ||
+			captured.AcceptanceCriterionID != criterion.ID ||
+			captured.CriterionSHA256 != dc.CriterionDigest(criterion) ||
+			captured.SubjectHash != params.SubjectHash {
+			t.Fatalf("delegated request did not bind criterion metadata: %+v", captured)
+		}
+		if record.Harness != verify.ManviReviewHarness {
+			t.Fatalf("harness = %q, want %q", record.Harness, verify.ManviReviewHarness)
+		}
+
+		// Verify the returned record discharges judgeReview.
+		in := verify.Input{
+			Task: &store.Task{
+				ID:                     params.TaskID,
+				RequirementIDs:         []string{"REQ-1"},
+				AcceptanceCriterionIDs: []string{criterion.ID},
+				PlannedFiles:           []dc.PlannedFile{{Path: "src/a.go", AllowedChange: dc.ChangeModify}},
+			},
+			GateMode:     "enforce",
+			ChangedFiles: []string{"src/a.go"},
+			DiffContent:  "diff --git a/src/a.go b/src/a.go\n",
+			WorkPresent:  true,
+			Commands:     []string{"go test ./..."},
+			RunCommand:   func(string) verify.CommandOutcome { return verify.CommandOutcome{ExitCode: 0} },
+			Requirements: store.LinkedRequirements{Requirements: []dc.Requirement{{
+				ID:                 "REQ-1",
+				Priority:           dc.PriorityHigh,
+				Source:             dc.SourceUser,
+				AcceptanceCriteria: []dc.AcceptanceCriterion{criterion},
+			}}},
+			Reviews: verify.ReviewEvidence{
+				Subject: params.SubjectHash,
+				ByCriterion: map[string][]store.StoredReview{
+					criterion.ID: {{
+						ID:          1,
+						SubjectHash: record.SubjectHash,
+						RecordedAt:  "2026-12-15T00:00:00Z",
+						Record:      *record,
+					}},
+				},
+				Root:    root,
+				Signers: signers,
+			},
+		}
+		vGaps, meta := verify.Run(context.Background(), in)
+		status, _ := verify.StatusFromGaps(vGaps, meta.GateMode)
+		if status != "verified" {
+			t.Fatalf("judgeReview status = %q, want verified; gaps=%+v", status, vGaps)
+		}
+	})
+
+	t.Run("anchored open blockers map to blocking Gaps", func(t *testing.T) {
+		invoker := func(_ context.Context, _ verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
+			rec := makeManviSignedRecord(t, priv, keyID, params, func(r *dc.ReviewRecord) {
+				r.Findings = []dc.ReviewFinding{
+					{
+						ID:         "f-1",
+						Severity:   dc.SeverityBlocker,
+						Summary:    "Buffer overflow check missing",
+						Location:   "src/buffer.go:42",
+						Resolution: dc.ResolutionOpen,
+					},
+					{
+						ID:         "f-2",
+						Severity:   dc.SeverityNit,
+						Summary:    "Prefer descriptive name",
+						Location:   "src/buffer.go:10",
+						Resolution: dc.ResolutionOpen,
+					},
+				}
+			})
+			return &verify.ManviReviewResponse{OK: true, ReviewRecord: rec}, nil
+		}
+
+		record, gaps, err := verify.ExecuteSecondaryJudgeVerification(context.Background(), nil, params, invoker)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if record == nil {
+			t.Fatal("expected non-nil record")
+		}
+		if len(gaps) != 1 {
+			t.Fatalf("expected 1 blocking gap, got %d: %+v", len(gaps), gaps)
+		}
+		if gaps[0].GapType != "review_blocker" || !gaps[0].Blocking || gaps[0].File == nil || *gaps[0].File != "src/buffer.go" || gaps[0].Line == nil || *gaps[0].Line != 42 {
+			t.Fatalf("unexpected gap: %+v", gaps[0])
+		}
+	})
+
+	t.Run("explicitly remediated unanchored finding is accepted", func(t *testing.T) {
+		invoker := func(_ context.Context, _ verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
+			rec := makeManviSignedRecord(t, priv, keyID, params, func(r *dc.ReviewRecord) {
+				r.Findings = []dc.ReviewFinding{
+					{
+						ID:         "f-1",
+						Severity:   dc.SeverityNit,
+						Summary:    "False positive outside diff",
+						Location:   "src/other.go",
+						Resolution: dc.ResolutionContested,
+						Note:       "Verified line is unchanged in this task",
+					},
+				}
+			})
+			return &verify.ManviReviewResponse{
+				OK:                 true,
+				ReviewRecord:       rec,
+				UnanchoredFindings: []string{"f-1"},
+			}, nil
+		}
+
+		record, gaps, err := verify.ExecuteSecondaryJudgeVerification(context.Background(), nil, params, invoker)
+		if err != nil {
+			t.Fatalf("expected remediated unanchored finding to pass, got: %v", err)
+		}
+		if record == nil || len(gaps) != 0 {
+			t.Fatalf("unexpected result: record=%v gaps=%+v", record, gaps)
+		}
+	})
+}
+
+func TestExecuteSecondaryJudgeVerificationFailsClosed(t *testing.T) {
+	_, priv, keyID, _, _, _, params := setupDelegatedReviewFixture(t)
+	_, untrustedPriv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	criterion := dc.AcceptanceCriterion{
-		ID:       "AC-1",
-		Required: true,
-		Method:   dc.VerifyLLMReview,
-	}
-
-	evaluator := func(prompt string) (*verify.SecondaryJudgeResponse, error) {
-		return &verify.SecondaryJudgeResponse{
-			AllPassed: false,
-			Summary:   "Missing boundary checks",
-			BlockingGaps: []verify.SecondaryJudgeGap{
-				{
-					GapType:        "contract_violation",
-					Description:    "Buffer overflow check missing",
-					File:           "src/buffer.go",
-					Line:           42,
-					Evidence:       "line 42 buffer allocation without bounds check",
-					RecommendedFix: "Add if len > cap check",
-				},
+	cases := []struct {
+		name    string
+		invoker verify.ManviReviewInvoker
+		wantErr string
+	}{
+		{
+			name:    "nil invoker never falls back locally",
+			invoker: nil,
+			wantErr: "local review signing fallback is disabled",
+		},
+		{
+			name: "manvi transport or budget error",
+			invoker: func(context.Context, verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
+				return nil, errors.New("manvi unavailable")
 			},
-		}, nil
+			wantErr: "manvi unavailable",
+		},
+		{
+			name: "manvi returns ok=false",
+			invoker: func(context.Context, verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
+				return &verify.ManviReviewResponse{
+					OK:           false,
+					Summary:      "budget exhausted",
+					ReviewRecord: makeManviSignedRecord(t, priv, keyID, params, nil),
+				}, nil
+			},
+			wantErr: "ok=false",
+		},
+		{
+			name: "legacy devcouncil_secondary_judge harness rejected",
+			invoker: func(context.Context, verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
+				rec := makeManviSignedRecord(t, priv, keyID, params, func(r *dc.ReviewRecord) {
+					r.Harness = "devcouncil_secondary_judge"
+				})
+				return &verify.ManviReviewResponse{OK: true, ReviewRecord: rec}, nil
+			},
+			wantErr: "harness",
+		},
+		{
+			name: "untrusted signature rejected",
+			invoker: func(context.Context, verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
+				rec := makeManviSignedRecord(t, untrustedPriv, keyID, params, nil)
+				return &verify.ManviReviewResponse{OK: true, ReviewRecord: rec}, nil
+			},
+			wantErr: "untrusted review record signature",
+		},
+		{
+			name: "failed isolation probe rejected",
+			invoker: func(context.Context, verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
+				rec := makeManviSignedRecord(t, priv, keyID, params, func(r *dc.ReviewRecord) {
+					r.Isolation = dc.ReviewIsolation{Probe: dc.IsolationFailed, Detail: "shared history"}
+				})
+				return &verify.ManviReviewResponse{OK: true, ReviewRecord: rec}, nil
+			},
+			wantErr: "isolation probe failed",
+		},
+		{
+			name: "fewer than MinIndependentReviewers completed rejected",
+			invoker: func(context.Context, verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
+				rec := makeManviSignedRecord(t, priv, keyID, params, func(r *dc.ReviewRecord) {
+					r.Reviewers[1].Status = dc.ReviewerFailed
+					r.Reviewers[1].Error = "timeout"
+				})
+				return &verify.ManviReviewResponse{OK: true, ReviewRecord: rec}, nil
+			},
+			wantErr: "independent reviewers required",
+		},
+		{
+			name: "mismatched subject_hash rejected",
+			invoker: func(context.Context, verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
+				rec := makeManviSignedRecord(t, priv, keyID, params, func(r *dc.ReviewRecord) {
+					r.SubjectHash = "tree-sha256:different"
+				})
+				return &verify.ManviReviewResponse{OK: true, ReviewRecord: rec}, nil
+			},
+			wantErr: "binding mismatch",
+		},
+		{
+			name: "unanchored findings without remediation rejected",
+			invoker: func(context.Context, verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
+				rec := makeManviSignedRecord(t, priv, keyID, params, func(r *dc.ReviewRecord) {
+					r.Findings = []dc.ReviewFinding{
+						{
+							ID:         "f-1",
+							Severity:   dc.SeverityMajor,
+							Summary:    "Claimed issue on nonexistent line",
+							Location:   "src/a.go:999",
+							Resolution: dc.ResolutionOpen,
+						},
+					}
+				})
+				return &verify.ManviReviewResponse{
+					OK:                 true,
+					ReviewRecord:       rec,
+					UnanchoredFindings: []string{"f-1"},
+				}, nil
+			},
+			wantErr: "unanchored findings require explicit remediation",
+		},
+		{
+			name: "sentinel :0 finding location rejected",
+			invoker: func(context.Context, verify.ManviReviewRequest) (*verify.ManviReviewResponse, error) {
+				rec := makeManviSignedRecord(t, priv, keyID, params, func(r *dc.ReviewRecord) {
+					r.Findings = []dc.ReviewFinding{
+						{
+							ID:         "f-1",
+							Severity:   dc.SeverityMajor,
+							Summary:    "Unanchored finding",
+							Location:   ":0",
+							Resolution: dc.ResolutionOpen,
+						},
+					}
+				})
+				return &verify.ManviReviewResponse{OK: true, ReviewRecord: rec}, nil
+			},
+			wantErr: "sentinel :0 location",
+		},
 	}
 
-	record, gaps, err := verify.ExecuteSecondaryJudgeVerification(
-		context.Background(),
-		nil,
-		"TASK-102",
-		criterion,
-		"Spec: Safe buffer",
-		"Schema: BufferSpec",
-		"+buf := make([]byte, 1024)",
-		"Test: PASS",
-		"tree-sha256:abc1234",
-		"docs/rubric.md",
-		[]byte("Rubric standard prose"),
-		"test-signer",
-		priv,
-		evaluator,
-	)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if record == nil {
-		t.Fatal("expected record to be returned")
-	}
-	if len(gaps) != 1 {
-		t.Fatalf("expected 1 gap, got %d", len(gaps))
-	}
-	if gaps[0].GapType != "review_blocker" || *gaps[0].File != "src/buffer.go" || *gaps[0].Line != 42 {
-		t.Fatalf("unexpected gap structure: %+v", gaps[0])
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, gaps, err := verify.ExecuteSecondaryJudgeVerification(context.Background(), nil, params, tc.invoker)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil (record=%+v, gaps=%+v)", tc.wantErr, rec, gaps)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+			if rec != nil {
+				t.Fatalf("expected nil record on fail-closed error, got %+v", rec)
+			}
+		})
 	}
 }
 
@@ -225,38 +524,5 @@ func TestStripCommentsPreservesURLsAndMarkdown(t *testing.T) {
 	cleanedDoc := verify.StripComments(docDiff)
 	if !strings.Contains(cleanedDoc, "# Architectural Overview") || !strings.Contains(cleanedDoc, "## Security Model") {
 		t.Fatalf("Markdown headers were stripped: %s", cleanedDoc)
-	}
-}
-
-func TestExecuteSecondaryJudgeVerificationNilEvaluatorFailsClosed(t *testing.T) {
-	_, priv, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	criterion := dc.AcceptanceCriterion{
-		ID:       "AC-NIL",
-		Required: true,
-		Method:   dc.VerifyLLMReview,
-	}
-
-	_, _, err = verify.ExecuteSecondaryJudgeVerification(
-		context.Background(),
-		nil,
-		"TASK-NIL",
-		criterion,
-		"Spec: Test",
-		"Schema: Test",
-		"+code",
-		"Test: PASS",
-		"tree-sha256:abc1234",
-		"docs/rubric.md",
-		[]byte("Rubric"),
-		"test-signer",
-		priv,
-		nil,
-	)
-	if err == nil {
-		t.Fatal("expected error when evaluator is nil, got nil")
 	}
 }

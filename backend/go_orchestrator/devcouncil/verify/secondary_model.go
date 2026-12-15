@@ -2,12 +2,10 @@ package verify
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -243,148 +241,224 @@ func ParseSecondaryJudgeOutput(rawOutput string) (*SecondaryJudgeResponse, error
 	return &resp, nil
 }
 
-// CreateSignedReviewRecord creates, signs, and validates a dc.ReviewRecord from
-// secondary judge evaluation results using the repository's trusted signing key.
-func CreateSignedReviewRecord(
-	taskID string,
-	criterionID string,
-	subjectHash string,
-	criterionDigest string,
-	rubricPath string,
-	rubricBytes []byte,
-	keyID string,
-	privKey ed25519.PrivateKey,
-	resp *SecondaryJudgeResponse,
-) (*dc.ReviewRecord, error) {
-	rubricSum := sha256.Sum256(rubricBytes)
-	rubricHex := hex.EncodeToString(rubricSum[:])
+// OpWorkReviewPR is Manvi's serve operation for multi-persona Ed25519-signed reviews.
+const OpWorkReviewPR = "work.review.pr"
 
-	var findings []dc.ReviewFinding
-	if resp != nil {
-		for i, g := range resp.BlockingGaps {
-			findings = append(findings, dc.ReviewFinding{
-				ID:         fmt.Sprintf("GAP-%d", i+1),
-				Severity:   dc.SeverityBlocker,
-				Summary:    g.Description,
-				Location:   fmt.Sprintf("%s:%d", g.File, g.Line),
-				Resolution: dc.ResolutionOpen,
-			})
-		}
-	}
+// ManviReviewHarness is the authoritative harness identifier produced by Manvi's
+// work.review.pr pipeline.
+const ManviReviewHarness = "manvi-serve"
 
-	record := dc.ReviewRecord{
-		Schema:                dc.ReviewRecordSchema,
-		TaskID:                taskID,
-		AcceptanceCriterionID: criterionID,
-		SubjectHash:           subjectHash,
-		CriterionSHA256:       criterionDigest,
-		Harness:               "devcouncil_secondary_judge",
-		Rubric: dc.ReviewRubric{
-			Path:   rubricPath,
-			SHA256: rubricHex,
-		},
-		Isolation: dc.ReviewIsolation{
-			Probe:  dc.IsolationPassed,
-			Detail: "CDATA XML isolated diff prompt with comment stripping",
-		},
-		Reviewers: []dc.ReviewerRun{
-			{
-				ID:      "judge-primary",
-				Persona: "forensic_auditor",
-				Model:   "gemini-2.5-pro",
-				Status:  dc.ReviewerCompleted,
-			},
-			{
-				ID:      "judge-secondary",
-				Persona: "spec_validator",
-				Model:   "gemini-2.5-flash",
-				Status:  dc.ReviewerCompleted,
-			},
-		},
-		Findings: findings,
-	}
-
-	if err := record.Sign(keyID, privKey); err != nil {
-		return nil, fmt.Errorf("signing review record: %w", err)
-	}
-	if err := record.Validate(); err != nil {
-		return nil, fmt.Errorf("validating review record: %w", err)
-	}
-	return &record, nil
+// ManviReviewBudgetEnvelope mirrors Manvi's PRReviewBudgetEnvelope wire payload.
+type ManviReviewBudgetEnvelope struct {
+	MaxSpendNanoUSD int64  `json:"max_spend_nano_usd"`
+	LedgerPath      string `json:"ledger_path,omitempty"`
+	RunID           string `json:"run_id,omitempty"`
+	EnvelopeToken   string `json:"envelope_token,omitempty"`
 }
 
-// ExecuteSecondaryJudgeVerification executes secondary judge model verification,
-// builds isolated prompt with stripped comments, evaluates criteria, signs a ReviewRecord,
-// and appends it to the store.
+// ManviReviewRequest mirrors Manvi's PRReviewParams wire payload for work.review.pr.
+type ManviReviewRequest struct {
+	CheckoutPath          string                    `json:"checkout_path"`
+	BaseSHA               string                    `json:"base_sha"`
+	HeadSHA               string                    `json:"head_sha"`
+	TaskID                string                    `json:"task_id,omitempty"`
+	AcceptanceCriterionID string                    `json:"acceptance_criterion_id,omitempty"`
+	CriterionSHA256       string                    `json:"criterion_sha256,omitempty"`
+	SubjectHash           string                    `json:"subject_hash,omitempty"`
+	Title                 string                    `json:"title,omitempty"`
+	Description           string                    `json:"description,omitempty"`
+	Rubric                *dc.ReviewRubric          `json:"rubric,omitempty"`
+	BudgetEnvelope        ManviReviewBudgetEnvelope `json:"budget_envelope"`
+}
+
+// ManviReviewResponse mirrors the subset of Manvi's PRReviewResult needed to
+// verify, persist, and map findings from work.review.pr.
+type ManviReviewResponse struct {
+	OK                 bool            `json:"ok"`
+	ReviewRecord       dc.ReviewRecord `json:"review_record"`
+	Summary            string          `json:"summary,omitempty"`
+	UnanchoredFindings []string        `json:"unanchored_findings,omitempty"`
+}
+
+// ManviReviewInvoker invokes Manvi's work.review.pr operation over the host
+// serve transport.
+type ManviReviewInvoker func(ctx context.Context, req ManviReviewRequest) (*ManviReviewResponse, error)
+
+// DelegatedReviewParams configures one delegated llm_review execution through
+// Manvi's work.review.pr pipeline.
+type DelegatedReviewParams struct {
+	CheckoutPath   string
+	BaseSHA        string
+	HeadSHA        string
+	TaskID         string
+	Criterion      dc.AcceptanceCriterion
+	SubjectHash    string
+	Title          string
+	Description    string
+	Rubric         *dc.ReviewRubric
+	BudgetEnvelope ManviReviewBudgetEnvelope
+	Signers        dc.ReviewSigners
+}
+
+// ExecuteSecondaryJudgeVerification delegates llm_review execution to Manvi's
+// authoritative work.review.pr pipeline, verifies the returned Ed25519-signed
+// dc.ReviewRecord against trusted signers and honesty invariants, persists it
+// via client.ReviewAppend, and maps open blocker findings into []Gap.
+//
+// It never mints local signatures and always fails closed when Manvi is
+// unavailable, reports ok=false, fails isolation or reviewer quorum, or leaves
+// unanchored / sentinel ":0" findings unremediated.
 func ExecuteSecondaryJudgeVerification(
 	ctx context.Context,
 	client *store.Client,
-	taskID string,
-	criterion dc.AcceptanceCriterion,
-	specText string,
-	contractSchema string,
-	diffContent string,
-	testLogs string,
-	subjectHash string,
-	rubricPath string,
-	rubricBytes []byte,
-	signingKeyID string,
-	privKey ed25519.PrivateKey,
-	evaluator func(prompt string) (*SecondaryJudgeResponse, error),
+	params DelegatedReviewParams,
+	invoker ManviReviewInvoker,
 ) (*dc.ReviewRecord, []Gap, error) {
-	sanitizedDiff := StripComments(diffContent)
-	prompt := SecondaryJudgePrompt(specText, contractSchema, sanitizedDiff, testLogs)
-
-	if evaluator == nil {
-		return nil, nil, fmt.Errorf("secondary judge evaluator is required")
-	}
-	resp, err := evaluator(prompt)
-	if err != nil {
-		return nil, nil, fmt.Errorf("evaluating secondary judge prompt: %w", err)
+	if invoker == nil {
+		return nil, nil, fmt.Errorf("manvi %s invoker is required; local review signing fallback is disabled", OpWorkReviewPR)
 	}
 
-	digest := dc.CriterionDigest(criterion)
-	record, err := CreateSignedReviewRecord(
-		taskID,
-		criterion.ID,
-		subjectHash,
-		digest,
-		rubricPath,
-		rubricBytes,
-		signingKeyID,
-		privKey,
-		resp,
-	)
+	criterionDigest := dc.CriterionDigest(params.Criterion)
+	req := ManviReviewRequest{
+		CheckoutPath:          params.CheckoutPath,
+		BaseSHA:               params.BaseSHA,
+		HeadSHA:               params.HeadSHA,
+		TaskID:                params.TaskID,
+		AcceptanceCriterionID: params.Criterion.ID,
+		CriterionSHA256:       criterionDigest,
+		SubjectHash:           params.SubjectHash,
+		Title:                 params.Title,
+		Description:           params.Description,
+		Rubric:                params.Rubric,
+		BudgetEnvelope:        params.BudgetEnvelope,
+	}
+
+	resp, err := invoker(ctx, req)
 	if err != nil {
+		return nil, nil, fmt.Errorf("delegating %s review to manvi: %w", OpWorkReviewPR, err)
+	}
+	if resp == nil {
+		return nil, nil, fmt.Errorf("manvi %s returned nil response", OpWorkReviewPR)
+	}
+	if !resp.OK {
+		detail := strings.TrimSpace(resp.Summary)
+		if detail == "" {
+			detail = "review did not complete"
+		}
+		return nil, nil, fmt.Errorf("manvi %s reported ok=false: %s", OpWorkReviewPR, detail)
+	}
+
+	record := resp.ReviewRecord
+	if record.Harness != ManviReviewHarness {
+		return nil, nil, fmt.Errorf("review record harness %q is not %q", record.Harness, ManviReviewHarness)
+	}
+	if err := record.Validate(); err != nil {
+		return nil, nil, fmt.Errorf("invalid review record from manvi: %w", err)
+	}
+	if err := record.VerifySignature(params.Signers); err != nil {
+		return nil, nil, fmt.Errorf("untrusted review record signature: %w", err)
+	}
+	if record.TaskID != params.TaskID ||
+		record.AcceptanceCriterionID != params.Criterion.ID ||
+		record.SubjectHash != params.SubjectHash ||
+		record.CriterionSHA256 != criterionDigest {
+		return nil, nil, fmt.Errorf(
+			"review record binding mismatch: got %s/%s/%s/%s, want %s/%s/%s/%s",
+			record.TaskID, record.AcceptanceCriterionID, record.SubjectHash, record.CriterionSHA256,
+			params.TaskID, params.Criterion.ID, params.SubjectHash, criterionDigest,
+		)
+	}
+	if params.Rubric != nil && record.Rubric != *params.Rubric {
+		return nil, nil, fmt.Errorf("review record rubric %+v does not match requested %+v", record.Rubric, *params.Rubric)
+	}
+	if record.Isolation.Probe != dc.IsolationPassed {
+		return nil, nil, fmt.Errorf("review isolation probe %s: %s", record.Isolation.Probe, record.Isolation.Detail)
+	}
+	if completed := record.CompletedReviewers(); completed < dc.MinIndependentReviewers {
+		return nil, nil, fmt.Errorf(
+			"review completed %d of %d reviewers; at least %d independent reviewers required",
+			completed, len(record.Reviewers), dc.MinIndependentReviewers,
+		)
+	}
+
+	if err := checkAnchoredFindings(record.Findings, resp.UnanchoredFindings); err != nil {
 		return nil, nil, err
 	}
 
 	if client != nil {
-		if _, err := client.ReviewAppend(ctx, *record); err != nil {
-			return record, nil, fmt.Errorf("persisting review record: %w", err)
+		if _, err := client.ReviewAppend(ctx, record); err != nil {
+			return &record, nil, fmt.Errorf("persisting review record: %w", err)
 		}
 	}
 
 	var gaps []Gap
-	if !resp.AllPassed {
-		for i, bg := range resp.BlockingGaps {
-			fileCopy := bg.File
-			lineCopy := bg.Line
-			gapID := fmt.Sprintf("GAP-JUDGE-%s-%d", criterion.ID, i+1)
-			gaps = append(gaps, Gap{
-				ID:             gapID,
-				Severity:       "blocking",
-				GapType:        "review_blocker",
-				TaskID:         taskID,
-				Description:    bg.Description,
-				Evidence:       []string{bg.Evidence},
-				RecommendedFix: bg.RecommendedFix,
-				Blocking:       true,
-				File:           &fileCopy,
-				Line:           &lineCopy,
-			})
+	acID := params.Criterion.ID
+	for i, f := range record.Findings {
+		if f.Severity != dc.SeverityBlocker || f.Resolution != dc.ResolutionOpen {
+			continue
 		}
+		filePtr, linePtr := parseFindingLocation(f.Location)
+		evidence := f.ID
+		if strings.TrimSpace(f.Location) != "" {
+			evidence = f.ID + " (" + strings.TrimSpace(f.Location) + ")"
+		}
+		gaps = append(gaps, Gap{
+			ID:                    fmt.Sprintf("GAP-JUDGE-%s-%d", acID, i+1),
+			Severity:              "blocking",
+			GapType:               "review_blocker",
+			TaskID:                params.TaskID,
+			Description:           f.Summary,
+			Evidence:              []string{evidence},
+			Blocking:              true,
+			File:                  filePtr,
+			Line:                  linePtr,
+			AcceptanceCriterionID: &acID,
+		})
 	}
 
-	return record, gaps, nil
+	return &record, gaps, nil
+}
+
+// checkAnchoredFindings rejects unremediated unanchored findings or sentinel
+// ":0" locations so they cannot discharge an acceptance criterion without
+// explicit remediation.
+func checkAnchoredFindings(findings []dc.ReviewFinding, unanchoredIDs []string) error {
+	byID := make(map[string]dc.ReviewFinding, len(findings))
+	for _, f := range findings {
+		byID[f.ID] = f
+		if f.Resolution == dc.ResolutionOpen && isSentinelZeroLocation(f.Location) {
+			return fmt.Errorf("unanchored finding %q has sentinel :0 location %q; explicit remediation required", f.ID, f.Location)
+		}
+	}
+	var unresolved []string
+	for _, id := range unanchoredIDs {
+		f, ok := byID[id]
+		if !ok || f.Resolution == dc.ResolutionOpen {
+			unresolved = append(unresolved, id)
+		}
+	}
+	if len(unresolved) > 0 {
+		return fmt.Errorf("unanchored findings require explicit remediation before discharging criterion: %s", strings.Join(unresolved, ", "))
+	}
+	return nil
+}
+
+func isSentinelZeroLocation(loc string) bool {
+	trimmed := strings.TrimSpace(loc)
+	return trimmed == ":0" || strings.HasSuffix(trimmed, ":0")
+}
+
+func parseFindingLocation(loc string) (*string, *int) {
+	trimmed := strings.TrimSpace(loc)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if idx := strings.LastIndex(trimmed, ":"); idx > 0 {
+		if n, err := strconv.Atoi(trimmed[idx+1:]); err == nil && n > 0 {
+			file := trimmed[:idx]
+			return &file, &n
+		}
+	}
+	file := trimmed
+	return &file, nil
 }
