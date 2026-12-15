@@ -93,8 +93,8 @@ fn every_declared_tool_maps_to_a_command() {
             | "devmap_clones"
             | "devmap_bloat"
             | "devmap_intel"
+            | "devmap_diagnostics"
             | "devmap_architecture" => json!({}),
-            "devmap_diagnostics" => json!({"check": "dead_symbols"}),
             "devmap_search" => json!({"query": "helper"}),
             "devmap_ask" | "devmap_ask_evidence" => json!({"query": "cache freshness"}),
             "devmap_skeleton" => json!({"file": "core.py"}),

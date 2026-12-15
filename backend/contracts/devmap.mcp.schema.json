@@ -1044,39 +1044,33 @@
         "additionalProperties": false,
         "properties": {
           "budget": {
-            "default": 2000,
+            "default": 4000,
             "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
             "maximum": 100000,
             "minimum": 1,
             "type": "integer"
           },
-          "check": {
-            "description": "Which diagnostic check to run: `dead_symbols`, `clones`, or `graph_health`.",
-            "enum": [
-              "dead_symbols",
-              "clones",
-              "graph_health"
-            ],
-            "type": "string"
-          },
-          "kind": {
-            "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones`.",
-            "enum": [
-              "exact",
-              "structural"
-            ],
-            "type": "string"
-          },
-          "min_nodes": {
-            "description": "Clone-only filter: ignore groups whose members are smaller than this AST node count. Rejected unless `check` is `clones`.",
-            "minimum": 1,
-            "type": "integer"
+          "no_churn": {
+            "default": false,
+            "description": "Skip git-log churn computation (hotspots_computed will be false).",
+            "type": "boolean"
           },
           "path": {
-            "description": "Clone-only filter: repository-relative file or directory (or absolute path under the indexed root). Rejected unless `check` is `clones`.",
+            "description": "One repository-relative file or directory (or absolute path under the indexed root). Same as a single entry of paths.",
             "maxLength": 4096,
             "minLength": 1,
             "type": "string"
+          },
+          "paths": {
+            "description": "Scope findings to one or more repository-relative files or directories (or absolute paths under the indexed root). Omit for generation-wide diagnostics.",
+            "items": {
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "maxItems": 32,
+            "minItems": 1,
+            "type": "array"
           },
           "repo_path": {
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
@@ -1086,7 +1080,6 @@
           }
         },
         "required": [
-          "check",
           "repo_path"
         ],
         "type": "object"

@@ -3,7 +3,7 @@
   "description": "Canonical manifest of every devmap_* MCP tool, its IPC command tag, its CLI fallback command, its server profile tags (all, core, waylode), and its key input parameters. Owned by DevCouncil; vendored byte-for-byte into GitPulse (protocols/devmap/tools.v1.json) and validated by DevCouncil Rust tests and GitPulse scripts/check-schema-parity.mjs.",
   "profiles": {
     "all": "Standalone `devmap mcp` server (default `DEVMAP_MCP_TOOLS=all`). Serves all 30 `devmap_*` tools.",
-    "core": "DevMap Claude/Agent plugin (`DEVMAP_MCP_TOOLS=core`). Serves the 11 core tools (7 navigation tools plus `devmap_architecture`, `devmap_dead_symbols`, `devmap_clones` and `devmap_diagnostics`); the `devmap` CLI answers the rest.",
+    "core": "DevMap Claude/Agent plugin (`DEVMAP_MCP_TOOLS=core`). Serves the 11 core tools (7 navigation tools plus `devmap_architecture`, `devmap_dead_symbols`, `devmap_clones` and `devmap_intel`); the `devmap` CLI answers the rest.",
     "waylode": "Embedded `waylode-mcp` server in Waylode/GitPulse. Serves the in-process codeintel parity subset; the `devmap` CLI or standalone `devmap mcp` answers the rest."
   },
   "guide_recommended": [
@@ -107,15 +107,15 @@
       "name": "devmap_intel",
       "ipc_cmd": "intel",
       "cli": "devmap intel",
-      "profiles": ["all"],
+      "profiles": ["all", "core"],
       "key_params": ["budget", "kind", "path"]
     },
     {
       "name": "devmap_diagnostics",
       "ipc_cmd": "diagnostics",
-      "cli": "devmap dead | devmap clones | devmap intel",
-      "profiles": ["all", "core"],
-      "key_params": ["check", "budget", "kind", "min_nodes", "path"]
+      "cli": "devmap diagnostics",
+      "profiles": ["all"],
+      "key_params": ["budget", "path", "paths", "no_churn"]
     },
     {
       "name": "devmap_preview",
@@ -216,20 +216,6 @@
       "key_params": ["symbol", "source_repo", "limit"]
     },
     {
-      "name": "devmap_workspace_clones",
-      "ipc_cmd": "workspace_clones",
-      "cli": "devmap federate clones",
-      "profiles": ["all"],
-      "key_params": ["kind", "min_nodes", "cross_repo_only", "limit"]
-    },
-    {
-      "name": "devmap_workspace_dead",
-      "ipc_cmd": "workspace_dead",
-      "cli": "devmap federate dead",
-      "profiles": ["all"],
-      "key_params": ["source_repo", "limit"]
-    },
-    {
       "name": "devmap_architecture",
       "ipc_cmd": "architecture",
       "cli": "devmap architecture",
@@ -242,6 +228,20 @@
       "cli": "devmap mcp --tools all",
       "profiles": ["all"],
       "key_params": ["target_a", "target_b", "base_ref", "limit"]
+    },
+    {
+      "name": "devmap_workspace_clones",
+      "ipc_cmd": "workspace_clones",
+      "cli": "devmap federate clones",
+      "profiles": ["all"],
+      "key_params": ["kind", "min_nodes", "cross_repo_only", "limit"]
+    },
+    {
+      "name": "devmap_workspace_dead",
+      "ipc_cmd": "workspace_dead",
+      "cli": "devmap federate dead",
+      "profiles": ["all"],
+      "key_params": ["source_repo", "limit"]
     }
   ]
 }

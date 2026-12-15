@@ -1606,7 +1606,7 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "devmap_trace",
     "devmap_affected_tests",
     "devmap_architecture",
-    "devmap_diagnostics",
+    "devmap_intel",
     "devmap_dead_symbols",
     "devmap_clones",
 ];
@@ -2258,24 +2258,31 @@ Filter by subsystem prefix, layer name, hierarchy depth, and token budget.",
             }),
         ),
         "diagnostics" => (
-            "Unified structural health facade: dead symbols (with dead clusters and exclusions), \
-filtered clones, or `code_graph.json` health panels (`god_nodes`, `circular_imports`, `hotspots`, \
-and provenance flags). Select one check via `check`. Clone-only parameters (`kind`, `min_nodes`, \
-`path`) are accepted only when `check` is `clones` and rejected otherwise. Always pass `repo_path`.",
+            "Unified live four-panel structural health report matching `devmap diagnostics`: \
+dead symbols (with abandoned clusters and exclusions), unwired candidates, duplicate bodies \
+(`clones`), and graph intelligence (`god_nodes`, `circular_imports`, `hotspots`) over a single \
+index generation. Pass `path`/`paths` to scope to specific files or directories, or `no_churn` to \
+skip git-log churn computation. Prefer `devmap_dead_symbols`, `devmap_clones`, or `devmap_intel` \
+for targeted filtered queries.",
             json!({
                 "type": "object",
                 "properties": {
-                    "check": {"type": "string", "enum": ["dead_symbols", "clones", "graph_health"],
-                        "description": "Which diagnostic check to run: `dead_symbols`, `clones`, or `graph_health`."},
-                    "budget": budget_prop(2000),
-                    "kind": {"type": "string", "enum": ["exact", "structural"],
-                        "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones`."},
-                    "min_nodes": {"type": "integer", "minimum": 1,
-                        "description": "Clone-only filter: ignore groups whose members are smaller than this AST node count. Rejected unless `check` is `clones`."},
-                    "path": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "Clone-only filter: repository-relative file or directory (or absolute path under the indexed root). Rejected unless `check` is `clones`."}
+                    "budget": budget_prop(devmap_query::Budget::DIAGNOSTICS),
+                    "path": singular_filter_prop(
+                        "One repository-relative file or directory (or absolute path under the indexed root). Same as a single entry of paths."),
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+                        "minItems": 1,
+                        "maxItems": devmap_query::MAX_SCOPE_PATHS,
+                        "description": "Scope findings to one or more repository-relative files or directories (or absolute paths under the indexed root). Omit for generation-wide diagnostics."
+                    },
+                    "no_churn": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Skip git-log churn computation (hotspots_computed will be false)."
+                    }
                 },
-                "required": ["check"],
                 "additionalProperties": false
             }),
         ),
@@ -2962,42 +2969,29 @@ Candidate list to verify, not a delete list.",
         "diagnostics" => json!({
             "type": "object",
             "properties": {
-                "check": {"type": "string",
-                    "description": "Which diagnostic check ran: `dead_symbols`, `clones`, or `graph_health`."},
-                "items": {"type": "array",
-                    "description": "Dead-symbol rows when `check` is `dead_symbols`."},
-                "dead_clusters": {"type": "array",
-                    "description": "Strongly connected dead clusters when `check` is `dead_symbols`."},
-                "dead_clusters_truncated": {"type": "integer"},
-                "dead_clusters_incomplete": {"type": "string"},
-                "excluded": {"type": "object"},
-                "groups": {"type": "object",
-                    "description": "Budgeted clone-group envelope when `check` is `clones`."},
-                "signed_symbols": {"type": "integer"},
-                "unsigned_symbols": {"type": "integer"},
-                "available": {"type": "boolean",
-                    "description": "Whether `code_graph.json` health panels were loaded when `check` is `graph_health`."},
-                "reason": {"type": ["string", "null"]},
-                "path": {"type": ["string", "null"]},
-                "god_nodes": {"type": "array"},
-                "god_nodes_computed": {"type": "boolean"},
-                "god_nodes_shown": {"type": "integer"},
-                "god_nodes_total": {"type": "integer"},
-                "god_nodes_truncated": {"type": "boolean"},
-                "circular_imports": {"type": "array"},
-                "circular_imports_computed": {"type": "boolean"},
-                "circular_imports_shown": {"type": "integer"},
-                "circular_imports_total": {"type": "integer"},
-                "circular_imports_truncated": {"type": "boolean"},
-                "hotspots": {"type": "array"},
-                "hotspots_computed": {"type": "boolean"},
-                "hotspots_unavailable_reason": {"type": "string"},
-                "hotspots_shown": {"type": "integer"},
-                "hotspots_total": {"type": "integer"},
-                "hotspots_truncated": {"type": "boolean"},
-                "hotspots_churn_truncated": {"type": "boolean"}
+                "schema_version": {"type": "integer"},
+                "generation_id": {"type": "integer"},
+                "source_freshness": {"type": "object"},
+                "resolution": {"type": ["string", "object"]},
+                "scoped_paths": {"type": "array", "items": {"type": "string"}},
+                "dead": {"type": "object",
+                    "description": "Budgeted dead-symbol response with abandoned clusters and exclusions."},
+                "unwired": {"type": "object",
+                    "description": "Unwired production file candidates in scope."},
+                "clones": {"type": "object",
+                    "description": "Budgeted duplicate-body clone report."},
+                "graph_intel": {"type": "object",
+                    "description": "Live graph intelligence panel (god_nodes, circular_imports, hotspots)."}
             },
-            "required": ["check"],
+            "required": [
+                "schema_version",
+                "source_freshness",
+                "resolution",
+                "dead",
+                "unwired",
+                "clones",
+                "graph_intel"
+            ],
             "additionalProperties": true
         }),
         "bloat" => json!({
@@ -3854,6 +3848,10 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
         {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }
+    } else if cmd == "diagnostics" {
+        if let Err(reason) = fold_one_alias(&mut object, "path", "paths") {
+            return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
+        }
     }
 
     object.insert("cmd".to_string(), Value::String(cmd.to_string()));
@@ -4180,10 +4178,12 @@ devmap_architecture (layers, subsystems).\n\
 - Impact: devmap_impact (callers), devmap_neighbors (batch callers+callees), \
 devmap_affected_tests (tests), devmap_preview (unsaved edit).\n\
 - Diff/audit: devmap_blast (diff/line impact), devmap_suspects (regression commits), \
-devmap_dead_symbols, devmap_clones, devmap_diagnostics, devmap_bloat, devmap_intel, \
-devmap_semantic_conflicts (branch/worktree overlap), devmap_doc_drift, devmap_cypher.\n\
+devmap_dead_symbols, devmap_clones, devmap_intel (targeted filtered audits) vs \
+devmap_diagnostics (one-shot 4-panel health report), devmap_bloat, devmap_arch_check (layer \
+rules), devmap_semantic_conflicts (branch/worktree overlap), devmap_doc_drift, devmap_cypher.\n\
 - Routes: devmap_routes, devmap_api_impact.\n\
-- Workspace: devmap_workspace_search, devmap_workspace_links, devmap_federate_impact.\n\
+- Workspace: devmap_workspace_search, devmap_workspace_links, devmap_federate_impact, \
+devmap_workspace_clones, devmap_workspace_dead.\n\
 Check truncated and walk_incomplete before reading empty results as absence; if empty or \
 missing, inspect devmap_status and read source files directly.";
 
@@ -4194,7 +4194,7 @@ tabs).\n\
 Core tools: devmap_search (name), devmap_ask_evidence (behavior+source+tests), devmap_explore \
 (symbol+neighborhood), devmap_impact (callers), devmap_trace (call paths), devmap_affected_tests \
 (tests), devmap_architecture (layers, subsystems), devmap_dead_symbols (unused code), \
-devmap_clones (duplicate bodies), devmap_diagnostics (dead code, clones, graph health).\n\
+devmap_clones (duplicate bodies), devmap_intel (god nodes, circular imports, hotspots).\n\
 Check truncated and walk_incomplete before treating empty results as absence; if answers are \
 empty or missing, inspect devmap_status and read source files directly.";
 
@@ -8301,6 +8301,110 @@ pub fn entry() -> i32 {
                 );
             }
         }
+    }
+
+    fn extract_devmap_tokens(text: &str) -> std::collections::BTreeSet<&str> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|tok| tok.starts_with("devmap_"))
+            .collect()
+    }
+
+    #[test]
+    fn instructions_all_documents_every_registered_tool() {
+        let mentioned_all = extract_devmap_tokens(super::INSTRUCTIONS_ALL);
+        for &(tool_name, _) in super::TOOLS {
+            assert!(
+                mentioned_all.contains(tool_name),
+                "INSTRUCTIONS_ALL must mention registered tool `{tool_name}`"
+            );
+        }
+
+        let mentioned_core = extract_devmap_tokens(super::INSTRUCTIONS_CORE);
+        for &tool_name in super::CORE_TOOL_NAMES {
+            assert!(
+                mentioned_core.contains(tool_name),
+                "INSTRUCTIONS_CORE must mention core tool `{tool_name}`"
+            );
+        }
+        assert!(
+            !mentioned_core.contains("devmap_diagnostics"),
+            "INSTRUCTIONS_CORE must not list non-core tool `devmap_diagnostics`"
+        );
+    }
+
+    #[tokio::test]
+    async fn diagnostics_tool_returns_live_four_panel_report_and_rejects_unknown_fields() {
+        let scratch_dir = scratch("diagnostics-live-all");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+
+        // In All mode, devmap_diagnostics returns the live 4-panel DiagnosticsReport
+        // without requiring any static code_graph.json on disk.
+        let slot_all = Arc::new(StoreSlot::new(&db).with_tool_set(super::ToolSet::All));
+        let ok_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_diagnostics",
+                "arguments": {"budget": 2000, "no_churn": true}
+            }
+        })
+        .to_string();
+        let ok_reply = handle_line(&slot_all, &ok_frame)
+            .await
+            .expect("diagnostics reply");
+        assert_eq!(ok_reply["result"]["isError"], json!(false), "{ok_reply}");
+        let sc = &ok_reply["result"]["structuredContent"];
+        assert_eq!(sc["schema_version"], json!(1), "{sc}");
+        assert!(sc["dead"].is_object(), "{sc}");
+        assert!(sc["unwired"].is_object(), "{sc}");
+        assert!(sc["clones"].is_object(), "{sc}");
+        assert!(sc["graph_intel"].is_object(), "{sc}");
+        assert_eq!(sc["graph_intel"]["hotspots_computed"], json!(false), "{sc}");
+        assert!(
+            super::structured_content_violation("devmap_diagnostics", sc).is_none(),
+            "structuredContent violated diagnostics outputSchema: {sc}"
+        );
+
+        // Legacy `check` parameter is rejected as an unknown argument.
+        let bad_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_diagnostics",
+                "arguments": {"check": "dead_symbols"}
+            }
+        })
+        .to_string();
+        let bad_reply = handle_line(&slot_all, &bad_frame)
+            .await
+            .expect("unknown field reply");
+        assert_eq!(bad_reply["result"]["isError"], json!(true), "{bad_reply}");
+        let err_text = bad_reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            err_text.contains("unknown argument"),
+            "expected unknown argument rejection for legacy check param: {err_text}"
+        );
+
+        // In Core mode, devmap_diagnostics returns the standard in-band CLI fallback
+        // pointing to `devmap diagnostics`.
+        let slot_core = Arc::new(StoreSlot::new(&db).with_tool_set(super::ToolSet::Core));
+        let core_reply = handle_line(&slot_core, &ok_frame)
+            .await
+            .expect("core fallback reply");
+        assert!(core_reply.get("error").is_none(), "{core_reply}");
+        assert_eq!(core_reply["result"]["isError"], json!(true), "{core_reply}");
+        let core_text = core_reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            core_text.contains("devmap diagnostics"),
+            "core fallback must name `devmap diagnostics`: {core_text}"
+        );
     }
 
     #[tokio::test]
