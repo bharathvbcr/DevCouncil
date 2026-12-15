@@ -142,12 +142,13 @@ pub use map_preview::{
 pub use model::*;
 pub use snapshots::{semantic_snapshot_for_file, semantic_snapshots, SemanticSnapshot};
 pub use stacked::{
-    base_generation_dir, bases_root_dir, gc_unused_bases, gc_unused_bases_waiting,
-    legacy_base_store_anchor_root, provision_stacked_worktree, publish_base_snapshot,
-    query_semantic_conflicts, refuse_legacy_base_store_ref,
-    seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest, FileRecord, GcBasesReport,
-    StackLease, StackedStatus, StackedStore, StackedSyncReport, SyncTarget,
-    DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
+    base_generation_dir, bases_root_dir, conflict_scoring_enabled_from_env, gc_unused_bases,
+    gc_unused_bases_waiting, legacy_base_store_anchor_root, provision_stacked_worktree,
+    publish_base_snapshot, query_semantic_conflicts, query_semantic_conflicts_with_scoring,
+    refuse_legacy_base_store_ref, seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest,
+    FileRecord, GcBasesReport, StackLease, StackedStatus, StackedStore, StackedSyncReport,
+    SyncTarget, DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, ENV_CONFLICT_SCORING,
+    STACK_FORMAT_VERSION,
 };
 pub use workspace_index::{
     sync_workspace_index, workspace_index_path, WorkspaceSyncReport, WORKSPACE_INDEX_FILENAME,
@@ -161,10 +162,15 @@ pub use access::{
 pub use cas::{blake3_hash, CasAstStore, CAS_TOMBSTONE};
 pub use devmap_resolve::model::AccessMode;
 pub use overlay::{
-    compare_dirty_bitmaps_with_csr, parse_old_side_ranges, resolve_hunk_touched_symbols,
-    CsrDigestLookup, OldLineRange, OldSideHunk, OverlayEdge, RoaringBitmap,
-    SemanticConflictsReport, SemanticSymbolLink, SemanticSymbolRef, WorktreeOverlay,
-    DEFAULT_SEMANTIC_CONFLICTS_LIMIT, MAX_SEMANTIC_CONFLICTS_LIMIT,
+    compare_dirty_bitmaps_with_csr, compare_dirty_bitmaps_with_csr_scored, parse_old_side_ranges,
+    resolve_hunk_touched_symbols, score_conflict_pair, ConflictChangeClass, ConflictSeverityTier,
+    ConflictTierSummary, ConflictTraversalBudget, CsrDigestLookup, OldLineRange, OldSideHunk,
+    OverlayEdge, RankedSemanticConflict, RoaringBitmap, SemanticConflictsReport,
+    SemanticSymbolLink, SemanticSymbolRef, WorktreeOverlay, CONFLICT_SCORE_SCALE,
+    DEFAULT_CONFLICT_MAX_CANDIDATES, DEFAULT_CONFLICT_MAX_EDGE_VISITS,
+    DEFAULT_CONFLICT_PER_NODE_FANOUT_CAP, DEFAULT_SEMANTIC_CONFLICTS_LIMIT,
+    MAX_SEMANTIC_CONFLICTS_LIMIT, TIER_THRESHOLD_CRITICAL, TIER_THRESHOLD_HIGH,
+    TIER_THRESHOLD_MEDIUM,
 };
 pub use params::{
     DEFAULT_EXPLORE_LIMIT, DEFAULT_MIN_CONFIDENCE, DEFAULT_TOKEN_BUDGET, DEFAULT_WALK_DEPTH,

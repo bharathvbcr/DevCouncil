@@ -109,4 +109,8 @@ required-features = ["parse"]
 name = "query_bench"
 required-features = ["parse"]
 
+[[example]]
+name = "conflict_replay_bench"
+required-features = ["parse"]
+
 # Builds its generations from extracted source.

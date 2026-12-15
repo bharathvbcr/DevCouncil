@@ -6371,6 +6371,128 @@ fn insert_file_wide_nodes(
     }
 }
 
+/// Environment variable enabling opt-in tiered semantic conflict severity scoring
+/// and bounded 2-hop CSR traversal in [`query_semantic_conflicts`].
+pub const ENV_CONFLICT_SCORING: &str = "DEVMAP_EXP_CONFLICT_SCORING";
+
+/// Returns `true` when `DEVMAP_EXP_CONFLICT_SCORING` is explicitly set to `"1"`.
+pub fn conflict_scoring_enabled_from_env() -> bool {
+    std::env::var(ENV_CONFLICT_SCORING)
+        .ok()
+        .is_some_and(|v| v.trim() == "1")
+}
+
+#[cfg(feature = "parse")]
+fn normalized_span_text(source: &str, span: &devmap_extract::model::Span) -> Option<String> {
+    let slice = source.get(span.start_byte..span.end_byte)?;
+    let mut out = String::with_capacity(slice.len());
+    for token in slice.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(token);
+    }
+    Some(out)
+}
+
+#[cfg(feature = "parse")]
+fn classify_file_symbol_changes(
+    rel_path: &str,
+    base_source: &str,
+    head_source: Option<&str>,
+) -> HashMap<String, crate::overlay::ConflictChangeClass> {
+    use crate::overlay::ConflictChangeClass;
+    use devmap_extract::model::{ExtractedSymbol, ParseOutcome};
+
+    let Some(head_source) = head_source else {
+        return HashMap::new();
+    };
+    let old_ext = devmap_extract::extract_file(rel_path, base_source);
+    if matches!(
+        old_ext.parse_outcome,
+        ParseOutcome::Failed { .. } | ParseOutcome::Skipped { .. } | ParseOutcome::Partial { .. }
+    ) {
+        return HashMap::new();
+    }
+    let new_ext = devmap_extract::extract_file(rel_path, head_source);
+    if matches!(
+        new_ext.parse_outcome,
+        ParseOutcome::Failed { .. } | ParseOutcome::Skipped { .. } | ParseOutcome::Partial { .. }
+    ) {
+        return HashMap::new();
+    }
+
+    let mut old_by_name: BTreeMap<&str, &ExtractedSymbol> = BTreeMap::new();
+    for sym in &old_ext.symbols {
+        old_by_name.insert(sym.qualified_name.as_str(), sym);
+    }
+    let mut new_by_name: BTreeMap<&str, &ExtractedSymbol> = BTreeMap::new();
+    for sym in &new_ext.symbols {
+        new_by_name.insert(sym.qualified_name.as_str(), sym);
+    }
+
+    let mut classes: HashMap<String, ConflictChangeClass> = HashMap::new();
+    for (qualified, was) in &old_by_name {
+        let class = match new_by_name.get(qualified) {
+            None => ConflictChangeClass::Removed,
+            Some(now) => {
+                let decl_changed = match (was.declaration_hash, now.declaration_hash) {
+                    (Some(a), Some(b)) => Some(a != b),
+                    _ => None,
+                };
+                match decl_changed {
+                    Some(true) => ConflictChangeClass::SignatureChanged,
+                    Some(false) | None => match (was.body_signature, now.body_signature) {
+                        (Some(a), Some(b)) if a.exact != b.exact => {
+                            ConflictChangeClass::BodyChanged
+                        }
+                        (Some(a), Some(b)) if a.exact == b.exact => {
+                            if decl_changed == Some(false) || was.signature == now.signature {
+                                ConflictChangeClass::MovedOnly
+                            } else {
+                                ConflictChangeClass::SignatureChanged
+                            }
+                        }
+                        _ => {
+                            match (
+                                normalized_span_text(base_source, &was.span),
+                                normalized_span_text(head_source, &now.span),
+                            ) {
+                                (Some(a), Some(b)) if a == b => ConflictChangeClass::MovedOnly,
+                                (Some(_), Some(_)) => ConflictChangeClass::BodyChanged,
+                                _ => ConflictChangeClass::Unknown,
+                            }
+                        }
+                    },
+                }
+            }
+        };
+        classes.insert((*qualified).to_string(), class);
+    }
+    classes
+}
+
+#[cfg(not(feature = "parse"))]
+fn classify_file_symbol_changes(
+    _rel_path: &str,
+    _base_source: &str,
+    _head_source: Option<&str>,
+) -> HashMap<String, crate::overlay::ConflictChangeClass> {
+    HashMap::new()
+}
+
+fn record_node_change_class(
+    node_classes: &mut HashMap<u32, crate::overlay::ConflictChangeClass>,
+    nid: u32,
+    class: crate::overlay::ConflictChangeClass,
+) {
+    node_classes
+        .entry(nid)
+        .and_modify(|existing| *existing = (*existing).max(class))
+        .or_insert(class);
+}
+
+#[allow(clippy::type_complexity)]
 fn collect_target_dirty_nodes(
     repo_root: &Path,
     store: &Store,
@@ -6380,6 +6502,7 @@ fn collect_target_dirty_nodes(
 ) -> Result<(
     RoaringBitmap,
     HashMap<u32, crate::overlay::SemanticSymbolRef>,
+    HashSet<String>,
     bool,
 )> {
     let target_path = Path::new(target);
@@ -6433,6 +6556,7 @@ fn collect_target_dirty_nodes(
 
     let mut dirty = RoaringBitmap::new();
     let mut node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef> = HashMap::new();
+    let mut deleted_files: HashSet<String> = HashSet::new();
 
     for (rel_path, kind) in deltas {
         let rows = store
@@ -6442,6 +6566,9 @@ fn collect_target_dirty_nodes(
             .map(|page| page.rows)
             .unwrap_or_default();
         if kind == ConflictDeltaKind::Deleted || rows.is_empty() {
+            if kind == ConflictDeltaKind::Deleted {
+                deleted_files.insert(rel_path.clone());
+            }
             insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
             continue;
         }
@@ -6520,7 +6647,79 @@ fn collect_target_dirty_nodes(
         }
     }
 
-    Ok((dirty, node_symbols, truncated))
+    Ok((dirty, node_symbols, deleted_files, truncated))
+}
+
+/// Lazily classifies only the CSR nodes participating in actual conflict candidates,
+/// avoiding AST extraction on non-conflicting files.
+fn classify_conflicting_nodes_for_target(
+    repo_root: &Path,
+    base_ref: &str,
+    target: &str,
+    conflicting_nodes: &HashSet<u32>,
+    node_symbols: &HashMap<u32, crate::overlay::SemanticSymbolRef>,
+    deleted_files: &HashSet<String>,
+) -> HashMap<u32, crate::overlay::ConflictChangeClass> {
+    let mut node_classes: HashMap<u32, crate::overlay::ConflictChangeClass> = HashMap::new();
+    if conflicting_nodes.is_empty() {
+        return node_classes;
+    }
+
+    let target_path = Path::new(target);
+    let is_worktree = target_path.is_dir();
+    let git_dir = if is_worktree { target_path } else { repo_root };
+
+    let mut files_to_nodes: BTreeMap<&str, Vec<(u32, &str)>> = BTreeMap::new();
+    for &nid in conflicting_nodes {
+        if let Some(sym) = node_symbols.get(&nid) {
+            if !sym.file_path.is_empty() {
+                files_to_nodes
+                    .entry(sym.file_path.as_str())
+                    .or_default()
+                    .push((nid, sym.qualified_name.as_str()));
+            }
+        }
+    }
+
+    for (rel_path, entries) in files_to_nodes {
+        if deleted_files.contains(rel_path) {
+            for (nid, _) in entries {
+                record_node_change_class(
+                    &mut node_classes,
+                    nid,
+                    crate::overlay::ConflictChangeClass::Removed,
+                );
+            }
+            continue;
+        }
+
+        let base_spec = format!("{base_ref}:{rel_path}");
+        let Ok(base_bytes) = run_git_checked(git_dir, &["show", &base_spec]) else {
+            continue;
+        };
+        let Ok(base_source) = std::str::from_utf8(&base_bytes) else {
+            continue;
+        };
+        let head_source = if is_worktree {
+            fs::read_to_string(git_dir.join(rel_path)).ok()
+        } else {
+            let target_spec = format!("{target}:{rel_path}");
+            run_git_checked(repo_root, &["show", &target_spec])
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        };
+        let file_classes =
+            classify_file_symbol_changes(rel_path, base_source, head_source.as_deref());
+        for (nid, qname) in entries {
+            let class = file_classes
+                .get(qname)
+                .copied()
+                .unwrap_or(crate::overlay::ConflictChangeClass::Unknown);
+            record_node_change_class(&mut node_classes, nid, class);
+        }
+    }
+
+    node_classes
 }
 
 /// Cross-branch and multi-worktree semantic conflict query against the shared base CSR graph.
@@ -6530,6 +6729,9 @@ fn collect_target_dirty_nodes(
 /// (or explicit `base_ref`), intersects `--unified=0` diff hunks with innermost indexed
 /// symbol spans (falling back to file-wide marking only for deleted files or hunks outside
 /// indexed symbols), and checks direct overlap plus 1-hop CSR caller/callee adjacency.
+///
+/// When `DEVMAP_EXP_CONFLICT_SCORING=1` is set in the environment, enables tiered
+/// severity scoring and fanout-capped 2-hop CSR traversal.
 pub fn query_semantic_conflicts(
     repo_root: &Path,
     store: &Store,
@@ -6537,6 +6739,28 @@ pub fn query_semantic_conflicts(
     target_b: &str,
     base_ref: Option<&str>,
     limit: usize,
+) -> Result<crate::overlay::SemanticConflictsReport> {
+    query_semantic_conflicts_with_scoring(
+        repo_root,
+        store,
+        target_a,
+        target_b,
+        base_ref,
+        limit,
+        conflict_scoring_enabled_from_env(),
+    )
+}
+
+/// Variant of [`query_semantic_conflicts`] that explicitly controls tiered severity
+/// scoring without reading or mutating process-wide environment variables.
+pub fn query_semantic_conflicts_with_scoring(
+    repo_root: &Path,
+    store: &Store,
+    target_a: &str,
+    target_b: &str,
+    base_ref: Option<&str>,
+    limit: usize,
+    scoring_enabled: bool,
 ) -> Result<crate::overlay::SemanticConflictsReport> {
     let resolved_base = base_ref
         .map(str::trim)
@@ -6576,23 +6800,60 @@ pub fn query_semantic_conflicts(
     };
 
     let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
-    let (bits_a, syms_a, trunc_a) =
+    let (bits_a, syms_a, deleted_a, trunc_a) =
         collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a)?;
-    let (bits_b, syms_b, trunc_b) =
+    let (bits_b, syms_b, deleted_b, trunc_b) =
         collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_b)?;
 
-    Ok(crate::overlay::compare_dirty_bitmaps_with_csr(
-        target_a,
-        target_b,
-        Some(base_sha),
-        &bits_a,
-        &syms_a,
-        &bits_b,
-        &syms_b,
-        &csr_reader,
-        limit,
-        trunc_a || trunc_b,
-    ))
+    if scoring_enabled {
+        let budget = crate::overlay::ConflictTraversalBudget::default();
+        let (conflicting_a, conflicting_b) =
+            crate::overlay::collect_conflicting_node_ids(&bits_a, &bits_b, &csr_reader, budget);
+        let classes_a = classify_conflicting_nodes_for_target(
+            repo_root,
+            &base_sha,
+            target_a,
+            &conflicting_a,
+            &syms_a,
+            &deleted_a,
+        );
+        let classes_b = classify_conflicting_nodes_for_target(
+            repo_root,
+            &base_sha,
+            target_b,
+            &conflicting_b,
+            &syms_b,
+            &deleted_b,
+        );
+        Ok(crate::overlay::compare_dirty_bitmaps_with_csr_scored(
+            target_a,
+            target_b,
+            Some(base_sha),
+            &bits_a,
+            &syms_a,
+            &classes_a,
+            &bits_b,
+            &syms_b,
+            &classes_b,
+            &csr_reader,
+            limit,
+            trunc_a || trunc_b,
+            budget,
+        ))
+    } else {
+        Ok(crate::overlay::compare_dirty_bitmaps_with_csr(
+            target_a,
+            target_b,
+            Some(base_sha),
+            &bits_a,
+            &syms_a,
+            &bits_b,
+            &syms_b,
+            &csr_reader,
+            limit,
+            trunc_a || trunc_b,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -13853,6 +14114,205 @@ pub fn entry() -> i32 {
                 l.caller_symbol.ends_with("entry") && l.callee_symbol.ends_with("helper")
             }),
             "expected entry -> helper link for worktrees, got: {wt_report:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_tiered_scoring_ranks_signature_and_body_above_moved_and_2hop() {
+        let root = temp_repo_dir("sem-tiered-scoring");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+
+        let base_leaf = "\
+pub fn leaf(x: i32) -> i32 {
+    let a = x + 1;
+    let b = a * 2;
+    let c = b + 3;
+    c
+}
+
+pub fn sig_target(x: i32) -> i32 {
+    let a = x + 10;
+    let b = a * 2;
+    b
+}
+
+pub fn moved_fn(x: i32) -> i32 {
+    let a = x + 5;
+    let b = a * 3;
+    let c = b - 1;
+    c
+}
+";
+        let base_mid = "\
+use crate::leaf::leaf;
+
+pub fn middle(x: i32) -> i32 {
+    leaf(x) + 1
+}
+";
+        let base_entry = "\
+use crate::mid::middle;
+
+pub fn entry(x: i32) -> i32 {
+    middle(x) + 2
+}
+";
+        fs::write(anchor.join("src/leaf.rs"), base_leaf).unwrap();
+        fs::write(anchor.join("src/mid.rs"), base_mid).unwrap();
+        fs::write(anchor.join("src/entry.rs"), base_entry).unwrap();
+
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/leaf.rs", "src/mid.rs", "src/entry.rs"]);
+
+        // Branch A:
+        // - Changes sig_target's signature (SignatureChanged)
+        // - Changes leaf's body (BodyChanged)
+        // - Reformats moved_fn with identical AST body (MovedOnly)
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        let leaf_a = "\
+pub fn leaf(x: i32) -> i32 {
+    let a = x + 100;
+    let b = a * 2;
+    let c = b + 3;
+    c
+}
+
+pub fn sig_target(x: i32, extra: i32) -> i32 {
+    let a = x + 10 + extra;
+    let b = a * 2;
+    b
+}
+
+pub fn moved_fn(x: i32) -> i32 {
+    let a = x + 5;
+
+    let b = a * 3;
+    let c = b - 1;
+    c
+}
+";
+        fs::write(anchor.join("src/leaf.rs"), leaf_a).unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "branch-a edits"]);
+
+        // Branch B:
+        // - Edits sig_target body (direct overlap with A's SignatureChanged -> Critical)
+        // - Edits entry body (2-hop caller of leaf: entry -> middle -> leaf -> Low)
+        // - Reformats moved_fn with identical AST body (direct MovedOnly -> Low, below 2-hop BodyChanged)
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        let leaf_b = "\
+pub fn leaf(x: i32) -> i32 {
+    let a = x + 1;
+    let b = a * 2;
+    let c = b + 3;
+    c
+}
+
+pub fn sig_target(x: i32) -> i32 {
+    let a = x + 20;
+    let b = a * 2;
+    b
+}
+
+pub fn moved_fn(x: i32) -> i32 {
+    let a = x + 5;
+    let b = a * 3;
+
+    let c = b - 1;
+    c
+}
+";
+        fs::write(anchor.join("src/leaf.rs"), leaf_b).unwrap();
+        fs::write(
+            anchor.join("src/entry.rs"),
+            base_entry.replace("middle(x) + 2", "middle(x) + 99"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "branch-b edits"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+
+        // Baseline (scoring disabled) preserves exact binary shape and omits scoring fields.
+        let baseline = query_semantic_conflicts_with_scoring(
+            &anchor,
+            &store,
+            "branch-a",
+            "branch-b",
+            Some("main"),
+            16,
+            false,
+        )
+        .unwrap();
+        assert!(!baseline.scoring_enabled);
+        assert!(baseline.ranked_conflicts.is_empty());
+        assert!(baseline.tier_summary.is_none());
+        assert_eq!(baseline.caller_callee_2hop_linked_nodes, 0);
+
+        // Tiered scoring enabled: detects 2-hop entry -> middle -> leaf and ranks deterministically.
+        let scored = query_semantic_conflicts_with_scoring(
+            &anchor,
+            &store,
+            "branch-a",
+            "branch-b",
+            Some("main"),
+            16,
+            true,
+        )
+        .unwrap();
+        assert!(scored.scoring_enabled);
+        assert!(scored.has_conflicts);
+        assert!(
+            scored.caller_callee_2hop_linked_nodes >= 1,
+            "expected 2-hop entry -> middle -> leaf link: {scored:?}"
+        );
+        assert!(
+            scored.ranked_conflicts.len() >= 3,
+            "expected sig_target, 2-hop entry/leaf, and moved_fn conflicts: {scored:?}"
+        );
+
+        let sig_pos = scored
+            .ranked_conflicts
+            .iter()
+            .position(|c| c.symbol_a.qualified_name.ends_with("sig_target"))
+            .expect("sig_target should be ranked");
+        let hop2_pos = scored
+            .ranked_conflicts
+            .iter()
+            .position(|c| c.distance == 2)
+            .expect("2-hop link should be ranked");
+        let moved_pos = scored
+            .ranked_conflicts
+            .iter()
+            .position(|c| c.symbol_a.qualified_name.ends_with("moved_fn"))
+            .expect("moved_fn should be ranked");
+
+        assert!(
+            sig_pos < hop2_pos && hop2_pos < moved_pos,
+            "expected sig_target ({sig_pos}) < 2-hop body ({hop2_pos}) < moved_fn ({moved_pos}): {:?}",
+            scored.ranked_conflicts
+        );
+        assert_eq!(
+            scored.ranked_conflicts[sig_pos].primary_change_class,
+            crate::overlay::ConflictChangeClass::SignatureChanged
+        );
+        assert_eq!(
+            scored.ranked_conflicts[sig_pos].tier,
+            crate::overlay::ConflictSeverityTier::Critical
+        );
+        assert_eq!(
+            scored.ranked_conflicts[moved_pos].primary_change_class,
+            crate::overlay::ConflictChangeClass::MovedOnly
+        );
+        assert_eq!(
+            scored.ranked_conflicts[moved_pos].tier,
+            crate::overlay::ConflictSeverityTier::Low
         );
 
         let _ = remove_readonly_tree(&root);
