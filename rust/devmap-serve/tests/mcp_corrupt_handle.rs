@@ -185,6 +185,7 @@ fn plant_literal_store(root: &Path) -> PathBuf {
             line: 1,
             enclosing_qualified_name: String::new(),
             enclosing_name: String::new(),
+            in_cfg_test: false,
         })
         .collect();
     let extractions = vec![extraction];

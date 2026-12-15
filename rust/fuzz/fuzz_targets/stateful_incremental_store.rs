@@ -379,6 +379,12 @@ impl FuzzState {
             let opts = GenerationWriteOpts {
                 affected_paths: affected.clone(),
                 deleted_paths: deleted,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &all_extractions,
+                    &resolution,
+                    &analysis,
+                )),
                 ..Default::default()
             };
             if partial_daemon_shape {

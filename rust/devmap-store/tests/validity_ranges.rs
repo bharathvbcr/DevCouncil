@@ -237,6 +237,16 @@ fn commit(store: &Store, files: &[(String, String)], affected: &[&str]) -> u32 {
     let (extractions, resolution, analysis) = pipeline(&as_refs(files));
     let opts = GenerationWriteOpts {
         affected_paths: affected.iter().map(|p| (*p).to_string()).collect(),
+        architecture: if !affected.is_empty() {
+            Some(devmap_store::derive_generation_architecture(
+                0,
+                &extractions,
+                &resolution,
+                &analysis,
+            ))
+        } else {
+            None
+        },
         ..Default::default()
     };
     store
@@ -524,6 +534,12 @@ fn duplicate_edges_keep_their_multiplicity_across_a_rebuild() {
             &analysis,
             GenerationWriteOpts {
                 affected_paths: vec!["hub.py".into()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &extractions,
+                    &resolution,
+                    &analysis,
+                )),
                 ..Default::default()
             },
         )
@@ -883,6 +899,12 @@ fn an_unresolved_call_that_goes_away_leaves_the_generation_that_had_it_intact() 
             &analysis,
             GenerationWriteOpts {
                 affected_paths: vec!["hub.py".into()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &extractions,
+                    &empty,
+                    &analysis,
+                )),
                 ..Default::default()
             },
         )

@@ -137,6 +137,10 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::LeanTcb(_) => ("Lean TCB audit", "Auditing proof boundaries"),
         Commands::ApiImpact(_) => ("API impact", "Tracing the API ripples"),
         Commands::BreakingCheck(_) => ("Breaking check", "Checking symbol and route contracts"),
+        Commands::SemanticConflicts(_) => (
+            "Semantic conflicts",
+            "Comparing targets for symbol and call-graph conflicts",
+        ),
         Commands::Claude(_) => ("Claude integration", "Checking the connections"),
         Commands::Skills(_) => ("Skills", "Packing your toolkit"),
         Commands::Agents(_) => ("Agents", "Installing host agents"),
