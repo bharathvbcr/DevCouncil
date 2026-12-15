@@ -20,8 +20,9 @@ type Task struct {
 	// and kept outside the agent's tree until grading.
 	HiddenTests []string `json:"hidden_tests,omitempty"`
 	// TestCmd runs in TestDir (repo-relative) and must exit 0 for a pass.
-	TestCmd []string `json:"test_cmd,omitempty"`
-	TestDir string   `json:"test_dir,omitempty"`
+	TestCmd []string          `json:"test_cmd,omitempty"`
+	TestDir string            `json:"test_dir,omitempty"`
+	TestEnv map[string]string `json:"test_env,omitempty"`
 	// Siblings are checked out beside the task's repository, as "Repo" (its
 	// pinned commit) or "Repo@commit" (the commit the task's repository pins
 	// that dependency to), where its replace directives and go.work resolve.
@@ -48,12 +49,14 @@ type Task struct {
 	Order int `json:"order"`
 }
 
-// CallersKey is the verified set of direct, non-test callers. Each entry is
-// matched by function name and by file path, because names such as Run or
-// resolve are too generic to grade alone.
+// CallersKey is the verified set of direct, non-test callers (or two-hop
+// callers when the prompt asks for depth 2). Each entry is matched by function
+// name and by file path, because names such as Run or resolve are too generic
+// to grade alone.
 type CallersKey struct {
-	Key       []Caller `json:"key"`
-	MinRecall float64  `json:"min_recall"`
+	Key          []Caller `json:"key"`
+	MinRecall    float64  `json:"min_recall"`
+	MinPrecision float64  `json:"min_precision,omitempty"`
 }
 
 type Caller struct {
@@ -85,20 +88,24 @@ type Fact struct {
 
 // Grade is the outcome of one graded run.
 type Grade struct {
-	Pass   bool    `json:"pass"`
-	Score  float64 `json:"score"`
-	Detail string  `json:"detail"`
+	Pass      bool    `json:"pass"`
+	Score     float64 `json:"score"`
+	Recall    float64 `json:"recall,omitempty"`
+	Precision float64 `json:"precision,omitempty"`
+	Detail    string  `json:"detail"`
 }
 
 var callerLine = regexp.MustCompile(`(?m)^\s*[-*]?\s*\x60?CALLER\x60?\s+\x60?([^\s\x60]+)\x60?\s+\x60?([^\s\x60]+)\x60?`)
 
 // GradeCallers scores an answer against the key. A reported caller counts
-// only when both its name and its file match one key entry; extra lines are
-// recorded in Detail but do not fail the run, because the key cannot rule out
-// a true caller it missed.
+// only when both its name and its file match one key entry. When MinPrecision
+// is > 0 (for ambiguous-method and multi-hop keys where naive grep yields
+// false positives), precision over unique reported callers must also meet
+// MinPrecision.
 func GradeCallers(answer string, k *CallersKey) Grade {
 	got := callerLine.FindAllStringSubmatch(answer, -1)
 	hit := make([]bool, len(k.Key))
+	seenExtra := map[string]bool{}
 	var extra []string
 	for _, g := range got {
 		name, file := normName(g[1]), normPath(g[2])
@@ -110,7 +117,11 @@ func GradeCallers(answer string, k *CallersKey) Grade {
 			}
 		}
 		if !matched {
-			extra = append(extra, g[1]+" "+g[2])
+			ek := name + " " + file
+			if !seenExtra[ek] {
+				seenExtra[ek] = true
+				extra = append(extra, g[1]+" "+g[2])
+			}
 		}
 	}
 	n := 0
@@ -119,11 +130,27 @@ func GradeCallers(answer string, k *CallersKey) Grade {
 			n++
 		}
 	}
-	recall := float64(n) / float64(len(k.Key))
+	var recall float64
+	if len(k.Key) > 0 {
+		recall = float64(n) / float64(len(k.Key))
+	}
+	reported := n + len(extra)
+	var precision float64
+	if reported > 0 {
+		precision = float64(n) / float64(reported)
+	}
+	pass := recall >= k.MinRecall && (k.MinPrecision <= 0 || precision >= k.MinPrecision)
+	detail := fmt.Sprintf("recall %d/%d, %d line(s) not in key: %s", n, len(k.Key), len(extra), strings.Join(extra, "; "))
+	if k.MinPrecision > 0 {
+		detail = fmt.Sprintf("recall %d/%d (%.2f), precision %d/%d (%.2f), %d line(s) not in key: %s",
+			n, len(k.Key), recall, n, reported, precision, len(extra), strings.Join(extra, "; "))
+	}
 	return Grade{
-		Pass:   recall >= k.MinRecall,
-		Score:  recall,
-		Detail: fmt.Sprintf("recall %d/%d, %d line(s) not in key: %s", n, len(k.Key), len(extra), strings.Join(extra, "; ")),
+		Pass:      pass,
+		Score:     recall,
+		Recall:    recall,
+		Precision: precision,
+		Detail:    detail,
 	}
 }
 

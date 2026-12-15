@@ -12,7 +12,7 @@ import (
 // mutate one field at a time.
 func validReviewRecord() map[string]any {
 	return map[string]any{
-		"schema":                  1,
+		"schema":                  2,
 		"task_id":                 "TASK-1",
 		"acceptance_criterion_id": "AC-1",
 		"subject_hash":            "git-tree:4b825dc642cb6eb9a060e54bf8d69288fbee4904",
@@ -30,6 +30,7 @@ func validReviewRecord() map[string]any {
 		"findings": []any{
 			map[string]any{"id": "F1", "severity": "major", "summary": "unstated retry bound", "resolution": "fixed"},
 		},
+		"verdict": "passed",
 		// A valid-shape signature (64 zero bytes) under a key id. Validate
 		// checks only the shape; whether it verifies is VerifySignature's
 		// question, tested separately.
@@ -52,7 +53,7 @@ func TestAValidReviewRecordDecodes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.CompletedReviewers() != 2 || r.Findings[0].Resolution != ResolutionFixed || r.Isolation.Probe != IsolationPassed {
+	if r.CompletedReviewers() != 2 || r.Findings[0].Resolution != ResolutionFixed || r.Isolation.Probe != IsolationPassed || r.Verdict != VerdictPassed {
 		t.Errorf("decoded %+v", r)
 	}
 }
@@ -65,7 +66,17 @@ func TestAMalformedReviewRecordIsRefusedNamingTheField(t *testing.T) {
 		mutate func(m map[string]any)
 		want   string
 	}{
-		{"schema", func(m map[string]any) { m["schema"] = 2 }, "schema 2"},
+		{"legacy schema 1", func(m map[string]any) { m["schema"] = 1 }, "schema 1 is not 2"},
+		{"schema 3", func(m map[string]any) { m["schema"] = 3 }, "schema 3 is not 2"},
+		{"missing verdict", func(m map[string]any) { delete(m, "verdict") }, "verdict"},
+		{"empty verdict", func(m map[string]any) { m["verdict"] = "" }, "verdict"},
+		{"unknown verdict", func(m map[string]any) { m["verdict"] = "approved" }, "verdict"},
+		{"passed with open blocker", func(m map[string]any) {
+			m["verdict"] = "passed"
+			m["findings"] = []any{
+				map[string]any{"id": "B1", "severity": "blocker", "summary": "missing bounds check", "resolution": "open"},
+			}
+		}, "verdict is passed"},
 		{"unknown field", func(m map[string]any) { m["approved"] = true }, "approved"},
 		{"blank task", func(m map[string]any) { m["task_id"] = " " }, "task_id"},
 		{"newline in criterion", func(m map[string]any) { m["acceptance_criterion_id"] = "AC\n1" }, "control character"},
@@ -123,7 +134,7 @@ func TestAMalformedReviewRecordIsRefusedNamingTheField(t *testing.T) {
 }
 
 func TestTrailingDataAfterARecordIsRefused(t *testing.T) {
-	data := append(encode(t, validReviewRecord()), []byte(` {"schema":1}`)...)
+	data := append(encode(t, validReviewRecord()), []byte(` {"schema":2}`)...)
 	if _, err := DecodeReviewRecord(data); err == nil || !strings.Contains(err.Error(), "trailing") {
 		t.Errorf("err = %v", err)
 	}
@@ -135,5 +146,29 @@ func TestAContestedFindingWithANoteDecodes(t *testing.T) {
 	f["severity"], f["resolution"], f["note"] = "blocker", "contested", "the bound is in retry.go:40"
 	if _, err := DecodeReviewRecord(encode(t, m)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFailedVerdictDecodesWithZeroFindingsOrOpenBlocker(t *testing.T) {
+	m := validReviewRecord()
+	m["verdict"] = "failed"
+	m["findings"] = []any{}
+	r, err := DecodeReviewRecord(encode(t, m))
+	if err != nil {
+		t.Fatalf("failed verdict with zero findings did not decode: %v", err)
+	}
+	if r.Verdict != VerdictFailed {
+		t.Fatalf("verdict = %q, want %q", r.Verdict, VerdictFailed)
+	}
+
+	m["findings"] = []any{
+		map[string]any{"id": "B1", "severity": "blocker", "summary": "missing bounds check", "resolution": "open"},
+	}
+	r, err = DecodeReviewRecord(encode(t, m))
+	if err != nil {
+		t.Fatalf("failed verdict with open blocker did not decode: %v", err)
+	}
+	if r.Verdict != VerdictFailed {
+		t.Fatalf("verdict = %q, want %q", r.Verdict, VerdictFailed)
 	}
 }
