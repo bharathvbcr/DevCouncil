@@ -383,6 +383,36 @@ pub fn with_dead_symbol_envelope_fields(mut schema: Value) -> Value {
                 "description": "Inline directive and baseline suppression disclosure: `inline_suppressed`, `baseline_suppressed`, `diagnostics` (stale directives, missing-reason directives, stale baseline entries, deprecated `devcouncil: allow-unwired`), and optional `suppressed_dead` when `include_suppressed` is true."
             }),
         );
+        properties.insert(
+            "unreachable_files".into(),
+            json!({
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Files whose every declared symbol sits in a dead cluster. Empty means the component pass ran and found none; absent means the pass did not run, refused, or was dropped on a dirty stacked worktree."
+            }),
+        );
+        properties.insert(
+            "unwired_candidates".into(),
+            json!({
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Production code files with no inbound production wiring. Empty means the unwired scan ran and found none; absent means it was not recorded or was dropped on a dirty stacked worktree (see `unwired_incomplete`)."
+            }),
+        );
+        properties.insert(
+            "unwired_excluded".into(),
+            json!({
+                "type": "object",
+                "description": "Exclusion coverage counts for `unwired_candidates`: `excluded_coverage_loss`, `excluded_import_blind`, `excluded_import_blind_paths`, `excluded_not_code`, `excluded_not_code_reasons`, `excluded_exempt`, and `excluded_directory_unit`."
+            }),
+        );
+        properties.insert(
+            "unwired_incomplete".into(),
+            json!({
+                "type": "string",
+                "description": "Why `unwired_candidates` is absent (generation predates persisted unwired scans, or dropped on a dirty stacked worktree). Never read an absent `unwired_candidates` as 'nothing is unwired'."
+            }),
+        );
     }
     schema
 }

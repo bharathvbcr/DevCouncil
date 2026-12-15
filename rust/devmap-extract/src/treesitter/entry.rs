@@ -176,6 +176,8 @@ pub(crate) fn grammar_for(lang: &str) -> Option<(&'static str, Language)> {
         // `detect_language` already produces these keys from its fallback table.
         "shell" => Some(("shell", tree_sitter_bash::LANGUAGE.into())),
         "sql" => Some(("sql", tree_sitter_sequel::LANGUAGE.into())),
+        "protobuf" => Some(("protobuf", tree_sitter_proto::LANGUAGE.into())),
+        "powershell" => Some(("powershell", tree_sitter_powershell::LANGUAGE.into())),
         _ => None,
     }
 }
@@ -220,6 +222,8 @@ pub(super) const GRAMMAR_LANGUAGE_KEYS: &[&str] = &[
     "nix",
     "shell",
     "sql",
+    "protobuf",
+    "powershell",
 ];
 
 /// Distinct tree-sitter grammar keys this binary can load.
@@ -1212,10 +1216,10 @@ pub(super) fn extract_treesitter_before_deadline(
                 if matches!(lang, "javascript" | "typescript" | "tsx") {
                     // A binding exported by `export { local }` or
                     // `export default local` is exported as surely as one
-                    // whose declaration says `export`; mark it, then keep the
-                    // module-level bindings that are exported by either route.
-                    // Private module constants stay out, as they do for Rust
-                    // and Go.
+                    // whose declaration says `export`; mark it so `is_exported`
+                    // reflects both forms. Private module-level bindings are
+                    // retained with `is_exported = false` (matching Python,
+                    // Rust, and Go) and deduplicated by qualified name.
                     let clause_exported = js_locally_exported_names(root, source, &exports);
                     for symbol in symbols.iter_mut() {
                         if symbol.kind != SymbolKind::File
@@ -1225,19 +1229,53 @@ pub(super) fn extract_treesitter_before_deadline(
                             symbol.is_exported = true;
                         }
                     }
-                    // An unexported object keeps its symbol when it owns a member
-                    // symbol: the member's `parent_symbol` and its qualified name
-                    // both name it, and a parent that is no node is a containment
-                    // edge from nothing.
-                    let owners: BTreeSet<String> = symbols
+                    // `const x = require(...)`, `const x = await import(...)`, and
+                    // `const Page = lazy(() => import(...))` are import bindings
+                    // already recorded in `imports`, not standalone local variables.
+                    let mut import_bound: BTreeSet<String> = BTreeSet::new();
+                    for import in &imports {
+                        if let Some(alias) = &import.alias {
+                            import_bound.insert(alias.clone());
+                        }
+                        if !import.local_names.is_empty() {
+                            for local in &import.local_names {
+                                import_bound.insert(local.clone());
+                            }
+                        } else {
+                            for name in &import.imported_names {
+                                if name != "*" && name != "default" {
+                                    import_bound.insert(name.clone());
+                                }
+                            }
+                        }
+                    }
+                    let mut seen: BTreeSet<String> = symbols
                         .iter()
-                        .filter(|symbol| symbol.kind == SymbolKind::Method)
-                        .filter_map(|symbol| symbol.parent_symbol.clone())
+                        .filter(|symbol| symbol.kind != SymbolKind::Variable)
+                        .map(|symbol| symbol.qualified_name.clone())
                         .collect();
                     symbols.retain(|symbol| {
                         symbol.kind != SymbolKind::Variable
-                            || symbol.is_exported
-                            || owners.contains(&symbol.qualified_name)
+                            || (!import_bound.contains(&symbol.name)
+                                && seen.insert(symbol.qualified_name.clone()))
+                    });
+                }
+
+                if matches!(lang, "rust" | "go" | "typescript" | "tsx" | "python") {
+                    // One `Field` symbol per `(type, field_name)`: e.g. Python
+                    // `self.x` assigned across multiple methods or alongside a
+                    // class attribute, or Rust enum variants sharing a field
+                    // name, collapse to the first declaration, and never shadow
+                    // an existing `Method` of the same qualified name (such as
+                    // a Python `@property`).
+                    let mut seen: BTreeSet<String> = symbols
+                        .iter()
+                        .filter(|symbol| symbol.kind != SymbolKind::Field)
+                        .map(|symbol| symbol.qualified_name.clone())
+                        .collect();
+                    symbols.retain(|symbol| {
+                        symbol.kind != SymbolKind::Field
+                            || seen.insert(symbol.qualified_name.clone())
                     });
                 }
 
@@ -1359,14 +1397,6 @@ pub(super) fn extract_treesitter_before_deadline(
                 if let Some(start) = unread_from {
                     parse_outcome = with_unread_tail(parse_outcome, start, source.len());
                 }
-                if lang == "hcl" && calls.len() > crate::model::MAX_CALL_BLIND_SITES {
-                    let dropped = calls.len() - crate::model::MAX_CALL_BLIND_SITES;
-                    calls.truncate(crate::model::MAX_CALL_BLIND_SITES);
-                    diagnostics.push(format!(
-                        "{}{dropped} HCL function call(s) were dropped, so the call list is a prefix",
-                        crate::model::CALLS_DROPPED_PREFIX
-                    ));
-                }
 
                 // Body signatures are stamped here, after every language arm
                 // has finished pushing symbols, rather than inside `walk_tree`.
@@ -1374,6 +1404,7 @@ pub(super) fn extract_treesitter_before_deadline(
                 // branches; hashing in each is thirty chances to add a grammar
                 // later and silently omit its signatures.
                 crate::clonesig::stamp_signatures(&mut symbols, root, source);
+                let clone_blocks = crate::clonesig::extract_clone_blocks(&symbols, root, source);
                 crate::clonesig::stamp_declaration_hashes(&mut symbols, root, source);
                 crate::returns::stamp_return_types(&mut symbols, root, source);
 
@@ -1549,6 +1580,11 @@ pub(super) fn extract_treesitter_before_deadline(
                     csharp_project_root: None,
                     php_uses: php_using_extraction.usings,
                     php_namespace_scopes: php_using_extraction.namespace_scopes,
+                    clone_blocks,
+                    process_invocations: Vec::new(),
+                    go_binary_hints: Vec::new(),
+                    embedded_assets: Vec::new(),
+                    http_client_calls: Vec::new(),
                 };
                 if !php_using_extraction.diagnostics.is_empty() {
                     extraction
@@ -1694,6 +1730,12 @@ pub(super) fn extract_treesitter_before_deadline(
                 // replacing the list would drop them again.
                 extraction.literals.extend(literals);
                 crate::literals::dedup_sort(&mut extraction.literals);
+                let seams =
+                    crate::seams::extract_seams(root, source, effective_lang, &extraction.symbols);
+                extraction.process_invocations = seams.process_invocations;
+                extraction.go_binary_hints = seams.go_binary_hints;
+                extraction.embedded_assets = seams.embedded_assets;
+                extraction.http_client_calls = seams.http_client_calls;
                 extraction.diagnostics.append(&mut notes);
                 extraction.diagnostics.extend(take_nesting_cap_notes());
                 extraction

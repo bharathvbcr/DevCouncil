@@ -135,12 +135,17 @@ pub(super) fn unavailable_response<T>(resolution: ResolutionAvailability) -> Res
         dead_clusters: None,
         dead_clusters_truncated: 0,
         dead_clusters_incomplete: None,
+        unreachable_files: None,
+        unwired_candidates: None,
+        unwired_excluded: None,
+        unwired_incomplete: None,
         excluded: None,
         unresolved_namesakes: None,
         note: None,
         scope: None,
         suppressions: None,
         recovery: None,
+        access_accounting: None,
     }
 }
 
@@ -169,12 +174,17 @@ pub(super) fn unbuilt_response<T>(recovery: RecoveryAction) -> Response<T> {
         dead_clusters: None,
         dead_clusters_truncated: 0,
         dead_clusters_incomplete: None,
+        unreachable_files: None,
+        unwired_candidates: None,
+        unwired_excluded: None,
+        unwired_incomplete: None,
         excluded: None,
         unresolved_namesakes: None,
         note: None,
         scope: None,
         suppressions: None,
         recovery: None,
+        access_accounting: None,
     }
 }
 
@@ -351,12 +361,17 @@ where
         dead_clusters: None,
         dead_clusters_truncated: 0,
         dead_clusters_incomplete: None,
+        unreachable_files: None,
+        unwired_candidates: None,
+        unwired_excluded: None,
+        unwired_incomplete: None,
         excluded: None,
         unresolved_namesakes: None,
         note: None,
         scope: None,
         suppressions: None,
         recovery: None,
+        access_accounting: None,
     }
 }
 
@@ -388,12 +403,17 @@ where
             dead_clusters: None,
             dead_clusters_truncated: 0,
             dead_clusters_incomplete: None,
+            unreachable_files: None,
+            unwired_candidates: None,
+            unwired_excluded: None,
+            unwired_incomplete: None,
             excluded: None,
             unresolved_namesakes: None,
             note: None,
             scope: None,
             suppressions: None,
             recovery: None,
+            access_accounting: None,
         };
     }
     Response {
@@ -415,12 +435,17 @@ where
         dead_clusters: None,
         dead_clusters_truncated: 0,
         dead_clusters_incomplete: None,
+        unreachable_files: None,
+        unwired_candidates: None,
+        unwired_excluded: None,
+        unwired_incomplete: None,
         excluded: None,
         unresolved_namesakes: None,
         note: None,
         scope: None,
         suppressions: None,
         recovery: None,
+        access_accounting: None,
     }
 }
 

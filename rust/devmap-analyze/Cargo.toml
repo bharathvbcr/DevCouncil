@@ -8,10 +8,12 @@ repository.workspace = true
 description = "Graph analysis: dead code, clones, PDG, and coverage over a persisted map"
 
 [dependencies]
+dc-glob = { path = "../dc-glob" }
 devmap-extract = { path = "../devmap-extract", default-features = false }
 devmap-resolve = { path = "../devmap-resolve", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 anyhow.workspace = true
 # `pdgsrc` walks a Python tree to build the statement tree `pdg` consumes. Both
 # are already workspace dependencies built for `devmap-extract`, so nothing new
@@ -275,3 +277,6 @@ required-features = ["parse"]
 name = "symbol_directives_and_baseline"
 required-features = ["parse"]
 
+[[test]]
+name = "field_and_private_global_liveness"
+required-features = ["parse"]

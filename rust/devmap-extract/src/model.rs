@@ -986,6 +986,17 @@ pub const SWIFT_COMPUTED_PROPERTY: &str = "computed property";
 /// See [`SWIFT_STORED_PROPERTY`].
 pub const SWIFT_PROPERTY_REQUIREMENT: &str = "property requirement";
 
+/// Structural field markers read by `devmap-analyze` liveness exemptions so
+/// fields read by derived traits, reflection/tags, embedding, or dataclass
+/// synthesis are not flagged as dead.
+pub const RUST_DERIVED_FIELD: &str = "rust derived field";
+/// See [`RUST_DERIVED_FIELD`].
+pub const GO_TAGGED_FIELD: &str = "go tagged field";
+/// See [`RUST_DERIVED_FIELD`].
+pub const GO_EMBEDDED_FIELD: &str = "go embedded field";
+/// See [`RUST_DERIVED_FIELD`].
+pub const PYTHON_DATACLASS_FIELD: &str = "python dataclass field";
+
 /// The `signature` of a JS/TS module-scope `Variable` whose initializer is a
 /// literal and nothing else — a number, a string, a regular expression, or an
 /// array or object of those. Nothing such a value holds can be called, so the
@@ -1004,6 +1015,13 @@ impl ExtractedSymbol {
     }
 }
 
+/// Number of MinHash values stored in a compact AST shingle sketch.
+///
+/// 32 `u32` values (128 bytes) partition into 8 LSH bands of 4 rows each,
+/// giving >98% recall at Jaccard >= 0.80 with <0.1% false candidate rate for
+/// unrelated bodies.
+pub const SHINGLE_SKETCH_LEN: usize = 32;
+
 /// Two hashes of one symbol body, from [`crate::clonesig`].
 ///
 /// Kept in the model rather than beside the walk that computes it so the query
@@ -1018,6 +1036,33 @@ pub struct BodySignature {
     /// Non-comment nodes hashed. The weight behind a match — a 500-node
     /// collision is evidence, a 24-node one is a coincidence waiting to happen.
     pub nodes: u32,
+    /// Compact AST shingle MinHash sketch for Type-3 near-clone LSH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<[u32; SHINGLE_SKETCH_LEN]>,
+}
+
+/// An eligible compound sub-function AST block (loop, conditional, match arm,
+/// try/catch, or statement block) extracted from a `Function` or `Method` body
+/// for sub-function clone detection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedCloneBlock {
+    /// Bare name of the owning function or method.
+    pub owner_name: String,
+    /// Qualified name of the owning function or method.
+    pub owner_qualified_name: String,
+    /// Grammar node kind of the compound block (e.g. `for_statement`, `if_statement`).
+    pub block_kind: String,
+    /// Byte span of the block in the source file.
+    pub span: Span,
+    /// Delimited exact hash (Type-1).
+    pub exact: u64,
+    /// Delimited structural hash (Type-2).
+    pub structural: u64,
+    /// Non-comment AST node count.
+    pub nodes: u32,
+    /// Compact AST shingle MinHash sketch for Type-3 near-clone LSH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<[u32; SHINGLE_SKETCH_LEN]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1346,6 +1391,41 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
 /// has the path's type and is held through the path's wrapper.
 pub const RUST_CLONE_OF: &str = ".clone()";
 
+/// How a value-position reference accesses its target symbol.
+///
+/// Stored as an optional field on [`ExtractedReference`] inside
+/// `file_payloads.extraction_json` and `delta_files.extraction_json`.
+/// Absence (`None`) means the access mode was not recorded (for example,
+/// in a pre-feature cached payload or a non-value reference) — never a
+/// default of `Read`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl AccessMode {
+    /// Combine two observed access modes for the same `(source, target)` edge.
+    /// A read and a write to the same target aggregate to [`AccessMode::ReadWrite`].
+    pub const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Read, Self::Read) => Self::Read,
+            (Self::Write, Self::Write) => Self::Write,
+            _ => Self::ReadWrite,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::ReadWrite => "read_write",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedReference {
     pub name: String,
@@ -1374,6 +1454,11 @@ pub struct ExtractedReference {
     /// import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receiver_expr: Option<String>,
+    /// Optional read/write access semantics for value-position references.
+    /// Omitted when `None` so pre-feature payloads and older v30 readers remain
+    /// fully compatible without bumping `EXTRACTION_SCHEMA_VERSION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<AccessMode>,
 }
 
 impl ExtractedReference {
@@ -2577,6 +2662,87 @@ pub struct Extraction {
     /// non-PHP files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub php_namespace_scopes: Vec<PhpNamespaceScope>,
+    /// Eligible compound sub-function AST blocks extracted from `Function` and
+    /// `Method` bodies for sub-function clone detection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clone_blocks: Vec<ExtractedCloneBlock>,
+    /// Static process-invocation sites (`exec.CommandContext`, `Command::new`,
+    /// `execFileSync`, `subprocess.run`) extracted for deterministic
+    /// cross-language seam resolution. Sorted and deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_invocations: Vec<ProcessInvocationSite>,
+    /// Package-level Go binary identity constants and resolver literals
+    /// (`const identity = "dc-verify"`, `ResolveComponent("devmap", ...)`) used
+    /// to resolve indirect `exec.CommandContext(ctx, c.Binary, ...)` sites when
+    /// unique within a Go package. Sorted and deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub go_binary_hints: Vec<GoBinaryHint>,
+    /// Compile-time embedded asset directives (`include_str!`, `include_bytes!`,
+    /// Go `//go:embed`) extracted for deterministic cross-language seam
+    /// resolution. Sorted and deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub embedded_assets: Vec<EmbeddedAssetSite>,
+    /// Static HTTP client call sites (`fetch`, `axios`, `requests`, `httpx`,
+    /// HTTP client wrappers, Go `http.Get`/`NewRequest`) extracted for
+    /// deterministic client-to-route seam resolution. Sorted and deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub http_client_calls: Vec<HttpClientCallSite>,
+}
+
+/// One static process-invocation call site extracted from source code.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProcessInvocationSite {
+    /// Static binary name literal when written directly at the call site
+    /// (`exec.Command("devmap", ...)`). `None` when the command argument is an
+    /// expression such as `c.Binary`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_literal: Option<String>,
+    /// Non-literal command expression (e.g. `"c.Binary"` or `"binary"`), kept
+    /// only so the resolver can tell an indirect configured binary apart from a
+    /// direct literal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_expr: Option<String>,
+    /// Enclosing callable's qualified name, if inside a function or method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_symbol: Option<String>,
+    /// 1-based line number of the invocation.
+    pub line: usize,
+}
+
+/// One package-level binary identity hint extracted from a Go file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct GoBinaryHint {
+    /// The literal binary name (e.g. `"dc-verify"`, `"devmap"`).
+    pub value: String,
+    /// Where the hint came from (`"const"` or `"resolver_call"`).
+    pub source_kind: String,
+}
+
+/// One compile-time embedded asset directive (`include_str!`, `include_bytes!`,
+/// or Go `//go:embed`) with a static relative path.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EmbeddedAssetSite {
+    /// Path written in the directive (relative to the embedding file's dir).
+    pub asset_path: String,
+    /// Enclosing callable's qualified name, if inside a function or method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_symbol: Option<String>,
+    /// 1-based line number of the directive.
+    pub line: usize,
+}
+
+/// One static HTTP client call site extracted for build-time route matching.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct HttpClientCallSite {
+    /// Static URL or path pattern as written (e.g. `"/api/users/${id}"`).
+    pub url: String,
+    /// Uppercase HTTP verb (`"GET"`, `"POST"`, ..., or `"ANY"`).
+    pub verb: String,
+    /// Enclosing callable's qualified name, if inside a function or method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_symbol: Option<String>,
+    /// 1-based line number of the call site.
+    pub line: usize,
 }
 
 /// Cap on each side-table vector in [`JavaFacts`], matching the per-file
@@ -4030,6 +4196,7 @@ mod go_interface_exemption_tests {
             enclosing_symbol: None,
             assigned_to: None,
             receiver_expr: None,
+            access_mode: None,
         };
 
         let mut extraction = base_extraction();

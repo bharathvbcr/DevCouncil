@@ -55,7 +55,7 @@ fn reported_language(ext: &Extraction) -> &str {
     }
 }
 
-fn is_public_symbol(sym: &ExtractedSymbol, ext: &Extraction) -> bool {
+pub(crate) fn is_public_symbol(sym: &ExtractedSymbol, ext: &Extraction) -> bool {
     match reported_language(ext) {
         "python" => !sym.name.starts_with('_'),
         "rust" => sym.is_exported,
@@ -147,12 +147,17 @@ pub fn semantic_snapshots(
         dead_clusters: None,
         dead_clusters_truncated: 0,
         dead_clusters_incomplete: None,
+        unreachable_files: None,
+        unwired_candidates: None,
+        unwired_excluded: None,
+        unwired_incomplete: None,
         excluded: None,
         unresolved_namesakes: None,
         note: None,
         scope: None,
         suppressions: None,
         recovery: None,
+        access_accounting: None,
     }
 }
 
