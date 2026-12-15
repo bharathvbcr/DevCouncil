@@ -460,6 +460,7 @@ fn cstyle_interface_protocol_dispatches_via_protocol_dispatch() {
         enclosing_symbol: Some("src/ProdGreeter.cpp::ProdGreeter".to_string()),
         assigned_to: None,
         receiver_expr: None,
+        access_mode: None,
     });
 
     let mut test_ext = extract_file(
@@ -473,6 +474,7 @@ fn cstyle_interface_protocol_dispatches_via_protocol_dispatch() {
         enclosing_symbol: Some("tests/FakeGreeterTest.cpp::FakeGreeter".to_string()),
         assigned_to: None,
         receiver_expr: None,
+        access_mode: None,
     });
 
     let caller_ext = extract_file(
