@@ -258,6 +258,7 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
             "src/main/proto",
             "include",
         ],
+        allow_basename_fallback: false,
     },
     // PowerShell. Dot-sources (`. ./helper.ps1`, `. .\lib\util.ps1`) and
     // `Import-Module` resolve against script/module roots; module-directory
@@ -270,6 +271,7 @@ pub const IMPORT_PATH_RULES: &[ImportPathRule] = &[
         extensions: &["", ".ps1", ".psm1", ".psd1"],
         index_files: &[],
         roots: &["", "scripts", "modules", "Modules", "src", "lib"],
+        allow_basename_fallback: false,
     },
 ];
 

@@ -408,7 +408,7 @@ impl Resolver {
         if lang == "powershell" {
             if let Some(rule) = crate::importpath::rule_for(lang) {
                 if let Some(found) = self.resolve_powershell_import_path(&dir, rule, clean_spec) {
-                    return Some(found);
+                    return Some(ResolvedImportTarget::exact(found));
                 }
                 if crate::importpath::is_relative_specifier(clean_spec) {
                     return None;
