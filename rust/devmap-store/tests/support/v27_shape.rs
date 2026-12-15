@@ -13,9 +13,15 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
-/// v35's one column on `file_rows`.
+/// v40's one column on `file_rows`.
 #[allow(dead_code)]
-pub const REDUCE_V35_TO_V34: &str = "ALTER TABLE file_rows DROP COLUMN file_role;";
+pub const REDUCE_V40_TO_V39: &str = "ALTER TABLE file_rows DROP COLUMN file_role;";
+
+/// v39's three generation-scoped package boundary tables.
+#[allow(dead_code)]
+pub const REDUCE_V39_TO_V38: &str = "DROP TABLE IF EXISTS generation_package_deps;
+DROP TABLE IF EXISTS generation_package_members;
+DROP TABLE IF EXISTS generation_packages;";
 
 /// v34's `payload_routes` table.
 #[allow(dead_code)]

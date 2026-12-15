@@ -189,8 +189,33 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
-        // MIGRATION_V34_TO_V35: `file_rows.file_role`.
-        35 => v27_shape::REDUCE_V35_TO_V34,
+        // MIGRATION_V39_TO_V40: `file_rows.file_role`.
+        40 => v27_shape::REDUCE_V40_TO_V39,
+        // MIGRATION_V38_TO_V39: generation-scoped package boundary tables.
+        39 => v27_shape::REDUCE_V39_TO_V38,
+        // MIGRATION_V37_TO_V38: `build_history` structural summary columns.
+        38 => {
+            "ALTER TABLE build_history DROP COLUMN subsystem_cycles;
+             ALTER TABLE build_history DROP COLUMN boundary_violations;
+             ALTER TABLE build_history DROP COLUMN cross_subsystem_edges;"
+        }
+        // MIGRATION_V36_TO_V37: `payload_clone_blocks` and `payload_nodes.body_sketch`.
+        37 => {
+            "DROP TABLE payload_clone_blocks;
+             ALTER TABLE payload_nodes DROP COLUMN body_sketch;"
+        }
+        // MIGRATION_V35_TO_V36: normalized generation architecture tables.
+        36 => {
+            "DROP TABLE generation_subsystem_edges;
+             DROP TABLE generation_file_subsystems;
+             DROP TABLE generation_subsystems;
+             DROP TABLE generation_layers;"
+        }
+        // MIGRATION_V34_TO_V35: additive breaking-change cache tables.
+        35 => {
+            "DROP TABLE breaking_range_verdict_cache;
+             DROP TABLE breaking_file_decl_cache;"
+        }
         // MIGRATION_V33_TO_V34: `payload_routes`.
         34 => v27_shape::REDUCE_V34_TO_V33,
         // MIGRATION_V32_TO_V33: `generation_edge_snapshots`, `generation_status_summary`
@@ -1588,12 +1613,12 @@ fn migrating_the_ledger_preserves_every_column_and_not_only_the_count() {
 }
 
 #[test]
-fn v34_to_v35_migration_backfills_file_role_for_production_and_test_paths() {
-    let dir = tmp_dir("v34_file_role_backfill");
+fn v39_to_v40_migration_backfills_file_role_for_production_and_test_paths() {
+    let dir = tmp_dir("v39_file_role_backfill");
     let db_path = dir.join("devmap.sqlite");
 
-    // Start from a current store, insert production + plural test rows, reduce to v34,
-    // and reopen through Store::open to exercise migrate_to_v35.
+    // Start from a current store, insert production + plural test rows, reduce to v39,
+    // and reopen through Store::open to exercise migrate_to_v40.
     seed_current_store(&db_path);
     {
         let conn = Connection::open(&db_path).unwrap();
@@ -1605,11 +1630,11 @@ fn v34_to_v35_migration_backfills_file_role_for_production_and_test_paths() {
             "#,
         )
         .unwrap();
-        reduce_one_rung(&conn, 35);
-        conn.pragma_update(None, "user_version", 34).unwrap();
+        reduce_one_rung(&conn, 40);
+        conn.pragma_update(None, "user_version", 39).unwrap();
     }
 
-    drop(Store::open(&db_path).expect("v34 store must migrate cleanly to v35"));
+    drop(Store::open(&db_path).expect("v39 store must migrate cleanly to v40"));
 
     let conn = Connection::open(&db_path).unwrap();
     let mut stmt = conn

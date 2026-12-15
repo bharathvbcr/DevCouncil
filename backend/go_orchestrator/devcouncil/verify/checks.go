@@ -282,11 +282,7 @@ func isTestFileName(name string) bool {
 			return true
 		}
 	}
-	for _, infix := range []string{
-		".test.", ".tests.", ".spec.",
-		"_test.", "_tests.", "_spec.",
-		"-test.", "-tests.", "-spec.",
-	} {
+	for _, infix := range []string{".test.", ".tests.", ".spec.", "_test.", "_tests.", "_spec.", "-test.", "-tests.", "-spec."} {
 		if strings.Contains(lowered, infix) {
 			return true
 		}

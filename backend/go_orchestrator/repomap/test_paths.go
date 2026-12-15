@@ -2,10 +2,10 @@ package repomap
 
 import "strings"
 
-// isTestPath reports whether a path names a test file under the shared
-// protocols/test-paths/v1.json rule. Used only as a legacy fallback when
-// reading older code_graph.json artifacts whose nodes do not carry a
-// persisted "role" field.
+// isTestPath reports whether a path names a test file under the canonical rule
+// pinned by protocols/test-paths/v1.json (shared with Rust's dc-glob and Go's
+// devcouncil/verify). Kept local to repomap so this package stays a stdlib-only
+// leaf with no import cycles.
 func isTestPath(p string) bool {
 	norm := strings.ReplaceAll(p, "\\", "/")
 	dir, name := "", norm
@@ -30,11 +30,7 @@ func isTestFileName(name string) bool {
 			return true
 		}
 	}
-	for _, infix := range []string{
-		".test.", ".tests.", ".spec.",
-		"_test.", "_tests.", "_spec.",
-		"-test.", "-tests.", "-spec.",
-	} {
+	for _, infix := range []string{".test.", ".tests.", ".spec.", "_test.", "_tests.", "_spec.", "-test.", "-tests.", "-spec."} {
 		if strings.Contains(lowered, infix) {
 			return true
 		}

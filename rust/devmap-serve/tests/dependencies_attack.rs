@@ -64,6 +64,7 @@ fn engine_says(store: &Store, query: &str, budget: u32) -> Said {
             max_depth: 1,
         },
         None,
+        None,
     ) {
         Ok(r) => Said::Answer(strip_volatile(serde_json::to_value(r).unwrap())),
         Err(e) => Said::Refused(e.to_string()),
