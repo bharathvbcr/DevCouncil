@@ -1,3 +1,4 @@
+pub mod architecture;
 pub mod ask_fts;
 pub mod coverage;
 pub mod csr;
@@ -18,9 +19,13 @@ pub mod seed;
 
 pub use payload_codec::{compress_json_frame, inflate_json_frame};
 
+pub use architecture::{
+    StoredArchitecture, StoredFileSubsystem, StoredLayer, StoredSubsystem, StoredSubsystemEdge,
+};
 pub use delta::{
-    DeltaBatchOp, DeltaBusy, DeltaDamaged, DeltaEdgeRecord, DeltaFileRecord, DeltaSnapshot,
-    DeltaStore, DeltaSymbolRecord, DEFAULT_READ_WAIT,
+    DeltaArchitectureOverrides, DeltaBatchOp, DeltaBusy, DeltaDamaged, DeltaEdgeRecord,
+    DeltaFileRecord, DeltaFileSubsystemRecord, DeltaSnapshot, DeltaStore, DeltaSubsystemEdgeRecord,
+    DeltaSymbolRecord, DEFAULT_READ_WAIT,
 };
 
 pub use coverage::{
@@ -36,11 +41,11 @@ pub use csr::{
 };
 pub use db::{
     checked_min_confidence, current_git_head, AskFtsCandidate, AskFtsPage, BuildHistoryRow,
-    CallersPage, DeadPage, FileEdges, FileSymbolsPage, GenerationWriteOpts, KeywordNarrowing,
-    LiteralPage, MissingDeclaredIndexes, MultiFileSymbolsPage, PageSizeConversion, PendingClaim,
-    PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
-    QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage,
-    SnapshotFileIdentity, SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile,
+    CallersPage, DeadFilter, DeadPage, FileEdges, FileSymbolsPage, GenerationWriteOpts,
+    KeywordNarrowing, LiteralPage, MissingDeclaredIndexes, MultiFileSymbolsPage,
+    PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile, PendingSupersede,
+    PendingWatermark, QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing,
+    SearchPage, SnapshotFileIdentity, SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile,
     StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredSymbol, StoredSymbolDefinition,
     UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,
     WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockWait,
