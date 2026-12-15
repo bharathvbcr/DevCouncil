@@ -2950,6 +2950,8 @@ struct StoredPayload<'a> {
     extraction_frame: &'a [u8],
     /// `RuntimeEntryPoint` wiring, promoted out of the compressed document.
     entry_wiring_json: &'a str,
+    /// Schema v40 bitmask of `WiringKind` variants and export presence.
+    wiring_flags: i64,
     /// [`payload_digest`] of the three documents above *as text*, before the
     /// extraction was compressed: the sixth part of the payload's identity.
     payload_digest: &'a [u8],
@@ -3009,6 +3011,7 @@ pub struct StoredGraphNode {
     pub span_end: usize,
     pub content_hash: u64,
     pub is_exported: bool,
+    pub body_nodes: Option<u32>,
 }
 
 /// Compact route record read directly from `payload_routes` + `file_rows` +
@@ -3106,6 +3109,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "extraction_json",
             "payload_digest",
             "entry_wiring_json",
+            "wiring_flags",
         ],
     ),
     (
@@ -3366,6 +3370,16 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "span_start",
             "span_end",
             "middleware_json",
+        ],
+    ),
+    (
+        "payload_wiring",
+        &[
+            "payload_id",
+            "ord_in_file",
+            "kind",
+            "target_symbol",
+            "details",
         ],
     ),
     (

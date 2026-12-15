@@ -16,6 +16,7 @@ pub(crate) mod payload_codec;
 pub mod reuse_cache;
 pub mod schema;
 pub mod seed;
+pub mod wiring_index;
 
 pub use payload_codec::{compress_json_frame, inflate_json_frame};
 

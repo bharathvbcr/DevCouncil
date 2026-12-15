@@ -82,6 +82,7 @@ pub use artifacts::{
     write_consumer_artifacts, write_consumer_artifacts_default, writer_identity, ArtifactCurrency,
     ArtifactFingerprint, ArtifactHooks, ArtifactRecord, ArtifactStamp, ArtifactWriteCancelled,
     ConsumerArtifactOutcome, ConsumerArtifactRequest, GuideRefreshMode, NoopArtifactHooks,
+    StoreArtifactInputs, StoreFileRecord,
 };
 pub use ask::*;
 pub use bounded::{
@@ -90,9 +91,12 @@ pub use bounded::{
 pub use cancel::{cancelled_queries, Cancel, QueryCancelled};
 pub use code_graph::{
     build_code_graph_value, build_graph_core_value, decode_compact, encode_compact,
-    generate_code_graph_encodings, generate_code_graph_json, write_code_graph_atomically,
-    write_verbose_code_graph_atomically, CODE_GRAPH_COMPACT_ENCODING, CODE_GRAPH_EXPORT_MAX_BYTES,
-    CODE_GRAPH_SCHEMA_VERSION, CODE_GRAPH_TOP_LEVEL_KEYS, EDGE_KIND_LABELS,
+    generate_code_graph_encodings, generate_code_graph_encodings_from_store_inputs,
+    generate_code_graph_encodings_from_store_inputs_with_limit,
+    generate_code_graph_encodings_with_limit, generate_code_graph_json,
+    write_code_graph_atomically, write_verbose_code_graph_atomically, CODE_GRAPH_COMPACT_ENCODING,
+    CODE_GRAPH_EXPORT_MAX_BYTES, CODE_GRAPH_SCHEMA_VERSION, CODE_GRAPH_TOP_LEVEL_KEYS,
+    EDGE_KIND_LABELS,
 };
 pub use diff_check::{
     diff_check_store, is_diff_check_eligible, DiffCheckDegraded, DiffCheckFinding,
@@ -132,15 +136,18 @@ pub use lean_tcb::{
 };
 pub use linguist::{palette, swatch, Swatch, LINGUIST_VERSION, NEUTRAL_COLOR};
 pub use manifest::{
-    generate_lean_manifest_json, generate_manifest, generate_manifest_with_edges,
-    generate_manifest_with_edges_and_packages, resolve_manifest_output, write_manifest_atomically,
+    generate_lean_manifest_json, generate_manifest, generate_manifest_from_store_inputs,
+    generate_manifest_with_edges, generate_manifest_with_edges_and_packages,
+    resolve_manifest_output, write_manifest_atomically,
 };
 pub use map_preview::{
     build_preview_payload, fingerprint_for, render_map_preview_html, write_map_preview,
     FileAttribution,
 };
 pub use model::*;
-pub use snapshots::{semantic_snapshot_for_file, semantic_snapshots, SemanticSnapshot};
+pub use snapshots::{
+    semantic_snapshot_for_file, semantic_snapshots, semantic_snapshots_from_store, SemanticSnapshot,
+};
 pub use stacked::{
     base_generation_dir, bases_root_dir, gc_unused_bases, gc_unused_bases_waiting,
     legacy_base_store_anchor_root, provision_stacked_worktree, publish_base_snapshot,

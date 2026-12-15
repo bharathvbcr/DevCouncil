@@ -67,7 +67,10 @@ pub use model::*;
 pub use pdg::*;
 pub use resolution_rate::{resolution_rate, LanguageResolution, Permille, ResolutionRate};
 pub use traversal::*;
-pub use unwired::{unwired_candidates, UnwiredExcluded, UnwiredScan};
+pub use unwired::{
+    unwired_candidates, unwired_candidates_from_inputs, UnwiredExcluded, UnwiredFileInput,
+    UnwiredScan,
+};
 
 use devmap_extract::model::*;
 use devmap_resolve::model::*;

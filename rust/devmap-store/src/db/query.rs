@@ -3468,7 +3468,7 @@ impl Store {
         let mut nodes = Vec::new();
         let sql = if kind_filter.is_some() {
             "SELECT n.qualified_name, n.name, p.path, n.kind, fp.language,
-                    n.span_start, n.span_end, fp.content_hash, n.is_exported
+                    n.span_start, n.span_end, fp.content_hash, n.is_exported, n.body_nodes
                FROM file_rows r
                JOIN paths p ON p.id = r.file_id
                JOIN file_payloads fp ON fp.payload_id = r.payload_id
@@ -3478,7 +3478,7 @@ impl Store {
               ORDER BY p.path ASC, n.qualified_name ASC, n.span_start ASC, n.span_end ASC"
         } else {
             "SELECT n.qualified_name, n.name, p.path, n.kind, fp.language,
-                    n.span_start, n.span_end, fp.content_hash, n.is_exported
+                    n.span_start, n.span_end, fp.content_hash, n.is_exported, n.body_nodes
                FROM file_rows r
                JOIN paths p ON p.id = r.file_id
                JOIN file_payloads fp ON fp.payload_id = r.payload_id
@@ -3507,6 +3507,9 @@ impl Store {
                 span_end: usize::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0),
                 content_hash: row.get::<_, i64>(7)? as u64,
                 is_exported: row.get::<_, i64>(8)? != 0,
+                body_nodes: row
+                    .get::<_, Option<i64>>(9)?
+                    .and_then(|v| u32::try_from(v).ok()),
             });
         }
         Ok(Some(nodes))
@@ -3603,7 +3606,7 @@ impl Store {
         // to the handful of referenced handler/middleware symbols).
         let mut stmt = conn.prepare(
             "SELECT n.qualified_name, n.name, p.path, n.kind, fp.language,
-                    n.span_start, n.span_end, fp.content_hash, n.is_exported
+                    n.span_start, n.span_end, fp.content_hash, n.is_exported, n.body_nodes
                FROM file_rows r
                JOIN paths p ON p.id = r.file_id
                JOIN file_payloads fp ON fp.payload_id = r.payload_id
@@ -3634,15 +3637,21 @@ impl Store {
                 span_end: usize::try_from(row.get::<_, i64>(6)?.max(0)).unwrap_or(0),
                 content_hash: row.get::<_, i64>(7)? as u64,
                 is_exported: row.get::<_, i64>(8)? != 0,
+                body_nodes: row
+                    .get::<_, Option<i64>>(9)?
+                    .and_then(|v| u32::try_from(v).ok()),
             });
         }
         Ok(Some(matched))
     }
 
     /// Stream lightweight per-file metadata (`path`, `language`, `parse_outcome`,
-    /// `engine`, `wiring`) for the latest generation one row at a time,
-    /// decoding only the `wiring` field from `extraction_json` and dropping
-    /// each payload immediately so peak memory stays bounded.
+    /// `engine`, `wiring`) for the latest generation one row at a time from
+    /// `paths`, `file_payloads.wiring_flags`, and `payload_wiring` without
+    /// touching `file_payloads.extraction_json` on schema v40 stores.
+    ///
+    /// Falls back to decoding `extraction_json` only for rows whose
+    /// `wiring_flags` is `NULL` (unmigrated pre-v40 rows).
     ///
     /// Returns `Ok(false)` if `stop` returned `true` before completion.
     pub fn for_each_latest_file_wiring_until<F>(
@@ -3659,10 +3668,42 @@ impl Store {
             &[devmap_extract::model::WiringAnnotation],
         ),
     {
+        self.for_each_latest_file_metadata_until(
+            stop,
+            |path, language, _content_hash, parse_outcome, engine, _wiring_flags, wiring| {
+                cb(path, language, parse_outcome, engine, wiring);
+            },
+        )
+    }
+
+    /// Stream lightweight per-file metadata (`path`, `language`, `content_hash`,
+    /// `parse_outcome`, `engine`, `wiring_flags`, `wiring`) for the latest
+    /// generation from `paths`, `file_payloads`, and `payload_wiring` without
+    /// touching `file_payloads.extraction_json` on schema v40 stores.
+    ///
+    /// Returns `Ok(false)` if `stop` returned `true` before completion.
+    pub fn for_each_latest_file_metadata_until<F>(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+        mut cb: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(
+            &str,
+            &str,
+            u64,
+            &devmap_extract::model::ParseOutcome,
+            &devmap_extract::model::ExtractionEngine,
+            i64,
+            &[devmap_extract::model::WiringAnnotation],
+        ),
+    {
         #[derive(serde::Deserialize)]
-        struct WiringOnly {
+        struct WiringAndExportsOnly {
             #[serde(default)]
             wiring: Vec<devmap_extract::model::WiringAnnotation>,
+            #[serde(default)]
+            exports: Vec<serde::de::IgnoredAny>,
         }
 
         if stop() {
@@ -3672,14 +3713,57 @@ impl Store {
         let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
             return Ok(true);
         };
-        let mut stmt = conn.prepare(
-            "SELECT p.path, fp.language, fp.parse_outcome_json, fp.engine_json, fp.extraction_json
+
+        // Check whether the v40 wiring index exists (always true on v40 stores;
+        // false only on pre-v40 read-only opens).
+        let has_wiring_index = Self::has_column(&conn, "file_payloads", "wiring_flags")?;
+
+        let mut wiring_by_payload: HashMap<i64, Vec<devmap_extract::model::WiringAnnotation>> =
+            HashMap::new();
+        if has_wiring_index {
+            let mut pw_stmt = conn.prepare(
+                "SELECT pw.payload_id, pw.kind, pw.target_symbol, pw.details
+                   FROM file_rows r
+                   JOIN payload_wiring pw ON pw.payload_id = r.payload_id
+                  WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                  ORDER BY pw.payload_id ASC, pw.ord_in_file ASC",
+            )?;
+            let mut pw_rows = pw_stmt.query(params![gen_id])?;
+            while let Some(row) = pw_rows.next()? {
+                let payload_id: i64 = row.get(0)?;
+                let kind_str: String = row.get(1)?;
+                let Some(kind) = crate::wiring_index::wiring_kind_from_str(&kind_str) else {
+                    continue;
+                };
+                wiring_by_payload.entry(payload_id).or_default().push(
+                    devmap_extract::model::WiringAnnotation {
+                        kind,
+                        target_symbol: row.get(2)?,
+                        details: row.get(3)?,
+                    },
+                );
+            }
+        }
+
+        let sql = if has_wiring_index {
+            "SELECT p.path, fp.language, fp.content_hash, fp.parse_outcome_json, fp.engine_json,
+                    fp.payload_id, fp.wiring_flags,
+                    CASE WHEN fp.wiring_flags IS NULL THEN fp.extraction_json END
                FROM file_rows r
                JOIN paths p ON p.id = r.file_id
                JOIN file_payloads fp ON fp.payload_id = r.payload_id
               WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
-              ORDER BY p.path ASC",
-        )?;
+              ORDER BY p.path ASC"
+        } else {
+            "SELECT p.path, fp.language, fp.content_hash, fp.parse_outcome_json, fp.engine_json,
+                    fp.payload_id, NULL, fp.extraction_json
+               FROM file_rows r
+               JOIN paths p ON p.id = r.file_id
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+              ORDER BY p.path ASC"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query(params![gen_id])?;
         while let Some(row) = rows.next()? {
             if stop() {
@@ -3687,9 +3771,11 @@ impl Store {
             }
             let path: String = row.get(0)?;
             let language: String = row.get(1)?;
-            let parse_outcome_json: String = row.get(2)?;
-            let engine_json: String = row.get(3)?;
-            let doc = crate::payload_codec::decode_value(row.get_ref(4)?, &path)?;
+            let content_hash = row.get::<_, i64>(2)? as u64;
+            let parse_outcome_json: String = row.get(3)?;
+            let engine_json: String = row.get(4)?;
+            let payload_id: i64 = row.get(5)?;
+            let wiring_flags_opt: Option<i64> = row.get(6)?;
             let parse_outcome: devmap_extract::model::ParseOutcome =
                 serde_json::from_str(&parse_outcome_json).map_err(|error| {
                     refusal(format!(
@@ -3702,20 +3788,107 @@ impl Store {
                         "stored engine_json for {path} is invalid JSON: {error}"
                     ))
                 })?;
-            let wiring_only: WiringOnly = serde_json::from_str(doc.as_ref()).map_err(|error| {
-                refusal(format!(
-                    "stored extraction for {path} is invalid JSON: {error}"
-                ))
-            })?;
+            let (wiring_flags, wiring) = if let Some(flags) = wiring_flags_opt {
+                let stored_rows = wiring_by_payload.remove(&payload_id).unwrap_or_default();
+                (
+                    flags,
+                    crate::wiring_index::reconstruct_wiring(flags, stored_rows),
+                )
+            } else {
+                let doc = crate::payload_codec::decode_value(row.get_ref(7)?, &path)?;
+                let parsed: WiringAndExportsOnly =
+                    serde_json::from_str(doc.as_ref()).map_err(|error| {
+                        refusal(format!(
+                            "stored extraction for {path} is invalid JSON: {error}"
+                        ))
+                    })?;
+                let (flags, _) = crate::wiring_index::project_wiring(
+                    &path,
+                    &language,
+                    &parsed.wiring,
+                    !parsed.exports.is_empty(),
+                );
+                (flags, parsed.wiring)
+            };
             cb(
                 &path,
                 &language,
+                content_hash,
                 &parse_outcome,
                 &engine,
-                &wiring_only.wiring,
+                wiring_flags,
+                &wiring,
             );
         }
         Ok(true)
+    }
+
+    /// Lightweight `(language, engine)` lookup for a single file path in the
+    /// latest generation without touching `file_payloads.extraction_json`.
+    pub fn latest_file_language_and_engine(
+        &self,
+        path: &str,
+    ) -> Result<Option<(String, devmap_extract::model::ExtractionEngine)>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(None);
+        };
+        let row: Option<(String, String)> = conn
+            .prepare(
+                "SELECT fp.language, fp.engine_json
+                   FROM paths p
+                   JOIN file_rows r ON r.file_id = p.id
+                   JOIN file_payloads fp ON fp.payload_id = r.payload_id
+                  WHERE p.path = ?1
+                    AND r.valid_from <= ?2 AND (r.valid_to IS NULL OR ?2 < r.valid_to)
+                  LIMIT 1",
+            )?
+            .query_row(params![path, gen_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((language, engine_json)) = row else {
+            return Ok(None);
+        };
+        let engine: devmap_extract::model::ExtractionEngine = serde_json::from_str(&engine_json)
+            .map_err(|error| {
+                refusal(format!(
+                    "stored engine_json for {path} is invalid JSON: {error}"
+                ))
+            })?;
+        Ok(Some((language, engine)))
+    }
+
+    /// All `(path, language, engine)` rows of the latest generation ordered by
+    /// `path ASC`, without touching `file_payloads.extraction_json`.
+    pub fn latest_file_languages_ordered(
+        &self,
+    ) -> Result<Vec<(String, String, devmap_extract::model::ExtractionEngine)>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(gen_id) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare(
+            "SELECT p.path, fp.language, fp.engine_json
+               FROM file_rows r
+               JOIN paths p ON p.id = r.file_id
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+              WHERE r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+              ORDER BY p.path ASC",
+        )?;
+        let mut rows = stmt.query(params![gen_id])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            let language: String = row.get(1)?;
+            let engine_json: String = row.get(2)?;
+            let engine: devmap_extract::model::ExtractionEngine =
+                serde_json::from_str(&engine_json).map_err(|error| {
+                    refusal(format!(
+                        "stored engine_json for {path} is invalid JSON: {error}"
+                    ))
+                })?;
+            out.push((path, language, engine));
+        }
+        Ok(out)
     }
 }
 

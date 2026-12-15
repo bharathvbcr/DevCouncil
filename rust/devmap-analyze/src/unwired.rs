@@ -203,15 +203,59 @@ fn file_strongly_connected_components(adjacency: &[Vec<u32>]) -> Vec<Vec<u32>> {
     components
 }
 
+/// Lightweight per-file view for [`unwired_candidates_from_inputs`], allowing
+/// direct-store callers to run the exact same unwired peeling and SCC scan
+/// without deserializing full [`Extraction`] blobs.
+pub struct UnwiredFileInput<'a> {
+    pub file_path: &'a str,
+    pub language: &'a str,
+    pub parse_outcome: &'a ParseOutcome,
+    pub engine: &'a devmap_extract::model::ExtractionEngine,
+    pub wiring: &'a [devmap_extract::model::WiringAnnotation],
+}
+
 /// Scan `extractions` and `edges` for production code files with no inbound
 /// production wiring evidence.
 pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) -> UnwiredScan {
+    let inputs: Vec<UnwiredFileInput<'_>> = extractions
+        .iter()
+        .map(|ext| UnwiredFileInput {
+            file_path: ext.file_path.as_str(),
+            language: ext.language.as_str(),
+            parse_outcome: &ext.parse_outcome,
+            engine: &ext.engine,
+            wiring: &ext.wiring,
+        })
+        .collect();
+    unwired_candidates_from_inputs(&inputs, edges)
+}
+
+/// Scan lightweight per-file metadata (`UnwiredFileInput`) and `edges` for
+/// production code files with no inbound production wiring evidence.
+pub fn unwired_candidates_from_inputs(
+    files: &[UnwiredFileInput<'_>],
+    edges: &[ResolvedEdge],
+) -> UnwiredScan {
+    let is_parse_failure = |f: &UnwiredFileInput<'_>| -> bool {
+        matches!(f.parse_outcome, ParseOutcome::Failed { .. })
+            && !matches!(
+                f.engine,
+                devmap_extract::model::ExtractionEngine::NotApplicable { .. }
+            )
+    };
+    let file_liveness = |f: &UnwiredFileInput<'_>| -> FileLiveness {
+        devmap_extract::model::file_liveness_of(f.file_path, f.language, f.wiring)
+    };
+    let capabilities = |f: &UnwiredFileInput<'_>| -> devmap_extract::languages::Capabilities {
+        devmap_extract::model::capabilities_of(f.language, f.engine)
+    };
+
     // Files whose *import* of something is not evidence that a human wired it.
     //
     // Only the *source* side is filtered. A vendored file can still be an
     // unwired candidate itself — that question is answered by the
     // `WiringKind::Vendored` exemption further down, on its own grounds.
-    let non_authoring_importers: BTreeSet<&str> = extractions
+    let non_authoring_importers: BTreeSet<&str> = files
         .iter()
         .filter(|ext| {
             ext.wiring.iter().any(|w| {
@@ -221,15 +265,15 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
                 )
             })
         })
-        .map(|ext| ext.file_path.as_str())
+        .map(|ext| ext.file_path)
         .collect();
     // W3.3: files a *dynamic* reference reaches, which no import edge records.
     // Filtered by `non_authoring_importers` (tests, vendored bundles and
     // generated files) for the same reason static edges are: a dynamic import
     // from one of those is not production wiring (#303).
-    let dynamic_forms: BTreeSet<&str> = extractions
+    let dynamic_forms: BTreeSet<&str> = files
         .iter()
-        .filter(|ext| !non_authoring_importers.contains(ext.file_path.as_str()))
+        .filter(|ext| !non_authoring_importers.contains(ext.file_path))
         .flat_map(|ext| ext.wiring.iter())
         .filter(|wiring| wiring.kind == WiringKind::DynamicImport)
         .map(|wiring| wiring.target_symbol.as_str())
@@ -237,12 +281,12 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
 
     // Assign compact node ids to every extracted file, plus any external file
     // referenced by wiring edges.
-    let mut id_of: HashMap<&str, u32> = HashMap::with_capacity(extractions.len());
-    let mut is_peelable: Vec<bool> = Vec::with_capacity(extractions.len());
+    let mut id_of: HashMap<&str, u32> = HashMap::with_capacity(files.len());
+    let mut is_peelable: Vec<bool> = Vec::with_capacity(files.len());
     let mut go_files_by_dir: HashMap<&str, Vec<u32>> = HashMap::new();
 
-    for ext in extractions {
-        let path = ext.file_path.as_str();
+    for ext in files {
+        let path = ext.file_path;
         let has_entry_wiring = ext.wiring.iter().any(|w| {
             matches!(
                 w.kind,
@@ -253,11 +297,11 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
                     | WiringKind::ScriptEntry
             )
         });
-        let peelable = matches!(ext.file_liveness(), FileLiveness::Candidate)
+        let peelable = matches!(file_liveness(ext), FileLiveness::Candidate)
             && !has_entry_wiring
-            && !ext.is_parse_failure()
+            && !is_parse_failure(ext)
             && !matches!(ext.parse_outcome, ParseOutcome::Fallback { .. })
-            && ext.capabilities().contains(Capability::Imports)
+            && capabilities(ext).contains(Capability::Imports)
             && !reached_dynamically(path, &dynamic_forms);
         let id = match id_of.get(path) {
             Some(&existing) => {
@@ -451,22 +495,22 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
     let mut excluded_directory_unit = 0usize;
     let mut candidates: Vec<String> = Vec::new();
 
-    for ext in extractions {
-        let id = id_of[ext.file_path.as_str()] as usize;
+    for ext in files {
+        let id = id_of[ext.file_path] as usize;
         if is_peelable[id] {
             if unwired[id] {
-                candidates.push(ext.file_path.clone());
+                candidates.push(ext.file_path.to_string());
             }
             continue;
         }
         // Wiring evidence first, and uncounted: a file something live depends
         // on is not *excluded* from the finding, it simply is not one.
-        let has_live_wiring = reached_dynamically(&ext.file_path, &dynamic_forms)
+        let has_live_wiring = reached_dynamically(ext.file_path, &dynamic_forms)
             || in_adj[id].iter().any(|&src| !unwired[src as usize]);
         if has_live_wiring {
             continue;
         }
-        match ext.file_liveness() {
+        match file_liveness(ext) {
             FileLiveness::NotCode { reason } => {
                 excluded_not_code += 1;
                 *excluded_not_code_reasons
@@ -483,13 +527,13 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
             }
             FileLiveness::Candidate => {}
         }
-        if ext.is_parse_failure() || matches!(ext.parse_outcome, ParseOutcome::Fallback { .. }) {
+        if is_parse_failure(ext) || matches!(ext.parse_outcome, ParseOutcome::Fallback { .. }) {
             excluded_coverage_loss += 1;
             continue;
         }
-        if !ext.capabilities().contains(Capability::Imports) {
+        if !capabilities(ext).contains(Capability::Imports) {
             excluded_import_blind += 1;
-            excluded_import_blind_paths.push(ext.file_path.clone());
+            excluded_import_blind_paths.push(ext.file_path.to_string());
             continue;
         }
     }

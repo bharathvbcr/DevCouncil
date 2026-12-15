@@ -12,10 +12,11 @@ use crate::schema::{
     MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
     MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V31_TO_V32,
     MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34, MIGRATION_V34_TO_V35, MIGRATION_V35_TO_V36,
-    MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V3_TO_V4,
-    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
-    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
-    READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39,
+    MIGRATION_V39_TO_V40_TABLE, MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5,
+    MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
+    MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
+    SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -518,6 +519,84 @@ impl Store {
     /// ([`MIGRATION_V38_TO_V39`]).
     fn migrate_to_v39(conn: &Connection) -> Result<()> {
         conn.execute_batch(MIGRATION_V38_TO_V39)
+    }
+
+    /// The v40 rung: add `file_payloads.wiring_flags` and `payload_wiring`
+    /// ([`MIGRATION_V39_TO_V40_TABLE`]) and backfill every existing payload
+    /// whose `wiring_flags` is `NULL`.
+    fn migrate_to_v40(conn: &Connection) -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct ExtractionWiringAndExports {
+            #[serde(default)]
+            wiring: Vec<devmap_extract::model::WiringAnnotation>,
+            #[serde(default)]
+            exports: Vec<serde::de::IgnoredAny>,
+        }
+
+        if !Self::has_column(conn, "file_payloads", "wiring_flags")? {
+            conn.execute(
+                "ALTER TABLE file_payloads ADD COLUMN wiring_flags INTEGER",
+                [],
+            )?;
+        }
+        conn.execute_batch(MIGRATION_V39_TO_V40_TABLE)?;
+
+        let payloads: Vec<(i64, String, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT fp.payload_id, pa.path, fp.language
+                   FROM file_payloads fp
+                   JOIN paths pa ON pa.id = fp.file_id
+                  WHERE fp.wiring_flags IS NULL
+                  ORDER BY fp.payload_id",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            rows.collect::<Result<Vec<_>>>()?
+        };
+        if payloads.is_empty() {
+            return Ok(());
+        }
+
+        let mut read =
+            conn.prepare("SELECT extraction_json FROM file_payloads WHERE payload_id = ?1")?;
+        let mut update_flags =
+            conn.prepare("UPDATE file_payloads SET wiring_flags = ?2 WHERE payload_id = ?1")?;
+        let mut clear = conn.prepare("DELETE FROM payload_wiring WHERE payload_id = ?1")?;
+        let mut insert = conn.prepare(
+            "INSERT INTO payload_wiring
+                (payload_id, ord_in_file, kind, target_symbol, details)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (payload_id, path, language) in payloads {
+            let doc = read.query_row(params![payload_id], |row| {
+                crate::payload_codec::decode_value(row.get_ref(0)?, &path)
+                    .map(std::borrow::Cow::into_owned)
+            })?;
+            let parsed: ExtractionWiringAndExports =
+                serde_json::from_str(&doc).map_err(|error| {
+                    refusal(format!(
+                        "moving the store to schema 40 could not decode wiring for payload \
+                         {payload_id} ({path}): {error}"
+                    ))
+                })?;
+            let (flags, rows) = crate::wiring_index::project_wiring(
+                &path,
+                &language,
+                &parsed.wiring,
+                !parsed.exports.is_empty(),
+            );
+            update_flags.execute(params![payload_id, flags])?;
+            clear.execute(params![payload_id])?;
+            for (ord_in_file, row) in rows.iter().enumerate() {
+                insert.execute(params![
+                    payload_id,
+                    ord_in_file as i64,
+                    crate::wiring_index::wiring_kind_as_str(row.kind),
+                    row.target_symbol,
+                    row.details,
+                ])?;
+            }
+        }
+        Ok(())
     }
 
     /// Compress every stored extraction that is still text and give every
@@ -1068,6 +1147,7 @@ impl Store {
             Self::migrate_to_v37(tx)?;
             Self::migrate_to_v38(tx)?;
             Self::migrate_to_v39(tx)?;
+            Self::migrate_to_v40(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1540,6 +1620,11 @@ impl Store {
             Self::migrate_to_v39(conn)?;
             conn.execute("PRAGMA user_version = 39", [])?;
             version = 39;
+        }
+        if version == 39 {
+            Self::migrate_to_v40(conn)?;
+            conn.execute("PRAGMA user_version = 40", [])?;
+            version = 40;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use crate::artifacts::{file_area, write_consumer_artifact};
 use crate::model::*;
 use devmap_analyze::model::*;
-use devmap_analyze::{extraction_gaps, ExtractionGap};
 use devmap_extract::model::*;
 use devmap_resolve::model::ResolvedEdge;
 use serde_json::{json, Value};
@@ -38,7 +37,16 @@ pub fn generate_manifest(
     analysis: &AnalysisSummary,
     freshness: FreshnessInfo,
 ) -> (Manifest, String) {
-    let mut manifest = lean_manifest(extractions, analysis, freshness);
+    let views = views_from_extractions(extractions);
+    generate_manifest_from_views(&views, analysis, freshness)
+}
+
+fn generate_manifest_from_views(
+    views: &[ManifestFileView<'_>],
+    analysis: &AnalysisSummary,
+    freshness: FreshnessInfo,
+) -> (Manifest, String) {
+    let mut manifest = lean_manifest_from_views(views, analysis, freshness);
     let max_json_bytes = Budget::MANIFEST as usize * 4;
     let mut json_str = serde_json::to_string_pretty(&manifest).unwrap_or_default();
     while json_str.len() > max_json_bytes {
@@ -128,7 +136,49 @@ pub fn generate_manifest_with_edges_and_packages(
     inventory_capped_from: Option<usize>,
     packages: Option<&devmap_extract::PackageManifestSet>,
 ) -> (Manifest, String) {
-    let (lean, _) = generate_manifest(extractions, analysis, freshness.clone());
+    let views = views_from_extractions(extractions);
+    generate_manifest_from_views_full(
+        &views,
+        analysis,
+        freshness,
+        edges,
+        repo_root,
+        inventory_capped_from,
+        packages,
+    )
+}
+
+/// Direct-store manifest hydration reading indexed `paths`, `file_payloads`,
+/// `payload_wiring`, `payload_nodes`, and `payload_routes` without decoding
+/// `file_payloads.extraction_json`.
+pub fn generate_manifest_from_store_inputs(
+    inputs: &crate::artifacts::StoreArtifactInputs,
+    freshness: FreshnessInfo,
+    repo_root: Option<&Path>,
+    inventory_capped_from: Option<usize>,
+) -> (Manifest, String) {
+    let views = views_from_store_inputs(inputs);
+    generate_manifest_from_views_full(
+        &views,
+        &inputs.analysis,
+        freshness,
+        &inputs.edges,
+        repo_root,
+        inventory_capped_from,
+        Some(&inputs.package_manifests),
+    )
+}
+
+fn generate_manifest_from_views_full(
+    views: &[ManifestFileView<'_>],
+    analysis: &AnalysisSummary,
+    freshness: FreshnessInfo,
+    edges: &[ResolvedEdge],
+    repo_root: Option<&Path>,
+    inventory_capped_from: Option<usize>,
+    packages: Option<&devmap_extract::PackageManifestSet>,
+) -> (Manifest, String) {
+    let (lean, _) = generate_manifest_from_views(views, analysis, freshness.clone());
     let inventory = match repo_root {
         Some(root) => crate::inventory::scan(root),
         None => crate::inventory::RepoInventory::unavailable(
@@ -137,8 +187,8 @@ pub fn generate_manifest_with_edges_and_packages(
              command were never read",
         ),
     };
-    let json = consumer_manifest_json(
-        extractions,
+    let json = consumer_manifest_json_from_views(
+        views,
         analysis,
         &freshness,
         &lean,
@@ -150,53 +200,143 @@ pub fn generate_manifest_with_edges_and_packages(
     (lean, json)
 }
 
+struct ManifestSymbolRef<'a> {
+    name: &'a str,
+    kind: SymbolKind,
+    is_exported: bool,
+}
+
+struct ManifestFileView<'a> {
+    file_path: &'a str,
+    language: &'a str,
+    engine: &'a ExtractionEngine,
+    parse_outcome: &'a ParseOutcome,
+    wiring_flags: i64,
+    wiring: &'a [WiringAnnotation],
+    route_frameworks: Vec<&'a str>,
+    has_routes: bool,
+    symbols: Vec<ManifestSymbolRef<'a>>,
+}
+
+fn views_from_extractions(extractions: &[Extraction]) -> Vec<ManifestFileView<'_>> {
+    extractions
+        .iter()
+        .map(|ext| {
+            let (wiring_flags, _) = devmap_store::wiring_index::project_wiring(
+                &ext.file_path,
+                &ext.language,
+                &ext.wiring,
+                !ext.exports.is_empty(),
+            );
+            ManifestFileView {
+                file_path: ext.file_path.as_str(),
+                language: ext.language.as_str(),
+                engine: &ext.engine,
+                parse_outcome: &ext.parse_outcome,
+                wiring_flags,
+                wiring: ext.wiring.as_slice(),
+                route_frameworks: ext.routes.iter().map(|r| r.framework.as_str()).collect(),
+                has_routes: !ext.routes.is_empty(),
+                symbols: ext
+                    .symbols
+                    .iter()
+                    .map(|s| ManifestSymbolRef {
+                        name: s.name.as_str(),
+                        kind: s.kind,
+                        is_exported: s.is_exported,
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+fn views_from_store_inputs(
+    inputs: &crate::artifacts::StoreArtifactInputs,
+) -> Vec<ManifestFileView<'_>> {
+    let mut symbols_by_path: BTreeMap<&str, Vec<ManifestSymbolRef<'_>>> = BTreeMap::new();
+    for node in &inputs.nodes {
+        let kind = SymbolKind::from_persisted(&node.kind).unwrap_or(SymbolKind::Variable);
+        symbols_by_path
+            .entry(node.path.as_str())
+            .or_default()
+            .push(ManifestSymbolRef {
+                name: node.name.as_str(),
+                kind,
+                is_exported: node.is_exported,
+            });
+    }
+    let mut routes_by_path: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for route in &inputs.routes {
+        routes_by_path
+            .entry(route.path.as_str())
+            .or_default()
+            .push(route.framework.as_str());
+    }
+    inputs
+        .files
+        .iter()
+        .map(|file| {
+            let route_frameworks = routes_by_path
+                .remove(file.path.as_str())
+                .unwrap_or_default();
+            let has_routes = !route_frameworks.is_empty();
+            let symbols = symbols_by_path
+                .remove(file.path.as_str())
+                .unwrap_or_default();
+            ManifestFileView {
+                file_path: file.path.as_str(),
+                language: file.language.as_str(),
+                engine: &file.engine,
+                parse_outcome: &file.parse_outcome,
+                wiring_flags: file.wiring_flags,
+                wiring: file.wiring.as_slice(),
+                route_frameworks,
+                has_routes,
+                symbols,
+            }
+        })
+        .collect()
+}
+
+fn is_import_blind_file(
+    language: &str,
+    parse_outcome: &ParseOutcome,
+    engine: &ExtractionEngine,
+) -> bool {
+    let is_parse_failure = matches!(parse_outcome, ParseOutcome::Failed { .. })
+        && !matches!(engine, ExtractionEngine::NotApplicable { .. });
+    if is_parse_failure || matches!(parse_outcome, ParseOutcome::Fallback { .. }) {
+        return false;
+    }
+    let is_declarationless = matches!(engine, ExtractionEngine::NotApplicable { .. })
+        && matches!(
+            parse_outcome,
+            ParseOutcome::Skipped { reason }
+                if reason.starts_with(devmap_extract::model::DECLARATIONLESS_FORMAT_PREFIX)
+        );
+    if is_declarationless || matches!(parse_outcome, ParseOutcome::Skipped { .. }) {
+        return false;
+    }
+    devmap_extract::model::grammar_read(engine, parse_outcome)
+        && !devmap_extract::model::capabilities_of(language, engine)
+            .contains(devmap_extract::languages::Capability::Imports)
+}
+
 /// Whether wiring evidence marks this file as an entry point.
 ///
 /// One owner for the rule. `lean_manifest` truncates its answer to fit a token
 /// budget and `code_graph.json` carries it uncapped, so having each derive
 /// "what is an entry root" separately is how the two artifacts start
-/// disagreeing about the same repository.
-///
-/// `ToolConfig` is here and `AmbientDeclaration` is not, though both are
-/// file-level exemptions and both used to arrive as `TargetRoot`. An entry
-/// root is where execution *starts* — `subsystem_map.is_entry_root` passes
-/// this on to a reader as exactly that claim — and a `vite.config.ts` is such
-/// a place while a `.d.ts` is a declaration the compiler consults and nothing
-/// runs. The exemption each one earns is the same; the sentence they let a
-/// consumer say is not.
-pub(crate) fn is_entry_root(ext: &Extraction) -> bool {
-    ext.wiring.iter().any(|w| {
-        matches!(
-            w.kind,
-            WiringKind::ScriptEntry
-                | WiringKind::FrameworkDecorator
-                | WiringKind::TargetRoot
-                | WiringKind::ToolConfig
-        )
-    })
-}
-
-/// Every entry-root file path, sorted and uncapped.
-pub(crate) fn entry_root_paths(extractions: &[Extraction]) -> Vec<String> {
-    let mut roots: Vec<String> = extractions
-        .iter()
-        .filter(|ext| is_entry_root(ext))
-        .map(|ext| ext.file_path.clone())
-        .collect();
-    roots.sort();
-    roots.dedup();
-    roots
-}
-
 /// Where an important file sits in the ranking, or `None` if it is not one.
 ///
-/// One owner for both halves of the rule, for the same reason `is_entry_root`
-/// has one: the list is truncated and the truncation has to report a
-/// *pre-truncation* total, so membership has to be applicable to the corpus a
-/// second time. A copy of the `ends_with("PLAN.md")` chain beside the counter
-/// is how the count and the list come to disagree about what they are counting,
-/// and a separate predicate beside a separate ranking is how a file comes to be
-/// in the list with no rank, or ranked and not in the list.
+/// One owner for both halves of the rule: the list is truncated and the
+/// truncation has to report a *pre-truncation* total, so membership has to be
+/// applicable to the corpus a second time. A copy of the `ends_with("PLAN.md")`
+/// chain beside the counter is how the count and the list come to disagree
+/// about what they are counting, and a separate predicate beside a separate
+/// ranking is how a file comes to be in the list with no rank, or ranked and
+/// not in the list.
 ///
 /// The list is cut at [`IMPORTANT_FILE_CAP`], so ordering it by path alone was
 /// R7 inverted in the same shape `dead_symbol_candidates` was: fifteen
@@ -212,22 +352,6 @@ fn important_file_rank(path: &str) -> Option<u8> {
         _ if path.ends_with("PLAN.md") => Some(1),
         _ => None,
     }
-}
-
-/// Every important file path, ranked and uncapped.
-///
-/// Ranked, then deduplicated by a total order — `(rank, path)` — so two builds
-/// of one generation emit the same list in the same order (R4).
-fn important_file_paths(extractions: &[Extraction]) -> Vec<String> {
-    let mut files: Vec<(u8, String)> = extractions
-        .iter()
-        .filter_map(|ext| {
-            important_file_rank(&ext.file_path).map(|rank| (rank, ext.file_path.clone()))
-        })
-        .collect();
-    files.sort();
-    files.dedup();
-    files.into_iter().map(|(_, path)| path).collect()
 }
 
 fn path_in_area(path: &str, area: &str) -> bool {
@@ -347,8 +471,42 @@ fn ranked_communities(communities: &[CommunityReport]) -> Vec<CommunitySelection
     ranked
 }
 
+fn entry_root_paths_from_views(views: &[ManifestFileView<'_>]) -> Vec<String> {
+    let mut roots: Vec<String> = views
+        .iter()
+        .filter(|view| devmap_store::wiring_index::wiring_flags_is_entry_root(view.wiring_flags))
+        .map(|view| view.file_path.to_string())
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+fn important_file_paths_from_views(views: &[ManifestFileView<'_>]) -> Vec<String> {
+    let mut files: Vec<(u8, String)> = views
+        .iter()
+        .filter_map(|view| {
+            important_file_rank(view.file_path).map(|rank| (rank, view.file_path.to_string()))
+        })
+        .collect();
+    files.sort();
+    files.dedup();
+    files.into_iter().map(|(_, path)| path).collect()
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 fn lean_manifest(
     extractions: &[Extraction],
+    analysis: &AnalysisSummary,
+    freshness: FreshnessInfo,
+) -> Manifest {
+    let views = views_from_extractions(extractions);
+    lean_manifest_from_views(&views, analysis, freshness)
+}
+
+fn lean_manifest_from_views(
+    views: &[ManifestFileView<'_>],
     analysis: &AnalysisSummary,
     freshness: FreshnessInfo,
 ) -> Manifest {
@@ -356,10 +514,10 @@ fn lean_manifest(
     let mut entry_roots = Vec::new();
     let mut important_files = Vec::new();
 
-    let all_entry_roots = entry_root_paths(extractions);
+    let all_entry_roots = entry_root_paths_from_views(views);
     let entry_root_set: BTreeSet<&str> = all_entry_roots.iter().map(String::as_str).collect();
     entry_roots.extend(all_entry_roots.clone());
-    important_files.extend(important_file_paths(extractions));
+    important_files.extend(important_file_paths_from_views(views));
 
     entry_roots.truncate(ENTRY_ROOT_CAP);
     important_files.truncate(IMPORTANT_FILE_CAP);
@@ -378,9 +536,9 @@ fn lean_manifest(
             .map(|(rank, item)| (item.path.as_str(), rank))
             .collect();
         let mut verified_entries: Vec<String> = match area.as_deref() {
-            Some(dir) => extractions
+            Some(dir) => views
                 .iter()
-                .map(|ext| ext.file_path.as_str())
+                .map(|view| view.file_path)
                 .filter(|path| {
                     path_in_area(path, dir)
                         && !devmap_extract::languages::is_test_path(path)
@@ -442,9 +600,34 @@ fn confidence_histogram<'a>(
     counts
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+#[allow(dead_code, clippy::too_many_arguments)]
 fn consumer_manifest_json(
     extractions: &[Extraction],
+    analysis: &AnalysisSummary,
+    freshness: &FreshnessInfo,
+    lean: &Manifest,
+    edges: &[ResolvedEdge],
+    inventory: &crate::inventory::RepoInventory,
+    inventory_capped_from: Option<usize>,
+    packages: Option<&devmap_extract::PackageManifestSet>,
+) -> String {
+    let views = views_from_extractions(extractions);
+    consumer_manifest_json_from_views(
+        &views,
+        analysis,
+        freshness,
+        lean,
+        edges,
+        inventory,
+        inventory_capped_from,
+        packages,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn consumer_manifest_json_from_views(
+    views: &[ManifestFileView<'_>],
     analysis: &AnalysisSummary,
     freshness: &FreshnessInfo,
     lean: &Manifest,
@@ -480,21 +663,17 @@ fn consumer_manifest_json(
         list.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         list
     };
-    for ext in extractions {
-        let lang = if ext.language == "c" {
-            devmap_extract::model::code_language_of(&ext.language, &ext.engine)
-        } else {
-            ext.language.as_str()
-        };
+    for view in views {
+        let lang = view_language(view);
         if !lang.is_empty() && lang != "unknown" {
             languages.insert(lang.to_string());
         }
-        for route in &ext.routes {
-            if !route.framework.is_empty() {
-                frameworks.insert(route.framework.clone());
+        for framework in &view.route_frameworks {
+            if !framework.is_empty() {
+                frameworks.insert((*framework).to_string());
             }
         }
-        let area = file_owner_area(&ext.file_path, packages, &community_roots);
+        let area = file_owner_area(view.file_path, packages, &community_roots);
         // No `summary` key. It was emitted as a constant `""` on every one of
         // these entries — 1,306 of them on this repository — and nothing reads
         // it: not the Python consumers, not the agent guides, not the visualizer
@@ -502,9 +681,9 @@ fn consumer_manifest_json(
         // keeps its own). A field that always holds the same empty value is
         // bytes in a file agents are told to open, and nothing else.
         files.push(json!({
-            "path": ext.file_path,
+            "path": view.file_path,
             "area": area,
-            "kind": file_kind(&ext.file_path, lang),
+            "kind": file_kind(view.file_path, lang),
             "language": lang,
         }));
     }
@@ -560,26 +739,29 @@ fn consumer_manifest_json(
     // from one rule. An area with no file under it is dropped rather than
     // emitted empty — a subsystem nothing belongs to is not a subsystem, and
     // emitting it would keep the join broken while looking populated.
-    let file_paths: BTreeSet<&str> = extractions
+    let file_paths: BTreeSet<&str> = views.iter().map(|view| view.file_path).collect();
+    let entry_root_set: BTreeSet<&str> = views
         .iter()
-        .map(|ext| ext.file_path.as_str())
+        .filter(|view| devmap_store::wiring_index::wiring_flags_is_entry_root(view.wiring_flags))
+        .map(|view| view.file_path)
         .collect();
-    let entry_root_set: BTreeSet<&str> = extractions
+    let public_symbol_counts: BTreeMap<&str, usize> = views
         .iter()
-        .filter(|ext| is_entry_root(ext))
-        .map(|ext| ext.file_path.as_str())
-        .collect();
-    let public_symbol_counts: BTreeMap<&str, usize> = extractions
-        .iter()
-        .map(|ext| {
-            let count = ext
+        .map(|view| {
+            let reported_lang = crate::snapshots::reported_language_of(view.language, view.engine);
+            let count = view
                 .symbols
                 .iter()
                 .filter(|sym| {
-                    sym.kind != SymbolKind::File && crate::snapshots::is_public_symbol(sym, ext)
+                    sym.kind != SymbolKind::File
+                        && crate::snapshots::is_public_symbol_for_lang(
+                            sym.name,
+                            sym.is_exported,
+                            reported_lang,
+                        )
                 })
                 .count();
-            (ext.file_path.as_str(), count)
+            (view.file_path, count)
         })
         .collect();
     let mut seen_areas: BTreeSet<String> = BTreeSet::new();
@@ -645,10 +827,8 @@ fn consumer_manifest_json(
         inbound_callers,
         unresolved_endpoints,
     } = area_adjacency(&lookup_areas, &file_paths, edges, packages);
-    let extractions_by_path: BTreeMap<&str, &Extraction> = extractions
-        .iter()
-        .map(|ext| (ext.file_path.as_str(), ext))
-        .collect();
+    let views_by_path: BTreeMap<&str, &ManifestFileView<'_>> =
+        views.iter().map(|view| (view.file_path, view)).collect();
     let mut neighbors_shown = 0usize;
     let mut neighbors_total = 0usize;
     let mut handoff_paths_shown = 0usize;
@@ -835,7 +1015,7 @@ fn consumer_manifest_json(
             let (buckets, bucket_counts) = role_buckets(
                 &area_files,
                 &lowered_paths,
-                &extractions_by_path,
+                &views_by_path,
                 &external_call_areas,
             );
             role_files_shown += buckets.values().map(Vec::len).sum::<usize>();
@@ -843,14 +1023,16 @@ fn consumer_manifest_json(
             let has_entry_root = bucket_counts.contains_key("entry")
                 || area_files.iter().any(|path| {
                     !devmap_extract::languages::is_test_path(path)
-                        && extractions_by_path.get(*path).is_some_and(|ext| {
-                            !ext.wiring.iter().any(|w| {
-                                matches!(w.kind, WiringKind::TestFile | WiringKind::Fixture)
-                            }) && is_entry_root(ext)
+                        && views_by_path.get(*path).is_some_and(|view| {
+                            !devmap_store::wiring_index::wiring_flags_is_test_or_fixture(
+                                view.wiring_flags,
+                            ) && devmap_store::wiring_index::wiring_flags_is_entry_root(
+                                view.wiring_flags,
+                            )
                         })
                 });
             let layer = subsystem_layer(has_entry_root, fan_in, fan_out);
-            let key_exports = subsystem_key_exports(&area_files, &extractions_by_path);
+            let key_exports = subsystem_key_exports(&area_files, &views_by_path);
             let mut obj = json!({
                 "area": area,
                 "layer": layer,
@@ -862,7 +1044,7 @@ fn consumer_manifest_json(
                     &key_exports,
                     fan_out,
                     fan_in,
-                    &extractions_by_path,
+                    &views_by_path,
                 ),
                 "entry_points": entry_points,
                 "boundary_surfaces": boundary_surfaces,
@@ -932,14 +1114,14 @@ fn consumer_manifest_json(
     // areas; `dropped_no_area` counts communities skipped for having no real
     // directory area while filling the cap.
     let subsystems_total = analysis.communities.len();
-    let important_files_total = important_file_paths(extractions).len();
+    let important_files_total = important_file_paths_from_views(views).len();
 
     let (graph_degraded, graph_degraded_reason) = match &analysis.status {
         AnalysisStatus::Ok => (false, String::new()),
         AnalysisStatus::Partial { reason } => (true, format!("partial: {reason}")),
         AnalysisStatus::Timeout { reason } => (true, format!("timeout: {reason}")),
     };
-    let entry_root_total = entry_root_paths(extractions).len();
+    let entry_root_total = entry_root_paths_from_views(views).len();
     // Mirrors `code_graph.json`: the marker is written only when the component
     // pass could not answer, so a populated list and a "never computed" note
     // are never both published.
@@ -956,7 +1138,17 @@ fn consumer_manifest_json(
         serde_json::json!({})
     };
 
-    let all_unwired = devmap_analyze::unwired_candidates(extractions, edges);
+    let unwired_inputs: Vec<devmap_analyze::UnwiredFileInput<'_>> = views
+        .iter()
+        .map(|view| devmap_analyze::UnwiredFileInput {
+            file_path: view.file_path,
+            language: view.language,
+            parse_outcome: view.parse_outcome,
+            engine: view.engine,
+            wiring: view.wiring,
+        })
+        .collect();
+    let all_unwired = devmap_analyze::unwired_candidates_from_inputs(&unwired_inputs, edges);
     let unwired_excluded = all_unwired.excluded_coverage_loss;
     let unwired_excluded_import_blind = all_unwired.excluded_import_blind;
     let unwired_excluded_not_code = all_unwired.excluded_not_code;
@@ -979,10 +1171,10 @@ fn consumer_manifest_json(
         .into_iter()
         .take(UNWIRED_CANDIDATE_CAP)
         .collect();
-    let mut import_blind_files: Vec<String> = extraction_gaps(extractions)
-        .into_iter()
-        .filter(|entry| entry.gap == ExtractionGap::ImportBlind)
-        .map(|entry| entry.path)
+    let mut import_blind_files: Vec<String> = views
+        .iter()
+        .filter(|view| is_import_blind_file(view.language, view.parse_outcome, view.engine))
+        .map(|view| view.file_path.to_string())
         .collect();
     import_blind_files.sort();
     import_blind_files.dedup();
@@ -1550,8 +1742,18 @@ fn ranked_area_names(counts: Option<&BTreeMap<String, usize>>, limit: usize) -> 
         .collect()
 }
 
-/// Effective language label for an extraction, matching the rule used in
+/// Effective language label for a file view, matching the rule used in
 /// `files[].language`.
+fn view_language<'a>(view: &ManifestFileView<'a>) -> &'a str {
+    if view.language == "c" {
+        devmap_extract::model::code_language_of(view.language, view.engine)
+    } else {
+        view.language
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 fn extraction_language(ext: &Extraction) -> &str {
     if ext.language == "c" {
         devmap_extract::model::code_language_of(&ext.language, &ext.engine)
@@ -1643,7 +1845,7 @@ fn subsystem_layer(has_entry_root: bool, fan_in: usize, fan_out: usize) -> &'sta
 /// [`SUBSYSTEM_KEY_EXPORT_CAP`].
 fn subsystem_key_exports(
     area_files: &[&str],
-    extractions_by_path: &BTreeMap<&str, &Extraction>,
+    views_by_path: &BTreeMap<&str, &ManifestFileView<'_>>,
 ) -> Vec<String> {
     let mut exported: BTreeSet<(u8, &str)> = BTreeSet::new();
     let mut fallback: BTreeSet<(u8, &str)> = BTreeSet::new();
@@ -1651,17 +1853,13 @@ fn subsystem_key_exports(
         if devmap_extract::languages::is_test_path(path) {
             continue;
         }
-        let Some(ext) = extractions_by_path.get(*path) else {
+        let Some(view) = views_by_path.get(*path) else {
             continue;
         };
-        if ext
-            .wiring
-            .iter()
-            .any(|w| matches!(w.kind, WiringKind::TestFile | WiringKind::Fixture))
-        {
+        if devmap_store::wiring_index::wiring_flags_is_test_or_fixture(view.wiring_flags) {
             continue;
         }
-        for sym in &ext.symbols {
+        for sym in &view.symbols {
             if sym.name.is_empty() {
                 continue;
             }
@@ -1679,9 +1877,9 @@ fn subsystem_key_exports(
                 _ => continue,
             };
             if sym.is_exported {
-                exported.insert((tier, sym.name.as_str()));
+                exported.insert((tier, sym.name));
             } else if !sym.name.starts_with('_') && tier <= 1 {
-                fallback.insert((tier, sym.name.as_str()));
+                fallback.insert((tier, sym.name));
             }
         }
     }
@@ -1721,13 +1919,13 @@ fn subsystem_summary(
     key_exports: &[String],
     fan_out: usize,
     fan_in: usize,
-    extractions_by_path: &BTreeMap<&str, &Extraction>,
+    views_by_path: &BTreeMap<&str, &ManifestFileView<'_>>,
 ) -> String {
     let file_count = area_files.len();
     let mut by_language: BTreeMap<&str, usize> = BTreeMap::new();
     for path in area_files {
-        if let Some(ext) = extractions_by_path.get(*path) {
-            let lang = extraction_language(ext);
+        if let Some(view) = views_by_path.get(*path) {
+            let lang = view_language(view);
             if !lang.is_empty() && lang != "unknown" {
                 *by_language.entry(lang).or_insert(0) += 1;
             }
@@ -1793,17 +1991,29 @@ fn subsystem_summary(
 ///    subsystems over `extracted` `ResolvedEdge`s)
 /// 9. `core` (source module exporting functions, methods, or macros)
 /// 10. `other` (files without structural signals)
+#[cfg(test)]
+#[allow(dead_code)]
 fn classify_file_role(
     path: &str,
     lowered: &str,
     ext: Option<&Extraction>,
     external_call_areas: &BTreeMap<&str, BTreeSet<String>>,
 ) -> &'static str {
+    let views = ext
+        .map(|e| views_from_extractions(std::slice::from_ref(e)))
+        .unwrap_or_default();
+    classify_file_role_from_view(path, lowered, views.first(), external_call_areas)
+}
+
+fn classify_file_role_from_view(
+    path: &str,
+    lowered: &str,
+    view: Option<&ManifestFileView<'_>>,
+    external_call_areas: &BTreeMap<&str, BTreeSet<String>>,
+) -> &'static str {
     if devmap_extract::languages::is_test_path(path)
-        || ext.is_some_and(|e| {
-            e.wiring
-                .iter()
-                .any(|w| matches!(w.kind, WiringKind::TestFile | WiringKind::Fixture))
+        || view.is_some_and(|v| {
+            devmap_store::wiring_index::wiring_flags_is_test_or_fixture(v.wiring_flags)
         })
     {
         return "tests";
@@ -1816,7 +2026,7 @@ fn classify_file_role(
         return "migrations";
     }
 
-    let lang = ext.map(extraction_language).unwrap_or("");
+    let lang = view.map(view_language).unwrap_or("");
     match file_kind(path, lang) {
         "doc" => return "docs",
         "config" => return "config",
@@ -1834,18 +2044,8 @@ fn classify_file_role(
     // Entry: entry roots (excluding `FrameworkDecorator`-only files, which
     // classify as `api`), launchers, non-test-harness runtime entry points,
     // config entry points, or entry path rules.
-    let has_entry_wiring = ext.is_some_and(|e| {
-        e.wiring.iter().any(|w| match w.kind {
-            WiringKind::ScriptEntry
-            | WiringKind::TargetRoot
-            | WiringKind::ToolConfig
-            | WiringKind::Launcher
-            | WiringKind::ConfigEntryPoint => true,
-            WiringKind::RuntimeEntryPoint => {
-                !devmap_extract::wiring::is_test_harness_reason(&w.details)
-            }
-            _ => false,
-        })
+    let has_entry_wiring = view.is_some_and(|v| {
+        devmap_store::wiring_index::wiring_flags_has_entry_wiring_for_role(v.wiring_flags)
     });
     if has_entry_wiring || matches_path_role("entry", lowered, suffix) {
         return "entry";
@@ -1853,25 +2053,23 @@ fn classify_file_role(
 
     // API: declared routes, route/endpoint/subscriber symbols, framework
     // decorator wiring, or api path rules.
-    let has_api_signal = ext.is_some_and(|e| {
-        !e.routes.is_empty()
-            || e.symbols.iter().any(|s| {
+    let has_api_signal = view.is_some_and(|v| {
+        v.has_routes
+            || v.symbols.iter().any(|s| {
                 matches!(
                     s.kind,
                     SymbolKind::Route | SymbolKind::Endpoint | SymbolKind::EventSubscriber
                 )
             })
-            || e.wiring
-                .iter()
-                .any(|w| w.kind == WiringKind::FrameworkDecorator)
+            || devmap_store::wiring_index::wiring_flags_has_framework_decorator(v.wiring_flags)
     });
     if has_api_signal || matches_path_role("api", lowered, suffix) {
         return "api";
     }
 
     // UI: markup anchors, stylesheet rules, or static markup / stylesheet code.
-    let has_ui_signal = ext.is_some_and(|e| {
-        e.symbols
+    let has_ui_signal = view.is_some_and(|v| {
+        v.symbols
             .iter()
             .any(|s| matches!(s.kind, SymbolKind::MarkupAnchor | SymbolKind::StyleRule))
     }) || matches!(suffix, "html" | "htm" | "css" | "scss" | "sass" | "less")
@@ -1882,10 +2080,10 @@ fn classify_file_role(
 
     // Models: type declarations form the majority of declared symbols, or
     // path matches the models rule.
-    let has_majority_types = ext.is_some_and(|e| {
+    let has_majority_types = view.is_some_and(|v| {
         let mut type_count = 0usize;
         let mut callable_count = 0usize;
-        for s in &e.symbols {
+        for s in &v.symbols {
             match s.kind {
                 SymbolKind::Struct
                 | SymbolKind::Enum
@@ -1918,14 +2116,14 @@ fn classify_file_role(
 
     // Core: remaining source modules that declare exported (or public-by-convention)
     // functions, methods, or macros.
-    let exports_callable = ext.is_some_and(|e| {
-        e.symbols.iter().any(|s| {
+    let exports_callable = view.is_some_and(|v| {
+        v.symbols.iter().any(|s| {
             matches!(
                 s.kind,
                 SymbolKind::Function | SymbolKind::Method | SymbolKind::Macro
             ) && (s.is_exported || !s.name.starts_with('_'))
-        }) || (!e.exports.is_empty()
-            && e.symbols.iter().any(|s| {
+        }) || (devmap_store::wiring_index::wiring_flags_has_exports(v.wiring_flags)
+            && v.symbols.iter().any(|s| {
                 matches!(
                     s.kind,
                     SymbolKind::Function | SymbolKind::Method | SymbolKind::Macro
@@ -1954,7 +2152,7 @@ fn classify_file_role(
 fn role_buckets<'paths>(
     area_files: &[&'paths str],
     lowered_paths: &BTreeMap<&'paths str, String>,
-    extractions_by_path: &BTreeMap<&'paths str, &Extraction>,
+    views_by_path: &BTreeMap<&'paths str, &ManifestFileView<'_>>,
     external_call_areas: &BTreeMap<&str, BTreeSet<String>>,
 ) -> (
     BTreeMap<&'static str, Vec<String>>,
@@ -1977,8 +2175,8 @@ fn role_buckets<'paths>(
             unclaimed.push(path);
             continue;
         };
-        let ext = extractions_by_path.get(*path).copied();
-        let role = classify_file_role(path, lowered, ext, external_call_areas);
+        let view = views_by_path.get(*path).copied();
+        let role = classify_file_role_from_view(path, lowered, view, external_call_areas);
         if role == "other" {
             unclaimed.push(path);
         } else {

@@ -2089,7 +2089,37 @@ CREATE INDEX IF NOT EXISTS idx_generation_package_deps_target
     ON generation_package_deps(generation_id, target_package_id);
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 39;
+/// v40: index per-payload wiring flags on `file_payloads` and store non-empty
+/// dynamic-import targets and file-scoped liveness exemptions in
+/// `payload_wiring`, so `manifest`, `snapshots`, `export`, and `html` never
+/// decompress `file_payloads.extraction_json`.
+///
+/// Additive only (one nullable column on `file_payloads` and one new table
+/// older readers never select), so `MIN_READER_SCHEMA_VERSION` stays 30.
+pub const MIGRATION_V39_TO_V40_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS payload_wiring (
+    payload_id    INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file   INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    kind          TEXT NOT NULL,
+    target_symbol TEXT NOT NULL,
+    details       TEXT NOT NULL,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+"#;
+
+pub const MIGRATION_V39_TO_V40: &str = r#"
+ALTER TABLE file_payloads ADD COLUMN wiring_flags INTEGER;
+CREATE TABLE IF NOT EXISTS payload_wiring (
+    payload_id    INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file   INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    kind          TEXT NOT NULL,
+    target_symbol TEXT NOT NULL,
+    details       TEXT NOT NULL,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 40;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2142,6 +2172,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (37, 30),
     (38, 30),
     (39, 30),
+    (40, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2240,6 +2271,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V37_TO_V38,
     // v39 adds generation-scoped package boundary tables.
     MIGRATION_V38_TO_V39,
+    // v40 adds `file_payloads.wiring_flags` and `payload_wiring`.
+    MIGRATION_V39_TO_V40,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

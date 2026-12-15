@@ -136,6 +136,8 @@ pub(super) struct PayloadJson {
     extraction_json_bytes: usize,
     /// [`entry_wiring_json`] of the extraction.
     entry_wiring: String,
+    /// Schema v40 bitmask of `WiringKind` variants and export presence.
+    wiring_flags: i64,
     /// [`payload_digest`] of the three documents *as text*, taken before the
     /// extraction is compressed, where they are made, so that it is computed on
     /// a serializer thread and never on the one holding the writer lock, and so
@@ -152,6 +154,7 @@ impl PayloadJson {
         engine: String,
         extraction: &str,
         entry_wiring: String,
+        wiring_flags: i64,
     ) -> Result<Self> {
         let digest = payload_digest(&parse_outcome, &engine, extraction);
         Ok(Self {
@@ -160,6 +163,7 @@ impl PayloadJson {
             extraction: compress_document(extraction)?,
             extraction_json_bytes: extraction.len(),
             entry_wiring,
+            wiring_flags,
             digest,
         })
     }
@@ -175,6 +179,7 @@ impl PayloadJson {
             String::new(),
             &"x".repeat(bytes),
             "[]".to_string(),
+            0,
         )
         .expect("a document of x's compresses")
     }
@@ -264,7 +269,19 @@ pub(super) fn serialize_payload(extraction: &Extraction) -> Result<PayloadJson> 
         ))
     })?;
     let entry_wiring = entry_wiring_json(&durable_extraction.wiring)?;
-    PayloadJson::new(parse_outcome, engine, &extraction_json, entry_wiring)
+    let (wiring_flags, _) = crate::wiring_index::project_wiring(
+        &durable_extraction.file_path,
+        &durable_extraction.language,
+        &durable_extraction.wiring,
+        !durable_extraction.exports.is_empty(),
+    );
+    PayloadJson::new(
+        parse_outcome,
+        engine,
+        &extraction_json,
+        entry_wiring,
+        wiring_flags,
+    )
 }
 
 /// Runs `serialize` on `extraction`, turning a panic into the extraction's
@@ -506,6 +523,7 @@ impl Store {
             engine_json,
             extraction_frame,
             entry_wiring_json,
+            wiring_flags,
             payload_digest,
         } = payload;
         if let Some(id) = tx
@@ -535,8 +553,8 @@ impl Store {
             "INSERT INTO file_payloads
              (file_id, content_hash, language, grammar_version, analyzer_version,
               parse_outcome_json, engine_json, extraction_json, payload_digest,
-              entry_wiring_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              entry_wiring_json, wiring_flags)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?
         .execute(params![
             file_id,
@@ -548,7 +566,8 @@ impl Store {
             engine_json,
             extraction_frame,
             payload_digest,
-            entry_wiring_json
+            entry_wiring_json,
+            wiring_flags
         ])?;
         Ok((tx.last_insert_rowid(), PayloadState::New))
     }
@@ -665,6 +684,12 @@ impl Store {
         extraction: &Extraction,
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
+        let (expected_wiring_flags, projected_wiring) = crate::wiring_index::project_wiring(
+            &extraction.file_path,
+            &extraction.language,
+            &extraction.wiring,
+            !extraction.exports.is_empty(),
+        );
         if state == PayloadState::Reused {
             let stored_nodes: i64 = tx
                 .prepare_cached("SELECT COUNT(*) FROM payload_nodes WHERE payload_id = ?1")?
@@ -675,9 +700,22 @@ impl Store {
             let stored_blocks: i64 = tx
                 .prepare_cached("SELECT COUNT(*) FROM payload_clone_blocks WHERE payload_id = ?1")?
                 .query_row(params![payload_id], |row| row.get(0))?;
+            let stored_wiring: i64 = tx
+                .prepare_cached("SELECT COUNT(*) FROM payload_wiring WHERE payload_id = ?1")?
+                .query_row(params![payload_id], |row| row.get(0))?;
+            let stored_flags: Option<i64> = tx
+                .prepare_cached("SELECT wiring_flags FROM file_payloads WHERE payload_id = ?1")?
+                .query_row(params![payload_id], |row| row.get(0))?;
+            if stored_flags != Some(expected_wiring_flags) {
+                tx.prepare_cached(
+                    "UPDATE file_payloads SET wiring_flags = ?2 WHERE payload_id = ?1",
+                )?
+                .execute(params![payload_id, expected_wiring_flags])?;
+            }
             if usize::try_from(stored_nodes).ok() == Some(extraction.symbols.len())
                 && usize::try_from(stored_routes).ok() == Some(extraction.routes.len())
                 && usize::try_from(stored_blocks).ok() == Some(extraction.clone_blocks.len())
+                && usize::try_from(stored_wiring).ok() == Some(projected_wiring.len())
             {
                 return Ok(());
             }
@@ -852,6 +890,23 @@ impl Store {
                 })?,
                 middleware_json,
             ])?;
+        }
+        if !projected_wiring.is_empty() {
+            let _charge = charge(&mut spent.nodes);
+            let mut wiring_stmt = tx.prepare_cached(
+                "INSERT INTO payload_wiring
+                    (payload_id, ord_in_file, kind, target_symbol, details)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (ord_in_file, row) in projected_wiring.iter().enumerate() {
+                wiring_stmt.execute(params![
+                    payload_id,
+                    ord_in_file as i64,
+                    crate::wiring_index::wiring_kind_as_str(row.kind),
+                    row.target_symbol,
+                    row.details,
+                ])?;
+            }
         }
         Ok(())
     }
@@ -1458,6 +1513,7 @@ impl Store {
                             extraction: extraction_frame,
                             extraction_json_bytes: _,
                             entry_wiring,
+                            wiring_flags,
                             digest,
                         } = documents?;
                         let file_id =
@@ -1481,6 +1537,7 @@ impl Store {
                                     engine_json: &engine_json,
                                     extraction_frame: &extraction_frame,
                                     entry_wiring_json: &entry_wiring,
+                                    wiring_flags,
                                     payload_digest: &digest,
                                 },
                             )?

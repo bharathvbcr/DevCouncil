@@ -23,19 +23,21 @@
 //! "ignore `unreachable_files`".
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::Path;
 
 use crate::artifacts::{file_area, refuse_foreign_artifact, write_atomic, write_consumer_artifact};
 use crate::engine::byte_span_to_line_range_in;
-use crate::manifest::{entry_root_paths, CONSUMER_MAP_ENGINE, UNWIRED_CANDIDATE_CAP};
+use crate::manifest::{CONSUMER_MAP_ENGINE, UNWIRED_CANDIDATE_CAP};
 use crate::model::FreshnessInfo;
 use devmap_analyze::model::{AnalysisStatus, AnalysisSummary};
 use devmap_extract::languages::Capability;
 use devmap_extract::model::{
-    confidence_millis, EdgeKind, ExtractedSymbol, Extraction, LineIndex, ParseOutcome, SymbolKind,
-    WiringKind,
+    confidence_millis, EdgeKind, Extraction, ExtractionEngine, LineIndex, ParseOutcome, Span,
+    SymbolKind, WiringAnnotation, WiringKind,
 };
 use devmap_resolve::model::ResolvedEdge;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 /// Every top-level key `code_graph.json` carries, sorted.
@@ -287,13 +289,12 @@ fn contract_language(rel_path: &str) -> &'static str {
 /// up against the node ids produced here;
 /// `dead_code_ids_join_the_node_ids_and_a_miss_is_explicit` fails the moment
 /// they diverge.
-fn relative_qualname(symbol: &ExtractedSymbol, file_path: &str) -> String {
-    symbol
-        .qualified_name
+fn relative_qualname_parts(qualified_name: &str, name: &str, file_path: &str) -> String {
+    qualified_name
         .strip_prefix(file_path)
         .and_then(|rest| rest.strip_prefix("::"))
         .map(str::to_string)
-        .unwrap_or_else(|| symbol.name.clone())
+        .unwrap_or_else(|| name.to_string())
 }
 
 /// File path to community name, smallest name winning a tie.
@@ -592,9 +593,427 @@ struct GraphProvenance {
 /// artifact ([`build_code_graph_value`]) and the query surfaces
 /// ([`build_graph_core_value`]) both take theirs from [`graph_core`], so a row
 /// cannot differ between what `export` writes and what `cypher` answers from.
-struct GraphCore {
-    nodes: Vec<Value>,
-    edges: Vec<Value>,
+/// Streaming writer enforcing a hard byte ceiling during JSON serialization.
+///
+/// Stops serialization immediately once the written byte count would exceed
+/// `limit`, avoiding unbounded heap allocation on oversized graphs.
+struct BudgetedJsonWriter {
+    buf: Vec<u8>,
+    limit: u64,
+    written: u64,
+    exceeded: bool,
+}
+
+impl BudgetedJsonWriter {
+    fn new(limit: u64) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+            written: 0,
+            exceeded: false,
+        }
+    }
+}
+
+impl Write for BudgetedJsonWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(data.len() as u64);
+        if next > self.limit {
+            self.written = next;
+            self.exceeded = true;
+            return Err(std::io::Error::other("code graph export budget exceeded"));
+        }
+        self.buf.extend_from_slice(data);
+        self.written = next;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MiddlewareRow {
+    expression: String,
+    name: String,
+    qualifier: Option<String>,
+    scope: String,
+}
+
+/// Typed `extras` object for `GraphNodeRow`. Fields are strictly in
+/// alphabetical order so streaming serialization is byte-identical to
+/// `serde_json::Value`.
+#[derive(Debug, Default, Serialize)]
+struct NodeExtras {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contract: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contract_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    framework: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    line_resolution: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    liveness: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    liveness_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    middleware: Option<Vec<MiddlewareRow>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qualname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    synthetic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verb: Option<String>,
+}
+
+/// Typed node row for `code_graph.json`. Fields are strictly alphabetical.
+#[derive(Debug, Serialize)]
+struct GraphNodeRow {
+    area: String,
+    community: String,
+    end_line: u32,
+    exported: bool,
+    extras: NodeExtras,
+    id: String,
+    kind: &'static str,
+    language: String,
+    line: u32,
+    name: String,
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct EmptyObject {}
+
+/// Typed edge row for `code_graph.json`. Fields are strictly alphabetical.
+#[derive(Debug, Serialize)]
+struct GraphEdgeRow<'a> {
+    confidence: &'static str,
+    extras: EmptyObject,
+    kind: &'static str,
+    reason: &'static str,
+    resolution: &'static str,
+    resolution_source: &'static str,
+    source: &'a str,
+    target: &'a str,
+}
+
+/// Typed dead-code row for `code_graph.json`. Fields are strictly alphabetical.
+#[derive(Debug, Serialize)]
+struct DeadCodeRow {
+    confidence: &'static str,
+    id: String,
+    kind: &'static str,
+    line: u32,
+    path: String,
+    reason: String,
+}
+
+/// Typed `meta.devmap_rust` object. Fields are strictly alphabetical.
+#[derive(Debug, Serialize)]
+struct DevmapRustMeta {
+    analysis_status: String,
+    circular_imports_computed: bool,
+    circular_imports_shown: usize,
+    circular_imports_total: usize,
+    circular_imports_truncated: bool,
+    contract_nodes: usize,
+    dead_code_duplicates_dropped: usize,
+    dead_code_exempt_omitted: usize,
+    dead_code_scope: &'static str,
+    dead_code_without_node: usize,
+    distinct_edge_endpoints_without_node: usize,
+    duplicate_edges_dropped: usize,
+    duplicate_node_ids_dropped: usize,
+    duplicate_route_ids_dropped: usize,
+    edge_endpoints_without_node: usize,
+    engine: &'static str,
+    files_without_readable_source: usize,
+    generation_id: u32,
+    god_nodes_computed: bool,
+    god_nodes_shown: usize,
+    god_nodes_total: usize,
+    god_nodes_truncated: bool,
+    hotspots_churn_truncated: bool,
+    hotspots_computed: bool,
+    hotspots_shown: usize,
+    hotspots_total: usize,
+    hotspots_truncated: bool,
+    hotspots_unavailable_reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inventory_capped_from: Option<usize>,
+    parse_failed_files: usize,
+    regex_fallback_files: usize,
+    route_nodes: usize,
+    subsystem_cycles_computed: bool,
+    subsystem_cycles_shown: usize,
+    subsystem_cycles_total: usize,
+    subsystem_cycles_truncated: bool,
+    unavailable: BTreeMap<&'static str, &'static str>,
+    unwired_excluded_coverage_loss: usize,
+    unwired_excluded_directory_unit: usize,
+    unwired_excluded_exempt: usize,
+    unwired_excluded_import_blind: usize,
+    unwired_excluded_import_blind_files: Vec<String>,
+    unwired_excluded_not_code: usize,
+    unwired_excluded_not_code_reasons: BTreeMap<String, usize>,
+}
+
+/// Typed `meta` object. Fields are strictly alphabetical.
+#[derive(Debug, Serialize)]
+struct CodeGraphMeta {
+    circular_imports: Value,
+    devmap_rust: DevmapRustMeta,
+    god_nodes: Value,
+    hotspots: Value,
+    legacy_dead_symbol_candidates: Vec<String>,
+    liveness_unreachable_unreliable: bool,
+    map_engine: &'static str,
+    subsystem_cycles: Value,
+}
+
+/// Full verbose `code_graph.json` document. Fields are strictly alphabetical
+/// (matching [`CODE_GRAPH_TOP_LEVEL_KEYS`]).
+#[derive(Debug, Serialize)]
+struct CodeGraphDoc<'a> {
+    content_fingerprint: String,
+    dead_clusters: Value,
+    dead_clusters_incomplete: Option<String>,
+    dead_clusters_truncated: usize,
+    dead_code: Vec<DeadCodeRow>,
+    edges: Vec<GraphEdgeRow<'a>>,
+    entry_roots: Vec<String>,
+    generated_head: String,
+    indexed_hash: String,
+    meta: CodeGraphMeta,
+    nodes: Vec<GraphNodeRow>,
+    schema_version: u32,
+    unreachable_files: Vec<String>,
+    unwired_candidates: Vec<String>,
+}
+
+struct CodeGraphSymbolInput<'a> {
+    qualified_name: &'a str,
+    name: &'a str,
+    kind: SymbolKind,
+    span_start: usize,
+    span_end: usize,
+    is_exported: bool,
+}
+
+struct CodeGraphRouteInput<'a> {
+    node_id: String,
+    path_pattern: &'a str,
+    http_method: &'a str,
+    framework: &'a str,
+    span_start: usize,
+    span_end: usize,
+    middleware: Option<Vec<MiddlewareRow>>,
+}
+
+struct CodeGraphFileInput<'a> {
+    file_path: &'a str,
+    language: &'a str,
+    content_hash: u64,
+    parse_outcome: &'a ParseOutcome,
+    engine: &'a ExtractionEngine,
+    wiring_flags: i64,
+    wiring: &'a [WiringAnnotation],
+    symbols: Vec<CodeGraphSymbolInput<'a>>,
+    routes: Vec<CodeGraphRouteInput<'a>>,
+}
+
+fn code_graph_inputs_from_extractions(extractions: &[Extraction]) -> Vec<CodeGraphFileInput<'_>> {
+    extractions
+        .iter()
+        .map(|ext| {
+            let (wiring_flags, _) = devmap_store::wiring_index::project_wiring(
+                &ext.file_path,
+                &ext.language,
+                &ext.wiring,
+                !ext.exports.is_empty(),
+            );
+            CodeGraphFileInput {
+                file_path: ext.file_path.as_str(),
+                language: ext.language.as_str(),
+                content_hash: ext.content_hash,
+                parse_outcome: &ext.parse_outcome,
+                engine: &ext.engine,
+                wiring_flags,
+                wiring: ext.wiring.as_slice(),
+                symbols: ext
+                    .symbols
+                    .iter()
+                    .map(|s| CodeGraphSymbolInput {
+                        qualified_name: s.qualified_name.as_str(),
+                        name: s.name.as_str(),
+                        kind: s.kind,
+                        span_start: s.span.start_byte,
+                        span_end: s.span.end_byte,
+                        is_exported: s.is_exported,
+                    })
+                    .collect(),
+                routes: ext
+                    .routes
+                    .iter()
+                    .map(|r| CodeGraphRouteInput {
+                        node_id: r.node_id(&ext.file_path),
+                        path_pattern: r.path_pattern.as_str(),
+                        http_method: r.http_method.as_str(),
+                        framework: r.framework.as_str(),
+                        span_start: r.span.start_byte,
+                        span_end: r.span.end_byte,
+                        middleware: r.middleware.as_ref().map(|mw| {
+                            mw.iter()
+                                .map(|entry| MiddlewareRow {
+                                    expression: entry.expression.clone(),
+                                    name: entry.name.clone(),
+                                    qualifier: entry.qualifier.clone(),
+                                    scope: entry.scope.label().to_string(),
+                                })
+                                .collect()
+                        }),
+                    })
+                    .collect(),
+            }
+        })
+        .collect()
+}
+
+fn code_graph_inputs_from_store(
+    inputs: &crate::artifacts::StoreArtifactInputs,
+) -> Vec<CodeGraphFileInput<'_>> {
+    let mut symbols_by_path: BTreeMap<&str, Vec<CodeGraphSymbolInput<'_>>> = BTreeMap::new();
+    for node in &inputs.nodes {
+        let kind = SymbolKind::from_persisted(&node.kind).unwrap_or(SymbolKind::Variable);
+        symbols_by_path
+            .entry(node.path.as_str())
+            .or_default()
+            .push(CodeGraphSymbolInput {
+                qualified_name: node.id.as_str(),
+                name: node.name.as_str(),
+                kind,
+                span_start: node.span_start,
+                span_end: node.span_end,
+                is_exported: node.is_exported,
+            });
+    }
+    let mut routes_by_path: BTreeMap<&str, Vec<CodeGraphRouteInput<'_>>> = BTreeMap::new();
+    for route in &inputs.routes {
+        let middleware = route
+            .middleware_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<MiddlewareRow>>(raw).ok());
+        routes_by_path
+            .entry(route.path.as_str())
+            .or_default()
+            .push(CodeGraphRouteInput {
+                node_id: route.node_id.clone(),
+                path_pattern: route.path_pattern.as_str(),
+                http_method: route.http_method.as_str(),
+                framework: route.framework.as_str(),
+                span_start: route.span_start,
+                span_end: route.span_end,
+                middleware,
+            });
+    }
+    inputs
+        .files
+        .iter()
+        .map(|file| CodeGraphFileInput {
+            file_path: file.path.as_str(),
+            language: file.language.as_str(),
+            content_hash: file.content_hash,
+            parse_outcome: &file.parse_outcome,
+            engine: &file.engine,
+            wiring_flags: file.wiring_flags,
+            wiring: file.wiring.as_slice(),
+            symbols: symbols_by_path
+                .remove(file.path.as_str())
+                .unwrap_or_default(),
+            routes: routes_by_path
+                .remove(file.path.as_str())
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// Strict lower bound on the verbose `code_graph.json` byte size, computed
+/// purely from in-memory metadata before reading source files or invoking
+/// `git log` for churn.
+///
+/// Every term is a mathematical lower bound on the serialized bytes, so this
+/// check can never false-positive on an export that would actually fit.
+fn early_lower_bound_bytes(files: &[CodeGraphFileInput<'_>], edges: &[ResolvedEdge]) -> u64 {
+    // Minimal JSON overhead per node row (empty strings, 0/0 lines, `true`, `{}`):
+    // `{"area":"","community":"","end_line":0,"exported":true,"extras":{},"id":"","kind":"","language":"","line":0,"name":"","path":""}` = 128 bytes.
+    const MIN_NODE_OVERHEAD: u64 = 128;
+    // Minimal JSON overhead per edge row (empty strings, `{}`):
+    // `{"confidence":"","extras":{},"kind":"","reason":"","resolution":"","resolution_source":"","source":"","target":""}` = 113 bytes.
+    const MIN_EDGE_OVERHEAD: u64 = 113;
+
+    let mut total: u64 = 0;
+
+    let mut seen_nodes: BTreeSet<&str> = BTreeSet::new();
+    for file in files {
+        for sym in &file.symbols {
+            if seen_nodes.insert(sym.qualified_name) {
+                total = total.saturating_add(
+                    MIN_NODE_OVERHEAD
+                        + sym.qualified_name.len() as u64
+                        + sym.name.len() as u64
+                        + file.file_path.len() as u64
+                        + file.language.len() as u64,
+                );
+            }
+        }
+        for route in &file.routes {
+            if seen_nodes.insert(route.node_id.as_str()) {
+                total = total.saturating_add(
+                    MIN_NODE_OVERHEAD
+                        + route.node_id.len() as u64
+                        + route.http_method.len() as u64
+                        + route.path_pattern.len() as u64
+                        + file.file_path.len() as u64
+                        + file.language.len() as u64,
+                );
+            }
+        }
+    }
+
+    let mut edge_keys: Vec<(&str, &str, &'static str, &'static str)> = edges
+        .iter()
+        .map(|edge| {
+            (
+                edge.source_symbol.as_str(),
+                edge.target_symbol.as_str(),
+                edge_kind_label(edge.edge_kind),
+                confidence_label(edge.confidence.0),
+            )
+        })
+        .collect();
+    edge_keys.sort_unstable();
+    edge_keys.dedup();
+    for (source, target, kind, confidence) in edge_keys {
+        total = total.saturating_add(
+            MIN_EDGE_OVERHEAD
+                + source.len() as u64
+                + target.len() as u64
+                + kind.len() as u64
+                + confidence.len() as u64,
+        );
+    }
+
+    total
+}
+
+struct GraphCoreModel<'a> {
+    nodes: Vec<GraphNodeRow>,
+    edges: Vec<GraphEdgeRow<'a>>,
     /// id -> (line, kind label), so `dead_code` can carry the line and kind its
     /// schema declares instead of a zero that means nothing.
     node_index: BTreeMap<String, (u32, &'static str)>,
@@ -608,7 +1027,7 @@ struct GraphCore {
 /// the intel panels, the dead-code list, the subsystem summary — was built and
 /// discarded on every call: 643 ms for a `cypher` on this repository's store
 /// against 8 ms for a `search`, 122 ms of it the git log. The rows are the
-/// artifact's rows by construction (one [`graph_core`]), and
+/// artifact's rows by construction (one [`graph_core_from_inputs`]), and
 /// `tests/the_core_graph_is_the_artifacts_nodes_and_edges.rs` pins it.
 pub fn build_graph_core_value(
     extractions: &[Extraction],
@@ -616,100 +1035,92 @@ pub fn build_graph_core_value(
     edges: &[ResolvedEdge],
     repo_root: Option<&str>,
 ) -> Value {
-    let core = graph_core(extractions, analysis, edges, repo_root);
+    let files = code_graph_inputs_from_extractions(extractions);
+    let core = graph_core_from_inputs(&files, analysis, edges, repo_root);
     json!({
         "schema_version": CODE_GRAPH_SCHEMA_VERSION,
-        "nodes": core.nodes,
-        "edges": core.edges,
+        "nodes": serde_json::to_value(&core.nodes).unwrap_or(Value::Array(Vec::new())),
+        "edges": serde_json::to_value(&core.edges).unwrap_or(Value::Array(Vec::new())),
     })
 }
 
-fn graph_core(
-    extractions: &[Extraction],
+fn graph_core_from_inputs<'a>(
+    files: &[CodeGraphFileInput<'_>],
     analysis: &AnalysisSummary,
-    edges: &[ResolvedEdge],
+    edges: &'a [ResolvedEdge],
     repo_root: Option<&str>,
-) -> GraphCore {
+) -> GraphCoreModel<'a> {
     let mut provenance = GraphProvenance::default();
-    // One owner for "which files contributed no call edges", shared with
-    // `analyze_liveness`, which caps dead-code confidence from the same two
-    // numbers. Counted here rather than inline in the render loop below because
-    // a second `matches!` chain over `parse_outcome` is precisely where the
-    // `Failed`-vs-`NotApplicable` distinction gets dropped in one of the copies.
-    let coverage = devmap_analyze::extraction_coverage(extractions);
-    provenance.regex_fallback_files = coverage.pattern_recovered_files;
-    provenance.parse_failed_files = coverage.parse_failed_files;
+    for file in files {
+        let is_parse_failure = matches!(file.parse_outcome, ParseOutcome::Failed { .. })
+            && !matches!(file.engine, ExtractionEngine::NotApplicable { .. });
+        if is_parse_failure {
+            provenance.parse_failed_files += 1;
+        } else if matches!(file.parse_outcome, ParseOutcome::Fallback { .. }) {
+            provenance.regex_fallback_files += 1;
+        }
+    }
     let communities = community_by_file(analysis);
 
-    let mut ordered: Vec<&Extraction> = extractions.iter().collect();
-    ordered.sort_by(|left, right| left.file_path.cmp(&right.file_path));
+    let mut ordered: Vec<&CodeGraphFileInput<'_>> = files.iter().collect();
+    ordered.sort_by(|left, right| left.file_path.cmp(right.file_path));
 
-    let mut nodes: Vec<Value> = Vec::new();
+    let mut nodes: Vec<GraphNodeRow> = Vec::new();
     let mut node_index: BTreeMap<String, (u32, &'static str)> = BTreeMap::new();
 
-    for ext in &ordered {
+    for file in &ordered {
         // One pass over the file's bytes for every span in it; the string form
         // of the conversion scans from the top of the file per call.
         let lines = devmap_extract::safe_fs::read_repo_source(
             repo_root.map(Path::new),
-            &ext.file_path,
+            file.file_path,
             devmap_extract::MAX_SOURCE_BYTES,
         )
         .ok()
-        .filter(|text| devmap_extract::source_identity(text) == ext.content_hash)
+        .filter(|text| devmap_extract::source_identity(text) == file.content_hash)
         .map(|text| LineIndex::new(&text));
         if lines.is_none() {
             provenance.files_without_readable_source += 1;
         }
-        let area = file_area(&ext.file_path);
+        let area = file_area(file.file_path);
         let community = communities
-            .get(ext.file_path.as_str())
+            .get(file.file_path)
             .copied()
-            .unwrap_or_default();
-        // Published on the file node so the picture can say what the lists
-        // already say. Every isolated config file becomes its own singleton
-        // community and is drawn as an unexplained lone dot; a reader who has
-        // been told the graph shows dead and unwired code reads a dot with no
-        // edges as one of those. It is neither, and the node now carries the
-        // reason.
-        let liveness = ext.file_liveness();
+            .unwrap_or_default()
+            .to_string();
+        let liveness =
+            devmap_extract::model::file_liveness_of(file.file_path, file.language, file.wiring);
 
-        let mut symbols: Vec<&ExtractedSymbol> = ext.symbols.iter().collect();
+        let mut symbols: Vec<&CodeGraphSymbolInput<'_>> = file.symbols.iter().collect();
         symbols.sort_by(|left, right| {
             left.qualified_name
-                .cmp(&right.qualified_name)
-                .then_with(|| left.span.start_byte.cmp(&right.span.start_byte))
-                .then_with(|| left.span.end_byte.cmp(&right.span.end_byte))
+                .cmp(right.qualified_name)
+                .then_with(|| left.span_start.cmp(&right.span_start))
+                .then_with(|| left.span_end.cmp(&right.span_end))
         });
 
         for symbol in symbols {
-            if node_index.contains_key(&symbol.qualified_name) {
-                // SC14: nested and anonymous-scope definitions still collide on
-                // identity. Two nodes sharing an id is worse than one — Python's
-                // `node_by_id()` silently keeps the last, so every edge naming
-                // that id would point at whichever copy won a dict insert.
+            if node_index.contains_key(symbol.qualified_name) {
                 provenance.duplicate_node_ids_dropped += 1;
                 continue;
             }
 
-            let mut extras = Map::new();
-            // A file node has no declaration line; Python emits 0/0 for one and
-            // that is a fact about files, not an unknown.
+            let mut extras = NodeExtras::default();
             let (line, end_line) = if symbol.kind == SymbolKind::File {
                 (0, 0)
             } else {
                 match &lines {
-                    Some(lines) => byte_span_to_line_range_in(lines, &symbol.span),
+                    Some(lines) => {
+                        let span = Span {
+                            start_byte: symbol.span_start,
+                            end_byte: symbol.span_end,
+                        };
+                        byte_span_to_line_range_in(lines, &span)
+                    }
                     None => {
-                        // The span is bytes; without the file there is no line.
-                        // Say so rather than reporting the top of the file.
-                        extras.insert(
-                            "line_resolution".to_string(),
-                            Value::String(
-                                "unavailable: source file could not be read from the \
-                                 indexed repository root"
-                                    .to_string(),
-                            ),
+                        extras.line_resolution = Some(
+                            "unavailable: source file could not be read from the \
+                             indexed repository root",
                         );
                         (0, 0)
                     }
@@ -717,21 +1128,14 @@ fn graph_core(
             };
 
             if symbol.kind != SymbolKind::File {
-                extras.insert(
-                    "qualname".to_string(),
-                    Value::String(relative_qualname(symbol, &ext.file_path)),
-                );
+                extras.qualname = Some(relative_qualname_parts(
+                    symbol.qualified_name,
+                    symbol.name,
+                    file.file_path,
+                ));
             } else {
-                // In `extras` rather than as a top-level node key: `GraphNode`
-                // in `schema.py` is a pydantic model and `extras` is its
-                // free-form map, so this is additive for every consumer that
-                // predates it. A symbol node carries no liveness — the
-                // question is about files.
-                extras.insert(
-                    "liveness".to_string(),
-                    Value::String(liveness.label().to_string()),
-                );
-                let why = match &liveness {
+                extras.liveness = Some(liveness.label());
+                extras.liveness_reason = match &liveness {
                     devmap_extract::model::FileLiveness::NotCode { reason } => {
                         Some((*reason).to_string())
                     }
@@ -740,120 +1144,72 @@ fn graph_core(
                     }
                     devmap_extract::model::FileLiveness::Candidate => None,
                 };
-                if let Some(why) = why {
-                    extras.insert("liveness_reason".to_string(), Value::String(why));
-                }
             }
 
             let kind = node_kind_label(symbol.kind);
-            node_index.insert(symbol.qualified_name.clone(), (line, kind));
-            nodes.push(json!({
-                "id": symbol.qualified_name,
-                "kind": kind,
-                "path": ext.file_path,
-                "name": symbol.name,
-                "line": line,
-                "end_line": end_line,
-                "area": area,
-                "language": ext.language,
-                "exported": symbol.is_exported,
-                "community": community,
-                "extras": Value::Object(extras),
-            }));
+            node_index.insert(symbol.qualified_name.to_string(), (line, kind));
+            nodes.push(GraphNodeRow {
+                area: area.clone(),
+                community: community.clone(),
+                end_line,
+                exported: symbol.is_exported,
+                extras,
+                id: symbol.qualified_name.to_string(),
+                kind,
+                language: file.language.to_string(),
+                line,
+                name: symbol.name.to_string(),
+                path: file.file_path.to_string(),
+            });
         }
 
-        // Route nodes.
-        //
-        // The one node kind that is not a declaration: the extractor records a
-        // route from a framework decorator or registration, and the resolver
-        // names it as the source of the `HandlesRoute` edge. Without the node,
-        // that edge names nothing — so `route_map`, `shape_check` and
-        // `api_impact` read an empty graph out of a generation that has the
-        // routes in it, and the handler endpoint dangles beside it.
-        //
-        // `ExtractedRoute::node_id` owns the id shape for both sides.
-        for route in &ext.routes {
-            let id = route.node_id(&ext.file_path);
-            if node_index.contains_key(&id) {
-                // The same method and path declared twice in one file. Two
-                // nodes sharing an id is worse than one, exactly as above.
+        for route in &file.routes {
+            if node_index.contains_key(&route.node_id) {
                 provenance.duplicate_node_ids_dropped += 1;
                 provenance.duplicate_route_ids_dropped += 1;
                 continue;
             }
 
-            let mut extras = Map::new();
+            let mut extras = NodeExtras::default();
             let (line, end_line) = match &lines {
-                Some(lines) => byte_span_to_line_range_in(lines, &route.span),
+                Some(lines) => {
+                    let span = Span {
+                        start_byte: route.span_start,
+                        end_byte: route.span_end,
+                    };
+                    byte_span_to_line_range_in(lines, &span)
+                }
                 None => {
-                    extras.insert(
-                        "line_resolution".to_string(),
-                        Value::String(
-                            "unavailable: source file could not be read from the \
-                             indexed repository root"
-                                .to_string(),
-                        ),
+                    extras.line_resolution = Some(
+                        "unavailable: source file could not be read from the \
+                         indexed repository root",
                     );
                     (0, 0)
                 }
             };
-            // The three fields a route consumer reads. `verb` is whatever the
-            // extractor recorded: `ANY` when the source declares no single
-            // method — a Flask `@app.route` with no `methods=` — which
-            // consumers already read as "matches any verb" rather than as a
-            // missing value.
-            extras.insert(
-                "route".to_string(),
-                Value::String(route.path_pattern.clone()),
-            );
-            extras.insert("verb".to_string(), Value::String(route.http_method.clone()));
-            extras.insert(
-                "framework".to_string(),
-                Value::String(route.framework.clone()),
-            );
-            // The middleware as declared, including entries that name no
-            // symbol and so have no `registers` edge — an inline arrow
-            // function is still middleware the route runs. The key is absent
-            // when no producer ran for this route, which is the one signal a
-            // consumer has that "unknown" is not "none".
+            extras.route = Some(route.path_pattern.to_string());
+            extras.verb = Some(route.http_method.to_string());
+            extras.framework = Some(route.framework.to_string());
             if let Some(middleware) = &route.middleware {
-                extras.insert(
-                    "middleware".to_string(),
-                    Value::Array(
-                        middleware
-                            .iter()
-                            .map(|entry| {
-                                json!({
-                                    "name": entry.name,
-                                    "qualifier": entry.qualifier,
-                                    "expression": entry.expression,
-                                    "scope": entry.scope.label(),
-                                })
-                            })
-                            .collect(),
-                    ),
-                );
+                extras.middleware = Some(middleware.clone());
             }
 
             let kind = node_kind_label(SymbolKind::Route);
-            node_index.insert(id.clone(), (line, kind));
+            node_index.insert(route.node_id.clone(), (line, kind));
             provenance.route_nodes += 1;
-            nodes.push(json!({
-                "id": id,
-                "kind": kind,
-                "path": ext.file_path,
-                "name": format!("{} {}", route.http_method, route.path_pattern),
-                "line": line,
-                "end_line": end_line,
-                "area": area,
-                "language": ext.language,
-                // An HTTP route is reached from outside the program by
-                // definition; there is no module boundary for it to be
-                // private to.
-                "exported": true,
-                "community": community,
-                "extras": Value::Object(extras),
-            }));
+            nodes.push(GraphNodeRow {
+                area: area.clone(),
+                community: community.clone(),
+                end_line,
+                exported: true,
+                extras,
+                id: route.node_id.clone(),
+                kind,
+                language: file.language.to_string(),
+                line,
+                name: format!("{} {}", route.http_method, route.path_pattern),
+                path: file.file_path.to_string(),
+            });
         }
     }
 
@@ -883,50 +1239,42 @@ fn graph_core(
                 .unwrap_or(contract_id);
             let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
             let area = file_area(rel_path);
-            let community = communities.get(contract_id).copied().unwrap_or_default();
+            let community = communities
+                .get(contract_id)
+                .copied()
+                .unwrap_or_default()
+                .to_string();
             let language = contract_language(rel_path);
             let kind = node_kind_label(SymbolKind::Interface);
-            let mut extras = Map::new();
-            extras.insert("contract".to_string(), Value::Bool(true));
-            extras.insert("synthetic".to_string(), Value::Bool(true));
-            extras.insert(
-                "contract_path".to_string(),
-                Value::String(rel_path.to_string()),
-            );
+            let extras = NodeExtras {
+                contract: Some(true),
+                contract_path: Some(rel_path.to_string()),
+                synthetic: Some(true),
+                ..NodeExtras::default()
+            };
             node_index.insert(contract_id.to_string(), (0, kind));
             provenance.contract_nodes += 1;
-            nodes.push(json!({
-                "id": contract_id,
-                "kind": kind,
-                "path": rel_path,
-                "name": name,
-                "line": 0,
-                "end_line": 0,
-                "area": area,
-                "language": language,
-                "exported": true,
-                "community": community,
-                "extras": Value::Object(extras),
-            }));
+            nodes.push(GraphNodeRow {
+                area,
+                community,
+                end_line: 0,
+                exported: true,
+                extras,
+                id: contract_id.to_string(),
+                kind,
+                language: language.to_string(),
+                line: 0,
+                name: name.to_string(),
+                path: rel_path.to_string(),
+            });
         }
         // Keep `nodes` in sorted `id` order (pinned by artifact ordering tests).
-        nodes.sort_by(|left, right| {
-            let l = left.get("id").and_then(Value::as_str).unwrap_or("");
-            let r = right.get("id").and_then(Value::as_str).unwrap_or("");
-            l.cmp(r)
-        });
+        nodes.sort_by(|left, right| left.id.cmp(&right.id));
     }
 
-    // (source, target, kind, confidence, resolution, resolution_source) —
-    // sorted so the artifact is stable and deduplicated so a fan-out cannot
-    // report the same edge twice. The edge's identity is the first four; the
-    // evidence pair rides along, and when two edges share an identity but not
-    // an evidence tier (an ambiguous fan-out beside a scoped hit, say) the
-    // sort makes the survivor the smallest label rather than whichever came
-    // first out of the store — deterministic (R4), and stated here.
     let mut edge_keys: Vec<(
-        &str,
-        &str,
+        &'a str,
+        &'a str,
         &'static str,
         &'static str,
         &'static str,
@@ -955,9 +1303,7 @@ fn graph_core(
     });
     provenance.duplicate_edges_dropped = before_dedup - edge_keys.len();
 
-    let mut edge_values: Vec<Value> = Vec::with_capacity(edge_keys.len());
-    // Sorted, so the count is a function of the identities and not of edge
-    // order, and so a future emitter can list them without a second pass.
+    let mut edge_rows: Vec<GraphEdgeRow<'a>> = Vec::with_capacity(edge_keys.len());
     let mut missing_endpoints: BTreeSet<&str> = BTreeSet::new();
     for (source, target, kind, confidence, resolution, resolution_source) in edge_keys {
         let source_missing = !node_index.contains_key(source);
@@ -971,31 +1317,23 @@ fn graph_core(
         if target_missing {
             missing_endpoints.insert(target);
         }
-        edge_values.push(json!({
-            "source": source,
-            "target": target,
-            "kind": kind,
-            "confidence": confidence,
-            // Not derivable: `generation_edges` persists no reason text.
-            // Python's own `compact` export tier blanks this field for the
-            // same reason, so "" is a value consumers already handle.
-            "reason": "",
-            // What the confidence rests on — the resolver's evidence tier
-            // (`ResolutionKind::label`) — and whether that tier was resolved
-            // in this process, read back from the store's column, or
-            // reconstructed from a generation that predates it. "" only on
-            // an edge built by hand with no evidence at all.
-            "resolution": resolution,
-            "resolution_source": resolution_source,
-            "extras": {},
-        }));
+        edge_rows.push(GraphEdgeRow {
+            confidence,
+            extras: EmptyObject {},
+            kind,
+            reason: "",
+            resolution,
+            resolution_source,
+            source,
+            target,
+        });
     }
 
     provenance.distinct_edge_endpoints_without_node = missing_endpoints.len();
 
-    GraphCore {
+    GraphCoreModel {
         nodes,
-        edges: edge_values,
+        edges: edge_rows,
         node_index,
         provenance,
     }
@@ -1024,23 +1362,26 @@ pub(crate) fn artifact_graph_intel(
     devmap_analyze::graph_intel_with_sizes(edges, &churn, known_files, symbol_sizes)
 }
 
-pub fn build_code_graph_value(
-    extractions: &[Extraction],
+#[allow(clippy::too_many_arguments)]
+fn build_code_graph_doc<'a>(
+    files: &[CodeGraphFileInput<'_>],
     analysis: &AnalysisSummary,
-    edges: &[ResolvedEdge],
+    edges: &'a [ResolvedEdge],
     freshness: &FreshnessInfo,
     repo_root: Option<&str>,
-) -> anyhow::Result<Value> {
+    inventory_capped_from: Option<usize>,
+    symbol_sizes: &[devmap_analyze::SymbolSizeRecord],
+) -> anyhow::Result<CodeGraphDoc<'a>> {
     if freshness.generation_id == 0 {
         anyhow::bail!("code graph unavailable: no committed generation (build a generation first)");
     }
 
-    let GraphCore {
+    let GraphCoreModel {
         nodes,
-        edges: edge_values,
+        edges: edge_rows,
         node_index,
         mut provenance,
-    } = graph_core(extractions, analysis, edges, repo_root);
+    } = graph_core_from_inputs(files, analysis, edges, repo_root);
 
     let mut dead_rows: Vec<&_> = analysis
         .dead_symbols
@@ -1060,7 +1401,7 @@ pub fn build_code_graph_value(
             .then_with(|| left.symbol_name.cmp(&right.symbol_name))
     });
 
-    let mut dead_code: Vec<Value> = Vec::new();
+    let mut dead_code: Vec<DeadCodeRow> = Vec::new();
     let mut dead_seen: BTreeSet<String> = BTreeSet::new();
     let mut legacy_dead: Vec<String> = Vec::new();
     for report in dead_rows {
@@ -1077,25 +1418,32 @@ pub fn build_code_graph_value(
             Some((line, kind)) => (*line, *kind),
             None => {
                 provenance.dead_code_without_node += 1;
-                // The schema's defaults for these are 0 and "". Left bare they
-                // are indistinguishable from a symbol genuinely at line 0, so
-                // the reason carries the fact that they were never derived.
                 reason.push_str(" [line and kind unavailable: no matching graph node]");
                 (0, "")
             }
         };
         legacy_dead.push(id.clone());
-        dead_code.push(json!({
-            "id": id,
-            "path": report.file_path,
-            "line": line,
-            "kind": kind,
-            "confidence": confidence_label(report.confidence),
-            "reason": reason,
-        }));
+        dead_code.push(DeadCodeRow {
+            confidence: confidence_label(report.confidence),
+            id,
+            kind,
+            line,
+            path: report.file_path.clone(),
+            reason,
+        });
     }
 
-    let unwired = devmap_analyze::unwired_candidates(extractions, edges);
+    let unwired_inputs: Vec<devmap_analyze::UnwiredFileInput<'_>> = files
+        .iter()
+        .map(|file| devmap_analyze::UnwiredFileInput {
+            file_path: file.file_path,
+            language: file.language,
+            parse_outcome: file.parse_outcome,
+            engine: file.engine,
+            wiring: file.wiring,
+        })
+        .collect();
+    let unwired = devmap_analyze::unwired_candidates_from_inputs(&unwired_inputs, edges);
     provenance.unwired_excluded_coverage_loss = unwired.excluded_coverage_loss;
     provenance.unwired_excluded_import_blind = unwired.excluded_import_blind;
     provenance.unwired_excluded_import_blind_files = unwired.excluded_import_blind_paths;
@@ -1110,271 +1458,406 @@ pub fn build_code_graph_value(
         AnalysisStatus::Timeout { reason } => format!("timeout: {reason}"),
     };
 
-    // Reachability is answerable exactly when the component pass ran over a
-    // corpus whose calls were fully extracted. Both halves matter: an oversized
-    // graph means no answer at all, and a coverage hole means a missing edge
-    // into a component could invalidate every cluster in the result.
     let unreachable_unreliable = analysis.dead_clusters.refused_oversized_graph
         || !matches!(analysis.status, AnalysisStatus::Ok);
 
-    // The `unavailable` map is built rather than written as a literal because
-    // two of its entries are now conditional. A digest the caller supplied is a
-    // computed answer; leaving its "not fingerprinted" note in place would have
-    // the artifact assert both at once, which is worse than either alone — a
-    // consumer reading the marker would skip a check the value could have
-    // satisfied. The unconditional entries stay unconditional: nothing about a
-    // caller-supplied digest makes reachability or edge reasons computable.
-    let mut unavailable = serde_json::Map::new();
-    // Conditional since W1.1. Reachability *is* computed now — by the
-    // strongly-connected-component pass, not by the entry-root BFS this note
-    // used to describe — so the marker is written only when that pass could not
-    // answer. Leaving it unconditional beside a populated list would have the
-    // artifact assert both at once, which the comment above already calls worse
-    // than either alone.
+    let mut unavailable: BTreeMap<&'static str, &'static str> = BTreeMap::new();
     if unreachable_unreliable {
         unavailable.insert(
-            "unreachable_files".to_string(),
-            json!(
-                "the component pass could not answer reachability for this \
-                 generation: it refused an oversized graph, or call coverage \
-                 had a hole and one missing edge into a component invalidates \
-                 the whole finding"
-            ),
+            "unreachable_files",
+            "the component pass could not answer reachability for this \
+             generation: it refused an oversized graph, or call coverage \
+             had a hole and one missing edge into a component invalidates \
+             the whole finding",
         );
     }
     unavailable.insert(
-        "edge_reason".to_string(),
-        json!(
-            "generation_edges persists no reason string, so every edge \
-             reports the empty reason Python's compact tier also uses"
-        ),
+        "edge_reason",
+        "generation_edges persists no reason string, so every edge \
+         reports the empty reason Python's compact tier also uses",
     );
+    unavailable.insert("edge_extras", "no per-edge extras are persisted");
     unavailable.insert(
-        "edge_extras".to_string(),
-        json!("no per-edge extras are persisted"),
-    );
-    unavailable.insert(
-        "node_extras_bases_implements_decorators".to_string(),
-        json!(
-            "the extractor records no base/interface/decorator lists on a \
-             symbol; the keys are omitted rather than emitted empty"
-        ),
+        "node_extras_bases_implements_decorators",
+        "the extractor records no base/interface/decorator lists on a \
+         symbol; the keys are omitted rather than emitted empty",
     );
     if freshness.stamped.indexed_hash.is_none() {
         unavailable.insert(
-            "indexed_hash".to_string(),
-            json!(
-                "the Rust kernel computes no SHA-1 file-list digest; \
-                 consumers treat the empty string as 'not fingerprinted' and \
-                 skip the check rather than concluding freshness"
-            ),
+            "indexed_hash",
+            "the Rust kernel computes no SHA-1 file-list digest; \
+             consumers treat the empty string as 'not fingerprinted' and \
+             skip the check rather than concluding freshness",
         );
     }
     if freshness.stamped.content_fingerprint.is_none() {
         unavailable.insert(
-            "content_fingerprint".to_string(),
-            json!(
-                "the Rust kernel computes no SHA-1 size+mtime digest; see \
-                 indexed_hash"
-            ),
+            "content_fingerprint",
+            "the Rust kernel computes no SHA-1 size+mtime digest; see \
+             indexed_hash",
         );
     }
 
-    // Graph intelligence: the hubs the repository leans on, its import cycles,
-    // and its churn x coupling hotspots. See `devmap_analyze::graph_intel` for
-    // why this moved into the kernel — `enrich_graph_intel` lost both its
-    // callers in `d232dea`, and `viz.py:520-522` has been rendering `(none)`
-    // into the Intel tab of every graph written since, regardless of what the
-    // repository holds.
-    //
-    // The churn half is a `git log` and is therefore the one part of this
-    // artifact that costs a subprocess. It is paid here rather than skipped
-    // because this is the only place that writes the panel, and it is paid at
-    // most once per artifact regeneration: `write_consumer_artifacts` returns
-    // on its stamp before reaching this function when nothing changed, so an
-    // unchanged `dev map` does not run git at all.
-    //
-    // The paths this generation actually indexed. Churn names every path git
-    // touched in the window, including files deleted since and files no
-    // extractor can read; a hotspot naming one of those is a row no other list
-    // in this artifact mentions.
-    let known_files: std::collections::BTreeSet<&str> = extractions
-        .iter()
-        .map(|ext| ext.file_path.as_str())
-        .collect();
-    let symbol_sizes = devmap_analyze::symbol_sizes_from_extractions(extractions);
-    let intel = artifact_graph_intel(edges, repo_root, &known_files, &symbol_sizes);
+    let known_files: BTreeSet<&str> = files.iter().map(|file| file.file_path).collect();
+    let intel = artifact_graph_intel(edges, repo_root, &known_files, symbol_sizes);
 
-    let payload = json!({
-        "schema_version": CODE_GRAPH_SCHEMA_VERSION,
-        "nodes": nodes,
-        "edges": edge_values,
-        "dead_code": dead_code,
-        // One finding per abandoned cycle, beside the per-symbol list rather
-        // than inside it: a 40-symbol dead subsystem is one thing a reader acts
-        // on, and forty entries would push real single-symbol findings past the
-        // cap. Top level, with the other finding lists.
-        //
-        // `null`, not `[]`, when the pass refused. The scan comes back with an
-        // empty `clusters` beside `refused_oversized_graph`, so writing the
-        // field straight through puts "the graph was too large to walk" into
-        // the artifact as "there are no abandoned subsystems" — and `CodeGraph`
-        // loads it as a computed empty finding with nothing to say otherwise.
-        // The same distinction `dead` makes on the query path.
-        "dead_clusters": analysis.dead_clusters.reported_clusters(),
-        "dead_clusters_truncated": analysis.dead_clusters.truncated_clusters,
-        // Why the list above is absent, when it is absent because the pass ran
-        // and refused. A reader told only "not recorded" would rebuild, and the
-        // rebuild walks the same graph and refuses again.
-        "dead_clusters_incomplete": analysis.dead_clusters.incomplete_reason(),
-        "entry_roots": entry_root_paths(extractions),
-        "unwired_candidates": unwired.paths,
-        // Computed by the component pass — files whose every declared symbol
-        // sits in a cycle nothing outside reaches. Not the entry-root BFS the
-        // `unreliable` flag was warning about.
-        "unreachable_files": analysis.dead_clusters.unreachable_files.clone(),
-        "generated_head": freshness.generated_head(),
-        // Empty unless the caller computed one. See `StampedFreshness`; the
-        // paired `meta.devmap_rust.unavailable` entries below are removed for
-        // exactly the fields that carry a real value, so "not fingerprinted"
-        // and "fingerprinted" are never both claimed at once.
-        "indexed_hash": freshness.stamped.indexed_hash.clone().unwrap_or_default(),
-        "content_fingerprint": freshness
+    let mut entry_roots: Vec<String> = files
+        .iter()
+        .filter(|file| devmap_store::wiring_index::wiring_flags_is_entry_root(file.wiring_flags))
+        .map(|file| file.file_path.to_string())
+        .collect();
+    entry_roots.sort();
+    entry_roots.dedup();
+
+    let god_nodes_shown = intel.god_nodes.len();
+    let god_nodes_total = intel.god_nodes_total;
+    let god_nodes_truncated = intel.god_nodes_truncated();
+    let circular_imports_shown = intel.circular_imports.len();
+    let circular_imports_total = intel.circular_imports_total;
+    let circular_imports_truncated = intel.circular_imports_truncated();
+    let subsystem_cycles_shown = intel.subsystem_cycles.len();
+    let subsystem_cycles_total = intel.subsystem_cycles_total;
+    let subsystem_cycles_truncated = intel.subsystem_cycles_truncated();
+    let hotspots_computed = intel.hotspots_computed;
+    let hotspots_unavailable_reason = intel.hotspots_unavailable_reason.clone();
+    let hotspots_shown = intel.hotspots.len();
+    let hotspots_total = intel.hotspots_total;
+    let hotspots_truncated = intel.hotspots_truncated();
+    let hotspots_churn_truncated = intel.hotspots_churn_truncated;
+
+    Ok(CodeGraphDoc {
+        content_fingerprint: freshness
             .stamped
             .content_fingerprint
             .clone()
             .unwrap_or_default(),
-        "meta": {
-            // Ownership marker. Python never writes this key, so its absence is
-            // what identifies a foreign graph to the clobber guard.
-            "map_engine": CONSUMER_MAP_ENGINE,
-            // No longer unconditional; see `unreachable_unreliable` above. It
-            // now means the answer cannot be trusted, rather than that no
-            // answer was attempted — which is what let four Python consumers
-            // suppress the key permanently and leave it a third state.
-            "liveness_unreachable_unreliable": unreachable_unreliable,
-            "legacy_dead_symbol_candidates": legacy_dead,
-            // The two keys `viz.py:520-522` reads for the Intel tab's God
-            // Nodes and Cycles panels. At the top of `meta`, where the Python
-            // producer put them, so the reader needs no change.
-            //
-            // The third panel, `hotspots`, is not filled: it is churn x
-            // coupling and the churn half is `git log --since=90.days`, which
-            // this producer does not read. `viz.py` already renders that panel
-            // as "(no churn data - needs git history)", and
-            // `hotspots_computed: false` below says the same in the artifact.
-            "god_nodes": intel.god_nodes,
-            "circular_imports": intel.circular_imports,
-            "subsystem_cycles": intel.subsystem_cycles,
-            // The third panel. `viz.py:521` has read this key since before the
-            // cutover and found it absent on every graph the Rust kernel has
-            // written, so the Hotspots tab said "(no churn data)" on a
-            // repository with three months of history.
-            "hotspots": intel.hotspots,
-            "devmap_rust": {
-                "engine": CONSUMER_MAP_ENGINE,
-                "generation_id": freshness.generation_id,
-                "analysis_status": analysis_status,
-                "dead_code_scope": "non_exempt_only",
-                "dead_code_exempt_omitted": provenance.dead_code_exempt_omitted,
-                "dead_code_without_node": provenance.dead_code_without_node,
-                "dead_code_duplicates_dropped": provenance.dead_code_duplicates_dropped,
-                "duplicate_node_ids_dropped": provenance.duplicate_node_ids_dropped,
-                // Route nodes are not symbols in the index: a consumer checking
-                // that this artifact and the index describe the same tree
-                // (repomap.DisagreementsWith) compares symbols with symbols.
-                "route_nodes": provenance.route_nodes,
-                "contract_nodes": provenance.contract_nodes,
-                "duplicate_route_ids_dropped": provenance.duplicate_route_ids_dropped,
-                "duplicate_edges_dropped": provenance.duplicate_edges_dropped,
-                "edge_endpoints_without_node": provenance.edge_endpoints_without_node,
-                "distinct_edge_endpoints_without_node":
-                    provenance.distinct_edge_endpoints_without_node,
-                "files_without_readable_source": provenance.files_without_readable_source,
-                "regex_fallback_files": provenance.regex_fallback_files,
-                // The coverage half of `analysis_status`. Both numbers travel
-                // with the artifact so a reader can size the hole rather than
-                // only learning that one exists, and `unwired_candidates` says
-                // how much of *it* the same hole removed.
-                "parse_failed_files": provenance.parse_failed_files,
-                "unwired_excluded_coverage_loss": provenance.unwired_excluded_coverage_loss,
-                // Reported beside it rather than summed into it: a re-index can
-                // fix the first number and can never fix this one.
-                "unwired_excluded_import_blind": provenance.unwired_excluded_import_blind,
-                // Files that were never in the population, and files that are
-                // code something outside the import graph reaches. Both were
-                // excluded before and neither was counted, so an empty
-                // `unwired_candidates` list could not be told from a filter
-                // that had swallowed the repository.
-                //
-                // The reason histogram is what makes the first number
-                // actionable: "412 data files" is a repository that is mostly
-                // documentation, and "412 lockfiles" is a bug.
-                "unwired_excluded_not_code": provenance.unwired_excluded_not_code,
-                "unwired_excluded_not_code_reasons": provenance
-                    .unwired_excluded_not_code_reasons
-                    .iter()
-                    .map(|(reason, count)| (reason.to_string(), json!(count)))
-                    .collect::<Map<String, Value>>(),
-                "unwired_excluded_exempt": provenance.unwired_excluded_exempt,
-                // A sub-count of the line above, not a peer of it.
-                "unwired_excluded_directory_unit": provenance.unwired_excluded_directory_unit,
-                "unwired_excluded_import_blind_files": provenance
+        dead_clusters: serde_json::to_value(analysis.dead_clusters.reported_clusters())?,
+        dead_clusters_incomplete: analysis.dead_clusters.incomplete_reason(),
+        dead_clusters_truncated: analysis.dead_clusters.truncated_clusters,
+        dead_code,
+        edges: edge_rows,
+        entry_roots,
+        generated_head: freshness.generated_head().to_string(),
+        indexed_hash: freshness.stamped.indexed_hash.clone().unwrap_or_default(),
+        meta: CodeGraphMeta {
+            circular_imports: serde_json::to_value(&intel.circular_imports)?,
+            devmap_rust: DevmapRustMeta {
+                analysis_status,
+                circular_imports_computed: true,
+                circular_imports_shown,
+                circular_imports_total,
+                circular_imports_truncated,
+                contract_nodes: provenance.contract_nodes,
+                dead_code_duplicates_dropped: provenance.dead_code_duplicates_dropped,
+                dead_code_exempt_omitted: provenance.dead_code_exempt_omitted,
+                dead_code_scope: "non_exempt_only",
+                dead_code_without_node: provenance.dead_code_without_node,
+                distinct_edge_endpoints_without_node: provenance
+                    .distinct_edge_endpoints_without_node,
+                duplicate_edges_dropped: provenance.duplicate_edges_dropped,
+                duplicate_node_ids_dropped: provenance.duplicate_node_ids_dropped,
+                duplicate_route_ids_dropped: provenance.duplicate_route_ids_dropped,
+                edge_endpoints_without_node: provenance.edge_endpoints_without_node,
+                engine: CONSUMER_MAP_ENGINE,
+                files_without_readable_source: provenance.files_without_readable_source,
+                generation_id: freshness.generation_id,
+                god_nodes_computed: true,
+                god_nodes_shown,
+                god_nodes_total,
+                god_nodes_truncated,
+                hotspots_churn_truncated,
+                hotspots_computed,
+                hotspots_shown,
+                hotspots_total,
+                hotspots_truncated,
+                hotspots_unavailable_reason,
+                inventory_capped_from,
+                parse_failed_files: provenance.parse_failed_files,
+                regex_fallback_files: provenance.regex_fallback_files,
+                route_nodes: provenance.route_nodes,
+                subsystem_cycles_computed: true,
+                subsystem_cycles_shown,
+                subsystem_cycles_total,
+                subsystem_cycles_truncated,
+                unavailable,
+                unwired_excluded_coverage_loss: provenance.unwired_excluded_coverage_loss,
+                unwired_excluded_directory_unit: provenance.unwired_excluded_directory_unit,
+                unwired_excluded_exempt: provenance.unwired_excluded_exempt,
+                unwired_excluded_import_blind: provenance.unwired_excluded_import_blind,
+                unwired_excluded_import_blind_files: provenance
                     .unwired_excluded_import_blind_files
                     .iter()
                     .take(UNWIRED_CANDIDATE_CAP)
                     .cloned()
-                    .collect::<Vec<_>>(),
-                // Provenance for the intel panels above. `god_nodes: []` from
-                // a pass that ran and `god_nodes: []` from a pass that never
-                // happened were the same bytes for the whole life of the
-                // post-cutover graph; these are what tell them apart.
-                "god_nodes_computed": true,
-                "god_nodes_shown": intel.god_nodes.len(),
-                // Ranked candidates before the cap, so a reader never mistakes
-                // the fifteen shown for the population they came from.
-                "god_nodes_total": intel.god_nodes_total,
-                "god_nodes_truncated": intel.god_nodes_truncated(),
-                "circular_imports_computed": true,
-                "circular_imports_shown": intel.circular_imports.len(),
-                "circular_imports_total": intel.circular_imports_total,
-                "circular_imports_truncated": intel.circular_imports_truncated(),
-                "subsystem_cycles_computed": true,
-                "subsystem_cycles_shown": intel.subsystem_cycles.len(),
-                "subsystem_cycles_total": intel.subsystem_cycles_total,
-                "subsystem_cycles_truncated": intel.subsystem_cycles_truncated(),
-                // Churn is repository history, read by one bounded `git log`
-                // in `inventory::churn`. `false` here means that read did not
-                // happen — no repository root, no git, no commits in the
-                // window — and the reason below says which.
-                "hotspots_computed": intel.hotspots_computed,
-                "hotspots_unavailable_reason": intel.hotspots_unavailable_reason,
-                "hotspots_shown": intel.hotspots.len(),
-                // Scored candidates before the cap, so fifteen rows are never
-                // mistaken for the population they came from.
-                "hotspots_total": intel.hotspots_total,
-                "hotspots_truncated": intel.hotspots_truncated(),
-                // Whether a churn bound cut the history short. `true` makes
-                // every `churn` count a lower bound rather than the window's.
-                "hotspots_churn_truncated": intel.hotspots_churn_truncated,
-                "unavailable": unavailable,
+                    .collect(),
+                unwired_excluded_not_code: provenance.unwired_excluded_not_code,
+                unwired_excluded_not_code_reasons: provenance.unwired_excluded_not_code_reasons,
             },
+            god_nodes: serde_json::to_value(&intel.god_nodes)?,
+            hotspots: serde_json::to_value(&intel.hotspots)?,
+            legacy_dead_symbol_candidates: legacy_dead,
+            liveness_unreachable_unreliable: unreachable_unreliable,
+            map_engine: CONSUMER_MAP_ENGINE,
+            subsystem_cycles: serde_json::to_value(&intel.subsystem_cycles)?,
         },
-    });
+        nodes,
+        schema_version: CODE_GRAPH_SCHEMA_VERSION,
+        unreachable_files: analysis.dead_clusters.unreachable_files.clone(),
+        unwired_candidates: unwired.paths,
+    })
+}
 
-    // Compact, not pretty — unlike `repo_map.json`, which stays indented.
-    //
-    // The two artifacts have different readers. `repo_map.json` is small
-    // (0.4 MB here) and `CLAUDE.md` tells agents to open it, so its indentation
-    // buys something. This graph is 27 MB on DevCouncil and 105 MB on a
-    // 4,300-file repository; nobody reads that by hand, and every one of its
-    // twelve consumers under `src/devcouncil/` reaches it through `json.load`,
-    // which cannot tell the two apart.
-    //
-    // Indentation was therefore 23.3% of the file (27.30 MB → 20.94 MB
-    // measured) spent on whitespace no reader sees, paid again on every write,
-    // every read, and every byte of disk churn the watcher causes.
-    Ok(payload)
+fn serialize_code_graph_budgeted(
+    doc: &CodeGraphDoc<'_>,
+    freshness: &FreshnessInfo,
+    limit: u64,
+) -> anyhow::Result<(String, bool)> {
+    let mut writer = BudgetedJsonWriter::new(limit);
+    match serde_json::to_writer(&mut writer, doc) {
+        Ok(()) => {
+            let text = String::from_utf8(writer.buf)
+                .map_err(|error| anyhow::anyhow!("code graph UTF-8 encoding error: {error}"))?;
+            Ok((text, false))
+        }
+        Err(error) => {
+            if writer.exceeded {
+                Ok((
+                    oversized_code_graph_stub(writer.written, limit, freshness),
+                    true,
+                ))
+            } else {
+                Err(error.into())
+            }
+        }
+    }
+}
+
+/// Stream the compact interned encoding directly from the typed [`CodeGraphDoc`]
+/// without constructing an intermediate `serde_json::Value` DOM for `nodes` or
+/// `edges`. Output is byte-identical to `serde_json::to_string(&encode_compact(&payload)?)`.
+fn serialize_compact_code_graph(doc: &CodeGraphDoc<'_>) -> anyhow::Result<String> {
+    let mut pool: BTreeSet<&str> = BTreeSet::new();
+    let intern_nodes = !doc.nodes.is_empty();
+    let intern_edges = !doc.edges.is_empty();
+
+    if intern_nodes {
+        for node in &doc.nodes {
+            pool.insert(node.area.as_str());
+            pool.insert(node.community.as_str());
+            pool.insert(node.id.as_str());
+            pool.insert(node.kind);
+            pool.insert(node.language.as_str());
+            pool.insert(node.name.as_str());
+            pool.insert(node.path.as_str());
+        }
+    }
+    if intern_edges {
+        for edge in &doc.edges {
+            pool.insert(edge.confidence);
+            pool.insert(edge.kind);
+            pool.insert(edge.reason);
+            pool.insert(edge.resolution);
+            pool.insert(edge.resolution_source);
+            pool.insert(edge.source);
+            pool.insert(edge.target);
+        }
+    }
+
+    let strings: Vec<&str> = pool.into_iter().collect();
+    let index: BTreeMap<&str, usize> = strings
+        .iter()
+        .enumerate()
+        .map(|(position, &text)| (text, position))
+        .collect();
+
+    #[derive(Serialize)]
+    struct CompactNodeRow<'a>(
+        usize,          // area
+        usize,          // community
+        u32,            // end_line
+        bool,           // exported
+        &'a NodeExtras, // extras
+        usize,          // id
+        usize,          // kind
+        usize,          // language
+        u32,            // line
+        usize,          // name
+        usize,          // path
+    );
+
+    #[derive(Serialize)]
+    struct CompactEdgeRow(
+        usize,       // confidence
+        EmptyObject, // extras
+        usize,       // kind
+        usize,       // reason
+        usize,       // resolution
+        usize,       // resolution_source
+        usize,       // source
+        usize,       // target
+    );
+
+    #[derive(Serialize)]
+    struct CompactTable<R> {
+        fields: &'static [[&'static str; 2]],
+        rows: Vec<R>,
+    }
+
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum MaybeCompactTable<R, V> {
+        Compact(CompactTable<R>),
+        Verbatim(V),
+    }
+
+    const NODE_FIELDS: &[[&str; 2]] = &[
+        ["area", COLUMN_INTERNED],
+        ["community", COLUMN_INTERNED],
+        ["end_line", COLUMN_RAW],
+        ["exported", COLUMN_RAW],
+        ["extras", COLUMN_RAW],
+        ["id", COLUMN_INTERNED],
+        ["kind", COLUMN_INTERNED],
+        ["language", COLUMN_INTERNED],
+        ["line", COLUMN_RAW],
+        ["name", COLUMN_INTERNED],
+        ["path", COLUMN_INTERNED],
+    ];
+    const EDGE_FIELDS: &[[&str; 2]] = &[
+        ["confidence", COLUMN_INTERNED],
+        ["extras", COLUMN_RAW],
+        ["kind", COLUMN_INTERNED],
+        ["reason", COLUMN_INTERNED],
+        ["resolution", COLUMN_INTERNED],
+        ["resolution_source", COLUMN_INTERNED],
+        ["source", COLUMN_INTERNED],
+        ["target", COLUMN_INTERNED],
+    ];
+
+    let nodes_table = if intern_nodes {
+        let mut rows = Vec::with_capacity(doc.nodes.len());
+        for node in &doc.nodes {
+            rows.push(CompactNodeRow(
+                index[node.area.as_str()],
+                index[node.community.as_str()],
+                node.end_line,
+                node.exported,
+                &node.extras,
+                index[node.id.as_str()],
+                index[node.kind],
+                index[node.language.as_str()],
+                node.line,
+                index[node.name.as_str()],
+                index[node.path.as_str()],
+            ));
+        }
+        MaybeCompactTable::Compact(CompactTable {
+            fields: NODE_FIELDS,
+            rows,
+        })
+    } else {
+        MaybeCompactTable::Verbatim(&doc.nodes)
+    };
+
+    let edges_table = if intern_edges {
+        let mut rows = Vec::with_capacity(doc.edges.len());
+        for edge in &doc.edges {
+            rows.push(CompactEdgeRow(
+                index[edge.confidence],
+                EmptyObject {},
+                index[edge.kind],
+                index[edge.reason],
+                index[edge.resolution],
+                index[edge.resolution_source],
+                index[edge.source],
+                index[edge.target],
+            ));
+        }
+        MaybeCompactTable::Compact(CompactTable {
+            fields: EDGE_FIELDS,
+            rows,
+        })
+    } else {
+        MaybeCompactTable::Verbatim(&doc.edges)
+    };
+
+    let mut interned_tables: Vec<&'static str> = Vec::new();
+    let mut verbatim_tables: Vec<&'static str> = Vec::new();
+    if intern_edges {
+        interned_tables.push("edges");
+    } else {
+        verbatim_tables.push("edges");
+    }
+    if intern_nodes {
+        interned_tables.push("nodes");
+    } else {
+        verbatim_tables.push("nodes");
+    }
+
+    #[derive(Serialize)]
+    struct CompactCodeGraphDoc<'a> {
+        content_fingerprint: &'a str,
+        dead_clusters: &'a Value,
+        dead_clusters_incomplete: &'a Option<String>,
+        dead_clusters_truncated: usize,
+        dead_code: &'a [DeadCodeRow],
+        edges: MaybeCompactTable<CompactEdgeRow, &'a Vec<GraphEdgeRow<'a>>>,
+        encoding: &'static str,
+        entry_roots: &'a [String],
+        generated_head: &'a str,
+        indexed_hash: &'a str,
+        interned_tables: Vec<&'static str>,
+        meta: &'a CodeGraphMeta,
+        nodes: MaybeCompactTable<CompactNodeRow<'a>, &'a Vec<GraphNodeRow>>,
+        schema_version: u32,
+        strings: Vec<&'a str>,
+        unreachable_files: &'a [String],
+        unwired_candidates: &'a [String],
+        verbatim_tables: Vec<&'static str>,
+    }
+
+    let compact_doc = CompactCodeGraphDoc {
+        content_fingerprint: &doc.content_fingerprint,
+        dead_clusters: &doc.dead_clusters,
+        dead_clusters_incomplete: &doc.dead_clusters_incomplete,
+        dead_clusters_truncated: doc.dead_clusters_truncated,
+        dead_code: &doc.dead_code,
+        edges: edges_table,
+        encoding: CODE_GRAPH_COMPACT_ENCODING,
+        entry_roots: &doc.entry_roots,
+        generated_head: &doc.generated_head,
+        indexed_hash: &doc.indexed_hash,
+        interned_tables,
+        meta: &doc.meta,
+        nodes: nodes_table,
+        schema_version: doc.schema_version,
+        strings,
+        unreachable_files: &doc.unreachable_files,
+        unwired_candidates: &doc.unwired_candidates,
+        verbatim_tables,
+    };
+    Ok(serde_json::to_string(&compact_doc)?)
+}
+
+pub fn build_code_graph_value(
+    extractions: &[Extraction],
+    analysis: &AnalysisSummary,
+    edges: &[ResolvedEdge],
+    freshness: &FreshnessInfo,
+    repo_root: Option<&str>,
+) -> anyhow::Result<Value> {
+    let files = code_graph_inputs_from_extractions(extractions);
+    let symbol_sizes = devmap_analyze::symbol_sizes_from_extractions(extractions);
+    let doc = build_code_graph_doc(
+        &files,
+        analysis,
+        edges,
+        freshness,
+        repo_root,
+        None,
+        &symbol_sizes,
+    )?;
+    Ok(serde_json::to_value(&doc)?)
 }
 
 /// Verbose encoding: the artifact eleven Python consumers under
@@ -1386,19 +1869,17 @@ pub fn generate_code_graph_json(
     freshness: &FreshnessInfo,
     repo_root: Option<&str>,
 ) -> anyhow::Result<String> {
-    let payload = build_code_graph_value(extractions, analysis, edges, freshness, repo_root)?;
-    // Compact, not pretty — unlike `repo_map.json`, which stays indented.
-    //
-    // The two artifacts have different readers. `repo_map.json` is small
-    // (0.3 MB here) and `CLAUDE.md` tells agents to open it, so its indentation
-    // buys something. This graph is 20.9 MB on DevCouncil and 105 MB on a
-    // 4,300-file repository; nobody reads that by hand, and every one of its
-    // consumers reaches it through `json.load`, which cannot tell the two apart.
-    Ok(bound_code_graph_json(
-        serde_json::to_string(&payload)?,
+    let (verbose, _) = generate_code_graph_encodings_with_limit(
+        extractions,
+        analysis,
+        edges,
         freshness,
+        repo_root,
+        false,
+        None,
         CODE_GRAPH_EXPORT_MAX_BYTES,
-    ))
+    )?;
+    Ok(verbose)
 }
 
 /// Both encodings from one traversal.
@@ -1442,25 +1923,128 @@ pub fn generate_code_graph_encodings_with_inventory_cap(
     want_compact: bool,
     inventory_capped_from: Option<usize>,
 ) -> anyhow::Result<(String, Option<String>)> {
-    let mut payload = build_code_graph_value(extractions, analysis, edges, freshness, repo_root)?;
-    if let Some(capped_from) = inventory_capped_from {
-        if let Some(rust_meta) = payload
-            .pointer_mut("/meta/devmap_rust")
-            .and_then(Value::as_object_mut)
-        {
-            rust_meta.insert("inventory_capped_from".to_string(), json!(capped_from));
-        }
-    }
-    let verbose = bound_code_graph_json(
-        serde_json::to_string(&payload)?,
+    generate_code_graph_encodings_with_limit(
+        extractions,
+        analysis,
+        edges,
         freshness,
+        repo_root,
+        want_compact,
+        inventory_capped_from,
         CODE_GRAPH_EXPORT_MAX_BYTES,
-    );
-    // A stub verbose artifact means the full model was too large to ship; the
-    // compact form would only hide the same refusal behind a smaller file that
-    // still cannot reconstruct the graph a host needs.
-    let compact = if want_compact && !code_graph_json_is_export_stub(&verbose) {
-        Some(serde_json::to_string(&encode_compact(&payload)?)?)
+    )
+}
+
+/// Streaming byte-budgeted code-graph encoder with a caller-specified byte
+/// ceiling (defaults to [`CODE_GRAPH_EXPORT_MAX_BYTES`] in production entry
+/// points).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_code_graph_encodings_with_limit(
+    extractions: &[Extraction],
+    analysis: &AnalysisSummary,
+    edges: &[ResolvedEdge],
+    freshness: &FreshnessInfo,
+    repo_root: Option<&str>,
+    want_compact: bool,
+    inventory_capped_from: Option<usize>,
+    limit: u64,
+) -> anyhow::Result<(String, Option<String>)> {
+    if freshness.generation_id == 0 {
+        anyhow::bail!("code graph unavailable: no committed generation (build a generation first)");
+    }
+    let files = code_graph_inputs_from_extractions(extractions);
+    let lower_bound = early_lower_bound_bytes(&files, edges);
+    if lower_bound > limit {
+        return Ok((
+            oversized_code_graph_stub(lower_bound, limit, freshness),
+            None,
+        ));
+    }
+    let symbol_sizes = devmap_analyze::symbol_sizes_from_extractions(extractions);
+    let doc = build_code_graph_doc(
+        &files,
+        analysis,
+        edges,
+        freshness,
+        repo_root,
+        inventory_capped_from,
+        &symbol_sizes,
+    )?;
+    let (verbose, was_stubbed) = serialize_code_graph_budgeted(&doc, freshness, limit)?;
+    let compact = if want_compact && !was_stubbed {
+        Some(serialize_compact_code_graph(&doc)?)
+    } else {
+        None
+    };
+    Ok((verbose, compact))
+}
+
+/// Direct-store code-graph encoder reading [`crate::artifacts::StoreArtifactInputs`]
+/// without decompressing `file_payloads.extraction_json`.
+pub fn generate_code_graph_encodings_from_store_inputs(
+    inputs: &crate::artifacts::StoreArtifactInputs,
+    freshness: &FreshnessInfo,
+    repo_root: Option<&str>,
+    want_compact: bool,
+    inventory_capped_from: Option<usize>,
+) -> anyhow::Result<(String, Option<String>)> {
+    generate_code_graph_encodings_from_store_inputs_with_limit(
+        inputs,
+        freshness,
+        repo_root,
+        want_compact,
+        inventory_capped_from,
+        CODE_GRAPH_EXPORT_MAX_BYTES,
+    )
+}
+
+/// Like [`generate_code_graph_encodings_from_store_inputs`] with an explicit
+/// byte budget ceiling.
+pub fn generate_code_graph_encodings_from_store_inputs_with_limit(
+    inputs: &crate::artifacts::StoreArtifactInputs,
+    freshness: &FreshnessInfo,
+    repo_root: Option<&str>,
+    want_compact: bool,
+    inventory_capped_from: Option<usize>,
+    limit: u64,
+) -> anyhow::Result<(String, Option<String>)> {
+    if freshness.generation_id == 0 {
+        anyhow::bail!("code graph unavailable: no committed generation (build a generation first)");
+    }
+    let files = code_graph_inputs_from_store(inputs);
+    let lower_bound = early_lower_bound_bytes(&files, &inputs.edges);
+    if lower_bound > limit {
+        return Ok((
+            oversized_code_graph_stub(lower_bound, limit, freshness),
+            None,
+        ));
+    }
+    let symbol_sizes: Vec<devmap_analyze::SymbolSizeRecord> = inputs
+        .nodes
+        .iter()
+        .map(|node| devmap_analyze::SymbolSizeRecord {
+            file_path: node.path.clone(),
+            symbol_name: node.name.clone(),
+            qualified_name: node.id.clone(),
+            kind: SymbolKind::from_persisted(&node.kind).unwrap_or(SymbolKind::Variable),
+            span_start: node.span_start,
+            span_end: node.span_end,
+            is_exported: node.is_exported,
+            body_nodes: node.body_nodes,
+        })
+        .collect();
+    let doc = build_code_graph_doc(
+        &files,
+        &inputs.analysis,
+        &inputs.edges,
+        freshness,
+        repo_root,
+        inventory_capped_from,
+        &symbol_sizes,
+    )?;
+    let (verbose, was_stubbed) = serialize_code_graph_budgeted(&doc, freshness, limit)?;
+    let compact = if want_compact && !was_stubbed {
+        Some(serialize_compact_code_graph(&doc)?)
     } else {
         None
     };
@@ -1472,6 +2056,8 @@ pub fn generate_code_graph_encodings_with_inventory_cap(
 /// The stub keeps the schema's required top-level keys so a naive `json.load`
 /// still parses, and sets `meta.graph_export_incomplete_reason` so
 /// [`crate::host`] refuses it as incomplete — agents must use the store.
+#[cfg(test)]
+#[allow(dead_code)]
 fn bound_code_graph_json(json: String, freshness: &FreshnessInfo, limit: u64) -> String {
     let bytes = json.len() as u64;
     if bytes <= limit {

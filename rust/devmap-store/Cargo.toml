@@ -230,3 +230,9 @@ required-features = ["parse"]
 [[test]]
 name = "package_manifests_roundtrip"
 required-features = ["parse"]
+
+# Schema v40 wiring index backfill and zero-decompression tests build generations from
+# extracted source and write them with `save_generation_with_opts`.
+[[test]]
+name = "v40_wiring_index"
+required-features = ["parse"]

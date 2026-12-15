@@ -13,6 +13,11 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
+/// v40's `payload_wiring` table and `file_payloads.wiring_flags` column.
+#[allow(dead_code)]
+pub const REDUCE_V40_TO_V39: &str = "DROP TABLE IF EXISTS payload_wiring;
+ALTER TABLE file_payloads DROP COLUMN wiring_flags;";
+
 /// v39's three generation-scoped package boundary tables.
 #[allow(dead_code)]
 pub const REDUCE_V39_TO_V38: &str = "DROP TABLE IF EXISTS generation_package_deps;

@@ -1180,10 +1180,128 @@ fn relative_guide_path(tree: &Path, absolute: &Path) -> String {
     text.strip_prefix("./").unwrap_or(&text).to_string()
 }
 
+/// Lightweight per-file metadata read directly from `paths`, `file_payloads`,
+/// and `payload_wiring` without decompressing `file_payloads.extraction_json`.
+#[derive(Debug, Clone)]
+pub struct StoreFileRecord {
+    pub path: String,
+    pub language: String,
+    pub content_hash: u64,
+    pub parse_outcome: devmap_extract::model::ParseOutcome,
+    pub engine: devmap_extract::model::ExtractionEngine,
+    pub wiring_flags: i64,
+    pub wiring: Vec<devmap_extract::model::WiringAnnotation>,
+}
+
+/// All store inputs needed to render agent guides, `repo_map.json`, and
+/// `code_graph.json` from one read pass without touching `extraction_json`.
+#[derive(Debug, Clone)]
+pub struct StoreArtifactInputs {
+    pub files: Vec<StoreFileRecord>,
+    pub nodes: Vec<devmap_store::StoredGraphNode>,
+    pub routes: Vec<devmap_store::StoredGraphRoute>,
+    pub analysis: devmap_analyze::model::AnalysisSummary,
+    pub edges: Vec<devmap_resolve::model::ResolvedEdge>,
+    pub package_manifests: devmap_extract::PackageManifestSet,
+}
+
+impl StoreArtifactInputs {
+    /// Load all artifact inputs for the latest generation without decoding
+    /// `file_payloads.extraction_json`.
+    pub fn load(store: &devmap_store::Store) -> anyhow::Result<Self> {
+        let mut never_cancel = || false;
+        Self::load_until(
+            store,
+            "manifest unavailable: build a persisted generation first",
+            &mut never_cancel,
+        )?
+        .ok_or_else(|| anyhow::anyhow!("artifact load cancelled"))
+    }
+
+    /// Load all artifact inputs for the latest generation, checking `stop`
+    /// between SQLite scans so callers can cancel cleanly.
+    pub fn load_until(
+        store: &devmap_store::Store,
+        missing_analysis_msg: &str,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> anyhow::Result<Option<Self>> {
+        if stop() {
+            return Ok(None);
+        }
+        let analysis = store
+            .latest_analysis()?
+            .ok_or_else(|| anyhow::anyhow!("{missing_analysis_msg}"))?;
+        if stop() {
+            return Ok(None);
+        }
+        let mut files = Vec::new();
+        let completed = store.for_each_latest_file_metadata_until(
+            stop,
+            |path, language, content_hash, parse_outcome, engine, wiring_flags, wiring| {
+                files.push(StoreFileRecord {
+                    path: path.to_string(),
+                    language: language.to_string(),
+                    content_hash,
+                    parse_outcome: parse_outcome.clone(),
+                    engine: engine.clone(),
+                    wiring_flags,
+                    wiring: wiring.to_vec(),
+                });
+            },
+        )?;
+        if !completed {
+            return Ok(None);
+        }
+        let Some(nodes) = store.latest_graph_nodes_until(stop)? else {
+            return Ok(None);
+        };
+        let Some(routes) = store.latest_routes_until(stop)? else {
+            return Ok(None);
+        };
+        if stop() {
+            return Ok(None);
+        }
+        let edges = store
+            .latest_edges(0.0)?
+            .into_iter()
+            .map(crate::resolved_edge_from_stored)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        if stop() {
+            return Ok(None);
+        }
+        let package_manifests = store.latest_package_manifests()?;
+        Ok(Some(Self {
+            files,
+            nodes,
+            routes,
+            analysis,
+            edges,
+            package_manifests,
+        }))
+    }
+}
+
+fn load_store_artifact_inputs_for_request(
+    store: &devmap_store::Store,
+    request: &ConsumerArtifactRequest<'_>,
+    missing_analysis_msg: &str,
+) -> anyhow::Result<StoreArtifactInputs> {
+    let mut stop = || {
+        request
+            .cancel
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    match StoreArtifactInputs::load_until(store, missing_analysis_msg, &mut stop)? {
+        Some(inputs) => Ok(inputs),
+        None => Err(ArtifactWriteCancelled.into()),
+    }
+}
+
 fn write_guides_for_mode(
     store: &devmap_store::Store,
     request: &ConsumerArtifactRequest<'_>,
     tree: &Path,
+    cached_inputs: &mut Option<StoreArtifactInputs>,
 ) -> anyhow::Result<Vec<crate::guides::GuideOutcome>> {
     let map_rel = relative_guide_path(tree, &devmap_extract::paths::repo_map_path(tree));
     let graph_rel = relative_guide_path(tree, &devmap_extract::paths::code_graph_path(tree));
@@ -1200,16 +1318,16 @@ fn write_guides_for_mode(
     }
 
     check_artifact_cancel(request)?;
-    let extractions = store.latest_extractions()?;
-    let analysis = store
-        .latest_analysis()?
-        .ok_or_else(|| anyhow::anyhow!("guides unavailable: build a persisted generation first"))?;
-    let edges = store
-        .latest_edges(0.0)?
-        .into_iter()
-        .map(crate::resolved_edge_from_stored)
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let package_manifests = store.latest_package_manifests()?;
+    if cached_inputs.is_none() {
+        *cached_inputs = Some(load_store_artifact_inputs_for_request(
+            store,
+            request,
+            "guides unavailable: build a persisted generation first",
+        )?);
+    }
+    let store_inputs = cached_inputs
+        .as_ref()
+        .expect("cached_inputs populated above");
     check_artifact_cancel(request)?;
 
     let placeholder = crate::FreshnessInfo {
@@ -1218,14 +1336,11 @@ fn write_guides_for_mode(
         pending_count: 0,
         stamped: crate::StampedFreshness::default(),
     };
-    let (_manifest, json_str) = crate::generate_manifest_with_edges_and_packages(
-        &extractions,
-        &analysis,
+    let (_manifest, json_str) = crate::manifest::generate_manifest_from_store_inputs(
+        store_inputs,
         placeholder,
-        &edges,
         Some(tree),
         None,
-        Some(&package_manifests),
     );
     let map: serde_json::Value = serde_json::from_str(&json_str)?;
     check_artifact_cancel(request)?;
@@ -1295,7 +1410,8 @@ pub fn write_consumer_artifacts(
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| request.path.to_path_buf());
 
-    let guides = write_guides_for_mode(store, &request, &tree)?;
+    let mut cached_inputs: Option<StoreArtifactInputs> = None;
+    let guides = write_guides_for_mode(store, &request, &tree, &mut cached_inputs)?;
     check_artifact_cancel(&request)?;
 
     let (stamped, freshness_source, freshness_unavailable_reason, inventory_capped_from) =
@@ -1407,20 +1523,14 @@ pub fn write_consumer_artifacts(
     }
 
     check_artifact_cancel(&request)?;
-    let (extractions, analysis, edges, package_manifests) =
-        run_hook_phase(hooks, "artifacts:load", || {
-            let extractions = store.latest_extractions()?;
-            let analysis = store.latest_analysis()?.ok_or_else(|| {
-                anyhow::anyhow!("manifest unavailable: build a persisted generation first")
-            })?;
-            let edges = store
-                .latest_edges(0.0)?
-                .into_iter()
-                .map(crate::resolved_edge_from_stored)
-                .collect::<anyhow::Result<Vec<_>>>()?;
-            let package_manifests = store.latest_package_manifests()?;
-            Ok((extractions, analysis, edges, package_manifests))
-        })?;
+    let store_inputs = run_hook_phase(hooks, "artifacts:load", || match cached_inputs.take() {
+        Some(already_loaded) => Ok(already_loaded),
+        None => load_store_artifact_inputs_for_request(
+            store,
+            &request,
+            "manifest unavailable: build a persisted generation first",
+        ),
+    })?;
     check_artifact_cancel(&request)?;
 
     let freshness = crate::FreshnessInfo {
@@ -1431,21 +1541,16 @@ pub fn write_consumer_artifacts(
     };
     let (json_str, graph_json, compact_graph_json) =
         run_hook_phase(hooks, "artifacts:render", || {
-            let (_manifest, json_str) = crate::manifest::generate_manifest_with_edges_and_packages(
-                &extractions,
-                &analysis,
+            let (_manifest, json_str) = crate::manifest::generate_manifest_from_store_inputs(
+                &store_inputs,
                 freshness.clone(),
-                &edges,
                 Some(tree.as_path()),
                 inventory_capped_from,
-                Some(&package_manifests),
             );
             let (graph_json, compact_graph_json) = if request.include_code_graph {
                 let (graph, compact) =
-                    crate::code_graph::generate_code_graph_encodings_with_inventory_cap(
-                        &extractions,
-                        &analysis,
-                        &edges,
+                    crate::code_graph::generate_code_graph_encodings_from_store_inputs(
+                        &store_inputs,
                         &freshness,
                         repo_root.as_deref(),
                         compact_dest.is_some(),
