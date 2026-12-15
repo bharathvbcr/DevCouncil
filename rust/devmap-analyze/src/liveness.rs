@@ -723,7 +723,7 @@ impl ExtractionCoverage {
             // its ceilings never exceed `HIGHEST_DEGRADED_CONFIDENCE`.
             if self.cap_for(language, 1.0) <= HIGHEST_DEGRADED_CONFIDENCE {
                 capped.push(language);
-            } else if present.contains(language) && confident_tier_eligible(language) {
+            } else if present.contains(language) && confident_tier_eligible_any(language) {
                 eligible.push(language);
             }
         }
@@ -1335,31 +1335,156 @@ pub const COVERAGE_LOSS_REASON: &str =
 /// constants read from other files, calls through a Protocol), causes the
 /// L-Python and interface-dispatch cards own. Each comes back when the record
 /// says so.
-pub const CONFIDENT_TIER_ELIGIBLE: &[&str] = &["go", "rust", "tsx", "typescript"];
+/// Risk tier of an unexported, unspared dead-code candidate.
+///
+/// Eligibility for the confident (`0.90`) tier is granted per
+/// `(language, ConfidentScope)` rather than per language alone: a language may
+/// prove low-risk file-private functions before solving class-member dispatch,
+/// protocol witnesses, or cross-file module constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConfidentScope {
+    /// A file-local private function or helper (no dynamic/polymorphic
+    /// dispatch and no cross-file constant/type resolution required).
+    FilePrivateFunction,
+    /// A private member (method or field/property) on an enclosing type.
+    PrivateMember,
+    /// Any remaining unexported candidate (classes, structs, enums, module-level
+    /// variables/constants, etc.), and also the wildcard scope that covers all
+    /// unexported candidates for fully-proven languages.
+    AllUnexported,
+}
 
-/// Whether `language` may publish dead rows in the confident tier.
-pub fn confident_tier_eligible(language: &str) -> bool {
-    CONFIDENT_TIER_ELIGIBLE.contains(&language)
+impl ConfidentScope {
+    /// Every defined scope, in ascending risk order.
+    pub const ALL: &'static [ConfidentScope] = &[
+        ConfidentScope::FilePrivateFunction,
+        ConfidentScope::PrivateMember,
+        ConfidentScope::AllUnexported,
+    ];
+
+    /// Canonical snake_case identifier used in `record.json` and diagnostics.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ConfidentScope::FilePrivateFunction => "file_private_function",
+            ConfidentScope::PrivateMember => "private_member",
+            ConfidentScope::AllUnexported => "all_unexported",
+        }
+    }
+
+    /// Parse a canonical scope name from `record.json`.
+    pub fn from_str_name(name: &str) -> Option<ConfidentScope> {
+        match name {
+            "file_private_function" => Some(ConfidentScope::FilePrivateFunction),
+            "private_member" => Some(ConfidentScope::PrivateMember),
+            "all_unexported" => Some(ConfidentScope::AllUnexported),
+            _ => None,
+        }
+    }
+
+    /// Whether an eligibility grant for `self` covers a candidate classified
+    /// into `candidate`. `AllUnexported` covers every scope; narrower scopes
+    /// cover only themselves.
+    pub const fn covers(self, candidate: ConfidentScope) -> bool {
+        matches!(self, ConfidentScope::AllUnexported) || self as u8 == candidate as u8
+    }
+}
+
+impl std::fmt::Display for ConfidentScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Partition an unexported, unspared candidate into its confident-tier risk scope.
+///
+/// * `FilePrivateFunction`: file-local helper functions (`SymbolKind::Function`),
+///   plus `private` methods (`SymbolKind::Method`) in languages where `private`
+///   visibility is lexically file-scoped and non-virtual (`java`, `swift`).
+/// * `PrivateMember`: methods and fields/properties on an enclosing type
+///   (`SymbolKind::Method`, `SymbolKind::Field`).
+/// * `AllUnexported`: remaining unexported candidates (module-level variables/
+///   constants, classes, structs, enums, interfaces, traits, modules, etc.).
+pub fn classify_confident_scope(language: &str, kind: SymbolKind) -> ConfidentScope {
+    match kind {
+        SymbolKind::Function => ConfidentScope::FilePrivateFunction,
+        SymbolKind::Method if matches!(language, "java" | "swift") => {
+            ConfidentScope::FilePrivateFunction
+        }
+        SymbolKind::Method | SymbolKind::Field => ConfidentScope::PrivateMember,
+        _ => ConfidentScope::AllUnexported,
+    }
+}
+
+/// Per-language confident-tier eligibility matrix: maps each language ID to the
+/// [`ConfidentScope`] tiers proven against its labelled fixture and the corpus
+/// record (`testdata/accuracy/record.json`).
+///
+/// [`ConfidentScope::AllUnexported`] grants eligibility for every unexported
+/// unspared candidate in that language. A narrower entry (such as
+/// [`ConfidentScope::FilePrivateFunction`]) unlocks `0.90` reporting only for
+/// candidates in that scope while keeping other scopes capped at `0.40` with a
+/// scope-specific [`CONFIDENT_TIER_UNPROVEN`] reason.
+pub const CONFIDENT_TIER_ELIGIBLE: &[(&str, &[ConfidentScope])] = &[
+    ("go", &[ConfidentScope::AllUnexported]),
+    ("java", &[ConfidentScope::FilePrivateFunction]),
+    ("javascript", &[ConfidentScope::FilePrivateFunction]),
+    ("python", &[ConfidentScope::FilePrivateFunction]),
+    ("rust", &[ConfidentScope::AllUnexported]),
+    ("swift", &[ConfidentScope::FilePrivateFunction]),
+    ("tsx", &[ConfidentScope::AllUnexported]),
+    ("typescript", &[ConfidentScope::AllUnexported]),
+];
+
+/// Proven confident-tier scopes for `language`, or an empty slice if unproven.
+pub fn confident_tier_scopes(language: &str) -> &'static [ConfidentScope] {
+    CONFIDENT_TIER_ELIGIBLE
+        .iter()
+        .find(|(lang, _)| *lang == language)
+        .map(|(_, scopes)| *scopes)
+        .unwrap_or(&[])
+}
+
+/// Whether `language` has at least one proven confident-tier scope.
+pub fn confident_tier_eligible_any(language: &str) -> bool {
+    !confident_tier_scopes(language).is_empty()
+}
+
+/// Whether `(language, scope)` may publish dead rows in the confident tier.
+pub fn confident_tier_eligible(language: &str, scope: ConfidentScope) -> bool {
+    confident_tier_scopes(language)
+        .iter()
+        .any(|granted| granted.covers(scope))
 }
 
 /// The machine token every row capped by [`CONFIDENT_TIER_ELIGIBLE`] starts with.
 pub const CONFIDENT_TIER_UNPROVEN: &str = "confident_tier_unproven";
 
-/// Where a confident row of an unlisted language lands: the unconfirmed tier,
-/// beside `only_ambiguous_callers`, so it stays visible and is never acted on.
+/// Where a confident row of an unlisted language or scope lands: the unconfirmed
+/// tier, beside `only_ambiguous_callers`, so it stays visible and is never acted on.
 pub const UNPROVEN_TIER_CONFIDENCE: f32 = 0.4;
 
-/// Reason carried by a confident row whose language has not earned the tier.
+/// Reason carried by a confident row whose `(language, scope)` has not earned
+/// the tier.
 ///
 /// Same shape as [`CALL_BLIND_REASON`] and the coverage cap: the evidence for
 /// death is the same "no inbound edge" it always was, and the reason says why
-/// that evidence is not yet trusted for this language.
-pub fn confident_tier_unproven_reason(language: &str) -> String {
-    format!(
-        "{CONFIDENT_TIER_UNPROVEN}: no inbound edge names this symbol, but the {language} \
-         confident tier has not been proven against its labelled fixture and the corpus \
-         record — capped below the act-on tier until CONFIDENT_TIER_ELIGIBLE lists {language}"
-    )
+/// that evidence is not yet trusted for this language or symbol scope.
+pub fn confident_tier_unproven_reason(language: &str, scope: ConfidentScope) -> String {
+    if confident_tier_eligible_any(language) {
+        format!(
+            "{CONFIDENT_TIER_UNPROVEN}: no inbound edge names this symbol, and {language} has \
+             proven confident-tier scopes, but scope `{scope}` has not been proven against its \
+             labelled fixture and the corpus record — capped below the act-on tier until \
+             CONFIDENT_TIER_ELIGIBLE lists ({language}, {scope})"
+        )
+    } else {
+        format!(
+            "{CONFIDENT_TIER_UNPROVEN}: no inbound edge names this symbol, but the {language} \
+             confident tier has not been proven against its labelled fixture and the corpus \
+             record — capped below the act-on tier until CONFIDENT_TIER_ELIGIBLE lists \
+             ({language}, {scope})"
+        )
+    }
 }
 
 /// Whether a dead row's evidence earned the confident tier: it was published
@@ -4254,14 +4379,17 @@ pub fn analyze_liveness_with_coverage(
                 });
             } else if !is_exported && unspared {
                 let confidence = cap(0.9);
-                if confidence > HIGHEST_DEGRADED_CONFIDENCE && !confident_tier_eligible(language) {
+                let scope = classify_confident_scope(language, sym.kind);
+                if confidence > HIGHEST_DEGRADED_CONFIDENCE
+                    && !confident_tier_eligible(language, scope)
+                {
                     reports.push(DeadSymbolReport {
                         symbol_name: identity,
                         file_path: ext.file_path.clone(),
                         confidence: UNPROVEN_TIER_CONFIDENCE,
                         is_exempt: false,
                         exemption_reason: Some(with_file_note(
-                            confident_tier_unproven_reason(language),
+                            confident_tier_unproven_reason(language, scope),
                             &own_file_note,
                         )),
                         evidence: Some(DeadEvidence::none()),
@@ -5195,5 +5323,154 @@ mod tests {
             "csbad/Util.cs",
             "public class Util { public static int helper() => 1; }\n",
         ));
+    }
+
+    #[test]
+    fn classify_confident_scope_partitions_symbol_kinds_by_language() {
+        assert_eq!(
+            classify_confident_scope("python", SymbolKind::Function),
+            ConfidentScope::FilePrivateFunction
+        );
+        assert_eq!(
+            classify_confident_scope("python", SymbolKind::Method),
+            ConfidentScope::PrivateMember
+        );
+        assert_eq!(
+            classify_confident_scope("python", SymbolKind::Variable),
+            ConfidentScope::AllUnexported
+        );
+        assert_eq!(
+            classify_confident_scope("python", SymbolKind::Class),
+            ConfidentScope::AllUnexported
+        );
+        assert_eq!(
+            classify_confident_scope("javascript", SymbolKind::Function),
+            ConfidentScope::FilePrivateFunction
+        );
+        assert_eq!(
+            classify_confident_scope("javascript", SymbolKind::Method),
+            ConfidentScope::PrivateMember
+        );
+        assert_eq!(
+            classify_confident_scope("java", SymbolKind::Method),
+            ConfidentScope::FilePrivateFunction
+        );
+        assert_eq!(
+            classify_confident_scope("java", SymbolKind::Field),
+            ConfidentScope::PrivateMember
+        );
+        assert_eq!(
+            classify_confident_scope("swift", SymbolKind::Function),
+            ConfidentScope::FilePrivateFunction
+        );
+        assert_eq!(
+            classify_confident_scope("swift", SymbolKind::Method),
+            ConfidentScope::FilePrivateFunction
+        );
+        assert_eq!(
+            classify_confident_scope("swift", SymbolKind::Field),
+            ConfidentScope::PrivateMember
+        );
+    }
+
+    #[test]
+    fn confident_tier_matrix_gates_full_partial_and_ineligible_languages() {
+        for full in ["go", "rust", "tsx", "typescript"] {
+            for &scope in ConfidentScope::ALL {
+                assert!(
+                    confident_tier_eligible(full, scope),
+                    "{full} must be eligible for {scope}"
+                );
+            }
+        }
+        for partial in ["python", "javascript", "java", "swift"] {
+            assert!(confident_tier_eligible(
+                partial,
+                ConfidentScope::FilePrivateFunction
+            ));
+            assert!(!confident_tier_eligible(
+                partial,
+                ConfidentScope::PrivateMember
+            ));
+            assert!(!confident_tier_eligible(
+                partial,
+                ConfidentScope::AllUnexported
+            ));
+            let scope_reason =
+                confident_tier_unproven_reason(partial, ConfidentScope::PrivateMember);
+            assert!(scope_reason.starts_with(CONFIDENT_TIER_UNPROVEN));
+            assert!(
+                scope_reason.contains("scope `private_member`"),
+                "partial language must emit scope-specific reason: {scope_reason}"
+            );
+        }
+        // Call-blind languages (no Capability::Calls) must never be eligible for any scope.
+        for call_blind in ["vbnet", "cfml", "cobol"] {
+            assert!(!confident_tier_eligible_any(call_blind));
+            for &scope in ConfidentScope::ALL {
+                assert!(
+                    !confident_tier_eligible(call_blind, scope),
+                    "call-blind {call_blind} must be ineligible for {scope}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_language_publishes_file_private_function_at_0_9_and_caps_other_scopes_at_0_4() {
+        let src = "\
+def helper():
+    return 1
+
+class Worker:
+    def compute(self):
+        return 2
+
+UNUSED_CONST = 42
+";
+        let ext = devmap_extract::extract_file("pkg/mod.py", src);
+        let extractions = vec![ext];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).expect("resolve");
+        let reports = analyze_liveness(&extractions, &resolution);
+
+        let helper = reports
+            .iter()
+            .find(|r| r.symbol_name == "helper")
+            .expect("helper reported");
+        assert!(
+            helper.confidence > HIGHEST_DEGRADED_CONFIDENCE,
+            "python file-private function must publish at 0.90: {helper:?}"
+        );
+        assert_eq!(helper.exemption_reason, None);
+
+        let method = reports
+            .iter()
+            .find(|r| r.symbol_name == "Worker.compute")
+            .expect("method reported");
+        assert_eq!(method.confidence, UNPROVEN_TIER_CONFIDENCE);
+        assert!(
+            method
+                .exemption_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(CONFIDENT_TIER_UNPROVEN)
+                    && r.contains("scope `private_member`")),
+            "python method must be capped with scope-specific reason: {method:?}"
+        );
+
+        let constant = reports
+            .iter()
+            .find(|r| r.symbol_name == "UNUSED_CONST")
+            .expect("constant reported");
+        assert_eq!(constant.confidence, UNPROVEN_TIER_CONFIDENCE);
+        assert!(
+            constant
+                .exemption_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(CONFIDENT_TIER_UNPROVEN)
+                    && r.contains("scope `all_unexported`")),
+            "python module constant must be capped with scope-specific reason: {constant:?}"
+        );
     }
 }

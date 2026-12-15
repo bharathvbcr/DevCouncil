@@ -53,11 +53,12 @@ pub use graph_intel::{
     GraphIntelCaps, Hotspot, ImportCycle, GOD_NODE_CAP, HOTSPOT_CAP, IMPORT_CYCLE_CAP,
 };
 pub use liveness::{
-    analyze_liveness, analyze_liveness_with_coverage, confident_tier_eligible,
+    analyze_liveness, analyze_liveness_with_coverage, classify_confident_scope,
+    confident_tier_eligible, confident_tier_eligible_any, confident_tier_scopes,
     confident_tier_unproven_reason, earned_confident_tier, exempt_symbol_names, exemption_token,
     extraction_coverage, extraction_gaps, language_can_reference, partial_parse_severity,
-    DiscoveryCoverage, ExtractionCoverage, ExtractionGap, ExtractionGapEntry, LivenessOutcome,
-    CALL_BLIND_REASON, CONFIDENT_TIER_ELIGIBLE, CONFIDENT_TIER_UNPROVEN,
+    ConfidentScope, DiscoveryCoverage, ExtractionCoverage, ExtractionGap, ExtractionGapEntry,
+    LivenessOutcome, CALL_BLIND_REASON, CONFIDENT_TIER_ELIGIBLE, CONFIDENT_TIER_UNPROVEN,
     COVERAGE_LOSS_CONFIDENCE_CAP, COVERAGE_LOSS_REASON, EXPORTED_NOT_EXAMINED_REASON,
     EXPORTED_UNREFERENCED, EXTERNAL_SUPERTYPE, FILE_EXEMPT_REASON, GO_BUILD_VARIANT_REASON,
     GO_STD_INTERFACE_REASON, GO_TYPE_MENTION_REASON, GO_VALUE_MENTION_REASON,

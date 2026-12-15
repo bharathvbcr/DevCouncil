@@ -157,3 +157,7 @@ transitively_dead	micro/zqpkg/trainer.py::train_log	only caller run.run_single (
 transitively_dead	micro/zqpkg/trainer.py::train_plain	only caller run.run_plain (run.py:5), a dead probe
 transitively_dead	micro/zqpkg/trainer.py::train_slots	only caller run.run_slots (run.py:15), a dead probe
 transitively_dead	relroot_util.py::rz_root_helper	only callers rz_root_run and rz_beyond_run, both dead probes
+transitively_dead	micro/zqpkg/trainer.py::ZqHolderGeneric.loss_logs	only reader run_generic, a dead probe (peeled once Python file-private functions reach 0.90)
+transitively_dead	micro/zqpkg/trainer.py::ZqHolderPlain.loss_log	only reader run_plain, a dead probe (peeled once Python file-private functions reach 0.90)
+transitively_dead	micro/fieldinit/holders.py::FiSame.engine	only reader FiSame.go, a dead probe
+transitively_dead	micro/fieldleak/holders.py::FlHolderA.engine	only reader FlHolderA.go, a dead probe
