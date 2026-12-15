@@ -748,6 +748,15 @@ func (c *ScrubbingGitHubClient) ListOpenPullRequests(ctx context.Context, token,
 	return c.Inner.ListOpenPullRequests(ctx, token, owner, repo, baseBranch, limit)
 }
 
+// QuerySiblingPRs delegates directly to Inner without alteration: it reads
+// sibling pull requests and egresses nothing, so there is no text to scrub.
+func (c *ScrubbingGitHubClient) QuerySiblingPRs(ctx context.Context, token, owner, repo, baseBranch string, maxPRs, maxFiles int) (SiblingDiscoverySnapshot, error) {
+	if c == nil || c.Inner == nil {
+		return SiblingDiscoverySnapshot{}, errors.New("github client is nil")
+	}
+	return c.Inner.QuerySiblingPRs(ctx, token, owner, repo, baseBranch, maxPRs, maxFiles)
+}
+
 // ListPullRequestFiles delegates directly to Inner without alteration.
 func (c *ScrubbingGitHubClient) ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, error) {
 	if c == nil || c.Inner == nil {
