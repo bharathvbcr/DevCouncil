@@ -382,3 +382,62 @@ func TestSubstitutionScannerIsOneDefinition(t *testing.T) {
 		}
 	}
 }
+
+func TestShellQuoteDesyncBypassesAreDenied(t *testing.T) {
+	// shellDequote must handle $'...' in rune space, skipping escaped runes
+	// (including \' and multibyte runes) without panicking on unterminated spans.
+	if got, want := shellDequote(`git commit -m $'\'' --no-'v'erify`), "git commit -m ' --no-verify"; got != want {
+		t.Errorf("shellDequote = %q, want %q", got, want)
+	}
+	if got, want := shellDequote(`echo $'α\'β'`), "echo α'β"; got != want {
+		t.Errorf("shellDequote multibyte $'...' = %q, want %q", got, want)
+	}
+	for _, edge := range []string{`$'unterminated\`, `$'αβγ`, `echo \`} {
+		_ = shellDequote(edge)
+	}
+
+	// GitSafety must catch bypass flags and protected resets even after $'\'' spans.
+	for _, cmd := range []string{
+		`git commit -m $'\'' --no-'g'pg-sign`,
+		`git -c x=$'\'' reset --hard origin/main`,
+		`git -c x=$'\'' push --force origin main`,
+	} {
+		if d := GitSafety(cmd); d.Action != Deny || d.Severity != Hard {
+			t.Errorf("GitSafety(%q) = %v/%s (%s), want Hard Deny", cmd, d.Action, d.Severity, d.Reason)
+		}
+	}
+
+	// CommandGate with HardRules must deny hard-rule commands hidden behind
+	// escaped \), \", or $'\'' in $(...), $((...)), and assignment prefixes,
+	// even when the allowlist permits everything.
+	wideTask := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"*"}}
+	wideGate := CommandGate{GlobalAllowedCommands: []string{"*"}, HardRules: true}
+	for _, cmd := range []string{
+		`echo "$(echo \); git push --force)"`,
+		`echo "$(echo "a\")"; git push --force)"`,
+		`echo "$(echo $'\''; git push --force)"`,
+		`echo "$(( $(echo \); git push --force) + 0 ))"`,
+		`echo "$(( $(echo "a\")"; git push --force) + 0 ))"`,
+		`echo "$(( $(echo $'\''; git push --force) + 0 ))"`,
+		`FOO=$'\'' eval "id"`,
+	} {
+		if d := wideGate.EvaluateCommand(cmd, wideTask); d.Action != Deny || d.Severity != Hard {
+			t.Errorf("EvaluateCommand(%q) = %v/%s (%s), want Hard Deny", cmd, d.Action, d.Severity, d.Reason)
+		}
+	}
+
+	// Narrow allowlist must also deny unallowlisted commands hidden behind escaped
+	// \), \", or $'\'' inside substitutions and arithmetic expansions.
+	narrowTask := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"echo *"}}
+	narrowGate := CommandGate{GlobalAllowedCommands: []string{"echo *"}, HardRules: true}
+	for _, cmd := range []string{
+		`echo "$(echo \); rm -rf ~)"`,
+		`echo "$(echo "a\")"; rm -rf ~)"`,
+		`echo "$(echo $'\''; rm -rf ~)"`,
+		`echo "$(( $(echo \); rm -rf ~) + 0 ))"`,
+	} {
+		if d := narrowGate.EvaluateCommand(cmd, narrowTask); d.Action != Deny {
+			t.Errorf("EvaluateCommand(%q) = %v (%s), want Deny", cmd, d.Action, d.Reason)
+		}
+	}
+}
