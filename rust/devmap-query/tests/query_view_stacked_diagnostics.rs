@@ -382,7 +382,7 @@ fn dirty_stacked_bloat_excludes_unrecognized_kinds_of_deleted_or_modified_base_f
     );
     let clean_bloat = StoreQueryEngine::new(stacked.base_store())
         .with_stacked(Some(&stacked))
-        .bloat(4000, None, None, None)
+        .bloat(4000, None, None, None, false)
         .unwrap();
 
     // Delete delete_me.py and modify edit_me.py in the stacked worktree.
@@ -398,7 +398,7 @@ fn dirty_stacked_bloat_excludes_unrecognized_kinds_of_deleted_or_modified_base_f
     );
     let dirty_bloat = StoreQueryEngine::new(stacked.base_store())
         .with_stacked(Some(&stacked))
-        .bloat(4000, None, None, None)
+        .bloat(4000, None, None, None, false)
         .unwrap();
 
     // Compare against a fresh cold store containing the exact same worktree files.
@@ -415,7 +415,7 @@ fn dirty_stacked_bloat_excludes_unrecognized_kinds_of_deleted_or_modified_base_f
         .save_generation(&cold_exts, &cold_res, &cold_analysis)
         .unwrap();
     let cold_bloat = StoreQueryEngine::new(&cold_store)
-        .bloat(4000, None, None, None)
+        .bloat(4000, None, None, None, false)
         .unwrap();
 
     assert_eq!(
