@@ -202,9 +202,12 @@ func TestGitSafetySeesPastGlobalOptions(t *testing.T) {
 		}
 	}
 
-	// An ordinary push is still an ordinary push.
-	if d := GitSafety("git -C . push origin feature-branch"); d.Blocked() {
-		t.Errorf("a plain push must not be denied, got %s (%s)", d.Action, d.Rule)
+	// An ordinary non-dry-run push is soft-denied as command.remote_push, while a dry-run push is permitted.
+	if d := GitSafety("git -C . push origin feature-branch"); !d.Blocked() || d.Rule != RuleCommandRemotePush || d.Severity != Soft {
+		t.Errorf("a plain push must be soft-denied as %s, got %s (%s/%s)", RuleCommandRemotePush, d.Action, d.Rule, d.Severity)
+	}
+	if d := GitSafety("git -C . push --dry-run origin feature-branch"); d.Blocked() {
+		t.Errorf("a dry-run push must not be denied, got %s (%s)", d.Action, d.Rule)
 	}
 }
 

@@ -32,6 +32,7 @@ fn community(id: u32, members: &[String]) -> CommunityReport {
         name: format!("community-{id}"),
         members: members.to_vec(),
         cohesion_score: 0.5,
+        ..Default::default()
     }
 }
 

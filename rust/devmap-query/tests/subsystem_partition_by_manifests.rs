@@ -117,6 +117,7 @@ fn polyglot_manifests_go_packages_and_rollups_partition_without_cap_and_fold_tes
                 .file_path
                 .clone()],
             cohesion_score: 0.5,
+            ..Default::default()
         })
         .collect();
     let analysis = AnalysisSummary {
