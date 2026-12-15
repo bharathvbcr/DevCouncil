@@ -45,6 +45,15 @@ type prGateEvalOptions struct {
 
 	StrictUnattributed   bool
 	FullSuiteVerifiedSHA string
+
+	// EnforceCoverage and MinCoverageRatio come from trusted CLI flags (never
+	// the PR tree) and turn on strict diff-coverage enforcement.
+	EnforceCoverage  bool
+	MinCoverageRatio float64
+
+	// CheckCollisions compares blast seeds against branch symbol claims in
+	// refs/notes/waylode-claims on local remote-tracking heads.
+	CheckCollisions bool
 }
 
 func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.Report, int) {
@@ -149,33 +158,32 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	}
 
 	rangeRes := verify.RunRange(ctx, verify.RangeInput{
-		Root:         opts.Root,
-		BaseSHA:      mergeBaseSHA,
-		HeadSHA:      headSHA,
-		GateMode:     opts.Mode,
-		State:        state,
-		GitErr:       rangeGitErr,
-		Rigor:        rigorClient,
-		CoveragePath: opts.CoveragePath,
+		Root:             opts.Root,
+		BaseSHA:          mergeBaseSHA,
+		HeadSHA:          headSHA,
+		GateMode:         opts.Mode,
+		State:            state,
+		GitErr:           rangeGitErr,
+		Rigor:            rigorClient,
+		CoveragePath:     opts.CoveragePath,
+		EnforceCoverage:  opts.EnforceCoverage,
+		MinCoverageRatio: opts.MinCoverageRatio,
 	})
 	if dcverifyErr != nil && rangeRes.RigorError {
 		rangeRes.RigorErrorDetail = dcverifyErr.Error()
 	}
 
-	// Run DevMap build (if requested) + blast + breaking-check + diff-check + preview + shape-check on mergeBase..headSHA,
-	// plus advisory multi-query structural diagnostics scoped to changed files.
+	// Run DevMap build (if requested) + blast + breaking-check + diff-check + diagnostics + preview + shape-check on mergeBase..headSHA.
 	var (
-		blast            *devmap.Blast
-		blastErr         error
-		diffCheck        *devmap.DiffCheck
-		diffCheckErr     error
-		previews         []prgate.PreviewCheckResult
-		shapeCheck       *devmap.ShapeCheckReport
-		shapeCheckErr    error
-		breaking         *devmap.BreakingCheckReport
-		breakingErr      error
-		structuralGaps   []verify.Gap
-		structuralReport *verify.StructuralReport
+		blast         *devmap.Blast
+		blastErr      error
+		diffCheck     *devmap.DiffCheck
+		diffCheckErr  error
+		previews      []prgate.PreviewCheckResult
+		shapeCheck    *devmap.ShapeCheckReport
+		shapeCheckErr error
+		breaking      *devmap.BreakingCheckReport
+		breakingErr   error
 	)
 	var (
 		diag    *devmap.Diagnostics
@@ -217,13 +225,6 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 				previews = runPRGatePreviews(gateCtx, git, dm, mergeBaseSHA, rangeRes.ChangedFiles, blast)
 				shapeCheck, shapeCheckErr = dm.ShapeCheck(gateCtx, "")
 			}
-			if blastErr == nil && len(rangeRes.ChangedFiles) > 0 {
-				gaps, srep := verify.EvaluateStructural(ctx, dm, "", rangeRes.ChangedFiles, verify.StructuralOptions{
-					Advisory: true,
-				})
-				structuralGaps = gaps
-				structuralReport = &srep
-			}
 			if blastErr == nil && blast != nil && opts.AccessProvenance {
 				accessTimeout := prgate.DefaultAccessTimeout
 				if opts.Timeout > 0 && opts.Timeout < accessTimeout {
@@ -234,6 +235,12 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 				})
 			}
 		}
+	}
+
+	var collisions *prgate.CollisionCheckResult
+	if opts.CheckCollisions {
+		res := prgate.CheckRemoteClaimCollisions(ctx, git, blast, headSHA, opts.BaseSHA)
+		collisions = &res
 	}
 
 	repoMap, _ := repomap.LoadForRoot(opts.Root)
@@ -256,11 +263,10 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		DiagnosticsErr:       diagErr,
 		Breaking:             breaking,
 		BreakingErr:          breakingErr,
-		StructuralGaps:       structuralGaps,
-		Structural:           structuralReport,
 		AccessProvenance:     accessSummary,
 		StrictUnattributed:   opts.StrictUnattributed,
 		FullSuiteVerifiedSHA: opts.FullSuiteVerifiedSHA,
+		Collisions:           collisions,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
@@ -541,6 +547,8 @@ func runPRGateAction(args []string) int {
 		// Same default as `pr-gate --access-provenance`: the advisory
 		// adapter never changes the exit code.
 		AccessProvenance: true,
+		// Same default as `pr-gate --check-collisions`.
+		CheckCollisions: true,
 	})
 
 	outcome := rep.Outcome

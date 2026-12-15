@@ -841,6 +841,12 @@ impl HarnessState {
                 let opts = GenerationWriteOpts {
                     affected_paths,
                     deleted_paths,
+                    architecture: Some(devmap_store::derive_generation_architecture(
+                        0,
+                        &extractions,
+                        &outcome.result,
+                        &analysis,
+                    )),
                     verify_every_row: *verify_every_row,
                     ..Default::default()
                 };
@@ -954,6 +960,12 @@ impl HarnessState {
                 let opts = GenerationWriteOpts {
                     affected_paths: self.dirty_paths.iter().cloned().collect(),
                     deleted_paths: self.deleted_paths.iter().cloned().collect(),
+                    architecture: Some(devmap_store::derive_generation_architecture(
+                        0,
+                        &all_extractions,
+                        &resolution,
+                        &analysis,
+                    )),
                     ..Default::default()
                 };
 
@@ -1043,6 +1055,12 @@ impl HarnessState {
                         // Adversarially omit `target_path` from `affected_paths`!
                         let opts = GenerationWriteOpts {
                             affected_paths: vec![decoy_path.clone()],
+                            architecture: Some(devmap_store::derive_generation_architecture(
+                                0,
+                                &extractions,
+                                &resolution,
+                                &analysis,
+                            )),
                             ..Default::default()
                         };
                         if let Err(e) = self.store.save_generation_with_opts(
@@ -1139,6 +1157,12 @@ impl HarnessState {
                             &stale_analysis,
                             GenerationWriteOpts {
                                 deleted_paths: vec![gone_path.clone()],
+                                architecture: Some(devmap_store::derive_generation_architecture(
+                                    0,
+                                    &survivors,
+                                    &stale,
+                                    &stale_analysis,
+                                )),
                                 ..Default::default()
                             },
                         );

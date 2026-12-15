@@ -65,6 +65,12 @@ fn deletion_reconciliation_removes_live_nodes() {
                 discovery_refusals: None,
                 over_limit: None,
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    std::slice::from_ref(&a),
+                    &resolution2,
+                    &analysis2,
+                )),
                 verify_every_row: false,
             },
         )
@@ -152,6 +158,18 @@ fn test_s18_busy_truncate_checkpoint_falls_back_to_passive() {
     let dir = tmp_dir("wal-checkpoint");
     let db = dir.join("index.sqlite");
     let store = Store::open(&db).unwrap();
+
+    // The initial cold generation commits in MEMORY journal mode (bypassing the
+    // WAL), so seed it first and then write an incremental generation to put
+    // frames in the WAL for the reader snapshot to pin.
+    let seed = extract_file("a.py", "def alpha():\n    return 0\n");
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(std::slice::from_ref(&seed));
+    let resolution = resolver.resolve_all(std::slice::from_ref(&seed)).unwrap();
+    let analysis = analyze(std::slice::from_ref(&seed), &resolution);
+    store
+        .save_generation(std::slice::from_ref(&seed), &resolution, &analysis)
+        .unwrap();
 
     let first = extract_file("a.py", "def alpha():\n    return 1\n");
     let mut resolver = Resolver::new();
@@ -779,6 +797,9 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             is_exempt: false,
             exemption_reason: None,
             evidence: None,
+            delta_status: None,
+            test_reachability: None,
+            test_caller_count: None,
         },
         DeadSymbolReport {
             symbol_name: "ambiguous".into(),
@@ -787,6 +808,9 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             is_exempt: false,
             exemption_reason: Some("only_ambiguous_callers".into()),
             evidence: None,
+            delta_status: None,
+            test_reachability: None,
+            test_caller_count: None,
         },
         DeadSymbolReport {
             symbol_name: "namesake".into(),
@@ -800,6 +824,9 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
                     .into(),
             ),
             evidence: None,
+            delta_status: None,
+            test_reachability: None,
+            test_caller_count: None,
         },
         DeadSymbolReport {
             symbol_name: "exempt".into(),
@@ -808,6 +835,9 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             is_exempt: true,
             exemption_reason: Some("exported".into()),
             evidence: None,
+            delta_status: None,
+            test_reachability: None,
+            test_caller_count: None,
         },
     ];
 
@@ -1490,6 +1520,12 @@ fn body_signatures_survive_an_incremental_carry_forward() {
                 discovery_refusals: None,
                 over_limit: None,
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &after,
+                    &resolution2,
+                    &analysis2,
+                )),
                 verify_every_row: false,
             },
         )
@@ -1717,6 +1753,12 @@ fn s2_build_history_counts_the_whole_generation_not_the_written_slice() {
                 discovery_refusals: None,
                 over_limit: None,
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &fresh,
+                    &resolution2,
+                    &analysis2,
+                )),
                 verify_every_row: false,
             },
             "warm-head",
@@ -2046,6 +2088,12 @@ fn the_stored_parse_failure_rule_matches_the_canonical_classifier() {
                 discovery_refusals: None,
                 over_limit: None,
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    &fresh,
+                    &resolution2,
+                    &analysis2,
+                )),
                 verify_every_row: false,
             },
         )
