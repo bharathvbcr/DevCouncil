@@ -13,11 +13,11 @@
 //! v28. Each needs the same first step -- put the flat per-generation tables
 //! back -- so it is written once.
 
-/// v35's one column on `edge_rows` and the updated `generation_edges` view.
-/// The view must be restored to its v34 10-column shape before dropping the
+/// v40's one column on `edge_rows` and the updated `generation_edges` view.
+/// The view must be restored to its v39 10-column shape before dropping the
 /// column, because SQLite refuses `DROP COLUMN` while a view references it.
 #[allow(dead_code)]
-pub const REDUCE_V35_TO_V34: &str = "DROP VIEW generation_edges;
+pub const REDUCE_V40_TO_V39: &str = "DROP VIEW generation_edges;
      CREATE VIEW generation_edges AS
      SELECT g.id            AS generation_id,
             e.edge_id       AS ordinal,
@@ -34,6 +34,12 @@ pub const REDUCE_V35_TO_V34: &str = "DROP VIEW generation_edges;
          ON g.id >= e.valid_from
         AND (e.valid_to IS NULL OR g.id < e.valid_to);
      ALTER TABLE edge_rows DROP COLUMN access_mode;";
+
+/// v39's three generation-scoped package boundary tables.
+#[allow(dead_code)]
+pub const REDUCE_V39_TO_V38: &str = "DROP TABLE IF EXISTS generation_package_deps;
+DROP TABLE IF EXISTS generation_package_members;
+DROP TABLE IF EXISTS generation_packages;";
 
 /// v34's `payload_routes` table.
 #[allow(dead_code)]

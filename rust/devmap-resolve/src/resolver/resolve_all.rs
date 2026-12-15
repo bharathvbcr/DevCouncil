@@ -81,7 +81,11 @@ use super::*;
 /// `protocol_dispatch`), static calls, constructors and namespaced function
 /// calls bind through `use` aliases and the enclosing namespace. (Its branch
 /// did not bump; the merge takes 16.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "16";
+/// 17: post-resolution cross-language seam pass emits deterministic
+/// `EdgeKind::WiredTo` edges (`Resolution::UniqueNamespaced`) for process
+/// invocations, embedded asset bundles, and static HTTP client-to-route links.
+/// (Its branch stamped 10; the merge takes 17.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "17";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -2872,7 +2876,7 @@ impl Resolver {
                     }
                     if let Some(mut edge) = self.resolve_name_reference(ext, family, reference) {
                         if edge.access_mode.is_none() {
-                            edge.access_mode = reference.access_mode;
+                            edge.access_mode = reference.access_mode.map(Into::into);
                         }
                         edges.push(edge);
                         continue;
@@ -3377,6 +3381,10 @@ impl Resolver {
             }
         }
 
+        // Synthetic shared protocol/schema contract boundary nodes and
+        // deterministic source/test `DependsOn` edges.
+        self.emit_contract_edges(extractions, &mut edges);
+
         // A call written at a value nothing can run is not a call of it: a
         // template's `maxlength={MAX_QUERY_LENGTH}` and a `LIMIT()` both *use*
         // the constant, so the edge stays, as the reference it is, and the
@@ -3390,6 +3398,10 @@ impl Resolver {
                 }
             }
         }
+
+        // Post-resolution cross-language seam pass (process spawns, embedded
+        // asset bundles, and static HTTP client-to-route links).
+        edges.extend(self.resolve_cross_language_seams(extractions));
 
         // R4: emission order must not depend on input iteration order. See
         // `edge_order` for the comparator and why the sort must stay stable.

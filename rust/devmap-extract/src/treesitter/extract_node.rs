@@ -1176,14 +1176,14 @@ pub(super) fn extract_node(
                     });
                 }
             }
-            "struct_item" | "enum_item" | "trait_item" => {
+            "struct_item" | "enum_item" | "union_item" | "trait_item" => {
                 if let Some(n) = get_child_text(node, "name", source) {
                     let text = get_node_text(node, source);
                     symbols.push(ExtractedSymbol {
                         name: n.clone(),
                         qualified_name: scoped_qualified_name(node, source, file_symbol_name, &n),
                         kind: match kind {
-                            "struct_item" => SymbolKind::Struct,
+                            "struct_item" | "union_item" => SymbolKind::Struct,
                             "enum_item" => SymbolKind::Enum,
                             _ => SymbolKind::Trait,
                         },
@@ -1711,32 +1711,14 @@ pub(super) fn extract_node(
         // `variable.region`), which is the identity operators already use and
         // the one `terraform plan` prints.
         "hcl" => {
-            if kind == "function_call" {
-                let mut cursor = node.walk();
-                let callee_name = node.named_children(&mut cursor).find_map(|child| {
-                    (child.kind() == "identifier").then(|| get_node_text(child, source))
-                });
-                if let Some(callee_name) = callee_name.filter(|name| !name.is_empty()) {
-                    let mut caller = file_symbol_name.to_string();
-                    let mut parent = node.parent();
-                    while let Some(current) = parent {
-                        if current.kind() == "block" {
-                            if let Some(address) = hcl_block_address(current, source) {
-                                caller = format!("{file_symbol_name}::{address}");
-                                break;
-                            }
-                        }
-                        parent = current.parent();
-                    }
-                    calls.push(ExtractedCall {
-                        caller_symbol: Some(caller),
-                        callee_name,
-                        receiver_expr: None,
-                        receiver_chain: None,
-                        span: span.clone(),
-                    });
-                }
-            }
+            crate::langcalls::extract_calls(
+                lang,
+                node,
+                source,
+                file_symbol_name,
+                calls,
+                references,
+            );
             if kind == "block" {
                 if let Some(name) = hcl_block_address(node, source) {
                     let block_type = node
@@ -1945,4 +1927,5 @@ pub(super) fn extract_node(
     // takes `c_family`, so the one position that serves every grammar — and
     // keeps serving one that gains a specialised arm later — is this one.
     let _ = crate::langfields::extract_field_type(lang, node, source, file_symbol_name, references);
+    extract_field_symbols(lang, node, source, file_symbol_name, symbols);
 }

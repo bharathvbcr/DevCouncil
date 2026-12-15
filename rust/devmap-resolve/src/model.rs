@@ -48,6 +48,9 @@ pub enum LangFamily {
     Shell,
     Solidity,
     Sql,
+    Hcl,
+    Protobuf,
+    Powershell,
     /// Languages that extract **no calls**.
     ///
     /// Sharing one bucket was justified on the grounds that a language with no
@@ -105,6 +108,9 @@ impl LangFamily {
             "shell" => LangFamily::Shell,
             "solidity" => LangFamily::Solidity,
             "sql" => LangFamily::Sql,
+            "hcl" => LangFamily::Hcl,
+            "protobuf" => LangFamily::Protobuf,
+            "powershell" => LangFamily::Powershell,
             "swift" => LangFamily::Swift,
             "kotlin" => LangFamily::Kotlin,
             "ruby" => LangFamily::Ruby,
@@ -553,6 +559,87 @@ impl Resolution {
     }
 }
 
+/// Symbol access semantics recorded on an `EdgeKind::References` edge.
+///
+/// `Unrecorded` is kept strictly distinct from `Read` so a site whose access
+/// mode was not classified is never silently folded into read provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    Read,
+    Write,
+    ReadWrite,
+    Unrecorded,
+}
+
+impl AccessMode {
+    /// Every access mode, in deterministic wire order.
+    pub const ALL: &'static [AccessMode] = &[
+        AccessMode::Read,
+        AccessMode::Write,
+        AccessMode::ReadWrite,
+        AccessMode::Unrecorded,
+    ];
+
+    /// The canonical wire label (`read`, `write`, `read_write`, `unrecorded`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            AccessMode::Read => "read",
+            AccessMode::Write => "write",
+            AccessMode::ReadWrite => "read_write",
+            AccessMode::Unrecorded => "unrecorded",
+        }
+    }
+
+    /// Parse a caller-supplied wire name. Unknown names return `None` so
+    /// callers refuse typos rather than defaulting.
+    pub fn parse(name: &str) -> Option<AccessMode> {
+        AccessMode::ALL
+            .iter()
+            .copied()
+            .find(|mode| mode.label() == name)
+    }
+
+    /// Canonical SQLite storage value for `edge_rows.access_mode`.
+    /// `Unrecorded` maps to `None` (`NULL`) so unrecorded edges remain
+    /// strictly distinct from `Read`.
+    pub const fn as_stored(self) -> Option<&'static str> {
+        match self {
+            AccessMode::Read => Some("read"),
+            AccessMode::Write => Some("write"),
+            AccessMode::ReadWrite => Some("read_write"),
+            AccessMode::Unrecorded => None,
+        }
+    }
+
+    /// Decode a SQLite `edge_rows.access_mode` value. Unknown or absent values
+    /// return `None` (unrecorded).
+    pub fn from_stored(value: &str) -> Option<AccessMode> {
+        match value {
+            "read" => Some(AccessMode::Read),
+            "write" => Some(AccessMode::Write),
+            "read_write" => Some(AccessMode::ReadWrite),
+            _ => None,
+        }
+    }
+}
+
+impl From<devmap_extract::model::AccessMode> for AccessMode {
+    fn from(mode: devmap_extract::model::AccessMode) -> Self {
+        match mode {
+            devmap_extract::model::AccessMode::Read => AccessMode::Read,
+            devmap_extract::model::AccessMode::Write => AccessMode::Write,
+            devmap_extract::model::AccessMode::ReadWrite => AccessMode::ReadWrite,
+        }
+    }
+}
+
+impl std::fmt::Display for AccessMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedEdge {
     pub source_file: String,
@@ -580,8 +667,10 @@ pub struct ResolvedEdge {
     #[serde(default)]
     pub evidence: Option<Evidence>,
     pub details: Option<String>,
-    /// Verified read/write access semantics when recorded for this edge; `None`
-    /// means unrecorded and is strictly distinct from `Some(AccessMode::Read)`.
+    /// Optional read/write/read_write/unrecorded access metadata on
+    /// `EdgeKind::References` edges. `None` means unrecorded and is strictly
+    /// distinct from `Some(AccessMode::Read)`. Omitted from the wire form when
+    /// `None` so existing consumers see byte-compatible responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_mode: Option<AccessMode>,
 }

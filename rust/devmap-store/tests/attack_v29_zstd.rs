@@ -140,6 +140,9 @@ fn reduce_to_v28(db: &Path) {
              ON g.id >= e.valid_from
             AND (e.valid_to IS NULL OR g.id < e.valid_to);
          ALTER TABLE edge_rows DROP COLUMN access_mode;
+         DROP TABLE IF EXISTS generation_package_deps;
+         DROP TABLE IF EXISTS generation_package_members;
+         DROP TABLE IF EXISTS generation_packages;
          DROP INDEX IF EXISTS idx_file_payloads_unconverted;
          DROP INDEX IF EXISTS idx_edge_rows_confidence_mismatch;
          DROP INDEX IF EXISTS idx_edge_rows_missing_resolution;
