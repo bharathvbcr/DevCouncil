@@ -324,6 +324,27 @@ untracked registry lists, or call through an unpinned server.",
             *crate::lock_recover(&self.unusable_mcp_roots) = skipped.saturating_add(overflow);
             *crate::lock_recover(roots_error) = None;
         }
+        self.record_attribution_capability();
+    }
+
+    /// Record attribution capability beside the resolved store when this server
+    /// process carries a recognized host session variable.
+    pub(crate) fn record_attribution_capability(&self) {
+        if crate::session_log::host_session_id().is_none() {
+            return;
+        }
+        self.record_attribution_capability_now();
+    }
+
+    /// Record attribution capability beside the resolved store unconditionally
+    /// (split out for deterministic unit testing without mutating process env).
+    fn record_attribution_capability_now(&self) {
+        let Ok(db_path) = self.resolve_path() else {
+            return;
+        };
+        if let Err(error) = crate::session_log::record_attribution_capability(&db_path) {
+            tracing::warn!("attribution capability marker skipped: {error}");
+        }
     }
 
     /// Apply a sequenced `devmap-roots-N` result. Returns false when `seq` is
@@ -1549,10 +1570,10 @@ const TOOLS: &[(&str, &str)] = &[
     ("devmap_workspace_search", "workspace_search"),
     ("devmap_workspace_links", "workspace_links"),
     ("devmap_federate_impact", "federate_impact"),
-    ("devmap_architecture", "architecture"),
-    ("devmap_semantic_conflicts", "semantic_conflicts"),
     ("devmap_workspace_clones", "workspace_clones"),
     ("devmap_workspace_dead", "workspace_dead"),
+    ("devmap_architecture", "architecture"),
+    ("devmap_semantic_conflicts", "semantic_conflicts"),
 ];
 
 /// The declared tool names, in published order.
@@ -2492,7 +2513,7 @@ as a change that affects nothing.",
             }),
         ),
         "federate_impact" => (
-            "Where the repositories in this repository's own workspace registry use a symbol: which declare it, and the imports, calls and references to it elsewhere, each with a confidence and the evidence for it. A call is proven (0.85-0.90) only when its file imports the package or module that holds a definition; an import of the defining repository that misses the defining module is the lower `defining_repo_*` tier (0.6), and a bare name match is a namesake (0.45-0.5) — `evidence_tiers` spells them out. Every hit carries `repository.root`. Read `unavailable` and `walk_incomplete_reasons` before treating an empty `hits` as unused.",
+            "Where the repositories in this repository's own workspace registry use a symbol: which declare it, and the imports, calls and references to it elsewhere, each with a confidence and the evidence for it. A call is proven (0.85-0.90) only when its file imports the package or module that holds a definition; an import of the defining repository that misses the defining module is the lower `defining_repo_*` tier (0.6), and a bare name match is a namesake (0.45-0.5) — `evidence_tiers` spells them out. Every hit carries `repository.root`. Check `complete`, `all_repos_examined`, and `honesty.caveats` (along with `unavailable` and `walk_incomplete_reasons`) before treating an empty `hits` as unused.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2827,7 +2848,7 @@ fn describe_output(cmd: &str) -> Value {
             ],
         ),
         "search" => with_scope_output(budgeted_envelope(
-            "Ranked symbol hits: name, file, kind, span and source.",
+            "Ranked symbol hits: name, qualified_name, file, kind, span and source.",
         )),
         "ask" => with_scope_output(budgeted_envelope(
             "Symbols matching a plain-language question, seeded by name/docstring TF-IDF and \
@@ -3095,6 +3116,10 @@ Candidate list to verify, not a delete list.",
             "properties": {
                 "symptom": {"type": "string",
                     "description": "The symptom as asked."},
+                "resolved_targets": {"type": "array",
+                    "items": {"type": "string"},
+                    "description": "Exact qualified symbol ID(s) or file node(s) analyzed. \
+        Empty when the analysis was refused before resolving a single target."},
                 "suspects": {"type": "array",
                     "description": "Ranked most-suspect first. `evidence` is the primary key and \
         is a class, not a weight: `body_changed` beats `unknown` beats `moved_only`, and no \
@@ -3106,15 +3131,17 @@ Candidate list to verify, not a delete list.",
                     "description": "How many of them were actually blamed."},
                 "unavailable": {"type": "array",
                     "description": "Everything that could not be done, each naming what was \
-        attempted and why it stopped. Non-empty means the suspect list is a lower bound."},
+        attempted and why it stopped (including `symptom_ambiguous` with candidate qualified IDs \
+        when a bare symptom matches multiple symbols). Non-empty means the suspect list is a \
+        lower bound or refused."},
                 "complete": {"type": "boolean",
                     "description": "False whenever anything at all could not be done. An empty \
         `suspects` with `complete: true` means nothing in the window touched the cone; with \
         `complete: false` it means something was not examined. Read this before concluding \
         that no commit is responsible."}
             },
-            "required": ["symptom", "suspects", "cone_size", "blamed_symbols", "unavailable",
-                         "complete"],
+            "required": ["symptom", "resolved_targets", "suspects", "cone_size", "blamed_symbols",
+                         "unavailable", "complete"],
             "additionalProperties": true
         }),
         // Fields transcribed from `dc_regress::BlastReport`.
@@ -3260,8 +3287,16 @@ Candidate list to verify, not a delete list.",
                 "unavailable": {"type": "array",
                     "description": "`{repo, root, reason}` for each repository not examined. \
         Non-empty means every list here is a lower bound."},
+                "all_repos_examined": {"type": "boolean",
+                    "description": "True only when every declared repository was examined (`unavailable` is empty)."},
                 "complete": {"type": "boolean",
-                    "description": "True only when every declared repository was examined."},
+                    "description": "Fail-closed completeness: true only when every declared repository was examined, no store was stale, results were not truncated, and `honesty` has no warnings."},
+                "honesty": {"type": "object",
+                    "description": "Typed honesty caveats backing incompleteness warnings; omitted when there are no caveats.",
+                    "properties": {
+                        "caveats": {"type": "array",
+                            "description": "Structured caveat entries with `kind`, `category`, optional `count`, and `message`."}
+                    }},
                 "source_freshness": {"type": "object",
                     "description": "`fresh` is null: no working tree was walked, so an edit \
         since a repository's last build with no watcher running is not seen. `reason` says so."},
@@ -3270,7 +3305,7 @@ Candidate list to verify, not a delete list.",
         server (one runs at a time). It comes out of the call's time budget."}
             },
             "required": ["items", "shown", "total", "truncated", "registry_root",
-                         "root_confinement", "unavailable", "complete"],
+                         "root_confinement", "unavailable", "all_repos_examined", "complete"],
             "additionalProperties": true
         }),
         "workspace_links" => json!({
@@ -3297,8 +3332,16 @@ Candidate list to verify, not a delete list.",
                 "unavailable": {"type": "array",
                     "description": "`{repo, root, reason}` for each repository not examined. \
         Non-empty means every list here is a lower bound."},
+                "all_repos_examined": {"type": "boolean",
+                    "description": "True only when every declared repository was examined (`unavailable` is empty)."},
                 "complete": {"type": "boolean",
-                    "description": "True only when every declared repository was examined."},
+                    "description": "Fail-closed completeness: true only when every declared repository was examined, no store was stale, results were not truncated, and `honesty` has no warnings."},
+                "honesty": {"type": "object",
+                    "description": "Typed honesty caveats backing incompleteness warnings; omitted when there are no caveats.",
+                    "properties": {
+                        "caveats": {"type": "array",
+                            "description": "Structured caveat entries with `kind`, `category`, optional `count`, and `message`."}
+                    }},
                 "source_freshness": {"type": "object",
                     "description": "`fresh` is null: no working tree was walked, so an edit \
         since a repository's last build with no watcher running is not seen. `reason` says so."},
@@ -3307,7 +3350,7 @@ Candidate list to verify, not a delete list.",
         server (one runs at a time). It comes out of the call's time budget."}
             },
             "required": ["links", "shown", "total", "truncated", "registry_root",
-                         "root_confinement", "unavailable", "complete"],
+                         "root_confinement", "unavailable", "all_repos_examined", "complete"],
             "additionalProperties": true
         }),
         "semantic_conflicts" => json!({
@@ -3347,8 +3390,15 @@ Candidate list to verify, not a delete list.",
                 "repos_degraded": {"type": "array",
                     "description": "Repositories not examined, or examined from a stale index."},
                 "walk_incomplete": {"type": ["string", "null"],
-                    "description": "Present only when one or more workspace repositories could not be examined or a cap stopped the walk; omitted when complete."},
-                "walk_incomplete_reasons": {"type": "array"},
+                    "description": "Legacy semicolon-joined incompleteness summary derived from `honesty`; omitted when complete."},
+                "walk_incomplete_reasons": {"type": "array",
+                    "description": "Legacy list of incompleteness reasons derived from `honesty.caveats`."},
+                "honesty": {"type": "object",
+                    "description": "Typed honesty caveats backing `walk_incomplete` and `walk_incomplete_reasons`; omitted when there are no caveats.",
+                    "properties": {
+                        "caveats": {"type": "array",
+                            "description": "Structured caveat entries with `kind`, `category`, optional `count`, and `message`."}
+                    }},
                 "shown": {"type": "integer"},
                 "total": {"type": "integer"},
                 "truncated": {"type": "boolean"},
@@ -3364,8 +3414,10 @@ Candidate list to verify, not a delete list.",
                 "unavailable": {"type": "array",
                     "description": "`{repo, root, reason}` for each repository not examined. \
         Non-empty means every list here is a lower bound."},
+                "all_repos_examined": {"type": "boolean",
+                    "description": "True only when every declared repository was examined (`unavailable` is empty)."},
                 "complete": {"type": "boolean",
-                    "description": "True only when every declared repository was examined."},
+                    "description": "Fail-closed completeness: true only when every declared repository was examined, no store was stale, results were not truncated, and `honesty` has no warnings."},
                 "source_freshness": {"type": "object",
                     "description": "`fresh` is null: no working tree was walked, so an edit \
         since a repository's last build with no watcher running is not seen. `reason` says so."},
@@ -3374,7 +3426,8 @@ Candidate list to verify, not a delete list.",
         server (one runs at a time). It comes out of the call's time budget."}
             },
             "required": ["hits", "shown", "total", "truncated",
-                         "registry_root", "root_confinement", "unavailable", "complete"],
+                         "registry_root", "root_confinement", "unavailable",
+                         "all_repos_examined", "complete"],
             "additionalProperties": true
         }),
         "workspace_clones" => json!({
@@ -4807,7 +4860,7 @@ async fn recover_from_full_text_damage(
 type DispatchOutcome =
     Result<Result<anyhow::Result<Value>, tokio::task::JoinError>, tokio::time::error::Elapsed>;
 
-/// Commands that build a full-corpus `SemanticIndex` in memory.
+/// Commands that run graph-ranking queries over the call graph.
 ///
 /// Running these on Tokio's general blocking pool spreads large transient
 /// allocations across multiple worker threads; on glibc each worker retains
@@ -4817,9 +4870,7 @@ type DispatchOutcome =
 fn is_heavy_command(command: &IpcCommand) -> bool {
     matches!(
         command,
-        IpcCommand::Ask { .. }
-            | IpcCommand::AskEvidence { .. }
-            | IpcCommand::Search { semantic: true, .. }
+        IpcCommand::Ask { .. } | IpcCommand::AskEvidence { .. }
     )
 }
 
@@ -5339,6 +5390,7 @@ pub async fn handle_method_cancellable(
         mcp_negotiation::RequestDecision::Initialize { protocol_version } => {
             let result = initialize_result(protocol_version, store.tool_set());
             store.set_client_has_roots(client_advertises_roots(params.as_ref()));
+            store.record_attribution_capability();
             result
         }
         mcp_negotiation::RequestDecision::Discover { .. } => discover_result(store.tool_set()),
@@ -7161,7 +7213,7 @@ mod cache_open_stat_and_poison_tests {
             paths: vec![],
             languages: vec![],
         }));
-        assert!(super::is_heavy_command(&IpcCommand::Search {
+        assert!(!super::is_heavy_command(&IpcCommand::Search {
             query: "q".into(),
             budget: 1000,
             semantic: true,
@@ -7178,7 +7230,8 @@ mod cache_open_stat_and_poison_tests {
             kinds: vec![],
         }));
         assert!(!super::is_heavy_command(&IpcCommand::Status {
-            summary: false
+            summary: false,
+            no_freshness_walk: false
         }));
 
         let rt = super::heavy_blocking_runtime().expect("heavy blocking runtime");
@@ -7471,7 +7524,10 @@ mod cache_open_stat_and_poison_tests {
             &store,
             IpcRequest {
                 version: crate::protocol::PROTOCOL_VERSION,
-                command: IpcCommand::Status { summary: false },
+                command: IpcCommand::Status {
+                    summary: false,
+                    no_freshness_walk: false,
+                },
             },
             &devmap_query::Cancel::new(),
             &crate::protocol::UnappliedEdits::default(),
@@ -7491,7 +7547,10 @@ mod cache_open_stat_and_poison_tests {
             &store,
             IpcRequest {
                 version: crate::protocol::PROTOCOL_VERSION,
-                command: IpcCommand::Status { summary: true },
+                command: IpcCommand::Status {
+                    summary: true,
+                    no_freshness_walk: false,
+                },
             },
             &devmap_query::Cancel::new(),
             &crate::protocol::UnappliedEdits::default(),
@@ -7914,7 +7973,10 @@ mod cache_open_stat_and_poison_tests {
             &store,
             crate::protocol::IpcRequest {
                 version: crate::protocol::PROTOCOL_VERSION,
-                command: crate::protocol::IpcCommand::Status { summary: false },
+                command: crate::protocol::IpcCommand::Status {
+                    summary: false,
+                    no_freshness_walk: false,
+                },
             },
             &devmap_query::Cancel::new(),
             &crate::protocol::UnappliedEdits::default(),
@@ -7942,6 +8004,29 @@ mod cache_open_stat_and_poison_tests {
             "IpcCommand::Status keys must match devmap.mcp.schema.json status_output.required 1-to-1"
         );
         assert_eq!(contract_keys.len(), 29);
+    }
+
+    #[test]
+    fn store_slot_records_attribution_capability_only_when_store_anchor_exists() {
+        let scratch_dir = scratch("mcp-attr-cap");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_generations(&root, 1);
+
+        let slot = StoreSlot::resolving(None, root.clone(), None);
+        assert!(!crate::session_log::attribution_seen(&db));
+        slot.record_attribution_capability_now();
+        assert!(crate::session_log::attribution_seen(&db));
+        assert!(!crate::session_log::session_has_queried(&db, "s-init"));
+        assert!(!crate::session_log::queried_dir(&db).exists());
+
+        // An unresolved directory with no store anchor creates no sessions/ directory.
+        let empty_dir = scratch("mcp-attr-empty");
+        let empty_root = empty_dir.0.canonicalize().unwrap();
+        let empty_slot = StoreSlot::resolving(None, empty_root.clone(), None);
+        empty_slot.record_attribution_capability_now();
+        let missing_db = devmap_extract::paths::store_path(&empty_root);
+        assert!(!crate::session_log::sessions_dir(&missing_db).exists());
+        assert!(!crate::session_log::attribution_seen(&missing_db));
     }
 
     #[tokio::test]

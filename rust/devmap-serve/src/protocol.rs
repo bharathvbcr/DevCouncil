@@ -559,6 +559,10 @@ pub enum IpcCommand {
         /// counts (`total`, `shown: 0`, `truncated`).
         #[serde(default)]
         summary: bool,
+        /// Skip the working-tree source freshness walk and return snapshot-only
+        /// status with `source_freshness.fresh = null`.
+        #[serde(default)]
+        no_freshness_walk: bool,
     },
     Search {
         query: String,
@@ -2260,8 +2264,15 @@ pub(crate) fn dispatch_with_stacked(
             "schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
             "retiring": false,
         })),
-        IpcCommand::Status { summary } => {
-            let status = store.status("daemon")?;
+        IpcCommand::Status {
+            summary,
+            no_freshness_walk,
+        } => {
+            let status = if no_freshness_walk {
+                store.status_without_freshness_walk("daemon")?
+            } else {
+                store.status("daemon")?
+            };
             // Read once and shared by the degraded reason and the
             // `budget_refused` listing (the same join `daemon_status_reason`
             // makes, without reading the refusals twice).
@@ -5192,7 +5203,10 @@ mod tests {
         let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
         let request = IpcRequest {
             version: PROTOCOL_VERSION,
-            command: IpcCommand::Status { summary: false },
+            command: IpcCommand::Status {
+                summary: false,
+                no_freshness_walk: false,
+            },
         };
         let cancel = devmap_query::Cancel::new();
 
@@ -5692,7 +5706,10 @@ mod tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status { summary: false },
+                command: IpcCommand::Status {
+                    summary: false,
+                    no_freshness_walk: false,
+                },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -5773,7 +5790,10 @@ mod tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status { summary: false },
+                command: IpcCommand::Status {
+                    summary: false,
+                    no_freshness_walk: false,
+                },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -5807,7 +5827,10 @@ mod tests {
                 store,
                 IpcRequest {
                     version: PROTOCOL_VERSION,
-                    command: IpcCommand::Status { summary: false },
+                    command: IpcCommand::Status {
+                        summary: false,
+                        no_freshness_walk: false,
+                    },
                 },
                 &devmap_query::Cancel::new(),
                 &UnappliedEdits::default(),
@@ -6549,7 +6572,10 @@ mod hardening_limit_tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status { summary: false },
+                command: IpcCommand::Status {
+                    summary: false,
+                    no_freshness_walk: false,
+                },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -6624,7 +6650,10 @@ mod hardening_limit_tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status { summary: false },
+                command: IpcCommand::Status {
+                    summary: false,
+                    no_freshness_walk: false,
+                },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -6729,7 +6758,10 @@ mod hardening_limit_tests {
             &store,
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status { summary: false },
+                command: IpcCommand::Status {
+                    summary: false,
+                    no_freshness_walk: false,
+                },
             },
             &devmap_query::Cancel::new(),
             &UnappliedEdits::default(),
@@ -6878,7 +6910,10 @@ mod hardening_limit_tests {
                     pool,
                     IpcRequest {
                         version: PROTOCOL_VERSION,
-                        command: IpcCommand::Status { summary: false },
+                        command: IpcCommand::Status {
+                            summary: false,
+                            no_freshness_walk: false,
+                        },
                     },
                     Duration::from_secs(5),
                     devmap_query::Cancel::new(),
@@ -6951,7 +6986,10 @@ mod hardening_limit_tests {
             Arc::clone(&pool),
             IpcRequest {
                 version: PROTOCOL_VERSION,
-                command: IpcCommand::Status { summary: false },
+                command: IpcCommand::Status {
+                    summary: false,
+                    no_freshness_walk: false,
+                },
             },
             Duration::from_secs(5),
             devmap_query::Cancel::new(),
@@ -7069,5 +7107,81 @@ mod workspace_socket_tests {
             let req: IpcRequest = serde_json::from_value(good.clone()).expect("deserialize");
             validate_request(&req).unwrap_or_else(|e| panic!("unexpected refusal for {good}: {e}"));
         }
+    }
+
+    #[test]
+    fn status_no_freshness_walk_skips_tree_walk_and_reports_unverified() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "devmap-ipc-status-nfw-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("src/a.py"), "def alpha():\n    return 1\n").unwrap();
+        let db = root.join(".devmap/devmap.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = Store::open(&db).unwrap();
+        let extractions = devmap_extract::extract_tree(&root).unwrap();
+        let resolution = devmap_resolve::Resolver::new()
+            .resolve_all(&extractions)
+            .unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        store
+            .save_generation_with_opts(
+                &extractions,
+                &resolution,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(root.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Dirty the working tree so a live walk would return fresh=false.
+        std::fs::write(root.join("src/a.py"), "def alpha():\n    return 2\n").unwrap();
+
+        let opt_out = dispatch(
+            &store,
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::Status {
+                    summary: false,
+                    no_freshness_walk: true,
+                },
+            },
+            &devmap_query::Cancel::new(),
+            &UnappliedEdits::default(),
+        )
+        .expect("status with no_freshness_walk");
+        assert!(opt_out["source_freshness"]["fresh"].is_null());
+        assert!(opt_out["source_freshness_verified"].is_null());
+        assert!(opt_out["source_freshness"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("--no-freshness-walk")));
+        assert_eq!(opt_out["query_ready"], json!(true));
+        assert_eq!(opt_out["rebuild_required"], json!(false));
+
+        let full = dispatch(
+            &store,
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::Status {
+                    summary: false,
+                    no_freshness_walk: false,
+                },
+            },
+            &devmap_query::Cancel::new(),
+            &UnappliedEdits::default(),
+        )
+        .expect("default status");
+        assert_eq!(full["source_freshness"]["fresh"], json!(false));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

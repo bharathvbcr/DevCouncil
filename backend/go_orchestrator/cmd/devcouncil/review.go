@@ -28,7 +28,7 @@ Usage:
       outside the repository) and prints the line to add to
       .devcouncil/review_signers.json.
   devcouncil review record --file RECORD.json [--sign-key KEY.json] [--json] [--project-root DIR]
-      Record one review (a dc.ReviewRecord, schema 1). --sign-key signs an
+      Record one review (a dc.ReviewRecord, schema 2). --sign-key signs an
       unsigned record; without it the record must already carry the harness's
       signature. Run by the harness or a person, never by the agent reviewed.
   devcouncil review list --task ID [--criterion AC] [--json] [--project-root DIR]

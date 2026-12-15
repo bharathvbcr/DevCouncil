@@ -1,6 +1,6 @@
 //! `Store::open_readonly`: a view of the store that cannot change it.
 
-use dc_store::{AcquireRequest, LeaseState, Store};
+use dc_store::{AcquireRequest, LeaseState, SCHEMA_VERSION, Store, StoreError};
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -154,4 +154,165 @@ fn a_store_from_before_the_gap_output_columns_reads_without_being_migrated() {
         )
         .unwrap();
     assert_eq!(columns, 0, "a reader added the column");
+}
+
+#[test]
+fn missing_schema_version_table_fails_closed_without_modifying_store() {
+    let dir = Scratch::new();
+    let path = dir.path().join("state.sqlite");
+    let store = Store::open(&path).unwrap();
+    store
+        .connection()
+        .execute_batch("DROP TABLE schema_version;")
+        .unwrap();
+    drop(store);
+
+    let before = std::fs::read(&path).unwrap();
+    let err = Store::open_readonly(&path).expect_err("missing schema_version table must fail");
+    assert!(
+        matches!(&err, StoreError::SchemaVersion { .. }),
+        "expected SchemaVersion, got {err:?}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&SCHEMA_VERSION.to_string()),
+        "error should name expected schema version {SCHEMA_VERSION}: {msg}"
+    );
+    assert!(
+        msg.contains("Store::open"),
+        "error should advise opening with Store::open: {msg}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "rejected open_readonly modified the database file"
+    );
+}
+
+#[test]
+fn missing_schema_version_row_fails_closed_without_modifying_store() {
+    let dir = Scratch::new();
+    let path = dir.path().join("state.sqlite");
+    let store = Store::open(&path).unwrap();
+    store
+        .connection()
+        .execute("DELETE FROM schema_version WHERE id = 'singleton'", [])
+        .unwrap();
+    drop(store);
+
+    let before = std::fs::read(&path).unwrap();
+    let err = Store::open_readonly(&path).expect_err("missing schema_version row must fail");
+    assert!(
+        matches!(&err, StoreError::SchemaVersion { .. }),
+        "expected SchemaVersion, got {err:?}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("missing"),
+        "error should state schema_version row is missing: {msg}"
+    );
+    assert!(
+        msg.contains(&SCHEMA_VERSION.to_string()),
+        "error should name expected schema version {SCHEMA_VERSION}: {msg}"
+    );
+    assert!(
+        msg.contains("Store::open"),
+        "error should advise opening with Store::open: {msg}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "rejected open_readonly modified the database file"
+    );
+}
+
+#[test]
+fn older_schema_version_fails_closed_without_modifying_store() {
+    let dir = Scratch::new();
+    let path = dir.path().join("state.sqlite");
+    let store = Store::open(&path).unwrap();
+    let older = SCHEMA_VERSION - 1;
+    store
+        .connection()
+        .execute(
+            "UPDATE schema_version SET version = ?1 WHERE id = 'singleton'",
+            [older],
+        )
+        .unwrap();
+    drop(store);
+
+    let before = std::fs::read(&path).unwrap();
+    let err = Store::open_readonly(&path).expect_err("older schema version must fail");
+    assert!(
+        matches!(&err, StoreError::SchemaVersion { .. }),
+        "expected SchemaVersion, got {err:?}"
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&older.to_string()),
+        "error should name found schema version {older}: {msg}"
+    );
+    assert!(
+        msg.contains(&SCHEMA_VERSION.to_string()),
+        "error should name expected schema version {SCHEMA_VERSION}: {msg}"
+    );
+    assert!(
+        msg.contains("Store::open"),
+        "error should advise opening with Store::open: {msg}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "rejected open_readonly modified the database file"
+    );
+}
+
+#[test]
+fn exact_schema_version_opens_readonly_without_modifying_store() {
+    let dir = Scratch::new();
+    let path = dir.path().join("state.sqlite");
+    let store = Store::open(&path).unwrap();
+    drop(store);
+
+    let before = std::fs::read(&path).unwrap();
+    let reader = Store::open_readonly(&path).expect("exact schema version must open read-only");
+    assert_eq!(reader.observe_leases().unwrap().len(), 0);
+    drop(reader);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "open_readonly modified a valid store"
+    );
+}
+
+#[test]
+fn newer_schema_version_fails_with_schema_too_new_without_modifying_store() {
+    let dir = Scratch::new();
+    let path = dir.path().join("state.sqlite");
+    let store = Store::open(&path).unwrap();
+    let newer = SCHEMA_VERSION + 1;
+    store
+        .connection()
+        .execute(
+            "UPDATE schema_version SET version = ?1 WHERE id = 'singleton'",
+            [newer],
+        )
+        .unwrap();
+    drop(store);
+
+    let before = std::fs::read(&path).unwrap();
+    let err = Store::open_readonly(&path).expect_err("newer schema version must fail");
+    assert!(
+        matches!(
+            err,
+            StoreError::SchemaTooNew { found, known }
+                if found == newer && known == SCHEMA_VERSION
+        ),
+        "expected SchemaTooNew {{ found: {newer}, known: {SCHEMA_VERSION} }}, got {err:?}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "rejected open_readonly modified the database file"
+    );
 }

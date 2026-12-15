@@ -150,3 +150,65 @@ fn cli_lazy_walk_verifies_clean_and_stale_trees_and_honours_opt_out_and_budget()
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn status_honours_no_freshness_walk_flag_and_env() {
+    let root = temp_repo("status-opt-out");
+
+    // Edit a tracked source file without rebuilding so a real walk would
+    // report `source_freshness.fresh = false`.
+    std::fs::write(root.join("src/mod_a.py"), "def alpha():\n    return 99\n").unwrap();
+
+    // 1. `--no-freshness-walk` skips the working-tree walk, reports
+    //    `source_freshness.fresh = null` with an explicit reason, and preserves
+    //    all host contract fields.
+    let flag_status = run_json(&root, &["--no-freshness-walk", "status"], &[]);
+    assert!(
+        flag_status["source_freshness"]["fresh"].is_null(),
+        "status --no-freshness-walk must report source_freshness.fresh=null: {flag_status}"
+    );
+    assert!(
+        flag_status["source_freshness_verified"].is_null(),
+        "status --no-freshness-walk must report source_freshness_verified=null: {flag_status}"
+    );
+    let reason = flag_status["source_freshness"]["reason"]
+        .as_str()
+        .expect("opt-out reason must be non-null");
+    assert!(
+        reason.contains("--no-freshness-walk"),
+        "expected opt-out reason mentioning --no-freshness-walk, got: {reason}"
+    );
+    assert_eq!(
+        flag_status["schema_relation"],
+        Value::String("current".into())
+    );
+    assert_eq!(flag_status["reader_ready"], Value::Bool(true));
+    assert_eq!(flag_status["query_ready"], Value::Bool(true));
+    assert_eq!(flag_status["rebuild_required"], Value::Bool(false));
+    assert!(flag_status["generation_id"].as_u64().is_some());
+    assert!(flag_status["host_contract_version"].as_u64().is_some());
+
+    // 2. `DEVMAP_NO_CLI_FRESHNESS=1` behaves identically.
+    let env_status = run_json(&root, &["status"], &[("DEVMAP_NO_CLI_FRESHNESS", "1")]);
+    assert!(
+        env_status["source_freshness"]["fresh"].is_null(),
+        "DEVMAP_NO_CLI_FRESHNESS=1 status must report fresh=null: {env_status}"
+    );
+    assert!(
+        env_status["source_freshness"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("--no-freshness-walk")),
+        "expected opt-out reason: {env_status}"
+    );
+
+    // 3. Default `devmap status` (without opt-out) runs the single-pass walk
+    //    and catches the edit.
+    let default_status = run_json(&root, &["status"], &[]);
+    assert_eq!(
+        default_status["source_freshness"]["fresh"],
+        Value::Bool(false),
+        "default status must detect edited tree: {default_status}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
