@@ -343,10 +343,10 @@ untracked registry lists, or call through an unpinned server.",
     /// Record attribution capability beside the resolved store unconditionally
     /// (split out for deterministic unit testing without mutating process env).
     fn record_attribution_capability_now(&self) {
-        let Ok(db_path) = self.resolve_path() else {
+        let Ok(attr) = self.resolve_path() else {
             return;
         };
-        if let Err(error) = crate::session_log::record_attribution_capability(&db_path) {
+        if let Err(error) = crate::session_log::record_attribution_capability(&attr.store) {
             tracing::warn!("attribution capability marker skipped: {error}");
         }
     }
@@ -9135,7 +9135,10 @@ pub fn entry() -> i32 {
             &stacked_base,
             super::IpcRequest {
                 version: super::PROTOCOL_VERSION,
-                command: super::IpcCommand::Status { summary: false },
+                command: super::IpcCommand::Status {
+                    summary: false,
+                    no_freshness_walk: false,
+                },
             },
             &cancel,
             &unapplied,
@@ -9164,7 +9167,10 @@ pub fn entry() -> i32 {
             &regular_store,
             super::IpcRequest {
                 version: super::PROTOCOL_VERSION,
-                command: super::IpcCommand::Status { summary: false },
+                command: super::IpcCommand::Status {
+                    summary: false,
+                    no_freshness_walk: false,
+                },
             },
             &cancel,
             &unapplied,

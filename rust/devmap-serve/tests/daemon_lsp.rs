@@ -255,30 +255,35 @@ fn daemon_lsp_respects_timeout_and_memory_caps_without_failing_drain() {
         "timed-out LSP pass must not fabricate edges: {edges:#?}"
     );
 
-    // 1-byte memory cap aborts LSP pass cleanly on Linux and still commits.
-    let db_mem = dir.join("mem.sqlite");
-    let store_mem = Store::open(&db_mem).unwrap();
-    for file in ["engine.py", "caller.py"] {
-        store_mem
-            .enqueue_pending_paths(&[root.join(file).to_string_lossy().into_owned()])
-            .unwrap();
+    // 1-byte memory cap aborts LSP pass cleanly and still commits. The cap
+    // reads the server's RSS from /proc, so it is enforced on Linux only (as
+    // the matching devmap-resolve unit test is gated).
+    #[cfg(target_os = "linux")]
+    {
+        let db_mem = dir.join("mem.sqlite");
+        let store_mem = Store::open(&db_mem).unwrap();
+        for file in ["engine.py", "caller.py"] {
+            store_mem
+                .enqueue_pending_paths(&[root.join(file).to_string_lossy().into_owned()])
+                .unwrap();
+        }
+        write_fake_pyright(&bin, &root.join("engine.py"), &log, 0);
+        let mem_cfg = LspEnrichmentConfig {
+            memory_cap_bytes: Some(1),
+            path_override: Some(bin.into_os_string()),
+            ..LspEnrichmentConfig::default()
+        };
+        let daemon_mem =
+            Daemon::new(Store::open(&db_mem).unwrap(), root.clone()).with_lsp_config(Some(mem_cfg));
+        assert_eq!(daemon_mem.drain_pending_batch().unwrap(), 2);
+        let mem_edges = Store::open(&db_mem).unwrap().latest_edges(0.0).unwrap();
+        assert!(
+            !mem_edges
+                .iter()
+                .any(|e| e.resolution.as_deref() == Some("LanguageServer")),
+            "memory-capped LSP pass must abort cleanly without adding edges: {mem_edges:#?}"
+        );
     }
-    write_fake_pyright(&bin, &root.join("engine.py"), &log, 0);
-    let mem_cfg = LspEnrichmentConfig {
-        memory_cap_bytes: Some(1),
-        path_override: Some(bin.into_os_string()),
-        ..LspEnrichmentConfig::default()
-    };
-    let daemon_mem =
-        Daemon::new(Store::open(&db_mem).unwrap(), root.clone()).with_lsp_config(Some(mem_cfg));
-    assert_eq!(daemon_mem.drain_pending_batch().unwrap(), 2);
-    let mem_edges = Store::open(&db_mem).unwrap().latest_edges(0.0).unwrap();
-    assert!(
-        !mem_edges
-            .iter()
-            .any(|e| e.resolution.as_deref() == Some("LanguageServer")),
-        "memory-capped LSP pass must abort cleanly without adding edges: {mem_edges:#?}"
-    );
 
     let _ = fs::remove_dir_all(&dir);
 }
