@@ -459,12 +459,21 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT generation_id, built_at, head_sha, files, symbols, edges,
                     dead_confident, dead_ambiguous, parse_failed, languages_covered,
-                    build_ms, db_bytes
+                    build_ms, db_bytes,
+                    subsystem_cycles, boundary_violations, cross_subsystem_edges
              FROM build_history
              ORDER BY built_at DESC, generation_id DESC
              LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit.min(BUILD_HISTORY_RETENTION) as i64], |row| {
+            let opt_u64 = |col: usize| -> rusqlite::Result<Option<u64>> {
+                row.get::<_, Option<i64>>(col)?
+                    .map(|value| {
+                        u64::try_from(value)
+                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(col, value))
+                    })
+                    .transpose()
+            };
             Ok(BuildHistoryRow {
                 generation_id: row.get(0)?,
                 built_at: row.get::<_, f64>(1)? as i64,
@@ -476,17 +485,74 @@ impl Store {
                 dead_ambiguous: row.get::<_, i64>(7)? as u64,
                 parse_failed: row.get::<_, i64>(8)? as u64,
                 languages_covered: row.get::<_, i64>(9)? as u64,
-                build_ms: row
-                    .get::<_, Option<i64>>(10)?
-                    .map(|value| {
-                        u64::try_from(value)
-                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(10, value))
-                    })
-                    .transpose()?,
+                build_ms: opt_u64(10)?,
                 db_bytes: row.get::<_, i64>(11)? as u64,
+                subsystem_cycles: opt_u64(12)?,
+                boundary_violations: opt_u64(13)?,
+                cross_subsystem_edges: opt_u64(14)?,
             })
         })?;
         rows.collect()
+    }
+
+    /// IDs of retained generations currently present in `generations`, newest first.
+    pub fn retained_generation_ids(&self) -> Result<Vec<u32>> {
+        let conn = lock_conn(&self.conn)?;
+        let mut stmt = conn.prepare("SELECT id FROM generations ORDER BY id DESC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, u32>(0))?;
+        rows.collect()
+    }
+
+    /// All edges valid at a specific retained `generation_id` whose confidence
+    /// meets `min_confidence`, queried directly from `edge_rows` using
+    /// `valid_from` / `valid_to` ranges.
+    ///
+    /// Returns `Ok(None)` when `generation_id` is not present in `generations`
+    /// (for example, when it was pruned by retention).
+    pub fn edges_for_generation(
+        &self,
+        generation_id: u32,
+        min_confidence: f32,
+    ) -> Result<Option<Vec<crate::StoredEdge>>> {
+        let min_confidence = crate::checked_min_confidence(min_confidence)?;
+        let floor_millis = devmap_extract::model::confidence_millis(min_confidence);
+        let conn = lock_conn(&self.conn)?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM generations WHERE id = ?1",
+                params![generation_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !exists {
+            return Ok(None);
+        }
+        let mut stmt = conn.prepare(
+            "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
+                    e.edge_kind, e.confidence, e.resolution
+               FROM edge_rows e
+               JOIN paths sp ON sp.id = e.source_file_id
+               JOIN paths tp ON tp.id = e.target_file_id
+              WHERE e.valid_from <= ?1
+                AND (e.valid_to IS NULL OR ?1 < e.valid_to)
+                AND CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= ?2
+              ORDER BY sp.path, tp.path, e.source_symbol, e.target_symbol,
+                       e.edge_kind, e.confidence, e.resolution",
+        )?;
+        let rows = stmt.query_map(params![generation_id, floor_millis], |row| {
+            Ok(crate::StoredEdge {
+                source_file: row.get(0)?,
+                target_file: row.get(1)?,
+                source_symbol: row.get(2)?,
+                target_symbol: row.get(3)?,
+                edge_kind: row.get(4)?,
+                confidence: row.get::<_, f64>(5)? as f32,
+                resolution: row.get(6)?,
+            })
+        })?;
+        let edges: Vec<crate::StoredEdge> = rows.collect::<Result<_>>()?;
+        Ok(Some(edges))
     }
 
     /// The latest generation's id and `created_at`: the pair that names one
@@ -3197,6 +3263,112 @@ generation {latest}; run `devmap status` to re-verify",
             .flatten();
         drop(snapshot);
         Ok(stamp)
+    }
+
+    /// The latest generation's persisted package boundaries, member prefixes,
+    /// and declared inter-package dependencies.
+    pub fn latest_package_manifests(&self) -> Result<devmap_extract::PackageManifestSet> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(devmap_extract::PackageManifestSet::from_packages(Vec::new()));
+        };
+        let result = Self::read_package_manifests(&snapshot, generation);
+        drop(snapshot);
+        result
+    }
+
+    /// The persisted package boundaries for a specific generation.
+    pub fn package_manifests_for_generation(
+        &self,
+        generation_id: u32,
+    ) -> Result<devmap_extract::PackageManifestSet> {
+        let conn = lock_conn(&self.conn)?;
+        Self::read_package_manifests(&conn, generation_id)
+    }
+
+    fn read_package_manifests(
+        conn: &rusqlite::Connection,
+        generation: u32,
+    ) -> Result<devmap_extract::PackageManifestSet> {
+        let mut members_by_pkg: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT package_id, member_prefix
+                 FROM generation_package_members
+                 WHERE generation_id = ?1
+                 ORDER BY package_id ASC, member_prefix ASC",
+            )?;
+            let rows = stmt.query_map(params![generation], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (package_id, prefix) = row?;
+                members_by_pkg.entry(package_id).or_default().push(prefix);
+            }
+        }
+
+        let mut deps_by_pkg: std::collections::BTreeMap<
+            String,
+            Vec<devmap_extract::PackageDependency>,
+        > = std::collections::BTreeMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT package_id, target_name, target_package_id, dep_kind
+                 FROM generation_package_deps
+                 WHERE generation_id = ?1
+                 ORDER BY package_id ASC, target_name ASC, dep_kind ASC",
+            )?;
+            let rows = stmt.query_map(params![generation], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    devmap_extract::PackageDependency {
+                        target_name: row.get(1)?,
+                        target_package_id: row.get(2)?,
+                        kind: row.get(3)?,
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (package_id, dep) = row?;
+                deps_by_pkg.entry(package_id).or_default().push(dep);
+            }
+        }
+
+        let mut packages = Vec::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT package_id, name, ecosystem, root_dir, manifest_path, is_root
+                 FROM generation_packages
+                 WHERE generation_id = ?1
+                 ORDER BY root_dir ASC, ecosystem ASC, package_id ASC",
+            )?;
+            let rows = stmt.query_map(params![generation], |row| {
+                let package_id: String = row.get(0)?;
+                let is_root: i32 = row.get(5)?;
+                Ok(devmap_extract::PackageBoundary {
+                    package_id,
+                    name: row.get(1)?,
+                    ecosystem: row.get(2)?,
+                    root_dir: row.get(3)?,
+                    manifest_path: row.get(4)?,
+                    is_root: is_root != 0,
+                    member_prefixes: Vec::new(),
+                    dependencies: Vec::new(),
+                })
+            })?;
+            for row in rows {
+                let mut pkg = row?;
+                if let Some(members) = members_by_pkg.remove(&pkg.package_id) {
+                    pkg.member_prefixes = members;
+                }
+                if let Some(deps) = deps_by_pkg.remove(&pkg.package_id) {
+                    pkg.dependencies = deps;
+                }
+                packages.push(pkg);
+            }
+        }
+        Ok(devmap_extract::PackageManifestSet::from_packages(packages))
     }
 
     /// The partial-parse rows of the latest generation whose reason contains
