@@ -493,7 +493,7 @@ func enrichPreview(
 			unavailableCount++
 			continue
 		}
-		rep, err := dm.Preview(ctx, f, baseContent)
+		rep, err := dm.Preview(ctx, f, []byte(baseContent))
 		if err != nil {
 			if checkTimeout() {
 				break

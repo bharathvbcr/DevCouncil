@@ -14,7 +14,16 @@ import (
 // PreviewMaxSourceBytes matches devmap_extract::MAX_SOURCE_BYTES (1 MiB).
 const PreviewMaxSourceBytes = 1 << 20
 
-// PreviewSymbol is one symbol difference reported by `devmap preview`.
+// PreviewChange constants match devmap-query's PreviewChange enum serialization.
+const (
+	PreviewChangeAdded            = "Added"
+	PreviewChangeRemoved          = "Removed"
+	PreviewChangeSignatureChanged = "SignatureChanged"
+	PreviewChangeBodyChanged      = "BodyChanged"
+	PreviewChangeChanged          = "Changed"
+)
+
+// PreviewSymbol is one symbol delta reported by `devmap preview --json`.
 type PreviewSymbol struct {
 	SymbolName    string `json:"symbol_name"`
 	QualifiedName string `json:"qualified_name"`
@@ -33,7 +42,7 @@ type PreviewCaller struct {
 	Confidence   float64 `json:"confidence"`
 }
 
-// PreviewCallersPage is the budgeted response envelope for broken_callers.
+// PreviewCallersPage mirrors devmap-query's budgeted Response<PreviewCaller> envelope.
 type PreviewCallersPage struct {
 	Items     []PreviewCaller `json:"items"`
 	Shown     int             `json:"shown"`
@@ -42,7 +51,7 @@ type PreviewCallersPage struct {
 	Truncated bool            `json:"truncated"`
 }
 
-// PreviewReport is the decoded response from `devmap preview` / `devmap_preview`.
+// PreviewReport is the decoded response from `devmap preview --json` / `devmap_preview`.
 type PreviewReport struct {
 	FilePath          string             `json:"file_path"`
 	ParseStatus       string             `json:"parse_status"`
@@ -56,9 +65,9 @@ type PreviewReport struct {
 	BrokenCallers     PreviewCallersPage `json:"broken_callers"`
 }
 
-// DecodePreview decodes and strictly validates a `devmap preview --json` or
-// `devmap_preview` MCP payload. Required fields must be present so a missing
-// `delta_available` or `broken_callers` cannot silently read as "no breakage".
+// DecodePreview reads a `devmap preview --json` or `devmap_preview` MCP payload
+// and refuses payloads missing required fields so an incomplete or shifted
+// producer shape cannot silently decode as "no breaking changes".
 func DecodePreview(raw []byte) (*PreviewReport, error) {
 	if len(raw) > defaultMaxOutput {
 		return nil, fmt.Errorf("devmap preview document exceeds %d bytes", defaultMaxOutput)
@@ -100,51 +109,55 @@ func DecodePreview(raw []byte) (*PreviewReport, error) {
 		sort.Strings(missing)
 		return nil, fmt.Errorf("devmap preview lacks required field(s) %s", strings.Join(missing, ", "))
 	}
-
 	if err := checkRepoPath(*w.FilePath); err != nil {
 		return nil, fmt.Errorf("devmap preview file_path: %w", err)
 	}
-	if w.BrokenCallers.Items == nil {
-		w.BrokenCallers.Items = []PreviewCaller{}
-	}
-	for i, caller := range w.BrokenCallers.Items {
-		if err := checkRepoPath(caller.CallerFile); err != nil {
+	for i, c := range w.BrokenCallers.Items {
+		if err := checkRepoPath(c.CallerFile); err != nil {
 			return nil, fmt.Errorf("devmap preview broken_callers[%d]: %w", i, err)
 		}
 	}
-
-	rep := &PreviewReport{
+	var degradedReason string
+	if w.DegradedReason != nil {
+		degradedReason = *w.DegradedReason
+	}
+	callers := *w.BrokenCallers
+	if callers.Items == nil {
+		callers.Items = []PreviewCaller{}
+	}
+	symbols := *w.Symbols
+	if symbols == nil {
+		symbols = []PreviewSymbol{}
+	}
+	return &PreviewReport{
 		FilePath:          *w.FilePath,
 		ParseStatus:       *w.ParseStatus,
 		DeltaAvailable:    *w.DeltaAvailable,
 		FileIsIndexed:     *w.FileIsIndexed,
 		ComparedAgainst:   *w.ComparedAgainst,
-		Symbols:           *w.Symbols,
+		DegradedReason:    degradedReason,
+		Symbols:           symbols,
 		BodiesNotCompared: w.BodiesNotCompared,
 		AmbiguousCallers:  w.AmbiguousCallers,
-		BrokenCallers:     *w.BrokenCallers,
-	}
-	if w.DegradedReason != nil {
-		rep.DegradedReason = *w.DegradedReason
-	}
-	if rep.Symbols == nil {
-		rep.Symbols = []PreviewSymbol{}
-	}
-	return rep, nil
+		BrokenCallers:     callers,
+	}, nil
 }
 
 // Preview runs `devmap preview` (or `devmap_preview` over a warm MCP session)
 // for a repository-relative path and candidate buffer without mutating the
 // index.
-func (c *Client) Preview(ctx context.Context, filePath, content string) (*PreviewReport, error) {
+func (c *Client) Preview(ctx context.Context, filePath string, content []byte) (*PreviewReport, error) {
 	if err := checkRepoPath(filePath); err != nil {
-		return nil, fmt.Errorf("devmap preview path: %w", err)
+		return nil, fmt.Errorf("preview --file needs a repository path: %w", err)
 	}
 	if strings.HasPrefix(filePath, "-") || strings.ContainsAny(filePath, "\x00\r\n") {
-		return nil, fmt.Errorf("devmap preview path %q is not a safe repository path", filePath)
+		return nil, fmt.Errorf("preview --file rejected unsafe path %q", filePath)
 	}
 	if len(filePath) > mcpMaxTargetBytes {
 		return nil, fmt.Errorf("devmap preview path exceeds %d bytes", mcpMaxTargetBytes)
+	}
+	if content == nil {
+		content = []byte{}
 	}
 	if len(content) > PreviewMaxSourceBytes {
 		return nil, fmt.Errorf("devmap preview source exceeds %d bytes", PreviewMaxSourceBytes)
@@ -164,7 +177,7 @@ func (c *Client) Preview(ctx context.Context, filePath, content string) (*Previe
 	if handled, err := c.decodeWarmMCPTool(ctx, &warmRaw, c.Timeout, "preview", "devmap_preview", map[string]any{
 		"repo_path": c.Root,
 		"file":      filePath,
-		"content":   content,
+		"content":   string(content),
 		"budget":    budget,
 	}); handled {
 		if err != nil {
@@ -173,7 +186,7 @@ func (c *Client) Preview(ctx context.Context, filePath, content string) (*Previe
 		return DecodePreview(warmRaw)
 	}
 
-	out, err := c.invoke(ctx, c.Timeout, []byte(content),
+	out, err := c.invoke(ctx, c.Timeout, content,
 		"preview",
 		"--file="+filePath,
 		"--content=-",

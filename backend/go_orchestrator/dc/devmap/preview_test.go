@@ -104,15 +104,15 @@ func TestDecodePreviewRefusesMissingFieldsAndInvalidPaths(t *testing.T) {
 func TestClientPreviewValidatesArgsAndCallsCLI(t *testing.T) {
 	c := fake(t, map[string]string{"preview": samplePreviewJSON})
 	for _, badPath := range []string{"", "/abs/path.go", "../escape.go", "-flag.go", "a\\b.go", "a\nb.go"} {
-		if _, err := c.Preview(context.Background(), badPath, "package a\n"); err == nil {
+		if _, err := c.Preview(context.Background(), badPath, []byte("package a\n")); err == nil {
 			t.Errorf("Preview(%q) unexpectedly succeeded", badPath)
 		}
 	}
-	if _, err := c.Preview(context.Background(), "pkg/a.go", strings.Repeat("x", PreviewMaxSourceBytes+1)); err == nil {
+	if _, err := c.Preview(context.Background(), "pkg/a.go", []byte(strings.Repeat("x", PreviewMaxSourceBytes+1))); err == nil {
 		t.Error("Preview accepted oversized source")
 	}
 
-	rep, err := c.Preview(context.Background(), "pkg/a.go", "package a\nfunc Run() int { return 1 }\n")
+	rep, err := c.Preview(context.Background(), "pkg/a.go", []byte("package a\nfunc Run() int { return 1 }\n"))
 	if err != nil {
 		t.Fatalf("Preview CLI: %v", err)
 	}
@@ -182,7 +182,7 @@ func TestClientPreviewUsesWarmMCP(t *testing.T) {
 	c := NewWarm(wrapper, root)
 	defer func() { _ = c.Close() }()
 
-	rep, err := c.Preview(context.Background(), "pkg/a.go", "package a\nfunc Run() int { return 1 }\n")
+	rep, err := c.Preview(context.Background(), "pkg/a.go", []byte("package a\nfunc Run() int { return 1 }\n"))
 	if err != nil {
 		t.Fatalf("Preview over warm MCP: %v", err)
 	}
