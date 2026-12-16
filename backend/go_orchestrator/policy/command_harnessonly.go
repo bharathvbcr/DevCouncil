@@ -344,6 +344,11 @@ func harnessOnlyViolation(clause string) string {
 	if reason := harnessOnlyIn(clause, 0); reason != "" {
 		return reason
 	}
+	if stripped := withoutRedirections(clause); stripped != clause {
+		if reason := harnessOnlyIn(stripped, 0); reason != "" {
+			return reason
+		}
+	}
 	if strings.Contains(clause, `\`) {
 		return harnessOnlyIn(strings.ReplaceAll(clause, `\`, "/"), 0)
 	}
@@ -461,6 +466,10 @@ func commandSegments(text string) []string {
 }
 
 func hostReviewWrite(args []shellWord) string {
+	args, reason := withoutHostProgressOption(args)
+	if reason != "" {
+		return reason
+	}
 	if len(args) == 0 {
 		return ""
 	}
