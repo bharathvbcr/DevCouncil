@@ -1805,6 +1805,14 @@ const TOOLS: &[ToolDef] = &[
         budget_note: None,
     },
     ToolDef {
+        name: "devmap_merge_queue_plan",
+        cmd: "merge_queue_plan",
+        category: ToolCategory::DiffAudit,
+        blurb: "N-by-N merge queue risk & batch planner",
+        narrowing_params: &["limit", "max_targets"],
+        budget_note: None,
+    },
+    ToolDef {
         name: "devmap_workspace_clones",
         cmd: "workspace_clones",
         category: ToolCategory::Workspace,
@@ -2938,6 +2946,33 @@ as a change that affects nothing.",
                 "additionalProperties": false
             }),
         ),
+        "merge_queue_plan" => (
+            "Plan an N-by-N merge queue across up to 32 git branches/revisions or worktree directory paths against the shared base CSR graph. Computes each target's dirty node bitmap once per call, evaluates layered blast radius, classifies every conflicting pair by direct symbol overlap, path add/add collision, and 1-hop caller/callee adjacency, scores per-target merge risk, sorts lowest-risk-first with topological tie-breaking, and partitions targets into zero-conflict compatible landing batches. Returns `status` (`clean`, `conflicts`, or `degraded`), `verified`, and `has_conflicts` (`null` when degraded so callers fall back safely to `git merge-tree` and FIFO ordering).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "targets": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": devmap_query::MAX_MERGE_QUEUE_TARGETS,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+                        "description": "List of 1 to 32 git branch/revision names or worktree directory paths to plan."
+                    },
+                    "base_ref": {"type": "string", "maxLength": 4096,
+                        "description": "Optional base commit or ref to diff against (defaults to the indexed generation's HEAD SHA)."},
+                    "limit": {"type": "integer", "minimum": 1,
+                        "maximum": devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT,
+                        "default": devmap_query::DEFAULT_SEMANTIC_CONFLICTS_LIMIT,
+                        "description": "Maximum symbol diagnostic entries returned per conflict edge category."},
+                    "max_targets": {"type": "integer", "minimum": 1,
+                        "maximum": devmap_query::MAX_MERGE_QUEUE_TARGETS,
+                        "default": devmap_query::DEFAULT_MERGE_QUEUE_MAX_TARGETS,
+                        "description": "Maximum number of targets analyzed in one planning call (capped at 32)."}
+                },
+                "required": ["targets"],
+                "additionalProperties": false
+            }),
+        ),
         "workspace_clones" => (
             "Find exact, structural, and near-duplicate code across whole symbols and sub-function AST blocks in every healthy repository this repository's own workspace registry declares, using persisted signatures, MinHash sketches, and block candidates without re-parsing source files. Excludes test paths by default (`include_tests: true` opts in). Every member carries `repo` and `repository.root`. Filter by `kind` (`exact`, `structural`, or `near`), `granularity` (`symbols`, `blocks`, or `all`), `min_similarity`, `min_nodes`, or `cross_repo_only` (groups spanning 2+ repositories). Read `unavailable` and `walk_incomplete_reasons` before treating an empty `groups` list as clean; `signed_symbols` and `unsigned_symbols` give the denominator across queried stores.",
             json!({
@@ -3844,6 +3879,32 @@ Candidate list to verify, not a delete list.",
                 "target_a", "target_b", "status", "verified", "csr_graph_available",
                 "has_conflicts", "direct_dirty_node_overlap", "caller_callee_linked_nodes",
                 "direct_symbols", "caller_callee_links", "diagnostics_truncated", "truncated"
+            ],
+            "additionalProperties": true
+        }),
+        "merge_queue_plan" => json!({
+            "type": "object",
+            "properties": {
+                "status": {"type": "string", "enum": ["clean", "conflicts", "degraded"]},
+                "verified": {"type": "boolean"},
+                "csr_graph_available": {"type": "boolean"},
+                "csr_generation": {"type": ["integer", "null"]},
+                "base_head_sha": {"type": ["string", "null"]},
+                "degraded_reason": {"type": ["string", "null"]},
+                "diagnostic_note": {"type": ["string", "null"]},
+                "has_conflicts": {"type": ["boolean", "null"]},
+                "targets_requested": {"type": "integer"},
+                "targets_analyzed": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "targets": {"type": "array"},
+                "recommended_order": {"type": "array", "items": {"type": "string"}},
+                "conflict_matrix": {"type": "array"},
+                "compatible_batches": {"type": "array"}
+            },
+            "required": [
+                "status", "verified", "csr_graph_available", "has_conflicts",
+                "targets_requested", "targets_analyzed", "truncated",
+                "targets", "recommended_order", "conflict_matrix", "compatible_batches"
             ],
             "additionalProperties": true
         }),

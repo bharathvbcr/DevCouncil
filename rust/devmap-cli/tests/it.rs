@@ -125,6 +125,7 @@ mod paths_answers_without_opening_a_store;
 mod phase1_status_doctor_mcp;
 // Both of its tests read Linux `/proc`; on other targets it would compile to
 // nothing but unused helpers.
+mod merge_queue_plan_cli;
 #[cfg(target_os = "linux")]
 mod process_inspection_hardening;
 mod receiver_aware_shadowing_cli;
