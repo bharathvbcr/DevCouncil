@@ -1181,8 +1181,9 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v129 adds AST-level `is_test_scoped` tagging for test files, Rust
         // `#[cfg(test)]` items and test-harness entry points (stamped 124 on its branch).
         // v130 normalizes Rust postfix `?` try-expression call receivers to the inner expression plus a `?` marker (pull request #571).
+        // v131 records intermediate lowercase Rust scoped-path module segments as `TypeQualifier` with no `assigned_to` (pull request #572).
         EXTRACTION_SCHEMA_VERSION,
-        "130",
+        "131",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

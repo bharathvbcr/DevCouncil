@@ -155,3 +155,75 @@ fn rust_extraction_records_current_qualifier_facts_version() {
     const { assert!(RUST_MACRO_FACTS_VERSION >= 3) };
     assert_eq!(facts_version, Some(RUST_MACRO_FACTS_VERSION));
 }
+
+#[test]
+fn rust_intermediate_path_segments_are_reclassified_as_type_qualifiers() {
+    let source = r#"
+pub fn caller() -> u32 {
+    let x: crate::handlers::alpha::Item = crate::handlers::alpha::make_item();
+    let v = crate::model::Kind::Variant;
+    let c = crate::config::MAX_LIMIT;
+    let _ = (x, v, c);
+    Zzrecv::zzpp()
+}
+"#;
+    let ext = extract_file("src/caller.rs", source);
+
+    // Intermediate module segments in calls, types, and value paths must be
+    // `TypeQualifier` with `assigned_to: None` (never `ReferenceKind::Name`).
+    for segment in ["handlers", "alpha", "model", "config"] {
+        let as_name: Vec<_> = ext
+            .references
+            .iter()
+            .filter(|r| r.name == segment && r.kind == ReferenceKind::Name)
+            .collect();
+        assert!(
+            as_name.is_empty(),
+            "intermediate Rust module segment `{segment}` must not be emitted as ReferenceKind::Name: {as_name:?}"
+        );
+        let as_tq: Vec<_> = ext
+            .references
+            .iter()
+            .filter(|r| r.name == segment && r.kind == ReferenceKind::TypeQualifier)
+            .collect();
+        assert!(
+            !as_tq.is_empty(),
+            "intermediate Rust module segment `{segment}` must be emitted as ReferenceKind::TypeQualifier"
+        );
+        assert!(
+            as_tq.iter().all(|r| r.assigned_to.is_none()),
+            "reclassified intermediate segment `{segment}` must have assigned_to: None: {as_tq:?}"
+        );
+    }
+
+    // Bare path head (`Zzrecv` in `Zzrecv::zzpp()`) stays `ReferenceKind::Name`.
+    assert!(
+        ext.references
+            .iter()
+            .any(|r| r.name == "Zzrecv" && r.kind == ReferenceKind::Name),
+        "bare path head `Zzrecv` must stay ReferenceKind::Name"
+    );
+
+    // UpperCamelCase intermediate type segment (`Kind` in `crate::model::Kind::Variant`)
+    // stays `ReferenceKind::Name` so type/enum liveness references remain resolvable.
+    assert!(
+        ext.references
+            .iter()
+            .any(|r| r.name == "Kind" && r.kind == ReferenceKind::Name),
+        "UpperCamelCase intermediate type segment `Kind` must stay ReferenceKind::Name"
+    );
+
+    // Terminal value path segments (`Variant`, `MAX_LIMIT`) stay `ReferenceKind::Name`.
+    assert!(
+        ext.references
+            .iter()
+            .any(|r| r.name == "Variant" && r.kind == ReferenceKind::Name),
+        "terminal segment `Variant` must stay ReferenceKind::Name"
+    );
+    assert!(
+        ext.references
+            .iter()
+            .any(|r| r.name == "MAX_LIMIT" && r.kind == ReferenceKind::Name),
+        "terminal segment `MAX_LIMIT` must stay ReferenceKind::Name"
+    );
+}

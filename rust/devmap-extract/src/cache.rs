@@ -1123,7 +1123,16 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// row carries the raw `try_expression` text as the receiver, which the
 /// resolver's call-result and `?` peeling rungs cannot read. (Pull request
 /// #571 did not bump; the wave 7 merge takes 130.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "130";
+///
+/// v131 records the intermediate lowercase module segments of a Rust
+/// `scoped_identifier` / `scoped_type_identifier` path (`handlers` and
+/// `alpha` of `crate::handlers::alpha::cmd()`, `sync` and `mpsc` of
+/// `std::sync::mpsc::Receiver`) as `TypeQualifier` with `assigned_to: None`
+/// instead of `Name`, keeping bare path heads and `UpperCamelCase` type
+/// segments as `Name`. A v130 Rust row still emits those segments as `Name`
+/// rows that land in `module_path` / `external`. (Pull request #572 stamped
+/// 127 on its branch; the wave 7 merge takes 131.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "131";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
