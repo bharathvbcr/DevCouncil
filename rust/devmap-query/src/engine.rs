@@ -3626,6 +3626,7 @@ path, or `file::symbol` for both `from` and `to`"
                 resp.dead_clusters = Some(Vec::new());
                 resp.unreachable_files = Some(Vec::new());
                 resp.unwired_candidates = Some(Vec::new());
+                resp.unwired_candidates_detailed = Some(Vec::new());
                 resp.delta_basis = delta_basis;
                 return Ok(resp);
             }
@@ -3708,10 +3709,12 @@ path, or `file::symbol` for both `from` and `to`"
                 if let (Some(ref mut head_unwired), Some(base_unwired)) =
                     (&mut unwired, base_page.unwired)
                 {
-                    head_unwired.paths = crate::delta::diff_string_paths(
-                        std::mem::take(&mut head_unwired.paths),
-                        &base_unwired.paths,
-                    );
+                    let base_set: std::collections::HashSet<&str> =
+                        base_unwired.paths.iter().map(String::as_str).collect();
+                    let mut head_detailed = head_unwired.resolved_candidates();
+                    head_detailed.retain(|c| !base_set.contains(c.path.as_str()));
+                    head_unwired.paths = head_detailed.iter().map(|c| c.path.clone()).collect();
+                    head_unwired.candidates = head_detailed;
                 }
             }
 
@@ -3747,8 +3750,11 @@ path, or `file::symbol` for both `from` and `to`"
             if let Some(reason) = unwired_dropped {
                 response.unwired_incomplete = Some(reason);
             } else if let Some(scan) = unwired {
+                let detailed = scan.resolved_candidates();
+                let paths: Vec<String> = detailed.iter().map(|c| c.path.clone()).collect();
                 response.unwired_excluded = Some(scan.excluded());
-                response.unwired_candidates = Some(scan.paths);
+                response.unwired_candidates = Some(paths);
+                response.unwired_candidates_detailed = Some(detailed);
             } else {
                 response.unwired_incomplete = Some(
                     "unwired scan was not recorded for this generation; run `devmap build` to compute it"
@@ -6112,6 +6118,7 @@ path, or `file::symbol` for both `from` and `to`"
                 dead_clusters_incomplete: None,
                 unreachable_files: None,
                 unwired_candidates: None,
+                unwired_candidates_detailed: None,
                 unwired_excluded: None,
                 unwired_incomplete: None,
                 excluded: None,

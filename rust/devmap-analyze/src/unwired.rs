@@ -21,12 +21,93 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 /// in-process.
 const EXTRACTED_FLOOR_MILLIS: i64 = 900;
 
+/// Confidence for a file with zero inbound authoring edges on a complete corpus.
+pub const UNWIRED_DIRECT_CONFIDENCE: f32 = 0.90;
+/// Confidence for a file whose authoring importers were themselves peeled as unwired.
+pub const UNWIRED_PEELED_CHAIN_CONFIDENCE: f32 = 0.75;
+/// Confidence for a file inside an isolated import cycle (or tail off one).
+pub const UNWIRED_ISOLATED_CYCLE_CONFIDENCE: f32 = 0.60;
+/// Conservative fallback confidence for legacy persisted [`UnwiredScan`] records
+/// written before per-candidate confidence was stored.
+pub const UNWIRED_LEGACY_CONFIDENCE: f32 = 0.50;
+
+/// How the unwired scan proved a file has no live production wiring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnwiredReason {
+    /// File has zero inbound authoring wiring edges directly.
+    DirectZeroInbound,
+    /// File had inbound edges only from other unwired files (Phase 1 Kahn peeling).
+    PeeledDeadChain,
+    /// File sits in an isolated import cycle or tail off one (Phase 2 Tarjan SCC).
+    IsolatedImportCycle,
+}
+
+impl UnwiredReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectZeroInbound => "direct_zero_inbound",
+            Self::PeeledDeadChain => "peeled_dead_chain",
+            Self::IsolatedImportCycle => "isolated_import_cycle",
+        }
+    }
+}
+
+/// One unwired production file with calibrated confidence and provenance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnwiredCandidate {
+    pub path: String,
+    pub confidence: f32,
+    pub reason: UnwiredReason,
+}
+
+/// Calibrate unwired confidence from provenance reason and corpus completeness.
+///
+/// Partial coverage (`excluded_coverage_loss > 0` or `excluded_import_blind > 0`)
+/// degrades confidence below the `0.90` extracted tier so missing importers
+/// never read as high-certainty unwired findings.
+pub fn calibrate_unwired_confidence(
+    reason: UnwiredReason,
+    excluded_coverage_loss: usize,
+    excluded_import_blind: usize,
+) -> f32 {
+    let base = match reason {
+        UnwiredReason::DirectZeroInbound => UNWIRED_DIRECT_CONFIDENCE,
+        UnwiredReason::PeeledDeadChain => UNWIRED_PEELED_CHAIN_CONFIDENCE,
+        UnwiredReason::IsolatedImportCycle => UNWIRED_ISOLATED_CYCLE_CONFIDENCE,
+    };
+    degrade_unwired_confidence(base, excluded_coverage_loss, excluded_import_blind)
+}
+
+fn degrade_unwired_confidence(
+    base: f32,
+    excluded_coverage_loss: usize,
+    excluded_import_blind: usize,
+) -> f32 {
+    let mut conf = base;
+    if excluded_coverage_loss > 0 {
+        conf = (conf - 0.15).min(0.75);
+    }
+    if excluded_import_blind > 0 {
+        conf = (conf - 0.10).min(0.80);
+    }
+    if excluded_coverage_loss > 0 && excluded_import_blind > 0 {
+        conf = conf.min(0.65);
+    }
+    ((conf.clamp(0.30, 1.0)) * 100.0).round() / 100.0
+}
+
 /// Result of scanning a corpus for unwired source files, alongside the counts
 /// of files excluded by each gate so an empty list can be distinguished from a
 /// corpus the gates swallowed.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UnwiredScan {
     pub paths: Vec<String>,
+    /// Per-file unwired candidates with calibrated confidence and provenance.
+    /// Empty on older persisted generations that only stored `paths`; use
+    /// [`Self::resolved_candidates`] for backward-compatible reading.
+    #[serde(default)]
+    pub candidates: Vec<UnwiredCandidate>,
     /// Files dropped because their own imports were never extracted.
     #[serde(default)]
     pub excluded_coverage_loss: usize,
@@ -89,6 +170,53 @@ impl UnwiredScan {
             excluded_exempt: self.excluded_exempt,
             excluded_directory_unit: self.excluded_directory_unit,
         }
+    }
+
+    /// Return per-file candidates, synthesizing conservative fallback records
+    /// for legacy persisted scans that recorded `paths` without `candidates`.
+    pub fn resolved_candidates(&self) -> Vec<UnwiredCandidate> {
+        if !self.candidates.is_empty() || self.paths.is_empty() {
+            return self.candidates.clone();
+        }
+        let fallback_conf = degrade_unwired_confidence(
+            UNWIRED_LEGACY_CONFIDENCE,
+            self.excluded_coverage_loss,
+            self.excluded_import_blind,
+        );
+        self.paths
+            .iter()
+            .map(|path| UnwiredCandidate {
+                path: path.clone(),
+                confidence: fallback_conf,
+                reason: UnwiredReason::DirectZeroInbound,
+            })
+            .collect()
+    }
+
+    /// Retain only candidates whose path satisfies `pred`, keeping `paths` and
+    /// `candidates` synchronized.
+    pub fn retain_paths<F>(&mut self, mut pred: F)
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.paths.retain(|p| pred(p));
+        self.candidates.retain(|c| pred(&c.path));
+    }
+
+    /// Filter candidates by `min_confidence` (compared in milliconfidence) and
+    /// synchronize `paths` to match the surviving candidates.
+    pub fn filter_by_confidence(&mut self, min_confidence: f32) {
+        if min_confidence <= 0.0 {
+            if self.candidates.is_empty() && !self.paths.is_empty() {
+                self.candidates = self.resolved_candidates();
+            }
+            return;
+        }
+        let min_millis = confidence_millis(min_confidence);
+        let mut resolved = self.resolved_candidates();
+        resolved.retain(|c| confidence_millis(c.confidence) >= min_millis);
+        self.paths = resolved.iter().map(|c| c.path.clone()).collect();
+        self.candidates = resolved;
     }
 }
 
@@ -352,7 +480,7 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
     }
 
     let n = is_peelable.len();
-    let mut unwired = vec![false; n];
+    let mut unwired_reason: Vec<Option<UnwiredReason>> = vec![None; n];
 
     // Phase 1: Kahn-style iterative peeling over the file dependency graph.
     // Any peelable candidate whose only authoring importers are themselves
@@ -362,15 +490,18 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
     let mut queue: VecDeque<u32> = VecDeque::new();
     for id in 0..n {
         if is_peelable[id] && in_degree[id] == 0 {
-            unwired[id] = true;
+            unwired_reason[id] = Some(UnwiredReason::DirectZeroInbound);
             queue.push_back(id as u32);
         }
     }
     while let Some(u) = queue.pop_front() {
         for &v in &out_adj[u as usize] {
             in_degree[v as usize] = in_degree[v as usize].saturating_sub(1);
-            if in_degree[v as usize] == 0 && is_peelable[v as usize] && !unwired[v as usize] {
-                unwired[v as usize] = true;
+            if in_degree[v as usize] == 0
+                && is_peelable[v as usize]
+                && unwired_reason[v as usize].is_none()
+            {
+                unwired_reason[v as usize] = Some(UnwiredReason::PeeledDeadChain);
                 queue.push_back(v);
             }
         }
@@ -384,7 +515,7 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
     let mut residual_id_of: Vec<u32> = vec![u32::MAX; n];
     let mut orig_id_of: Vec<u32> = Vec::new();
     for id in 0..n {
-        if !unwired[id] {
+        if unwired_reason[id].is_none() {
             residual_id_of[id] = orig_id_of.len() as u32;
             orig_id_of.push(id as u32);
         }
@@ -436,7 +567,8 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
             if all_inbound_unwired {
                 comp_unwired[comp_id] = true;
                 for &res_id in members {
-                    unwired[orig_id_of[res_id as usize] as usize] = true;
+                    unwired_reason[orig_id_of[res_id as usize] as usize] =
+                        Some(UnwiredReason::IsolatedImportCycle);
                 }
             }
         }
@@ -449,20 +581,20 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
     let mut excluded_not_code_reasons: BTreeMap<String, usize> = BTreeMap::new();
     let mut excluded_exempt = 0usize;
     let mut excluded_directory_unit = 0usize;
-    let mut candidates: Vec<String> = Vec::new();
+    let mut unwired_items: Vec<(String, UnwiredReason)> = Vec::new();
 
     for ext in extractions {
         let id = id_of[ext.file_path.as_str()] as usize;
         if is_peelable[id] {
-            if unwired[id] {
-                candidates.push(ext.file_path.clone());
+            if let Some(reason) = unwired_reason[id] {
+                unwired_items.push((ext.file_path.clone(), reason));
             }
             continue;
         }
         // Wiring evidence first, and uncounted: a file something live depends
         // on is not *excluded* from the finding, it simply is not one.
         let has_live_wiring = reached_dynamically(&ext.file_path, &dynamic_forms)
-            || in_adj[id].iter().any(|&src| !unwired[src as usize]);
+            || in_adj[id].iter().any(|&src| unwired_reason[src as usize].is_none());
         if has_live_wiring {
             continue;
         }
@@ -493,11 +625,25 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
             continue;
         }
     }
-    candidates.sort();
-    candidates.dedup();
+    unwired_items.sort_by(|a, b| a.0.cmp(&b.0));
+    unwired_items.dedup_by(|a, b| a.0 == b.0);
+    let detailed_candidates: Vec<UnwiredCandidate> = unwired_items
+        .into_iter()
+        .map(|(path, reason)| UnwiredCandidate {
+            path,
+            confidence: calibrate_unwired_confidence(
+                reason,
+                excluded_coverage_loss,
+                excluded_import_blind,
+            ),
+            reason,
+        })
+        .collect();
+    let paths: Vec<String> = detailed_candidates.iter().map(|c| c.path.clone()).collect();
     excluded_import_blind_paths.sort();
     UnwiredScan {
-        paths: candidates,
+        paths,
+        candidates: detailed_candidates,
         excluded_coverage_loss,
         excluded_import_blind,
         excluded_import_blind_paths,
@@ -685,6 +831,93 @@ mod tests {
             summary.unwired.is_none(),
             "older generations without unwired must report None, not empty"
         );
+    }
+
+    #[test]
+    fn unwired_candidates_distinguish_reasons_and_calibrate_confidence() {
+        // Direct zero inbound: src/direct.ts
+        // Peeled dead chain: src/direct.ts -> src/chained.ts
+        // Isolated import cycle: src/cycle_a.ts <-> src/cycle_b.ts
+        let extractions = vec![
+            synthetic_extraction("src/direct.ts", "typescript", vec![]),
+            synthetic_extraction("src/chained.ts", "typescript", vec![]),
+            synthetic_extraction("src/cycle_a.ts", "typescript", vec![]),
+            synthetic_extraction("src/cycle_b.ts", "typescript", vec![]),
+        ];
+        let edges = vec![
+            import_edge("src/direct.ts", "src/chained.ts"),
+            import_edge("src/cycle_a.ts", "src/cycle_b.ts"),
+            import_edge("src/cycle_b.ts", "src/cycle_a.ts"),
+        ];
+        let scan = unwired_candidates(&extractions, &edges);
+        assert_eq!(scan.paths.len(), 4);
+        assert_eq!(scan.candidates.len(), 4);
+
+        let by_path: HashMap<&str, &UnwiredCandidate> = scan
+            .candidates
+            .iter()
+            .map(|c| (c.path.as_str(), c))
+            .collect();
+
+        let direct = by_path["src/direct.ts"];
+        assert_eq!(direct.reason, UnwiredReason::DirectZeroInbound);
+        assert_eq!(direct.confidence, UNWIRED_DIRECT_CONFIDENCE);
+
+        let chained = by_path["src/chained.ts"];
+        assert_eq!(chained.reason, UnwiredReason::PeeledDeadChain);
+        assert_eq!(chained.confidence, UNWIRED_PEELED_CHAIN_CONFIDENCE);
+
+        let cycle_a = by_path["src/cycle_a.ts"];
+        let cycle_b = by_path["src/cycle_b.ts"];
+        assert_eq!(cycle_a.reason, UnwiredReason::IsolatedImportCycle);
+        assert_eq!(cycle_b.reason, UnwiredReason::IsolatedImportCycle);
+        assert_eq!(cycle_a.confidence, UNWIRED_ISOLATED_CYCLE_CONFIDENCE);
+        assert!(direct.confidence > chained.confidence);
+        assert!(chained.confidence > cycle_a.confidence);
+    }
+
+    #[test]
+    fn unwired_confidence_degrades_on_partial_coverage() {
+        let mut broken = synthetic_extraction("src/broken.ts", "typescript", vec![]);
+        broken.parse_outcome = ParseOutcome::Failed {
+            reason: "syntax error".to_string(),
+        };
+        let extractions = vec![
+            synthetic_extraction("src/direct.ts", "typescript", vec![]),
+            broken,
+        ];
+        let scan = unwired_candidates(&extractions, &[]);
+        assert_eq!(scan.excluded_coverage_loss, 1);
+        assert_eq!(scan.candidates.len(), 1);
+        assert!(
+            scan.candidates[0].confidence < UNWIRED_DIRECT_CONFIDENCE,
+            "partial coverage must degrade unwired confidence below {}: got {}",
+            UNWIRED_DIRECT_CONFIDENCE,
+            scan.candidates[0].confidence
+        );
+    }
+
+    #[test]
+    fn legacy_unwired_scan_without_candidates_falls_back_conservatively() {
+        let legacy = r#"{
+            "paths": ["src/old_orphan.ts"],
+            "excluded_coverage_loss": 0,
+            "excluded_import_blind": 0
+        }"#;
+        let mut scan: UnwiredScan =
+            serde_json::from_str(legacy).expect("legacy UnwiredScan must deserialize");
+        assert!(scan.candidates.is_empty());
+        let resolved = scan.resolved_candidates();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].path, "src/old_orphan.ts");
+        assert!(
+            resolved[0].confidence <= UNWIRED_LEGACY_CONFIDENCE,
+            "legacy fallback must not fabricate high confidence: {}",
+            resolved[0].confidence
+        );
+        scan.filter_by_confidence(0.9);
+        assert!(scan.paths.is_empty());
+        assert!(scan.candidates.is_empty());
     }
 
     #[cfg(feature = "parse")]

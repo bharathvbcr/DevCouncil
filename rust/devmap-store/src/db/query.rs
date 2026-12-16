@@ -2402,7 +2402,12 @@ impl Store {
                     scan.unreachable_files.retain(|p| matches_file(p));
                 }
                 if let Some(ref mut scan) = unwired {
-                    scan.paths.retain(|p| matches_file(p));
+                    scan.retain_paths(matches_file);
+                }
+            }
+            if f.min_confidence > 0.0 {
+                if let Some(ref mut scan) = unwired {
+                    scan.filter_by_confidence(f.min_confidence);
                 }
             }
         }

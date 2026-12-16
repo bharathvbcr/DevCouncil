@@ -371,6 +371,11 @@ pub struct Response<T> {
     /// see [`Self::unwired_incomplete`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unwired_candidates: Option<Vec<String>>,
+    /// Per-file unwired candidates with calibrated confidence and provenance
+    /// reason (`direct_zero_inbound`, `peeled_dead_chain`, or
+    /// `isolated_import_cycle`). Filtered identically to [`Self::unwired_candidates`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwired_candidates_detailed: Option<Vec<devmap_analyze::UnwiredCandidate>>,
     /// Coverage / exclusion counts for [`Self::unwired_candidates`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unwired_excluded: Option<devmap_analyze::UnwiredExcluded>,

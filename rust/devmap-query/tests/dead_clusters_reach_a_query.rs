@@ -612,3 +612,95 @@ fn root_go_package_and_non_authoring_dynamic_imports_end_to_end() {
         "vendored dynamic import must not clear stranded production file: {unwired:?}"
     );
 }
+
+#[test]
+fn dead_filter_min_confidence_filters_unwired_candidates_and_detailed_identically() {
+    // src/direct.py (direct_zero_inbound, 0.90) -> src/chained.py (peeled_dead_chain, 0.75)
+    // src/cycle_a.py <-> src/cycle_b.py (isolated_import_cycle, 0.60)
+    let extractions = vec![
+        extract_file("src/direct.py", "from src import chained\ndef d(): return chained.c()\n"),
+        extract_file("src/chained.py", "def c(): return 1\n"),
+        extract_file("src/cycle_a.py", "from src import cycle_b\ndef a(): return cycle_b.b()\n"),
+        extract_file("src/cycle_b.py", "from src import cycle_a\ndef b(): return cycle_a.a()\n"),
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = analyze(&extractions, &resolution);
+
+    let store = Store::open_in_memory().expect("store");
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .expect("save");
+    let engine = StoreQueryEngine::new(&store);
+
+    // Unfiltered: all 4 files present, detailed matches legacy string array.
+    let all = engine.dead_symbols(4_000).expect("dead unfiltered");
+    let all_paths = all.unwired_candidates.as_ref().expect("unwired_candidates");
+    let all_detailed = all
+        .unwired_candidates_detailed
+        .as_ref()
+        .expect("unwired_candidates_detailed");
+    assert_eq!(all_paths.len(), 4, "all 4 files unwired: {all_paths:?}");
+    assert_eq!(
+        all_paths,
+        &all_detailed
+            .iter()
+            .map(|c| c.path.clone())
+            .collect::<Vec<_>>()
+    );
+
+    // min_confidence = 0.85: only direct_zero_inbound (0.90) survives.
+    let high = engine
+        .dead_symbols_filtered(4_000, None, 0.85)
+        .expect("dead min_confidence 0.85");
+    let high_paths = high.unwired_candidates.as_ref().expect("high paths");
+    let high_detailed = high
+        .unwired_candidates_detailed
+        .as_ref()
+        .expect("high detailed");
+    assert_eq!(high_paths, &vec!["src/direct.py".to_string()]);
+    assert_eq!(high_detailed.len(), 1);
+    assert_eq!(high_detailed[0].path, "src/direct.py");
+    assert_eq!(
+        high_detailed[0].reason,
+        devmap_analyze::UnwiredReason::DirectZeroInbound
+    );
+
+    // min_confidence = 0.70: direct (0.90) + peeled chain (0.75) survive, cycle (0.60) filtered out.
+    let mid = engine
+        .dead_symbols_filtered(4_000, None, 0.70)
+        .expect("dead min_confidence 0.70");
+    let mid_paths = mid.unwired_candidates.as_ref().expect("mid paths");
+    let mid_detailed = mid
+        .unwired_candidates_detailed
+        .as_ref()
+        .expect("mid detailed");
+    assert_eq!(
+        mid_paths,
+        &vec!["src/chained.py".to_string(), "src/direct.py".to_string()]
+    );
+    assert_eq!(
+        mid_paths,
+        &mid_detailed
+            .iter()
+            .map(|c| c.path.clone())
+            .collect::<Vec<_>>()
+    );
+
+    // min_confidence = 0.99: zero unwired candidates survive.
+    let strict = engine
+        .dead_symbols_filtered(4_000, None, 0.99)
+        .expect("dead min_confidence 0.99");
+    assert_eq!(
+        strict.unwired_candidates.as_ref().expect("strict paths"),
+        &Vec::<String>::new()
+    );
+    assert_eq!(
+        strict
+            .unwired_candidates_detailed
+            .as_ref()
+            .expect("strict detailed"),
+        &Vec::<devmap_analyze::UnwiredCandidate>::new()
+    );
+}

@@ -70,7 +70,11 @@ pub use model::*;
 pub use pdg::*;
 pub use resolution_rate::{resolution_rate, LanguageResolution, Permille, ResolutionRate};
 pub use traversal::*;
-pub use unwired::{unwired_candidates, UnwiredExcluded, UnwiredScan};
+pub use unwired::{
+    calibrate_unwired_confidence, unwired_candidates, UnwiredCandidate, UnwiredExcluded,
+    UnwiredReason, UnwiredScan, UNWIRED_DIRECT_CONFIDENCE, UNWIRED_ISOLATED_CYCLE_CONFIDENCE,
+    UNWIRED_LEGACY_CONFIDENCE, UNWIRED_PEELED_CHAIN_CONFIDENCE,
+};
 
 use devmap_extract::model::*;
 use devmap_resolve::model::*;

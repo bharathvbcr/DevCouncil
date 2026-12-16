@@ -433,6 +433,9 @@ pub struct FederatedDeadReport {
     /// Namespaced `<repo>::<file_path>` production files with no inbound wiring in the supergraph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unwired_candidates: Option<Vec<String>>,
+    /// Per-file unwired candidates with calibrated confidence and provenance reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwired_candidates_detailed: Option<Vec<devmap_analyze::UnwiredCandidate>>,
     /// Gate exclusion counts from the supergraph unwired scan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unwired_excluded: Option<devmap_analyze::UnwiredExcluded>,
@@ -4194,6 +4197,7 @@ fn federate_dead_in_with_limits(
         dead_clusters_incomplete,
         mut unreachable_files,
         mut unwired_candidates,
+        mut unwired_candidates_detailed,
         unwired_excluded,
         unwired_incomplete,
     ) = if let Some(reason) = supergraph_budget_reason.or(supergraph_refused_reason) {
@@ -4201,6 +4205,7 @@ fn federate_dead_in_with_limits(
             None,
             0,
             Some(reason.clone()),
+            None,
             None,
             None,
             None,
@@ -4219,6 +4224,7 @@ fn federate_dead_in_with_limits(
             None,
             0,
             Some(reason.clone()),
+            None,
             None,
             None,
             None,
@@ -4284,13 +4290,15 @@ fn federate_dead_in_with_limits(
                 )
             };
         let unwired_excl = Some(unwired_scan.excluded());
-        let unwired_paths = Some(unwired_scan.paths);
+        let unwired_detailed = unwired_scan.resolved_candidates();
+        let unwired_paths: Vec<String> = unwired_detailed.iter().map(|c| c.path.clone()).collect();
         (
             clusters,
             truncated_clusters,
             clusters_incomplete,
             unreachable,
-            unwired_paths,
+            Some(unwired_paths),
+            Some(unwired_detailed),
             unwired_excl,
             None,
         )
@@ -4507,7 +4515,22 @@ fn federate_dead_in_with_limits(
             matches_repo(repo) && matches_path(repo, file_path) && matches_language(repo, file_path)
         });
     }
-    if let Some(ref mut paths) = unwired_candidates {
+    if let Some(ref mut detailed) = unwired_candidates_detailed {
+        let min_millis = filter
+            .filter(|f| f.min_confidence > 0.0)
+            .map(|f| devmap_extract::model::confidence_millis(f.min_confidence));
+        detailed.retain(|cand| {
+            let (repo, file_path) = split_namespaced_path(&cand.path);
+            let conf_ok = min_millis.is_none_or(|min| {
+                devmap_extract::model::confidence_millis(cand.confidence) >= min
+            });
+            conf_ok
+                && matches_repo(repo)
+                && matches_path(repo, file_path)
+                && matches_language(repo, file_path)
+        });
+        unwired_candidates = Some(detailed.iter().map(|c| c.path.clone()).collect());
+    } else if let Some(ref mut paths) = unwired_candidates {
         paths.retain(|namespaced| {
             let (repo, file_path) = split_namespaced_path(namespaced);
             matches_repo(repo) && matches_path(repo, file_path) && matches_language(repo, file_path)
@@ -4585,6 +4608,7 @@ fn federate_dead_in_with_limits(
         dead_clusters_incomplete,
         unreachable_files,
         unwired_candidates,
+        unwired_candidates_detailed,
         unwired_excluded,
         unwired_incomplete,
         excluded,
