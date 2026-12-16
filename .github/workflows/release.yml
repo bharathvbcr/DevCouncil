@@ -46,6 +46,12 @@ on:
   push:
     tags:
       - '**[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag name to stamp for a dry-run build and verification without publishing (e.g. v0.2.5)"
+        required: true
+        type: string
 
 # One run per workflow and ref: a newer push supersedes the one in flight.
 # Tag refs are never cancelled, so a release cannot be cut off by a later push.
@@ -66,7 +72,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "20"
       # The gate is cmd/dcrelease, a standard-library Go command: it needs Go
@@ -78,25 +84,53 @@ jobs:
       - name: Script tests
         run: |
           set -euo pipefail
-          node --test scripts/check-workflows.test.mjs
+          node --test scripts/check-workflows.test.mjs scripts/release-verify-gate.test.mjs
           go -C backend/go_orchestrator test ./devcouncil/release ./cmd/dcrelease -count=1
       - name: Release identity
         env:
           EVENT_NAME: ${{ github.event_name }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "push" ]; then
+          if [ "$EVENT_NAME" = "pull_request" ]; then
             go -C backend/go_orchestrator run ./cmd/dcrelease
             exit 0
           fi
           case "$RELEASE_TAG" in
-            *[!A-Za-z0-9._+-]*)
+            *[!A-Za-z0-9._+-]*|"")
               printf '%s\n' "refusing release tag with shell metacharacters" >&2
               exit 1
               ;;
           esac
           go -C backend/go_orchestrator run ./cmd/dcrelease --tag "$RELEASE_TAG"
+
+  # A tag push builds whatever commit it names. Require that commit to have
+  # passed ci.yml and applicable Rust CI workflows before plan or any build
+  # spends cross-platform runner minutes.
+  ci-gate:
+    name: CI gate
+    permissions:
+      "contents": "read"
+      "actions": "read"
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: "ubuntu-22.04"
+    outputs:
+      ci_run_url: ${{ steps.gate.outputs.run_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "20"
+      - name: Require passing CI runs at this commit
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: bash scripts/release-verify-gate.sh
 
   # Run 'dist plan' to determine what tasks we need to do. Opening the
   # GitHub Release is create-release, which is the job that needs contents: write.
@@ -105,11 +139,13 @@ jobs:
       "contents": "read"
     needs:
       - identity
+      - ci-gate
+    if: ${{ always() && needs.identity.result == 'success' && (needs.ci-gate.result == 'success' || (github.event_name == 'pull_request' && needs.ci-gate.result == 'skipped')) }}
     runs-on: "ubuntu-22.04"
     outputs:
       val: ${{ steps.plan.outputs.manifest }}
-      tag: ${{ !github.event.pull_request && github.ref_name || '' }}
-      publishing: ${{ !github.event.pull_request }}
+      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || (!github.event.pull_request && github.ref_name || '') }}
+      publishing: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
@@ -193,7 +229,7 @@ jobs:
       - id: plan
         env:
           IS_PULL_REQUEST: ${{ github.event.pull_request && 'true' || 'false' }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
@@ -201,7 +237,7 @@ jobs:
             dist plan --output-format=json > plan-dist-manifest.json
           else
             case "$RELEASE_TAG" in
-              *[!A-Za-z0-9._+-]*)
+              *[!A-Za-z0-9._+-]*|"")
                 printf '%s\n' "refusing release tag with shell metacharacters" >&2
                 exit 1
                 ;;
@@ -219,14 +255,14 @@ jobs:
 
   # Opens the GitHub Release before host uploads to it. Tag pushes only:
   # `dist host --steps=create` is the call that needs contents: write, and
-  # this job does not run on pull_request.
+  # this job does not run on pull_request or workflow_dispatch dry-runs.
   create-release:
     permissions:
       "contents": "write"
     needs:
       - identity
       - plan
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/') && needs.plan.outputs.publishing == 'true' }}
     runs-on: "ubuntu-22.04"
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -266,7 +302,7 @@ jobs:
     # Let the initial task tell us to not run (currently very blunt)
     needs:
       - plan
-    if: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include != null && (needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload') }}
+    if: ${{ fromJson(needs.plan.outputs.val).ci.github.artifacts_matrix.include != null && (needs.plan.outputs.publishing == 'true' || github.event_name == 'workflow_dispatch' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload') }}
     strategy:
       # Required: a failed Windows (or any) target must fail the release.
       # Never ship a silently missing platform. Kept by allow-dirty = ["ci"].
@@ -516,7 +552,7 @@ jobs:
     needs:
       - identity
       - plan
-    if: ${{ github.event_name != 'pull_request' && needs.plan.outputs.publishing == 'true' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name != 'pull_request' && needs.plan.outputs.publishing == 'true') }}
     strategy:
       fail-fast: true
       matrix:
@@ -542,9 +578,9 @@ jobs:
           cache: false
       - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-gusset
-      - name: Build release devmap, dcverify, and dcredact (schema 30)
+      - name: Build release devmap, dcverify, dcredact, and dc-parity
         working-directory: rust
-        run: cargo build --locked --release -p devmap-cli --bin devmap -p dc-verify --bin dcverify -p dc-redact-cli --bin dcredact
+        run: cargo build --locked --release -p devmap-cli --bin devmap -p dc-verify --bin dcverify -p dc-redact-cli --bin dcredact -p dc-parity --bin dc-parity
       - name: Build devcouncil and package verified standalone tarball + sha256
         shell: bash
         env:
@@ -560,12 +596,19 @@ jobs:
               exit 1
               ;;
           esac
+          EXPECTED_SCHEMA="$(jq -er '.devmap_store.current_schema_version' protocols/schema-versions/v1.json)"
+          case "$EXPECTED_SCHEMA" in
+            ''|*[!0-9]*)
+              printf 'ERROR: invalid devmap_store.current_schema_version in protocols/schema-versions/v1.json: %s\n' "$EXPECTED_SCHEMA" >&2
+              exit 1
+              ;;
+          esac
           DEVMAP_VER="$(./rust/target/release/devmap --version)"
           printf 'Built %s\n' "$DEVMAP_VER"
           case "$DEVMAP_VER" in
-            *"store schema 30"*) ;;
+            *"store schema ${EXPECTED_SCHEMA}"*) ;;
             *)
-              printf 'ERROR: expected devmap store schema 30, got: %s\n' "$DEVMAP_VER" >&2
+              printf 'ERROR: expected devmap store schema %s, got: %s\n' "$EXPECTED_SCHEMA" "$DEVMAP_VER" >&2
               exit 1
               ;;
           esac
@@ -598,6 +641,113 @@ jobs:
         with:
           name: artifacts-standalone-${{ matrix.os }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/standalone-out/*
+      - name: Upload dc-parity verifier for unpack check
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: verify-tool-dc-parity-${{ matrix.os }}-${{ matrix.arch }}
+          path: rust/target/release/dc-parity
+
+  # Download, checksum-verify, unpack into a clean directory, smoke-test all
+  # four binaries, and run dc-parity on each target OS before publishing.
+  verify-standalone-bundles:
+    name: verify-standalone-bundles (${{ matrix.os }}/${{ matrix.arch }})
+    permissions:
+      "contents": "read"
+    needs:
+      - plan
+      - build-standalone-bundles
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name != 'pull_request' && needs.plan.outputs.publishing == 'true') }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            os: linux
+            arch: amd64
+          - runner: macos-15
+            os: darwin
+            arch: arm64
+          - runner: macos-15-intel
+            os: darwin
+            arch: amd64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Download standalone bundle and checksum
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: artifacts-standalone-${{ matrix.os }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/standalone-verify
+      - name: Download dc-parity verifier
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verify-tool-dc-parity-${{ matrix.os }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/verify-tools
+      - name: Verify checksum, unpack, smoke-test binaries, and run dc-parity
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          BUNDLE_OS: ${{ matrix.os }}
+          BUNDLE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          case "$RELEASE_TAG" in
+            *[!A-Za-z0-9._+-]*|"")
+              printf '%s\n' "refusing release tag with shell metacharacters" >&2
+              exit 1
+              ;;
+          esac
+          EXPECTED_SCHEMA="$(jq -er '.devmap_store.current_schema_version' protocols/schema-versions/v1.json)"
+          case "$EXPECTED_SCHEMA" in
+            ''|*[!0-9]*)
+              printf 'ERROR: invalid devmap_store.current_schema_version in protocols/schema-versions/v1.json: %s\n' "$EXPECTED_SCHEMA" >&2
+              exit 1
+              ;;
+          esac
+
+          BUNDLE_DIR="${RUNNER_TEMP}/standalone-verify"
+          ASSET="devcouncil_${RELEASE_TAG}_${BUNDLE_OS}_${BUNDLE_ARCH}.tar.gz"
+          (
+            cd "$BUNDLE_DIR"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c "${ASSET}.sha256"
+            else
+              shasum -a 256 -c "${ASSET}.sha256"
+            fi
+          )
+
+          UNPACK_DIR="$(mktemp -d "${RUNNER_TEMP}/standalone-unpack.XXXXXX")"
+          tar -xzf "${BUNDLE_DIR}/${ASSET}" -C "$UNPACK_DIR"
+
+          for bin in devmap dcverify dcredact devcouncil; do
+            if [ ! -x "${UNPACK_DIR}/${bin}" ]; then
+              printf 'ERROR: unpacked archive is missing executable %s\n' "$bin" >&2
+              exit 1
+            fi
+          done
+
+          DEVMAP_VER="$("${UNPACK_DIR}/devmap" --version)"
+          printf 'Unpacked devmap: %s\n' "$DEVMAP_VER"
+          case "$DEVMAP_VER" in
+            *"store schema ${EXPECTED_SCHEMA}"*) ;;
+            *)
+              printf 'ERROR: expected unpacked devmap store schema %s, got: %s\n' "$EXPECTED_SCHEMA" "$DEVMAP_VER" >&2
+              exit 1
+              ;;
+          esac
+
+          printf 'Unpacked dcverify: %s\n' "$("${UNPACK_DIR}/dcverify" --version)"
+          printf 'Unpacked dcredact: %s\n' "$("${UNPACK_DIR}/dcredact" --version)"
+          printf 'Unpacked devcouncil: %s\n' "$("${UNPACK_DIR}/devcouncil" --version)"
+
+          DC_PARITY="${RUNNER_TEMP}/verify-tools/dc-parity"
+          chmod +x "$DC_PARITY"
+          "$DC_PARITY" \
+            --devcouncil "$PWD" \
+            --devmap-bin "${UNPACK_DIR}/devmap" \
+            --dcverify-bin "${UNPACK_DIR}/dcverify"
 
   # Determines if we should publish/announce
   host:
@@ -609,8 +759,10 @@ jobs:
       - build-local-artifacts
       - build-global-artifacts
       - build-standalone-bundles
-    # Only run if we're "publishing", and only if plan, the release create, local, global, and standalone bundles didn't fail (skipped is fine)
-    if: ${{ always() && github.event_name != 'pull_request' && needs.plan.result == 'success' && needs.create-release.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') && (needs.build-standalone-bundles.result == 'skipped' || needs.build-standalone-bundles.result == 'success') }}
+      - verify-standalone-bundles
+    # Only run on tag pushes (never pull_request or workflow_dispatch dry-runs),
+    # and only after plan, create-release, all builds, and unpack verification succeed.
+    if: ${{ always() && github.event_name != 'pull_request' && github.event_name != 'workflow_dispatch' && needs.plan.result == 'success' && needs.create-release.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') && needs.build-standalone-bundles.result == 'success' && needs.verify-standalone-bundles.result == 'success' }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "ubuntu-22.04"
@@ -640,9 +792,11 @@ jobs:
           merge-multiple: true
       - name: Require every declared target before publishing
         # Must run before `dist host --steps=release`. A missing Windows zip
-        # used to be noticed only at `gh release create`, after cargo-dist
-        # had already opened the GitHub Release.
-        run: go -C backend/go_orchestrator run ./cmd/dcrelease --artifacts target/distrib
+        # or standalone bundle used to be noticed only after cargo-dist had
+        # already opened the GitHub Release.
+        env:
+          DIST_TAG: ${{ needs.plan.outputs.tag }}
+        run: go -C backend/go_orchestrator run ./cmd/dcrelease --artifacts target/distrib --tag "$DIST_TAG"
       - id: host
         shell: bash
         env:
@@ -677,9 +831,12 @@ jobs:
           # Remove the granular manifests
           rm -f artifacts/*-dist-manifest.json
       - name: Require every declared target
-        # Second look, after the flattened download. A missing zip must
-        # fail the release loudly — never publish a partial set of platforms.
-        run: go -C backend/go_orchestrator run ./cmd/dcrelease --artifacts artifacts
+        # Second look, after the flattened download. A missing zip or
+        # standalone bundle must fail the release loudly — never publish a
+        # partial set of platforms.
+        env:
+          DIST_TAG: ${{ needs.plan.outputs.tag }}
+        run: go -C backend/go_orchestrator run ./cmd/dcrelease --artifacts artifacts --tag "$DIST_TAG"
       - name: Publish GitHub Release notes and archives
         # Notes come from docs/releases/vX.Y.Z.md via --notes-file. They must
         # not travel through GITHUB_ENV (48 KB cap). cargo-dist's

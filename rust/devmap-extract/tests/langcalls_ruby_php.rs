@@ -897,3 +897,137 @@ fn ruby_and_php_are_reported_as_covered() {
     assert!(devmap_extract::languages::capabilities_for_language("php")
         .contains(devmap_extract::languages::Capability::Calls));
 }
+
+#[test]
+fn php_and_ruby_emit_structured_receiver_chains_for_fields_methods_and_constructors() {
+    use devmap_extract::model::{ReceiverChain, ReceiverChainStep, ReceiverChainStepKind};
+
+    let step = |kind, name: &str| ReceiverChainStep {
+        kind,
+        name: name.to_string(),
+    };
+
+    let php_src = r#"<?php
+class App {
+    public function run(Service $service) {
+        $this->ctx->engine->tick();
+        $service->getStore()->save();
+        (new ServiceBuilder())->client->getStore()->commit();
+        ServiceBuilder::create()->flush();
+    }
+}
+"#;
+    let php_ext = devmap_extract::extract_file("App.php", php_src);
+
+    let php_tick = find_call(&php_ext, "tick");
+    assert_eq!(
+        php_tick.receiver_expr.as_deref(),
+        Some("$this->ctx->engine")
+    );
+    assert_eq!(
+        php_tick.receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Root, "$this"),
+            step(ReceiverChainStepKind::Field, "ctx"),
+            step(ReceiverChainStepKind::Field, "engine"),
+        ]))
+    );
+
+    let php_save = find_call(&php_ext, "save");
+    assert_eq!(
+        php_save.receiver_expr.as_deref(),
+        Some("$service->getStore()")
+    );
+    assert_eq!(
+        php_save.receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Root, "$service"),
+            step(ReceiverChainStepKind::MethodCall, "getStore"),
+        ]))
+    );
+
+    let php_commit = find_call(&php_ext, "commit");
+    assert_eq!(
+        php_commit.receiver_expr.as_deref(),
+        Some("(new ServiceBuilder())->client->getStore()")
+    );
+    assert_eq!(
+        php_commit.receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Constructor, "ServiceBuilder"),
+            step(ReceiverChainStepKind::Field, "client"),
+            step(ReceiverChainStepKind::MethodCall, "getStore"),
+        ]))
+    );
+
+    let php_flush = find_call(&php_ext, "flush");
+    assert_eq!(
+        php_flush.receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Root, "ServiceBuilder"),
+            step(ReceiverChainStepKind::MethodCall, "create"),
+        ]))
+    );
+
+    let ruby_src = r#"
+class App
+  def run(service)
+    ctx.engine.tick
+    service.get_store().save
+    ServiceBuilder.new.client.get_store().commit
+    @client.get_store(1).flush
+  end
+end
+"#;
+    let ruby_ext = devmap_extract::extract_file("app.rb", ruby_src);
+
+    let rb_tick = find_call(&ruby_ext, "tick");
+    assert_eq!(rb_tick.receiver_expr.as_deref(), Some("ctx.engine"));
+    assert_eq!(
+        rb_tick.receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Root, "ctx"),
+            step(ReceiverChainStepKind::Field, "engine"),
+        ]))
+    );
+
+    let rb_save = find_call(&ruby_ext, "save");
+    assert_eq!(
+        rb_save.receiver_expr.as_deref(),
+        Some("service.get_store()")
+    );
+    assert_eq!(
+        rb_save.receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Root, "service"),
+            step(ReceiverChainStepKind::MethodCall, "get_store"),
+        ]))
+    );
+
+    let rb_commit = find_call(&ruby_ext, "commit");
+    assert_eq!(
+        rb_commit.receiver_expr.as_deref(),
+        Some("ServiceBuilder.new.client.get_store()")
+    );
+    assert_eq!(
+        rb_commit.receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Constructor, "ServiceBuilder"),
+            step(ReceiverChainStepKind::Field, "client"),
+            step(ReceiverChainStepKind::MethodCall, "get_store"),
+        ]))
+    );
+
+    let rb_flush = find_call(&ruby_ext, "flush");
+    assert_eq!(
+        rb_flush.receiver_expr.as_deref(),
+        Some("@client.get_store(1)")
+    );
+    assert_eq!(
+        rb_flush.receiver_chain,
+        Some(ReceiverChain::value_chain(vec![
+            step(ReceiverChainStepKind::Root, "@client"),
+            step(ReceiverChainStepKind::MethodCall, "get_store"),
+        ]))
+    );
+}

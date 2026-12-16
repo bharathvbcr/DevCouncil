@@ -25,6 +25,9 @@ truly_dead	lib/pkg/numeric.py::filter	C16: the chain calls polars, not this
 truly_dead	lib/pkg/numeric.py::select	C16: the chain calls polars, not this
 truly_dead	lib/pkg/models.py::Item	pydantic model nothing references
 truly_dead	lib/pkg/models.py::Item.label	method of an unreferenced model
+truly_dead	lib/pkg/models.py::build_config	only called from tests/test_core.py::test_config (production-unreachable, tested_only)
+transitively_dead	lib/pkg/models.py::Config	only use is build_config (models.py:25), dead since #522 counts test-only callers as production-unreachable
+transitively_dead	lib/pkg/models.py::Config.validate	only production caller build_config (models.py:26), dead since #522; the test calls it through build_config
 truly_dead	lib/pkg/sub/deep.py::forms	caller probe nothing calls
 truly_dead	other/dup.py::split	C25
 truly_dead	other/dup.py::helper	C25
@@ -157,3 +160,7 @@ transitively_dead	micro/zqpkg/trainer.py::train_log	only caller run.run_single (
 transitively_dead	micro/zqpkg/trainer.py::train_plain	only caller run.run_plain (run.py:5), a dead probe
 transitively_dead	micro/zqpkg/trainer.py::train_slots	only caller run.run_slots (run.py:15), a dead probe
 transitively_dead	relroot_util.py::rz_root_helper	only callers rz_root_run and rz_beyond_run, both dead probes
+transitively_dead	micro/zqpkg/trainer.py::ZqHolderGeneric.loss_logs	only reader run_generic, a dead probe (peeled once Python file-private functions reach 0.90)
+transitively_dead	micro/zqpkg/trainer.py::ZqHolderPlain.loss_log	only reader run_plain, a dead probe (peeled once Python file-private functions reach 0.90)
+transitively_dead	micro/fieldinit/holders.py::FiSame.engine	only reader FiSame.go, a dead probe
+transitively_dead	micro/fieldleak/holders.py::FlHolderA.engine	only reader FlHolderA.go, a dead probe

@@ -1,0 +1,2862 @@
+[
+  {
+    "case_id": "ripgrep-blast-001",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "68b3c9e0d95950cfc835fb07924457919a4ec07d",
+    "parent_commit": "653d7f5bd13762b97cf0bd6b7c5890cf3f54db4d",
+    "subject": "ignore: fetch directory entry metadata in batches",
+    "symbol": "read_dir",
+    "def_file": "crates/ignore/src/walk.rs",
+    "def_line": 1503,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "crates/ignore/src/dir.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/ignore/src/dir.rs",
+      "crates/ignore/src/walk.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-002",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "78383de9b29a67c64bc21047caf57559f7061e26",
+    "parent_commit": "519c1bd5cfd569bed29f1b3114a872329883983a",
+    "subject": "complete/zsh: improve --hyperlink-format completion",
+    "symbol": "alias",
+    "def_file": "crates/printer/src/hyperlink/aliases.rs",
+    "def_line": 33,
+    "def_col": 9,
+    "ground_truth_caller_files": [
+      "crates/core/flags/complete/zsh.rs",
+      "crates/printer/src/hyperlink/mod.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/core/flags/complete/zsh.rs",
+      "crates/printer/src/hyperlink/aliases.rs",
+      "crates/printer/src/hyperlink/mod.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-003",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "0e6e9417f1b16bde7ad4db009611f3923f1412e5",
+    "parent_commit": "fded2a5fe1273ccef1d0ee36e00e052fca247d44",
+    "subject": "log: add message when a binary file is skipped",
+    "symbol": "as_path",
+    "def_file": "crates/printer/src/util.rs",
+    "def_line": 347,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "crates/printer/src/standard.rs",
+      "crates/printer/src/summary.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/printer/src/json.rs",
+      "crates/printer/src/standard.rs",
+      "crates/printer/src/summary.rs",
+      "crates/printer/src/util.rs",
+      "tests/feature.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-004",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "082245dadb3854238e62b91aa95a46018cf16ef1",
+    "parent_commit": "c33f6237199cd3ae6f884f5fe0f6ccf57f805a28",
+    "subject": "cli: replace clap with lexopt and supporting code",
+    "symbol": "files",
+    "def_file": "crates/core/main.rs",
+    "def_line": 227,
+    "def_col": 3,
+    "ground_truth_caller_files": [
+      "build.rs",
+      "crates/core/search.rs",
+      "tests/feature.rs"
+    ],
+    "all_modified_source_files": [
+      "build.rs",
+      "crates/cli/src/wtr.rs",
+      "crates/core/logger.rs",
+      "crates/core/main.rs",
+      "crates/core/messages.rs",
+      "crates/core/search.rs",
+      "crates/printer/src/json.rs",
+      "crates/printer/src/standard.rs",
+      "crates/printer/src/summary.rs",
+      "crates/printer/src/util.rs",
+      "crates/searcher/src/searcher/mod.rs",
+      "tests/feature.rs",
+      "tests/json.rs",
+      "tests/regression.rs",
+      "tests/util.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-005",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "92c81b122548ab42586314ea535bb46ea41f1b10",
+    "parent_commit": "53679e4c43e472b2f51d9568455caa10ad399fc4",
+    "subject": "core: switch to anyhow",
+    "symbol": "types",
+    "def_file": "crates/core/args.rs",
+    "def_line": 1610,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "crates/core/main.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/core/args.rs",
+      "crates/core/config.rs",
+      "crates/core/main.rs",
+      "crates/core/search.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-006",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "9626f167573527858f9736a3054882de87d6cd79",
+    "parent_commit": "f7ff34fdf9d2853f9763aceb28f5dcb014728045",
+    "subject": "progress",
+    "symbol": "into_word",
+    "def_file": "crates/regex/src/config.rs",
+    "def_line": 305,
+    "def_col": 18,
+    "ground_truth_caller_files": [
+      "crates/regex/src/matcher.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/regex/src/ast.rs",
+      "crates/regex/src/config.rs",
+      "crates/regex/src/error.rs",
+      "crates/regex/src/lib.rs",
+      "crates/regex/src/matcher.rs",
+      "crates/regex/src/non_matching.rs",
+      "tests/misc.rs",
+      "tests/regression.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-007",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "f16ea0812db1e7218d98ce0a131b6b7aec510c3a",
+    "parent_commit": "be9e308999b94aba4be0406dafbd8aa6201e326a",
+    "subject": "ignore: polish",
+    "symbol": "overrides",
+    "def_file": "crates/ignore/src/dir.rs",
+    "def_line": 641,
+    "def_col": 11,
+    "ground_truth_caller_files": [
+      "crates/ignore/src/walk.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/ignore/examples/walk.rs",
+      "crates/ignore/src/default_types.rs",
+      "crates/ignore/src/dir.rs",
+      "crates/ignore/src/gitignore.rs",
+      "crates/ignore/src/lib.rs",
+      "crates/ignore/src/overrides.rs",
+      "crates/ignore/src/pathutil.rs",
+      "crates/ignore/src/types.rs",
+      "crates/ignore/src/walk.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-008",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "d53b7310ee1424a292228f7e8986fa9306f22a7f",
+    "parent_commit": "e30bbb8cff1fc59c9e7671c0aca1e8c664bde7df",
+    "subject": "searcher: polish",
+    "symbol": "alloc_error",
+    "def_file": "crates/searcher/src/line_buffer.rs",
+    "def_line": 38,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "crates/searcher/src/searcher/mod.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/searcher/src/lib.rs",
+      "crates/searcher/src/line_buffer.rs",
+      "crates/searcher/src/lines.rs",
+      "crates/searcher/src/searcher/core.rs",
+      "crates/searcher/src/searcher/glue.rs",
+      "crates/searcher/src/searcher/mmap.rs",
+      "crates/searcher/src/searcher/mod.rs",
+      "crates/searcher/src/sink.rs",
+      "crates/searcher/src/testutil.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-009",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "7f456404010005142a6493fb48bd9fd06aca2731",
+    "parent_commit": "0951820f63a1e38d755b2905e389e09c9b569040",
+    "subject": "globset: polishing",
+    "symbol": "file_name",
+    "def_file": "crates/globset/src/pathutil.rs",
+    "def_line": 9,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "crates/globset/src/lib.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/globset/src/glob.rs",
+      "crates/globset/src/lib.rs",
+      "crates/globset/src/pathutil.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-010",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "f608d4d9b3ab210b7e6964ca7d1d7dc9c077329e",
+    "parent_commit": "23e21133ba6a8ca2c4d040092ad1bc22f14e8861",
+    "subject": "hyperlink: rejigger how hyperlinks work",
+    "symbol": "empty",
+    "def_file": "crates/printer/src/hyperlink.rs",
+    "def_line": 184,
+    "def_col": 11,
+    "ground_truth_caller_files": [
+      "crates/core/app.rs",
+      "crates/core/args.rs",
+      "crates/printer/src/hyperlink_aliases.rs",
+      "crates/printer/src/standard.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/core/app.rs",
+      "crates/core/args.rs",
+      "crates/printer/src/hyperlink.rs",
+      "crates/printer/src/hyperlink_aliases.rs",
+      "crates/printer/src/lib.rs",
+      "crates/printer/src/path.rs",
+      "crates/printer/src/standard.rs",
+      "crates/printer/src/summary.rs",
+      "crates/printer/src/util.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-011",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "09905560ffc32206988c92c6a37c1c927c86e3cb",
+    "parent_commit": "25a7145c79492e8dc89b6ece9c5214c37d60d23d",
+    "subject": "printer: clean-up",
+    "symbol": "into_inner",
+    "def_file": "crates/printer/src/counter.rs",
+    "def_line": 57,
+    "def_col": 11,
+    "ground_truth_caller_files": [
+      "crates/printer/src/lib.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/printer/src/color.rs",
+      "crates/printer/src/counter.rs",
+      "crates/printer/src/hyperlink.rs",
+      "crates/printer/src/hyperlink_aliases.rs",
+      "crates/printer/src/json.rs",
+      "crates/printer/src/jsont.rs",
+      "crates/printer/src/lib.rs",
+      "crates/printer/src/standard.rs",
+      "crates/printer/src/stats.rs",
+      "crates/printer/src/summary.rs",
+      "crates/printer/src/util.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-012",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "1a50324013708e3c73bfa986d273af2f8e8e3360",
+    "parent_commit": "86ef6833085428c21ef1fb7f2de8e5e7f54f1f72",
+    "subject": "printer: add hyperlinks",
+    "symbol": "write_path_field",
+    "def_file": "crates/printer/src/summary.rs",
+    "def_line": 554,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "crates/printer/src/standard.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/cli/src/wtr.rs",
+      "crates/core/app.rs",
+      "crates/core/args.rs",
+      "crates/core/path_printer.rs",
+      "crates/printer/src/counter.rs",
+      "crates/printer/src/lib.rs",
+      "crates/printer/src/standard.rs",
+      "crates/printer/src/summary.rs",
+      "crates/printer/src/util.rs",
+      "tests/regression.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-013",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "ca740d9ace9065103036c101ca973b79e59ae85a",
+    "parent_commit": "e80c102dee181a623b802e610fe17548fa877c6f",
+    "subject": "regex: add new inner literal extractor",
+    "symbol": "one_regex",
+    "def_file": "crates/regex/src/literal.rs",
+    "def_line": 48,
+    "def_col": 18,
+    "ground_truth_caller_files": [
+      "crates/regex/src/matcher.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/regex/src/literal.rs",
+      "crates/regex/src/matcher.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-014",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "8ac66a9e0461b0c50a5f69508f0740d893426d3d",
+    "parent_commit": "04dde9a4eb5bbf6856e0a4ad16a6a9e3f1dd38ab",
+    "subject": "regex: refactor matcher construction",
+    "symbol": "regex",
+    "def_file": "crates/regex/src/matcher.rs",
+    "def_line": 415,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "crates/regex/src/config.rs",
+      "crates/regex/src/literal.rs",
+      "crates/regex/src/word.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/regex/src/config.rs",
+      "crates/regex/src/literal.rs",
+      "crates/regex/src/matcher.rs",
+      "crates/regex/src/word.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-015",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "4b8aa91ae5b17bd988ed05ab5c7c387de9247b13",
+    "parent_commit": "a775b493fd0d8dc23bdf43bbffe6d4c9f449e2ee",
+    "subject": "deps: update to pcre2 0.2.4",
+    "symbol": "disable_utf_check",
+    "def_file": "crates/pcre2/src/matcher.rs",
+    "def_line": 196,
+    "def_col": 18,
+    "ground_truth_caller_files": [
+      "crates/core/args.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/core/args.rs",
+      "crates/pcre2/src/matcher.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-016",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "a775b493fd0d8dc23bdf43bbffe6d4c9f449e2ee",
+    "parent_commit": "a6dbff502f1e0ce3401ea0b2a7a8a33bd12f5053",
+    "subject": "regex: small cleanups",
+    "symbol": "non_matching_bytes",
+    "def_file": "crates/regex/src/config.rs",
+    "def_line": 166,
+    "def_col": 11,
+    "ground_truth_caller_files": [
+      "crates/regex/src/non_matching.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/regex/src/config.rs",
+      "crates/regex/src/non_matching.rs",
+      "crates/regex/src/word.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-017",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "e028ea37928930c80e5c3172d1df306b85a86758",
+    "parent_commit": "1035f6b1ff502eb5b1a5fc49a79f45971c772d47",
+    "subject": "regex: migrate grep-regex to regex-automata",
+    "symbol": "regex",
+    "def_file": "crates/regex/src/error.rs",
+    "def_line": 21,
+    "def_col": 18,
+    "ground_truth_caller_files": [
+      "crates/regex/src/config.rs",
+      "crates/regex/src/crlf.rs",
+      "crates/regex/src/literal.rs",
+      "crates/regex/src/matcher.rs",
+      "crates/regex/src/multi.rs",
+      "crates/regex/src/word.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/globset/src/lib.rs",
+      "crates/regex/src/config.rs",
+      "crates/regex/src/crlf.rs",
+      "crates/regex/src/error.rs",
+      "crates/regex/src/literal.rs",
+      "crates/regex/src/matcher.rs",
+      "crates/regex/src/multi.rs",
+      "crates/regex/src/non_matching.rs",
+      "crates/regex/src/word.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-018",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "28bff84a0adf2180d443584f6218799da34ae8f6",
+    "parent_commit": "61101289fabc032fd8e90009c41d0b78e6dfc9a2",
+    "subject": "deps: remove 'num_cpus'",
+    "symbol": "command",
+    "def_file": "crates/core/args.rs",
+    "def_line": 228,
+    "def_col": 11,
+    "ground_truth_caller_files": [
+      "crates/core/main.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/core/args.rs",
+      "crates/core/main.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-019",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "efd9cfb2fc1f0233de9eda4c03416d32ef2c3ce8",
+    "parent_commit": "656aa126492b04f1ac8b0406f589b6de4c4b7d60",
+    "subject": "grep: fix bugs in handling multi-line look-around",
+    "symbol": "record_matches",
+    "def_file": "crates/printer/src/json.rs",
+    "def_line": 606,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "crates/printer/src/standard.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/core/app.rs",
+      "crates/matcher/src/lib.rs",
+      "crates/printer/src/json.rs",
+      "crates/printer/src/lib.rs",
+      "crates/printer/src/standard.rs",
+      "crates/printer/src/summary.rs",
+      "crates/printer/src/util.rs",
+      "crates/regex/src/word.rs",
+      "crates/searcher/src/searcher/core.rs",
+      "crates/searcher/src/sink.rs",
+      "tests/json.rs",
+      "tests/regression.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-020",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "e6cac8b119d0d50646b3ba1aaf53e648c779901a",
+    "parent_commit": "0f502a9439822df41b3140d944f5d03c36144ecd",
+    "subject": "cli: print warning if nothing was searched",
+    "symbol": "using_default_path",
+    "def_file": "crates/core/args.rs",
+    "def_line": 189,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "crates/core/main.rs"
+    ],
+    "all_modified_source_files": [
+      "crates/core/args.rs",
+      "crates/core/main.rs",
+      "tests/feature.rs",
+      "tests/regression.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-021",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "12e41809850a4ac14ed200101ef8b033d2a20c38",
+    "parent_commit": "daa831939873a50cd7e193a7211b5e3d37ad631c",
+    "subject": "doc: remove CPU features from man pages",
+    "symbol": "long_version",
+    "def_file": "crates/core/app.rs",
+    "def_line": 94,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "build.rs"
+    ],
+    "all_modified_source_files": [
+      "build.rs",
+      "crates/core/app.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-022",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "5011dba2fda6d9d385576165799b4fbcfa16ea32",
+    "parent_commit": "e14f9195e57409c5d3c24b6febb8f8fc8149ef14",
+    "subject": "ignore: remove unused parameter",
+    "symbol": "tmpdir",
+    "def_file": "ignore/src/dir.rs",
+    "def_line": 745,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "ignore/src/walk.rs"
+    ],
+    "all_modified_source_files": [
+      "ignore/src/dir.rs",
+      "ignore/src/walk.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-023",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "b93762ea7a397b54e9ccf589a45a2c6ad91bc390",
+    "parent_commit": "34677d262246462ce3027ee57be1869a9dc7730a",
+    "subject": "bstr: update everything to bstr 0.2",
+    "symbol": "normalize_path",
+    "def_file": "globset/src/pathutil.rs",
+    "def_line": 63,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "globset/src/lib.rs"
+    ],
+    "all_modified_source_files": [
+      "globset/src/glob.rs",
+      "globset/src/lib.rs",
+      "globset/src/pathutil.rs",
+      "grep-cli/src/escape.rs",
+      "grep-cli/src/pattern.rs",
+      "grep-printer/src/standard.rs",
+      "grep-printer/src/util.rs",
+      "grep-searcher/examples/search-stdin.rs",
+      "grep-searcher/src/line_buffer.rs",
+      "grep-searcher/src/lines.rs",
+      "grep-searcher/src/searcher/core.rs",
+      "grep-searcher/src/testutil.rs",
+      "grep/examples/simplegrep.rs",
+      "src/config.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-024",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "ece1f50cfe49fea324d96f97a2ae00ebbd0cad03",
+    "parent_commit": "a7d26c8f144a4957b75f71087a66692d0b25759a",
+    "subject": "printer: support previews for long lines",
+    "symbol": "trim_ascii_prefix",
+    "def_file": "grep-printer/src/standard.rs",
+    "def_line": 1515,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "grep-printer/src/util.rs"
+    ],
+    "all_modified_source_files": [
+      "grep-printer/src/standard.rs",
+      "grep-printer/src/util.rs",
+      "src/app.rs",
+      "src/args.rs",
+      "tests/feature.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-025",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "a7d26c8f144a4957b75f71087a66692d0b25759a",
+    "parent_commit": "bd222ae93fa0cabe7d51ba8db40ece99579bdaed",
+    "subject": "binary: rejigger ripgrep's handling of binary files",
+    "symbol": "detect_binary",
+    "def_file": "grep-searcher/src/searcher/core.rs",
+    "def_line": 144,
+    "def_col": 11,
+    "ground_truth_caller_files": [
+      "grep-searcher/src/searcher/glue.rs"
+    ],
+    "all_modified_source_files": [
+      "grep-printer/src/standard.rs",
+      "grep-printer/src/summary.rs",
+      "grep-searcher/src/line_buffer.rs",
+      "grep-searcher/src/searcher/core.rs",
+      "grep-searcher/src/searcher/glue.rs",
+      "grep-searcher/src/searcher/mod.rs",
+      "grep-searcher/src/sink.rs",
+      "src/app.rs",
+      "src/args.rs",
+      "src/search.rs",
+      "src/subject.rs",
+      "tests/feature.rs",
+      "tests/misc.rs",
+      "tests/multiline.rs",
+      "tests/tests.rs",
+      "tests/util.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-026",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "09108b7fda7af6db7c1c4f0366301f9a21cc485d",
+    "parent_commit": "743d64f2e4093a3302895e128fbbc58e6fb8ed18",
+    "subject": "regex: make multi-literal searcher faster",
+    "symbol": "regex",
+    "def_file": "grep-regex/src/matcher.rs",
+    "def_line": 378,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "grep-regex/src/config.rs",
+      "grep-regex/src/crlf.rs",
+      "grep-regex/src/word.rs"
+    ],
+    "all_modified_source_files": [
+      "grep-regex/src/config.rs",
+      "grep-regex/src/crlf.rs",
+      "grep-regex/src/lib.rs",
+      "grep-regex/src/matcher.rs",
+      "grep-regex/src/word.rs",
+      "src/args.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-027",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "5962abc4655a0f07ece6fc6bd45142e8ee1cab0c",
+    "parent_commit": "1604a18db3d896514e1d536781810642de4b31c1",
+    "subject": "searcher: add option to disable BOM sniffing",
+    "symbol": "encoding",
+    "def_file": "src/args.rs",
+    "def_line": 960,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "grep-searcher/src/searcher/mod.rs",
+      "src/app.rs",
+      "tests/feature.rs"
+    ],
+    "all_modified_source_files": [
+      "grep-regex/src/matcher.rs",
+      "grep-searcher/src/searcher/mod.rs",
+      "src/app.rs",
+      "src/args.rs",
+      "tests/feature.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-028",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "9f15e3b671d64efa261f6de0fd4c6c06e0caa21c",
+    "parent_commit": "254b8b67bbe0245a2f117c030d2c10a2dde2ed46",
+    "subject": "regex: fix a perf bug when using -w flag",
+    "symbol": "one_regex",
+    "def_file": "grep-regex/src/literal.rs",
+    "def_line": 50,
+    "def_col": 11,
+    "ground_truth_caller_files": [
+      "grep-regex/src/config.rs"
+    ],
+    "all_modified_source_files": [
+      "grep-regex/src/config.rs",
+      "grep-regex/src/literal.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-029",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "8a7f43b84dfd4b3e186804a29c66215b3cfeb8f7",
+    "parent_commit": "d968a27ed5298d99e46ff65b68a7f6c2c641105f",
+    "subject": "globset: use bstr",
+    "symbol": "file_name",
+    "def_file": "globset/src/pathutil.rs",
+    "def_line": 10,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "globset/src/lib.rs"
+    ],
+    "all_modified_source_files": [
+      "globset/src/glob.rs",
+      "globset/src/lib.rs",
+      "globset/src/pathutil.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-030",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "f158a42a715fb6470aa2924182cbf8e1e0fd9448",
+    "parent_commit": "5724391d3956dbc68c005d4e6f8f8e4718a052bd",
+    "subject": "ignore: correctly detect hidden files on Windows",
+    "symbol": "matched",
+    "def_file": "ignore/src/dir.rs",
+    "def_line": 313,
+    "def_col": 11,
+    "ground_truth_caller_files": [
+      "ignore/src/walk.rs"
+    ],
+    "all_modified_source_files": [
+      "ignore/src/dir.rs",
+      "ignore/src/pathutil.rs",
+      "ignore/src/walk.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-031",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "4846d63539690047fa58ec582d94bcba16da1c09",
+    "parent_commit": "13c47530a6e685d2dee1953a64f055936e6a2ba8",
+    "subject": "grep-cli: introduce new grep-cli crate",
+    "symbol": "stdout",
+    "def_file": "src/args.rs",
+    "def_line": 317,
+    "def_col": 11,
+    "ground_truth_caller_files": [
+      "grep/examples/simplegrep.rs"
+    ],
+    "all_modified_source_files": [
+      "grep-printer/src/color.rs",
+      "grep-printer/src/lib.rs",
+      "grep/examples/simplegrep.rs",
+      "grep/src/lib.rs",
+      "src/app.rs",
+      "src/args.rs",
+      "src/main.rs",
+      "src/search.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-032",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "bb110c1ebeeda452046830b3991f705f5759da92",
+    "parent_commit": "d9ca5293569efb255608d3c601107bcfe7060f15",
+    "subject": "ripgrep: migrate to libripgrep",
+    "symbol": "matches",
+    "def_file": "src/args.rs",
+    "def_line": 132,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "src/app.rs",
+      "src/main.rs",
+      "tests/tests.rs"
+    ],
+    "all_modified_source_files": [
+      "build.rs",
+      "globset/src/lib.rs",
+      "grep/src/lib.rs",
+      "ignore/examples/walk.rs",
+      "src/app.rs",
+      "src/args.rs",
+      "src/config.rs",
+      "src/logger.rs",
+      "src/main.rs",
+      "src/preprocessor.rs",
+      "tests/tests.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-033",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "96f73293c0b734d91b55ad1e6940da0f706eed65",
+    "parent_commit": "b006943c01561a4ae5b928081d1bb4087b599e19",
+    "subject": "cleanup: rename match_count to match_line_count",
+    "symbol": "terminate",
+    "def_file": "src/search_stream.rs",
+    "def_line": 131,
+    "def_col": 11,
+    "ground_truth_caller_files": [
+      "src/search_buffer.rs"
+    ],
+    "all_modified_source_files": [
+      "src/main.rs",
+      "src/search_buffer.rs",
+      "src/search_stream.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-034",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "96ee4482cde73eccf02db8d857c8cd2306e5a6fa",
+    "parent_commit": "3effea0b7cdadc1b9c6ce79f0ace5c676f14d77e",
+    "subject": "globset: remove use of unsafe",
+    "symbol": "file_name_ext",
+    "def_file": "globset/src/pathutil.rs",
+    "def_line": 57,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "globset/src/lib.rs"
+    ],
+    "all_modified_source_files": [
+      "globset/src/glob.rs",
+      "globset/src/lib.rs",
+      "globset/src/pathutil.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-035",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "65539403288c984c5175a612c9519437742fc95c",
+    "parent_commit": "b50ae9a99c46acf40d1c47c2e0ef6947fefbc044",
+    "subject": "doc: generate man page",
+    "symbol": "long_version",
+    "def_file": "src/app.rs",
+    "def_line": 81,
+    "def_col": 3,
+    "ground_truth_caller_files": [
+      "build.rs"
+    ],
+    "all_modified_source_files": [
+      "build.rs",
+      "src/app.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-036",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "79d40d0e20a5710476b43c58c42db5124c2010a1",
+    "parent_commit": "525b27804949d9362d4e1890a0cfa18a2eb272bd",
+    "subject": "Tweak how binary files are handled internally.",
+    "symbol": "is_binary",
+    "def_file": "src/search_stream.rs",
+    "def_line": 616,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "src/search_buffer.rs"
+    ],
+    "all_modified_source_files": [
+      "src/search_buffer.rs",
+      "src/search_stream.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-037",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "22cb644eb6fc7872c1a0e5e084791b87382014b4",
+    "parent_commit": "e424f874872d05ef60d8eb9565806ed64815b3b5",
+    "subject": "termcolor: add support for output to standard error",
+    "symbol": "stdout",
+    "def_file": "termcolor/src/lib.rs",
+    "def_line": 448,
+    "def_col": 11,
+    "ground_truth_caller_files": [
+      "src/args.rs"
+    ],
+    "all_modified_source_files": [
+      "src/args.rs",
+      "termcolor/src/lib.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-038",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "e8a30cb8934106e63f9d0938c547e535acb7b888",
+    "parent_commit": "03f76053228b646a7febed3853ab28f42b83b1ad",
+    "subject": "Completely re-work colored output and tty handling.",
+    "symbol": "printer",
+    "def_file": "src/args.rs",
+    "def_line": 135,
+    "def_col": 11,
+    "ground_truth_caller_files": [
+      "src/main.rs",
+      "src/printer.rs"
+    ],
+    "all_modified_source_files": [
+      "src/app.rs",
+      "src/args.rs",
+      "src/atty.rs",
+      "src/main.rs",
+      "src/printer.rs",
+      "src/search_buffer.rs",
+      "src/search_stream.rs",
+      "src/worker.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-039",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "b272be25fa7b616689384d2e4bec3e01715e2477",
+    "parent_commit": "1aeae3e22da4e9ffa78ece485369e7a24744b2d4",
+    "subject": "Add parallel recursive directory iterator.",
+    "symbol": "parents",
+    "def_file": "ignore/src/dir.rs",
+    "def_line": 379,
+    "def_col": 7,
+    "ground_truth_caller_files": [
+      "ignore/src/walk.rs"
+    ],
+    "all_modified_source_files": [
+      "ignore/examples/walk.rs",
+      "ignore/src/dir.rs",
+      "ignore/src/lib.rs",
+      "ignore/src/walk.rs",
+      "src/args.rs",
+      "src/main.rs",
+      "src/printer.rs"
+    ]
+  },
+  {
+    "case_id": "ripgrep-blast-040",
+    "repo": "ripgrep",
+    "repo_slug": "BurntSushi/ripgrep",
+    "language": "rust",
+    "commit": "d79add341ba4be10bb3459877318b9c5a30f5db3",
+    "parent_commit": "12b2b1f6242e0c9082e93111ffef24a93fea5f6e",
+    "subject": "Move all gitignore matching to separate crate.",
+    "symbol": "walker",
+    "def_file": "src/args.rs",
+    "def_line": 715,
+    "def_col": 11,
+    "ground_truth_caller_files": [
+      "src/main.rs"
+    ],
+    "all_modified_source_files": [
+      "globset/benches/bench.rs",
+      "globset/src/lib.rs",
+      "globset/src/pathutil.rs",
+      "src/args.rs",
+      "src/main.rs",
+      "src/pathutil.rs",
+      "src/printer.rs",
+      "tests/tests.rs"
+    ]
+  },
+  {
+    "case_id": "zap-blast-001",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "b90012881de282809444123f305689edc93a00ec",
+    "parent_commit": "e9f4bda47a9063599df43477df69ddad9250097c",
+    "subject": "feat(zapslog): implement stack trace handling (#1339)",
+    "symbol": "NewHandler",
+    "def_file": "exp/zapslog/handler.go",
+    "def_line": 57,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "exp/zapslog/example_test.go",
+      "exp/zapslog/handler_test.go"
+    ],
+    "all_modified_source_files": [
+      "exp/zapslog/example_test.go",
+      "exp/zapslog/handler.go",
+      "exp/zapslog/handler_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-002",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "9c3c581292e8c0340da0e35446a804f7507c352a",
+    "parent_commit": "7d42ce98d4f9c9d4275ed31614e641b912bf0757",
+    "subject": "zapslog: Drop HandlerOptions.New, use NewHandler (#1315)",
+    "symbol": "NewHandler",
+    "def_file": "exp/zapslog/slog.go",
+    "def_line": 65,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "exp/zapslog/example_test.go",
+      "exp/zapslog/slog_test.go"
+    ],
+    "all_modified_source_files": [
+      "exp/zapslog/example_test.go",
+      "exp/zapslog/slog.go",
+      "exp/zapslog/slog_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-003",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "7cabba7950dca373f2a057217620a7421ff2afcb",
+    "parent_commit": "7681a0abf65fb2f6474f481702922cf52d170654",
+    "subject": "Open absolute paths as files, limited Windows support (#1159)",
+    "symbol": "RegisterSink",
+    "def_file": "sink.go",
+    "def_line": 80,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "sink_test.go"
+    ],
+    "all_modified_source_files": [
+      "sink.go",
+      "sink_test.go",
+      "writer.go",
+      "writer_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-004",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "a1155d9e0204a6fa8bd48177b4b028e26cf02eb7",
+    "parent_commit": "3f20106b7d58ac39493a3f02378ff13446373773",
+    "subject": "Optimize AddCaller+AddStacktrace by sharing stacks (#1052)",
+    "symbol": "takeStacktrace",
+    "def_file": "stacktrace.go",
+    "def_line": 38,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "stacktrace_test.go"
+    ],
+    "all_modified_source_files": [
+      "logger.go",
+      "logger_bench_test.go",
+      "stacktrace.go",
+      "stacktrace_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-005",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "5e08337298b78f832ef87173a3b7203ecb61fc58",
+    "parent_commit": "a0e238043847ecbd9e4c6e433a922d4fd0382ef7",
+    "subject": "JSON: Fix complex64 encoding precision (#1011)",
+    "symbol": "AddComplex64",
+    "def_file": "zapcore/json_encoder.go",
+    "def_line": 304,
+    "def_col": 24,
+    "ground_truth_caller_files": [
+      "zapcore/json_encoder_bench_test.go",
+      "zapcore/json_encoder_impl_test.go"
+    ],
+    "all_modified_source_files": [
+      "zapcore/json_encoder.go",
+      "zapcore/json_encoder_bench_test.go",
+      "zapcore/json_encoder_impl_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-006",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "6f4d0936853ff4db6434e8087ce0e2c57174286a",
+    "parent_commit": "b73d9b50dfd260018e53964625dc2355d6631808",
+    "subject": "Add support for grpclog.LoggerV2 (#881)",
+    "symbol": "Fatal",
+    "def_file": "zapgrpc/zapgrpc.go",
+    "def_line": 73,
+    "def_col": 17,
+    "ground_truth_caller_files": [
+      "zapgrpc/zapgrpc_test.go"
+    ],
+    "all_modified_source_files": [
+      "zapgrpc/zapgrpc.go",
+      "zapgrpc/zapgrpc_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-007",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "89e382035d3a984a01e6c9c8be5462f11efac844",
+    "parent_commit": "aecb3095eb62dc2029d2b51774aafe74f8bb782d",
+    "subject": "Add support for grpclog.LoggerV2 (#881)",
+    "symbol": "Fatalf",
+    "def_file": "zapgrpc/zapgrpc.go",
+    "def_line": 78,
+    "def_col": 17,
+    "ground_truth_caller_files": [
+      "zapgrpc/zapgrpc_test.go"
+    ],
+    "all_modified_source_files": [
+      "zapgrpc/zapgrpc.go",
+      "zapgrpc/zapgrpc_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-008",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "4b2b07cf19e2c6f8ecc4f76210a301890661a74c",
+    "parent_commit": "495658fbf521c5e8a4c1810d66b30e26e7665c3e",
+    "subject": "field/error: Handle panic in Error() (#867)",
+    "symbol": "encodeError",
+    "def_file": "zapcore/error.go",
+    "def_line": 45,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "zapcore/field.go"
+    ],
+    "all_modified_source_files": [
+      "zapcore/error.go",
+      "zapcore/field.go",
+      "zapcore/field_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-009",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "46939fcb20fb0e823f3e82ef197a9ee84be79bc3",
+    "parent_commit": "b2382d77d379f12350c170a9982492b9ab1ad847",
+    "subject": "core/sampler: Support decision hook (#813)",
+    "symbol": "NewSampler",
+    "def_file": "zapcore/sampler.go",
+    "def_line": 103,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "benchmarks/zap_test.go",
+      "config.go",
+      "zapcore/sampler_bench_test.go",
+      "zapcore/sampler_test.go"
+    ],
+    "all_modified_source_files": [
+      "benchmarks/zap_test.go",
+      "config.go",
+      "config_test.go",
+      "zapcore/sampler.go",
+      "zapcore/sampler_bench_test.go",
+      "zapcore/sampler_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-010",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "563714311637b1b3fd7d071ba7221314c0c5f437",
+    "parent_commit": "a6015e13fab9b744d96085308ce4e8f11bad1996",
+    "subject": "Support nil fields for pointers to primitives (#758)",
+    "symbol": "AddReflected",
+    "def_file": "zapcore/json_encoder.go",
+    "def_line": 148,
+    "def_col": 24,
+    "ground_truth_caller_files": [
+      "zapcore/encoder.go"
+    ],
+    "all_modified_source_files": [
+      "field.go",
+      "field_test.go",
+      "zapcore/encoder.go",
+      "zapcore/json_encoder.go",
+      "zapcore/json_encoder_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-011",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "cada3b3e434a735ead0d5e818f6e31d7d94af517",
+    "parent_commit": "1c5a13c9c3aacc901834f54a2b3d5a6703e6ac79",
+    "subject": "Fix inconsistency between MapObjectEncoder's AddByteString and AppendByteString (#657)",
+    "symbol": "AppendByteString",
+    "def_file": "zapcore/memory_encoder.go",
+    "def_line": 161,
+    "def_col": 28,
+    "ground_truth_caller_files": [
+      "zapcore/memory_encoder_test.go"
+    ],
+    "all_modified_source_files": [
+      "array_test.go",
+      "zapcore/memory_encoder.go",
+      "zapcore/memory_encoder_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-012",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "a01e410a7526259f89e9c701465a2553bc201741",
+    "parent_commit": "7e7e266a8dbce911a49554b945538c5b950196b8",
+    "subject": "Make user-supplied sinks operate on URIs (#606)",
+    "symbol": "newSink",
+    "def_file": "sink.go",
+    "def_line": 82,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "sink_test.go"
+    ],
+    "all_modified_source_files": [
+      "config.go",
+      "sink.go",
+      "sink_test.go",
+      "writer.go",
+      "writer_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-013",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "38f15891c40548bd59a2651953007306b560524d",
+    "parent_commit": "6bacc3570c2e795f5b94991857480999875e4734",
+    "subject": "Add an alias for zapcore.Field",
+    "symbol": "Duration",
+    "def_file": "field.go",
+    "def_line": 196,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "array.go"
+    ],
+    "all_modified_source_files": [
+      "array.go",
+      "config.go",
+      "error.go",
+      "field.go",
+      "global.go",
+      "logger.go",
+      "options.go",
+      "sugar.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-014",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "fb6bf9040f998234f17ade3e1b8f9d794198a0c0",
+    "parent_commit": "dead49ed465c043f680ec35df63f1d5b737f9ac5",
+    "subject": "Drop NewLoggerAt in favor of options",
+    "symbol": "NewLogger",
+    "def_file": "zaptest/logger.go",
+    "def_line": 33,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "zaptest/logger_test.go"
+    ],
+    "all_modified_source_files": [
+      "zaptest/logger.go",
+      "zaptest/logger_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-015",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "47cfaea7fb5ff85b7db3b773acebafc27f37788e",
+    "parent_commit": "bd419476e91c2cdb8f794f5a2c8f36cb188f7984",
+    "subject": "zapcore.Level: Move MarshalText to value receiver (#414)",
+    "symbol": "MarshalText",
+    "def_file": "zapcore/level.go",
+    "def_line": 105,
+    "def_col": 16,
+    "ground_truth_caller_files": [
+      "zapcore/level_test.go"
+    ],
+    "all_modified_source_files": [
+      "zapcore/level.go",
+      "zapcore/level_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-016",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "a2ac5cfd0e6952ab2f1751c1f36b65660dbdcb82",
+    "parent_commit": "08087f0756916c1f064f5e219cde2b6d2faf5d8e",
+    "subject": "Clean up comments",
+    "symbol": "Stack",
+    "def_file": "field.go",
+    "def_line": 189,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "logger.go"
+    ],
+    "all_modified_source_files": [
+      "config.go",
+      "field.go",
+      "global.go",
+      "http_handler.go",
+      "http_handler_test.go",
+      "level.go",
+      "level_test.go",
+      "logger.go",
+      "logger_test.go",
+      "sugar.go",
+      "writer.go",
+      "zapcore/encoder.go",
+      "zapcore/entry.go",
+      "zapcore/entry_test.go",
+      "zapcore/level.go",
+      "zapcore/write_syncer.go",
+      "zapcore/write_syncer_bench_test.go",
+      "zapcore/write_syncer_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-017",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "e998d247d8af3757badb6001a373fd6420afe1f0",
+    "parent_commit": "00723fe876f06e9d0ba5aa56e8aa5222c661a5f7",
+    "subject": "Rename Facility to Core (#291)",
+    "symbol": "Enabled",
+    "def_file": "zapcore/tee.go",
+    "def_line": 51,
+    "def_col": 24,
+    "ground_truth_caller_files": [
+      "sugar.go",
+      "zapcore/entry.go",
+      "zapcore/sampler_test.go"
+    ],
+    "all_modified_source_files": [
+      "benchmarks/zap_bench_test.go",
+      "benchmarks/zap_sugar_bench_test.go",
+      "config.go",
+      "http_handler_test.go",
+      "internal/observer/observer.go",
+      "logger.go",
+      "logger_test.go",
+      "options.go",
+      "sugar.go",
+      "sugar_bench_test.go",
+      "sugar_test.go",
+      "zapcore/entry.go",
+      "zapcore/hook.go",
+      "zapcore/hook_test.go",
+      "zapcore/sampler.go",
+      "zapcore/sampler_bench_test.go",
+      "zapcore/sampler_test.go",
+      "zapcore/tee.go",
+      "zapcore/tee_logger_bench_test.go",
+      "zapcore/tee_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-018",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "00723fe876f06e9d0ba5aa56e8aa5222c661a5f7",
+    "parent_commit": "a5dbac8e8d4f7ad5d03d6c3ab35e363275b2ab92",
+    "subject": "Fix allocation when returning []byte to pool (#289)",
+    "symbol": "EncodeEntry",
+    "def_file": "zapcore/console_encoder.go",
+    "def_line": 67,
+    "def_col": 24,
+    "ground_truth_caller_files": [
+      "zapcore/encoder.go",
+      "zapcore/json_encoder.go"
+    ],
+    "all_modified_source_files": [
+      "field.go",
+      "internal/multierror/multierror.go",
+      "zapcore/console_encoder.go",
+      "zapcore/console_encoder_bench_test.go",
+      "zapcore/encoder.go",
+      "zapcore/encoder_test.go",
+      "zapcore/entry.go",
+      "zapcore/facility.go",
+      "zapcore/facility_test.go",
+      "zapcore/json_encoder.go",
+      "zapcore/json_encoder_bench_test.go",
+      "zapcore/json_encoder_impl_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-019",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "87d569e036e42493e5787afaaa392b72be7424d0",
+    "parent_commit": "e3b58baa2bc9cacec3768d750ca7226112151daf",
+    "subject": "Make Logger a concrete type instead of an interface (#270)",
+    "symbol": "Named",
+    "def_file": "logger.go",
+    "def_line": 112,
+    "def_col": 19,
+    "ground_truth_caller_files": [
+      "sugar.go"
+    ],
+    "all_modified_source_files": [
+      "benchmarks/zap_sugar_bench_test.go",
+      "common_test.go",
+      "http_handler_test.go",
+      "logger.go",
+      "logger_test.go",
+      "options.go",
+      "sugar.go",
+      "sugar_bench_test.go",
+      "sugar_test.go",
+      "zapcore/write_syncer.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-020",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "ddbce837b79ea6f6a215f9d158444886ec44fe60",
+    "parent_commit": "8e713dc8fb3a68e452573d84837ec7d3269fdbbb",
+    "subject": "Add support for logging to isolated namespaces (#265)",
+    "symbol": "AddInt",
+    "def_file": "zapcore/memory_encoder.go",
+    "def_line": 67,
+    "def_col": 26,
+    "ground_truth_caller_files": [
+      "zapcore/json_encoder_impl_test.go",
+      "zapcore/memory_encoder_test.go"
+    ],
+    "all_modified_source_files": [
+      "array_test.go",
+      "field.go",
+      "zapcore/encoder.go",
+      "zapcore/field.go",
+      "zapcore/json_encoder.go",
+      "zapcore/json_encoder_impl_test.go",
+      "zapcore/json_encoder_test.go",
+      "zapcore/memory_encoder.go",
+      "zapcore/memory_encoder_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-021",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "8e713dc8fb3a68e452573d84837ec7d3269fdbbb",
+    "parent_commit": "76de504c0e7de0e017396ea634216ef576ca0a83",
+    "subject": "Make times and durations first-class in encoders (#264)",
+    "symbol": "Durations",
+    "def_file": "array.go",
+    "def_line": 141,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "array_test.go"
+    ],
+    "all_modified_source_files": [
+      "array.go",
+      "array_test.go",
+      "benchmarks/zap_bench_test.go",
+      "field.go",
+      "logger.go",
+      "zapcore/encoder.go",
+      "zapcore/facility_test.go",
+      "zapcore/field.go",
+      "zapcore/json_encoder.go",
+      "zapcore/json_encoder_bench_test.go",
+      "zapcore/json_encoder_impl_test.go",
+      "zapcore/json_encoder_test.go",
+      "zapcore/memory_encoder.go",
+      "zapcore/memory_encoder_test.go",
+      "zapcore/tee_logger_bench_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-022",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "720fdbae3684b9f98c8849b15f948451e1e98f77",
+    "parent_commit": "632bfe0f539ae0327a04f0be6262b3edc2ffad6d",
+    "subject": "Add encoder support for most built-in types (#258)",
+    "symbol": "AddString",
+    "def_file": "zapcore/json_encoder.go",
+    "def_line": 70,
+    "def_col": 24,
+    "ground_truth_caller_files": [
+      "zapcore/encoder.go",
+      "zapcore/field.go",
+      "zapcore/json_encoder_impl_test.go",
+      "zapcore/memory_encoder.go",
+      "zapcore/memory_encoder_test.go"
+    ],
+    "all_modified_source_files": [
+      "field.go",
+      "zapcore/encoder.go",
+      "zapcore/field.go",
+      "zapcore/json_encoder.go",
+      "zapcore/json_encoder_impl_test.go",
+      "zapcore/memory_encoder.go",
+      "zapcore/memory_encoder_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-023",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "73bf32b0e4d8d3bd3e9b62583756347476d3308c",
+    "parent_commit": "8eb91b7e24f75e317feaa2f45be21bae0d012e08",
+    "subject": "Compromise on message type",
+    "symbol": "DPanic",
+    "def_file": "sugar.go",
+    "def_line": 123,
+    "def_col": 24,
+    "ground_truth_caller_files": [
+      "sugar_test.go"
+    ],
+    "all_modified_source_files": [
+      "benchmarks/zap_sugar_bench_test.go",
+      "sugar.go",
+      "sugar_bench_test.go",
+      "sugar_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-024",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "5c9ffaef8592bf7b9113ec1f01346440a50bf190",
+    "parent_commit": "6bd8382ac6f906f52d0d30ea66d6c6aec269a2b0",
+    "subject": "Migrate zap to use zapcore",
+    "symbol": "Base64",
+    "def_file": "field.go",
+    "def_line": 67,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "field_test.go"
+    ],
+    "all_modified_source_files": [
+      "benchmarks/logrus_bench_test.go",
+      "benchmarks/stdlib_bench_test.go",
+      "benchmarks/zap_bench_test.go",
+      "common_test.go",
+      "field.go",
+      "field_test.go",
+      "flag.go",
+      "flag_test.go",
+      "http_handler.go",
+      "http_handler_test.go",
+      "level.go",
+      "level_test.go",
+      "logger.go",
+      "logger_bench_test.go",
+      "logger_test.go",
+      "options.go",
+      "time.go",
+      "time_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-025",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "292e9bbe406f6a3cd64e6ffcaaca05641ef6eac7",
+    "parent_commit": "f2929c57adb5be8fb03cad9a6912c509a5cb60af",
+    "subject": "Make meta options easier to re-use; use options in the spy logger (#163)",
+    "symbol": "MakeMeta",
+    "def_file": "meta.go",
+    "def_line": 47,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "logger.go",
+      "spy/logger.go"
+    ],
+    "all_modified_source_files": [
+      "logger.go",
+      "meta.go",
+      "spy/logger.go",
+      "zwrap/sample_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-026",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "d11d2851fcabcf03421c4dbdbc3146fc74eb1035",
+    "parent_commit": "943c000114cc7b4258b80e4377f0afa87765318b",
+    "subject": "Add debarkify to wrap bark.Logger in zap.Logger (#85)",
+    "symbol": "WithField",
+    "def_file": "zbark/bark.go",
+    "def_line": 94,
+    "def_col": 17,
+    "ground_truth_caller_files": [
+      "zbark/example_test.go"
+    ],
+    "all_modified_source_files": [
+      "zbark/bark.go",
+      "zbark/doc.go",
+      "zbark/example_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-027",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "4891e1d475065e63677b10887b8caabc73920cfd",
+    "parent_commit": "01db07ad625d0c9a721d284a7f72986b6a58178f",
+    "subject": "[v1, 4/8] Replace NewJSON constructor with NewLogger (#115)",
+    "symbol": "StubTime",
+    "def_file": "logger.go",
+    "def_line": 117,
+    "def_col": 22,
+    "ground_truth_caller_files": [
+      "example_test.go",
+      "marshaler_example_test.go",
+      "zbark/example_test.go",
+      "zwrap/example_test.go"
+    ],
+    "all_modified_source_files": [
+      "benchmarks/logrus_bench_test.go",
+      "benchmarks/stdlib_bench_test.go",
+      "benchmarks/zap_bench_test.go",
+      "example_test.go",
+      "hook_test.go",
+      "logger.go",
+      "logger_bench_test.go",
+      "logger_test.go",
+      "marshaler_example_test.go",
+      "zbark/bark_test.go",
+      "zbark/example_test.go",
+      "zwrap/example_test.go",
+      "zwrap/standard_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-028",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "ed0f7916b9661ce316ff2f7ea5fcb3ddf1cfe91c",
+    "parent_commit": "0a2fe7eef4b8fac32803b1812769259f03dd2328",
+    "subject": "Add options for JSON encoders (#105)",
+    "symbol": "newJSONEncoder",
+    "def_file": "json_encoder.go",
+    "def_line": 62,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "json_encoder_test.go"
+    ],
+    "all_modified_source_files": [
+      "encoder.go",
+      "json_encoder.go",
+      "json_encoder_bench_test.go",
+      "json_encoder_test.go",
+      "logger.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-029",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "63d56df197a79e16899d69b6a7665cb9b7c8ea99",
+    "parent_commit": "469a1280b2b59c39f5aed25f9b823f00c6fd3e16",
+    "subject": "Encode errors under different keys (#93)",
+    "symbol": "addFields",
+    "def_file": "field.go",
+    "def_line": 188,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "json_encoder.go"
+    ],
+    "all_modified_source_files": [
+      "encoder.go",
+      "field.go",
+      "field_test.go",
+      "hook.go",
+      "json_encoder.go",
+      "json_encoder_test.go",
+      "keyvalue.go",
+      "logger.go",
+      "logger_test.go",
+      "options.go",
+      "zbark/bark_test.go",
+      "zwrap/kvmap.go",
+      "zwrap/kvmap_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-030",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "bdba58c6655a4e13f057b27fa6042b155bfefa6e",
+    "parent_commit": "a467de49e13ca3eb0dac05226df0793b61d24fdf",
+    "subject": "Refactor HTTP handler (#72)",
+    "symbol": "NewHTTPHandler",
+    "def_file": "http_handler.go",
+    "def_line": 35,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "http_handler_test.go"
+    ],
+    "all_modified_source_files": [
+      "http_handler.go",
+      "http_handler_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-031",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "679fb046ae1e57285e033f72e22c414d19500f6c",
+    "parent_commit": "c263c9ed707408a197c277dbcfa959514dab4455",
+    "subject": "Replace io.Writer with zap.WriteSyncer (#27)",
+    "symbol": "Output",
+    "def_file": "options.go",
+    "def_line": 51,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "benchmarks/zap_bench_test.go",
+      "logger_bench_test.go",
+      "logger_test.go"
+    ],
+    "all_modified_source_files": [
+      "benchmarks/zap_bench_test.go",
+      "hook_test.go",
+      "logger.go",
+      "logger_bench_test.go",
+      "logger_test.go",
+      "options.go",
+      "spy/writer.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-032",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "87c179b5d3d03650b8fcdb9b6fa5adcf24b23364",
+    "parent_commit": "6064240ad0abcc4a3870205841312a88fcb86a51",
+    "subject": "Update zap.NewJSON to use functional options (#23)",
+    "symbol": "NewJSON",
+    "def_file": "logger.go",
+    "def_line": 74,
+    "def_col": 5,
+    "ground_truth_caller_files": [
+      "benchmarks/zap_bench_test.go",
+      "example_test.go",
+      "logger_bench_test.go",
+      "logger_test.go"
+    ],
+    "all_modified_source_files": [
+      "benchmarks/zap_bench_test.go",
+      "example_test.go",
+      "logger.go",
+      "logger_bench_test.go",
+      "logger_test.go"
+    ]
+  },
+  {
+    "case_id": "zap-blast-033",
+    "repo": "zap",
+    "repo_slug": "uber-go/zap",
+    "language": "go",
+    "commit": "77205039362d62b89dc55f6323a718ba72fa7b48",
+    "parent_commit": "75c433e7cc4d4fd4d431edc8f04673314dd931f5",
+    "subject": "Reduce code duplication between multiFields and encoder.AddFields",
+    "symbol": "addTo",
+    "def_file": "field.go",
+    "def_line": 123,
+    "def_col": 15,
+    "ground_truth_caller_files": [
+      "json_encoder.go"
+    ],
+    "all_modified_source_files": [
+      "field.go",
+      "json_encoder.go"
+    ]
+  },
+  {
+    "case_id": "zod-blast-001",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "6547554142c45b14ced0eb45b2ea1d32a2dec17d",
+    "parent_commit": "55a0f6fbc8e31c73d14261840ac1ea5f5938f235",
+    "subject": "feat(v4): let the error formatters take a failed safeParse result (#6826)",
+    "symbol": "flattenError",
+    "def_file": "packages/zod/src/v4/core/errors.ts",
+    "def_line": 322,
+    "def_col": 16,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/classic/tests/error-utils.test.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/tests/error-utils.test.ts",
+      "packages/zod/src/v4/core/errors.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-002",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "413cce9a8c893bab2dccbe4200c84a7635bbe22f",
+    "parent_commit": "75d63ee1e0cbbb25896230a0867ba756fe526143",
+    "subject": "fix(v4): make z.properties() a check again (#6594)",
+    "symbol": "properties",
+    "def_file": "packages/zod/src/v4/classic/schemas.ts",
+    "def_line": 2809,
+    "def_col": 16,
+    "ground_truth_caller_files": [
+      "packages/treeshake/bundle-size.test.ts",
+      "packages/zod/src/v4/classic/checks.ts",
+      "packages/zod/src/v4/classic/tests/cyclic-data.test.ts",
+      "packages/zod/src/v4/classic/tests/firstparty.test.ts",
+      "packages/zod/src/v4/classic/tests/properties.test.ts",
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/checks.ts",
+      "packages/zod/src/v4/core/compile.ts",
+      "packages/zod/src/v4/core/json-schema-processors.ts",
+      "packages/zod/src/v4/core/memoizer.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/visit.ts",
+      "packages/zod/src/v4/mini/checks.ts",
+      "packages/zod/src/v4/mini/schemas.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/treeshake/bundle-size.test.ts",
+      "packages/zod/src/v4/classic/checks.ts",
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/cyclic-data.test.ts",
+      "packages/zod/src/v4/classic/tests/firstparty.test.ts",
+      "packages/zod/src/v4/classic/tests/instanceof.test.ts",
+      "packages/zod/src/v4/classic/tests/properties.test.ts",
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/checks.ts",
+      "packages/zod/src/v4/core/compile.ts",
+      "packages/zod/src/v4/core/json-schema-processors.ts",
+      "packages/zod/src/v4/core/memoizer.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/to-json-schema.ts",
+      "packages/zod/src/v4/core/util.ts",
+      "packages/zod/src/v4/core/visit.ts",
+      "packages/zod/src/v4/mini/checks.ts",
+      "packages/zod/src/v4/mini/schemas.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-003",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "6f0483671e622d5d01a1e17f69af0825137c7830",
+    "parent_commit": "e4d67f3ea42de031f1f644a1efd7bd0a306dde56",
+    "subject": "fix(v4): derive JSON Schema constraints by folding checks in the converter (#6554)",
+    "symbol": "regex",
+    "def_file": "packages/zod/src/v4/classic/schemas.ts",
+    "def_line": 401,
+    "def_col": 4,
+    "ground_truth_caller_files": [
+      "packages/treeshake/bundle-size.test.ts",
+      "packages/zod/src/v4/classic/tests/optin-ladder.test.ts",
+      "packages/zod/src/v4/classic/tests/template-literal.test.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/treeshake/bundle-size.test.ts",
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/instance-footprint.test.ts",
+      "packages/zod/src/v4/classic/tests/optin-ladder.test.ts",
+      "packages/zod/src/v4/classic/tests/template-literal.test.ts",
+      "packages/zod/src/v4/classic/tests/to-json-schema.test.ts",
+      "packages/zod/src/v4/core/checks.ts",
+      "packages/zod/src/v4/core/json-schema-processors.ts",
+      "packages/zod/src/v4/core/regexes.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/util.ts",
+      "packages/zod/src/v4/mini/tests/computed.test.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-004",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "51caf01038d3339d7b9db94b959482c549aba2e3",
+    "parent_commit": "abfb38977dc28dc9993e3fa6a2ecc2f52a8d0c4c",
+    "subject": "refactor: collapse cachedInternal back into cached (#6540)",
+    "symbol": "cached",
+    "def_file": "packages/zod/src/v4/core/util.ts",
+    "def_line": 293,
+    "def_col": 16,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/tests/cached.test.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/tests/cached.test.ts",
+      "packages/zod/src/v4/core/util.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-005",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "abfb38977dc28dc9993e3fa6a2ecc2f52a8d0c4c",
+    "parent_commit": "69f2a7ff203e546e3a1350fb9152ace03ba0a6e6",
+    "subject": "feat(v4): make z.properties() a schema, and give z.instanceof() a .properties() method (#6536)",
+    "symbol": "isTransforming",
+    "def_file": "packages/zod/src/v4/core/to-json-schema.ts",
+    "def_line": 756,
+    "def_col": 9,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/core/json-schema-processors.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/treeshake/bundle-size.test.ts",
+      "packages/zod/src/v4/classic/checks.ts",
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/firstparty.test.ts",
+      "packages/zod/src/v4/classic/tests/instanceof.test.ts",
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/compile.ts",
+      "packages/zod/src/v4/core/json-schema-processors.ts",
+      "packages/zod/src/v4/core/memoizer.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/to-json-schema.ts",
+      "packages/zod/src/v4/core/util.ts",
+      "packages/zod/src/v4/core/visit.ts",
+      "packages/zod/src/v4/mini/checks.ts",
+      "packages/zod/src/v4/mini/schemas.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-006",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "fb3af01f76d9b249fc3a251eab79e12764b1c7ad",
+    "parent_commit": "62471c9088a048d2cce5d53ed29ece573d1879f6",
+    "subject": "feat(v4): expose the memoizer through z.config() so zod/mini can opt in (#6482)",
+    "symbol": "alloc",
+    "def_file": "packages/zod/src/v4/core/memoizer.ts",
+    "def_line": 115,
+    "def_col": 4,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/core/schemas.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/treeshake/bundle-size.test.ts",
+      "packages/zod/src/v4/classic/external.ts",
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/cyclic-data.test.ts",
+      "packages/zod/src/v4/core/core.ts",
+      "packages/zod/src/v4/core/memoizer.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/mini/external.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-007",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "9782f87c69be3ceb0bbdae94fcc1c337bfc8618d",
+    "parent_commit": "773a48676ede1a2144d4f2e60892e6c0cd6625a7",
+    "subject": "perf(v4): validate without building the output, and keep schemas out of dictionary mode (#6480)",
+    "symbol": "compileChild",
+    "def_file": "packages/zod/src/v4/core/compile.ts",
+    "def_line": 276,
+    "def_col": 9,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/core/tests/compile-differential.test.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/bench/compile-base64-inline-vs-hoist.ts",
+      "packages/bench/compile-codec-direction.ts",
+      "packages/bench/compile-helper-scope.ts",
+      "packages/bench/compile-matrix.ts",
+      "packages/bench/compile-vs-arktype.ts",
+      "packages/bench/compile.ts",
+      "packages/bench/memory/dict-mode.ts",
+      "packages/zod/src/compile.ts",
+      "packages/zod/src/v4/classic/parse.ts",
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/instance-footprint.test.ts",
+      "packages/zod/src/v4/core/compile.ts",
+      "packages/zod/src/v4/core/parse.ts",
+      "packages/zod/src/v4/core/tests/compile-differential.test.ts",
+      "packages/zod/src/v4/core/tests/compile-global.test.ts",
+      "packages/zod/src/v4/core/util.ts",
+      "packages/zod/src/v4/mini/parse.ts",
+      "packages/zod/src/v4/mini/schemas.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-008",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "773a48676ede1a2144d4f2e60892e6c0cd6625a7",
+    "parent_commit": "68fb3f1381f7cb1ad3bd786544383f8290422d3b",
+    "subject": "refactor(v4): declare a trait's members on $constructor (#6478)",
+    "symbol": "LazyPropsOf",
+    "def_file": "packages/zod/src/v4/core/util.ts",
+    "def_line": 1095,
+    "def_col": 12,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/classic/schemas.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/treeshake/bundle-size.test.ts",
+      "packages/zod/src/v4/classic/errors.ts",
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/instance-footprint.test.ts",
+      "packages/zod/src/v4/core/core.ts",
+      "packages/zod/src/v4/core/errors.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/util.ts",
+      "packages/zod/src/v4/mini/schemas.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-009",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "68fb3f1381f7cb1ad3bd786544383f8290422d3b",
+    "parent_commit": "37b015017b17420e81e76555066bdfa39c24cdc5",
+    "subject": "feat(v4): make z.compile() fall back instead of throwing (#6479)",
+    "symbol": "compile",
+    "def_file": "packages/zod/src/v4/core/compile.ts",
+    "def_line": 98,
+    "def_col": 16,
+    "ground_truth_caller_files": [
+      "packages/bench/compile-matrix.ts",
+      "packages/zod/src/compile.ts",
+      "packages/zod/src/v4/classic/tests/object.test.ts",
+      "packages/zod/src/v4/core/tests/compile-differential.test.ts",
+      "packages/zod/src/v4/core/tests/compile.test.ts",
+      "scripts/compile-fuzz.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/bench/compile-matrix.ts",
+      "packages/zod/src/compile.ts",
+      "packages/zod/src/v4/classic/external.ts",
+      "packages/zod/src/v4/classic/tests/object.test.ts",
+      "packages/zod/src/v4/core/compile.ts",
+      "packages/zod/src/v4/core/tests/compile-differential.test.ts",
+      "packages/zod/src/v4/core/tests/compile.test.ts",
+      "packages/zod/src/v4/mini/external.ts",
+      "scripts/compile-fuzz.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-010",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "43f729db4aa0cedff6d6b3261f33f8556b3c7102",
+    "parent_commit": "97edaf7dc4055935514de69dbd646c2fbe78b0f6",
+    "subject": "feat(v4): make a tuple's items optional with .partial() (#6465)",
+    "symbol": "partial",
+    "def_file": "packages/zod/src/v4/mini/schemas.ts",
+    "def_line": 1015,
+    "def_col": 16,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/tuple.test.ts",
+      "packages/zod/src/v4/mini/tests/index.test.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/tuple.test.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "packages/zod/src/v4/mini/tests/index.test.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-011",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "a87ac3665f90144aecf8860030a59eb45a41a2eb",
+    "parent_commit": "6726c1dd5bf47a39a9b7f22a80df421630b95b9b",
+    "subject": "fix(v4)!: distinguish number and bigint formats at the type level (#6052)",
+    "symbol": "ZodNumberFormat",
+    "def_file": "packages/zod/src/v4/classic/schemas.ts",
+    "def_line": 1198,
+    "def_col": 17,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/classic/tests/number.test.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/mini/schemas.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/bigint.test.ts",
+      "packages/zod/src/v4/classic/tests/number.test.ts",
+      "packages/zod/src/v4/core/checks.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "packages/zod/src/v4/mini/tests/number.test.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-012",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "bd6619c06d72f7829ee6ed14417ef1fd4d90ebcb",
+    "parent_commit": "9d20fdc3c37207fa3fe77c9524a3421f4399cbf6",
+    "subject": "feat(json-schema): accept a function for `unrepresentable` (#6380)",
+    "symbol": "handleUnrepresentable",
+    "def_file": "packages/zod/src/v4/core/to-json-schema.ts",
+    "def_line": 156,
+    "def_col": 16,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/core/json-schema-processors.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/tests/to-json-schema.test.ts",
+      "packages/zod/src/v4/core/json-schema-generator.ts",
+      "packages/zod/src/v4/core/json-schema-processors.ts",
+      "packages/zod/src/v4/core/to-json-schema.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-013",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "9d20fdc3c37207fa3fe77c9524a3421f4399cbf6",
+    "parent_commit": "3063993a3317ac8af7a244691b837fce3e53aa96",
+    "subject": "fix(v4): preserve z.preprocess input narrowing (#5967)",
+    "symbol": "ZodPreprocess",
+    "def_file": "packages/zod/src/v4/classic/schemas.ts",
+    "def_line": 2509,
+    "def_col": 17,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/classic/tests/preprocess-types.test.ts",
+      "packages/zod/src/v4/core/schemas.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/preprocess-types.test.ts",
+      "packages/zod/src/v4/core/schemas.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-014",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "65fab33e287bba2db5942c7f9ad905ac98f62fce",
+    "parent_commit": "28f39a6d97ce903ed0d2f6cd99a60d390faa7adf",
+    "subject": "feat: allow 'when' parameter in .superRefine (#5741)",
+    "symbol": "_superRefine",
+    "def_file": "packages/zod/src/v4/core/api.ts",
+    "def_line": 1637,
+    "def_col": 16,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/mini/schemas.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/refine.test.ts",
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/checks.ts",
+      "packages/zod/src/v4/mini/schemas.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-015",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "767f320318986e422f524b939f1a7174544fda2e",
+    "parent_commit": "325a70194b924e079c350565b442b6011618377f",
+    "subject": "Add `.toJSONSchema()` method (#5477)",
+    "symbol": "ProcessParams",
+    "def_file": "packages/zod/src/v4/core/to-json-schema.ts",
+    "def_line": 33,
+    "def_col": 10,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/core/schemas.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/json.test.ts",
+      "packages/zod/src/v4/classic/tests/standard-schema.test.ts",
+      "packages/zod/src/v4/classic/tests/to-json-schema.test.ts",
+      "packages/zod/src/v4/core/index.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/standard-schema.ts",
+      "packages/zod/src/v4/core/to-json-schema.ts",
+      "play.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-016",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "4975f3a0e9c9f0b241499d936a02f1998c66dc01",
+    "parent_commit": "d589186c20c3dc112f5a5fda23cccd4d1f74420e",
+    "subject": "feat: add discriminator generic (#5044)",
+    "symbol": "ZodDiscriminatedUnion",
+    "def_file": "packages/zod/src/v4/classic/schemas.ts",
+    "def_line": 1218,
+    "def_col": 17,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/schemas.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/mini/schemas.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-017",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "d589186c20c3dc112f5a5fda23cccd4d1f74420e",
+    "parent_commit": "03cfa8d9367c56d8c29870a83af10edc91eba34a",
+    "subject": "fix: ensure keyof returns enum (#5045)",
+    "symbol": "keyof",
+    "def_file": "packages/zod/src/v4/classic/schemas.ts",
+    "def_line": 1041,
+    "def_col": 16,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/classic/tests/object.test.ts",
+      "packages/zod/src/v4/mini/schemas.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/object.test.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "packages/zod/src/v4/mini/tests/object.test.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-018",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "9a34a3a60d92c44f695b08e4c665209aa7160e24",
+    "parent_commit": "c762dbb4fdb249cfddccdd69812da3f4b659df67",
+    "subject": "Zod 4.0.11 (#4981)",
+    "symbol": "superRefine",
+    "def_file": "packages/zod/src/v4/classic/schemas.ts",
+    "def_line": 1958,
+    "def_col": 16,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/mini/schemas.ts",
+      "play.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/bench/benchUtil.ts",
+      "packages/bench/object-moltar.ts",
+      "packages/zod/src/v4/classic/checks.ts",
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/datetime.test.ts",
+      "packages/zod/src/v4/classic/tests/number.test.ts",
+      "packages/zod/src/v4/classic/tests/recursive-types.test.ts",
+      "packages/zod/src/v4/classic/tests/string.test.ts",
+      "packages/zod/src/v4/classic/tests/tuple.test.ts",
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/checks.ts",
+      "packages/zod/src/v4/core/errors.ts",
+      "packages/zod/src/v4/core/regexes.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/util.ts",
+      "packages/zod/src/v4/core/versions.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "play.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-019",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "d5e23683cab94dfd89be8a57193e33187a09ee2d",
+    "parent_commit": "ddadfb8334c2da88bc3c5cada81b35971eeb816e",
+    "subject": "Add `z.stringFormat()` (#4737)",
+    "symbol": "ZodStringFormat",
+    "def_file": "packages/zod/src/v4/classic/schemas.ts",
+    "def_line": 373,
+    "def_col": 17,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/schemas.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/string-formats.test.ts",
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/checks.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "play.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-020",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "7afe790d0f459278bc18e8197791db280cac341f",
+    "parent_commit": "fb00618f7d2c888fc1a2e207b391619b6d04dc6b",
+    "subject": "Make $ZodLiteralDef generic",
+    "symbol": "ZodLiteral",
+    "def_file": "packages/zod/src/v4/classic/schemas.ts",
+    "def_line": 1490,
+    "def_col": 17,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/core/schemas.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "packages/zod/src/v4/mini/tests/index.test.ts",
+      "play.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-021",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "ffc41bd9f9e5f33627112baf19247bb95d83dd13",
+    "parent_commit": "d3389cbfa1888ac45634a185d4aaa2df7de0aef5",
+    "subject": "Improve JSON Schema typing",
+    "symbol": "BaseSchema",
+    "def_file": "packages/zod/src/v4/core/json-schema.ts",
+    "def_line": 11,
+    "def_col": 17,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/core/to-json-schema.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/tests/to-json-schema.test.ts",
+      "packages/zod/src/v4/core/json-schema.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/to-json-schema.ts",
+      "play.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-022",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "20b464d6429d35b2ef5416c3c3cfefeb1c0eb50e",
+    "parent_commit": "e57ddcab25f97acff7ac5663502daf9455671356",
+    "subject": "Add tests, use ReadonlyArray",
+    "symbol": "literal",
+    "def_file": "packages/zod/src/v4/classic/schemas.ts",
+    "def_line": 1513,
+    "def_col": 16,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/classic/tests/literal.test.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "packages/zod/src/v4/mini/tests/index.test.ts",
+      "play.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/literal.test.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "packages/zod/src/v4/mini/tests/index.test.ts",
+      "play.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-023",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "a6adb148012f59d734245c637a577ed413a484e7",
+    "parent_commit": "e479ea76ae1571064c3dade621b3af0ea2dff942",
+    "subject": "zod mini internals (#4631)",
+    "symbol": "ZodMiniOptional",
+    "def_file": "packages/zod/src/v4/mini/schemas.ts",
+    "def_line": 1147,
+    "def_col": 17,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/mini/tests/recursive-types.test.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/tests/index.test.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "packages/zod/src/v4/mini/tests/index.test.ts",
+      "packages/zod/src/v4/mini/tests/recursive-types.test.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-024",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "d7ffdfa73a800ea810218431d1dd751f15d0fba4",
+    "parent_commit": "c7833356a3211d32ae322739a7a6f66dce52ed5f",
+    "subject": "Remove _",
+    "symbol": "SomeType",
+    "def_file": "packages/zod/src/v4/core/schemas.ts",
+    "def_line": 168,
+    "def_col": 12,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/core/core.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/core/core.ts",
+      "packages/zod/src/v4/core/schemas.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-025",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "4897269451f0b0afeb2313389d20ffa1f22ce8b1",
+    "parent_commit": "5fdece94bf1ada76e5742f2755d45d3711a8e962",
+    "subject": "Restructure: mitigate excessively deep errors (#4599)",
+    "symbol": "ZodType",
+    "def_file": "packages/zod/src/v4/classic/schemas.ts",
+    "def_line": 20,
+    "def_col": 17,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/classic/tests/assignability.test.ts",
+      "packages/zod/src/v4/core/core.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/util.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "packages/zod/src/v4/mini/tests/prototypes.test.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/coerce.ts",
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/assignability.test.ts",
+      "packages/zod/src/v4/classic/tests/object.test.ts",
+      "packages/zod/src/v4/classic/tests/recursive-types.test.ts",
+      "packages/zod/src/v4/classic/tests/to-json-schema.test.ts",
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/core.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/util.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "packages/zod/src/v4/mini/tests/assignability.test.ts",
+      "packages/zod/src/v4/mini/tests/prototypes.test.ts",
+      "packages/zod/src/v4/mini/tests/recursive-types.test.ts",
+      "play.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-026",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "df73cb08bc3362cd298be0873cec7c42310a89a1",
+    "parent_commit": "fa7bee41ae5330aeb90b70a2b5aab228b2faa8ae",
+    "subject": "Make z.custom issues fatal",
+    "symbol": "_refine",
+    "def_file": "packages/zod/src/v4/core/api.ts",
+    "def_line": 1447,
+    "def_col": 16,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/mini/schemas.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v3/tests/preprocess.test.ts",
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/custom.test.ts",
+      "packages/zod/src/v4/classic/tests/preprocess.test.ts",
+      "packages/zod/src/v4/classic/tests/to-json-schema.test.ts",
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/doc.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/to-json-schema.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "play.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-027",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "91267823162009488fff03f2a7240b89767e4d7d",
+    "parent_commit": "011623a7daaa4e5215178073e3a0aeb2e760b2a9",
+    "subject": "Update input<> and output<> to prevent excessively deep in more cases",
+    "symbol": "output",
+    "def_file": "packages/zod/src/v4/core/core.ts",
+    "def_line": 81,
+    "def_col": 12,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/core/parse.ts",
+      "packages/zod/src/v4/mini/tests/index.test.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/tsc/generate.ts",
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/registries.test.ts",
+      "packages/zod/src/v4/core/core.ts",
+      "packages/zod/src/v4/core/parse.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "packages/zod/src/v4/mini/tests/index.test.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-028",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "fe75806cbb64683f237ed0e4ee93b67a2c5e976d",
+    "parent_commit": "5e31fd09c8131709288d4c980d45a92483a4b6e7",
+    "subject": "Improve discriminated union implementation (#4556)",
+    "symbol": "discriminatedUnion",
+    "def_file": "packages/zod/src/v4/classic/schemas.ts",
+    "def_line": 1249,
+    "def_col": 16,
+    "ground_truth_caller_files": [
+      "packages/bench/discriminated-union.ts",
+      "packages/bench/jit-union.ts",
+      "packages/zod/src/v4/classic/tests/index.test.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "packages/zod/src/v4/mini/tests/index.test.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/bench/discriminated-union.ts",
+      "packages/bench/index.ts",
+      "packages/bench/jit-union.ts",
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/discriminated-unions.test.ts",
+      "packages/zod/src/v4/classic/tests/index.test.ts",
+      "packages/zod/src/v4/core/api.ts",
+      "packages/zod/src/v4/core/schemas.ts",
+      "packages/zod/src/v4/core/util.ts",
+      "packages/zod/src/v4/mini/schemas.ts",
+      "packages/zod/src/v4/mini/tests/index.test.ts",
+      "play.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-029",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "6d47791be6088907af7f8e0ae3bf154164650509",
+    "parent_commit": "a2c98924956f5601358577285e7b45675e26f26f",
+    "subject": "Fix v.custom input type, add z.core., error map docs",
+    "symbol": "custom",
+    "def_file": "packages/zod/src/v4/classic/schemas.ts",
+    "def_line": 1965,
+    "def_col": 16,
+    "ground_truth_caller_files": [
+      "packages/zod/src/v4/classic/tests/index.test.ts",
+      "packages/zod/src/v4/core/errors.ts",
+      "play.ts"
+    ],
+    "all_modified_source_files": [
+      "packages/zod/src/v4/classic/schemas.ts",
+      "packages/zod/src/v4/classic/tests/error-utils.test.ts",
+      "packages/zod/src/v4/classic/tests/index.test.ts",
+      "packages/zod/src/v4/core/errors.ts",
+      "play.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-030",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "3e602d43124220ae0001ae761f76ff117cc2f741",
+    "parent_commit": "bfd0913f08d77b0e6d1633bc0f21b56712e37720",
+    "subject": "Optimize `extendShape` (#4150)",
+    "symbol": "MergeShapes",
+    "def_file": "deno/lib/helpers/util.ts",
+    "def_line": 100,
+    "def_col": 14,
+    "ground_truth_caller_files": [
+      "src/helpers/util.ts"
+    ],
+    "all_modified_source_files": [
+      "deno/lib/helpers/util.ts",
+      "src/helpers/util.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-031",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "eda7df314399929f7ed737423868a5a0780cd944",
+    "parent_commit": "19687315b5b24bbd1ff6c346bfc2975700221748",
+    "subject": "Change RefinementCtx to interface",
+    "symbol": "RefinementCtx",
+    "def_file": "deno/lib/types.ts",
+    "def_line": 44,
+    "def_col": 12,
+    "ground_truth_caller_files": [
+      "src/types.ts"
+    ],
+    "all_modified_source_files": [
+      "deno/lib/types.ts",
+      "src/types.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-032",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "ef588d036f3e98b832796e9a681dbaf097631ea0",
+    "parent_commit": "c340558d14f5222a2ca177e0591463c06cc5edc3",
+    "subject": "Fix t3env",
+    "symbol": "addQuestionMarks",
+    "def_file": "deno/lib/helpers/util.ts",
+    "def_line": 110,
+    "def_col": 14,
+    "ground_truth_caller_files": [
+      "src/helpers/util.ts"
+    ],
+    "all_modified_source_files": [
+      "deno/lib/helpers/util.ts",
+      "src/helpers/util.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-033",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "890556e857f9e7a059bfb6f1d05786aaa5527a0b",
+    "parent_commit": "42c5dc7856b30f8092e1a2d7960eeca8526376dd",
+    "subject": "TS compilation perf: faster objectUtil.addQuestionMarks (#2845)",
+    "symbol": "extendShape",
+    "def_file": "deno/lib/helpers/util.ts",
+    "def_line": 137,
+    "def_col": 14,
+    "ground_truth_caller_files": [
+      "src/helpers/util.ts"
+    ],
+    "all_modified_source_files": [
+      "deno/lib/__tests__/generics.test.ts",
+      "deno/lib/helpers/util.ts",
+      "deno/lib/types.ts",
+      "playground.ts",
+      "src/__tests__/generics.test.ts",
+      "src/helpers/util.ts",
+      "src/types.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-034",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "579ecb2ef1581853373cf5cddc3d82a24fca9975",
+    "parent_commit": "b9d59d2419ad68e5ed5d3733a41ad0732a7a5dfc",
+    "subject": "Update ZodType generics",
+    "symbol": "ZodString",
+    "def_file": "deno/lib/types.ts",
+    "def_line": 672,
+    "def_col": 13,
+    "ground_truth_caller_files": [
+      "src/types.ts"
+    ],
+    "all_modified_source_files": [
+      "deno/lib/types.ts",
+      "playground.ts",
+      "src/types.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-035",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "35f0a3804fdad33c8c5cb659aaf9a6ce922038a2",
+    "parent_commit": "c54e1099a28793368ef6302cdcc1f95201b49c69",
+    "subject": "Disallow hour-only offsets",
+    "symbol": "datetimeRegex",
+    "def_file": "deno/lib/types.ts",
+    "def_line": 638,
+    "def_col": 9,
+    "ground_truth_caller_files": [
+      "playground.ts",
+      "src/types.ts"
+    ],
+    "all_modified_source_files": [
+      "deno/lib/__tests__/string.test.ts",
+      "deno/lib/benchmarks/index.ts",
+      "deno/lib/types.ts",
+      "playground.ts",
+      "src/__tests__/string.test.ts",
+      "src/benchmarks/index.ts",
+      "src/types.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-036",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "edc5ddf110fdf1d49b639add44d9d45f1b96a425",
+    "parent_commit": "3575727516eb05453953b7833f681677fd4bbf80",
+    "subject": "Cleanup util types",
+    "symbol": "addQuestionMarks",
+    "def_file": "src/helpers/util.ts",
+    "def_line": 116,
+    "def_col": 14,
+    "ground_truth_caller_files": [
+      "deno/lib/helpers/util.ts"
+    ],
+    "all_modified_source_files": [
+      "deno/lib/helpers/util.ts",
+      "src/helpers/util.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-037",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "9cc890d56ecd644e4e05890e95f824a9307a0995",
+    "parent_commit": "cd663b3571e390b3af3afc043dd8fbedef199697",
+    "subject": "Rebase and refactor (#2522)",
+    "symbol": "datetimeRegex",
+    "def_file": "src/types.ts",
+    "def_line": 603,
+    "def_col": 6,
+    "ground_truth_caller_files": [
+      "deno/lib/types.ts"
+    ],
+    "all_modified_source_files": [
+      "deno/lib/__tests__/string.test.ts",
+      "deno/lib/types.ts",
+      "playground.ts",
+      "src/__tests__/string.test.ts",
+      "src/types.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-038",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "8b723d417326856a20c3b094a0238fa03f5e7fca",
+    "parent_commit": "69eee9c7c1514869abaca7a3696f45c57eb03d4f",
+    "subject": "Make EnumValues generic (#2338)",
+    "symbol": "EnumValues",
+    "def_file": "deno/lib/types.ts",
+    "def_line": 4084,
+    "def_col": 12,
+    "ground_truth_caller_files": [
+      "src/types.ts"
+    ],
+    "all_modified_source_files": [
+      "deno/lib/types.ts",
+      "src/types.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-039",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "b9419146fc8c92b68375303c79c995cdef5df261",
+    "parent_commit": "b4209c8dc5fd48cc6c208edda6e869c094f88f7f",
+    "subject": "Fix catchall types",
+    "symbol": "CatchallOutput",
+    "def_file": "deno/lib/types.ts",
+    "def_line": 2196,
+    "def_col": 12,
+    "ground_truth_caller_files": [
+      "src/types.ts"
+    ],
+    "all_modified_source_files": [
+      "deno/lib/types.ts",
+      "playground.ts",
+      "src/types.ts"
+    ]
+  },
+  {
+    "case_id": "zod-blast-040",
+    "repo": "zod",
+    "repo_slug": "colinhacks/zod",
+    "language": "typescript",
+    "commit": "9499375e7db59a0c30bb28541810505a56eac16b",
+    "parent_commit": "61e9748cd88b29743b955b323d424ecdb81dee44",
+    "subject": "Reporting errors of the preprocess that is the second property of object (#2912)",
+    "symbol": "executeRefinement",
+    "def_file": "deno/lib/types.ts",
+    "def_line": 4326,
+    "def_col": 12,
+    "ground_truth_caller_files": [
+      "src/types.ts"
+    ],
+    "all_modified_source_files": [
+      "deno/lib/ZodError.ts",
+      "deno/lib/__tests__/transformer.test.ts",
+      "deno/lib/helpers/parseUtil.ts",
+      "deno/lib/types.ts",
+      "playground.ts",
+      "src/ZodError.ts",
+      "src/__tests__/transformer.test.ts",
+      "src/helpers/parseUtil.ts",
+      "src/types.ts"
+    ]
+  }
+]

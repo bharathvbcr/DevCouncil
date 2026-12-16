@@ -288,6 +288,25 @@ fn federate_impact_proves_a_rust_caller_through_its_path_dependency() {
         report.walk_incomplete_reasons
     );
     assert!(report.walk_incomplete);
+    assert!(!report.complete, "manifest gap must set complete=false");
+    assert!(
+        report.all_repos_examined,
+        "all repos were examined despite manifest gap"
+    );
+    assert!(
+        report
+            .honesty
+            .caveats
+            .iter()
+            .any(|c| c.category() == devmap_query::HonestyCategory::ManifestGap),
+        "expected ManifestGap caveat: {:?}",
+        report.honesty
+    );
+    assert_eq!(
+        report.walk_incomplete_reasons.len(),
+        report.honesty.caveats.len(),
+        "walk_incomplete_reasons must mirror honesty.caveats"
+    );
     assert_eq!(
         report.repos_queried, 4,
         "degraded: {:?}",

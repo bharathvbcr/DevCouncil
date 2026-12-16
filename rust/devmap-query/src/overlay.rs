@@ -40,10 +40,21 @@ pub struct SemanticConflictsReport {
     pub target_a: String,
     pub target_b: String,
     pub base_head_sha: Option<String>,
+    #[serde(default)]
+    pub merge_base_a: Option<String>,
+    #[serde(default)]
+    pub merge_base_b: Option<String>,
+    /// `"clean"`, `"conflicts"`, or `"degraded"`.
+    pub status: String,
+    /// `true` when the CSR graph and base revision were verified without degradation.
+    pub verified: bool,
     pub csr_graph_available: bool,
     pub csr_generation: Option<u64>,
     pub degraded_reason: Option<String>,
-    pub has_conflicts: bool,
+    #[serde(default)]
+    pub diagnostic_note: Option<String>,
+    /// `Some(true)` on conflicts, `Some(false)` when clean, `None` when degraded.
+    pub has_conflicts: Option<bool>,
     /// `"same_csr_node"`, `"caller_callee_1hop"`, or `None` when clean/degraded.
     pub relation: Option<String>,
     pub direct_dirty_node_overlap: usize,
@@ -69,10 +80,15 @@ impl SemanticConflictsReport {
             target_a: target_a.into(),
             target_b: target_b.into(),
             base_head_sha,
+            merge_base_a: None,
+            merge_base_b: None,
+            status: "degraded".to_string(),
+            verified: false,
             csr_graph_available: false,
             csr_generation: None,
             degraded_reason: Some(reason.into()),
-            has_conflicts: false,
+            diagnostic_note: None,
+            has_conflicts: None,
             relation: None,
             direct_dirty_node_overlap: 0,
             caller_callee_linked_nodes: 0,
@@ -82,6 +98,23 @@ impl SemanticConflictsReport {
             truncated: false,
         }
     }
+}
+
+/// Newly introduced call edge extracted on-demand from a target's added or modified file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ConflictDeltaCallEdge {
+    pub caller_file: String,
+    pub caller_symbol: String,
+    pub callee_target: String,
+}
+
+/// Target-side overlay delta collected from added and modified files absent from (or
+/// updated relative to) the base CSR graph.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetConflictDelta {
+    pub added_files: BTreeSet<String>,
+    pub delta_symbols: BTreeSet<SemanticSymbolRef>,
+    pub delta_call_edges: Vec<ConflictDeltaCallEdge>,
 }
 
 /// Inclusive 1-based line range on the old (base) side of a `--unified=0` diff.
@@ -326,6 +359,22 @@ impl CsrDigestLookup {
     }
 }
 
+fn symbol_leaf_name(name: &str) -> &str {
+    name.rsplit(['.', ':']).next().unwrap_or(name)
+}
+
+fn delta_target_matches_symbol(callee_target: &str, sym: &SemanticSymbolRef) -> bool {
+    if sym.qualified_name.is_empty() || sym.qualified_name == sym.file_path {
+        return false;
+    }
+    if sym.qualified_name == callee_target {
+        return true;
+    }
+    let target_leaf = symbol_leaf_name(callee_target);
+    let sym_leaf = symbol_leaf_name(&sym.qualified_name);
+    !target_leaf.is_empty() && sym_leaf == target_leaf
+}
+
 /// Compares two dirty-node bitmaps against a shared [`CsrGraphReader`] for direct
 /// overlaps and 1-hop caller/callee adjacency.
 #[allow(clippy::too_many_arguments)]
@@ -340,6 +389,47 @@ pub fn compare_dirty_bitmaps_with_csr(
     csr: &CsrGraphReader,
     limit: usize,
     truncated: bool,
+) -> SemanticConflictsReport {
+    let empty_delta = TargetConflictDelta::default();
+    compare_dirty_bitmaps_with_csr_and_deltas(
+        target_a,
+        target_b,
+        base_head_sha,
+        None,
+        None,
+        bits_a,
+        syms_a,
+        &empty_delta,
+        bits_b,
+        syms_b,
+        &empty_delta,
+        csr,
+        limit,
+        truncated,
+        None,
+    )
+}
+
+/// Compares two dirty-node bitmaps and overlay delta symbol/edge sets against a shared
+/// [`CsrGraphReader`] for direct overlaps, path-level add/add collisions, and 1-hop
+/// caller/callee adjacency (including newly added files and newly added call edges).
+#[allow(clippy::too_many_arguments)]
+pub fn compare_dirty_bitmaps_with_csr_and_deltas(
+    target_a: &str,
+    target_b: &str,
+    base_head_sha: Option<String>,
+    merge_base_a: Option<String>,
+    merge_base_b: Option<String>,
+    bits_a: &RoaringBitmap,
+    syms_a: &HashMap<u32, SemanticSymbolRef>,
+    delta_a: &TargetConflictDelta,
+    bits_b: &RoaringBitmap,
+    syms_b: &HashMap<u32, SemanticSymbolRef>,
+    delta_b: &TargetConflictDelta,
+    csr: &CsrGraphReader,
+    limit: usize,
+    truncated: bool,
+    diagnostic_note: Option<String>,
 ) -> SemanticConflictsReport {
     let cap = limit.clamp(1, MAX_SEMANTIC_CONFLICTS_LIMIT);
     let resolve_sym = |nid: u32,
@@ -400,7 +490,76 @@ pub fn compare_dirty_bitmaps_with_csr(
         }
     }
 
+    // Path-level add/add collisions between targets.
+    for path in delta_a.added_files.intersection(&delta_b.added_files) {
+        if direct_set.insert(SemanticSymbolRef {
+            file_path: path.clone(),
+            qualified_name: path.clone(),
+        }) {
+            direct_overlap += 1;
+        }
+    }
+
+    // Direct overlaps on delta-extracted symbols (e.g. concurrent new definitions).
+    for sym in delta_a.delta_symbols.intersection(&delta_b.delta_symbols) {
+        if direct_set.insert(sym.clone()) {
+            direct_overlap += 1;
+        }
+    }
+
+    // Merge delta call edges against base CSR dirty symbols and delta symbols of the
+    // opposite target.
+    if !delta_a.delta_call_edges.is_empty() {
+        let mut dirty_syms_b: Vec<&SemanticSymbolRef> = syms_b.values().collect();
+        dirty_syms_b.extend(delta_b.delta_symbols.iter());
+        for edge in &delta_a.delta_call_edges {
+            for callee in &dirty_syms_b {
+                if callee.file_path == edge.caller_file
+                    && symbol_leaf_name(&callee.qualified_name)
+                        == symbol_leaf_name(&edge.caller_symbol)
+                {
+                    continue;
+                }
+                if delta_target_matches_symbol(&edge.callee_target, callee)
+                    && link_set.insert(SemanticSymbolLink {
+                        caller_file: edge.caller_file.clone(),
+                        caller_symbol: edge.caller_symbol.clone(),
+                        callee_file: callee.file_path.clone(),
+                        callee_symbol: callee.qualified_name.clone(),
+                    })
+                {
+                    linked_1hop += 1;
+                }
+            }
+        }
+    }
+    if !delta_b.delta_call_edges.is_empty() {
+        let mut dirty_syms_a: Vec<&SemanticSymbolRef> = syms_a.values().collect();
+        dirty_syms_a.extend(delta_a.delta_symbols.iter());
+        for edge in &delta_b.delta_call_edges {
+            for callee in &dirty_syms_a {
+                if callee.file_path == edge.caller_file
+                    && symbol_leaf_name(&callee.qualified_name)
+                        == symbol_leaf_name(&edge.caller_symbol)
+                {
+                    continue;
+                }
+                if delta_target_matches_symbol(&edge.callee_target, callee)
+                    && link_set.insert(SemanticSymbolLink {
+                        caller_file: edge.caller_file.clone(),
+                        caller_symbol: edge.caller_symbol.clone(),
+                        callee_file: callee.file_path.clone(),
+                        callee_symbol: callee.qualified_name.clone(),
+                    })
+                {
+                    linked_1hop += 1;
+                }
+            }
+        }
+    }
+
     let has_conflicts = direct_overlap > 0 || linked_1hop > 0;
+    let status = if has_conflicts { "conflicts" } else { "clean" };
     let relation = if direct_overlap > 0 {
         Some("same_csr_node".to_string())
     } else if linked_1hop > 0 {
@@ -418,10 +577,15 @@ pub fn compare_dirty_bitmaps_with_csr(
         target_a: target_a.to_string(),
         target_b: target_b.to_string(),
         base_head_sha,
+        merge_base_a,
+        merge_base_b,
+        status: status.to_string(),
+        verified: true,
         csr_graph_available: true,
         csr_generation: Some(csr.generation()),
         degraded_reason: None,
-        has_conflicts,
+        diagnostic_note,
+        has_conflicts: Some(has_conflicts),
         relation,
         direct_dirty_node_overlap: direct_overlap,
         caller_callee_linked_nodes: linked_1hop,

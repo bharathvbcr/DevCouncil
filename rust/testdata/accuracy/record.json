@@ -1,11 +1,21 @@
 {
-  "about": "Corpus record for the dead-code confident tier, read by devmap-cli/tests/dead_tier_eligibility.rs. Each corpus is a `git archive` of the named commit, built with the binary named in `built_from`; every corpus built is listed, with every language it holds dead candidates or exempt symbols of — a language with rows: 0 was measured and had no confident-branch row; `rows` are the dead rows whose evidence reached the confident branch (published at 0.9, coverage-capped below it, or capped with confident_tier_unproven), each labelled from source by `rg -uu -w` and reading: dead_true (nothing reaches it), dead_false (a path:line reaches it), unsure (excluded from `rows`, listed). A listed language must have false_positive*20 <= rows on every corpus.",
-  "built_from": "devmap 0.2.4 (store schema 27, code graph schema 2, build 2b8762cca6dc) — a clean release build of commit 2b8762cc, the commit before the one that last wrote this file (no code changed between them)",
+  "about": "Corpus record for the dead-code confident tier, read by devmap-cli/tests/dead_tier_eligibility.rs. Each corpus is a `git archive` of the named commit, built with the binary named in `built_from`; every corpus built is listed, with every language it holds dead candidates or exempt symbols of \u2014 a language with rows: 0 was measured and had no confident-branch row; `rows` are the dead rows whose evidence reached the confident branch (published at 0.9, coverage-capped below it, or capped with confident_tier_unproven), each labelled from source by `rg -uu -w` and reading: dead_true (nothing reaches it), dead_false (a path:line reaches it), unsure (excluded from `rows`, listed). A listed language must have false_positive*20 <= rows on every corpus.",
+  "built_from": "devmap 0.2.4 (store schema 27, code graph schema 2, build 2b8762cca6dc) \u2014 a clean release build of commit 2b8762cc, the commit before the one that last wrote this file (no code changed between them)",
   "corpora": [
     {
       "commit": "be7e844207ca4dd8a06a21706eac26100d937c74",
       "languages": {
         "python": {
+          "dead_fp_by_scope": {
+            "file_private_function": {
+              "false_positive": 0,
+              "rows": 2
+            },
+            "private_member": {
+              "false_positive": 1,
+              "rows": 1
+            }
+          },
           "dead_fp_by_tier": {
             "0.9": {
               "false_positive": 1,
@@ -159,6 +169,12 @@
           "unsure": 2
         },
         "python": {
+          "dead_fp_by_scope": {
+            "file_private_function": {
+              "false_positive": 0,
+              "rows": 26
+            }
+          },
           "dead_fp_by_tier": {
             "0.9": {
               "false_positive": 0,
@@ -416,7 +432,75 @@
           "labelled_rows": [],
           "unsure": 0
         },
+        "java": {
+          "dead_fp_by_scope": {
+            "file_private_function": {
+              "false_positive": 0,
+              "rows": 2
+            }
+          },
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 0
+            }
+          },
+          "labelled_rows": [
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "scope": "file_private_function",
+              "symbol": "rust/testdata/accuracy/java/src/com/fx/util/MathUtil.java::MathUtil.unusedHelper",
+              "verdict": "dead_true"
+            },
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "scope": "file_private_function",
+              "symbol": "rust/testdata/accuracy/java/src/com/fx/store/DataStore.java::DataStore.deadCleanup",
+              "verdict": "dead_true"
+            }
+          ],
+          "unsure": 0
+        },
+        "javascript": {
+          "dead_fp_by_scope": {
+            "file_private_function": {
+              "false_positive": 0,
+              "rows": 2
+            }
+          },
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 0
+            }
+          },
+          "labelled_rows": [
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "scope": "file_private_function",
+              "symbol": "rust/testdata/accuracy/javascript/src/math.js::unusedMathHelper",
+              "verdict": "dead_true"
+            },
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "scope": "file_private_function",
+              "symbol": "rust/testdata/accuracy/javascript/src/store.js::deadStoreHelper",
+              "verdict": "dead_true"
+            }
+          ],
+          "unsure": 0
+        },
         "python": {
+          "dead_fp_by_scope": {
+            "file_private_function": {
+              "false_positive": 0,
+              "rows": 0
+            }
+          },
           "dead_fp_by_tier": {
             "0.9": {
               "false_positive": 0,
@@ -460,6 +544,30 @@
           },
           "labelled_rows": [],
           "unsure": 0
+        },
+        "swift": {
+          "dead_fp_by_scope": {
+            "file_private_function": {
+              "false_positive": 0,
+              "rows": 1
+            }
+          },
+          "dead_fp_by_tier": {
+            "0.9": {
+              "false_positive": 0,
+              "rows": 0
+            }
+          },
+          "labelled_rows": [
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "scope": "file_private_function",
+              "symbol": "rust/testdata/accuracy/swift/spm/Sources/Core/PrivateReach.swift::Meter.privTrulyDead",
+              "verdict": "dead_true"
+            }
+          ],
+          "unsure": 0
         }
       },
       "name": "DevCouncil"
@@ -468,6 +576,12 @@
       "commit": "af20d777393e95127404b5611275f67e9f81f130",
       "languages": {
         "python": {
+          "dead_fp_by_scope": {
+            "file_private_function": {
+              "false_positive": 0,
+              "rows": 1
+            }
+          },
           "dead_fp_by_tier": {
             "0.9": {
               "false_positive": 0,
@@ -723,6 +837,12 @@
           "unsure": 0
         },
         "python": {
+          "dead_fp_by_scope": {
+            "file_private_function": {
+              "false_positive": 0,
+              "rows": 4
+            }
+          },
           "dead_fp_by_tier": {
             "0.9": {
               "false_positive": 0,
@@ -965,6 +1085,16 @@
           "unsure": 0
         },
         "python": {
+          "dead_fp_by_scope": {
+            "file_private_function": {
+              "false_positive": 0,
+              "rows": 0
+            },
+            "private_member": {
+              "false_positive": 6,
+              "rows": 6
+            }
+          },
           "dead_fp_by_tier": {
             "0.9": {
               "false_positive": 6,
@@ -1074,6 +1204,16 @@
           "unsure": 0
         },
         "python": {
+          "dead_fp_by_scope": {
+            "file_private_function": {
+              "false_positive": 0,
+              "rows": 0
+            },
+            "private_member": {
+              "false_positive": 3,
+              "rows": 3
+            }
+          },
           "dead_fp_by_tier": {
             "0.9": {
               "false_positive": 3,
@@ -1119,6 +1259,12 @@
       "commit": "3eafbd4c26bf0e38217b8ae33a8e12dbab336e36",
       "languages": {
         "python": {
+          "dead_fp_by_scope": {
+            "file_private_function": {
+              "false_positive": 0,
+              "rows": 4
+            }
+          },
           "dead_fp_by_tier": {
             "0.9": {
               "false_positive": 0,
@@ -1248,6 +1394,12 @@
             "total": 169
           },
           "date": "2026-10-15",
+          "dead_fp_by_scope": {
+            "file_private_function": {
+              "false_positive": 0,
+              "rows": 1
+            }
+          },
           "dead_fp_by_tier": {
             "0.9": {
               "false_positive": 0,
@@ -1611,9 +1763,9 @@
           "date": "2026-11-29",
           "dead_empty_tier": {
             "below_by_reason": {
-              "an unresolved call site names this symbol — the resolver could not bind that site to anything, so \"nothing calls this\" is a statement about the resolver, not the code (matched by name across the whole corpus; the ledger records no target file)": 1,
-              "exported_unreferenced: exported, but Go permits importing an `internal/` package only from inside its parent tree, and nothing in the corpus reaches it — unconfirmed until this language's entry-point model is proven": 113,
-              "exported_unreferenced: exported, but nothing can import Go `package main`, and nothing in the corpus reaches it — unconfirmed until this language's entry-point model is proven": 1
+              "an unresolved call site names this symbol \u2014 the resolver could not bind that site to anything, so \"nothing calls this\" is a statement about the resolver, not the code (matched by name across the whole corpus; the ledger records no target file)": 1,
+              "exported_unreferenced: exported, but Go permits importing an `internal/` package only from inside its parent tree, and nothing in the corpus reaches it \u2014 unconfirmed until this language's entry-point model is proven": 113,
+              "exported_unreferenced: exported, but nothing can import Go `package main`, and nothing in the corpus reaches it \u2014 unconfirmed until this language's entry-point model is proven": 1
             },
             "why": "no go dead row reached the 0.9 tier: 115 row(s) sit below it, by the reason that capped them"
           },
@@ -2319,7 +2471,7 @@
   "measured": "2026-10-10",
   "measurements": [
     {
-      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 1 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 1 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
       "corpus_commit": "f7cb935ac12e273bb83699ee5ca96b7d7b4abfcd",
       "date": "2026-10-15",
       "dead_rows_exempt": 5430,
@@ -2365,7 +2517,7 @@
       "name": "Lappi-decision"
     },
     {
-      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 41 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 12 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 41 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 12 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
       "corpus_commit": "f185418549016d613eb0a681389acf5e52263a92",
       "date": "2026-10-15",
       "dead_rows_exempt": 11871,
@@ -2412,7 +2564,7 @@
       "name": "GitPulse"
     },
     {
-      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 2 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 2 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
       "corpus_commit": "782a53424f646b49d4660a0c06981d55bbccfcac",
       "date": "2026-10-16",
       "dead_rows_exempt": 5747,
@@ -2459,7 +2611,7 @@
       "name": "DevType"
     },
     {
-      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 3 file(s) failed to parse, 3 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 3 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 3 file(s) failed to parse, 3 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 3 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
       "corpus_commit": "b7a23d41c02e4e8cb88a9c6e4c96dc2c1ed2cdc4",
       "date": "2026-10-16",
       "dead_rows_exempt": 5099,
@@ -2533,7 +2685,7 @@
       "name": "ChronosFlow"
     },
     {
-      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 8 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for arkts, astro, css, hcl, html, javascript, liquid, powershell and 6 more; go, rust remain eligible for it; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 11 of the 40 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 29 hold only regions the extraction accounts for)\" }",
+      "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 8 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for arkts, astro, css, hcl, html, javascript, liquid, powershell and 6 more; go, rust remain eligible for it; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 11 of the 40 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 29 hold only regions the extraction accounts for)\" }",
       "corpus_commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
       "date": "2026-11-29",
       "dead_rows_exempt": 14117,
@@ -2629,7 +2781,7 @@
   "superseded": [
     {
       "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 9 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 15 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 9 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 15 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
         "corpus_commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
         "date": "2026-10-10",
         "dead_rows_exempt": 14014,
@@ -2891,7 +3043,7 @@
     },
     {
       "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 2 file(s) failed to parse, 1 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 2 file(s) failed to parse, 1 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
         "corpus_commit": "f7cb935ac12e273bb83699ee5ca96b7d7b4abfcd",
         "date": "2026-10-10",
         "dead_rows_exempt": 5442,
@@ -2931,7 +3083,7 @@
     },
     {
       "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 1 file(s) failed to parse, 41 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 12 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 1 file(s) failed to parse, 41 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 12 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
         "corpus_commit": "f185418549016d613eb0a681389acf5e52263a92",
         "date": "2026-10-10",
         "dead_rows_exempt": 11989,
@@ -2972,7 +3124,7 @@
     },
     {
       "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 2 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 2 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
         "corpus_commit": "782a53424f646b49d4660a0c06981d55bbccfcac",
         "date": "2026-10-10",
         "dead_rows_exempt": 5443,
@@ -3041,7 +3193,7 @@
     },
     {
       "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 3 file(s) failed to parse, 3 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 3 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 3 file(s) failed to parse, 3 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 3 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
         "corpus_commit": "b7a23d41c02e4e8cb88a9c6e4c96dc2c1ed2cdc4",
         "date": "2026-10-10",
         "dead_rows_exempt": 5841,
@@ -3202,7 +3354,7 @@
     },
     {
       "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 2 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 2 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
         "corpus_commit": "782a53424f646b49d4660a0c06981d55bbccfcac",
         "date": "2026-10-15",
         "dead_rows_exempt": 5772,
@@ -3327,7 +3479,7 @@
     },
     {
       "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 3 file(s) failed to parse, 3 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 3 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 3 file(s) failed to parse, 3 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 3 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
         "corpus_commit": "b7a23d41c02e4e8cb88a9c6e4c96dc2c1ed2cdc4",
         "date": "2026-10-15",
         "dead_rows_exempt": 5099,
@@ -3607,7 +3759,7 @@
     },
     {
       "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 2 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 2 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
         "corpus_commit": "782a53424f646b49d4660a0c06981d55bbccfcac",
         "date": "2026-10-15",
         "dead_rows_exempt": 5772,
@@ -3732,7 +3884,7 @@
     },
     {
       "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 3 file(s) failed to parse, 3 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 3 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 3 file(s) failed to parse, 3 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 3 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
         "corpus_commit": "b7a23d41c02e4e8cb88a9c6e4c96dc2c1ed2cdc4",
         "date": "2026-10-15",
         "dead_rows_exempt": 5099,
@@ -4012,7 +4164,7 @@
     },
     {
       "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 2 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 2 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 1 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
         "corpus_commit": "782a53424f646b49d4660a0c06981d55bbccfcac",
         "date": "2026-10-15",
         "dead_rows_exempt": 5757,
@@ -4137,7 +4289,7 @@
     },
     {
       "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 3 file(s) failed to parse, 3 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 3 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 3 file(s) failed to parse, 3 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 3 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
         "corpus_commit": "b7a23d41c02e4e8cb88a9c6e4c96dc2c1ed2cdc4",
         "date": "2026-10-15",
         "dead_rows_exempt": 5099,
@@ -4418,7 +4570,7 @@
     },
     {
       "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 8 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound and are capped below the confident tier; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 15 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 8 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound and are capped below the confident tier; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 15 file(s) parsed with ERROR/MISSING regions, so declarations and calls inside those regions are absent\" }",
         "corpus_commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
         "date": "2026-10-15",
         "dead_rows_exempt": 14092,
@@ -4587,7 +4739,7 @@
     },
     {
       "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 8 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for arkts, astro, css, go, hcl, html, javascript, liquid and 7 more; rust remain eligible for it; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 13 of the 48 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 35 hold only regions the extraction accounts for)\" }",
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 8 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for arkts, astro, css, go, hcl, html, javascript, liquid and 7 more; rust remain eligible for it; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 13 of the 48 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 35 hold only regions the extraction accounts for)\" }",
         "corpus_commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
         "date": "2026-11-29",
         "dead_rows_exempt": 14128,
@@ -4909,7 +5061,7 @@
     },
     {
       "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 8 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for arkts, astro, css, hcl, html, javascript, liquid, powershell and 6 more; go, rust remain eligible for it; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 11 of the 40 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 29 hold only regions the extraction accounts for)\" }",
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 8 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for arkts, astro, css, hcl, html, javascript, liquid, powershell and 6 more; go, rust remain eligible for it; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 11 of the 40 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 29 hold only regions the extraction accounts for)\" }",
         "corpus_commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
         "date": "2026-11-29",
         "dead_rows_exempt": 14128,
@@ -5248,7 +5400,7 @@
     },
     {
       "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 8 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for arkts, astro, css, hcl, html, javascript, liquid, powershell and 6 more; go, rust remain eligible for it; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 11 of the 40 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 29 hold only regions the extraction accounts for)\" }",
+        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 8 file(s) failed to parse, 24 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all \u2014 dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for arkts, astro, css, hcl, html, javascript, liquid, powershell and 6 more; go, rust remain eligible for it; 92 file(s) in a language with no call extractor at all (permanent for this build, not a transient failure); 11 of the 40 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 29 hold only regions the extraction accounts for)\" }",
         "corpus_commit": "7e2fd53419e7a3299b6373fa487fe369212794c7",
         "date": "2026-11-29",
         "dead_rows_exempt": 14115,
@@ -5338,9 +5490,9 @@
             "date": "2026-11-29",
             "dead_empty_tier": {
               "below_by_reason": {
-                "an unresolved call site names this symbol — the resolver could not bind that site to anything, so \"nothing calls this\" is a statement about the resolver, not the code (matched by name across the whole corpus; the ledger records no target file)": 1,
-                "exported_unreferenced: exported, but Go permits importing an `internal/` package only from inside its parent tree, and nothing in the corpus reaches it — unconfirmed until this language's entry-point model is proven": 113,
-                "exported_unreferenced: exported, but nothing can import Go `package main`, and nothing in the corpus reaches it — unconfirmed until this language's entry-point model is proven": 1
+                "an unresolved call site names this symbol \u2014 the resolver could not bind that site to anything, so \"nothing calls this\" is a statement about the resolver, not the code (matched by name across the whole corpus; the ledger records no target file)": 1,
+                "exported_unreferenced: exported, but Go permits importing an `internal/` package only from inside its parent tree, and nothing in the corpus reaches it \u2014 unconfirmed until this language's entry-point model is proven": 113,
+                "exported_unreferenced: exported, but nothing can import Go `package main`, and nothing in the corpus reaches it \u2014 unconfirmed until this language's entry-point model is proven": 1
               },
               "why": "no go dead row reached the 0.9 tier: 115 row(s) sit below it, by the reason that capped them"
             },

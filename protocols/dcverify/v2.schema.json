@@ -110,6 +110,9 @@
         "coverage_path": {
           "type": "string"
         },
+        "strict_coverage": {
+          "type": "boolean"
+        },
         "root": {
           "type": "string"
         }
@@ -357,6 +360,12 @@
           }
         },
         "coverage_skipped_by_type": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "coverage_warnings": {
           "type": "array",
           "items": {
             "type": "string"

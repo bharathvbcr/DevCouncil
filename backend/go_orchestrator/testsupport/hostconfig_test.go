@@ -70,7 +70,10 @@ var nonConfigEnv = []string{
 	"CLAUDE_PROJECT_DIR", "CURSOR_PROJECT_DIR",
 	// Whether a git repository is present (devmap-extract has_safe_git_repo).
 	"GIT_DIR",
-	// Cargo compile-time crate manifest directory (referenced in contracts.rs docs/tests).
+	// devmap-resolve's contract binder names env!("CARGO_MANIFEST_DIR") as a
+	// path pattern it recognises in the source it analyses; it is the
+	// analysed crate's compile-time variable, never read from devmap's
+	// environment.
 	"CARGO_MANIFEST_DIR",
 }
 

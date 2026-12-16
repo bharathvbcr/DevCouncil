@@ -53,6 +53,11 @@
       "symbol_id": "shapes.py::Circle.area",
       "live": false,
       "why": "Same name as Shape.area on a type that does not extend Shape, and no Circle ever exists."
+    },
+    {
+      "symbol_id": "shapes.py::Circle.radius",
+      "live": false,
+      "why": "Only referenced inside dead Circle.area (shapes.py:21); no Circle is ever constructed."
     }
   ]
 }
