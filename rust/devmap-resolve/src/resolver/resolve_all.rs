@@ -90,7 +90,15 @@ use super::*;
 /// unresolved method call as `Builtin` instead of `UninferredReceiver`, so a
 /// reused file's stored unresolved classes are stale. (Its branch did not
 /// bump; the merge takes 18.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "18";
+/// 19: a bare JS/TS destructured call receiver (`useControlPlane()`) types
+/// through the factory's nominal return type unless a local binding, parameter
+/// or nested declaration shadows the callee; a `()`-suffixed dotted member
+/// (`renderer.getConfig()`) types through the method's return type rather than
+/// a same-named field; and `path_root` drops a trailing `()` so a destructured
+/// external helper (`writable()`) classifies `External` unless a local shadows
+/// it. Stored JS/TS edges and unresolved classes are stale. (Pull request #569
+/// did not bump; the wave 7 merge takes 19.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "19";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
