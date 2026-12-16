@@ -139,27 +139,44 @@ func TestRemoveWithoutAReceiptRefuses(t *testing.T) {
 	}
 }
 
-// The Cursor rule is DevCouncil's own file. A remove takes it, and keeps a
-// copy of any lines the user added to it.
-func TestRemoveTakesTheCursorRuleAndBacksUpEdits(t *testing.T) {
+// A legacy receipt referencing `.cursor/rules/devcouncil.mdc` still removes an
+// owned copy and keeps a backup of any lines the user added to it.
+func TestRemoveTakesLegacyCursorRuleAndBacksUpEdits(t *testing.T) {
 	bin := devmapForTest(t)
 	root := newRepo(t)
 	apply(t, bin, root, "cursor")
+
+	// Simulate a legacy apply receipt that recorded `.cursor/rules/devcouncil.mdc`
+	// and an edited owned copy still sitting on disk.
 	rule := filepath.Join(root, ".cursor", "rules", "devcouncil.mdc")
-	edited := append(mustRead(t, rule), []byte("\nMy own addition.\n")...)
+	edited := append([]byte(legacyCursorRule), []byte("\nMy own addition.\n")...)
 	if err := os.WriteFile(rule, edited, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	repo := mustOpenRoot(t, root)
+	prior, err := readAppliedReceipt(repo, "cursor")
+	if err != nil || prior == nil {
+		t.Fatalf("readAppliedReceipt: %v %+v", err, prior)
+	}
+	prior.Wrote = append(prior.Wrote, cursorRuleRel)
+	encoded, err := json.MarshalIndent(prior, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, receiptRel("cursor")), append(encoded, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	receipt, err := Remove(removeOpts(root, "cursor", ModeApply, bin))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(rule); !os.IsNotExist(err) {
-		t.Fatalf("the rule is still there (stat err %v)", err)
+		t.Fatalf("the legacy rule is still there (stat err %v)", err)
 	}
 	backup := receipt.Backups[".cursor/rules/devcouncil.mdc"]
 	if backup == "" || !bytes.Equal(mustRead(t, filepath.Join(root, backup)), edited) {
-		t.Fatalf("the edited rule was not preserved: %+v", receipt)
+		t.Fatalf("the edited legacy rule was not preserved: %+v", receipt)
 	}
 }
 

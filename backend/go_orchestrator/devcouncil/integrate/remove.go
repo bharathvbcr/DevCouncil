@@ -228,7 +228,7 @@ func removeCursorRule(repo *os.Root, mode Mode, state string, receipt *RemoveRec
 	if mode != ModeApply {
 		return nil
 	}
-	if string(existing) != cursorRule {
+	if string(existing) != legacyCursorRule {
 		backup, err := backupBeside(repo, cursorRuleRel, existing)
 		if err != nil {
 			return err

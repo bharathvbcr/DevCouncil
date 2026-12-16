@@ -62,16 +62,16 @@ func TestPlanWriteRefusesToReplaceAFileItDoesNotOwn(t *testing.T) {
 	}
 }
 
-// The Cursor rule is DevCouncil's file, so a rule this command wrote — in its
-// current wording or an earlier one — is replaced. A user's own rule that
-// happens to carry the name is not.
-func TestCursorRuleReplacesOnlyARuleDevCouncilWrote(t *testing.T) {
+// Legacy `.cursor/rules/devcouncil.mdc` is retired only when it is a rule
+// DevCouncil wrote — in its last wording or an earlier one. A user's own rule
+// that happens to carry the name is preserved untouched.
+func TestLegacyCursorRuleRetiresOnlyARuleDevCouncilWrote(t *testing.T) {
 	rel := ".cursor/rules/devcouncil.mdc"
 	for name, tc := range map[string]struct {
-		prior   string
-		replace bool
+		prior  string
+		retire bool
 	}{
-		"current": {cursorRule, true},
+		"last wording": {legacyCursorRule, true},
 		"earlier wording": {"---\ndescription: DevCouncil task loop and navigation\nalwaysApply: true\n---\n\n" +
 			"# DevCouncil\n\nUse DevCouncil MCP tools for status.\n", true},
 		"user's own rule": {"---\ndescription: my team's conventions\nalwaysApply: true\n---\n\n# Ours\n", false},
@@ -84,60 +84,66 @@ func TestCursorRuleReplacesOnlyARuleDevCouncilWrote(t *testing.T) {
 				t.Fatal(err)
 			}
 			receipt := &Receipt{Files: map[string]string{}}
-			err := writeCursorRule(mustOpenRoot(t, root), ModeApply, receipt)
-			got, _ := os.ReadFile(filepath.Join(root, rel))
-			if tc.replace {
-				if err != nil {
-					t.Fatalf("refused DevCouncil's own rule: %v", err)
+			err := retireLegacyCursorRule(mustOpenRoot(t, root), ModeApply, receipt)
+			if err != nil {
+				t.Fatalf("retireLegacyCursorRule: %v", err)
+			}
+			if tc.retire {
+				if _, statErr := os.Stat(filepath.Join(root, rel)); !os.IsNotExist(statErr) {
+					t.Fatalf("expected owned legacy rule to be removed, stat err=%v", statErr)
 				}
-				if string(got) != cursorRule {
-					t.Fatalf("rule not brought current:\n%s", got)
+				if receipt.Files[rel] != "removed" {
+					t.Fatalf("receipt state = %q, want removed", receipt.Files[rel])
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), "did not write") {
-				t.Fatalf("want a refusal naming the ownership problem, got %v", err)
+			got, readErr := os.ReadFile(filepath.Join(root, rel))
+			if readErr != nil || string(got) != tc.prior {
+				t.Fatalf("user's rule changed or disappeared (err=%v): %q", readErr, got)
 			}
-			if string(got) != tc.prior {
-				t.Fatalf("user's rule changed: %q", got)
+			if receipt.Files[rel] != "not_ours" {
+				t.Fatalf("receipt state = %q, want not_ours", receipt.Files[rel])
+			}
+			if len(receipt.Drifted()) != 0 {
+				t.Fatalf("hand-written rule must not cause drift: %v", receipt.Drifted())
 			}
 		})
 	}
 }
 
-// An owned file the user has since edited is still "ours" by its markers, so it
-// is replaced — but the lines they added must be recoverable. The replacement
-// leaves a backup and says so in the receipt.
-func TestReplacingADriftedOwnedFileLeavesARecoverableBackup(t *testing.T) {
+// An owned legacy rule the user edited is still "ours" by its markers, so it
+// is retired — and the lines they added are backed up beside it and named in
+// the receipt. An unmodified legacy copy is retired cleanly without a backup.
+func TestRetiringAnEditedLegacyRuleLeavesARecoverableBackup(t *testing.T) {
 	rel := ".cursor/rules/devcouncil.mdc"
 	root := t.TempDir()
 	mustMkdirAll(t, filepath.Join(root, ".cursor", "rules"))
-	edited := cursorRule + "\nAlso: always run the linter first.\n"
+	edited := legacyCursorRule + "\nAlso: always run the linter first.\n"
 	if err := os.WriteFile(filepath.Join(root, rel), []byte(edited), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	receipt := &Receipt{Files: map[string]string{}}
-	if err := writeCursorRule(mustOpenRoot(t, root), ModeApply, receipt); err != nil {
+	if err := retireLegacyCursorRule(mustOpenRoot(t, root), ModeApply, receipt); err != nil {
 		t.Fatal(err)
 	}
 	backup := receipt.Backups[rel]
 	if backup == "" {
-		t.Fatalf("the user's edit was overwritten with no backup; receipt=%+v", receipt)
+		t.Fatalf("the user's edit was retired with no backup; receipt=%+v", receipt)
 	}
 	saved, err := os.ReadFile(filepath.Join(root, backup))
 	if err != nil || string(saved) != edited {
 		t.Fatalf("backup %s does not hold the edited rule (err %v):\n%s", backup, err, saved)
 	}
-	if got, _ := os.ReadFile(filepath.Join(root, rel)); string(got) != cursorRule {
-		t.Fatalf("rule not brought current")
+	if _, err := os.Stat(filepath.Join(root, rel)); !os.IsNotExist(err) {
+		t.Fatalf("legacy rule still exists after retirement (stat err=%v)", err)
 	}
 
-	// A rule that is already current needs no backup, and neither does a fresh one.
+	// A second run when the file is already gone is a clean no-op with no backup.
 	again := &Receipt{Files: map[string]string{}}
-	if err := writeCursorRule(mustOpenRoot(t, root), ModeApply, again); err != nil {
+	if err := retireLegacyCursorRule(mustOpenRoot(t, root), ModeApply, again); err != nil {
 		t.Fatal(err)
 	}
-	if len(again.Backups) != 0 {
-		t.Fatalf("backed up a file that did not change: %v", again.Backups)
+	if len(again.Backups) != 0 || len(again.Files) != 0 {
+		t.Fatalf("expected no-op on second run, got files=%v backups=%v", again.Files, again.Backups)
 	}
 }

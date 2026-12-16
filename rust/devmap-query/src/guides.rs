@@ -125,6 +125,21 @@ fn manifest_core_profile_caveat() -> String {
     )
 }
 
+fn manifest_waylode_profile_caveat() -> String {
+    let manifest = tool_manifest();
+    let waylode_names: Vec<&str> = manifest
+        .tools
+        .iter()
+        .filter(|entry| entry.profiles.iter().any(|p| p == "waylode"))
+        .map(|entry| entry.name.as_str())
+        .collect();
+    format!(
+        "`waylode-mcp` serves a {}-tool `devmap_*` subset ({}); standalone `devmap mcp` or the `devmap` CLI answers the rest (including `layers: true`).",
+        waylode_names.len(),
+        join_backticked_with_and(&waylode_names)
+    )
+}
+
 /// The marker that says a guide is ours to rewrite.
 ///
 /// A file without it is left completely alone: `CLAUDE.md` is far more often a
@@ -187,6 +202,14 @@ pub const GUIDE_FILENAMES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 /// Owned by path: `devmap.mdc` is DevMap's claim. A hand-written rule that
 /// wants a different name is left alone; this file is rewritten idempotently.
 pub const CURSOR_RULE_REL: &str = ".cursor/rules/devmap.mdc";
+
+/// Companion Cursor rule (`alwaysApply: false`) carrying Waylode Insights,
+/// subagent delegation, gap recording, and repository hygiene rules.
+pub const CURSOR_WORKFLOW_RULE_REL: &str = ".cursor/rules/devmap-workflow.mdc";
+
+/// Optional Cursor rule (`alwaysApply: false`) emitted when `devmap integrate
+/// cursor --servers-stdin` includes a `devcouncil` server entry.
+pub const CURSOR_DEVCOUNCIL_TASKS_RULE_REL: &str = ".cursor/rules/devcouncil-tasks.mdc";
 
 /// One guide file the writer considered.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -745,7 +768,7 @@ fn agent_reference_body(map: &Value, map_rel: &str, graph_rel: &str, store_rel: 
         GITPULSE_STEP.to_string(),
         String::new(),
         "Workflow for agents:".to_string(),
-        format!("1. Run `devmap paths --json` and `devmap status --json` first. Generated state is per-worktree and is not copied by Git. Read `{map_rel}` when present; if its location differs in this checkout, use the resolved `repo_map` path. If the store or map is missing, run `devmap build --manifest` from this worktree's root, then check status again. Never copy a sibling worktree's database."),
+        format!("1. Query directly first; do not run `devmap paths --json` or `devmap status --json` as a mandatory preflight. Generated state is per-worktree and is not copied by Git. Run `devmap paths --json` only on demand when resolving an unfamiliar checkout's `repo_map` path, and run `devmap status --json` (~27 KB) only on demand when diagnosing a missing, stale, or partially parsed index. Read `{map_rel}` when present; if its location differs in this checkout, use the resolved `repo_map` path. If the store or map is missing, run `devmap build --manifest` from this worktree's root, then check status again. Never copy a sibling worktree's database."),
         "2. Use the `files` list to resolve module ownership and nearby siblings.".to_string(),
         "3. Use `subsystems` for subsystem-level navigation.".to_string(),
         "4. In `subsystems`, use `entry_points` for verified executable entry roots, \
@@ -791,7 +814,7 @@ On an `impact` answer read `unresolved_namesakes` before trusting the caller lis
 call sites that name the target but were never bound to it — an untyped receiver, a \
 module loaded by file path — are listed there as candidates to verify, and pass \
 `layers: true` (standalone `devmap mcp` or `devmap impact --layers` CLI only) to separate the direct callers (band 1) from the rest of the walk. \
-`devmap_blast`, `devmap_suspects`, and `layers: true` require standalone `devmap mcp` or the `devmap` CLI — `waylode-mcp` serves a 12-tool `devmap_*` subset without them (use `waylode_codeintel_blast`, `waylode_codeintel_suspects`, or the `devmap` CLI on `waylode-mcp`). \
+{waylode_caveat} \
 {core_caveat} \
 Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and \
 check `repository.root` in the envelope before trusting the answer — Cursor shares one \
@@ -800,6 +823,7 @@ Read `truncated` and `total` on every envelope before treating a list as complet
 {GAP_RECORD_RULE}",
             recommended_mcp = manifest_recommended_mcp_list(),
             recommended_cli = manifest_recommended_cli_list(),
+            waylode_caveat = manifest_waylode_profile_caveat(),
             core_caveat = manifest_core_profile_caveat(),
         ),
         format!(
@@ -844,40 +868,97 @@ It appends to `.devcouncil/codeintel/sessions/gaps.jsonl`, which \
 `devmap session-report` reads; go through the command rather than writing that \
 file, because the state directory is protected and a redirect at it is refused.";
 
-/// Cursor rule body: workflow summary plus the canonical hygiene rules.
+/// Compact always-on Cursor rule: mirrors [`agent_guide_body`] with query-first
+/// guidance and no mandatory preflight calls.
 ///
 /// Frontmatter sets `alwaysApply: true` so every Cursor session gets DevMap
-/// navigation and Waylode Insights without depending on a skill being
-/// selected.
+/// navigation under 2,000 bytes. Multi-worktree coordination, delegation, and
+/// repository hygiene live in the companion `alwaysApply: false` rule
+/// ([`cursor_workflow_rule_text`]) and [`agent_reference_text`].
 pub fn cursor_rule_text(map_rel: &str) -> String {
-    let map_rel = inline_text(map_rel);
+    let reference_rel = agent_reference_rel(map_rel);
+    let (map_rel, reference_rel) = (inline_text(map_rel), inline_text(&reference_rel));
+    let mut lines: Vec<String> = vec![
+        "---".to_string(),
+        "description: DevMap code navigation".to_string(),
+        "alwaysApply: true".to_string(),
+        "---".to_string(),
+        String::new(),
+        "# DevMap Navigation".to_string(),
+        String::new(),
+        "Query directly first before Grep, Glob, or Read (no preflight status check needed; \
+check `devmap status` only on demand when diagnosing a missing or stale index):"
+            .to_string(),
+        String::new(),
+    ];
+    lines.extend(NAVIGATION_COMMANDS.iter().map(|line| line.to_string()));
+    lines.extend([
+        String::new(),
+        format!(
+            "The MCP tools answer the same questions ({}); pass the absolute `repo_path` on \
+every call and check `repository.root` in the answer — Cursor shares one MCP process across \
+workspace tabs.",
+            manifest_core_nav_mcp_list()
+        ),
+        String::new(),
+        READING_ANSWERS.to_string(),
+        String::new(),
+        format!(
+            "Repo map: `{map_rel}`. Waylode Insights, delegation, hygiene, and full workflow: \
+`{reference_rel}`."
+        ),
+    ]);
+    format!("{}\n", lines.join("\n"))
+}
+
+/// Companion Cursor rule (`alwaysApply: false`) for multi-worktree edits,
+/// subagent delegation, gap recording, and repository hygiene/cleanup tasks.
+pub fn cursor_workflow_rule_text() -> String {
     format!(
         "---\n\
-description: DevMap navigation, Waylode Insights and repository hygiene\n\
-alwaysApply: true\n\
+description: Waylode Insights multi-worktree collision checks, subagent delegation, gap recording, and repository hygiene or cleanup rules\n\
+alwaysApply: false\n\
 ---\n\
 \n\
-# DevMap and Waylode Insights\n\
+# DevMap Workflow, Waylode Insights and Repository Hygiene\n\
 \n\
 {waylode}\n\
 \n\
-Use `{map_rel}` as the primary file index for this workspace. Run `devmap paths --json` and `devmap status --json` before relying on graph answers. Generated state is per-worktree and is not copied by Git; if the store or map is missing, run `devmap build --manifest` from this worktree's root.\n\
-\n\
-Prefer DevMap MCP tools ({recommended_mcp}) or the matching `devmap` CLI commands. For a behaviour whose name you do not know, start with `devmap_ask_evidence`: ranked files, their source and the tests that reach them in one answer. `devmap_blast` answers what a change affects and `devmap_suspects` what could have caused a symptom; they walk opposite directions and a `blast` report's `unattributed` list must be read before its `impacted` one, because changed lines inside no symbol make the impact a lower bound. An `impact` answer's `unresolved_namesakes` lists call sites that name the target but were never bound to it — candidates to verify before trusting the caller list — and `layers: true` (standalone `devmap mcp` or `devmap impact --layers` CLI only) separates the direct callers (band 1) from the rest of the walk. `devmap_blast`, `devmap_suspects`, and `layers: true` require standalone `devmap mcp` or the `devmap` CLI — `waylode-mcp` serves a 12-tool `devmap_*` subset without them (use `waylode_codeintel_blast`, `waylode_codeintel_suspects`, or the `devmap` CLI on `waylode-mcp`). {core_caveat} Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and check `repository.root` in the envelope before trusting the answer — Cursor shares one MCP process across workspace tabs. Read `truncated` and `total` on every envelope before treating a list as complete. {gap_record}\n\
-\n\
-Before editing a symbol, run impact analysis. Before committing, review the diff and query affected tests. Neither the index nor a skill replaces source review and the repository's required verification commands.\n\
+{gap_record}\n\
 \n\
 {delegation}\n\
 \n\
 {rules}\n",
-        map_rel = map_rel,
         waylode = WAYLODE_STEP,
-        recommended_mcp = manifest_recommended_mcp_list(),
-        core_caveat = manifest_core_profile_caveat(),
         gap_record = GAP_RECORD_RULE,
         delegation = DELEGATION_RULE,
         rules = crate::hygiene::AGENT_RULES
     )
+}
+
+/// Optional Cursor rule (`alwaysApply: false`) emitted when `devcouncil` is
+/// registered via `--servers-stdin`. Carries only the opt-in DevCouncil stack
+/// and task-loop guidance without repeating DevMap navigation rules.
+pub fn cursor_devcouncil_tasks_rule_text() -> String {
+    "\
+---
+description: DevCouncil product stack and opt-in task loop, leases, scope, and verification tools
+alwaysApply: false
+---
+
+# DevCouncil Tasks and Stack
+
+## Product stack
+
+DevCouncil is **components and modules** (`devmap`, `dcstore`, `dcverify`, `dcgrep`, and this host). **Manvi** wraps them into a coding-agent harness. Host apps such as **Waylode** (formerly GitPulse) use Manvi for policy, workbench and agent hosting, and DevCouncil components for code intelligence and related analysis. Take only the modules an app needs; update them independently.
+
+## Tasks and gates are opt-in
+
+DevCouncil host hooks are retired, so **interactive Shell and Write need no task lease**. Do not claim \"Shell is gated\", and do not check out a task in order to run a command. Use the `devcouncil_*` MCP tools when you actually want task state, scope or verification — and prefer them over guessing it. On shared MCP servers (including `devcouncil_*`), always pass `repo_path` (the absolute repository root) and check `repository.root` in the envelope before trusting the answer. When one of them errors or times out, `dev tool call <same name> --args '<same JSON>'` answers it from the shell with the same text; say that you fell back. A host that uses MCP policy must honor its results. The `--write-gate` flag has been removed rather than kept as a refusal, and `integrations.<host>.write_gate` is no longer read: both named a pre-tool-use write gate that only the retired hooks ever installed. A copy left in an existing `config.yaml` is inert.
+
+Engineering skills live under `.cursor/skills/` and `.claude/skills/` (`devcouncil skills scaffold`).
+"
+    .to_string()
 }
 
 /// Which part of an existing guide is ours.
@@ -1301,6 +1382,20 @@ impl Prepared {
             block: self.block,
         })
     }
+}
+
+/// Plan or write a single path-owned rule file (e.g. `.cursor/rules/*.mdc`)
+/// using the same symlink-safe inspection and atomic rewrite path as
+/// [`agent_guides`].
+pub fn sync_owned_guide(
+    path: PathBuf,
+    content: &str,
+    pass: GuidePass,
+) -> std::io::Result<GuideOutcome> {
+    let prepared = prepare_destination(path, pass, content, |existing| {
+        Decision::compare(existing, content.to_string(), false)
+    })?;
+    prepared.apply(pass)
 }
 
 /// Write the marker-guarded guides and the Cursor always-apply rule under
@@ -1743,9 +1838,14 @@ mod tests {
         assert_eq!(outcome.disposition, GuideDisposition::Created);
         let text = std::fs::read_to_string(&rule).unwrap();
         assert!(text.contains("alwaysApply: true"), "{text}");
-        assert!(text.contains("## Repository hygiene"), "{text}");
+        assert!(
+            text.len() < 2_000,
+            "rule too large ({} bytes): {text}",
+            text.len()
+        );
         assert!(text.contains("`m.json`"), "{text}");
-        assert!(text.contains("devmap paths --json"), "{text}");
+        assert!(text.contains("devmap impact"), "{text}");
+        assert!(text.contains(AGENT_REFERENCE_FILENAME), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1916,9 +2016,9 @@ mod tests {
     // when the always-loaded guide was cut to the navigation commands.
     #[test]
     fn the_cursor_rule_and_the_agent_reference_carry_the_same_gap_record_rule() {
-        let rule = cursor_rule_text("m.json");
+        let workflow = cursor_workflow_rule_text();
         let reference = agent_reference_text(&computed_map(), "m.json", "g.json", "s.sqlite");
-        for text in [&rule, &reference] {
+        for text in [&workflow, &reference] {
             assert!(
                 text.contains("devmap gap-record --tool <tool> --gap-id <id> --reason <why>"),
                 "{text}"
@@ -1929,6 +2029,7 @@ mod tests {
             );
             assert!(text.contains(GAP_RECORD_RULE), "{text}");
         }
+        let rule = cursor_rule_text("m.json");
         assert!(
             !rule.contains("record a gap rather than silently switching indexes"),
             "the command-less gap sentence must be gone from the Cursor rule: {rule}"
@@ -1938,19 +2039,24 @@ mod tests {
     #[test]
     fn the_cursor_rule_names_both_tools_and_the_delegation_rule() {
         let rule = cursor_rule_text("m.json");
-        assert!(rule.contains("waylode_insights"), "{rule}");
+        assert!(rule.contains("alwaysApply: true"), "{rule}");
         assert!(rule.contains("devmap_impact"), "{rule}");
-        assert!(
-            rule.contains("name DevMap and Waylode Insights in the prompt"),
-            "{rule}"
-        );
-        assert!(
-            rule.contains("description: DevMap navigation, Waylode Insights"),
-            "the frontmatter description must say what the rule now covers: {rule}"
-        );
         assert!(
             !rule.contains("GitPulse Insights"),
             "the Cursor rule must not mix GitPulse Insights with waylode_* tools: {rule}"
+        );
+
+        let workflow = cursor_workflow_rule_text();
+        assert!(workflow.contains("alwaysApply: false"), "{workflow}");
+        assert!(workflow.contains("waylode_insights"), "{workflow}");
+        assert!(
+            workflow.contains("name DevMap and Waylode Insights in the prompt"),
+            "{workflow}"
+        );
+        assert!(workflow.contains("## Repository hygiene"), "{workflow}");
+        assert!(
+            !workflow.contains("GitPulse Insights"),
+            "the workflow Cursor rule must not mix GitPulse Insights with waylode_* tools: {workflow}"
         );
     }
 
@@ -2010,28 +2116,24 @@ mod tests {
     #[test]
     fn both_guides_carry_core_waylode_and_standalone_mcp_caveats() {
         let reference = agent_reference_text(&computed_map(), "m.json", "g.json", "s.sqlite");
-        let rule = cursor_rule_text("m.json");
-        for text in [&reference, &rule] {
-            assert!(
-                text.contains("DEVMAP_MCP_TOOLS=core"),
-                "must carry 7-tool core caveat: {text}"
-            );
-            assert!(
-                text.contains("standalone `devmap mcp` or the `devmap` CLI"),
-                "must note standalone devmap mcp / CLI requirement for layers/blast/suspects: {text}"
-            );
-            assert!(
-                text.contains("waylode_codeintel_blast")
-                    && text.contains("waylode_codeintel_suspects"),
-                "must name waylode_codeintel_* fallbacks for waylode-mcp: {text}"
-            );
-            assert!(
-                text.contains(
-                    "`layers: true` (standalone `devmap mcp` or `devmap impact --layers` CLI only)"
-                ),
-                "must qualify layers: true as standalone/CLI only: {text}"
-            );
-        }
+        assert!(
+            reference.contains("DEVMAP_MCP_TOOLS=core"),
+            "must carry core profile caveat: {reference}"
+        );
+        assert!(
+            reference.contains("standalone `devmap mcp` or the `devmap` CLI"),
+            "must note standalone devmap mcp / CLI requirement for remaining tools and layers: {reference}"
+        );
+        assert!(
+            reference.contains(&manifest_waylode_profile_caveat()),
+            "must derive waylode-mcp profile caveat from manifest: {reference}"
+        );
+        assert!(
+            reference.contains(
+                "`layers: true` (standalone `devmap mcp` or `devmap impact --layers` CLI only)"
+            ),
+            "must qualify layers: true as standalone/CLI only: {reference}"
+        );
     }
 
     fn guide_body() -> String {
@@ -2943,24 +3045,26 @@ mod tests {
 
         let recommended = manifest_recommended_mcp_list();
         let caveat = manifest_core_profile_caveat();
+        let waylode_caveat = manifest_waylode_profile_caveat();
+        let core_nav = manifest_core_nav_mcp_list();
         assert!(
             reference.contains(&recommended),
             "agent reference must contain manifest recommended tool list"
-        );
-        assert!(
-            cursor.contains(&recommended),
-            "cursor rule must contain manifest recommended tool list"
         );
         assert!(
             reference.contains(&caveat),
             "agent reference must contain manifest core profile caveat"
         );
         assert!(
-            cursor.contains(&caveat),
-            "cursor rule must contain manifest core profile caveat"
+            reference.contains(&waylode_caveat),
+            "agent reference must contain manifest waylode profile caveat"
         );
         assert!(
-            compact.contains(&manifest_core_nav_mcp_list()),
+            cursor.contains(&core_nav),
+            "compact cursor rule must contain manifest core navigation tools"
+        );
+        assert!(
+            compact.contains(&core_nav),
             "compact agent guide must contain manifest core navigation tools"
         );
     }
@@ -3073,5 +3177,67 @@ mod tests {
         assert!(aux_section.contains("`benchmarks/agenttokens/`"));
         assert!(aux_section.contains("### Category: hidden_config"));
         assert!(aux_section.contains("`.github/actions/setup/`"));
+    }
+
+    #[test]
+    fn cursor_rule_is_compact_query_first_and_omits_stale_waylode_claim() {
+        let rule = cursor_rule_text(".devcouncil/repo_map.json");
+        assert!(
+            rule.len() < 2_000,
+            "always-on Cursor rule must be under 2,000 bytes, got {} bytes:\n{rule}",
+            rule.len()
+        );
+        assert!(rule.contains("alwaysApply: true"), "{rule}");
+        assert!(
+            !rule.contains("devmap status --json"),
+            "always-on Cursor rule must omit mandatory devmap status --json preflight:\n{rule}"
+        );
+        assert!(
+            !rule.contains("12-tool"),
+            "always-on Cursor rule must not contain stale 12-tool claim:\n{rule}"
+        );
+    }
+
+    #[test]
+    fn agent_reference_derives_waylode_profile_from_manifest() {
+        let manifest = tool_manifest();
+        let waylode_tools: Vec<&str> = manifest
+            .tools
+            .iter()
+            .filter(|entry| entry.profiles.iter().any(|p| p == "waylode"))
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(
+            waylode_tools.len(),
+            15,
+            "expected 15 tools in waylode profile"
+        );
+        assert!(waylode_tools.contains(&"devmap_blast"));
+        assert!(waylode_tools.contains(&"devmap_suspects"));
+
+        let reference = agent_reference_text(
+            &computed_map(),
+            ".devcouncil/repo_map.json",
+            ".devcouncil/code_graph.json",
+            ".devcouncil/devmap.sqlite",
+        );
+        assert!(
+            !reference.contains("12-tool"),
+            "agent reference must not contain stale 12-tool claim:\n{reference}"
+        );
+        assert!(
+            !reference.contains("`devmap_blast`, `devmap_suspects`, and `layers: true` require standalone"),
+            "agent reference must not exclude devmap_blast or devmap_suspects from waylode-mcp:\n{reference}"
+        );
+        assert!(
+            reference.contains("15-tool"),
+            "agent reference must report the 15-tool waylode profile from tools.v1.json:\n{reference}"
+        );
+        for tool in &waylode_tools {
+            assert!(
+                reference.contains(&format!("`{tool}`")),
+                "agent reference missing waylode profile tool `{tool}`:\n{reference}"
+            );
+        }
     }
 }

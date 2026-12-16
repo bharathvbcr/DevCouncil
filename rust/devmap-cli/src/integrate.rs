@@ -517,6 +517,20 @@ fn integrate_into(
         hand_written,
         pass,
     )?;
+    if host == Host::Cursor {
+        guides.push(devmap_query::guides::sync_owned_guide(
+            root.join(devmap_query::guides::CURSOR_WORKFLOW_RULE_REL),
+            &devmap_query::guides::cursor_workflow_rule_text(),
+            pass,
+        )?);
+        if servers.iter().any(|spec| spec.name == "devcouncil") {
+            guides.push(devmap_query::guides::sync_owned_guide(
+                root.join(devmap_query::guides::CURSOR_DEVCOUNCIL_TASKS_RULE_REL),
+                &devmap_query::guides::cursor_devcouncil_tasks_rule_text(),
+                pass,
+            )?);
+        }
+    }
     if pass == devmap_query::guides::GuidePass::Plan {
         guides.retain(|g| g.changed() || g.needs_attention());
     }
@@ -6529,6 +6543,149 @@ command = \"/opt/theirs\"\n";
         assert!(updated.is_none());
         assert!(removed.is_empty());
         assert!(note.unwrap().contains("left in place"));
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn cursor_integrate_emits_compact_rule_workflow_rule_and_conditional_devcouncil_rule() {
+        let base =
+            std::env::temp_dir().join(format!("devmap-cursor-scoped-rules-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let exe = base.join("bin").join("devmap");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"").unwrap();
+        let map = json!({"files": []});
+
+        // 1. Cursor without devcouncil server: emits devmap.mdc (alwaysApply: true, < 2000 bytes)
+        //    and devmap-workflow.mdc (alwaysApply: false), but NOT devcouncil-tasks.mdc.
+        let report = integrate_with_scope(
+            Host::Cursor,
+            IntegrateScope::Project,
+            &repo,
+            &exe,
+            &map,
+            ".devmap/repo_map.json",
+            ".devmap/code_graph.json",
+            ".devmap/devmap.sqlite",
+            &[],
+            false,
+            false,
+            devmap_query::guides::HandWrittenGuides::Preserve,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(report.guides.iter().any(|g| g
+            .path
+            .ends_with(devmap_query::guides::CURSOR_WORKFLOW_RULE_REL)));
+        let devmap_rule =
+            fs::read_to_string(repo.join(devmap_query::guides::CURSOR_RULE_REL)).unwrap();
+        assert!(devmap_rule.len() < 2_000, "got {} bytes", devmap_rule.len());
+        assert!(devmap_rule.contains("alwaysApply: true"));
+        let workflow_rule =
+            fs::read_to_string(repo.join(devmap_query::guides::CURSOR_WORKFLOW_RULE_REL)).unwrap();
+        assert!(workflow_rule.contains("alwaysApply: false"));
+        assert!(workflow_rule.contains("waylode_insights"));
+        assert!(workflow_rule.contains("## Repository hygiene"));
+        assert!(!repo
+            .join(devmap_query::guides::CURSOR_DEVCOUNCIL_TASKS_RULE_REL)
+            .exists());
+
+        // 2. Cursor with devcouncil server in --servers-stdin: also emits devcouncil-tasks.mdc
+        //    with alwaysApply: false.
+        let dc_server = ServerSpec {
+            name: "devcouncil".to_string(),
+            command: exe.display().to_string(),
+            args: vec!["mcp".to_string()],
+            env: BTreeMap::new(),
+            cwd: None,
+        };
+        let report_dc = integrate_with_scope(
+            Host::Cursor,
+            IntegrateScope::Project,
+            &repo,
+            &exe,
+            &map,
+            ".devmap/repo_map.json",
+            ".devmap/code_graph.json",
+            ".devmap/devmap.sqlite",
+            std::slice::from_ref(&dc_server),
+            false,
+            false,
+            devmap_query::guides::HandWrittenGuides::Preserve,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(report_dc.guides.iter().any(|g| g
+            .path
+            .ends_with(devmap_query::guides::CURSOR_DEVCOUNCIL_TASKS_RULE_REL)));
+        let dc_rule =
+            fs::read_to_string(repo.join(devmap_query::guides::CURSOR_DEVCOUNCIL_TASKS_RULE_REL))
+                .unwrap();
+        assert!(dc_rule.contains("alwaysApply: false"));
+        assert!(dc_rule.contains("no task lease"));
+        assert!(dc_rule.contains("Manvi"));
+
+        // 3. Re-running with --check reports clean (zero drift).
+        let check = integrate_with_scope(
+            Host::Cursor,
+            IntegrateScope::Project,
+            &repo,
+            &exe,
+            &map,
+            ".devmap/repo_map.json",
+            ".devmap/code_graph.json",
+            ".devmap/devmap.sqlite",
+            &[dc_server],
+            false,
+            true,
+            devmap_query::guides::HandWrittenGuides::Preserve,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(
+            check.check_ok,
+            "expected clean check, got {:?}",
+            check.guides
+        );
+
+        // 4. Non-Cursor host does not emit devmap-workflow.mdc or devcouncil-tasks.mdc.
+        let claude_repo = base.join("claude-repo");
+        fs::create_dir_all(&claude_repo).unwrap();
+        let _ = integrate_with_scope(
+            Host::Claude,
+            IntegrateScope::Project,
+            &claude_repo,
+            &exe,
+            &map,
+            ".devmap/repo_map.json",
+            ".devmap/code_graph.json",
+            ".devmap/devmap.sqlite",
+            &[ServerSpec {
+                name: "devcouncil".to_string(),
+                command: exe.display().to_string(),
+                args: vec!["mcp".to_string()],
+                env: BTreeMap::new(),
+                cwd: None,
+            }],
+            false,
+            false,
+            devmap_query::guides::HandWrittenGuides::Preserve,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!claude_repo
+            .join(devmap_query::guides::CURSOR_WORKFLOW_RULE_REL)
+            .exists());
+        assert!(!claude_repo
+            .join(devmap_query::guides::CURSOR_DEVCOUNCIL_TASKS_RULE_REL)
+            .exists());
 
         fs::remove_dir_all(&base).ok();
     }

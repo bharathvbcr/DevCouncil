@@ -29,17 +29,17 @@ const (
 // Host integration is owned by `devmap integrate`.
 //
 // The host list, each host's project document and its shape, DevMap's own
-// entry, the `devcouncil` server entry, guides and skills are all written by
-// the Rust integrator (`rust/devmap-cli/src/integrate.rs`). This package used
-// to keep a second host list and a second per-host document table for the
-// `devcouncil` entry, pinned to the Rust ones by tests that parsed the Rust
-// source. It now passes that entry over `--servers-stdin` and writes only the
-// one file that is DevCouncil's own: the Cursor rule.
+// entry, the `devcouncil` server entry, guides, Cursor rules, and skills are
+// all written by the Rust integrator (`rust/devmap-cli/src/integrate.rs`).
+// This package passes the `devcouncil` server entry over `--servers-stdin` and
+// safely retires any legacy owned `.cursor/rules/devcouncil.mdc` left behind
+// by older releases.
 //
 // What stays here is what only DevCouncil knows: which names it retired and
-// why, what its own server runs, the Cursor rule, and — for Antigravity only —
-// the embedded agent library it hands to `devmap agents install` before the
-// MCP document. DevMap remains the only writer of `.agents/`.
+// why, what its own server runs, legacy `.cursor/rules/devcouncil.mdc`
+// retirement/removal, and — for Antigravity only — the embedded agent library
+// it hands to `devmap agents install` before the MCP document. DevMap remains
+// the only writer of `.agents/`.
 
 // Names this command used to accept, and what to do instead.
 //
@@ -101,16 +101,12 @@ func (r *Receipt) Drifted() []string {
 	return files
 }
 
-// cursorRule is deliberately split in two registers.
-//
-// Code navigation stays directive: an agent that guesses where a symbol lives
-// reads files it did not need and still answers from the wrong one, so DevMap
-// remains the instruction. The DevCouncil *task loop* is advisory, because
-// nothing enforces it — host hooks are retired and the gates are off — and a
-// rule that tells an agent it must check out a lease that no gate requires
-// produces exactly one behaviour: an agent that stops to ask for a lease before
-// running `ls`.
-const cursorRule = `---
+// legacyCursorRule is the last wording `devcouncil integrate cursor` wrote to
+// `.cursor/rules/devcouncil.mdc` before Cursor rule generation consolidated
+// into `devmap integrate cursor`. Kept only so migration retirement and legacy
+// `--remove` can distinguish an unmodified copy from one the user edited
+// (which is backed up beside itself before deletion).
+const legacyCursorRule = `---
 description: DevCouncil navigation, and the task loop when you want it
 alwaysApply: true
 ---
@@ -233,7 +229,7 @@ func Run(opts Options) (*Receipt, error) {
 	}
 	defer func() { _ = repo.Close() }()
 	if host == "cursor" {
-		if err := writeCursorRule(repo, mode, receipt); err != nil {
+		if err := retireLegacyCursorRule(repo, mode, receipt); err != nil {
 			return receipt, err
 		}
 	}
@@ -501,13 +497,52 @@ func checkHost(host string) error {
 
 const cursorRuleRel = ".cursor/rules/devcouncil.mdc"
 
-// writeCursorRule publishes DevCouncil's Cursor rule.
+// retireLegacyCursorRule safely removes an owned `.cursor/rules/devcouncil.mdc`
+// left behind by earlier releases now that `devmap integrate cursor` owns the
+// compact always-on rule (`.cursor/rules/devmap.mdc`) and scoped on-demand
+// rules (`.cursor/rules/devmap-workflow.mdc` and `.cursor/rules/devcouncil-tasks.mdc`).
 //
-// The file is ours outright, so it is replaced rather than merged — but only
-// when the copy on disk is one this command wrote. A user's rule that happens
-// to carry the name is refused, not overwritten.
-func writeCursorRule(repo *os.Root, mode Mode, receipt *Receipt) error {
-	return planWrite(repo, cursorRuleRel, []byte(cursorRule), mode, receipt, replaceOwned(isDevCouncilCursorRule))
+// A hand-written file that fails isDevCouncilCursorRule is never deleted or
+// overwritten. An owned file with local edits is backed up beside itself
+// before removal so no user text is lost.
+func retireLegacyCursorRule(repo *os.Root, mode Mode, receipt *Receipt) error {
+	existing, _, err := readHookFile(repo, cursorRuleRel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", cursorRuleRel, err)
+	}
+	if !isDevCouncilCursorRule(existing) {
+		receipt.Files[cursorRuleRel] = "not_ours"
+		receipt.Notes = append(receipt.Notes, cursorRuleRel+": not a rule this command wrote; left in place")
+		return nil
+	}
+	switch mode {
+	case ModeCheck:
+		receipt.Files[cursorRuleRel] = "drift"
+		return nil
+	case ModeDryRun:
+		receipt.Files[cursorRuleRel] = "would_remove"
+		return nil
+	case ModeApply:
+		if string(existing) != legacyCursorRule {
+			backup, err := backupBeside(repo, cursorRuleRel, existing)
+			if err != nil {
+				return err
+			}
+			if receipt.Backups == nil {
+				receipt.Backups = map[string]string{}
+			}
+			receipt.Backups[cursorRuleRel] = backup
+		}
+		if err := repo.Remove(cursorRuleRel); err != nil {
+			return fmt.Errorf("%s: %w", cursorRuleRel, err)
+		}
+		receipt.Files[cursorRuleRel] = "removed"
+		return nil
+	}
+	return fmt.Errorf("unknown mode %q", mode)
 }
 
 // isDevCouncilCursorRule recognises every wording of the rule this command has
@@ -531,19 +566,6 @@ func isDevCouncilCursorRule(existing []byte) bool {
 		}
 	}
 	return described && slices.Contains(strings.Split(body, "\n"), "# DevCouncil")
-}
-
-// replaceOwned is the merge for a file this command owns outright: the
-// generated document replaces what is there, provided `owns` recognises the
-// existing bytes as ours.
-func replaceOwned(owns func(existing []byte) bool) mergeFunc {
-	return func(existing, generated []byte) ([]byte, error) {
-		if !owns(existing) {
-			return nil, errors.New("this command did not write the existing file; " +
-				"refuse to replace it — move it aside to let integrate write its own")
-		}
-		return generated, nil
-	}
 }
 
 // mergeFunc folds the generated document into what is already on disk.
