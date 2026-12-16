@@ -557,7 +557,15 @@ func ParseTranscriptFilename(p string) (taskID string, rep int, arm string) {
 	}
 	if m := manviBenchNameRe.FindStringSubmatch(base); m != nil {
 		r, _ := strconv.Atoi(m[2])
-		return m[1], r, ""
+		inferredArm := ""
+		dir := filepath.Dir(filepath.Clean(p))
+		if filepath.Base(dir) == "transcripts" {
+			armDir := filepath.Base(filepath.Dir(dir))
+			if armDir != "" && armDir != "." && armDir != ".." && armDir != string(filepath.Separator) {
+				inferredArm = armDir
+			}
+		}
+		return m[1], r, inferredArm
 	}
 	ext := filepath.Ext(base)
 	return strings.TrimSuffix(base, ext), 0, ""
