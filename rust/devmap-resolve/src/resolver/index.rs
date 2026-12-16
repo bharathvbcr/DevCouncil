@@ -151,6 +151,7 @@ impl Resolver {
                 .max()
                 .unwrap_or(0),
         );
+        let mut rust_slice_impl_types = BTreeSet::new();
         self.unique_basename.clear();
         for ext in extractions {
             let basename = ext
@@ -317,6 +318,12 @@ impl Resolver {
                         } else {
                             &mut self.type_methods
                         };
+                        if family == LangFamily::Rust
+                            && sym.kind == SymbolKind::Method
+                            && Self::is_rust_slice_impl_key(type_name)
+                        {
+                            rust_slice_impl_types.insert(type_name.to_string());
+                        }
                         target_map
                             .entry((family, type_name.to_string(), sym.name.clone()))
                             .or_default()
@@ -1899,6 +1906,9 @@ impl Resolver {
                 {
                     continue;
                 }
+                if family == LangFamily::Rust && Self::is_rust_slice_impl_key(subtype) {
+                    rust_slice_impl_types.insert(subtype.to_string());
+                }
                 self.supertypes
                     .entry((family, subtype.to_string()))
                     .or_default()
@@ -2118,50 +2128,6 @@ impl Resolver {
                             .declaring_type_of(&ext.file_path, scope)
                             .is_some_and(is_type)
                 });
-                if family == LangFamily::Rust && reference.kind == ReferenceKind::Call {
-                    if let Some((qualifier, type_name)) =
-                        self.rust_constructor_call_type_hint(ext, reference)
-                    {
-                        if receiver.starts_with(|c: char| c.is_ascii_uppercase()) {
-                            self.uppercase_local_names
-                                .insert((ext.file_path.clone(), receiver.to_string()));
-                        }
-                        let scope = reference.enclosing_symbol.as_deref();
-                        let write_file_fallback = !is_type_scope;
-                        if let Some(scope) = scope {
-                            Self::bind_receiver(
-                                &mut self.declared_types,
-                                &mut self.poisoned_receiver_keys,
-                                format!("{}:{}:{}@type", ext.file_path, scope, receiver),
-                                &type_name,
-                            );
-                            if let Some(ref qual) = qualifier {
-                                Self::bind_receiver(
-                                    &mut self.declared_types,
-                                    &mut self.poisoned_receiver_keys,
-                                    format!("{}:{}:{}@mod", ext.file_path, scope, receiver),
-                                    qual,
-                                );
-                            }
-                        }
-                        if write_file_fallback {
-                            Self::bind_receiver(
-                                &mut self.declared_types,
-                                &mut self.poisoned_receiver_keys,
-                                format!("{}:{}@type", ext.file_path, receiver),
-                                &type_name,
-                            );
-                            if let Some(ref qual) = qualifier {
-                                Self::bind_receiver(
-                                    &mut self.declared_types,
-                                    &mut self.poisoned_receiver_keys,
-                                    format!("{}:{}@mod", ext.file_path, receiver),
-                                    qual,
-                                );
-                            }
-                        }
-                    }
-                }
                 // SC25: record what the author declared *before* asking whether
                 // it is indexed. A `*testing.T` parameter names a type this
                 // corpus will never contain, which is exactly what makes it
@@ -2484,6 +2450,7 @@ impl Resolver {
                 }
             }
         }
+        self.rust_slice_impl_types.set(rust_slice_impl_types);
         self.refresh_bucket_fingerprints();
     }
 
@@ -3931,92 +3898,7 @@ impl Resolver {
         (chains, cutoff, collisions)
     }
 
-    /// Extracts `(qualifier, type_name)` for a direct Rust `let` binding
-    /// initialized from a constructor-shaped associated call (`Vec::new()`,
-    /// `String::from(..)`, `std::process::Command::new(..)`, `BTreeMap::new()`).
-    ///
-    /// Returns `None` for chained receivers, non-constructor calls, local module
-    /// paths (`crate::`/`super::`/`self::`), or bare types shadowed by a
-    /// repo-local Rust type declaration.
-    fn rust_constructor_call_type_hint(
-        &self,
-        ext: &Extraction,
-        reference: &devmap_extract::model::ExtractedReference,
-    ) -> Option<(Option<String>, String)> {
-        if !matches!(
-            reference.name.as_str(),
-            "new"
-                | "with_capacity"
-                | "default"
-                | "from"
-                | "from_iter"
-                | "from_elem"
-                | "from_slice"
-                | "from_fn"
-                | "from_raw"
-                | "from_secs"
-                | "from_millis"
-                | "from_micros"
-                | "from_nanos"
-                | "now"
-                | "builder"
-        ) {
-            return None;
-        }
-        let call_recv = reference.receiver_expr.as_deref().or_else(|| {
-            ext.calls.iter().find_map(|call| {
-                (call.callee_name == reference.name
-                    && call.span.start_byte <= reference.span.start_byte
-                    && call.span.end_byte >= reference.span.end_byte)
-                    .then_some(call.receiver_expr.as_deref())
-                    .flatten()
-            })
-        })?;
-        let trimmed = call_recv
-            .trim()
-            .strip_prefix("::")
-            .unwrap_or(call_recv.trim());
-        if trimmed.is_empty() || trimmed.contains(['.', '(', '[']) {
-            return None;
-        }
-        let mut segments: Vec<&str> = trimmed.split("::").map(str::trim).collect();
-        if segments.last().is_some_and(|seg| seg.starts_with('<')) {
-            segments.pop();
-        }
-        let raw_type = segments.pop()?;
-        let type_name = raw_type.split('<').next().unwrap_or(raw_type).trim();
-        if type_name.is_empty()
-            || type_name == "Self"
-            || matches!(
-                type_name,
-                "Rc" | "Arc" | "Box" | "RefCell" | "Cell" | "Mutex" | "RwLock"
-            )
-            || !Self::is_plain_ident(type_name)
-            || !type_name.starts_with(|c: char| c.is_ascii_uppercase())
-        {
-            return None;
-        }
-        if !segments.iter().all(|seg| Self::is_plain_ident(seg)) {
-            return None;
-        }
-        let qualifier = (!segments.is_empty()).then(|| segments.join("::"));
-        if let Some(ref qual) = qualifier {
-            let root = Self::path_root(qual);
-            if matches!(root, "crate" | "super" | "self") {
-                return None;
-            }
-            if !crate::builtins::is_reserved_module_root(LangFamily::Rust, root)
-                && self.rust_corpus_declares_type(type_name)
-            {
-                return None;
-            }
-        } else if self.rust_corpus_declares_type(type_name) {
-            return None;
-        }
-        Some((qualifier, type_name.to_string()))
-    }
-
-    fn rust_corpus_declares_type(&self, name: &str) -> bool {
+    pub(super) fn rust_corpus_declares_type(&self, name: &str) -> bool {
         self.symbol_index.get(name).is_some_and(|hits| {
             hits.iter().any(|(_, kind, candidate_family, _)| {
                 LangFamily::Rust.admits(*candidate_family)

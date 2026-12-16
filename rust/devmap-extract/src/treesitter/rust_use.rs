@@ -1,5 +1,29 @@
 use super::*;
 
+pub(crate) fn is_rust_primitive_or_slice_type(name: &str) -> bool {
+    matches!(
+        name,
+        "[T]"
+            | "str"
+            | "bool"
+            | "char"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+    )
+}
+
 pub(crate) fn rust_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
     if depth > 16 {
         return None;

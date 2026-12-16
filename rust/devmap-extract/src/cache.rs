@@ -1168,7 +1168,15 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `string`, regex literals as `RegExp`). A v134 JS/TS payload omits those
 /// bindings, leaving builtin value receivers in `uninferred_receiver`.
 /// (Pull request #587 stamped 134 on its branch; the wave 12 merge takes 135.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "135";
+///
+/// v136 extends Rust binder typing to primitives (`str`, `bool`, `char`,
+/// `i8`..`i128`, `isize`, `u8`..`u128`, `usize`, `f32`, `f64`), slices/arrays
+/// (`[T]`), direct `vec!`/`format!` (when not shadowed) and string literal
+/// initializers, and preserves explicit `std::`/`core::`/`alloc::` prefixes on
+/// Rust associated-call initializer hints (while keeping Rust struct fields on
+/// primitive/slice types untyped). A v135 Rust payload omits those local and
+/// parameter types and stdlib constructor prefixes.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "136";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

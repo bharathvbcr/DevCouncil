@@ -371,3 +371,96 @@ pub fn drive(s_param: &str, owned_param: String, p_param: &Path, pb_param: PathB
         }
     }
 }
+
+#[test]
+fn review_guardrails_macro_origin_nested_args_shadowing_fallible_ctor_and_concrete_slice_ext() {
+    let res = resolve(&[
+        (
+            "src/local_macro.rs",
+            r#"
+macro_rules! format {
+    () => { Hidden };
+}
+pub fn use_local_macro() {
+    let x = format!();
+    let _ = x.custom_hidden();
+}
+"#,
+        ),
+        (
+            "src/namespaced_macro.rs",
+            r#"
+pub fn use_namespaced_macro() {
+    let x = other::format!("hi");
+    let _ = x.custom_namespaced();
+}
+"#,
+        ),
+        (
+            "src/nested_and_shadowed.rs",
+            r#"
+pub fn nested_arg() {
+    let x = Some(String::new());
+    let _ = x.custom_option_ext();
+}
+
+pub fn shadowed_let() {
+    let x = std::process::Command::new("a");
+    let _ = x.arg("b");
+    let x = ();
+    let _ = x.custom_unit_ext();
+}
+
+pub fn fallible_cstring() {
+    let x = std::ffi::CString::new("a");
+    let _ = x.custom_result_ext();
+}
+"#,
+        ),
+        (
+            "src/slice_ext.rs",
+            r#"
+pub trait SliceExtA {
+    fn slice_custom(&self) -> usize { 1 }
+}
+pub trait SliceExtB {
+    fn slice_custom(&self) -> usize { 2 }
+}
+impl SliceExtA for [u8] {}
+impl SliceExtB for [u8] {}
+
+pub fn drive_slice(bytes: &[u8]) {
+    let _ = bytes.slice_custom();
+}
+"#,
+        ),
+    ]);
+
+    for callee in [
+        "custom_hidden",
+        "custom_namespaced",
+        "custom_option_ext",
+        "custom_unit_ext",
+        "custom_result_ext",
+        "slice_custom",
+    ] {
+        let rows: Vec<_> = res
+            .unresolved
+            .iter()
+            .filter(|r| r.callee_name == callee)
+            .collect();
+        assert!(
+            !rows.is_empty(),
+            "expected unresolved row for `{callee}` (must stay fail-open, not Builtin/External)"
+        );
+        for row in rows {
+            assert!(
+                !matches!(
+                    row.class,
+                    UnresolvedClass::Builtin | UnresolvedClass::External { .. }
+                ),
+                "review guardrail `{callee}` must never classify as Builtin or External: {row:?}"
+            );
+        }
+    }
+}

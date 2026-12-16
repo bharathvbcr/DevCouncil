@@ -1039,6 +1039,10 @@ pub struct Resolver {
     /// corpus rather than picked, so it cannot become a cap on what a real
     /// repository is allowed to contain.
     max_indexed_path_depth: TrackedValue<usize>,
+    /// Distinct Rust slice/array impl keys (e.g. `[u8]`, `[T]`, `&[u8]`,
+    /// `[u8; 4]`) recorded in `type_methods` or `supertypes`, so extension
+    /// guards on canonical `[T]` / `Vec` receivers find concrete slice impls.
+    rust_slice_impl_types: TrackedValue<BTreeSet<String>>,
     /// File basename -> the one indexed file with that basename, or `None`
     /// when two or more share it.
     ///
@@ -1303,6 +1307,7 @@ impl Resolver {
             rust_deref_targets: TrackedMap::new(TableId::RustDerefTargets),
             rust_blanket_methods: TrackedMap::new(TableId::RustBlanketMethods),
             max_indexed_path_depth: TrackedValue::new(TableId::MaxIndexedPathDepth, 0),
+            rust_slice_impl_types: TrackedValue::new(TableId::RustSliceImplTypes, BTreeSet::new()),
             unique_basename: TrackedMap::new(TableId::UniqueBasename),
             cpp_index: cpp_using::CppIndex::default(),
             csharp_index: csharp_using::CSharpIndex::default(),
@@ -1463,6 +1468,7 @@ impl Resolver {
         self.rust_blanket_methods.write_fingerprints(&mut out);
         self.max_indexed_path_depth
             .write_debug_fingerprint(&mut out);
+        self.rust_slice_impl_types.write_debug_fingerprint(&mut out);
         self.unique_basename.write_fingerprints(&mut out);
         self.cpp_index.write_fingerprints(&mut out);
         self.csharp_index.write_fingerprints(&mut out);
