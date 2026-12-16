@@ -4,7 +4,7 @@ use std::path::Path;
 use devmap_extract::model::EdgeKind;
 use devmap_resolve::model::ResolvedEdge;
 
-use crate::model::{ResolutionAvailability, Response};
+use crate::model::{IndexState, RecoveryAction, ResolutionAvailability, Response};
 
 pub const DEFAULT_ACCESS_DEPTH: usize = 2;
 pub const DEFAULT_ACCESS_BUDGET: u32 = 2000;
@@ -38,6 +38,8 @@ impl AccessSite {
 
 #[derive(Debug, Clone)]
 pub struct AccessReport {
+    pub index_state: IndexState,
+    pub recovery_action: Option<RecoveryAction>,
     pub target: String,
     pub resolution: String,
     pub reads: Vec<AccessSite>,
@@ -66,6 +68,7 @@ impl AccessReport {
         items_json.extend(writes_json.iter().cloned());
         items_json.extend(reads_json.iter().cloned());
         let mut obj = serde_json::json!({
+            "index_state": self.index_state,
             "target": self.target,
             "resolution": self.resolution,
             "items": items_json,
@@ -83,6 +86,9 @@ impl AccessReport {
             "unrecorded_sites": self.unrecorded_sites,
             "tokens_used": self.tokens_used,
         });
+        if let (Some(map), Some(action)) = (obj.as_object_mut(), &self.recovery_action) {
+            map.insert("recovery_action".into(), serde_json::json!(action));
+        }
         if let (Some(map), Some(reason)) = (obj.as_object_mut(), &self.walk_incomplete_reason) {
             map.insert("walk_incomplete_reason".into(), serde_json::json!(reason));
         }
@@ -92,6 +98,8 @@ impl AccessReport {
 
 #[derive(Debug, Clone)]
 pub struct WritersReport {
+    pub index_state: IndexState,
+    pub recovery_action: Option<RecoveryAction>,
     pub target: String,
     pub resolution: String,
     pub writers: Vec<AccessSite>,
@@ -111,6 +119,7 @@ impl WritersReport {
         let writers_json: Vec<serde_json::Value> =
             self.writers.iter().map(AccessSite::to_json).collect();
         let mut obj = serde_json::json!({
+            "index_state": self.index_state,
             "target": self.target,
             "resolution": self.resolution,
             "items": writers_json,
@@ -124,6 +133,9 @@ impl WritersReport {
             "unrecorded_sites": self.unrecorded_sites,
             "tokens_used": self.tokens_used,
         });
+        if let (Some(map), Some(action)) = (obj.as_object_mut(), &self.recovery_action) {
+            map.insert("recovery_action".into(), serde_json::json!(action));
+        }
         if let (Some(map), Some(reason)) = (obj.as_object_mut(), &self.walk_incomplete_reason) {
             map.insert("walk_incomplete_reason".into(), serde_json::json!(reason));
         }
@@ -205,6 +217,8 @@ pub fn build_access_report(
     let walk_incomplete = walk_incomplete_reason.is_some();
 
     AccessReport {
+        index_state: resp.index_state,
+        recovery_action: resp.recovery_action.clone(),
         target: target.to_string(),
         resolution,
         reads: all_reads,
@@ -232,6 +246,8 @@ pub fn build_writers_report(access: AccessReport) -> WritersReport {
             .saturating_add(if access.truncated { access.hidden } else { 0 });
     let hidden = total.saturating_sub(shown);
     WritersReport {
+        index_state: access.index_state,
+        recovery_action: access.recovery_action,
         target: access.target,
         resolution: access.resolution,
         writers: access.writers,
@@ -367,5 +383,50 @@ mod tests {
         assert!(has_mutator_prefix("UpdateState"));
         assert!(!has_mutator_prefix("setup"));
         assert!(!has_mutator_prefix("GetCounter"));
+    }
+
+    #[test]
+    fn access_and_writers_reports_forward_unbuilt_index_state_and_recovery_action() {
+        use super::{build_access_report, build_writers_report};
+        use crate::model::{IndexState, Request};
+        use crate::StoreQueryEngine;
+
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-query-access-unbuilt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = devmap_store::Store::open(dir.join("index.sqlite")).unwrap();
+        let engine = StoreQueryEngine::new(&store);
+        let resp = engine
+            .impact(Request {
+                query: "Counter".to_string(),
+                token_budget: 2000,
+                min_confidence: 0.0,
+                max_depth: 2,
+            })
+            .unwrap();
+        assert_eq!(resp.index_state, IndexState::Unbuilt);
+        assert!(resp.recovery_action.is_some());
+
+        let access = build_access_report(&resp, None, None, "Counter", 50);
+        assert_eq!(access.index_state, IndexState::Unbuilt);
+        assert!(access.recovery_action.is_some());
+        let access_json = access.to_json();
+        assert_eq!(access_json["index_state"], serde_json::json!("unbuilt"));
+        assert!(access_json["recovery_action"]["command"].is_string());
+
+        let writers = build_writers_report(access);
+        assert_eq!(writers.index_state, IndexState::Unbuilt);
+        assert!(writers.recovery_action.is_some());
+        let writers_json = writers.to_json();
+        assert_eq!(writers_json["index_state"], serde_json::json!("unbuilt"));
+        assert!(writers_json["recovery_action"]["command"].is_string());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
