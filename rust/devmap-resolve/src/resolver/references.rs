@@ -1308,6 +1308,24 @@ impl Resolver {
                     }
                 }
             }
+            if ext.language == "kotlin"
+                && reference.receiver_expr.is_none()
+                && !bound_by_unfollowable_import
+            {
+                if let Some(resolution) = self.kotlin_same_package_name_resolution(ext, reference) {
+                    if let Some((target_file, target_symbol)) = resolution.target() {
+                        let (target_file, target_symbol) =
+                            (target_file.to_string(), target_symbol.to_string());
+                        return self.reference_edge(
+                            ext,
+                            &target_file,
+                            &target_symbol,
+                            reference,
+                            resolution,
+                        );
+                    }
+                }
+            }
             return None;
         }
 
