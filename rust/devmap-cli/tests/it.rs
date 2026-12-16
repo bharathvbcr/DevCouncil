@@ -113,6 +113,7 @@ mod literals_take_a_hyphen_leading_query;
 mod manifest_assets_parity;
 mod manifest_is_written_once;
 mod mcp_over_real_stdio;
+mod member_access_shadowing;
 mod min_rung_flag;
 mod missing_index_diagnostics;
 mod outside_index_and_leaf_answers;
@@ -126,6 +127,7 @@ mod phase1_status_doctor_mcp;
 // nothing but unused helpers.
 #[cfg(target_os = "linux")]
 mod process_inspection_hardening;
+mod receiver_aware_shadowing_cli;
 mod record_names_no_private_identity;
 mod redirected_stdout_has_no_terminal_control_bytes;
 mod refusal_freshness_parity_attack;

@@ -12,6 +12,10 @@
 # 2026-12-15: tsx fell from 17 rows (2 false positives) to 16 (1), kotlin from 23 (2) to 21 (2),
 # and python from 67 (1) to 66 (1) after excluding uncertain 0.4-tier callers from seeding or
 # re-enqueuing iterative dead-code peeling.
+# 2026-12-16: kotlin fell from 21 rows (2 false positives) to 20 (1) once bare Kotlin Name
+# references resolved top-level declarations in the same package (`Registry.kt::Registry`,
+# pull request #603), and from 20 (1) to 19 (0) after guarding name_is_shadowed_by_local on
+# receiver_expr.is_none(), recovering HomeScreen -> MainViewModel.state (pull request #604).
 # language	rows	false_positive
 c	3	0
 cpp	2	0
@@ -19,7 +23,7 @@ csharp	2	0
 go	2	0
 java	1	0
 javascript	4	0
-kotlin	21	2
+kotlin	19	0
 php	2	0
 python	66	1
 ruby	2	0

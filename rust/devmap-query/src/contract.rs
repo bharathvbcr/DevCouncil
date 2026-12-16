@@ -411,7 +411,23 @@ pub fn with_dead_symbol_envelope_fields(mut schema: Value) -> Value {
             json!({
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Production code files with no inbound production wiring. Empty means the unwired scan ran and found none; absent means it was not recorded or was dropped on a dirty stacked worktree (see `unwired_incomplete`)."
+                "description": "Production code files with no inbound production wiring (filtered by `min_confidence`). Empty means the unwired scan ran and found none; absent means it was not recorded or was dropped on a dirty stacked worktree (see `unwired_incomplete`)."
+            }),
+        );
+        properties.insert(
+            "unwired_candidates_detailed".into(),
+            json!({
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                        "reason": {"type": "string", "enum": ["direct_zero_inbound", "peeled_dead_chain", "isolated_import_cycle"]}
+                    },
+                    "required": ["path", "confidence", "reason"]
+                },
+                "description": "Per-file unwired candidates with calibrated confidence and provenance reason (`direct_zero_inbound`, `peeled_dead_chain`, or `isolated_import_cycle`), filtered identically to `unwired_candidates`."
             }),
         );
         properties.insert(

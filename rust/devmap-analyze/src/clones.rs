@@ -36,7 +36,7 @@ pub const DEFAULT_NEAR_MIN_SIMILARITY: f32 = 0.80;
 
 const LSH_BANDS: usize = 8;
 const LSH_ROWS: usize = SHINGLE_SKETCH_LEN / LSH_BANDS;
-const MAX_LSH_BUCKET: usize = 256;
+pub const MAX_LSH_BUCKET: usize = 256;
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
@@ -122,9 +122,14 @@ pub struct CloneGroup {
     /// Members beyond [`MAX_GROUP_MEMBERS`], or 0 when the list is complete.
     #[serde(default)]
     pub members_omitted: usize,
-    /// Estimated AST shingle Jaccard similarity for [`CloneKind::Near`] groups.
+    /// Verified AST shingle Jaccard similarity (`Some(1.0)` for [`CloneKind::Exact`],
+    /// true minimum pairwise Jaccard similarity for [`CloneKind::Near`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub similarity: Option<f32>,
+    /// Calibrated confidence score in `[0.0, 1.0]` derived from clone kind,
+    /// verified similarity, and `min_nodes`.
+    #[serde(default)]
+    pub confidence: f32,
     /// Whether this group describes duplicated sub-function AST blocks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_block: bool,
@@ -132,6 +137,31 @@ pub struct CloneGroup {
     /// created (`new`) or member-expanded (`expanded`) clone groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_status: Option<crate::model::DeltaStatus>,
+}
+
+/// Calibrate clone-group confidence in `[0.0, 1.0]` from clone kind, verified
+/// similarity, and smallest member size (`min_nodes`).
+pub fn clone_group_confidence(kind: CloneKind, similarity: Option<f32>, min_nodes: u32) -> f32 {
+    let size_factor: f32 = if min_nodes >= 120 {
+        1.00
+    } else if min_nodes >= 60 {
+        0.95
+    } else if min_nodes >= 32 {
+        0.90
+    } else if min_nodes >= 16 {
+        0.80
+    } else {
+        0.65
+    };
+    let raw = match kind {
+        CloneKind::Exact => 1.00 * size_factor,
+        CloneKind::Structural => 0.85 * size_factor,
+        CloneKind::Near => {
+            let sim = similarity.unwrap_or(0.0).clamp(0.0, 1.0);
+            0.80 * sim * size_factor
+        }
+    };
+    ((raw.clamp(0.0, 1.0)) * 10_000.0).round() / 10_000.0
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -144,6 +174,16 @@ pub struct CloneSummary {
     /// Symbols with no signature: below the size floor, a kind with no
     /// comparable body, or a file no grammar parsed.
     pub unsigned_symbols: usize,
+    /// Number of LSH band buckets skipped because they exceeded [`MAX_LSH_BUCKET`].
+    #[serde(default)]
+    pub lsh_buckets_skipped: usize,
+    /// Number of distinct candidates belonging to at least one skipped LSH bucket.
+    #[serde(default)]
+    pub lsh_candidates_affected: usize,
+    /// True when at least one LSH bucket exceeded [`MAX_LSH_BUCKET`], indicating
+    /// near-clone detection may have missed pairs inside oversized buckets.
+    #[serde(default)]
+    pub lsh_incomplete: bool,
 }
 
 /// What a generation records about duplication: the denominator only.
@@ -279,33 +319,26 @@ pub fn sketch_jaccard(a: &[u32; SHINGLE_SKETCH_LEN], b: &[u32; SHINGLE_SKETCH_LE
     matches as f32 / SHINGLE_SKETCH_LEN as f32
 }
 
-struct DisjointSet {
-    parent: Vec<usize>,
-}
-
-impl DisjointSet {
-    fn new(len: usize) -> Self {
-        Self {
-            parent: (0..len).collect(),
-        }
-    }
-
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            self.parent[x] = self.parent[self.parent[x]];
-            x = self.parent[x];
-        }
-        x
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let ra = self.find(a);
-        let rb = self.find(b);
-        if ra != rb {
-            let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
-            self.parent[hi] = lo;
-        }
-    }
+fn candidate_stable_key(
+    c: &CloneCandidate,
+) -> (
+    std::cmp::Reverse<u32>,
+    u64,
+    u64,
+    Option<&str>,
+    &str,
+    usize,
+    &str,
+) {
+    (
+        std::cmp::Reverse(c.nodes),
+        c.exact,
+        c.structural,
+        c.repo.as_deref(),
+        c.file_path.as_str(),
+        c.span_start,
+        c.symbol_name.as_str(),
+    )
 }
 
 struct RawGroup {
@@ -426,7 +459,7 @@ pub fn group_clones_with_options(
             signature,
             min_nodes,
             member_indices: members,
-            similarity: None,
+            similarity: Some(1.0),
             is_block,
         });
     }
@@ -460,6 +493,10 @@ pub fn group_clones_with_options(
         });
     }
 
+    let mut lsh_buckets_skipped = 0usize;
+    let mut lsh_candidates_affected = 0usize;
+    let mut lsh_incomplete = false;
+
     if options.include_near {
         let min_sim = options.min_similarity.clamp(0.0, 1.0);
         let mut buckets: HashMap<(bool, usize, u64), Vec<usize>> = HashMap::new();
@@ -485,12 +522,17 @@ pub fn group_clones_with_options(
             }
         }
 
-        let mut dsu = DisjointSet::new(candidates.len());
         let mut checked_pairs: HashSet<(usize, usize)> = HashSet::new();
-        let mut matched_edges: Vec<(usize, usize, f32)> = Vec::new();
+        let mut adj: HashMap<usize, Vec<(usize, f32)>> = HashMap::new();
+        let mut lsh_affected_set: HashSet<usize> = HashSet::new();
 
         for indices in buckets.values() {
-            if indices.len() < 2 || indices.len() > MAX_LSH_BUCKET {
+            if indices.len() < 2 {
+                continue;
+            }
+            if indices.len() > MAX_LSH_BUCKET {
+                lsh_buckets_skipped += 1;
+                lsh_affected_set.extend(indices.iter().copied());
                 continue;
             }
             for a_pos in 0..indices.len() {
@@ -511,36 +553,97 @@ pub fn group_clones_with_options(
                     };
                     let sim = sketch_jaccard(sa, sb);
                     if sim >= min_sim {
-                        dsu.union(pair.0, pair.1);
-                        matched_edges.push((pair.0, pair.1, sim));
+                        adj.entry(pair.0).or_default().push((pair.1, sim));
+                        adj.entry(pair.1).or_default().push((pair.0, sim));
                     }
                 }
             }
         }
 
-        let mut components: HashMap<usize, Vec<usize>> = HashMap::new();
-        let mut touched_nodes: HashSet<usize> = HashSet::new();
-        for &(i, j, _) in &matched_edges {
-            touched_nodes.insert(i);
-            touched_nodes.insert(j);
-        }
-        for idx in touched_nodes {
-            let root = dsu.find(idx);
-            components.entry(root).or_default().push(idx);
-        }
+        lsh_candidates_affected = lsh_affected_set.len();
+        lsh_incomplete = lsh_buckets_skipped > 0;
 
-        let mut root_min_sim: HashMap<usize, f32> = HashMap::new();
-        for (i, _j, sim) in matched_edges {
-            let root = dsu.find(i);
-            root_min_sim
-                .entry(root)
-                .and_modify(|cur| *cur = cur.min(sim))
-                .or_insert(sim);
-        }
+        // Bounded-linkage (complete-linkage clique) grouping:
+        // Sort candidate seeds deterministically by (degree desc, stable key) so
+        // grouping is independent of HashMap iteration or file-walk order.
+        // Every member admitted into a group is verified pairwise against all
+        // existing members so `similarity` equals the true minimum pairwise
+        // Jaccard similarity across the entire group (0% overstatement).
+        let mut touched_nodes: Vec<usize> = adj.keys().copied().collect();
+        touched_nodes.sort_by(|&a, &b| {
+            adj[&b].len().cmp(&adj[&a].len()).then_with(|| {
+                candidate_stable_key(&candidates[a]).cmp(&candidate_stable_key(&candidates[b]))
+            })
+        });
 
-        for (root, mut members) in components {
+        let mut assigned = vec![false; candidates.len()];
+        for seed in touched_nodes {
+            if assigned[seed] {
+                continue;
+            }
+            let Some(neighbors) = adj.get(&seed) else {
+                continue;
+            };
+            let mut ranked_neighbors: Vec<(usize, f32)> = neighbors
+                .iter()
+                .copied()
+                .filter(|&(nb, _)| !assigned[nb])
+                .collect();
+            if ranked_neighbors.is_empty() {
+                continue;
+            }
+            ranked_neighbors.sort_by(|&(na, sa), &(nb, sb)| {
+                sb.to_bits().cmp(&sa.to_bits()).then_with(|| {
+                    candidate_stable_key(&candidates[na])
+                        .cmp(&candidate_stable_key(&candidates[nb]))
+                })
+            });
+
+            let mut members = vec![seed];
+            let mut group_min_sim: f32 = 1.0;
+
+            for (cand_idx, sim_to_seed) in ranked_neighbors {
+                if assigned[cand_idx] {
+                    continue;
+                }
+                let cand = &candidates[cand_idx];
+                let Some(cand_sketch) = cand.sketch.as_ref() else {
+                    continue;
+                };
+                let mut pair_min = sim_to_seed;
+                let mut fits_all = true;
+                for &existing_idx in &members[1..] {
+                    let existing = &candidates[existing_idx];
+                    if spans_overlap(cand, existing) {
+                        fits_all = false;
+                        break;
+                    }
+                    let Some(existing_sketch) = existing.sketch.as_ref() else {
+                        fits_all = false;
+                        break;
+                    };
+                    let pair_sim = sketch_jaccard(cand_sketch, existing_sketch);
+                    if pair_sim < min_sim {
+                        fits_all = false;
+                        break;
+                    }
+                    if pair_sim < pair_min {
+                        pair_min = pair_sim;
+                    }
+                }
+                if fits_all {
+                    members.push(cand_idx);
+                    if pair_min < group_min_sim {
+                        group_min_sim = pair_min;
+                    }
+                }
+            }
+
             if members.len() < 2 {
                 continue;
+            }
+            for &m in &members {
+                assigned[m] = true;
             }
             members.sort_unstable();
             members.dedup();
@@ -562,16 +665,15 @@ pub fn group_clones_with_options(
                 .min()
                 .unwrap_or(0);
             let signature = deterministic_near_signature(&members, candidates);
-            let sim = root_min_sim
-                .get(&root)
-                .copied()
-                .map(|s| (s * 10_000.0).round() / 10_000.0);
+            // `sketch_jaccard` is `k / 64.0`, which is exact in IEEE-754 `f32`,
+            // so emitting `group_min_sim` directly never rounds up above the
+            // true minimum pairwise Jaccard similarity.
             raw_groups.push(RawGroup {
                 kind: CloneKind::Near,
                 signature,
                 min_nodes,
                 member_indices: members,
-                similarity: sim,
+                similarity: Some(group_min_sim),
                 is_block,
             });
         }
@@ -658,6 +760,9 @@ pub fn group_clones_with_options(
         groups,
         signed_symbols,
         unsigned_symbols,
+        lsh_buckets_skipped,
+        lsh_candidates_affected,
+        lsh_incomplete,
     }
 }
 
@@ -753,6 +858,7 @@ fn build_group(
     let members_omitted = members.len().saturating_sub(MAX_GROUP_MEMBERS);
     members.truncate(MAX_GROUP_MEMBERS);
 
+    let confidence = clone_group_confidence(kind, similarity, min_nodes);
     CloneGroup {
         kind,
         signature,
@@ -761,6 +867,7 @@ fn build_group(
         members,
         members_omitted,
         similarity,
+        confidence,
         is_block,
         delta_status: None,
     }
@@ -1391,5 +1498,197 @@ def process_invoices(orders, tax_rate, discount):
         assert!(sigs.contains(&100));
         assert!(sigs.contains(&300));
         assert!(!sigs.contains(&200));
+    }
+
+    #[test]
+    fn near_clone_bounded_linkage_does_not_chain_dissimilar_endpoints_or_overstate_similarity() {
+        // Construct a 3-node chain A ~ B ~ C over SHINGLE_SKETCH_LEN-element sketches:
+        // - A and B differ on the last 1/8 of indices (7/8 = 0.875 >= 0.80)
+        // - B and C differ on the first 1/8 of indices (7/8 = 0.875 >= 0.80)
+        // - A and C differ on both ends (6/8 = 0.750 < 0.80)
+        let edge_diff = SHINGLE_SKETCH_LEN / 8;
+        let mut sketch_a = [0u32; SHINGLE_SKETCH_LEN];
+        let mut sketch_b = [0u32; SHINGLE_SKETCH_LEN];
+        let mut sketch_c = [0u32; SHINGLE_SKETCH_LEN];
+        for i in 0..SHINGLE_SKETCH_LEN {
+            let shared = (i as u32) + 100;
+            sketch_b[i] = shared;
+            sketch_a[i] = if i < SHINGLE_SKETCH_LEN - edge_diff {
+                shared
+            } else {
+                10_000 + i as u32
+            };
+            sketch_c[i] = if i >= edge_diff {
+                shared
+            } else {
+                20_000 + i as u32
+            };
+        }
+        assert_eq!(sketch_jaccard(&sketch_a, &sketch_b), 0.875);
+        assert_eq!(sketch_jaccard(&sketch_b, &sketch_c), 0.875);
+        assert_eq!(sketch_jaccard(&sketch_a, &sketch_c), 0.75);
+
+        let mk = |name: &str, sig: u64, sketch: [u32; SHINGLE_SKETCH_LEN]| CloneCandidate {
+            repo: None,
+            file_path: format!("src/{name}.rs"),
+            symbol_name: name.to_string(),
+            qualified_name: format!("src/{name}.rs::{name}"),
+            kind: devmap_extract::SymbolKind::Function,
+            span_start: 0,
+            span_end: 100,
+            exact: sig,
+            structural: sig + 1000,
+            nodes: 80,
+            sketch: Some(sketch),
+            is_block: false,
+            block_kind: None,
+        };
+
+        let candidates = vec![
+            mk("alpha", 1, sketch_a),
+            mk("beta", 2, sketch_b),
+            mk("gamma", 3, sketch_c),
+        ];
+        let summary = group_clones_with_options(
+            &candidates,
+            0,
+            CloneGroupOptions {
+                min_similarity: 0.80,
+                include_near: true,
+                cross_file_only: false,
+                under: &[],
+            },
+        );
+        let near_groups: Vec<&CloneGroup> = summary
+            .groups
+            .iter()
+            .filter(|g| g.kind == CloneKind::Near)
+            .collect();
+        assert_eq!(near_groups.len(), 1, "expected one verified near pair");
+        let group = near_groups[0];
+        assert_eq!(
+            group.members.len(),
+            2,
+            "chain A ~ B ~ C with sim(A, C) < 0.80 must not merge all 3 members: {:?}",
+            group.members
+        );
+        let names: HashSet<&str> = group
+            .members
+            .iter()
+            .map(|m| m.symbol_name.as_str())
+            .collect();
+        assert!(
+            !(names.contains("alpha") && names.contains("gamma")),
+            "dissimilar endpoints alpha and gamma must never share a Near group: {names:?}"
+        );
+        assert_eq!(group.similarity, Some(0.875));
+        assert!(group.confidence > 0.0 && group.confidence <= 1.0);
+    }
+
+    #[test]
+    fn lsh_bucket_overflow_sets_lsh_incomplete_and_exact_skipped_counts() {
+        let total = MAX_LSH_BUCKET + 1;
+        let shared_sketch = [42u32; SHINGLE_SKETCH_LEN];
+        let candidates: Vec<CloneCandidate> = (0..total)
+            .map(|i| CloneCandidate {
+                repo: None,
+                file_path: format!("src/f{i}.rs"),
+                symbol_name: format!("fn_{i}"),
+                qualified_name: format!("src/f{i}.rs::fn_{i}"),
+                kind: devmap_extract::SymbolKind::Function,
+                span_start: 0,
+                span_end: 100,
+                exact: (i as u64) + 1,
+                structural: (i as u64) + 100_000,
+                nodes: 64,
+                sketch: Some(shared_sketch),
+                is_block: false,
+                block_kind: None,
+            })
+            .collect();
+        let summary = group_clones_with_options(
+            &candidates,
+            0,
+            CloneGroupOptions {
+                min_similarity: 0.80,
+                include_near: true,
+                cross_file_only: false,
+                under: &[],
+            },
+        );
+        assert!(
+            summary.lsh_incomplete,
+            "overflowing MAX_LSH_BUCKET must set lsh_incomplete = true"
+        );
+        assert_eq!(
+            summary.lsh_buckets_skipped, LSH_BANDS,
+            "all 8 identical bands should overflow when 257 candidates share the same sketch"
+        );
+        assert_eq!(
+            summary.lsh_candidates_affected, total,
+            "exact count of distinct candidates in skipped buckets must be reported"
+        );
+    }
+
+    #[test]
+    fn clone_groups_emit_calibrated_confidence_and_exact_similarity() {
+        let s1 = [1u32; SHINGLE_SKETCH_LEN];
+        let mut s2 = [1u32; SHINGLE_SKETCH_LEN];
+        for (i, slot) in s2.iter_mut().take(SHINGLE_SKETCH_LEN / 8).enumerate() {
+            *slot = 999 + i as u32;
+        }
+        let mk = |name: &str,
+                  exact: u64,
+                  structural: u64,
+                  nodes: u32,
+                  sketch: Option<[u32; SHINGLE_SKETCH_LEN]>| {
+            CloneCandidate {
+                repo: None,
+                file_path: format!("src/{name}.rs"),
+                symbol_name: name.to_string(),
+                qualified_name: format!("src/{name}.rs::{name}"),
+                kind: devmap_extract::SymbolKind::Function,
+                span_start: 0,
+                span_end: 100,
+                exact,
+                structural,
+                nodes,
+                sketch,
+                is_block: false,
+                block_kind: None,
+            }
+        };
+        let candidates = vec![
+            mk("exact_a", 10, 100, 120, None),
+            mk("exact_b", 10, 100, 120, None),
+            mk("struct_a", 20, 200, 120, None),
+            mk("struct_b", 21, 200, 120, None),
+            mk("near_a", 30, 300, 120, Some(s1)),
+            mk("near_b", 31, 301, 120, Some(s2)),
+        ];
+        let summary = group_clones(&candidates, 0);
+        let exact = summary
+            .groups
+            .iter()
+            .find(|g| g.kind == CloneKind::Exact)
+            .unwrap();
+        let structural = summary
+            .groups
+            .iter()
+            .find(|g| g.kind == CloneKind::Structural)
+            .unwrap();
+        let near = summary
+            .groups
+            .iter()
+            .find(|g| g.kind == CloneKind::Near)
+            .unwrap();
+
+        assert_eq!(exact.similarity, Some(1.0));
+        assert_eq!(exact.confidence, 1.0);
+        assert_eq!(structural.confidence, 0.85);
+        assert_eq!(near.similarity, Some(0.875));
+        assert_eq!(near.confidence, 0.7);
+        assert!(exact.confidence > structural.confidence);
+        assert!(structural.confidence > near.confidence);
     }
 }
