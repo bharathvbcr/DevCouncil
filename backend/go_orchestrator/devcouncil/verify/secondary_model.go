@@ -314,22 +314,21 @@ func CreateSignedReviewRecord(
 		verdict = dc.VerdictPassed
 	}
 
-	record := dc.ReviewRecord{
-		Schema:                dc.ReviewRecordSchema,
-		TaskID:                taskID,
-		AcceptanceCriterionID: criterionID,
-		SubjectHash:           subjectHash,
-		CriterionSHA256:       criterionDigest,
-		Harness:               "devcouncil_secondary_judge",
-		Rubric: dc.ReviewRubric{
+	record := dc.NewReviewRecord(
+		taskID,
+		criterionID,
+		subjectHash,
+		criterionDigest,
+		"devcouncil_secondary_judge",
+		dc.ReviewRubric{
 			Path:   rubricPath,
 			SHA256: rubricHex,
 		},
-		Isolation: isolation,
-		Reviewers: append([]dc.ReviewerRun(nil), reviewers...),
-		Findings:  findings,
-		Verdict:   verdict,
-	}
+		isolation,
+		append([]dc.ReviewerRun(nil), reviewers...),
+		findings,
+		verdict,
+	)
 
 	if err := record.Sign(keyID, privKey); err != nil {
 		return nil, fmt.Errorf("signing review record: %w", err)

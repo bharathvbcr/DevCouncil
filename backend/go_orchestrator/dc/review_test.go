@@ -223,3 +223,142 @@ func TestFailedVerdictDecodesWithZeroFindingsOrOpenBlocker(t *testing.T) {
 		t.Fatalf("verdict = %q, want %q", r.Verdict, VerdictFailed)
 	}
 }
+
+func TestNewReviewRecordSignAndValidateInvariants(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rubric := ReviewRubric{
+		Path:   "docs/standards/feature-spec.md",
+		SHA256: strings.Repeat("a", 64),
+	}
+	isolation := ReviewIsolation{
+		Probe:  IsolationPassed,
+		Detail: "child saw no CLAUDE.md",
+	}
+	reviewers := []ReviewerRun{
+		{ID: "critic-a", Persona: "design_critic", Model: "m", Status: ReviewerCompleted},
+		{ID: "critic-b", Persona: "design_critic", Model: "m", Status: ReviewerCompleted},
+	}
+
+	t.Run("passed verdict signs and validates", func(t *testing.T) {
+		findings := []ReviewFinding{
+			{ID: "F1", Severity: SeverityMajor, Summary: "unstated retry bound", Resolution: ResolutionFixed},
+		}
+		rec := NewReviewRecord(
+			"TASK-1",
+			"AC-1",
+			"git-tree:4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+			strings.Repeat("d", 64),
+			"manvi-serve",
+			rubric,
+			isolation,
+			reviewers,
+			findings,
+			VerdictPassed,
+		)
+		if rec.Schema != ReviewRecordSchema {
+			t.Fatalf("schema = %d, want %d", rec.Schema, ReviewRecordSchema)
+		}
+		if rec.Verdict != VerdictPassed {
+			t.Fatalf("verdict = %q, want %q", rec.Verdict, VerdictPassed)
+		}
+		if err := rec.Sign("manvi-prod", priv); err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		if err := rec.Validate(); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+	})
+
+	t.Run("failed verdict with open blocker signs and validates", func(t *testing.T) {
+		findings := []ReviewFinding{
+			{ID: "B1", Severity: SeverityBlocker, Summary: "missing bounds check", Resolution: ResolutionOpen},
+		}
+		rec := NewReviewRecord(
+			"TASK-1",
+			"AC-1",
+			"git-tree:4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+			strings.Repeat("d", 64),
+			"manvi-serve",
+			rubric,
+			isolation,
+			reviewers,
+			findings,
+			VerdictFailed,
+		)
+		if err := rec.Sign("manvi-prod", priv); err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		if err := rec.Validate(); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+	})
+
+	t.Run("failed verdict with zero findings signs and validates", func(t *testing.T) {
+		rec := NewReviewRecord(
+			"TASK-1",
+			"AC-1",
+			"git-tree:4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+			strings.Repeat("d", 64),
+			"manvi-serve",
+			rubric,
+			isolation,
+			reviewers,
+			nil,
+			VerdictFailed,
+		)
+		if err := rec.Sign("manvi-prod", priv); err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		if err := rec.Validate(); err != nil {
+			t.Fatalf("Validate: %v", err)
+		}
+	})
+
+	t.Run("passed verdict with open blocker is rejected by Validate", func(t *testing.T) {
+		findings := []ReviewFinding{
+			{ID: "B1", Severity: SeverityBlocker, Summary: "missing bounds check", Resolution: ResolutionOpen},
+		}
+		rec := NewReviewRecord(
+			"TASK-1",
+			"AC-1",
+			"git-tree:4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+			strings.Repeat("d", 64),
+			"manvi-serve",
+			rubric,
+			isolation,
+			reviewers,
+			findings,
+			VerdictPassed,
+		)
+		if err := rec.Sign("manvi-prod", priv); err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		if err := rec.Validate(); err == nil || !strings.Contains(err.Error(), "verdict is passed") {
+			t.Fatalf("Validate err = %v, want open blocker rejection", err)
+		}
+	})
+
+	t.Run("empty verdict is rejected by Validate", func(t *testing.T) {
+		rec := NewReviewRecord(
+			"TASK-1",
+			"AC-1",
+			"git-tree:4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+			strings.Repeat("d", 64),
+			"manvi-serve",
+			rubric,
+			isolation,
+			reviewers,
+			nil,
+			"",
+		)
+		if err := rec.Sign("manvi-prod", priv); err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		if err := rec.Validate(); err == nil || !strings.Contains(err.Error(), "verdict") {
+			t.Fatalf("Validate err = %v, want empty verdict rejection", err)
+		}
+	})
+}
