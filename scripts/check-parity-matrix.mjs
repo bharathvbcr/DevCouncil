@@ -327,8 +327,12 @@ export function validateParityMatrix(data, options = {}) {
  * @param {string} text
  * @returns {string}
  */
-function escapeCell(text) {
-  return String(text).replace(/\r?\n/g, " ").replace(/\|/g, "\\|").trim();
+export function escapeCell(text) {
+  return String(text)
+    .replace(/\r?\n/g, " ")
+    .replace(/\\/g, "\\\\")
+    .replace(/\|/g, "\\|")
+    .trim();
 }
 
 /**

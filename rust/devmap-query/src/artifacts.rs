@@ -1014,7 +1014,13 @@ pub(crate) fn refuse_foreign_artifact(
     engine_pointer: &str,
     artifact_label: &str,
 ) -> anyhow::Result<()> {
-    if path.exists() && !force && is_foreign_artifact(path, engine_pointer)? {
+    // Only a regular file can hold a foreign artifact. Anything else at the
+    // path (a directory, a socket) is left to the managed write, which refuses
+    // it as "not a regular file"; reading it here instead surfaced a raw
+    // `Is a directory` from the identity probe. `metadata` follows a symlink,
+    // as the `exists` check this replaces did.
+    let regular_file = fs::metadata(path).is_ok_and(|meta| meta.is_file());
+    if regular_file && !force && is_foreign_artifact(path, engine_pointer)? {
         anyhow::bail!(
             "refuse to overwrite a non-devmap-rust {artifact_label} at {} (pass --force to replace)",
             path.display()

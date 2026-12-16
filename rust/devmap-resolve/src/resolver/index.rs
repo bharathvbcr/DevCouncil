@@ -69,6 +69,10 @@ impl Resolver {
         self.module_value_types.clear();
         self.module_value_members.clear();
         self.js_objects.clear();
+        self.svelte_store_bindings.clear();
+        self.svelte_store_types.clear();
+        self.svelte_store_types_by_name.clear();
+        self.svelte_store_factories.clear();
         self.return_types.clear();
         self.module_value_factories.clear();
         self.declared_types.clear();
@@ -2301,6 +2305,7 @@ impl Resolver {
             self.index_module_value_types(ext, family);
             self.index_inert_values(ext, family);
             self.index_js_objects(ext);
+            self.index_svelte_store_payloads(ext);
             self.index_swift_environment_properties(ext);
             // A `let x = self.field` (including through `if` / `&`) takes the
             // field's type, so `x.run()` can dispatch. Field `Type` references

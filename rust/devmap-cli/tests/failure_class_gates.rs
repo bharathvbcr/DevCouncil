@@ -163,7 +163,10 @@ mod class_c_provenance_is_machine_readable {
             parsed.parse_outcome
         );
 
-        let recovered = extract_file("api/user.proto", "message User {\n  string id = 1;\n}\n");
+        // `.vb`, not `.proto`: #192 linked tree-sitter-proto, so a `.proto`
+        // file is parsed now. Visual Basic is still a grammarless extension
+        // whose declarations come from the line-pattern scanner.
+        let recovered = extract_file("api/user.vb", "Class User\nEnd Class\n");
         assert!(
             matches!(recovered.engine, ExtractionEngine::RegexFallback { .. }),
             "a pattern-matched file must report RegexFallback, got {:?}",
@@ -184,7 +187,15 @@ mod class_c_provenance_is_machine_readable {
     /// same error as inventing the symbol.
     #[test]
     fn a_pattern_matched_symbol_claims_nothing_it_cannot_evaluate() {
-        let recovered = extract_file("api/user.proto", "message User {\n  string id = 1;\n}\n");
+        let recovered = extract_file("api/user.vb", "Class User\nEnd Class\n");
+        assert!(
+            recovered
+                .symbols
+                .iter()
+                .any(|symbol| symbol.kind != SymbolKind::File),
+            "the fixture must recover a declaration, or the check below has nothing to check: {:?}",
+            recovered.symbols
+        );
         for symbol in recovered
             .symbols
             .iter()

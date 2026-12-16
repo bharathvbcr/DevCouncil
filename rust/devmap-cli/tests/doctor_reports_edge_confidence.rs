@@ -467,7 +467,14 @@ fn doctor_stacked_worktree_detects_dropped_declared_index() {
     assert!(payload["edge_confidence_mismatches"].is_null(), "{payload}");
     assert!(payload["edge_confidence_warning"].is_string(), "{payload}");
     assert!(payload["search_index_damaged"].is_null(), "{payload}");
-    assert!(payload["search_index_warning"].is_string(), "{payload}");
+    // A missing declared B-tree index is reported under `store_index_warning`
+    // alone, never as search-index damage (the contract
+    // `status_doctor_and_auto_rebuild_handle_dropped_declared_index` pins for
+    // an unstacked store); a leased base reads the same.
+    assert!(
+        payload["search_index_warning"].is_null(),
+        "a missing declared index must not populate search_index_warning: {payload}"
+    );
     assert_no_wal_or_shm(&base_sqlite);
 
     let _ = std::fs::remove_dir_all(&base);

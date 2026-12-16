@@ -53,9 +53,12 @@ class TopologyDDeadcode:
             self.mutual_recursion_symbols.add(sym_a)
             self.mutual_recursion_symbols.add(sym_b)
 
-        # Pattern 3: 10 unreferenced unexported structs + 10 unreferenced methods (20 symbols)
+        # Pattern 3: 10 unreferenced unexported structs, their 10 unread fields,
+        # and 10 unreferenced methods (30 symbols). A field is a symbol of its
+        # own since #332, and nothing reads `v` of a struct nothing names.
         for i in range(10):
             self.ground_truth_dead.add(f"deadStruct{i}")
+            self.ground_truth_dead.add(f"deadStruct{i}.v")
         for i in range(10):
             self.ground_truth_dead.add(f"liveInternalHolder.deadMethod{i}")
 
@@ -132,7 +135,7 @@ class TopologyDDeadcode:
         (repo_dir / "dead.go").write_text("\n".join(dead_lines), encoding="utf-8")
 
     def verify(self) -> Dict[str, Any]:
-        assert len(self.ground_truth_dead) == 100
+        assert len(self.ground_truth_dead) == 110
 
         with tempfile.TemporaryDirectory(prefix="devmap_topo_d_") as tmp:
             repo_dir = Path(tmp) / "repo"

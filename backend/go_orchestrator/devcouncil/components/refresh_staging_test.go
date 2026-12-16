@@ -273,6 +273,14 @@ func TestRefreshDiscoveryIsStrictlyScopedToRecordedAssets(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(knownDir, "known_marketplaces.json"), knownJSON, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Since #439 devmap probes an in-place marketplace only for a profile
+	// that enables the plugin or records an install; this one enables it.
+	settingsJSON, _ := json.Marshal(map[string]any{
+		"enabledPlugins": map[string]any{"devmap@devmap-local": true},
+	})
+	if err := os.WriteFile(filepath.Join(home, ".claude-work", "settings.json"), settingsJSON, 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	// Stale cached LoadOrigin::InstallRecord install in a sibling ~/.claude-cached profile.
 	cachedPlugins := filepath.Join(home, ".claude-cached", "plugins")

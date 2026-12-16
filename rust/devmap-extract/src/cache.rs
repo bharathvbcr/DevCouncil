@@ -1148,16 +1148,26 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// references would bypass `GoModel` and fall back to bare-name receiver
 /// matching.
 ///
-/// v134 extends JavaScript and TypeScript extraction to emit `assigned_to`
+/// v134 adds `Extraction::svelte_store_payloads` (`SvelteStorePayload` rows):
+/// the unwrapped nominal payload type of a Svelte store binding
+/// (`Readable<T>` / `Writable<T>` annotations, `writable<T>` / `readable<T>` /
+/// typed `derived` initializers), of an interface or alias extending
+/// `Readable<T>` / `Writable<T>`, and of a custom store factory returning
+/// `subscribe`, merged from `<script>` blocks into the parent `.svelte` row.
+/// A v133 JS/TS or Svelte row lacks those payloads (the field defaults to
+/// empty), so `$store.member` reads would stay unresolved. (Pull request #586
+/// did not bump; the wave 11 merge takes 134.)
+///
+/// v135 extends JavaScript and TypeScript extraction to emit `assigned_to`
 /// bindings for `array_type` (`T[]`, `readonly T[]` as `Array`), container
 /// generics (`Array<T>`, `ReadonlyArray<T>`, `Map<K, V>`, `ReadonlyMap<K, V>`,
 /// `Set<T>`, `ReadonlySet<T>`, `Record<K, V>`, `WeakMap<K, V>`, `WeakSet<T>`),
 /// `predefined_type` primitives (`string`, `number`, `boolean`, `bigint`,
 /// `symbol`), class field type annotations and initializers (`this.<field>`),
 /// and JS/TS literal initializers (`[]` as `Array`, string literals as
-/// `string`, regex literals as `RegExp`). A v133 JS/TS payload omits those
+/// `string`, regex literals as `RegExp`). A v134 JS/TS payload omits those
 /// bindings, leaving builtin value receivers in `uninferred_receiver`.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "134";
+pub const EXTRACTION_SCHEMA_VERSION: &str = "135";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
