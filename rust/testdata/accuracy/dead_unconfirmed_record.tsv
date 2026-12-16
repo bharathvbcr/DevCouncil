@@ -14,6 +14,8 @@
 # re-enqueuing iterative dead-code peeling.
 # 2026-12-16: kotlin fell from 21 rows (2 false positives) to 20 (1) once bare Kotlin Name
 # references resolved top-level declarations in the same package (`Registry.kt::Registry`).
+# 2026-12-16: kotlin fell from 21 rows (2 false positives) to 20 (1) after guarding
+# name_is_shadowed_by_local on receiver_expr.is_none(), recovering HomeScreen -> MainViewModel.state.
 # language	rows	false_positive
 c	3	0
 cpp	2	0

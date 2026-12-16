@@ -141,6 +141,8 @@ mod markup_and_style;
 #[cfg(feature = "parse")]
 mod markup_under_stress;
 #[cfg(feature = "parse")]
+mod member_access_not_shadowed_by_local;
+#[cfg(feature = "parse")]
 mod metal_coverage;
 #[cfg(feature = "parse")]
 mod module_bindings_and_import_names;
