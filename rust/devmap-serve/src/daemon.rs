@@ -20,7 +20,7 @@ use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETE
 use crate::binary_identity::{executable_identity, should_retire_for_new_binary};
 #[cfg(unix)]
 use crate::repo_scope::StoreFileIdentity;
-use crate::watcher::{start_file_watcher_observed, WatchBacklog};
+use crate::watcher::{start_file_watcher_observed_excluding, WatchBacklog};
 
 const STABLE_READ_ATTEMPTS: usize = 3;
 
@@ -2456,8 +2456,18 @@ impl Daemon {
         // This daemon's own socket and endpoint lock, which it creates and
         // unlinks itself. See `endpoint_artifacts`.
         let own_artifacts = endpoint_artifacts(&self.ipc_path);
+        // Sidecars written beside the store (such as `<db>.artifacts.json` and
+        // its atomic `.tmp` staging files) when the store lives inside the
+        // watched root. Dropping them before the debounce buffer prevents the
+        // post-drain artifact refresh from re-triggering drains and starving
+        // settled work such as debounced cache pushes.
+        let store_path_for_watch = self
+            .store_path
+            .clone()
+            .or_else(|| self.store.db_path().map(std::path::Path::to_path_buf));
+        let excluded_prefixes = store_artifact_prefixes(store_path_for_watch.as_deref());
         let watch_backlog = self.watch_backlog.clone();
-        let _watcher = start_file_watcher_observed(
+        let _watcher = start_file_watcher_observed_excluding(
             root,
             move |paths| {
                 let paths: Vec<String> = paths
@@ -2489,6 +2499,7 @@ impl Daemon {
                 }
             },
             watch_backlog,
+            excluded_prefixes,
         )?;
         // From here an edit the watcher sees queues a path and ends the
         // store's remembered freshness verdict, so verdicts remembered now are
@@ -3376,6 +3387,30 @@ fn endpoint_artifacts(ipc_path: &std::path::Path) -> Vec<std::path::PathBuf> {
         out.push(path);
     }
     out
+}
+
+/// Canonical path prefixes for store-owned sidecar files (`<db>.artifacts.json`
+/// and `<db>.csr`, including their atomic temp-file siblings) so a watcher
+/// rooted above the store does not treat the daemon's own sidecar writes as
+/// source edits.
+fn store_artifact_prefixes(store_path: Option<&std::path::Path>) -> Vec<String> {
+    let Some(db) = store_path else {
+        return Vec::new();
+    };
+    let Some(parent) = db.parent() else {
+        return Vec::new();
+    };
+    let Some(name) = db.file_name() else {
+        return Vec::new();
+    };
+    let parent = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    let canonical_db = parent.join(name);
+    let Some(db_str) = canonical_db.to_str() else {
+        return Vec::new();
+    };
+    vec![format!("{db_str}.artifacts.json"), format!("{db_str}.csr")]
 }
 
 /// Whether a daemon that dropped edits should try the sweep that repairs it.
