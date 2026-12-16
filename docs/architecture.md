@@ -111,7 +111,7 @@ flowchart TD
     end
 
     subgraph DevMapMCP["devmap mcp (Code Intelligence)"]
-        DM_Tools["34 Read-Only MCP Tools:<br/>- Inspection & Query: status, search, ask, ask_evidence<br/>- Navigation: explore, dependencies, impact, trace, neighbors<br/>- Analysis: dead_symbols, skeleton, clones, bloat, intel, diagnostics, preview, literals, doc_drift, arch_check, affected_tests<br/>- Structural & Routes: routes, api_impact, cypher, architecture<br/>- Git-Graph: blast (forward), suspects (backward), semantic_conflicts<br/>- Workspace & Federation: workspace_search, workspace_links, federate_impact, workspace_clones, workspace_dead<br/>- Data access: access, writers"]
+        DM_Tools["35 Read-Only MCP Tools:<br/>- Inspection & Query: status, search, ask, ask_evidence<br/>- Navigation: explore, dependencies, impact, trace, neighbors<br/>- Analysis: dead_symbols, skeleton, clones, bloat, intel, diagnostics, preview, literals, doc_drift, arch_check, affected_tests<br/>- Structural & Routes: routes, api_impact, cypher, architecture<br/>- Git-Graph: blast (forward), suspects (backward), semantic_conflicts, merge_queue_plan<br/>- Workspace & Federation: workspace_search, workspace_links, federate_impact, workspace_clones, workspace_dead<br/>- Data access: access, writers"]
         DM_Envelope["Multi-repo envelope check:<br/>Client sends repo_path<br/>Validates repository.root"]
     end
 
@@ -163,7 +163,7 @@ flowchart TD
    worktree delta overlays (`StackedStore`, `stack_lease.json` + `delta.sqlite`
    over immutable `0444` bases) with roaring bitmaps and tombstones (`overlay.rs`),
    bounded unresolved-namesake site lists (`sites_omitted`), and file-hit prefix reads.
-5. `devmap-serve` watches and updates state; `devmap-cli` exposes CLI/MCP (34 tools),
+5. `devmap-serve` watches and updates state; `devmap-cli` exposes CLI/MCP (35 tools),
    remote store/CSR cache relay (`devmap cache`), Codex plugin preflight &
    FIFO-safe host config checks, and integration surfaces.
 
