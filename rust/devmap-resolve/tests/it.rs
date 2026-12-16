@@ -122,6 +122,8 @@ mod java_records_and_enum_members;
 #[cfg(feature = "parse")]
 mod js_destructured_parameters_are_locals;
 #[cfg(feature = "parse")]
+mod js_ts_builtin_value_receivers;
+#[cfg(feature = "parse")]
 mod kotlin_receivers_and_packages;
 #[cfg(feature = "parse")]
 mod kotlin_written_types;

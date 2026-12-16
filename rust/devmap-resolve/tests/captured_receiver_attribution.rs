@@ -74,18 +74,14 @@ fn primitive_capture_uses_existing_binding_facts_for_calls_and_references() {
             .iter()
             .any(|row| row.callee_name == "toFixed" && row.kind == kind));
     }
-    assert_class(&result, "toFixed", UnresolvedClass::UninferredReceiver);
+    assert_class(&result, "toFixed", UnresolvedClass::Builtin);
 }
 
 #[test]
 fn captured_binding_survives_without_source_text() {
     let mut extraction = extract_file("src/capture.ts", CAPTURE);
     extraction.source_code = None;
-    assert_class(
-        &resolve(&extraction),
-        "toFixed",
-        UnresolvedClass::UninferredReceiver,
-    );
+    assert_class(&resolve(&extraction), "toFixed", UnresolvedClass::Builtin);
 }
 
 #[test]
@@ -95,7 +91,7 @@ fn a_sibling_capture_does_not_hide_the_real_global() {
         &format!("{CAPTURE}\nexport function global() {{ return Math.max(1, 2); }}\n"),
     );
     let result = resolve(&extraction);
-    assert_class(&result, "toFixed", UnresolvedClass::UninferredReceiver);
+    assert_class(&result, "toFixed", UnresolvedClass::Builtin);
     assert!(result
         .unresolved
         .iter()
@@ -116,11 +112,7 @@ export function outer(Math: number) {
 }
 "#,
     );
-    assert_class(
-        &resolve(&extraction),
-        "toFixed",
-        UnresolvedClass::UninferredReceiver,
-    );
+    assert_class(&resolve(&extraction), "toFixed", UnresolvedClass::Builtin);
 }
 
 #[test]
@@ -131,11 +123,7 @@ fn missing_site_facts_do_not_erase_existing_scope_evidence() {
     );
     extraction.local_bindings.clear();
     extraction.source_code = None;
-    assert_class(
-        &resolve(&extraction),
-        "toFixed",
-        UnresolvedClass::UninferredReceiver,
-    );
+    assert_class(&resolve(&extraction), "toFixed", UnresolvedClass::Builtin);
 }
 
 #[test]
@@ -144,18 +132,14 @@ fn a_captured_value_shadows_the_same_named_module_import() {
         "src/import_shadow.ts",
         &format!("import * as Math from 'outside';\n{CAPTURE}"),
     );
-    assert_class(
-        &resolve(&extraction),
-        "toFixed",
-        UnresolvedClass::UninferredReceiver,
-    );
+    assert_class(&resolve(&extraction), "toFixed", UnresolvedClass::Builtin);
 }
 
 #[test]
 fn a_primitive_capture_cannot_borrow_a_sibling_parameters_imported_type() {
     let extraction = extract_file("src/type_shadow.ts", &format!("import {{ Client }} from 'outside';\nexport function typed(Math: Client) {{ return Math.remote(); }}\n{CAPTURE}"));
     let result = resolve(&extraction);
-    assert_class(&result, "toFixed", UnresolvedClass::UninferredReceiver);
+    assert_class(&result, "toFixed", UnresolvedClass::Builtin);
     assert_class(
         &result,
         "remote",

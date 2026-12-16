@@ -736,30 +736,58 @@ impl Resolver {
             }
         }
 
-        // Swift and Rust prelude (and Swift SDK) methods on a typed value.
-        // SC25's import-handle lookup cannot see `s.count` / `v.len()` where
-        // the receiver's declared type is a language prelude type rather than
+        // Swift, Rust, and JS/TS prelude (and Swift SDK) methods on a typed value.
+        // SC25's import-handle lookup cannot see `s.count` / `v.len()` / `set.has()`
+        // where the receiver's declared type is a language prelude type rather than
         // an imported binding. Prelude answers without an import; Swift SDK
         // types answer only when this file imported that module.
         //
-        // For Rust, require `receiver == root` so chained receivers (such as
-        // `matching_callers.iter.filter`) stay untouched: a method called on
+        // For Rust and JS/TS, require `receiver == root` (or a direct `this.<field>`
+        // receiver in JS/TS) so chained receivers stay untouched: a method called on
         // an intermediate expression does not inherit the root's prelude type.
         // Also veto when `local_gap` names `declared_type` so an unindexed
         // local import outranks the prelude table.
-        if matches!(family, LangFamily::Swift | LangFamily::Rust)
-            && (family == LangFamily::Swift || receiver == root)
+        let jsts_this_field = family == LangFamily::JsTs
+            && receiver
+                .strip_prefix("this.")
+                .is_some_and(|field| !field.is_empty() && !field.contains('.'));
+        if matches!(
+            family,
+            LangFamily::Swift | LangFamily::Rust | LangFamily::JsTs
+        ) && (family == LangFamily::Swift || receiver == root || jsts_this_field)
         {
-            if let Some(declared_type) = self.declared_receiver_slot(
-                file_path,
-                enclosing_symbol,
-                root,
-                receiver_binding,
-                "@type",
-            ) {
-                let vetoed_by_local_gap = family == LangFamily::Rust
+            let declared_type = if jsts_this_field {
+                let owner_scope = self
+                    .jsts_enclosing_or_self_class(file_path, enclosing_symbol)
+                    .map(|owner| format!("{file_path}::{owner}"));
+                owner_scope.as_deref().and_then(|field_scope| {
+                    let bare_field = receiver.strip_prefix("this.")?;
+                    self.declared_types
+                        .get(&format!("{file_path}:{field_scope}:{receiver}@type"))
+                        .or_else(|| {
+                            self.declared_types
+                                .get(&format!("{file_path}:{field_scope}:{bare_field}@type"))
+                        })
+                        .map(String::as_str)
+                })
+            } else {
+                self.declared_receiver_slot(
+                    file_path,
+                    enclosing_symbol,
+                    root,
+                    receiver_binding,
+                    "@type",
+                )
+            };
+            if let Some(declared_type) = declared_type {
+                let vetoed_by_local_gap = matches!(family, LangFamily::Rust | LangFamily::JsTs)
                     && local_gap.is_some_and(|imports| imports.contains_key(declared_type));
+                let vetoed_by_external = family == LangFamily::JsTs
+                    && external.is_some_and(|imports| imports.contains_key(declared_type));
+                let open_index_record = family == LangFamily::JsTs && declared_type == "Record";
                 if !vetoed_by_local_gap
+                    && !vetoed_by_external
+                    && !open_index_record
                     && crate::builtins::is_prelude_type(family, declared_type)
                     && !self.family_declares(family, declared_type)
                 {
@@ -875,7 +903,8 @@ impl Resolver {
             // import is file-specific evidence that outranks a name table —
             // the rule the bare-name ladder states where it checks imports
             // before `is_builtin`.
-            if !root_is_a_value_here
+            if family != LangFamily::JsTs
+                && !root_is_a_value_here
                 && receiver == root
                 && crate::builtins::is_prelude_type(family, root)
                 && !self.family_declares(family, root)

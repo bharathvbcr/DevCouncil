@@ -1049,13 +1049,16 @@ fn classification_tiers_are_structurally_exclusive() {
     for reference in &res.unresolved {
         match (&reference.class, &reference.receiver) {
             (UnresolvedClass::Builtin, Some(receiver)) => {
-                assert!(
-                    reference.source_file == "lib/d.rs"
+                let is_expected_prelude_value = (reference.source_file == "lib/d.rs"
+                    && receiver == "v"
+                    && reference.callee_name == "to_string")
+                    || (reference.source_file == "web/c.ts"
                         && receiver == "v"
-                        && reference.callee_name == "to_string",
+                        && reference.callee_name == "toLowerCase");
+                assert!(
+                    is_expected_prelude_value,
                     "{}: `{}` has receiver {receiver:?} and cannot be a builtin",
-                    reference.source_file,
-                    reference.callee_name
+                    reference.source_file, reference.callee_name
                 );
             }
             (UnresolvedClass::UninferredReceiver, None) => panic!(
