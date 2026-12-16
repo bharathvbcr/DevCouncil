@@ -3302,7 +3302,7 @@ re-ranked by personalized PageRank over call edges. Read `truncated` and `walk_i
                 "files": {"type": "array",
                     "description": "Files in rank order. Each: `file_path`, `role` \
         (`implementation` | `test`), `score` (its best unit's), and `units` in line order. A unit is a \
-        `devmap_ask` hit plus `qualified_name`, `role`, optional `calls` / `called_by` (other hits, over admitted \
+        ranked symbol hit plus `qualified_name`, `role`, optional `calls` / `called_by` (other hits, over admitted \
         call edges) and optional `contained_in` (the enclosing unit that shows its source; its own \
         `source_span` is then empty)."},
                 "related_tests": {"type": "object",
@@ -4261,8 +4261,77 @@ pub fn mcp_contract_json() -> Value {
     })
 }
 
-fn build_tool_spec(name: &str, cmd: &str) -> Value {
-    let (description, schema) = describe(cmd);
+/// Core-profile (`DEVMAP_MCP_TOOLS=core`) description overrides for tools whose
+/// full-surface [`describe`] prose references unserved MCP tools.
+///
+/// Every CLI fallback named here matches the canonical `cli` entry in
+/// `protocols/devmap/tools.v1.json`; unit tests enforce both zero unserved
+/// `devmap_*` tokens and exact manifest CLI parity.
+fn core_description_override(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "search" => Some(
+            "Find symbols by name. This does not find string literals; run `devmap literals <query>` \
+for a value such as an event action, IPC command or config key. Pass path, language and kind \
+(or paths, languages and kinds) to narrow a common name such as record or run. The answer's \
+scope echoes the filters that were applied, and total counts only matches that pass them.",
+        ),
+        "ask_evidence" => Some(
+            "Plain-language behaviour query packed with verbatim source excerpts and related \
+tests, so the first reads are already done. Use this when exploring unfamiliar behaviour and you \
+want code + tests in one round trip; run `devmap ask \"<question>\"` when you only need \
+lightweight ranked symbol pointers without source bodies, and `devmap_search` for a known name. \
+Three quarters of `budget` go to the ranked hits; a hit whose lines an earlier hit already prints \
+costs only its lead, so the pack fits more hits within the same budget. A quarter goes to \
+`related_tests`: test files that reach the implementation hits over inbound call edges (depth 3), \
+nearest first. The hits are grouped into `files` in rank order. Each unit has a `role`: `test` \
+when its file is a test path or a test runner invokes it (`#[test]`, pytest `test_*`, JUnit \
+`@Test`), else `implementation`; a file is `test` when its path is or all its units are. Each \
+file lists its `units` in line order: the hit with its verbatim source, `qualified_name`, \
+`calls` / `called_by` naming other hits joined by admitted call edges at the same \
+`min_confidence`, and `contained_in` when its lines are already shown by an enclosing hit. Pass \
+`path`/`paths` or `language`/`languages` to rank within one subtree or language; `related_tests` \
+is then restricted to it too, and `scope.related_tests_outside_scope` counts what that left out.",
+        ),
+        "impact" => Some(
+            "Reverse inbound blast radius for one known symbol or file, walked to a depth cap. \
+Use before deleting or changing a known symbol. Run `devmap blast --since <rev>` for a git diff \
+or line range, `devmap neighbors <targets...>` for batch callers+callees across up to 16 \
+targets, or use `devmap_explore` when searching by name and you also want source definitions and \
+callees. `items` mixes every hop; pass layers=true to get `blast_radius` banded by distance, \
+where depth 1 is the direct callers. `unresolved_namesakes` lists call sites that name the target \
+but were not bound to it (untyped receiver, module loaded by file path) — candidates to verify, \
+not callers. A result carrying walk_incomplete is a partial blast radius, not a complete one. \
+`layers` is refused together with `min_rung` or `access_modes`: the distance bands are walked \
+without those filters, so honouring both would return two halves that describe different graphs.",
+        ),
+        "trace" => Some(
+            "Multi-hop forward call paths from a symbol, or connecting call paths between two \
+symbols when `to` is supplied. Run `devmap deps <target>` for direct outbound edges \
+(including imports and references) of a file or symbol, or use `devmap_impact` for reverse (inbound) \
+callers.",
+        ),
+        "explore" => Some(
+            "Definitions matching a name, each with its source, its callers, its callees and a \
+layered blast radius — the whole neighbourhood in one call. Pass path, language and kind (or \
+paths, languages and kinds) to narrow a common name. scope echoes the filters, and \
+definitions.total counts only matches that pass them. Name search does not find string literals; \
+run `devmap literals <query>` for those. Prefer this over separate `devmap_search`, \
+`devmap_impact`, and `devmap deps <target>` calls when starting from a symbol name: it is one \
+round trip, and the budget division across the four parts is reported in `budget`. Use \
+`devmap_impact` for deeper inbound-only blast radius of a known target, or run \
+`devmap neighbors <targets...>` for batch callers+callees without source and \
+`devmap blast --since <rev>` for a git diff.",
+        ),
+        _ => None,
+    }
+}
+
+fn build_tool_spec(name: &str, cmd: &str, tool_set: ToolSet) -> Value {
+    let (default_description, schema) = describe(cmd);
+    let description = match tool_set {
+        ToolSet::All => default_description,
+        ToolSet::Core => core_description_override(cmd).unwrap_or(default_description),
+    };
     json!({
         "name": name,
         "description": with_repo_path_guidance(description),
@@ -4306,12 +4375,13 @@ pub fn tool_specs_in_with_experimental(
     let mut specs: Vec<Value> = TOOLS
         .iter()
         .filter(|tool| tool_set.serves(tool.name))
-        .map(|tool| build_tool_spec(tool.name, tool.cmd))
+        .map(|tool| build_tool_spec(tool.name, tool.cmd, tool_set))
         .collect();
     if include_context_pack {
         specs.push(build_tool_spec(
             EXP_CONTEXT_PACK_TOOL.0,
             EXP_CONTEXT_PACK_TOOL.1,
+            tool_set,
         ));
     }
     specs
@@ -10212,5 +10282,159 @@ def handle_request(token):
         for tok in extract_devmap_tokens(ask_msg) {
             assert!(ToolSet::Core.serves(tok), "unserved token {tok}: {ask_msg}");
         }
+    }
+
+    fn collect_json_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+        match value {
+            Value::String(s) => out.push(s.as_str()),
+            Value::Array(items) => {
+                for item in items {
+                    collect_json_strings(item, out);
+                }
+            }
+            Value::Object(map) => {
+                for child in map.values() {
+                    collect_json_strings(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_backticked_devmap_cli_commands(text: &str) -> Vec<&str> {
+        let mut cmds = Vec::new();
+        let mut rest = text;
+        while let Some(start) = rest.find('`') {
+            let after_open = &rest[start + 1..];
+            let Some(end) = after_open.find('`') else {
+                break;
+            };
+            let span = &after_open[..end];
+            if span.starts_with("devmap ") {
+                cmds.push(span);
+            }
+            rest = &after_open[end + 1..];
+        }
+        cmds
+    }
+
+    #[test]
+    fn core_tool_specs_only_reference_served_devmap_tools() {
+        for include_context_pack in [false, true] {
+            let specs = super::tool_specs_in_with_experimental(ToolSet::Core, include_context_pack);
+            let mut violations = Vec::new();
+
+            for spec in &specs {
+                let tool_name = spec["name"].as_str().unwrap_or("<unnamed>");
+                let mut prose_fields = Vec::new();
+                if let Some(desc) = spec["description"].as_str() {
+                    prose_fields.push(("description", vec![desc]));
+                }
+                let mut input_strings = Vec::new();
+                collect_json_strings(&spec["inputSchema"], &mut input_strings);
+                prose_fields.push(("inputSchema", input_strings));
+
+                let mut output_strings = Vec::new();
+                collect_json_strings(&spec["outputSchema"], &mut output_strings);
+                prose_fields.push(("outputSchema", output_strings));
+
+                for (field, strings) in prose_fields {
+                    for s in strings {
+                        for tok in extract_devmap_tokens(s) {
+                            let is_manifest_tool = super::manifest_tool(tok).is_some();
+                            let is_exp_tool = tok == super::EXP_CONTEXT_PACK_TOOL.0;
+                            if !is_manifest_tool && !is_exp_tool {
+                                continue;
+                            }
+                            let is_served =
+                                ToolSet::Core.serves(tok) || (include_context_pack && is_exp_tool);
+                            if !is_served {
+                                violations.push(format!(
+                                    "{tool_name}.{field} references unserved `{tok}`"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            assert!(
+                violations.is_empty(),
+                "ToolSet::Core (include_context_pack={include_context_pack}) advertised unserved devmap_* tools:\n{}",
+                violations.join("\n")
+            );
+        }
+    }
+
+    #[test]
+    fn core_tool_descriptions_cli_fallbacks_budget_and_all_parity() {
+        let core_specs = super::tool_specs_in(ToolSet::Core);
+        let all_specs = super::tool_specs_in(ToolSet::All);
+
+        let manifest_cli_commands: Vec<String> = super::tool_manifest()
+            .tools
+            .iter()
+            .filter_map(|entry| super::cli_command_for_tool(&entry.name))
+            .collect();
+
+        // Every CLI command named in a core-mode description must match `cli_command_for_tool`
+        // from `protocols/devmap/tools.v1.json`, and core descriptions must preserve repo_path
+        // guidance without self-referential phrasing.
+        let mut core_cli_count = 0usize;
+        let mut core_desc_bytes = 0usize;
+        for spec in &core_specs {
+            let name = spec["name"].as_str().unwrap();
+            let desc = spec["description"].as_str().unwrap();
+            core_desc_bytes += desc.len();
+
+            assert!(
+                desc.contains("repo_path") && desc.contains("repository.root"),
+                "{name} core description must preserve with_repo_path_guidance"
+            );
+
+            for cli_cmd in extract_backticked_devmap_cli_commands(desc) {
+                core_cli_count += 1;
+                assert!(
+                    manifest_cli_commands.iter().any(|known| known == cli_cmd),
+                    "{name} core description names CLI command `{cli_cmd}` not matching cli_command_for_tool in protocols/devmap/tools.v1.json"
+                );
+            }
+        }
+        assert!(
+            core_cli_count >= 5,
+            "expected core descriptions to include manifest CLI fallbacks for replaced full-surface tools"
+        );
+
+        // Prompt budget: total byte size of ToolSet::Core descriptions must be <= the ToolSet::All
+        // baseline for the same 11 core tools.
+        let all_core_subset_desc_bytes: usize = all_specs
+            .iter()
+            .filter(|spec| {
+                spec["name"]
+                    .as_str()
+                    .is_some_and(|name| ToolSet::Core.serves(name))
+            })
+            .map(|spec| spec["description"].as_str().unwrap().len())
+            .sum();
+        assert!(
+            core_desc_bytes <= all_core_subset_desc_bytes,
+            "ToolSet::Core total description bytes ({core_desc_bytes}) exceeded baseline ({all_core_subset_desc_bytes})"
+        );
+
+        // Parity: ToolSet::All retains full-surface cross-references in descriptions.
+        let all_desc = |tool_name: &str| -> &str {
+            all_specs.iter().find(|s| s["name"] == tool_name).unwrap()["description"]
+                .as_str()
+                .unwrap()
+        };
+        assert!(all_desc("devmap_search").contains("devmap_literals"));
+        assert!(all_desc("devmap_ask_evidence").contains("devmap_ask`"));
+        assert!(all_desc("devmap_impact").contains("devmap_blast"));
+        assert!(all_desc("devmap_impact").contains("devmap_neighbors"));
+        assert!(all_desc("devmap_trace").contains("devmap_dependencies"));
+        assert!(all_desc("devmap_explore").contains("devmap_literals"));
+        assert!(all_desc("devmap_explore").contains("devmap_dependencies"));
+        assert!(all_desc("devmap_explore").contains("devmap_neighbors"));
+        assert!(all_desc("devmap_explore").contains("devmap_blast"));
     }
 }
