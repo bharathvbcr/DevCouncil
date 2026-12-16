@@ -545,7 +545,9 @@ pub fn diff_check_store(
     }
 
     // Route shape-check pass over the same store session (if not cancelled).
-    if !cancelled {
+    // A range that changed no eligible source file cannot have caused a route
+    // mismatch, so it reports none rather than every pre-existing one.
+    if !cancelled && !changed_eligible_paths.is_empty() {
         run_route_shape_checks(
             store,
             root,
@@ -893,8 +895,9 @@ fn run_route_shape_checks(
             continue;
         }
         let files = route_files.get(route_id);
-        let touches_diff = changed_paths.is_empty()
-            || files.is_none_or(|fs| fs.is_empty() || fs.iter().any(|p| changed_paths.contains(p)));
+        // Only a route whose handler or consumer the range changed is
+        // attributable to it.
+        let touches_diff = files.is_some_and(|fs| fs.iter().any(|p| changed_paths.contains(p)));
         if !touches_diff {
             continue;
         }
@@ -1063,6 +1066,76 @@ mod tests {
                 .any(|f| f.kind == DiffCheckFindingKind::BreakingSymbolRemoved
                     && f.symbol.as_deref() == Some("drop_me")),
             "expected BreakingSymbolRemoved for drop_me, got {:?}",
+            report.findings
+        );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    const ROUTE_HANDLERS: &str = "export function meFull() {\n  return { name: 'x', nickname: 'y' };\n}\n\nexport function meShort() {\n  return { name: 'x' };\n}\n";
+    const ROUTE_CLIENT: &str =
+        "const res = await fetch('/api/me');\nconst data = await res.json();\nshow(data.nickname);\n";
+
+    fn route_server(handler: &str) -> String {
+        format!(
+            "import express from 'express';\nimport {{ meFull, meShort }} from './handlers';\nconst app = express();\napp.get('/api/me', {handler});\n"
+        )
+    }
+
+    fn write_and_commit(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
+        for (path, content) in files {
+            let full = repo.join(path);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(full, content).unwrap();
+        }
+        run_git(repo, &["add", "."]);
+        run_git(repo, &["commit", "-m", message]);
+        run_git(repo, &["rev-parse", "HEAD"])
+    }
+
+    fn api_shape_findings(report: &DiffCheckReport) -> Vec<&DiffCheckFinding> {
+        report
+            .findings
+            .iter()
+            .filter(|f| f.kind == DiffCheckFindingKind::ApiShapeMismatch)
+            .collect()
+    }
+
+    /// A range that changes only prose cannot have caused a route mismatch
+    /// that already existed at its base.
+    #[test]
+    fn a_docs_only_range_reports_no_pre_existing_route_mismatch() {
+        let (repo, _) = init_repo();
+        let server = route_server("meShort");
+        let base_sha = write_and_commit(
+            &repo,
+            &[
+                ("server.ts", &server),
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", ROUTE_CLIENT),
+                ("README.md", "# fixture\n"),
+            ],
+            "base",
+        );
+        let head_sha = write_and_commit(&repo, &[("README.md", "# fixture, edited\n")], "docs");
+        let store = build_store(
+            &repo,
+            &[
+                ("server.ts", &server),
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", ROUTE_CLIENT),
+            ],
+            &head_sha,
+        );
+
+        let report =
+            diff_check_store(&store, &repo, &base_sha, &DiffCheckOptions::default()).unwrap();
+        assert_eq!(report.files_checked, 0);
+        assert!(
+            api_shape_findings(&report).is_empty(),
+            "a README-only range must not report route mismatches: {:?}",
             report.findings
         );
 
