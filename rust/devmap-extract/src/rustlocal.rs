@@ -94,13 +94,24 @@ impl<'tree, 'src> Binders<'tree, 'src> {
         name: &str,
         scope: Node<'tree>,
     ) -> Option<String> {
-        type_of_local(self, use_node, name, scope, 0).and_then(|ty| {
-            rust_type_name(ty, self.source, 0).or_else(|| {
-                // A `vec![Hidden]` element is written as a value expression,
-                // and a capitalised identifier there names the type.
-                (ty.kind() == "identifier").then(|| get_node_text(ty, self.source))
+        type_of_local(self, use_node, name, scope, 0)
+            .and_then(|ty| {
+                rust_type_name(ty, self.source, 0).or_else(|| {
+                    // A `vec![Hidden]` element is written as a value expression,
+                    // and a capitalised identifier there names the type.
+                    (ty.kind() == "identifier").then(|| get_node_text(ty, self.source))
+                })
             })
-        })
+            .or_else(|| {
+                if !is_plain_ident(name) {
+                    return None;
+                }
+                let source = self.source;
+                match binder_of(self, use_node, name, scope)? {
+                    Binder::Value(value) => direct_prelude_value_type(value, source),
+                    _ => None,
+                }
+            })
     }
 
     /// What the binder says about `name` that only the whole corpus can turn
@@ -303,6 +314,24 @@ fn wrapped_value_hint(call: Node, source: &str) -> Option<String> {
         wrapped = true;
     }
     None
+}
+
+/// Prelude type of a direct `vec!`, `format!`, or string literal initializer.
+fn direct_prelude_value_type(value: Node, source: &str) -> Option<String> {
+    match value.kind() {
+        "string_literal" | "raw_string_literal" => Some("str".to_string()),
+        "macro_invocation" => {
+            let macro_node = value.child_by_field_name("macro")?;
+            let macro_text = get_node_text(macro_node, source);
+            let bare = macro_text.rsplit("::").next().unwrap_or(&macro_text).trim();
+            match bare {
+                "vec" => Some("Vec".to_string()),
+                "format" => Some("String".to_string()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// `T::f()` / `T::f()?` for a call written `path::T::f(..)`, and `f()` /

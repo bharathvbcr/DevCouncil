@@ -31,6 +31,32 @@ pub(crate) fn rust_type_name(node: Node, source: &str, depth: usize) -> Option<S
             Some(bare.split('<').next().unwrap_or(bare).trim().to_string())
                 .filter(|name| !name.is_empty())
         }
+        "primitive_type" => {
+            let text = get_node_text(node, source);
+            let trimmed = text.trim();
+            matches!(
+                trimmed,
+                "str"
+                    | "bool"
+                    | "char"
+                    | "i8"
+                    | "i16"
+                    | "i32"
+                    | "i64"
+                    | "i128"
+                    | "isize"
+                    | "u8"
+                    | "u16"
+                    | "u32"
+                    | "u64"
+                    | "u128"
+                    | "usize"
+                    | "f32"
+                    | "f64"
+            )
+            .then(|| trimmed.to_string())
+        }
+        "slice_type" | "array_type" => Some("[T]".to_string()),
         _ => None,
     }
 }

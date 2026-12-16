@@ -349,23 +349,36 @@ impl Resolver {
         })
     }
 
-    /// Whether the Rust corpus declares its own symbol shadowing a prelude
-    /// type name. Preserves the `family_declares` veto while allowing idiomatic
-    /// `type Result<T> = std::result::Result<T, E>` aliases (`SymbolKind::Interface`
-    /// with no declared `Result` methods) to remain stdlib `Result`.
+    /// Whether the Rust corpus declares its own type/trait/module symbol
+    /// shadowing a prelude type name. Preserves real corpus shadowing while
+    /// allowing non-type symbols (such as `SymbolKind::Method` named `Drop`)
+    /// and idiomatic `type Result<T> = std::result::Result<T, E>` aliases
+    /// (`SymbolKind::Interface` with no declared `Result` methods) to remain
+    /// stdlib prelude types/traits.
     fn rust_prelude_type_is_shadowed(&self, name: &str) -> bool {
         let Some(hits) = self.symbol_index.get(name) else {
             return false;
         };
-        let rust_hits: Vec<_> = hits
+        let rust_type_hits: Vec<_> = hits
             .iter()
-            .filter(|(_, _, candidate_family, _)| LangFamily::Rust.admits(*candidate_family))
+            .filter(|(_, kind, candidate_family, _)| {
+                LangFamily::Rust.admits(*candidate_family)
+                    && matches!(
+                        kind,
+                        SymbolKind::Struct
+                            | SymbolKind::Enum
+                            | SymbolKind::Trait
+                            | SymbolKind::Interface
+                            | SymbolKind::Class
+                            | SymbolKind::Module
+                    )
+            })
             .collect();
-        if rust_hits.is_empty() {
+        if rust_type_hits.is_empty() {
             return false;
         }
         if name == "Result"
-            && rust_hits
+            && rust_type_hits
                 .iter()
                 .all(|(_, kind, _, _)| *kind == SymbolKind::Interface)
             && !self
@@ -376,6 +389,52 @@ impl Resolver {
             return false;
         }
         true
+    }
+
+    fn prelude_type_is_shadowed(&self, family: LangFamily, name: &str) -> bool {
+        if family == LangFamily::Rust {
+            self.rust_prelude_type_is_shadowed(name)
+        } else {
+            self.family_declares(family, name)
+        }
+    }
+
+    /// Whether the Rust corpus declares a method or trait-default method named
+    /// `callee_name` on `type_name` or its stdlib deref peer (`str`/`String`,
+    /// `Path`/`PathBuf`, `Vec`/`[T]`, `OsStr`/`OsString`, `CStr`/`CString`).
+    ///
+    /// Guards direct-value `Builtin`/`External` classification so repo-local
+    /// extension traits (`StrExt`, `PathExt`, `CmdExt`) stay fail-open instead
+    /// of being hidden behind a stdlib label.
+    fn rust_type_has_local_method_or_extension(&self, type_name: &str, callee_name: &str) -> bool {
+        let peers: &[&str] = match type_name {
+            "str" | "String" => &["str", "String"],
+            "Path" | "PathBuf" => &["Path", "PathBuf"],
+            "Vec" | "[T]" => &["Vec", "[T]"],
+            "OsStr" | "OsString" => &["OsStr", "OsString"],
+            "CStr" | "CString" => &["CStr", "CString"],
+            other => &[other],
+        };
+        peers.iter().any(|ty| {
+            if self.type_methods.contains_key(&(
+                LangFamily::Rust,
+                (*ty).to_string(),
+                callee_name.to_string(),
+            )) {
+                return true;
+            }
+            self.supertypes
+                .get(&(LangFamily::Rust, (*ty).to_string()))
+                .is_some_and(|traits| {
+                    traits.iter().any(|tr| {
+                        self.type_methods.contains_key(&(
+                            LangFamily::Rust,
+                            tr.clone(),
+                            callee_name.to_string(),
+                        ))
+                    })
+                })
+        })
     }
 
     /// Whether any Java, Kotlin, Scala or Groovy file of the corpus declares a
@@ -607,7 +666,7 @@ impl Resolver {
                     };
                 }
                 if crate::builtins::is_prelude_type(family, callee_name)
-                    && !self.family_declares(family, callee_name)
+                    && !self.prelude_type_is_shadowed(family, callee_name)
                 {
                     return UnresolvedClass::Builtin;
                 }
@@ -680,6 +739,19 @@ impl Resolver {
             UsePosition::Type { .. } => None,
         };
 
+        let declared = |slot: &str| {
+            self.declared_receiver_slot(file_path, enclosing_symbol, root, receiver_binding, slot)
+        };
+        let rust_direct_type = (family == LangFamily::Rust && receiver == root)
+            .then(|| {
+                receiver_binding
+                    .and_then(|b| b.declared_type.as_deref())
+                    .or_else(|| declared("@type"))
+            })
+            .flatten();
+        let rust_direct_extension_guard = rust_direct_type
+            .is_some_and(|ty| self.rust_type_has_local_method_or_extension(ty, callee_name));
+
         if let Some(imports) = external {
             // `strings.TrimSpace()` / `assert.Equal()`: the receiver is the
             // local handle for a module that resolved to no indexed file.
@@ -710,29 +782,44 @@ impl Resolver {
             //
             // So: if this scope says anything at all about the receiver, only
             // this scope may speak for it.
-            let declared = |slot: &str| {
-                self.declared_receiver_slot(
-                    file_path,
-                    enclosing_symbol,
-                    root,
-                    receiver_binding,
-                    slot,
-                )
-            };
+            let allow_external_receiver =
+                family != LangFamily::Rust || (receiver == root && !rust_direct_extension_guard);
 
             // `t *testing.T`: the type is written with its package, and that
             // package is the import that resolved to nothing.
-            if let Some(module) = declared("@mod").and_then(|q| imports.get(q)) {
-                return UnresolvedClass::External {
-                    module: module.clone(),
+            if allow_external_receiver {
+                if let Some(module) = declared("@mod").and_then(|q| imports.get(q)) {
+                    return UnresolvedClass::External {
+                        module: module.clone(),
+                    };
+                }
+                // `use reqwest::Client; c: &Client`: no qualifier survives at the
+                // use site, but the bare type name is itself an imported binding.
+                let typed = if family == LangFamily::Rust {
+                    rust_direct_type
+                } else {
+                    declared("@type")
                 };
+                if let Some(module) = typed.and_then(|t| imports.get(t)) {
+                    return UnresolvedClass::External {
+                        module: module.clone(),
+                    };
+                }
             }
-            // `use reqwest::Client; c: &Client`: no qualifier survives at the
-            // use site, but the bare type name is itself an imported binding.
-            if let Some(module) = declared("@type").and_then(|t| imports.get(t)) {
-                return UnresolvedClass::External {
-                    module: module.clone(),
-                };
+        }
+
+        // Rust direct value receivers whose declared `@mod` qualifier is rooted
+        // at a reserved stdlib crate (`std::`, `core::`, `alloc::`), even when
+        // the file has no external `use` imports. Strictly gated on
+        // `receiver == root` and repo-local extension-trait abstention.
+        if family == LangFamily::Rust && receiver == root && !rust_direct_extension_guard {
+            if let Some(q) = declared("@mod") {
+                let mod_root = Self::path_root(q);
+                if crate::builtins::is_reserved_module_root(LangFamily::Rust, mod_root) {
+                    return UnresolvedClass::External {
+                        module: mod_root.to_string(),
+                    };
+                }
             }
         }
 
@@ -770,6 +857,8 @@ impl Resolver {
                         })
                         .map(String::as_str)
                 })
+            } else if family == LangFamily::Rust {
+                rust_direct_type
             } else {
                 self.declared_receiver_slot(
                     file_path,
@@ -788,8 +877,9 @@ impl Resolver {
                 if !vetoed_by_local_gap
                     && !vetoed_by_external
                     && !open_index_record
+                    && !(family == LangFamily::Rust && rust_direct_extension_guard)
                     && crate::builtins::is_prelude_type(family, declared_type)
-                    && !self.family_declares(family, declared_type)
+                    && !self.prelude_type_is_shadowed(family, declared_type)
                 {
                     return UnresolvedClass::Builtin;
                 }
@@ -907,7 +997,7 @@ impl Resolver {
                 && !root_is_a_value_here
                 && receiver == root
                 && crate::builtins::is_prelude_type(family, root)
-                && !self.family_declares(family, root)
+                && !self.prelude_type_is_shadowed(family, root)
             {
                 return UnresolvedClass::Builtin;
             }

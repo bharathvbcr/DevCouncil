@@ -3202,7 +3202,9 @@ impl Resolver {
                     let position = if matches!(
                         reference.kind,
                         ReferenceKind::Type | ReferenceKind::TypeQualifier
-                    ) {
+                    ) || (family == LangFamily::Rust
+                        && reference.kind == ReferenceKind::HeritageInterface)
+                    {
                         UsePosition::Type {
                             types: reference.assigned_to.as_deref(),
                             scope: reference.enclosing_symbol.as_deref(),

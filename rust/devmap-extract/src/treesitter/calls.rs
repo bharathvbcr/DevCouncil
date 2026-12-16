@@ -1428,6 +1428,9 @@ pub(super) fn rust_type_name_is_reachable(node: Node) -> bool {
             | "abstract_type"
             | "type_identifier"
             | "scoped_type_identifier"
+            | "primitive_type"
+            | "slice_type"
+            | "array_type"
     )
 }
 
