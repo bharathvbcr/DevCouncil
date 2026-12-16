@@ -276,3 +276,183 @@ func TestWindowsShellCommandLineIsCmdSQuoting(t *testing.T) {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
 }
+
+func TestBuildLinuxBwrapReadOnlyArgsShellResolution(t *testing.T) {
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	scratch := filepath.Join(base, "scratch")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(scratch, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	tailAfterDoubleDash := func(t *testing.T, args []string) []string {
+		t.Helper()
+		idx := slices.Index(args, "--")
+		if idx < 0 {
+			t.Fatalf("bwrap args missing '--' separator: %v", args)
+		}
+		return args[idx+1:]
+	}
+
+	t.Run("non-piped command uses /bin/sh -c even without bash", func(t *testing.T) {
+		noBash := bashLookupOf("", errors.New("no bash"))
+		for _, cmd := range []string{
+			"go test ./...",
+			`go test -run "TestA|TestB" ./...`,
+		} {
+			_, _, args, err := buildLinuxBwrapReadOnlyArgs(repo, scratch, cmd, noBash)
+			if err != nil {
+				t.Fatalf("command %q: unexpected error: %v", cmd, err)
+			}
+			gotTail := tailAfterDoubleDash(t, args)
+			wantTail := []string{"/bin/sh", "-c", cmd}
+			if !slices.Equal(gotTail, wantTail) {
+				t.Fatalf("command %q: got tail %q, want %q", cmd, gotTail, wantTail)
+			}
+		}
+	})
+
+	t.Run("piped command uses trusted bash with -o pipefail -c", func(t *testing.T) {
+		cmd := "go test ./... | tee test.log"
+		_, _, args, err := buildLinuxBwrapReadOnlyArgs(repo, scratch, cmd, bashLookupOf("/usr/bin/bash", nil))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		gotTail := tailAfterDoubleDash(t, args)
+		wantTail := []string{"/usr/bin/bash", "-o", "pipefail", "-c", cmd}
+		if !slices.Equal(gotTail, wantTail) {
+			t.Fatalf("got tail %q, want %q", gotTail, wantTail)
+		}
+	})
+
+	t.Run("piped command fails closed when bash is unavailable or untrusted", func(t *testing.T) {
+		cmd := "go test ./... | tee test.log"
+		cases := []struct {
+			name       string
+			lookupBash func() (string, error)
+			want       string
+		}{
+			{"missing bash", bashLookupOf("", errors.New("bash not found")), "pipefail"},
+			{"nil lookup", nil, "pipefail"},
+			{"empty path", bashLookupOf("", nil), "pipefail"},
+			{"relative path", bashLookupOf("./bash", nil), "absolute bash path"},
+			{"uncleaned path", bashLookupOf("/bin/../tmp/bash", nil), "absolute bash path"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, _, err := buildLinuxBwrapReadOnlyArgs(repo, scratch, cmd, tc.lookupBash)
+				if err == nil {
+					t.Fatalf("expected fail-closed error for %s, got nil", tc.name)
+				}
+				if !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("got error %q, want substring %q", err.Error(), tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestBuildDarwinSandboxExecArgsShellResolution(t *testing.T) {
+	const profile = "(version 1)\n(allow default)\n(deny file-write* (subpath \"/repo\"))\n"
+
+	t.Run("non-piped command uses /bin/sh -c even without bash", func(t *testing.T) {
+		noBash := bashLookupOf("", errors.New("no bash"))
+		for _, cmd := range []string{
+			"go test ./...",
+			`go test -run "TestA|TestB" ./...`,
+		} {
+			args, err := buildDarwinSandboxExecArgs(profile, cmd, noBash)
+			if err != nil {
+				t.Fatalf("command %q: unexpected error: %v", cmd, err)
+			}
+			want := []string{"-p", profile, "/bin/sh", "-c", cmd}
+			if !slices.Equal(args, want) {
+				t.Fatalf("command %q: got %q, want %q", cmd, args, want)
+			}
+		}
+	})
+
+	t.Run("piped command uses trusted bash with -o pipefail -c", func(t *testing.T) {
+		cmd := "go test ./... | tee test.log"
+		args, err := buildDarwinSandboxExecArgs(profile, cmd, bashLookupOf("/bin/bash", nil))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"-p", profile, "/bin/bash", "-o", "pipefail", "-c", cmd}
+		if !slices.Equal(args, want) {
+			t.Fatalf("got %q, want %q", args, want)
+		}
+	})
+
+	t.Run("piped command fails closed when bash is unavailable or untrusted", func(t *testing.T) {
+		cmd := "go test ./... | tee test.log"
+		cases := []struct {
+			name       string
+			lookupBash func() (string, error)
+			want       string
+		}{
+			{"missing bash", bashLookupOf("", errors.New("bash not found")), "pipefail"},
+			{"nil lookup", nil, "pipefail"},
+			{"empty path", bashLookupOf("", nil), "pipefail"},
+			{"relative path", bashLookupOf("./bash", nil), "absolute bash path"},
+			{"uncleaned path", bashLookupOf("/bin/../tmp/bash", nil), "absolute bash path"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := buildDarwinSandboxExecArgs(profile, cmd, tc.lookupBash)
+				if err == nil {
+					t.Fatalf("expected fail-closed error for %s, got nil", tc.name)
+				}
+				if !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("got error %q, want substring %q", err.Error(), tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestRunLinuxBwrapVerificationCommandWithBinPropagatesPipedFailure(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script mock bwrap is Unix-only")
+	}
+	if _, err := defaultLookupBash(); err != nil {
+		t.Skipf("bash unavailable on host: %v", err)
+	}
+
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mockBwrap := filepath.Join(base, "mock-bwrap.sh")
+	mockScript := strings.Join([]string{
+		"#!/bin/sh",
+		"while [ \"$#\" -gt 0 ]; do",
+		"  if [ \"$1\" = \"--\" ]; then",
+		"    shift",
+		"    exec \"$@\"",
+		"  fi",
+		"  shift",
+		"done",
+		"exit 2",
+		"",
+	}, "\n")
+	if err := os.WriteFile(mockBwrap, []byte(mockScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	out := RunLinuxBwrapVerificationCommandWithBin(
+		context.Background(),
+		mockBwrap,
+		repo,
+		"false | cat",
+		5*time.Second,
+		EnvPolicy{},
+	)
+	if out.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit code for 'false | cat' under bwrap pipefail, got %+v", out)
+	}
+}

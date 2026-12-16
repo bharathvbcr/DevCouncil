@@ -399,6 +399,10 @@ func pathWithinOrEqual(candidate, parent string) bool {
 //     as defense-in-depth so the repository root remains strictly read-only.
 //  5. Overlapping repository and scratchTmp paths (or `/` as either) fail closed.
 func BuildLinuxBwrapReadOnlyArgs(rawRoot, scratchTmp, command string) (execDir, realTmp string, args []string, err error) {
+	return buildLinuxBwrapReadOnlyArgs(rawRoot, scratchTmp, command, defaultLookupBash)
+}
+
+func buildLinuxBwrapReadOnlyArgs(rawRoot, scratchTmp, command string, lookupBash func() (string, error)) (execDir, realTmp string, args []string, err error) {
 	declaredRoot, realRoot, err := resolveCanonicalSandboxPaths(rawRoot)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("invalid repository root: %w", err)
@@ -423,7 +427,13 @@ func BuildLinuxBwrapReadOnlyArgs(rawRoot, scratchTmp, command string) (execDir, 
 		}
 	}
 
-	args = []string{
+	shell, shellArgs, err := verifyShell("linux", os.Getenv, lookupBash, command)
+	if err != nil {
+		return "", "", nil, err
+	}
+
+	args = make([]string, 0, 15+len(shellArgs))
+	args = append(args,
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
 		"--proc", "/proc",
@@ -432,8 +442,9 @@ func BuildLinuxBwrapReadOnlyArgs(rawRoot, scratchTmp, command string) (execDir, 
 		"--chdir", realRoot,
 		"--die-with-parent",
 		"--",
-		"/bin/sh", "-c", command,
-	}
+		shell,
+	)
+	args = append(args, shellArgs...)
 	return realRoot, canonTmp, args, nil
 }
 
@@ -601,6 +612,17 @@ func denySliceForRoot(root string) []string {
 	return []string{decl}
 }
 
+func buildDarwinSandboxExecArgs(profile, command string, lookupBash func() (string, error)) ([]string, error) {
+	shell, shellArgs, err := verifyShell("darwin", os.Getenv, lookupBash, command)
+	if err != nil {
+		return nil, err
+	}
+	args := make([]string, 0, 3+len(shellArgs))
+	args = append(args, "-p", profile, shell)
+	args = append(args, shellArgs...)
+	return args, nil
+}
+
 // RunSandboxedVerificationCommand executes a verification command inside an
 // OS-enforced read-only repository sandbox (`sandbox-exec` on macOS, `bwrap` on
 // Linux) so a test or build hook cannot overwrite repository files, `.git`,
@@ -638,6 +660,15 @@ func RunSandboxedVerificationCommand(ctx context.Context, root, command string, 
 		}
 		profile := sb.String()
 
+		sandboxArgs, err := buildDarwinSandboxExecArgs(profile, command, defaultLookupBash)
+		if err != nil {
+			return CommandOutcome{
+				ExitCode: -1,
+				Summary:  "Failed to run command: " + err.Error(),
+				Stderr:   err.Error(),
+			}
+		}
+
 		if timeout <= 0 {
 			timeout = CommandTimeout
 		}
@@ -650,7 +681,7 @@ func RunSandboxedVerificationCommand(ctx context.Context, root, command string, 
 		}
 		defer os.RemoveAll(scratchTmp)
 
-		return execSandboxedProcess(ctx, cctx, timeout, execDir, scratchTmp, false, denyPaths, envPolicy, sandboxBin, "-p", profile, "/bin/sh", "-c", command)
+		return execSandboxedProcess(ctx, cctx, timeout, execDir, scratchTmp, false, denyPaths, envPolicy, sandboxBin, sandboxArgs...)
 	case "linux":
 		return RunLinuxBwrapVerificationCommandWithBin(ctx, "", root, command, timeout, envPolicy)
 	default:
