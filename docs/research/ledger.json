@@ -31,6 +31,16 @@
         "DEVCOUNCIL_LAPPI_COLLECT"
       ],
       "migration_notes": "DEVCOUNCIL_LAPPI_ASK and DEVCOUNCIL_LAPPI_COLLECT remain backward-compatible and off by default while grandfathered. Future Lappi-backed verification experiments should use DEVMAP_EXP_* or migrate once calibration and evaluation records are committed."
+    },
+    {
+      "study_id": "context-pack",
+      "repository": "DevCouncil",
+      "flag_name": "DEVMAP_EXP_CONTEXT_PACK",
+      "flag_kind": "env",
+      "status": "iterate",
+      "hypothesis_summary": "Two-channel seeding (FTS5 symbols plus BM25 over file bodies, fused by reciprocal rank) followed by a token-budgeted call-graph ego pack retrieves the files a natural-language question is about more often than devmap ask.",
+      "owning_loop": "devmap-query",
+      "study_path": "docs/research/context-pack.md"
     }
   ]
 }

@@ -35,3 +35,4 @@ Every `docs/research/<topic>.md` file must include these headings:
 |---|---|---|---|---|---|
 | `devmap-build-lsp` | `devmap build --lsp` | `cli_flag` | `grandfathered` | `devmap-resolve` | [devmap-build-lsp.md](devmap-build-lsp.md) |
 | `lappi-verify-advisory` | `DEVCOUNCIL_LAPPI_ASK` | `env` | `grandfathered` | `devcouncil-verify` | [lappi-verify-advisory.md](lappi-verify-advisory.md) |
+| `context-pack` | `DEVMAP_EXP_CONTEXT_PACK` | `env` | `iterate` | `devmap-query` | [context-pack.md](context-pack.md) |
