@@ -337,3 +337,88 @@ fn clean_stacked_lane_verifies_source_freshness_in_cli_mcp_and_doctor() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn stacked_lane_cli_cypher_merges_edits_additions_and_tombstones() {
+    let base = scratch_dir("stacked-cypher-cli");
+    let main = base.join("main");
+    init_git_repo(&main);
+
+    // Add a second file that we will delete in the stacked lane.
+    fs::write(
+        main.join("src/doomed.py"),
+        "def doomed_sym():\n    return 0\n",
+    )
+    .unwrap();
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-q", "-m", "add doomed"]);
+
+    git(&main, &["worktree", "add", "-q", "--detach", "../lane"]);
+    let lane = base.join("lane").canonicalize().unwrap();
+
+    run_json(&main, &["--json", "build", ".", "--manifest", "--force"]);
+    let seeded = run_json(&lane, &["--json", "seed", "--stacked"]);
+    assert_eq!(seeded["mode"], Value::String("stacked".into()), "{seeded}");
+
+    // Modify src/a.py, add src/fresh.py, delete src/doomed.py, and sync delta.
+    fs::write(
+        lane.join("src/a.py"),
+        "from src.fresh import added_sym\n\ndef alpha():\n    return added_sym()\n",
+    )
+    .unwrap();
+    fs::write(
+        lane.join("src/fresh.py"),
+        "def added_sym():\n    return 99\n",
+    )
+    .unwrap();
+    fs::remove_file(lane.join("src/doomed.py")).unwrap();
+    run_json(&lane, &["--json", "seed", "--sync-delta"]);
+
+    // 1. CLI `devmap --json cypher` must succeed on the stacked lane and reflect delta edits.
+    let node_json = run_json(&lane, &["--json", "cypher", "MATCH (a) RETURN a LIMIT 200"]);
+    assert_eq!(node_json["ok"], Value::Bool(true), "{node_json}");
+    let names: Vec<&str> = node_json["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["a_name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"alpha"),
+        "modified symbol missing: {names:?}"
+    );
+    assert!(
+        names.contains(&"added_sym"),
+        "added symbol missing: {names:?}"
+    );
+    assert!(
+        !names.contains(&"doomed_sym"),
+        "deleted symbol must be omitted: {names:?}"
+    );
+    assert!(
+        node_json["source_freshness"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("stacked delta")),
+        "stacked CLI cypher JSON must carry delta source_freshness: {node_json}"
+    );
+
+    // 2. CLI `devmap cypher` (human-readable text mode) must also succeed and include added_sym.
+    let text_out = run_devmap(&lane, &["cypher", "MATCH (a) RETURN a LIMIT 200"]);
+    assert!(
+        text_out.status.success(),
+        "devmap cypher text mode failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&text_out.stdout),
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        stdout.contains("added_sym"),
+        "expected added_sym in text output:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("doomed_sym"),
+        "doomed_sym must not appear in text output:\n{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

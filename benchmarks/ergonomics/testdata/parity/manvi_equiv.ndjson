@@ -4,7 +4,7 @@
 {"kind":"tool.result","call_id":"c1","tool":"devcouncil_impact","is_error":false,"text":"caller_a.go:10 caller_b.go:20 caller_c.go"}
 {"kind":"step.usage","input_tokens":200,"output_tokens":20}
 {"kind":"tool.start","call_id":"c2","tool":"devcouncil_read_file","arguments":{"path":"missing.go"}}
-{"kind":"tool.result","call_id":"c2","tool":"devcouncil_read_file","is_error":true,"text":"file not found: miss"}
+{"kind":"tool.result","call_id":"c2","tool":"devcouncil_read_file","is_error":true,"text":"unknown tool: miss_x"}
 {"kind":"step.usage","input_tokens":300,"output_tokens":20}
 {"kind":"tool.start","call_id":"c3","tool":"devcouncil_grep","arguments":{"pattern":"truncateRunes"}}
 {"kind":"tool.result","call_id":"c3","tool":"devcouncil_grep","is_error":false,"text":"pkg/text/truncate.go:42: func truncateRunes(s string, n int) string { return s }"}
