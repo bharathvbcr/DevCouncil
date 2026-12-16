@@ -113,6 +113,7 @@ mod literals_take_a_hyphen_leading_query;
 mod manifest_assets_parity;
 mod manifest_is_written_once;
 mod mcp_over_real_stdio;
+mod member_access_shadowing;
 mod min_rung_flag;
 mod missing_index_diagnostics;
 mod outside_index_and_leaf_answers;

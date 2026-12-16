@@ -198,6 +198,7 @@ fn maybe_push_name_reference_inner(
     if ref_kind == ReferenceKind::Type && name.chars().all(|character| character == '_') {
         return;
     }
+    let receiver_expr = member_access_receiver(node, source);
     // A local destructured from a call's result, `const { goBack } = useNav()`,
     // named as a value (`{ goBack }`, `[goBack]`, `onClick={goBack}`) is the
     // member `useNav().goBack`, not a local whose value is unknown: recorded
@@ -206,7 +207,7 @@ fn maybe_push_name_reference_inner(
     if ref_kind == ReferenceKind::Name
         && matches!(lang, "javascript" | "typescript" | "tsx")
         && matches!(node.kind(), "identifier" | "shorthand_property_identifier")
-        && member_access_receiver(node, source).is_none()
+        && receiver_expr.is_none()
     {
         if let Some((member, receiver)) = js_destructured_call_member(node, source) {
             references.push(ExtractedReference {
@@ -226,7 +227,10 @@ fn maybe_push_name_reference_inner(
             return;
         }
     }
-    if ref_kind == ReferenceKind::Name && name_is_shadowed_by_local(node, source, &name) {
+    if ref_kind == ReferenceKind::Name
+        && receiver_expr.is_none()
+        && name_is_shadowed_by_local(node, source, &name)
+    {
         return;
     }
     // A Go struct literal's key names a field of that struct, not a symbol.
@@ -237,7 +241,6 @@ fn maybe_push_name_reference_inner(
     {
         return;
     }
-    let receiver_expr = member_access_receiver(node, source);
     references.push(ExtractedReference {
         name,
         kind: ref_kind,

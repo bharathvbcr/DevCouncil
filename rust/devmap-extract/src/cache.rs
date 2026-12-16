@@ -1168,7 +1168,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `string`, regex literals as `RegExp`). A v134 JS/TS payload omits those
 /// bindings, leaving builtin value receivers in `uninferred_receiver`.
 /// (Pull request #587 stamped 134 on its branch; the wave 12 merge takes 135.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "135";
+///
+/// v136 guards `name_is_shadowed_by_local` in `maybe_push_name_reference_inner`
+/// on `receiver_expr.is_none()` so qualified member reads and writes (such as
+/// `val state by vm.state.collectAsState()` or `self.count = count`) are no
+/// longer dropped when an enclosing-scope local or parameter shares the member
+/// name. A v135 payload omits those qualified `Name` references.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "136";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
