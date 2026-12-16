@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
 )
@@ -246,7 +245,18 @@ func checkRepoPath(p string) error {
 	return nil
 }
 
-var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
+func isFullSHA40(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < 40; i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
 
 // Head is the commit the index was built at, which is the post-image of the
 // change: blast always measures against it. It is the text after the last
@@ -259,7 +269,7 @@ func (b *Blast) Head() string {
 	if at < 0 {
 		return ""
 	}
-	if head := b.Change[at+2:]; fullSHA.MatchString(head) {
+	if head := b.Change[at+2:]; isFullSHA40(head) {
 		return head
 	}
 	return ""

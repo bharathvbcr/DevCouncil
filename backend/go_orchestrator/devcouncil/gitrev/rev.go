@@ -9,18 +9,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
-)
-
-var (
-	zeroSHARe   = regexp.MustCompile(`^0+$`)
-	refTokenRe  = regexp.MustCompile(`^[A-Za-z0-9._/@~^-]+$`)
-	shaSyntaxRe = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
-	fullSHARe   = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
-	sha40Re     = regexp.MustCompile(`^[0-9a-f]{40}$`)
 )
 
 // Runner answers one command invocation with bounded stdout.
@@ -69,30 +60,67 @@ func (r SessionRunner) Output(ctx context.Context, _ string, argv ...string) ([]
 // IsRefToken reports whether rev is a non-empty revision token that cannot be
 // parsed by git as a command-line option or carry shell/control characters.
 func IsRefToken(rev string) bool {
-	return rev != "" && !strings.HasPrefix(rev, "-") && refTokenRe.MatchString(rev)
+	if rev == "" || rev[0] == '-' {
+		return false
+	}
+	for i := 0; i < len(rev); i++ {
+		c := rev[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '/' || c == '@' || c == '~' || c == '^' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 // IsFullSHA reports whether s is a full lowercase hexadecimal commit ID
 // (40 chars for SHA-1, up to 64 chars for SHA-256).
 func IsFullSHA(s string) bool {
-	return fullSHARe.MatchString(s)
+	return len(s) >= 40 && len(s) <= 64 && isLowerHex(s)
 }
 
 // IsSHA40 reports whether s is a strict 40-character lowercase hexadecimal
 // Git commit SHA (`^[0-9a-f]{40}$`), as emitted by GitHub Actions pull_request
 // events.
 func IsSHA40(s string) bool {
-	return sha40Re.MatchString(s)
+	return len(s) == 40 && isLowerHex(s)
 }
 
 // IsSHASyntax reports whether s looks like a hexadecimal commit ID prefix/full SHA.
 func IsSHASyntax(s string) bool {
-	return shaSyntaxRe.MatchString(s)
+	if len(s) < 7 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 // IsZeroSHA reports whether s is an all-zero commit ID (e.g. a newly created ref).
 func IsZeroSHA(s string) bool {
-	return zeroSHARe.MatchString(s)
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '0' {
+			return false
+		}
+	}
+	return true
 }
 
 // ResolveRev turns a revision into a full commit ID, refusing anything git

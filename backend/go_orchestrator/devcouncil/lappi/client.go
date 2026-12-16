@@ -33,7 +33,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"regexp"
 	"syscall"
 	"time"
 )
@@ -324,16 +323,40 @@ func isTimeout(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
-// kindPattern bounds what a refusal or error kind may be. Kinds are
-// identifiers (refusal.rs Refusal::kind); anything else is not a kind this
-// client can trust into a record.
-var kindPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+// isValidKind bounds what a refusal or error kind may be: `^[a-z][a-z0-9_]{0,63}$`.
+// Kinds are identifiers (refusal.rs Refusal::kind); anything else is not a kind
+// this client can trust into a record.
+func isValidKind(s string) bool {
+	if len(s) < 1 || len(s) > 64 {
+		return false
+	}
+	if s[0] < 'a' || s[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
 
-// backendPattern bounds a backend name: printable ASCII without whitespace,
-// at most 256 bytes (caller_record.rs opt_str's limit). Names in use include
-// "qd-metal/qwen3.5-2b-base/tessl" (qd-metal/src/backend.rs:52) and an
-// ensemble's "ensemble/<n>[<member>,...]" (qd-runtime/src/ensemble.rs:297).
-var backendPattern = regexp.MustCompile(`^[!-~]{1,256}$`)
+// isValidBackend bounds a backend name: printable ASCII without whitespace,
+// at most 256 bytes (`^[!-~]{1,256}$`, caller_record.rs opt_str's limit). Names
+// in use include "qd-metal/qwen3.5-2b-base/tessl" (qd-metal/src/backend.rs:52)
+// and an ensemble's "ensemble/<n>[<member>,...]" (qd-runtime/src/ensemble.rs:297).
+func isValidBackend(s string) bool {
+	if len(s) < 1 || len(s) > 256 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '!' || s[i] > '~' {
+			return false
+		}
+	}
+	return true
+}
 
 var errUnparseable = errors.New("reply unparseable")
 
@@ -390,7 +413,7 @@ func parseFailure(top map[string]jsontext.Value, field string, reading Reading) 
 		return unparseable()
 	}
 	var kind string
-	if strictDecode(body["kind"], &kind) != nil || !kindPattern.MatchString(kind) {
+	if strictDecode(body["kind"], &kind) != nil || !isValidKind(kind) {
 		return unparseable()
 	}
 	// The message and the rest of the body are not kept: a refusal echoes
@@ -407,7 +430,7 @@ func parseAnswer(top map[string]jsontext.Value, specs []SlotSpec) Result {
 		return unparseable()
 	}
 	var backend string
-	if strictDecode(top["backend"], &backend) != nil || !backendPattern.MatchString(backend) {
+	if strictDecode(top["backend"], &backend) != nil || !isValidBackend(backend) {
 		return unparseable()
 	}
 	var degraded bool

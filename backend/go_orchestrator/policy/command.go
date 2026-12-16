@@ -6,32 +6,33 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 )
 
-// Git-safety patterns, ported from DevCouncil. Compiled once: they are checked
-// on every shell command the harness runs.
+// Git-safety patterns, ported from DevCouncil. Compiled lazily on first
+// command check so processes that never evaluate shell commands pay no init cost.
 var (
-	hardResetProtectedRe   = regexp.MustCompile(`\bgit\s+reset\s+--hard\s+(origin/)?(main|master)\b`)
-	forcePushFlagRe        = regexp.MustCompile(`\bgit\s+push\b.*(\s--force(-with-lease)?\b|\s-f\b)`)
-	forcePushPlusRefspecRe = regexp.MustCompile(`\bgit\s+push\s+\S+\s+\+\S`)
-	remotePushRe           = regexp.MustCompile(`\bgit\s+push\b`)
-	pushDryRunFlagRe       = regexp.MustCompile(`(?:^|\s)(?:--dry-run|-n)(?:\s|$)`)
-	protectedBranchPushRe  = regexp.MustCompile(`\bgit\s+push\s+\S+\s+((head:)?(main|master)|(main|master):\S+)\b`)
+	hardResetProtectedRe   = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+reset\s+--hard\s+(origin/)?(main|master)\b`) })
+	forcePushFlagRe        = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+push\b.*(\s--force(-with-lease)?\b|\s-f\b)`) })
+	forcePushPlusRefspecRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+push\s+\S+\s+\+\S`) })
+	remotePushRe           = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+push\b`) })
+	pushDryRunFlagRe       = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?:^|\s)(?:--dry-run|-n)(?:\s|$)`) })
+	protectedBranchPushRe  = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+push\s+\S+\s+((head:)?(main|master)|(main|master):\S+)\b`) })
 
-	uvRunDirFlagRe = regexp.MustCompile(`^(uv\s+run)((?:\s+(?:--project|--directory|-p)\s+\S+)+)(\s+.+)$`)
+	uvRunDirFlagRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^(uv\s+run)((?:\s+(?:--project|--directory|-p)\s+\S+)+)(\s+.+)$`) })
 	// A directory change at the head of a clause, including inside a subshell
 	// or group — `(cd ..; echo x > f)` moves where f lands just as surely, and
 	// was missed while the rung only matched the clause's first word — and when
 	// spelled through `builtin` or `command`.
-	cdSegmentRe = regexp.MustCompile(`^(?:[({]\s*)*(?:(?:builtin|command)\s+)?(?:cd|pushd|popd)(?:\s|$|[;)}])`)
+	cdSegmentRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^(?:[({]\s*)*(?:(?:builtin|command)\s+)?(?:cd|pushd|popd)(?:\s|$|[;)}])`) })
 	// Trailing shell redirections break glob matching against patterns like
 	// "dev map *". Stripped for matching only, in a loop, so the pattern itself
 	// stays single-clause and cannot backtrack pathologically.
-	redirectTailRe = regexp.MustCompile(`(?: \d*(?:>>|>\||>|<|&>|&>>) ?\S+| \d*>&\d+)$`)
+	redirectTailRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?: \d*(?:>>|>\||>|<|&>|&>>) ?\S+| \d*>&\d+)$`) })
 )
 
 // devBinaries are the executable names normalised back to a bare "dev", so a
@@ -502,7 +503,7 @@ func (g CommandGate) noteDirectoryChanges(f *clauseFindings, command, normalized
 	// on the ground that it "cannot write" — true of the cd itself, and beside
 	// the point, because it decides where every relative path *after* it
 	// writes. See RuleCommandDirectoryChange.
-	if peel := peelCommand(shellWords(command)); cdSegmentRe.MatchString(normalized) || peel.chdir != "" {
+	if peel := peelCommand(shellWords(command)); cdSegmentRe().MatchString(normalized) || peel.chdir != "" {
 		f.noteUnreadable(g.noteHardRules(deny(RuleCommandDirectoryChange,
 			"Changing the working directory is not allowed: every relative path in this command "+
 				"would then resolve somewhere other than where the gate judged it. Use paths "+
@@ -1091,20 +1092,20 @@ func gitSafetyVariant(lowered, taskID string) (Decision, bool) {
 		strings.Contains(lowered, "git_config_key_") {
 		return deny(RuleCommandBypassFlag, "Modifying or unsetting git config environment overrides (GIT_CONFIG_PARAMETERS) is not allowed.", lowered, taskID), true
 	}
-	if hardResetProtectedRe.MatchString(lowered) {
+	if hardResetProtectedRe().MatchString(lowered) {
 		return deny(RuleCommandProtectedReset, "Protected branch hard resets are not allowed.", lowered, taskID), true
 	}
 	// The refspec form (`git push origin +HEAD:master`) forces a
 	// non-fast-forward update without carrying --force.
-	if forcePushFlagRe.MatchString(lowered) || forcePushPlusRefspecRe.MatchString(lowered) {
+	if forcePushFlagRe().MatchString(lowered) || forcePushPlusRefspecRe().MatchString(lowered) {
 		return deny(RuleCommandForcePush, "Force pushes are not allowed.", lowered, taskID), true
 	}
 	// Non-dry-run remote pushes are soft-denied so autonomous agents cannot
 	// push without an explicit human grant.
-	if remotePushRe.MatchString(lowered) && !pushDryRunFlagRe.MatchString(lowered) {
+	if remotePushRe().MatchString(lowered) && !pushDryRunFlagRe().MatchString(lowered) {
 		return deny(RuleCommandRemotePush, "Remote git pushes require explicit authorization.", lowered, taskID), true
 	}
-	if protectedBranchPushRe.MatchString(lowered) {
+	if protectedBranchPushRe().MatchString(lowered) {
 		return warn(RuleCommandProtectedPush,
 			"Direct pushes to protected branches should go through verification gates.", lowered, taskID), true
 	}
@@ -2068,13 +2069,13 @@ func NormalizeAllowlistCommandInRoot(command, root string) string {
 		return normalized
 	}
 	for {
-		stripped := redirectTailRe.ReplaceAllString(normalized, "")
+		stripped := redirectTailRe().ReplaceAllString(normalized, "")
 		if stripped == normalized {
 			break
 		}
 		normalized = stripped
 	}
-	if m := uvRunDirFlagRe.FindStringSubmatch(normalized); m != nil {
+	if m := uvRunDirFlagRe().FindStringSubmatch(normalized); m != nil {
 		normalized = m[1] + m[3]
 	}
 
