@@ -367,11 +367,19 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 		return g.judgeCmdString(&f, cs, normalized, task, taskID, depth)
 	}
 	g.noteUnverifiableOperands(&f, command, normalized, taskID)
-	if d, found := f.verdict(); found {
-		return d
+	// What the gate could not read outranks the held soft git-safety refusal;
+	// that refusal outranks what was noted from inside a substitution. A
+	// warning from a span reported first would let this clause's own push run
+	// without a grant, since only Deny blocks:
+	// `git push origin feat $(git push origin main --dry-run)`.
+	if f.unreadable != nil {
+		return *f.unreadable
 	}
 	if softGitSafety != nil {
 		return *softGitSafety
+	}
+	if d, found := f.verdict(); found {
+		return d
 	}
 
 	return g.matchAllowlists(command, raw, normalized, task, taskID)
@@ -970,6 +978,20 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 	if dq := shellDequote(normalized); dq != normalized {
 		add(dq)
 	}
+	// Each variant is also read with its redirections removed, and that
+	// reading dequoted: a redirection may stand between git and its
+	// subcommand (`git 2>&1 push`, `'git' >/dev/null push`), and the rules
+	// below match the two by adjacency. Dequoting after the redirections are
+	// gone also reads a command string handed to a shell
+	// (`sh -c 'git 2>&1 push origin feat'`). Extra readings only add refusals.
+	for _, v := range append([]string(nil), variants...) {
+		if stripped := withoutRedirections(v); stripped != v {
+			add(stripped)
+			if dq := shellDequote(stripped); dq != stripped {
+				add(dq)
+			}
+		}
+	}
 	// Each variant is also read with git's global options removed. The rules
 	// below are written against `git <subcommand> …` and matched by adjacency,
 	// so anything git accepts between the two hides the subcommand from them:
@@ -984,10 +1006,24 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 			add(stripped)
 		}
 	}
+	// The dry-run exemption from command.remote_push is read once, from the
+	// line as written: a dequoted reading would hand `"-n"` the exemption the
+	// written line does not earn.
+	pushIsDryRun := everyGitPushIsDryRun(normalized)
+	// A refusal from any reading outranks a warning from an earlier one.
+	var warned *Decision
 	for _, variant := range variants {
-		if d, fired := gitSafetyVariant(strings.ToLower(variant), taskID); fired {
-			return d, true
+		if d, fired := gitSafetyVariant(strings.ToLower(variant), taskID, pushIsDryRun); fired {
+			if d.Action == Deny {
+				return d, true
+			}
+			if warned == nil {
+				warned = &d
+			}
 		}
+	}
+	if warned != nil {
+		return *warned, true
 	}
 	if gitCommitShortNoVerify(normalized) {
 		return deny(RuleCommandBypassFlag, "Skipping verification hooks (`git commit -n`) is not allowed.", normalized, taskID), true
@@ -1083,7 +1119,7 @@ func stripGitGlobalOptions(command string) string {
 	return strings.Join(out, " ")
 }
 
-func gitSafetyVariant(lowered, taskID string) (Decision, bool) {
+func gitSafetyVariant(lowered, taskID string, pushIsDryRun bool) (Decision, bool) {
 	if strings.Contains(lowered, "--no-gpg-sign") {
 		return deny(RuleCommandBypassFlag, "Skipping commit signing (--no-gpg-sign) is not allowed.", lowered, taskID), true
 	}
@@ -1107,8 +1143,10 @@ func gitSafetyVariant(lowered, taskID string) (Decision, bool) {
 		return deny(RuleCommandForcePush, "Force pushes are not allowed.", lowered, taskID), true
 	}
 	// Non-dry-run remote pushes are soft-denied so autonomous agents cannot
-	// push without an explicit human grant.
-	if remotePushRe().MatchString(lowered) && !pushDryRunFlagRe().MatchString(lowered) {
+	// push without an explicit human grant. The exemption needs a dry-run flag
+	// in the line and, read from the words of every git push in it, a dry run
+	// git itself would see (everyGitPushIsDryRun).
+	if remotePushRe().MatchString(lowered) && !(pushDryRunFlagRe().MatchString(lowered) && pushIsDryRun) {
 		return deny(RuleCommandRemotePush, "Remote git pushes require explicit authorization.", lowered, taskID), true
 	}
 	if protectedBranchPushRe().MatchString(lowered) {

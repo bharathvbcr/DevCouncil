@@ -229,3 +229,79 @@ fi
 		t.Fatalf("unexpected degraded reasons: %v", res.Degraded)
 	}
 }
+
+// manifestFakeWithGraph is a fake devmap whose manifest writes graphJSON as
+// code_graph.json at generation 5.
+func manifestFakeWithGraph(t *testing.T, graphJSON string) *Client {
+	t.Helper()
+	dir := t.TempDir()
+	script := `#!/bin/sh
+graph_out=""
+map_out=""
+cmd=""
+prev=""
+for a in "$@"; do
+  case "$prev" in
+    --output) map_out="$a"; prev=""; continue;;
+    --graph-output) graph_out="$a"; prev=""; continue;;
+  esac
+  case "$a" in
+    --output|--graph-output) prev="$a";;
+    status|manifest) cmd="$a";;
+  esac
+done
+if [ "$cmd" = "status" ]; then
+  echo '{"db_path":"x","generation_id":5,"node_count":200,"edge_count":400,"is_fresh":true}'
+  exit 0
+fi
+if [ "$cmd" = "manifest" ]; then
+  echo '{}' > "$map_out"
+  cat > "$graph_out" <<'JSON'
+` + graphJSON + `
+JSON
+  echo '{"generation_id": 5}'
+  exit 0
+fi
+`
+	bin := filepath.Join(dir, "devmap")
+	writeFakeBinary(t, bin, script)
+	return New(bin, dir)
+}
+
+// A size-capped export is a stub whose lists are empty because they were not
+// exported, not because nothing is unwired: it must not read as a clean result.
+func TestStructuralManifestRefusesSizeCappedGraphStub(t *testing.T) {
+	c := manifestFakeWithGraph(t, `{
+  "dead_clusters": [], "dead_clusters_incomplete": null, "dead_clusters_truncated": 0,
+  "edges": [], "nodes": [], "unreachable_files": [], "unwired_candidates": [],
+  "meta": {
+    "graph_export_incomplete_reason": "oversized: verbose code_graph.json would be 200 bytes, over the 100-byte export ceiling",
+    "graph_export_stub": true,
+    "graph_export_bytes": 200,
+    "graph_export_limit_bytes": 100,
+    "generation_id": 5
+  }
+}`)
+	res, err := c.StructuralManifest(context.Background())
+	if err == nil {
+		t.Fatalf("StructuralManifest accepted a size-capped stub as complete: %+v", res)
+	}
+	if !strings.Contains(err.Error(), "oversized") {
+		t.Fatalf("error does not carry the export's reason: %v", err)
+	}
+}
+
+// A full export with nothing unwired stays a clean, empty answer.
+func TestStructuralManifestAcceptsEmptyFullExport(t *testing.T) {
+	c := manifestFakeWithGraph(t, `{
+  "dead_clusters": [], "unreachable_files": [], "unwired_candidates": [],
+  "meta": {"devmap_rust": {"generation_id": 5, "analysis_status": "ok"}}
+}`)
+	res, err := c.StructuralManifest(context.Background())
+	if err != nil {
+		t.Fatalf("StructuralManifest: %v", err)
+	}
+	if len(res.UnwiredCandidates) != 0 || len(res.UnreachableFiles) != 0 || len(res.Degraded) != 0 {
+		t.Fatalf("unexpected result for an empty full export: %+v", res)
+	}
+}
