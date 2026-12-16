@@ -634,7 +634,7 @@ fn f(opt: Option<Result<Wrap, u32>>, s: MyStruct) {
                 ) {
                     let text = &source[node.start_byte()..node.end_byte()];
                     let with_table = is_defining_name_with_table(node, table);
-                    let fallback = is_defining_name_fallback(node);
+                    let fallback = is_defining_name_fallback(node, Some("rust"));
                     assert_eq!(
                         with_table,
                         fallback,
