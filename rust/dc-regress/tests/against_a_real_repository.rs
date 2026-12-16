@@ -289,6 +289,7 @@ fn an_ambiguous_bare_symptom_is_refused_with_sorted_capped_candidates() {
             qualified_name: "src/a.rs::A.run".into(),
             file_path: "src/a.rs".into(),
             distance: 0,
+            confidence: 1.0,
         }],
         basis: BlobIdentity::Unknown,
         resolves_to: vec![
@@ -351,6 +352,7 @@ fn a_unique_symptom_populates_resolved_targets() {
             qualified_name: "src/lib.rs::helper".into(),
             file_path: "src/lib.rs".into(),
             distance: 0,
+            confidence: 1.0,
         }],
         basis: BlobIdentity::Blob(head_blob),
         resolves_to: vec!["src/lib.rs::helper".into()],
