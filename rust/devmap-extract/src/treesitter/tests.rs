@@ -4442,3 +4442,94 @@ fn the_walk_deadline_is_armed_again_after_a_kotlin_recovery() {
         "the deadline must be armed when the outer file finishes"
     );
 }
+
+#[test]
+fn rust_pattern_constructors_are_not_recorded_as_local_bindings() {
+    let source = r#"
+use std::cmp::Reverse;
+
+enum Event {
+    UserEvent(u32),
+    Other,
+}
+
+struct Wrap(u32);
+struct Pair {
+    first: u32,
+    second: u32,
+}
+
+fn handle(opt: Option<Result<Wrap, u32>>, rev: Reverse<u32>, ev: Event, p: Pair) {
+    if let Some(Ok(Wrap(inner))) = opt {
+        let _ = Some(Ok::<_, u32>(Wrap(inner)));
+    }
+    match opt {
+        Some(Err(err_val)) => {
+            let _ = Err::<u32, _>(err_val);
+        }
+        _ => {}
+    }
+    let Reverse(rev_val) = rev;
+    let _ = Reverse(rev_val);
+    if let Event::UserEvent(code) = ev {
+        let _ = code;
+    }
+    use Event::UserEvent;
+    if let UserEvent(bare_code) = ev {
+        let _ = UserEvent(bare_code);
+    }
+    let Pair { first, second: renamed } = p;
+    let _ = (first, renamed);
+}
+"#;
+    let ext = crate::extract_file("patterns.rs", source);
+    let local_names: Vec<&str> = ext.local_bindings.iter().map(|b| b.name.as_str()).collect();
+    let scope_local_names: Vec<&str> = ext
+        .scope_locals
+        .iter()
+        .map(|(_, name)| name.as_str())
+        .collect();
+
+    for forbidden in ["Some", "Ok", "Err", "Reverse", "UserEvent", "Wrap", "Pair"] {
+        assert!(
+            !local_names.contains(&forbidden),
+            "pattern constructor {forbidden:?} must not be emitted in local_bindings: {local_names:?}"
+        );
+        assert!(
+            !scope_local_names.contains(&forbidden),
+            "pattern constructor {forbidden:?} must not be emitted in scope_locals: {scope_local_names:?}"
+        );
+    }
+    for expected in [
+        "inner",
+        "err_val",
+        "rev_val",
+        "code",
+        "bare_code",
+        "renamed",
+    ] {
+        assert!(
+            scope_local_names.contains(&expected),
+            "bound pattern variable {expected:?} must still be recorded in scope_locals: {scope_local_names:?}"
+        );
+    }
+
+    // A genuinely bound variable in a tuple_struct_pattern that is called
+    // must still be recorded in `local_bindings`, while `Some` must not.
+    let called_src =
+        "fn run(opt: Option<fn()>) { if let Some(cb) = opt { cb(); let _ = Some(cb); } }\n";
+    let called_ext = crate::extract_file("called_pat.rs", called_src);
+    let called_locals: Vec<&str> = called_ext
+        .local_bindings
+        .iter()
+        .map(|b| b.name.as_str())
+        .collect();
+    assert!(
+        called_locals.contains(&"cb"),
+        "called pattern variable `cb` must be in local_bindings: {called_locals:?}"
+    );
+    assert!(
+        !called_locals.contains(&"Some"),
+        "constructor `Some` must not be in local_bindings: {called_locals:?}"
+    );
+}

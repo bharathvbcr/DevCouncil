@@ -627,6 +627,11 @@ impl Resolver {
                             }
                         }
                     }
+                    // Set when `local_binding_at` aborts a bare call so the
+                    // unresolved emission block below classifies it as
+                    // `LocalBinding` even when `scope_declares_local` misses an
+                    // outer-function or closure-local binding.
+                    let mut local_binding_miss = false;
                     if call.receiver_expr.is_none() && resolution.is_none() {
                         if let Some(target_symbol) = self.local_extracted_callee(
                             &ext.file_path,
@@ -674,6 +679,7 @@ impl Resolver {
                             let typed_non_invokable = family == LangFamily::Java
                                 || (family == LangFamily::Kotlin && binding.declared_type.is_some());
                             if !typed_non_invokable {
+                                local_binding_miss = true;
                                 resolution = Some(Arc::new(Resolution::Unresolved {
                                     reason: "the callee is a local binding whose value is not known".to_string(),
                                 }));
@@ -2710,6 +2716,8 @@ impl Resolver {
                             }
                         } else if typed_member_absent {
                             UnresolvedClass::UnresolvedMember
+                        } else if local_binding_miss {
+                            UnresolvedClass::LocalBinding
                         } else {
                             cpp_class
                                 .or(csharp_class)
