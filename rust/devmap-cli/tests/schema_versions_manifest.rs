@@ -5,6 +5,7 @@
 
 use devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
 use devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION;
+use devmap_query::contract::HOST_CONTRACT_VERSION;
 use devmap_query::stacked::STACK_FORMAT_VERSION;
 use devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
 use devmap_store::schema::{CURRENT_SCHEMA_VERSION, MIN_READER_SCHEMA_VERSION};
@@ -57,5 +58,10 @@ fn manifest_pins_every_devmap_schema_and_format_constant() {
         m["devmap_formats"]["stack_lease_format"].as_u64(),
         Some(u64::from(STACK_FORMAT_VERSION)),
         "devmap_formats.stack_lease_format disagrees with STACK_FORMAT_VERSION"
+    );
+    assert_eq!(
+        m["devmap_formats"]["host_contract_version"].as_u64(),
+        Some(u64::from(HOST_CONTRACT_VERSION)),
+        "devmap_formats.host_contract_version disagrees with HOST_CONTRACT_VERSION"
     );
 }

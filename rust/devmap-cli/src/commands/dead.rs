@@ -2,7 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read, WIDEN_BUDGET,
+    emit_text_footer, emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read,
+    ReadStore, TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -22,6 +23,12 @@ pub(crate) struct Args {
     /// Minimum confidence in [0, 1] for dead-symbol rows.
     #[arg(long, default_value_t = 0.0)]
     pub(crate) min_confidence: f32,
+    /// Scope dead-code findings to changes since this git revision (e.g. origin/main, HEAD~1).
+    #[arg(long, value_name = "REV")]
+    pub(crate) since: Option<String>,
+    /// Diff HEAD against the persisted generation for `--since` instead of filtering to touched files.
+    #[arg(long, default_value_t = false)]
+    pub(crate) delta: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -31,26 +38,55 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         languages,
         kinds,
         min_confidence,
+        since,
+        delta,
     } = args;
     let filter = devmap_query::NameQueryFilter::new(paths, languages, kinds)?;
     let store = open_for_read(cli)?;
-    let payload =
-        store
-            .engine()
-            .dead_symbols_filtered(*budget, filter.as_ref(), *min_confidence)?;
+    let options = devmap_query::DeadQueryOptions {
+        filter: filter.as_ref(),
+        min_confidence: *min_confidence,
+        since: since.as_deref(),
+        delta: *delta,
+    };
+    let payload = store
+        .engine()
+        .dead_symbols_with_options(*budget, &options)?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&payload)?)?;
     } else {
-        emit_dead(&payload, cli.verbose);
-        store.warn_incomplete()?;
+        emit_dead(&payload, cli.verbose, &store)?;
     }
     Ok(())
 }
 
-fn emit_dead(resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>, verbose: bool) {
+fn emit_dead(
+    resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>,
+    verbose: bool,
+    store: &ReadStore,
+) -> anyhow::Result<()> {
     if let ResolutionAvailability::Unavailable { reason } = &resp.resolution {
         emit_unavailable(reason);
-        return;
+        store.warn_incomplete()?;
+        return Ok(());
+    }
+    if let Some(basis) = resp.delta_basis.as_ref() {
+        let mode = match basis.mode {
+            devmap_query::DeltaMode::Touched => "touched",
+            devmap_query::DeltaMode::Delta => "delta",
+        };
+        let base_sha = basis.base_sha.as_deref().unwrap_or("unresolved");
+        outln!(
+            "delta basis: since={} mode={} base_sha={} base_gen={:?} head_gen={:?}",
+            basis.since,
+            mode,
+            base_sha,
+            basis.base_generation_id,
+            basis.head_generation_id
+        );
+        if let Some(reason) = basis.delta_incomplete.as_deref() {
+            outln!("delta incomplete: {reason}");
+        }
     }
     // Two tiers, named — a single undifferentiated list is how a 0.4
     // `only_ambiguous_callers` row used to read as "safe to delete".
@@ -94,6 +130,10 @@ fn emit_dead(resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>, ve
     emit_dead_clusters(resp);
     emit_unreachable_files(resp);
     emit_unwired_candidates(resp);
+    emit_text_footer(
+        &TextFooter::freshness_and_lane(Some(&resp.source_freshness), Some(store)),
+        verbose,
+    )
 }
 
 /// The population the list never examined, one line per language.
@@ -138,15 +178,20 @@ fn excluded_lines(excluded: Option<&devmap_analyze::ExcludedPopulation>) -> Vec<
 }
 
 fn emit_dead_row(row: &devmap_analyze::DeadSymbolReport) {
+    let tag = match row.delta_status {
+        Some(devmap_analyze::DeltaStatus::New) => "[new] ",
+        Some(devmap_analyze::DeltaStatus::Expanded) => "[expanded] ",
+        None => "",
+    };
     match row.exemption_reason.as_deref() {
         Some(reason) if !reason.is_empty() => outln!(
-            "{:.2}  {}::{}  ({reason})",
+            "{tag}{:.2}  {}::{}  ({reason})",
             row.confidence,
             row.file_path,
             row.symbol_name
         ),
         _ => outln!(
-            "{:.2}  {}::{}",
+            "{tag}{:.2}  {}::{}",
             row.confidence,
             row.file_path,
             row.symbol_name
@@ -393,6 +438,7 @@ mod tests {
                 note: None,
                 scope: None,
                 recovery: None,
+                delta_basis: None,
             }
         }
         let joined = |resp| dead_cluster_lines(&resp).join("\n");
@@ -466,6 +512,7 @@ mod tests {
             scope: None,
             recovery: None,
             access_accounting: None,
+            delta_basis: None,
         };
 
         // Populated unreachable files & unwired candidates

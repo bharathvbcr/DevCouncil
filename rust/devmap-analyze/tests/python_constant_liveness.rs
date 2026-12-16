@@ -96,17 +96,29 @@ fn a_constant_read_only_at_module_level_is_live() {
     );
 }
 
-/// The reported constant, read in its own module, and one read only through a
-/// commented import.
+/// The reported constant, read in its own module, stays live; the constant read
+/// only through a commented import in `tests/test_ledger.py` is production-dead
+/// and classified as `TestedOnly` with 1 test caller (confirming the import edge
+/// resolved and Pass 2 attributed it to `test_ledger`).
 #[test]
 fn a_constant_read_in_its_module_or_through_an_import_is_live() {
     let reports = corpus();
-    for constant in ["REQUIRED_CONTROLS", "DEFAULT_LEDGER_PATH"] {
-        assert!(
-            finding(&reports, "pkg/ledger.py", constant).is_none(),
-            "{constant} has a reader: {reports:?}"
-        );
-    }
+    assert!(
+        finding(&reports, "pkg/ledger.py", "REQUIRED_CONTROLS").is_none(),
+        "REQUIRED_CONTROLS has a production reader: {reports:?}"
+    );
+    let tested_only = finding(&reports, "pkg/ledger.py", "DEFAULT_LEDGER_PATH")
+        .expect("DEFAULT_LEDGER_PATH is only read by tests/test_ledger.py");
+    assert_eq!(
+        tested_only.test_reachability,
+        Some(TestReachability::TestedOnly),
+        "DEFAULT_LEDGER_PATH should be classified as tested_only: {tested_only:?}"
+    );
+    assert_eq!(
+        tested_only.test_caller_count,
+        Some(1),
+        "DEFAULT_LEDGER_PATH should have 1 test caller (test_ledger): {tested_only:?}"
+    );
 }
 
 /// A type alias written as an assignment and read only in annotations — the

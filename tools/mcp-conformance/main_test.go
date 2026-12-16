@@ -37,6 +37,9 @@ func TestHelperProcess(t *testing.T) {
 		_ = child.Start()
 		time.Sleep(30 * time.Second)
 		return
+	case "persistent-ok", "persistent-slow", "persistent-tool-error", "persistent-notification":
+		runPersistentHelper(mode)
+		return
 	}
 
 	sc := bufio.NewScanner(os.Stdin)
@@ -570,5 +573,294 @@ func TestRunCLIPreservesLargeIntegerRequestIDs(t *testing.T) {
 	}, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("expected exit 0 for large integer ID, got %d\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+}
+
+func runPersistentHelper(mode string) {
+	sc := bufio.NewScanner(os.Stdin)
+	pid := os.Getpid()
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var req struct {
+			ID     any            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.UseNumber()
+		if err := dec.Decode(&req); err != nil {
+			return
+		}
+		if req.ID == nil {
+			// Notification (e.g. notifications/initialized): no response.
+			continue
+		}
+		if mode == "persistent-notification" && req.Method == "tools/call" {
+			notif, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "notifications/progress",
+				"params":  map[string]any{"progress": 1},
+			})
+			_, _ = fmt.Fprintln(os.Stdout, string(notif))
+		}
+		if mode == "persistent-slow" && req.Method == "tools/call" {
+			time.Sleep(25 * time.Millisecond)
+		}
+		var resp map[string]any
+		switch req.Method {
+		case "initialize":
+			resp = map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"protocolVersion": "2025-11-25",
+					"serverInfo":      map[string]any{"name": "helper", "pid": pid},
+				},
+			}
+		case "tools/call":
+			toolName, _ := req.Params["name"].(string)
+			if mode == "persistent-tool-error" && toolName == "devmap_impact" {
+				resp = map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"isError": true,
+						"content": []any{map[string]any{"type": "text", "text": "boom"}},
+					},
+				}
+			} else {
+				resp = map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"isError": false,
+						"content": []any{map[string]any{"type": "text", "text": "ok"}},
+						"structuredContent": map[string]any{
+							"tool": toolName,
+							"pid":  pid,
+						},
+					},
+				}
+			}
+		default:
+			resp = map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"error": map[string]any{
+					"code":    -32601,
+					"message": "method not found",
+				},
+			}
+		}
+		data, _ := json.Marshal(resp)
+		_, _ = fmt.Fprintln(os.Stdout, string(data))
+	}
+}
+
+func writeTempLatencyTranscript(t *testing.T, tr latencyTranscript) string {
+	t.Helper()
+	data, err := json.Marshal(tr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(t.TempDir(), "latency.json")
+	if err := os.WriteFile(p, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestComputeLatencyStats(t *testing.T) {
+	odd, err := computeLatencyStats([]time.Duration{
+		50 * time.Millisecond,
+		10 * time.Millisecond,
+		30 * time.Millisecond,
+		20 * time.Millisecond,
+		40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if odd.Min != 10*time.Millisecond || odd.Median != 30*time.Millisecond || odd.Max != 50*time.Millisecond {
+		t.Fatalf("odd stats = %+v, want min=10ms median=30ms max=50ms", odd)
+	}
+
+	even, err := computeLatencyStats([]time.Duration{
+		40 * time.Millisecond,
+		10 * time.Millisecond,
+		30 * time.Millisecond,
+		20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if even.Min != 10*time.Millisecond || even.Median != 25*time.Millisecond || even.Max != 40*time.Millisecond {
+		t.Fatalf("even stats = %+v, want min=10ms median=25ms max=40ms", even)
+	}
+
+	if _, err := computeLatencyStats(nil); err == nil {
+		t.Fatalf("expected error for empty samples")
+	}
+}
+
+func TestPersistentSessionReusesSingleProcessAndSkipsNotifications(t *testing.T) {
+	t.Setenv("MCP_CONFORMANCE_HELPER_MODE", "persistent-notification")
+	sess, err := startPersistentSession(os.Args[0], []string{"-test.run=TestHelperProcess"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sess.close(true) }()
+
+	ctx1, cancel1 := contextWithTestTimeout(t)
+	defer cancel1()
+	initResp, _, err := sess.call(ctx1, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params":  map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.notify(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx2, cancel2 := contextWithTestTimeout(t)
+	defer cancel2()
+	callResp, _, err := sess.call(ctx2, buildToolCallRequest(2, latencyProbe{
+		Name:      "devmap_search",
+		Arguments: map[string]any{"query": "helper"},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkToolCallResponse("devmap_search", callResp); err != nil {
+		t.Fatal(err)
+	}
+
+	pid1, ok1 := at(initResp, "result.serverInfo.pid")
+	pid2, ok2 := at(callResp, "result.structuredContent.pid")
+	if !ok1 || !ok2 || !jsonValuesEqual(pid1, pid2) {
+		t.Fatalf("expected single persistent process PID, got init=%v call=%v", pid1, pid2)
+	}
+	if err := sess.close(false); err != nil {
+		t.Fatalf("clean close failed: %v", err)
+	}
+}
+
+func TestRunCLILatencyTranscriptPasses(t *testing.T) {
+	t.Setenv("MCP_CONFORMANCE_HELPER_MODE", "persistent-ok")
+	p := writeTempLatencyTranscript(t, latencyTranscript{
+		Contract: "mcp-latency/v1",
+		Initialize: map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "initialize",
+			"params":  map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{}},
+		},
+		Warmup: &latencyProbe{
+			Name:      "devmap_search",
+			Arguments: map[string]any{"query": "helper"},
+		},
+		Repeats: 5,
+		Probes: []latencyProbe{
+			{Name: "devmap_search", Arguments: map[string]any{"query": "helper"}, BudgetMS: 500},
+			{Name: "devmap_impact", Arguments: map[string]any{"target": "helper"}, BudgetMS: 500},
+			{Name: "devmap_neighbors", Arguments: map[string]any{"targets": []string{"helper"}}, BudgetMS: 500},
+		},
+	})
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"--latency-transcript", p,
+		"--timeout", "5s",
+		"--", os.Args[0], "-test.run=TestHelperProcess",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout.String(), stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{"PASS: devmap_search", "PASS: devmap_impact", "PASS: devmap_neighbors", "PASS: 3/3 latency probes passed"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in stdout, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestRunCLILatencyTranscriptFailsOnBudgetExceeded(t *testing.T) {
+	t.Setenv("MCP_CONFORMANCE_HELPER_MODE", "persistent-slow")
+	p := writeTempLatencyTranscript(t, latencyTranscript{
+		Contract: "mcp-latency/v1",
+		Initialize: map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "initialize",
+			"params":  map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{}},
+		},
+		Repeats: 3,
+		Probes: []latencyProbe{
+			{Name: "devmap_search", Arguments: map[string]any{"query": "helper"}, BudgetMS: 5},
+		},
+	})
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"--latency-transcript", p,
+		"--timeout", "5s",
+		"--", os.Args[0], "-test.run=TestHelperProcess",
+	}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit when min latency exceeds budget, got 0\nstdout:\n%s", stdout.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "FAIL: devmap_search") || !strings.Contains(out, "FAIL: 1/1 latency probes failed") {
+		t.Fatalf("expected budget failure report in stdout, got:\n%s", out)
+	}
+}
+
+func TestRunCLILatencyTranscriptFailsOnToolError(t *testing.T) {
+	t.Setenv("MCP_CONFORMANCE_HELPER_MODE", "persistent-tool-error")
+	p := writeTempLatencyTranscript(t, latencyTranscript{
+		Contract: "mcp-latency/v1",
+		Initialize: map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "initialize",
+			"params":  map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{}},
+		},
+		Repeats: 2,
+		Probes: []latencyProbe{
+			{Name: "devmap_search", Arguments: map[string]any{"query": "helper"}, BudgetMS: 500},
+			{Name: "devmap_impact", Arguments: map[string]any{"target": "helper"}, BudgetMS: 500},
+		},
+	})
+
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"--latency-transcript", p,
+		"--timeout", "5s",
+		"--", os.Args[0], "-test.run=TestHelperProcess",
+	}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatalf("expected non-zero exit when tool returns isError=true, got 0\nstdout:\n%s", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "isError=true") {
+		t.Fatalf("expected isError=true in stdout, got:\n%s", stdout.String())
+	}
+}
+
+func TestRunCLIRejectsBothTranscriptFlags(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := runCLI([]string{
+		"--transcript", "a.json",
+		"--latency-transcript", "b.json",
+		"--", "echo",
+	}, &stdout, &stderr)
+	if code != 2 {
+		t.Fatalf("exit code = %d, want 2\nstderr:\n%s", code, stderr.String())
 	}
 }

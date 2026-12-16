@@ -1,5 +1,9 @@
 [workspace]
 resolver = "3"
+# Experimental Cargo features in member crates must use the reserved `exp-*`
+# prefix, remain disabled in `default` features so release builds never enable
+# unverified prototypes, and map to a registered study in docs/research/ledger.json
+# (enforced by scripts/check-research-ledger.mjs).
 exclude = ["fuzz"]
 members = [
     "dc-glob",
@@ -9,6 +13,7 @@ members = [
     "dc-grep",
     "dc-store",
     "dc-verify",
+    "dc-parse-repair",
     "dc-evidence",
     "dc-parity",
     "dc-regress",

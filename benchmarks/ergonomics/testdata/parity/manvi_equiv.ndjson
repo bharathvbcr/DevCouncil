@@ -1,0 +1,17 @@
+{"kind":"session.start","model":"claude-haiku-5-5"}
+{"kind":"assistant.text","text":"Let me check the callers first."}
+{"kind":"tool.start","call_id":"c1","tool":"devcouncil_impact","arguments":{"symbol":"truncateRunes"}}
+{"kind":"tool.result","call_id":"c1","tool":"devcouncil_impact","is_error":false,"text":"caller_a.go:10 caller_b.go:20 caller_c.go"}
+{"kind":"step.usage","input_tokens":200,"output_tokens":20}
+{"kind":"tool.start","call_id":"c2","tool":"devcouncil_read_file","arguments":{"path":"missing.go"}}
+{"kind":"tool.result","call_id":"c2","tool":"devcouncil_read_file","is_error":true,"text":"file not found: miss"}
+{"kind":"step.usage","input_tokens":300,"output_tokens":20}
+{"kind":"tool.start","call_id":"c3","tool":"devcouncil_grep","arguments":{"pattern":"truncateRunes"}}
+{"kind":"tool.result","call_id":"c3","tool":"devcouncil_grep","is_error":false,"text":"pkg/text/truncate.go:42: func truncateRunes(s string, n int) string { return s }"}
+{"kind":"step.usage","input_tokens":450,"output_tokens":20}
+{"kind":"tool.start","call_id":"c4","tool":"devcouncil_read_file","arguments":{"path":"pkg/text/truncate.go"}}
+{"kind":"tool.result","call_id":"c4","tool":"devcouncil_read_file","is_error":false,"text":"func truncateRunes(s string, n int) string {\n\treturn s[:n]\n}"}
+{"kind":"step.usage","input_tokens":550,"output_tokens":20}
+{"kind":"assistant.text","text":"CALLER callerA "}
+{"kind":"assistant.text","text":"caller_a.go"}
+{"kind":"turn.usage","input_tokens":1500,"output_tokens":80}

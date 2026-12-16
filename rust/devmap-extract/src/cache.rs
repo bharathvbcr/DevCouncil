@@ -1093,11 +1093,34 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// with a `super` receiver. A v125 Java row has none of those calls. (Its
 /// branch did not bump; the merge takes 126.)
 ///
-/// v127 reclassifies intermediate Rust `scoped_identifier` and
+/// v127 skips framework route extraction for test files (`is_test_path`),
+/// excludes comments, string/raw-string literals, and Rust `#[cfg(test)]` /
+/// `#[test]` items via the syntax tree, and adds deterministic `hyper` route
+/// extraction for Rust handlers. A v126 cached payload retains test-fixture
+/// routes and lacks `hyper` endpoints.
+/// (Its branch stamped 124; the merge takes 127.)
+///
+/// v128 makes bare assignment targets language-aware so explicit-declaration
+/// languages (Go, Rust, TypeScript, etc.) and Python `global`/`nonlocal`
+/// scopes emit write, read-write, and subsequent read references for mutated
+/// module variables instead of treating them as shadowing locals, and fixes
+/// `classify_access_mode` for Swift `target` writes and Go/C-family compound
+/// assignment operators (`+=`, `-=`, etc.). A v127 payload omits those
+/// references and misclassifies Swift writes and Go compound assignments.
+/// (Its branch stamped 124; the merge takes 128.)
+///
+/// v129 adds AST-level `ExtractedSymbol::is_test_scoped` tagging for symbols
+/// inside test files (`WiringKind::TestFile`), Rust `#[cfg(test)]` modules and
+/// items (excluding `#[cfg(not(test))]`), and test-harness entry points
+/// (`is_test_harness_reason`). A v128 payload lacks `is_test_scoped` on inline
+/// test helpers and test-scoped symbols.
+/// (Its branch stamped 124; the merge takes 129.)
+///
+/// v130 reclassifies intermediate Rust `scoped_identifier` and
 /// `scoped_type_identifier` module segments from `ReferenceKind::Name` to
 /// `ReferenceKind::TypeQualifier` with `assigned_to: None` so cached Rust
 /// extractions stop emitting spurious `module_path`/`external` prefix rows.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "127";
+pub const EXTRACTION_SCHEMA_VERSION: &str = "130";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
