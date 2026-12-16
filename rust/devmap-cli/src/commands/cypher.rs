@@ -1,5 +1,5 @@
 use crate::cli::Cli;
-use crate::output::{emit_store_answer, open_for_read};
+use crate::output::{open_for_read, ReadStore};
 
 #[derive(clap::Args)]
 #[group(id = "Cypher")]
@@ -29,9 +29,16 @@ impl std::error::Error for JsonRefusal {}
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args { query, limit } = args;
-    let store = open_for_read(cli)?.require_plain()?;
-    let result =
-        devmap_query::cypher::run_from_store(&store, query, *limit, &devmap_query::Cancel::new())?;
+    let read_store = open_for_read(cli)?;
+    let cancel = devmap_query::Cancel::new();
+    let result = match &read_store {
+        ReadStore::Plain(store) => {
+            devmap_query::cypher::run_from_store(store, query, *limit, &cancel)?
+        }
+        ReadStore::Stacked(stacked) => {
+            devmap_query::cypher::run_from_stacked(stacked, query, *limit, &cancel)?
+        }
+    };
     if cli.json {
         let refused_message = (result["ok"].as_bool() == Some(false)).then(|| {
             result["error"]
@@ -39,7 +46,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 .unwrap_or("query refused")
                 .to_string()
         });
-        emit_store_answer(cli, &store, result)?;
+        read_store.emit_answer(cli, result)?;
         if let Some(message) = refused_message {
             return Err(JsonRefusal(message).into());
         }
@@ -70,6 +77,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 String::new()
             }
         );
+        read_store.warn_incomplete()?;
     } else {
         // A refusal is an error exit, not a zero-row success: a caller
         // that scripts this must be able to tell "your query was not
