@@ -557,7 +557,24 @@ type RedirectRefusal struct {
 // scope bound there is no fence, and such a command is left to the rest of the
 // ladder as before. The refusal reuses command.substitution, the rung's word
 // for a write it cannot judge, so no new rule enters the contract.
+// RedirectOptions configures policy bindings for
+// EvaluateRedirectsOpsInRootWithOptions.
+type RedirectOptions struct {
+	// ScopeBound reports whether the caller judges writes against a task's
+	// declared scope.
+	ScopeBound bool
+	// OrgPolicyBound reports whether an active enterprise policy defines
+	// forbidden_changes rules that apply even when no task scope is declared.
+	OrgPolicyBound bool
+}
+
 func EvaluateRedirectsOpsInRoot(command, root, taskID string, scopeBound bool, evalWrite OperationEvaluator, evalSibling SiblingOperationEvaluator) (RedirectRefusal, error) {
+	return EvaluateRedirectsOpsInRootWithOptions(command, root, taskID, RedirectOptions{ScopeBound: scopeBound}, evalWrite, evalSibling)
+}
+
+// EvaluateRedirectsOpsInRootWithOptions is EvaluateRedirectsOpsInRoot with
+// explicit task-scope and org-policy binding options.
+func EvaluateRedirectsOpsInRootWithOptions(command, root, taskID string, opts RedirectOptions, evalWrite OperationEvaluator, evalSibling SiblingOperationEvaluator) (RedirectRefusal, error) {
 	set, err := policy.RedirectWritesInRoot(command, root)
 	targets, opaque := set.Targets, set.Opaque
 	if err != nil {
@@ -713,17 +730,27 @@ func EvaluateRedirectsOpsInRoot(command, root, taskID string, scopeBound bool, e
 			Refused: true,
 		}, nil
 	}
-	if scopeBound && set.Unjudged != "" {
+	if (opts.ScopeBound || opts.OrgPolicyBound) && set.Unjudged != "" {
+		reason := "This task has a declared scope, and this command writes files its text does not name (" +
+			set.Unjudged + "), so they cannot be checked against the scope before it runs. " +
+			"Apply changes to explicit file paths or use your file editing tools instead."
+		if opts.OrgPolicyBound && !opts.ScopeBound {
+			reason = "An active enterprise policy defines forbidden_changes rules, and this command writes files its text does not name (" +
+				set.Unjudged + "), so they cannot be checked against the enterprise policy before it runs. " +
+				"Apply changes to explicit file paths or use your file editing tools instead."
+		} else if opts.OrgPolicyBound && opts.ScopeBound {
+			reason = "This task has a declared scope and an active enterprise policy defines forbidden_changes rules, and this command writes files its text does not name (" +
+				set.Unjudged + "), so they cannot be checked before it runs. " +
+				"Apply changes to explicit file paths or use your file editing tools instead."
+		}
 		return RedirectRefusal{
 			Decision: policy.Decision{
 				Action:   policy.Deny,
 				Rule:     policy.RuleCommandSubstitution,
 				Severity: policy.SeverityOf(policy.RuleCommandSubstitution),
-				Reason: "This task has a declared scope, and this command writes files its text does not name (" +
-					set.Unjudged + "), so they cannot be checked against the scope before it runs. " +
-					"Apply changes to explicit file paths or use your file editing tools instead.",
-				Target: command,
-				TaskID: taskID,
+				Reason:   reason,
+				Target:   command,
+				TaskID:   taskID,
 			},
 			Refused: true,
 		}, nil
