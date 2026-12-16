@@ -205,12 +205,13 @@ fn explore_emits_definition_caller_callee_and_unavailable_warnings() {
         "callees warning must not suggest --depth: {callee_warn}"
     );
 
-    // 3. Call-blind file (Terraform): callers/callees are Unavailable and must
-    // print an unavailable label instead of `0 of 0`.
+    // 3. Call-blind file (CFML, the remaining linked grammar with no call
+    // extractor after #192 gave HCL one): callers/callees are Unavailable and
+    // must print an unavailable label instead of `0 of 0`.
     let blind = scratch("explore-blind");
     std::fs::write(
-        blind.join("main.tf"),
-        "resource \"aws_s3_bucket\" \"data_bucket\" {\n  bucket = \"example\"\n}\n",
+        blind.join("data_bucket.cfm"),
+        "<cfcomponent>\n  <cfset x = 1>\n</cfcomponent>\n",
     )
     .unwrap();
     let _ = run_json(&blind, &["--json", "build", "."]);
@@ -219,7 +220,7 @@ fn explore_emits_definition_caller_callee_and_unavailable_warnings() {
     assert!(
         blind_json["definitions"]["items"][0]["callers"]["resolution"]["Unavailable"]["reason"]
             .is_string(),
-        "call-blind resource should have unavailable callers: {blind_json}"
+        "call-blind file should have unavailable callers: {blind_json}"
     );
     let blind_text = run_text(&blind, &["explore", "data_bucket"]);
     let edge_line = blind_text
