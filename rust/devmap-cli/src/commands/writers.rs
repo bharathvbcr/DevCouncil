@@ -4,7 +4,7 @@ use devmap_query::access_report::{
 
 use crate::cli::Cli;
 use crate::commands::access::compute_writers;
-use crate::output::{emit_store_answer, open_for_read, ReadStore};
+use crate::output::open_for_read;
 
 #[derive(clap::Args)]
 #[group(id = "Writers")]
@@ -33,11 +33,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         args.limit,
     )?;
     if cli.json {
-        let opened = match &store {
-            ReadStore::Plain(s) => s.as_ref(),
-            ReadStore::Stacked(stacked) => stacked.base_store(),
-        };
-        emit_store_answer(cli, opened, report.to_json())?;
+        store.emit_answer(cli, report.to_json())?;
     } else {
         emit_writers_text(&report);
         store.warn_incomplete()?;
@@ -62,12 +58,8 @@ fn emit_writers_text(report: &WritersReport) {
             report.hidden
         );
     }
-    if report.walk_incomplete {
-        if let Some(reason) = &report.walk_incomplete_reason {
-            outln!("  walk_incomplete: {reason}");
-        } else {
-            outln!("  walk_incomplete: true");
-        }
+    if let Some(reason) = &report.walk_incomplete {
+        outln!("  walk_incomplete: {reason}");
     }
     if report.unrecorded_sites > 0 {
         outln!("  unrecorded_sites: {}", report.unrecorded_sites);

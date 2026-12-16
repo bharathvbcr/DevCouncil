@@ -7,7 +7,7 @@ use devmap_query::access_report::{
 use devmap_query::Request;
 
 use crate::cli::Cli;
-use crate::output::{emit_store_answer, open_for_read, ReadStore};
+use crate::output::{open_for_read, ReadStore};
 
 #[derive(clap::Args)]
 #[group(id = "Access")]
@@ -36,11 +36,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         args.limit,
     )?;
     if cli.json {
-        let opened = match &store {
-            ReadStore::Plain(s) => s.as_ref(),
-            ReadStore::Stacked(stacked) => stacked.base_store(),
-        };
-        emit_store_answer(cli, opened, report.to_json())?;
+        store.emit_answer(cli, report.to_json())?;
     } else {
         emit_access_text(&report);
         store.warn_incomplete()?;
@@ -64,14 +60,14 @@ pub(crate) fn compute_access(
         max_depth: depth,
     };
     let resp = engine.impact(req)?;
-    let stacked_incompleteness = match store {
-        ReadStore::Plain(_) => None,
-        ReadStore::Stacked(stacked) => stacked.incompleteness_reason()?,
+    let scan_root = match store {
+        ReadStore::Plain(_) => repo_root,
+        ReadStore::Stacked(stacked) => stacked.worktree_root(),
     };
     Ok(build_access_report(
         &resp,
-        Some(repo_root),
-        stacked_incompleteness,
+        Some(scan_root),
+        None,
         target,
         limit,
     ))
@@ -85,8 +81,25 @@ pub(crate) fn compute_writers(
     budget: u32,
     limit: usize,
 ) -> anyhow::Result<WritersReport> {
-    let access = compute_access(store, repo_root, target, depth, budget, limit)?;
-    Ok(build_writers_report(access))
+    let engine = store.engine();
+    let req = Request {
+        query: target.to_string(),
+        token_budget: budget,
+        min_confidence: 0.0,
+        max_depth: depth,
+    };
+    let resp = engine.impact(req)?;
+    let scan_root = match store {
+        ReadStore::Plain(_) => repo_root,
+        ReadStore::Stacked(stacked) => stacked.worktree_root(),
+    };
+    Ok(build_writers_report(
+        &resp,
+        Some(scan_root),
+        None,
+        target,
+        limit,
+    ))
 }
 
 fn emit_access_text(report: &AccessReport) {
@@ -111,12 +124,8 @@ fn emit_access_text(report: &AccessReport) {
             report.hidden
         );
     }
-    if report.walk_incomplete {
-        if let Some(reason) = &report.walk_incomplete_reason {
-            outln!("  walk_incomplete: {reason}");
-        } else {
-            outln!("  walk_incomplete: true");
-        }
+    if let Some(reason) = &report.walk_incomplete {
+        outln!("  walk_incomplete: {reason}");
     }
     if report.unrecorded_sites > 0 {
         outln!("  unrecorded_sites: {}", report.unrecorded_sites);

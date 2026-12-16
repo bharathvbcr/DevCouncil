@@ -2979,15 +2979,16 @@ pub(crate) fn dispatch_with_stacked(
                 min_confidence: 0.0,
                 max_depth: depth,
             })?;
-            let repo_root = store.latest_repo_root()?;
-            let stacked_incompleteness = match stacked {
-                Some(s) => s.incompleteness_reason()?,
-                None => None,
+            let repo_root: Option<std::path::PathBuf> = match stacked {
+                Some(s) => Some(s.worktree_root().to_path_buf()),
+                None => store.latest_repo_root()?.map(std::path::PathBuf::from),
             };
+            // Stacked lane incompleteness is attached once by `lane_answer` via
+            // `StackedStore::attach_incompleteness`, matching every other lane tool.
             let report = devmap_query::access_report::build_access_report(
                 &resp,
-                repo_root.as_deref().map(std::path::Path::new),
-                stacked_incompleteness,
+                repo_root.as_deref(),
+                None,
                 &target,
                 limit,
             );
@@ -3005,19 +3006,17 @@ pub(crate) fn dispatch_with_stacked(
                 min_confidence: 0.0,
                 max_depth: depth,
             })?;
-            let repo_root = store.latest_repo_root()?;
-            let stacked_incompleteness = match stacked {
-                Some(s) => s.incompleteness_reason()?,
-                None => None,
+            let repo_root: Option<std::path::PathBuf> = match stacked {
+                Some(s) => Some(s.worktree_root().to_path_buf()),
+                None => store.latest_repo_root()?.map(std::path::PathBuf::from),
             };
-            let access = devmap_query::access_report::build_access_report(
+            let report = devmap_query::access_report::build_writers_report(
                 &resp,
-                repo_root.as_deref().map(std::path::Path::new),
-                stacked_incompleteness,
+                repo_root.as_deref(),
+                None,
                 &target,
                 limit,
             );
-            let report = devmap_query::access_report::build_writers_report(access);
             Ok(report.to_json())
         }
         IpcCommand::Trace {
