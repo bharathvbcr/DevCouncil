@@ -105,7 +105,7 @@ func (s *SlicePRResult) Head() string {
 	if at < 0 {
 		return ""
 	}
-	if head := s.Change[at+2:]; fullSHA.MatchString(head) {
+	if head := s.Change[at+2:]; isFullSHA40(head) {
 		return head
 	}
 	return ""
@@ -181,7 +181,7 @@ func DecodeSlicePR(raw []byte) (*SlicePRResult, error) {
 		return nil, fmt.Errorf("devmap slice-pr lacks required completeness field(s) %s", strings.Join(missing, ", "))
 	}
 
-	if !fullSHA.MatchString(*w.HeadSHA) {
+	if !isFullSHA40(*w.HeadSHA) {
 		return nil, fmt.Errorf("devmap slice-pr head_sha %q is not a 40-character hex commit SHA", *w.HeadSHA)
 	}
 	if *w.Budget < 1 {
@@ -282,7 +282,7 @@ func (c *Client) SlicePR(ctx context.Context, opts SlicePROptions) (*SlicePRResu
 	if opts.Since == "" || strings.HasPrefix(opts.Since, "-") || strings.ContainsAny(opts.Since, "\x00\r\n") {
 		return nil, fmt.Errorf("slice-pr --since needs a revision, got %q", opts.Since)
 	}
-	if opts.ExpectedHeadSHA != "" && !fullSHA.MatchString(opts.ExpectedHeadSHA) {
+	if opts.ExpectedHeadSHA != "" && !isFullSHA40(opts.ExpectedHeadSHA) {
 		return nil, fmt.Errorf("slice-pr expected head SHA %q is not a 40-character hex commit SHA", opts.ExpectedHeadSHA)
 	}
 	budget := opts.Budget
