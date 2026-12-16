@@ -85,6 +85,15 @@
       "language": "go",
       "construct": "package-qualified",
       "caller": "app/main.go::main",
+      "name": "Probes5",
+      "truth": "app/svc/probes5.go::Probes5",
+      "site": "app/main.go:842-855",
+      "form": "call"
+    },
+    {
+      "language": "go",
+      "construct": "package-qualified",
+      "caller": "app/main.go::main",
       "name": "Caller01",
       "truth": "app/svc/svc.go::Caller01",
       "site": "app/main.go:433-447",
@@ -159,7 +168,7 @@
       "caller": "app/main.go::main",
       "name": "Caller11",
       "truth": "app/svc/svc.go::Caller11",
-      "site": "app/main.go:842-856",
+      "site": "app/main.go:857-871",
       "form": "call"
     },
     {
@@ -168,7 +177,7 @@
       "caller": "app/main.go::main",
       "name": "Caller12",
       "truth": "app/svc/svc.go::Caller12",
-      "site": "app/main.go:858-872",
+      "site": "app/main.go:873-887",
       "form": "call"
     },
     {
@@ -601,6 +610,78 @@
       "name": "Name",
       "truth": "app/svc/probes4.go::shallowR.Name",
       "site": "app/svc/probes4.go:533-541",
+      "form": "call"
+    },
+    {
+      "language": "go",
+      "construct": "bare same-package",
+      "caller": "app/svc/probes5.go::Probes5",
+      "name": "embeddedFieldCaller",
+      "truth": "app/svc/probes5.go::embeddedFieldCaller",
+      "site": "app/svc/probes5.go:1709-1743",
+      "form": "call"
+    },
+    {
+      "language": "go",
+      "construct": "bare same-package",
+      "caller": "app/svc/probes5.go::Probes5",
+      "name": "errorMethodProbe",
+      "truth": "app/svc/probes5.go::errorMethodProbe",
+      "site": "app/svc/probes5.go:1799-1820",
+      "form": "call"
+    },
+    {
+      "language": "go",
+      "construct": "bare same-package",
+      "caller": "app/svc/probes5.go::Probes5",
+      "name": "execCommandEnvProbe",
+      "truth": "app/svc/probes5.go::execCommandEnvProbe",
+      "site": "app/svc/probes5.go:1555-1576",
+      "form": "call"
+    },
+    {
+      "language": "go",
+      "construct": "bare same-package",
+      "caller": "app/svc/probes5.go::Probes5",
+      "name": "methodReturnFieldCaller",
+      "truth": "app/svc/probes5.go::methodReturnFieldCaller",
+      "site": "app/svc/probes5.go:1665-1704",
+      "form": "call"
+    },
+    {
+      "language": "go",
+      "construct": "bare same-package",
+      "caller": "app/svc/probes5.go::Probes5",
+      "name": "qualifiedParamFieldCaller",
+      "truth": "app/svc/probes5.go::qualifiedParamFieldCaller",
+      "site": "app/svc/probes5.go:1748-1790",
+      "form": "call"
+    },
+    {
+      "language": "go",
+      "construct": "bare same-package",
+      "caller": "app/svc/probes5.go::Probes5",
+      "name": "rangeFieldCaller",
+      "truth": "app/svc/probes5.go::rangeFieldCaller",
+      "site": "app/svc/probes5.go:1608-1629",
+      "form": "call"
+    },
+    {
+      "language": "go",
+      "construct": "bare same-package",
+      "caller": "app/svc/probes5.go::Probes5",
+      "name": "typeSwitchFieldCaller",
+      "truth": "app/svc/probes5.go::typeSwitchFieldCaller",
+      "site": "app/svc/probes5.go:1634-1660",
+      "form": "call"
+    },
+    {
+      "language": "go",
+      "construct": "param receiver",
+      "caller": "app/svc/probes5.go::methodReturnFieldCaller",
+      "name": "fetchLeaf",
+      "truth": "app/svc/probes5.go::fieldHolder.fetchLeaf",
+      "site": "app/svc/probes5.go:677-690",
       "form": "call"
     },
     {
@@ -1121,6 +1202,16 @@
         "app/svc/probes4.go::lockCaller",
         "app/svc/probes4.go::shallowR.Name",
         "app/svc/probes4.go::typeOnlyCaller",
+        "app/svc/probes5.go",
+        "app/svc/probes5.go::Probes5",
+        "app/svc/probes5.go::embeddedFieldCaller",
+        "app/svc/probes5.go::errorMethodProbe",
+        "app/svc/probes5.go::execCommandEnvProbe",
+        "app/svc/probes5.go::fieldHolder.fetchLeaf",
+        "app/svc/probes5.go::methodReturnFieldCaller",
+        "app/svc/probes5.go::qualifiedParamFieldCaller",
+        "app/svc/probes5.go::rangeFieldCaller",
+        "app/svc/probes5.go::typeSwitchFieldCaller",
         "app/svc/svc.go",
         "app/svc/svc.go::Caller01",
         "app/svc/svc.go::Caller03",
@@ -1214,6 +1305,11 @@
         {
           "caller": "app/main.go::main",
           "callee": "app/svc/probes4.go::Probes4",
+          "impls": []
+        },
+        {
+          "caller": "app/main.go::main",
+          "callee": "app/svc/probes5.go::Probes5",
           "impls": []
         },
         {
@@ -1509,6 +1605,46 @@
           "impls": []
         },
         {
+          "caller": "app/svc/probes5.go::Probes5",
+          "callee": "app/svc/probes5.go::embeddedFieldCaller",
+          "impls": []
+        },
+        {
+          "caller": "app/svc/probes5.go::Probes5",
+          "callee": "app/svc/probes5.go::errorMethodProbe",
+          "impls": []
+        },
+        {
+          "caller": "app/svc/probes5.go::Probes5",
+          "callee": "app/svc/probes5.go::execCommandEnvProbe",
+          "impls": []
+        },
+        {
+          "caller": "app/svc/probes5.go::Probes5",
+          "callee": "app/svc/probes5.go::methodReturnFieldCaller",
+          "impls": []
+        },
+        {
+          "caller": "app/svc/probes5.go::Probes5",
+          "callee": "app/svc/probes5.go::qualifiedParamFieldCaller",
+          "impls": []
+        },
+        {
+          "caller": "app/svc/probes5.go::Probes5",
+          "callee": "app/svc/probes5.go::rangeFieldCaller",
+          "impls": []
+        },
+        {
+          "caller": "app/svc/probes5.go::Probes5",
+          "callee": "app/svc/probes5.go::typeSwitchFieldCaller",
+          "impls": []
+        },
+        {
+          "caller": "app/svc/probes5.go::methodReturnFieldCaller",
+          "callee": "app/svc/probes5.go::fieldHolder.fetchLeaf",
+          "impls": []
+        },
+        {
           "caller": "app/svc/svc.go::Caller01",
           "callee": "app/util/util.go::Target01",
           "impls": []
@@ -1772,6 +1908,11 @@
         "app/svc/probes4.go::midR",
         "app/svc/probes4.go::outerR",
         "app/svc/probes4.go::shallowR",
+        "app/svc/probes5.go::Command",
+        "app/svc/probes5.go::embedBase",
+        "app/svc/probes5.go::embedOuter",
+        "app/svc/probes5.go::fieldHolder",
+        "app/svc/probes5.go::fieldLeaf",
         "app/svc/svc.go::Repo",
         "app/svc/svc.go::SQLRepo",
         "app/svc/svc.go::Service",
@@ -1822,6 +1963,11 @@
         {
           "type": "app/svc/probes4.go::outerR",
           "base": "app/svc/probes4.go::shallowR",
+          "kind": "embeds"
+        },
+        {
+          "type": "app/svc/probes5.go::embedOuter",
+          "base": "app/svc/probes5.go::embedBase",
           "kind": "embeds"
         },
         {

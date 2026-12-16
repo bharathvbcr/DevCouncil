@@ -117,7 +117,14 @@ use super::*;
 /// class with the local-binding reason; stored unresolved classes in every
 /// family are stale. (Pull request #575 did not bump; the wave 7 merge takes
 /// 22.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "22";
+/// 23: Go `Name` member references (field accesses and method values) resolve
+/// through extraction v133's `GoFacts::member_sites` and `GoModel` instead of
+/// bare-name receiver matching, `error`-typed receivers answer `.Error()` in
+/// `go_member`, and a call or member on an external package
+/// (`exec.Command(..).Dir`) types `External`, so stored Go edges and
+/// unresolved classes are stale. (Pull request #582 did not bump; the wave 9
+/// merge takes 23.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "23";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -3044,7 +3051,14 @@ impl Resolver {
                         edges.extend(self.resolve_entry_name_reference(ext, reference));
                         continue;
                     }
-                    if let Some(edge) = self.resolve_name_reference(ext, family, reference) {
+                    let mut go_ref_unresolved: Option<(UnresolvedClass, String)> = None;
+                    if let Some(edge) = self.resolve_name_reference(
+                        ext,
+                        family,
+                        reference,
+                        go_index.as_ref(),
+                        &mut go_ref_unresolved,
+                    ) {
                         edges.push(edge);
                         continue;
                     }
@@ -3267,28 +3281,35 @@ impl Resolver {
                     } else {
                         (None, None)
                     };
+                    let (go_ref_class, go_ref_reason) = match go_ref_unresolved {
+                        Some((class, reason)) => (Some(class), Some(reason)),
+                        None => (None, None),
+                    };
                     unresolved.push(UnresolvedReference {
                         source_file: ext.file_path.clone(),
                         source_symbol,
                         callee_name: name.to_string(),
                         kind: UnresolvedKind::Reference,
                         resolution: Arc::new(Resolution::Unresolved {
-                            reason: java_reason.or(csharp_ref_reason).unwrap_or_else(|| {
-                                format!(
-                                    "no resolution rung matched {:?} reference {:?} in {} family {:?}{}",
-                                    reference.kind,
-                                    name,
-                                    ext.file_path,
-                                    family,
-                                    if type_parameter_doubt {
-                                        ": possibly a type parameter"
-                                    } else {
-                                        ""
-                                    }
-                                )
-                            }),
+                            reason: go_ref_reason
+                                .or(java_reason)
+                                .or(csharp_ref_reason)
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "no resolution rung matched {:?} reference {:?} in {} family {:?}{}",
+                                        reference.kind,
+                                        name,
+                                        ext.file_path,
+                                        family,
+                                        if type_parameter_doubt {
+                                            ": possibly a type parameter"
+                                        } else {
+                                            ""
+                                        }
+                                    )
+                                }),
                         }),
-                        class: csharp_ref_class.unwrap_or(class),
+                        class: go_ref_class.or(csharp_ref_class).unwrap_or(class),
                         receiver: reference.receiver_expr.clone(),
                         site: Some(SiteBytes::of(&reference.span)),
                     });

@@ -9,6 +9,9 @@
 # from 0.40 confident_tier_unproven to 0.90 via the per-language scope eligibility matrix.
 # 2026-12-15: kotlin fell from 24 rows (3 false positives) to 23 (2) once #512 made
 # bare assignment targets language-aware, so a mutated module variable gets its write reference.
+# 2026-12-15: tsx fell from 17 rows (2 false positives) to 16 (1), kotlin from 23 (2) to 21 (2),
+# and python from 67 (1) to 66 (1) after excluding uncertain 0.4-tier callers from seeding or
+# re-enqueuing iterative dead-code peeling.
 # language	rows	false_positive
 c	3	0
 cpp	2	0
@@ -16,11 +19,11 @@ csharp	2	0
 go	2	0
 java	1	0
 javascript	4	0
-kotlin	23	2
+kotlin	21	2
 php	2	0
-python	67	1
+python	66	1
 ruby	2	0
 rust	5	0
 swift	9	0
-tsx	17	2
+tsx	16	1
 typescript	84	3
