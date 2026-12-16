@@ -972,8 +972,9 @@ impl Resolver {
     pub(super) fn receiver_is_property_path(receiver: &str) -> bool {
         !receiver.is_empty()
             && receiver.split('.').all(|segment| {
-                !segment.is_empty()
-                    && segment
+                let ident = segment.strip_prefix('$').unwrap_or(segment);
+                !ident.is_empty()
+                    && ident
                         .chars()
                         .all(|character| character.is_ascii_alphanumeric() || character == '_')
             })

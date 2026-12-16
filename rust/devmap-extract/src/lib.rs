@@ -109,6 +109,10 @@ mod kotlinsemi;
 // template's text parse, and Svelte 5 `{@attach}` attributes.
 #[cfg(feature = "parse")]
 mod sveltetext;
+// Svelte store payload type extraction (`Readable<T>`, `Writable<T>`,
+// `writable<T>`, `readable<T>`, `derived`, and custom store factories).
+#[cfg(feature = "parse")]
+mod sveltestores;
 // Same-length grammar-quirk repairs for TypeScript/TSX, Rust, and Shell.
 #[cfg(feature = "parse")]
 mod parse_repair;

@@ -253,6 +253,8 @@ mod semantic_scope_and_identity;
 #[cfg(feature = "parse")]
 mod shell_source_resolves;
 #[cfg(feature = "parse")]
+mod svelte_store_resolution;
+#[cfg(feature = "parse")]
 mod swift_close_attack;
 #[cfg(feature = "parse")]
 mod swift_modules;

@@ -2348,6 +2348,29 @@ pub struct RustScopeFacts {
     pub absorbed_super_sites: Vec<(usize, usize)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SvelteStorePayloadKind {
+    /// A variable, parameter, or destructured prop binding whose value is a
+    /// Svelte store carrying `payload_type`.
+    Binding,
+    /// An interface or type alias extending/aliasing `Readable<T>` or
+    /// `Writable<T>` (e.g., `interface FeatureStore extends Readable<FeatureState>`).
+    StoreType,
+    /// A factory function returning a custom store with `subscribe` backed by
+    /// `writable<T>` or `readable<T>` (e.g., `function createRepoStore()`).
+    Factory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SvelteStorePayload {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub kind: SvelteStorePayloadKind,
+    pub payload_type: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Extraction {
     pub file_path: String,
@@ -2405,6 +2428,12 @@ pub struct Extraction {
     /// Explicit template type arguments recorded at C++ call sites (`fn<T>()`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cpp_call_type_args: Vec<CppCallTypeArg>,
+    /// Unwrapped nominal payload types for Svelte stores declared in this file
+    /// (`Readable<T>`/`Writable<T>` annotations, interfaces extending them,
+    /// `writable<T>`/`readable<T>`/`derived` initializers, and custom store
+    /// factories returning `subscribe`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub svelte_store_payloads: Vec<SvelteStorePayload>,
     /// Structured `typealias` records a Swift file declares, sorted. A member
     /// alias (`extension Depot { typealias Stock = Lot }`) stores its owning
     /// type (`Depot`) and target (`Lot`) so the resolver resolves it inside

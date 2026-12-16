@@ -91,6 +91,13 @@ impl FileObjects {
         index
     }
 
+    pub(super) fn alias_target(&self, name: &str) -> Option<&str> {
+        let [decl] = self.declarations.get(name)?.as_slice() else {
+            return None;
+        };
+        decl.alias_of.as_deref()
+    }
+
     /// `name` and every name that is, transitively, an alias of it declared in
     /// this file. Bounded by the file's own alias count and cycle-safe.
     fn family<'a>(&'a self, name: &'a str) -> Vec<&'a str> {
