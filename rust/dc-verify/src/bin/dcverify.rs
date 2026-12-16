@@ -77,6 +77,21 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if args.first().is_some_and(|arg| arg == "serve") {
+        if args.len() > 1 {
+            let json = serialize_error("serve takes no arguments");
+            dc_proc::respond!("{json}");
+            return ExitCode::from(2);
+        }
+        return match serve_stdio() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                let json = serialize_error(&message);
+                dc_proc::respond!("{json}");
+                ExitCode::from(2)
+            }
+        };
+    }
     match run(&args) {
         Ok(json) => {
             dc_proc::respond!("{json}");
@@ -171,12 +186,23 @@ fn run(args: &[String]) -> Result<String, String> {
             root.as_deref().map(std::path::Path::new),
         ),
         Some(other) => Err(format!(
-            "unknown command {other:?} (check, health, evidence-check, --version, -V, -v, version)"
+            "unknown command {other:?} (check, health, serve, evidence-check, --version, -V, -v, version)"
         )),
     }
 }
 
 fn check(
+    planned: &[String],
+    coverage_path: Option<&str>,
+    strict_coverage: bool,
+    root: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let raw = read_bounded(std::io::stdin(), "the diff")?;
+    check_bytes(&raw, planned, coverage_path, strict_coverage, root)
+}
+
+fn check_bytes(
+    raw: &[u8],
     planned: &[String],
     coverage_path: Option<&str>,
     strict_coverage: bool,
@@ -203,8 +229,10 @@ fn check(
     // The read stops at MAX_CHECK_BYTES (32 MiB, the host's git diff cap).
     // One byte over is `exceeds N bytes` and is not parsed. Valid UTF-8 is
     // borrowed; only a lossy decode allocates a second copy.
-    let raw = read_bounded(std::io::stdin(), "the diff")?;
-    let diff = decode_lossy(&raw);
+    if raw.len() > MAX_CHECK_BYTES {
+        return Err(format!("the diff exceeds {MAX_CHECK_BYTES} bytes"));
+    }
+    let diff = decode_lossy(raw);
 
     let files = parse_unified(&diff).map_err(|e| {
         format!(
@@ -791,4 +819,451 @@ fn to_wire_coverage_gaps(gaps: &[dc_verify::rigor::CoverageGap]) -> Vec<WireCove
             uncovered_lines: g.uncovered_lines.clone(),
         })
         .collect()
+}
+
+/// Maximum line size accepted by `dcverify serve`: `MAX_CHECK_BYTES` (32 MiB)
+/// plus 2 MiB for JSON-RPC framing and escaped diff characters.
+const MAX_SERVE_FRAME_BYTES: usize = MAX_CHECK_BYTES + (2 << 20);
+
+/// Maximum concurrent `check` requests served simultaneously in `dcverify serve`.
+const MAX_CONCURRENT_SERVE_CHECKS: usize = 8;
+
+#[derive(serde::Deserialize)]
+struct RpcRequest {
+    #[serde(default)]
+    jsonrpc: String,
+    #[serde(default)]
+    id: Option<serde_json::Value>,
+    method: String,
+    #[serde(default)]
+    params: serde_json::Value,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ServeCheckParams {
+    #[serde(default)]
+    diff: String,
+    #[serde(default)]
+    planned: Vec<String>,
+    #[serde(default)]
+    coverage_path: Option<String>,
+    #[serde(default)]
+    strict_coverage: bool,
+    #[serde(default)]
+    root: Option<String>,
+}
+
+struct InFlightSlot {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct ConcurrencyGate {
+    state: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+    limit: usize,
+}
+
+impl ConcurrencyGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(0),
+            cv: std::sync::Condvar::new(),
+            limit,
+        }
+    }
+
+    fn acquire(&self) {
+        let mut active = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *active >= self.limit {
+            active = self
+                .cv
+                .wait(active)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *active += 1;
+    }
+
+    fn release(&self) {
+        let mut active = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        self.cv.notify_one();
+    }
+}
+
+enum BoundedLine {
+    Eof,
+    Line(Vec<u8>),
+    TooLarge,
+}
+
+fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    limit: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut out = Vec::new();
+    let mut oversized = false;
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if out.is_empty() && !oversized {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(if oversized {
+                BoundedLine::TooLarge
+            } else {
+                BoundedLine::Line(out)
+            });
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            if !oversized {
+                if out.len().saturating_add(pos) > limit {
+                    oversized = true;
+                } else {
+                    out.extend_from_slice(&buf[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            return Ok(if oversized {
+                BoundedLine::TooLarge
+            } else {
+                BoundedLine::Line(out)
+            });
+        }
+        let n = buf.len();
+        if !oversized {
+            if out.len().saturating_add(n) > limit {
+                oversized = true;
+                out.clear();
+            } else {
+                out.extend_from_slice(buf);
+            }
+        }
+        reader.consume(n);
+    }
+}
+
+fn write_rpc_line<W: std::io::Write>(
+    writer: &std::sync::Arc<std::sync::Mutex<W>>,
+    value: &serde_json::Value,
+) -> Result<(), String> {
+    let mut encoded =
+        serde_json::to_vec(value).map_err(|e| format!("serializing rpc response: {e}"))?;
+    encoded.push(b'\n');
+    let mut guard = writer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .write_all(&encoded)
+        .map_err(|e| format!("writing rpc response: {e}"))?;
+    guard
+        .flush()
+        .map_err(|e| format!("flushing rpc response: {e}"))
+}
+
+fn rpc_error_value(id: Option<serde_json::Value>, code: i32, message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id.unwrap_or(serde_json::Value::Null),
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    })
+}
+
+fn health_value() -> Result<serde_json::Value, String> {
+    serde_json::to_value(HealthResponse {
+        ok: true,
+        id: COMPONENT_ID.to_string(),
+        component: IDENTITY.to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        verifier: IDENTITY.to_string(),
+        schema_version: SCHEMA_VERSION,
+        evidence_schema_versions: vec![dc_evidence::SCHEMA_VERSION],
+    })
+    .map_err(|e| format!("serializing health response: {e}"))
+}
+
+fn serve_stdio() -> Result<(), String> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let _ = serve_streams(
+        std::io::BufReader::new(stdin.lock()),
+        std::io::BufWriter::new(stdout),
+    )?;
+    Ok(())
+}
+
+fn serve_streams<R, W>(mut reader: R, writer: W) -> Result<W, String>
+where
+    R: std::io::BufRead,
+    W: std::io::Write + Send + 'static,
+{
+    let writer = std::sync::Arc::new(std::sync::Mutex::new(writer));
+    let gate = std::sync::Arc::new(ConcurrencyGate::new(MAX_CONCURRENT_SERVE_CHECKS));
+    let inflight: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, InFlightSlot>>,
+    > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+
+    loop {
+        handles.retain(|h| !h.is_finished());
+        let line = match read_bounded_line(&mut reader, MAX_SERVE_FRAME_BYTES) {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::TooLarge) => {
+                let err = rpc_error_value(
+                    None,
+                    -32600,
+                    &format!("request frame exceeded {MAX_SERVE_FRAME_BYTES} bytes"),
+                );
+                write_rpc_line(&writer, &err)?;
+                continue;
+            }
+            Ok(BoundedLine::Line(bytes)) => bytes,
+            Err(e) => return Err(format!("reading rpc request: {e}")),
+        };
+
+        let trimmed = line
+            .iter()
+            .copied()
+            .skip_while(u8::is_ascii_whitespace)
+            .collect::<Vec<u8>>();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let req: RpcRequest = match serde_json::from_slice(&trimmed) {
+            Ok(req) => req,
+            Err(e) => {
+                let err = rpc_error_value(None, -32700, &format!("invalid JSON-RPC frame: {e}"));
+                write_rpc_line(&writer, &err)?;
+                continue;
+            }
+        };
+
+        if req.jsonrpc != "2.0" {
+            if let Some(id) = req.id {
+                let err = rpc_error_value(Some(id), -32600, "jsonrpc must be \"2.0\"");
+                write_rpc_line(&writer, &err)?;
+            }
+            continue;
+        }
+
+        match req.method.as_str() {
+            "notifications/cancelled" => {
+                if let Some(target_id) =
+                    req.params.get("id").or_else(|| req.params.get("requestId"))
+                {
+                    let key = target_id.to_string();
+                    let guard = inflight
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(slot) = guard.get(&key) {
+                        slot.cancelled
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+            "notifications/initialized" => {}
+            "initialize" => {
+                let Some(id) = req.id else { continue };
+                let reply = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "ok": true,
+                        "id": COMPONENT_ID,
+                        "component": IDENTITY,
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "verifier": IDENTITY,
+                        "schema_version": SCHEMA_VERSION,
+                        "evidence_schema_versions": [dc_evidence::SCHEMA_VERSION],
+                        "capabilities": {
+                            "serve": true,
+                            "cancel": true,
+                            "concurrent": true,
+                        }
+                    }
+                });
+                write_rpc_line(&writer, &reply)?;
+            }
+            "health" => {
+                let Some(id) = req.id else { continue };
+                let reply = match health_value() {
+                    Ok(val) => serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": val,
+                    }),
+                    Err(msg) => rpc_error_value(Some(id), -32603, &msg),
+                };
+                write_rpc_line(&writer, &reply)?;
+            }
+            "check" => {
+                let Some(id) = req.id else { continue };
+                let params: ServeCheckParams = match serde_json::from_value(req.params) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let err = rpc_error_value(
+                            Some(id),
+                            -32602,
+                            &format!("invalid check params: {e}"),
+                        );
+                        write_rpc_line(&writer, &err)?;
+                        continue;
+                    }
+                };
+
+                gate.acquire();
+                let key = id.to_string();
+                let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                {
+                    let mut guard = inflight
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.insert(
+                        key.clone(),
+                        InFlightSlot {
+                            cancelled: std::sync::Arc::clone(&cancelled),
+                        },
+                    );
+                }
+
+                let writer_clone = std::sync::Arc::clone(&writer);
+                let gate_clone = std::sync::Arc::clone(&gate);
+                let inflight_clone = std::sync::Arc::clone(&inflight);
+                let handle = std::thread::spawn(move || {
+                    let reply = if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                        rpc_error_value(Some(id), -32800, "request cancelled")
+                    } else {
+                        match check_bytes(
+                            params.diff.as_bytes(),
+                            &params.planned,
+                            params.coverage_path.as_deref(),
+                            params.strict_coverage,
+                            params.root.as_deref().map(std::path::Path::new),
+                        ) {
+                            Ok(raw_json) => {
+                                if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                                    rpc_error_value(Some(id), -32800, "request cancelled")
+                                } else {
+                                    match serde_json::from_str::<serde_json::Value>(&raw_json) {
+                                        Ok(val) => serde_json::json!({
+                                            "jsonrpc": "2.0",
+                                            "id": id,
+                                            "result": val,
+                                        }),
+                                        Err(e) => rpc_error_value(
+                                            Some(id),
+                                            -32603,
+                                            &format!("internal check serialization error: {e}"),
+                                        ),
+                                    }
+                                }
+                            }
+                            Err(msg) => rpc_error_value(Some(id), -32000, &msg),
+                        }
+                    };
+                    let _ = write_rpc_line(&writer_clone, &reply);
+                    {
+                        let mut guard = inflight_clone
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.remove(&key);
+                    }
+                    gate_clone.release();
+                });
+                handles.push(handle);
+            }
+            other => {
+                if let Some(id) = req.id {
+                    let err =
+                        rpc_error_value(Some(id), -32601, &format!("unknown method {other:?}"));
+                    write_rpc_line(&writer, &err)?;
+                }
+            }
+        }
+    }
+
+    for handle in handles {
+        let _ = handle.join();
+    }
+    let writer = std::sync::Arc::try_unwrap(writer)
+        .map_err(|_| "active writer reference remained after joining workers".to_string())?
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(writer)
+}
+
+#[cfg(test)]
+mod serve_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn serve_handles_initialize_health_and_concurrent_checks() {
+        let diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let input = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"health","params":{}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"check","params":{"diff":diff,"planned":["src/lib.rs"]}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"check","params":{"diff":diff,"planned":["other.rs"]}}),
+        );
+        let out =
+            serve_streams(Cursor::new(input.into_bytes()), Vec::new()).expect("serve_streams");
+        let text = String::from_utf8(out).expect("utf8");
+        let replies: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json"))
+            .collect();
+        assert_eq!(replies.len(), 4);
+
+        let by_id = |id: i64| -> &serde_json::Value {
+            replies
+                .iter()
+                .find(|r| r.get("id").and_then(serde_json::Value::as_i64) == Some(id))
+                .expect("reply with id")
+        };
+
+        assert_eq!(by_id(1)["result"]["capabilities"]["serve"], true);
+        assert_eq!(by_id(2)["result"]["schema_version"], SCHEMA_VERSION);
+        assert_eq!(by_id(3)["result"]["ok"], true);
+        assert_eq!(
+            by_id(3)["result"]["in_scope"],
+            serde_json::json!(["src/lib.rs"])
+        );
+        assert_eq!(
+            by_id(4)["result"]["orphans"],
+            serde_json::json!(["src/lib.rs"])
+        );
+    }
+
+    #[test]
+    fn serve_rejects_malformed_diff_and_continues_serving() {
+        let good_diff = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        let input = format!(
+            "{}\n{}\n",
+            serde_json::json!({"jsonrpc":"2.0","id":10,"method":"check","params":{"diff":"not a valid diff\n"}}),
+            serde_json::json!({"jsonrpc":"2.0","id":11,"method":"check","params":{"diff":good_diff,"planned":["a.rs"]}}),
+        );
+        let out =
+            serve_streams(Cursor::new(input.into_bytes()), Vec::new()).expect("serve_streams");
+        let text = String::from_utf8(out).expect("utf8");
+        let replies: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json"))
+            .collect();
+        assert_eq!(replies.len(), 2);
+        let r10 = replies.iter().find(|r| r["id"] == 10).unwrap();
+        assert!(r10.get("error").is_some());
+        let r11 = replies.iter().find(|r| r["id"] == 11).unwrap();
+        assert_eq!(r11["result"]["ok"], true);
+    }
 }

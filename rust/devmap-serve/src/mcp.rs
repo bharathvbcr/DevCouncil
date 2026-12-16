@@ -4800,6 +4800,7 @@ async fn call_tool(
         }
     };
     let db_path = attribution.store.clone();
+    let index_generation = engine.latest_generation_id().ok().flatten().map(i64::from);
     let candidates = store.candidate_roots();
 
     // The flag is the caller's: a stdio session holds a second handle so a
@@ -4864,13 +4865,21 @@ async fn call_tool(
                 None,
                 latency_ms(),
             );
-            Ok(tool_success(
-                &name,
-                value,
-                &attribution,
-                &candidates,
-                repo_path.is_some(),
-            ))
+            let reply_generation = value
+                .get("generation_id")
+                .and_then(Value::as_i64)
+                .or(index_generation);
+            let mut result =
+                tool_success(&name, value, &attribution, &candidates, repo_path.is_some());
+            if let Some(obj) = result.as_object_mut() {
+                let mut meta = Map::new();
+                meta.insert("db_path".into(), json!(db_path.display().to_string()));
+                if let Some(gen) = reply_generation {
+                    meta.insert("index_generation".into(), json!(gen));
+                }
+                obj.insert("_meta".into(), Value::Object(meta));
+            }
+            Ok(result)
         }
         Ok(Ok(Err(err))) => {
             let message = err.to_string();
