@@ -33,4 +33,17 @@ func TestKindAndBackendASCIIParity(t *testing.T) {
 			t.Errorf("isValidBackend(%q) = %v, want %v", s, got, want)
 		}
 	}
+
+	// Exhaustive 256-byte sweep across first, middle, and trailing positions.
+	for b := 0; b < 256; b++ {
+		ch := string([]byte{byte(b)})
+		for _, s := range []string{ch, ch + "a", "a" + ch + "b", "a" + ch} {
+			if got, want := isValidKind(s), kindRE.MatchString(s); got != want {
+				t.Errorf("isValidKind(%q) = %v, want %v", s, got, want)
+			}
+			if got, want := isValidBackend(s), backendRE.MatchString(s); got != want {
+				t.Errorf("isValidBackend(%q) = %v, want %v", s, got, want)
+			}
+		}
+	}
 }
