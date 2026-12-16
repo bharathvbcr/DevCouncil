@@ -10,7 +10,7 @@
  * Generated targets:
  *   - agents/antigravity/rule.md
  *   - backend/go_orchestrator/devcouncil/agents/library/rules/devcouncil.md
- *   - backend/go_orchestrator/devcouncil/integrate/integrate.go (cursorRule constant)
+ *   - backend/go_orchestrator/devcouncil/integrate/integrate.go (legacyCursorRule constant)
  *   - rust/devmap-cli/skills/devmap/SKILL.md
  *   - rust/devmap-cli/skills/devmap-debugging/SKILL.md
  *   - rust/devmap-cli/skills/devmap-exploring/SKILL.md
@@ -240,23 +240,23 @@ export function formatGoBacktickString(value) {
   return tokens.join(" + ");
 }
 
-/** Updates the `const cursorRule = ...` declaration inside integrate.go. */
+/** Updates the `const legacyCursorRule = ...` declaration inside integrate.go. */
 export function renderIntegrateGo(existingGo, cursorRuleText) {
-  const startRe = /^const cursorRule = /m;
+  const startRe = /^const legacyCursorRule = /m;
   const startMatch = startRe.exec(existingGo);
   if (!startMatch) {
-    throw new AssetGenError(`${INTEGRATE_GO_REL}: could not find 'const cursorRule = '`);
+    throw new AssetGenError(`${INTEGRATE_GO_REL}: could not find 'const legacyCursorRule = '`);
   }
   const startIdx = startMatch.index;
-  // Find the next top-level comment or declaration after cursorRule.
+  // Find the next top-level comment or declaration after legacyCursorRule.
   const nextMarker = "\n// Run configures one host.";
   const endIdx = existingGo.indexOf(nextMarker, startIdx);
   if (endIdx === -1) {
     throw new AssetGenError(
-      `${INTEGRATE_GO_REL}: could not find end of cursorRule before '// Run configures one host.'`,
+      `${INTEGRATE_GO_REL}: could not find end of legacyCursorRule before '// Run configures one host.'`,
     );
   }
-  const replacement = `const cursorRule = ${formatGoBacktickString(cursorRuleText)}\n`;
+  const replacement = `const legacyCursorRule = ${formatGoBacktickString(cursorRuleText)}\n`;
   return existingGo.slice(0, startIdx) + replacement + existingGo.slice(endIdx);
 }
 
