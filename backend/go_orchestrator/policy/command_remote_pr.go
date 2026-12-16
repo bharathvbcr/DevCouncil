@@ -60,7 +60,21 @@ func isGhBinary(raw string) bool {
 func remotePrMutationInCommand(words []shellWord, depth int) (RemotePrMutation, bool) {
 	commandPosition, wrapped := true, false
 	runner := false
+	skipTarget := false
 	for i, word := range words {
+		// A redirection may stand before the command name and is not a word
+		// of the command: `>/dev/null gh pr merge 5` runs gh. Its target is
+		// skipped with it when it is a separate word.
+		if skipTarget {
+			skipTarget = false
+			continue
+		}
+		if (commandPosition || wrapped) && !word.quotedHead {
+			if targetNext, isRedirect := redirectionPrefix(word.text); isRedirect {
+				skipTarget = targetNext
+				continue
+			}
+		}
 		base := strings.ToLower(path.Base(strings.ReplaceAll(strings.TrimLeft(word.text, "({"), `\`, "/")))
 		if commandPosition || wrapped || depth > 0 {
 			if isGhBinary(word.text) {
@@ -105,11 +119,118 @@ func remotePrMutationInCommand(words []shellWord, depth int) (RemotePrMutation, 
 	return RemotePrMutation{}, false
 }
 
-func inspectGhArgs(args []shellWord) (RemotePrMutation, bool) {
-	if len(args) == 0 {
-		return RemotePrMutation{}, false
+// ghValuedFlags are the gh flags that may stand before a subcommand or the
+// pr verb and take the next word as their value: the persistent -R/--repo.
+var ghValuedFlags = map[string]bool{"-R": true, "--repo": true}
+
+// ghCommandWordCandidates returns the indexes of the words of args that may
+// be gh's next command word (its subcommand, or the pr verb), read the way
+// cobra reads them: flags may come first, a flag written without '=' may take
+// the next word as its value, and a redirection and its target are the
+// shell's. -R/--repo takes a value; for any other flag written without '='
+// the gate does not know whether the next word is its value or the command
+// word, so both readings are returned, the word itself first.
+func ghCommandWordCandidates(args []shellWord) []int {
+	var out []int
+	for i := 0; i < len(args); {
+		w := args[i]
+		if !w.quotedHead {
+			if targetNext, isRedirect := redirectionPrefix(w.text); isRedirect {
+				i++
+				if targetNext {
+					i++
+				}
+				continue
+			}
+		}
+		if !strings.HasPrefix(w.text, "-") || w.text == "-" {
+			return append(out, i)
+		}
+		if w.text == "--" {
+			if i+1 < len(args) {
+				out = append(out, i+1)
+			}
+			return out
+		}
+		if !strings.Contains(w.text, "=") && i+1 < len(args) {
+			if ghValuedFlags[w.text] {
+				i += 2
+				continue
+			}
+			if !strings.HasPrefix(args[i+1].text, "-") {
+				out = append(out, i+1)
+				i += 2
+				continue
+			}
+		}
+		i++
 	}
-	// Step over any leading global gh flags (none currently take a separate arg except --help/-h).
+	return out
+}
+
+// computedGhWord is the finding for a gh command word the shell computes
+// (`gh $(echo pr) merge 5`, `gh pr ${v:-merge} 5`): which command runs is not
+// in the line, so it may be a pull-request mutation.
+func computedGhWord(w shellWord) RemotePrMutation {
+	return RemotePrMutation{
+		Action: "api_mutation",
+		Reason: "The gh command word `" + w.text + "` is computed by the shell, so the gate cannot tell it is not a " +
+			"remote pull-request mutation, which requires a valid, single-use signed approval ticket. Spell it out.",
+	}
+}
+
+func inspectGhArgs(args []shellWord) (RemotePrMutation, bool) {
+	if m, ok := inspectGhArgsFirstWord(args); ok {
+		return m, true
+	}
+	for _, idx := range ghCommandWordCandidates(args) {
+		word := args[idx]
+		if word.expands || word.ansiC {
+			return computedGhWord(word), true
+		}
+		rest := args[idx+1:]
+		switch strings.ToLower(word.text) {
+		case "pr":
+			if m, ok := inspectGhPrArgs(rest); ok {
+				return m, true
+			}
+		case "api":
+			if m, ok := inspectGhApiArgs(rest); ok {
+				return m, true
+			}
+		}
+	}
+	return RemotePrMutation{}, false
+}
+
+func inspectGhPrArgs(args []shellWord) (RemotePrMutation, bool) {
+	if m, ok := inspectGhPrArgsFirstWord(args); ok {
+		return m, true
+	}
+	for _, idx := range ghCommandWordCandidates(args) {
+		word := args[idx]
+		if word.expands || word.ansiC {
+			return computedGhWord(word), true
+		}
+		verb := strings.ToLower(word.text)
+		switch verb {
+		case "merge", "close", "reopen":
+			num, headOID := extractGhPrNumberAndHead(verb, args[idx+1:])
+			return RemotePrMutation{
+				Action:  verb,
+				Number:  num,
+				HeadOID: headOID,
+				Reason:  "Remote pull-request mutation (`gh pr " + verb + "`) requires a valid, single-use signed approval ticket.",
+			}, true
+		}
+	}
+	return RemotePrMutation{}, false
+}
+
+// inspectGhArgsFirstWord is the earlier reading of gh's subcommand, kept
+// beside ghCommandWordCandidates so that reading only adds findings: the
+// first word that does not start with '-' after any leading flags.
+func inspectGhArgsFirstWord(args []shellWord) (RemotePrMutation, bool) {
 	idx := 0
 	for idx < len(args) && strings.HasPrefix(args[idx].text, "-") {
 		idx++
@@ -117,22 +238,19 @@ func inspectGhArgs(args []shellWord) (RemotePrMutation, bool) {
 	if idx >= len(args) {
 		return RemotePrMutation{}, false
 	}
-	sub := strings.ToLower(args[idx].text)
 	rest := args[idx+1:]
-	switch sub {
+	switch strings.ToLower(args[idx].text) {
 	case "pr":
 		return inspectGhPrArgs(rest)
 	case "api":
 		return inspectGhApiArgs(rest)
-	default:
-		return RemotePrMutation{}, false
 	}
+	return RemotePrMutation{}, false
 }
 
-func inspectGhPrArgs(args []shellWord) (RemotePrMutation, bool) {
-	if len(args) == 0 {
-		return RemotePrMutation{}, false
-	}
+// inspectGhPrArgsFirstWord is the earlier reading of the pr verb, kept beside
+// ghCommandWordCandidates for the same reason.
+func inspectGhPrArgsFirstWord(args []shellWord) (RemotePrMutation, bool) {
 	idx := 0
 	for idx < len(args) && strings.HasPrefix(args[idx].text, "-") {
 		idx++
@@ -150,9 +268,8 @@ func inspectGhPrArgs(args []shellWord) (RemotePrMutation, bool) {
 			HeadOID: headOID,
 			Reason:  "Remote pull-request mutation (`gh pr " + verb + "`) requires a valid, single-use signed approval ticket.",
 		}, true
-	default:
-		return RemotePrMutation{}, false
 	}
+	return RemotePrMutation{}, false
 }
 
 func extractGhPrNumberAndHead(verb string, args []shellWord) (uint64, string) {
@@ -235,6 +352,10 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 	var endpoint string
 	var headOID string
 	var prMutationGraphQL bool
+	// opaqueBody records a request body the gate cannot read from the line:
+	// one gh reads from a file or stdin (--input, a -F/--field value starting
+	// with @), or one the shell computes.
+	opaqueBody := false
 
 	for i := 0; i < len(args); i++ {
 		tok := args[i].text
@@ -256,8 +377,14 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 			method = strings.ToUpper(strings.TrimSpace(tok[2:]))
 		case tok == "-f" || tok == "-F" || tok == "--field" || tok == "--raw-field" || tok == "--input":
 			hasBodyField = true
+			if tok == "--input" {
+				opaqueBody = true
+			}
 			if i+1 < len(args) {
 				val := args[i+1].text
+				if args[i+1].expands || args[i+1].ansiC || ((tok == "-F" || tok == "--field") && fieldReadsFile(val)) {
+					opaqueBody = true
+				}
 				if oid := extractShaField(val); oid != "" {
 					headOID = oid
 				}
@@ -269,6 +396,11 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 		case strings.HasPrefix(tok, "--field=") || strings.HasPrefix(tok, "--raw-field=") ||
 			strings.HasPrefix(tok, "--input=") || strings.HasPrefix(tok, "-f") || strings.HasPrefix(tok, "-F"):
 			hasBodyField = true
+			if strings.HasPrefix(tok, "--input=") || args[i].expands || args[i].ansiC ||
+				(strings.HasPrefix(tok, "--field=") && fieldReadsFile(strings.TrimPrefix(tok, "--field="))) ||
+				(strings.HasPrefix(tok, "-F") && fieldReadsFile(strings.TrimPrefix(tok, "-F"))) {
+				opaqueBody = true
+			}
 			if oid := extractShaField(tok); oid != "" {
 				headOID = oid
 			}
@@ -289,6 +421,14 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 		}
 	}
 
+	if isGraphQL && opaqueBody && !prMutationGraphQL {
+		return RemotePrMutation{
+			Action:  "api_mutation",
+			HeadOID: headOID,
+			Reason: "A `gh api graphql` body read from a file, stdin or a shell expansion cannot be inspected, so the " +
+				"gate cannot tell it is not a pull-request mutation, which requires a valid, single-use signed approval ticket.",
+		}, true
+	}
 	if isGraphQL && prMutationGraphQL {
 		return RemotePrMutation{
 			Action:  "api_mutation",
@@ -328,6 +468,13 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 		HeadOID: headOID,
 		Reason:  "Mutating GitHub pull-request API call (`gh api " + endpoint + "`) requires a valid, single-use signed approval ticket.",
 	}, true
+}
+
+// fieldReadsFile reports whether a -F/--field value (`key=@path`,
+// `key=@-`) has gh read it from a file or stdin.
+func fieldReadsFile(field string) bool {
+	_, value, ok := strings.Cut(field, "=")
+	return ok && strings.HasPrefix(value, "@")
 }
 
 func parseApiPrEndpoint(endpoint string) (uint64, bool) {
