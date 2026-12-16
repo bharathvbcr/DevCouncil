@@ -883,4 +883,71 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn access_and_writers_compact_payloads_trim_without_items_array() {
+        const ACCESS_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+            name: "devmap_access",
+            narrowing_params: &["budget", "depth", "limit"],
+            note: None,
+        };
+        const WRITERS_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+            name: "devmap_writers",
+            narrowing_params: &["budget", "depth", "limit"],
+            note: None,
+        };
+
+        let access_payload = json!({
+            "target": "Counter",
+            "resolution": "Available",
+            "reads": rows(40, 600),
+            "writes": rows(20, 600),
+            "writers": rows(20, 600),
+            "read_count": 40,
+            "write_count": 20,
+            "writer_count": 20,
+            "shown": 60,
+            "total": 60,
+            "hidden": 0,
+            "truncated": false,
+            "walk_incomplete": Value::Null,
+            "unrecorded_sites": 0,
+            "tokens_used": 100,
+        });
+        let fitted_access = fit_for_tool(Some(&ACCESS_SPEC), true, access_payload, 20_000).unwrap();
+        assert!(wire(&fitted_access) <= 20_000);
+        let structured_access = fitted_access.structured.unwrap();
+        assert_eq!(structured_access["truncated"], true);
+        assert!(structured_access[TRUNCATION_KEY].is_object());
+        assert!(
+            structured_access["reads"].as_array().unwrap().len() < 40
+                || structured_access["writes"].as_array().unwrap().len() < 20
+                || structured_access["writers"].as_array().unwrap().len() < 20,
+            "expected at least one of reads/writes/writers to be trimmed"
+        );
+
+        let writers_payload = json!({
+            "target": "Counter",
+            "resolution": "Available",
+            "writers": rows(50, 600),
+            "writer_count": 50,
+            "shown": 50,
+            "total": 50,
+            "hidden": 0,
+            "truncated": false,
+            "walk_incomplete": Value::Null,
+            "unrecorded_sites": 0,
+            "tokens_used": 100,
+        });
+        let fitted_writers =
+            fit_for_tool(Some(&WRITERS_SPEC), true, writers_payload, 15_000).unwrap();
+        assert!(wire(&fitted_writers) <= 15_000);
+        let structured_writers = fitted_writers.structured.unwrap();
+        let kept = structured_writers["writers"].as_array().unwrap().len() as u64;
+        assert!(kept < 50);
+        assert_eq!(structured_writers["shown"].as_u64().unwrap(), kept);
+        assert_eq!(structured_writers["hidden"].as_u64().unwrap(), 50 - kept);
+        assert_eq!(structured_writers["truncated"], true);
+        assert!(structured_writers[TRUNCATION_KEY].is_object());
+    }
 }

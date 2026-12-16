@@ -15444,4 +15444,198 @@ pub fn existing_independent() -> i32 {
         drop(stacked);
         let _ = remove_readonly_tree(&root);
     }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn cypher_run_from_stacked_merges_edits_additions_tombstones_and_honors_cancel() {
+        let (root, _anchor, lane) = lane_over(
+            "cypher-stacked-overlay",
+            &[
+                (
+                    "alpha.py",
+                    "def keep_base():\n    return 1\n\ndef old_caller():\n    return gone_helper()\n",
+                ),
+                (
+                    "removed.py",
+                    "def gone_helper():\n    return 42\n",
+                ),
+            ],
+        );
+
+        // Modify alpha.py (replace old_caller with updated_caller calling fresh_target),
+        // add delta_mod.py (defining fresh_target and a Flask route), and delete removed.py.
+        fs::write(
+            lane.join("alpha.py"),
+            "from delta_mod import fresh_target\n\ndef keep_base():\n    return 1\n\ndef updated_caller():\n    return fresh_target()\n",
+        )
+        .unwrap();
+        fs::write(
+            lane.join("delta_mod.py"),
+            "from flask import Flask\napp = Flask(__name__)\n\ndef fresh_target():\n    return 7\n\n@app.get('/delta-route')\ndef handle_delta():\n    return fresh_target()\n",
+        )
+        .unwrap();
+        fs::remove_file(lane.join("removed.py")).unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        let cancel = crate::Cancel::new();
+        let node_res =
+            crate::cypher::run_from_stacked(&stacked, "MATCH (a) RETURN a LIMIT 200", 200, &cancel)
+                .unwrap();
+        assert_eq!(node_res["ok"], serde_json::json!(true), "{node_res}");
+        let names: Vec<&str> = node_res["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["a_name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"keep_base"),
+            "untouched symbol missing: {names:?}"
+        );
+        assert!(
+            names.contains(&"updated_caller"),
+            "modified symbol missing: {names:?}"
+        );
+        assert!(
+            names.contains(&"fresh_target"),
+            "added symbol missing: {names:?}"
+        );
+        assert!(
+            names.contains(&"GET /delta-route"),
+            "added route missing: {names:?}"
+        );
+        assert!(
+            !names.contains(&"old_caller"),
+            "replaced base symbol should be excluded: {names:?}"
+        );
+        assert!(
+            !names.contains(&"gone_helper"),
+            "deleted file symbol should be excluded: {names:?}"
+        );
+
+        let edge_res = crate::cypher::run_from_stacked(
+            &stacked,
+            "MATCH (a)-[r:calls]->(b) RETURN a, b LIMIT 200",
+            200,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(edge_res["ok"], serde_json::json!(true), "{edge_res}");
+        let call_pairs: Vec<(&str, &str)> = edge_res["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| Some((r["a_name"].as_str()?, r["b_name"].as_str()?)))
+            .collect();
+        assert!(
+            call_pairs.contains(&("updated_caller", "fresh_target")),
+            "delta call edge missing: {call_pairs:?}"
+        );
+        assert!(
+            !call_pairs
+                .iter()
+                .any(|(a, b)| *a == "old_caller" || *b == "gone_helper"),
+            "deleted/replaced call edge should not remain: {call_pairs:?}"
+        );
+
+        // Pre-tripped Cancel must fail with QueryCancelled.
+        let tripped = crate::Cancel::new();
+        tripped.cancel();
+        let err =
+            crate::cypher::run_from_stacked(&stacked, "MATCH (a) RETURN a LIMIT 50", 50, &tripped)
+                .expect_err("cancelled stacked cypher query must fail");
+        assert!(
+            err.downcast_ref::<crate::QueryCancelled>().is_some(),
+            "expected QueryCancelled, got: {err:#}"
+        );
+
+        drop(stacked);
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn cypher_run_from_stacked_matches_standalone_run_from_store_byte_identically() {
+        let (root, _anchor, lane) = lane_over(
+            "cypher-stacked-parity",
+            &[
+                ("a_untouched.py", "def stable_fn():\n    return 10\n"),
+                ("b_modified.py", "def before_edit():\n    return 1\n"),
+                ("c_deleted.py", "def doomed_fn():\n    return 0\n"),
+            ],
+        );
+
+        // Apply edits, additions, and deletion to the stacked lane.
+        fs::write(
+            lane.join("b_modified.py"),
+            "from d_added import added_callee\n\ndef after_edit():\n    return added_callee()\n",
+        )
+        .unwrap();
+        fs::write(
+            lane.join("d_added.py"),
+            "from flask import Flask\napp = Flask(__name__)\n\ndef added_callee():\n    return 99\n\n@app.post('/items')\ndef create_item():\n    return added_callee()\n",
+        )
+        .unwrap();
+        fs::remove_file(lane.join("c_deleted.py")).unwrap();
+
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        // Build a fresh standalone store over the exact same final file tree.
+        let standalone_root = root.join("standalone");
+        fs::create_dir_all(&standalone_root).unwrap();
+        for name in ["a_untouched.py", "b_modified.py", "d_added.py"] {
+            fs::copy(lane.join(name), standalone_root.join(name)).unwrap();
+        }
+        let standalone_db = standalone_root.join(".devmap/devmap.sqlite");
+        fs::create_dir_all(standalone_db.parent().unwrap()).unwrap();
+        let standalone_store = Store::open(&standalone_db).unwrap();
+        let extractions = devmap_extract::extract_tree(&standalone_root).unwrap();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        standalone_store
+            .save_generation_with_opts(
+                &extractions,
+                &resolution,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(standalone_root.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let cancel = crate::Cancel::new();
+        for query in [
+            "MATCH (a) RETURN a LIMIT 200",
+            "MATCH (a)-[r:calls]->(b) RETURN a, b LIMIT 200",
+            "MATCH (a)-[r:handles_route]->(b) RETURN a, b LIMIT 200",
+        ] {
+            let stacked_out =
+                crate::cypher::run_from_stacked(&stacked, query, 200, &cancel).unwrap();
+            let standalone_out =
+                crate::cypher::run_from_store(&standalone_store, query, 200, &cancel).unwrap();
+            assert_eq!(
+                serde_json::to_string(&stacked_out["rows"]).unwrap(),
+                serde_json::to_string(&standalone_out["rows"]).unwrap(),
+                "rows mismatch for query `{query}`"
+            );
+            assert_eq!(
+                stacked_out["shown"], standalone_out["shown"],
+                "shown mismatch for query `{query}`"
+            );
+            assert_eq!(
+                stacked_out["total"], standalone_out["total"],
+                "total mismatch for query `{query}`"
+            );
+        }
+
+        drop(standalone_store);
+        drop(stacked);
+        let _ = remove_readonly_tree(&root);
+    }
 }

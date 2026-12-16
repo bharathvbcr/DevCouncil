@@ -37,7 +37,7 @@ func TestCommandRulesAreClassifiedAsCommands(t *testing.T) {
 	}
 	for _, rule := range []RuleID{
 		RuleMalformedPath, RuleOutsideRoot, RuleSecretPath, RuleRestrictedPath,
-		RuleNoTask, RuleForbiddenChange, RuleUnplannedScope, RuleReadOnly,
+		RuleNoTask, RuleForbiddenChange, RuleOrgForbiddenChange, RuleUnplannedScope, RuleReadOnly,
 		RuleOperation, RuleProtectedWrite,
 	} {
 		if IsCommandRule(rule) {

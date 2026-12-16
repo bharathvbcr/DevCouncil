@@ -297,4 +297,16 @@ func TestLinuxKernelBwrapRuntimeEnforcement(t *testing.T) {
 	if hasLiveProcessWithToken(reapToken) {
 		t.Fatalf("leaked live background child process %q after bwrap timeout!", reapToken)
 	}
+
+	// 4. Piped command failure propagation via bash -o pipefail -c inside live bwrap.
+	pipedOut := verify.RunSandboxedVerificationCommand(
+		ctx,
+		repo,
+		"false | cat",
+		10*time.Second,
+		verify.EnvPolicy{},
+	)
+	if pipedOut.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit code for 'false | cat' under live Linux bwrap, got %+v", pipedOut)
+	}
 }
