@@ -1,6 +1,6 @@
 # MCP task loop and verification contract
 
-DevCouncil supplies an opt-in task loop over the Go host’s eight MCP tools.
+DevCouncil supplies an opt-in task loop over the Go host’s canonical MCP tools.
 The agent drives checkout → implement → verify → repair → release. DevCouncil
 supplies state and verification; it does not run the agent’s model loop.
 [Documentation index](README.md)
@@ -23,19 +23,25 @@ See [integration setup](coding-cli-integration.md).
 ## Live tool surface
 
 The authority is
-[`backend/go_orchestrator/devcouncil/registry.go`](../backend/go_orchestrator/devcouncil/registry.go),
-which both advertises and dispatches these names:
+[`backend/go_orchestrator/dc/toolspecs.go`](../backend/go_orchestrator/dc/toolspecs.go)
+(`SharedToolSpecs()`), wired into
+[`backend/go_orchestrator/devcouncil/registry.go`](../backend/go_orchestrator/devcouncil/registry.go):
+
+<!-- BEGIN GENERATED: devcouncil-mcp-tools -->
+The Go host advertises and dispatches **9** canonical `devcouncil_*` MCP tools (from `SharedToolSpecs()` in `backend/go_orchestrator/dc/toolspecs.go`):
 
 | Tool | Purpose |
 |---|---|
-| `devcouncil_get_diff` | Read repository diff, optionally scoped to a task |
-| `devcouncil_checkout_task` | Acquire a task lease for a client |
-| `devcouncil_renew_lease` | Renew an existing lease |
-| `devcouncil_release_task` | Release the lease; not proof of successful verification |
-| `devcouncil_next_task` | Select available task work |
-| `devcouncil_verify_task` | Evaluate task changes and return verification metadata/gaps |
-| `devcouncil_get_gaps` | Read the recorded task gaps |
-| `devcouncil_policy_check_write` | Ask the host policy whether a write is permitted; pass `task_id` (and `operation`) to judge it against that task's planned scope |
+| `devcouncil_get_diff` | Return the working-tree (or staged) git diff, optionally scoped to a task's planned files or explicit paths. |
+| `devcouncil_checkout_task` | Acquire a lease on a task and return its scope, lease token, and allowed next tools. |
+| `devcouncil_renew_lease` | Extend an active lease before its TTL expires. |
+| `devcouncil_release_task` | Release a held lease so another agent can check the task out. |
+| `devcouncil_next_task` | Find the next ready, unheld task. Does not acquire a lease. |
+| `devcouncil_verify_task` | Verify a leased task. Requires a valid lease_token. Verifies the task's diff against its scope and acceptance criteria and returns the verdict: status, blocking gaps, and typed next actions to repair them. The result shape is pinned by committed golden envelopes captured from the retired Python implementation. |
+| `devcouncil_get_gaps` | Return verification gaps for a task from the latest persisted verification run. |
+| `devcouncil_policy_check_write` | Ask whether a write to a path would be allowed under the current gate posture. Pass task_id to judge it against that task's planned scope; without one the answer stops at task.absent after the secret, restricted and outside-root rules. operation is create, modify (the default) or delete. |
+| `devcouncil_policy_check_command` | Ask whether a shell command would be allowed under the current gate posture, including Windows cmd /C grammar and redirect write evaluation. Pass task_id to judge it against that task's planned scope; without one, hard safety, secret-path, and Windows cmd /C rules are still enforced. |
+<!-- END GENERATED: devcouncil-mcp-tools -->
 
 Use the tool’s advertised input schema. The host does not offer arbitrary
 `read_file`, `write_file`, `run_command`, scope-update or rollback MCP tools.

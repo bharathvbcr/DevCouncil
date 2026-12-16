@@ -1,5 +1,5 @@
 use crate::cli::Cli;
-use crate::output::{emit_edges, open_for_read};
+use crate::output::{emit_edges_section, emit_text_footer, open_for_read, TextFooter};
 
 #[derive(clap::Args)]
 #[group(id = "Neighbors")]
@@ -57,14 +57,23 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::json!({ "neighbors": answers }))?;
     } else {
+        let mut any_available = answers.is_empty();
         for entry in &answers {
             outln!("{}", entry.target);
             outln!("  callers:");
-            emit_edges(&entry.callers, cli.verbose);
+            any_available |= emit_edges_section(&entry.callers, cli.verbose);
             outln!("  callees:");
-            emit_edges(&entry.callees, cli.verbose);
+            any_available |= emit_edges_section(&entry.callees, cli.verbose);
         }
-        store.warn_incomplete()?;
+        if any_available {
+            let freshness = answers.first().map(|entry| &entry.callers.source_freshness);
+            emit_text_footer(
+                &TextFooter::freshness_and_lane(freshness, Some(&store)),
+                cli.verbose,
+            )?;
+        } else {
+            store.warn_incomplete()?;
+        }
     }
     Ok(())
 }

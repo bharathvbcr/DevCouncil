@@ -2,8 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_source_freshness, emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read,
-    WIDEN_BUDGET,
+    emit_text_footer, emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read,
+    ReadStore, TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -80,16 +80,20 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
-        emit_clones(&report, cli.verbose);
-        store.warn_incomplete()?;
+        emit_clones(&report, cli.verbose, &store)?;
     }
     Ok(())
 }
 
-fn emit_clones(report: &devmap_query::CloneReport, verbose: bool) {
+fn emit_clones(
+    report: &devmap_query::CloneReport,
+    verbose: bool,
+    store: &ReadStore,
+) -> anyhow::Result<()> {
     if let ResolutionAvailability::Unavailable { reason } = &report.groups.resolution {
         emit_unavailable(reason);
-        return;
+        store.warn_incomplete()?;
+        return Ok(());
     }
     if let Some(basis) = report.delta_basis.as_ref() {
         let mode = match basis.mode {
@@ -176,5 +180,8 @@ fn emit_clones(report: &devmap_query::CloneReport, verbose: bool) {
     if let Some(reason) = &report.groups.walk_incomplete {
         emit_walk_incomplete(reason, verbose);
     }
-    emit_source_freshness(&report.groups.source_freshness);
+    emit_text_footer(
+        &TextFooter::freshness_and_lane(Some(&report.groups.source_freshness), Some(store)),
+        verbose,
+    )
 }

@@ -2,7 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read, WIDEN_BUDGET,
+    emit_text_footer, emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read,
+    ReadStore, TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -54,16 +55,20 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&payload)?)?;
     } else {
-        emit_dead(&payload, cli.verbose);
-        store.warn_incomplete()?;
+        emit_dead(&payload, cli.verbose, &store)?;
     }
     Ok(())
 }
 
-fn emit_dead(resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>, verbose: bool) {
+fn emit_dead(
+    resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>,
+    verbose: bool,
+    store: &ReadStore,
+) -> anyhow::Result<()> {
     if let ResolutionAvailability::Unavailable { reason } = &resp.resolution {
         emit_unavailable(reason);
-        return;
+        store.warn_incomplete()?;
+        return Ok(());
     }
     if let Some(basis) = resp.delta_basis.as_ref() {
         let mode = match basis.mode {
@@ -125,6 +130,10 @@ fn emit_dead(resp: &devmap_query::Response<devmap_analyze::DeadSymbolReport>, ve
     emit_dead_clusters(resp);
     emit_unreachable_files(resp);
     emit_unwired_candidates(resp);
+    emit_text_footer(
+        &TextFooter::freshness_and_lane(Some(&resp.source_freshness), Some(store)),
+        verbose,
+    )
 }
 
 /// The population the list never examined, one line per language.

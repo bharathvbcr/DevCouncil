@@ -310,6 +310,22 @@ fn default_budget() -> u32 {
     devmap_query::params::DEFAULT_TOKEN_BUDGET
 }
 
+fn default_context_pack_budget() -> u32 {
+    devmap_query::CONTEXT_PACK_DEFAULT_BUDGET
+}
+
+fn default_context_pack_hops() -> u32 {
+    devmap_query::CONTEXT_PACK_DEFAULT_HOPS
+}
+
+fn default_context_pack_max_nodes() -> usize {
+    devmap_query::CONTEXT_PACK_DEFAULT_MAX_NODES
+}
+
+fn default_context_pack_focal_count() -> usize {
+    devmap_query::CONTEXT_PACK_DEFAULT_FOCAL_COUNT
+}
+
 fn default_depth() -> usize {
     devmap_query::params::DEFAULT_WALK_DEPTH
 }
@@ -615,6 +631,27 @@ pub enum IpcCommand {
         query: String,
         #[serde(default = "default_budget")]
         budget: u32,
+        #[serde(default)]
+        min_confidence: Option<f32>,
+        #[serde(default)]
+        min_rung: Option<String>,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        languages: Vec<String>,
+    },
+    /// Experimental graph-guided context packer gated behind
+    /// `DEVMAP_EXP_CONTEXT_PACK=1`.
+    ContextPack {
+        query: String,
+        #[serde(default = "default_context_pack_budget")]
+        budget: u32,
+        #[serde(default = "default_context_pack_hops")]
+        max_hops: u32,
+        #[serde(default = "default_context_pack_max_nodes")]
+        max_nodes: usize,
+        #[serde(default = "default_context_pack_focal_count")]
+        focal_count: usize,
         #[serde(default)]
         min_confidence: Option<f32>,
         #[serde(default)]
@@ -1230,6 +1267,7 @@ fn request_min_rung(command: &IpcCommand) -> Option<&str> {
     match command {
         IpcCommand::Ask { min_rung, .. }
         | IpcCommand::AskEvidence { min_rung, .. }
+        | IpcCommand::ContextPack { min_rung, .. }
         | IpcCommand::Deps { min_rung, .. }
         | IpcCommand::Impact { min_rung, .. }
         | IpcCommand::Trace { min_rung, .. }
@@ -1283,6 +1321,9 @@ fn scope_of(command: &IpcCommand) -> Result<Option<devmap_query::SymbolScope>, S
             paths, languages, ..
         }
         | IpcCommand::AskEvidence {
+            paths, languages, ..
+        }
+        | IpcCommand::ContextPack {
             paths, languages, ..
         } => scope_from(paths, languages, true),
         _ => Ok(None),
@@ -1546,7 +1587,25 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             return Ok(());
         }
-        IpcCommand::Search { query, budget, .. } => (query.as_str(), *budget, 1, None),
+        IpcCommand::Search {
+            query,
+            budget,
+            semantic,
+            paths,
+            languages,
+            kinds,
+        } => {
+            let has_filter = !paths.is_empty() || !languages.is_empty() || !kinds.is_empty();
+            if query.trim().is_empty() && (*semantic || !has_filter) {
+                return Err(
+                    "search requires a non-empty query (or at least one path, language, or kind \
+filter for non-semantic search); pass a symbol name or prefix in `query`, or narrow with \
+`path`/`paths`, `language`/`languages`, or `kind`/`kinds`"
+                        .to_string(),
+                );
+            }
+            (query.as_str(), *budget, 1, None)
+        }
         IpcCommand::Ask {
             query,
             budget,
@@ -1559,6 +1618,41 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             min_confidence,
             ..
         } => (query.as_str(), *budget, 1, *min_confidence),
+        IpcCommand::ContextPack {
+            query,
+            budget,
+            max_hops,
+            max_nodes,
+            focal_count,
+            min_confidence,
+            ..
+        } => {
+            if *max_hops > devmap_query::CONTEXT_PACK_MAX_HOPS {
+                return Err(format!(
+                    "max_hops exceeds ceiling of {}",
+                    devmap_query::CONTEXT_PACK_MAX_HOPS
+                ));
+            }
+            if *max_nodes > devmap_query::CONTEXT_PACK_MAX_NODES {
+                return Err(format!(
+                    "max_nodes exceeds ceiling of {}",
+                    devmap_query::CONTEXT_PACK_MAX_NODES
+                ));
+            }
+            if *focal_count == 0 || *focal_count > devmap_query::CONTEXT_PACK_MAX_FOCAL_COUNT {
+                return Err(format!(
+                    "focal_count must be between 1 and {}, got {}",
+                    devmap_query::CONTEXT_PACK_MAX_FOCAL_COUNT,
+                    focal_count
+                ));
+            }
+            (
+                query.as_str(),
+                *budget,
+                (*max_hops).max(1) as usize,
+                *min_confidence,
+            )
+        }
         IpcCommand::Deps {
             target,
             budget,
@@ -1580,11 +1674,24 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             min_confidence,
             ..
         } => {
-            if to
-                .as_ref()
-                .is_some_and(|value| value.len() > MAX_QUERY_BYTES)
-            {
-                return Err(format!("trace destination exceeds {MAX_QUERY_BYTES} bytes"));
+            if from.trim().is_empty() {
+                return Err(
+                    "trace requires a non-empty `from` endpoint; pass a symbol name, file path, \
+or `file::symbol`"
+                        .to_string(),
+                );
+            }
+            if let Some(value) = to.as_deref() {
+                if value.trim().is_empty() {
+                    return Err(
+                        "trace `to` endpoint must not be empty; omit `to` for an open forward \
+trace or pass a symbol name, file path, or `file::symbol`"
+                            .to_string(),
+                    );
+                }
+                if value.len() > MAX_QUERY_BYTES {
+                    return Err(format!("trace destination exceeds {MAX_QUERY_BYTES} bytes"));
+                }
             }
             (from.as_str(), *budget, *depth, Some(*min_confidence))
         }
@@ -1645,6 +1752,12 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             min_confidence,
             ..
         } => {
+            if query.trim().is_empty() {
+                return Err(
+                    "explore requires a non-empty query; pass a symbol name or fragment in `query`"
+                        .to_string(),
+                );
+            }
             // Refused, not clamped: a caller that asked for 500 definitions and
             // silently received 100 cannot tell a capped list from the whole
             // match set, which is the one thing every count here exists to
@@ -2753,6 +2866,37 @@ pub(crate) fn dispatch_with_stacked(
                 &query,
                 budget,
                 effective_confidence,
+                scope.as_ref(),
+            )?)?)
+        }
+        IpcCommand::ContextPack {
+            query,
+            budget,
+            max_hops,
+            max_nodes,
+            focal_count,
+            min_confidence,
+            min_rung,
+            paths,
+            languages,
+        } => {
+            let scope = scope_from(&paths, &languages, true).map_err(anyhow::Error::msg)?;
+            let effective_confidence = match (min_confidence, parsed_min_rung(&min_rung)) {
+                (Some(conf), Some(_)) => conf.max(rung_floor(&min_rung)),
+                (Some(conf), None) => conf,
+                (None, Some(_)) => rung_floor(&min_rung),
+                (None, None) => devmap_query::CONTEXT_PACK_DEFAULT_MIN_CONFIDENCE,
+            };
+            let opts = devmap_query::ContextPackOptions {
+                token_budget: budget,
+                max_hops,
+                max_nodes,
+                focal_count,
+                min_confidence: effective_confidence,
+            };
+            Ok(serde_json::to_value(engine.context_pack_scoped(
+                &query,
+                &opts,
                 scope.as_ref(),
             )?)?)
         }
@@ -7496,6 +7640,38 @@ mod workspace_socket_tests {
             json!({"version": 1, "cmd": "deps", "target": "hub", "access_modes": ["read", "write"]}),
             json!({"version": 1, "cmd": "impact", "target": "hub", "access_modes": ["write", "read_write"]}),
             json!({"version": 1, "cmd": "neighbors", "targets": ["hub"], "access_modes": ["unrecorded"]}),
+        ] {
+            let req: IpcRequest = serde_json::from_value(good.clone()).expect("deserialize");
+            validate_request(&req).unwrap_or_else(|e| panic!("unexpected refusal for {good}: {e}"));
+        }
+    }
+
+    #[test]
+    fn validate_request_rejects_blank_unfiltered_search_explore_and_trace() {
+        for bad in [
+            json!({"version": 1, "cmd": "search", "query": ""}),
+            json!({"version": 1, "cmd": "search", "query": "   \t"}),
+            json!({"version": 1, "cmd": "search", "query": "  ", "semantic": true, "paths": ["src/"]}),
+            json!({"version": 1, "cmd": "explore", "query": ""}),
+            json!({"version": 1, "cmd": "explore", "query": " \n "}),
+            json!({"version": 1, "cmd": "trace", "from": ""}),
+            json!({"version": 1, "cmd": "trace", "from": "   "}),
+            json!({"version": 1, "cmd": "trace", "from": "alpha", "to": ""}),
+            json!({"version": 1, "cmd": "trace", "from": "alpha", "to": "   "}),
+        ] {
+            let req: IpcRequest = serde_json::from_value(bad.clone()).expect("deserialize");
+            let err = validate_request(&req).expect_err(&format!("expected refusal for {bad}"));
+            assert!(
+                err.contains("pass "),
+                "refusal for {bad} should include a recovery hint: {err}"
+            );
+        }
+
+        // Filtered non-semantic search with an empty query remains allowed.
+        for good in [
+            json!({"version": 1, "cmd": "search", "query": "", "paths": ["src/"]}),
+            json!({"version": 1, "cmd": "search", "query": "   ", "kinds": ["function"]}),
+            json!({"version": 1, "cmd": "search", "query": "", "languages": ["rust"]}),
         ] {
             let req: IpcRequest = serde_json::from_value(good.clone()).expect("deserialize");
             validate_request(&req).unwrap_or_else(|e| panic!("unexpected refusal for {good}: {e}"));

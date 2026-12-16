@@ -122,7 +122,7 @@ struct WarningDiagnosticSpec {
     remedy: Option<&'static str>,
 }
 
-/// Canonical metadata for all 19 top-level `*_warning` fields emitted by
+/// Canonical metadata for all 20 top-level `*_warning` fields emitted by
 /// `doctor_report` and `extend_agent_tools`.
 const WARNING_DIAGNOSTIC_SPECS: &[WarningDiagnosticSpec] = &[
     WarningDiagnosticSpec {
@@ -252,6 +252,13 @@ const WARNING_DIAGNOSTIC_SPECS: &[WarningDiagnosticSpec] = &[
         remedy: None,
     },
     WarningDiagnosticSpec {
+        field: "session_attribution_warning",
+        code: "session_attribution",
+        severity: "warning",
+        category: "telemetry",
+        remedy: None,
+    },
+    WarningDiagnosticSpec {
         field: "agent_tools_warning",
         code: "agent_tools",
         severity: "warning",
@@ -261,7 +268,7 @@ const WARNING_DIAGNOSTIC_SPECS: &[WarningDiagnosticSpec] = &[
 ];
 
 /// Build the canonical `diagnostics` array from the populated doctor report.
-/// Covers all 19 top-level `*_warning` fields (plus any future `*_warning`
+/// Covers all 20 top-level `*_warning` fields (plus any future `*_warning`
 /// field), `git.warning`, `freshness.repo_map.stale`, and
 /// `freshness.stacked_lane.error`, while excluding housekeeping notes such as
 /// `plugin_cleanup_note`.
@@ -414,6 +421,7 @@ fn doctor_report(
         "schema_version": schema_version,
         "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
         "code_graph_schema_version": CODE_GRAPH_SCHEMA_VERSION,
+        "host_contract_version": devmap_query::contract::HOST_CONTRACT_VERSION,
         "linked_grammar_count": devmap_extract::linked_grammar_count(),
         "store_path": db.display().to_string(),
         "version": env!("CARGO_PKG_VERSION"),
@@ -1236,7 +1244,7 @@ mod tests {
         assert_eq!(
             diags.len(),
             WARNING_DIAGNOSTIC_SPECS.len() + 3,
-            "expected all 19 warning specs + git + repo_map_stale + stacked_lane_error"
+            "expected all 20 warning specs + git + repo_map_stale + stacked_lane_error"
         );
         for spec in WARNING_DIAGNOSTIC_SPECS {
             let found = diags

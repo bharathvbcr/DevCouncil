@@ -971,8 +971,10 @@ fn a_receiver_typed_by_a_local_type_is_never_called_external() {
 /// limitation", and only `unresolved` means "possible defect".
 ///
 /// Two invariants make the tiers auditable:
-///   - a call with a receiver is never `Builtin` (a method that merely shares a
-///     builtin's spelling is library API, not a builtin);
+///   - a call with a non-prelude receiver is never `Builtin` (a method that
+///     merely shares a builtin's spelling is library API, not a builtin; direct
+///     language prelude receivers such as `v: String` in Rust are the explicit
+///     exception);
 ///   - a bare call is never `UninferredReceiver` (there is no receiver to fail
 ///     to infer);
 ///   - a call with a receiver is never `HostGlobal` (a host global is a
@@ -1046,10 +1048,16 @@ fn classification_tiers_are_structurally_exclusive() {
     );
     for reference in &res.unresolved {
         match (&reference.class, &reference.receiver) {
-            (UnresolvedClass::Builtin, Some(receiver)) => panic!(
-                "{}: `{}` has receiver {receiver:?} and cannot be a builtin",
-                reference.source_file, reference.callee_name
-            ),
+            (UnresolvedClass::Builtin, Some(receiver)) => {
+                assert!(
+                    reference.source_file == "lib/d.rs"
+                        && receiver == "v"
+                        && reference.callee_name == "to_string",
+                    "{}: `{}` has receiver {receiver:?} and cannot be a builtin",
+                    reference.source_file,
+                    reference.callee_name
+                );
+            }
             (UnresolvedClass::UninferredReceiver, None) => panic!(
                 "{}: `{}` is a bare call, so there is no receiver to infer",
                 reference.source_file, reference.callee_name

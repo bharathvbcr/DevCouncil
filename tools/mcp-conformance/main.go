@@ -45,6 +45,26 @@ type transcriptCase struct {
 	Expect    map[string]any `json:"expect"`
 }
 
+type latencyTranscript struct {
+	Contract   string         `json:"contract"`
+	Initialize map[string]any `json:"initialize"`
+	Warmup     *latencyProbe  `json:"warmup,omitempty"`
+	Repeats    int            `json:"repeats"`
+	Probes     []latencyProbe `json:"probes"`
+}
+
+type latencyProbe struct {
+	Name      string         `json:"name"`
+	Arguments map[string]any `json:"arguments"`
+	BudgetMS  float64        `json:"budget_ms"`
+}
+
+type latencyStats struct {
+	Min    time.Duration
+	Median time.Duration
+	Max    time.Duration
+}
+
 // cappedBuffer captures at most limit bytes so a noisy child stderr cannot
 // exhaust memory.
 type cappedBuffer struct {
@@ -449,21 +469,423 @@ func runTranscript(tr transcript, cmdName string, cmdArgs []string, timeout time
 	return nil
 }
 
+func validateLatencyTranscript(tr latencyTranscript) error {
+	if len(tr.Initialize) == 0 {
+		return fmt.Errorf("latency transcript has empty initialize request")
+	}
+	if tr.Repeats <= 0 {
+		return fmt.Errorf("latency transcript repeats must be positive, got %d", tr.Repeats)
+	}
+	if len(tr.Probes) == 0 {
+		return fmt.Errorf("latency transcript has no probes")
+	}
+	if tr.Warmup != nil && strings.TrimSpace(tr.Warmup.Name) == "" {
+		return fmt.Errorf("latency transcript warmup has empty tool name")
+	}
+	for i, p := range tr.Probes {
+		if strings.TrimSpace(p.Name) == "" {
+			return fmt.Errorf("probe #%d has empty tool name", i+1)
+		}
+		if p.BudgetMS <= 0 {
+			return fmt.Errorf("probe %q budget_ms must be positive, got %v", p.Name, p.BudgetMS)
+		}
+	}
+	return nil
+}
+
+func loadLatencyTranscript(path string) (latencyTranscript, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return latencyTranscript{}, fmt.Errorf("read latency transcript %q: %w", path, err)
+	}
+	var tr latencyTranscript
+	if err := decodeJSON(raw, &tr); err != nil {
+		return latencyTranscript{}, fmt.Errorf("parse latency transcript %q: %w", path, err)
+	}
+	if err := validateLatencyTranscript(tr); err != nil {
+		return latencyTranscript{}, fmt.Errorf("latency transcript %q: %w", path, err)
+	}
+	return tr, nil
+}
+
+func computeLatencyStats(samples []time.Duration) (latencyStats, error) {
+	if len(samples) == 0 {
+		return latencyStats{}, fmt.Errorf("no latency samples")
+	}
+	sorted := make([]time.Duration, len(samples))
+	copy(sorted, samples)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	mid := len(sorted) / 2
+	var median time.Duration
+	if len(sorted)%2 == 1 {
+		median = sorted[mid]
+	} else {
+		median = (sorted[mid-1] + sorted[mid]) / 2
+	}
+	return latencyStats{
+		Min:    sorted[0],
+		Median: median,
+		Max:    sorted[len(sorted)-1],
+	}, nil
+}
+
+type persistentSession struct {
+	cmd        *exec.Cmd
+	cancel     context.CancelFunc
+	stdin      io.WriteCloser
+	stderrBuf  *cappedBuffer
+	resCh      chan readResult
+	closeOnce  sync.Once
+	closedErr  error
+	reapDoneCh chan struct{}
+}
+
+func startPersistentSession(cmdName string, cmdArgs []string) (*persistentSession, error) {
+	if strings.TrimSpace(cmdName) == "" {
+		return nil, fmt.Errorf("empty server command")
+	}
+	resolvedCmd, err := exec.LookPath(cmdName)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %q: %w", cmdName, err)
+	}
+
+	sessCtx, cancel := context.WithCancel(context.Background())
+	// #nosec G204 -- mcp-conformance is a CLI test harness whose explicit
+	// purpose is spawning the MCP server binary specified by the caller after --.
+	cmd := exec.CommandContext(sessCtx, resolvedCmd, cmdArgs...) // nosemgrep: go.lang.security.audit.dangerous-exec-command
+	configureProcessGroup(cmd)
+	cmd.WaitDelay = exitGraceTimeout
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		_ = stdin.Close()
+		return nil, fmt.Errorf("stdout pipe: %w", err)
+	}
+	stderrBuf := &cappedBuffer{limit: maxStderrBytes}
+	cmd.Stderr = stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		cancel()
+		_ = stdin.Close()
+		return nil, fmt.Errorf("start %q: %w", cmdName, err)
+	}
+
+	sess := &persistentSession{
+		cmd:        cmd,
+		cancel:     cancel,
+		stdin:      stdin,
+		stderrBuf:  stderrBuf,
+		resCh:      make(chan readResult, 1),
+		reapDoneCh: make(chan struct{}),
+	}
+
+	go func() {
+		defer close(sess.resCh)
+		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 0, 64<<10), maxLineBytes)
+		for sc.Scan() {
+			text := bytes.TrimSpace(sc.Bytes())
+			if len(text) == 0 {
+				continue
+			}
+			var msg map[string]any
+			if err := decodeJSON(text, &msg); err != nil {
+				sess.resCh <- readResult{err: fmt.Errorf("decode response %q: %w", string(text), err)}
+				return
+			}
+			if msg == nil {
+				sess.resCh <- readResult{err: fmt.Errorf("decode response %q: expected JSON object", string(text))}
+				return
+			}
+			if isNotification(msg) {
+				continue
+			}
+			sess.resCh <- readResult{resp: msg}
+		}
+		if err := sc.Err(); err != nil {
+			sess.resCh <- readResult{err: fmt.Errorf("read response: %w", err)}
+		}
+	}()
+
+	return sess, nil
+}
+
+func (s *persistentSession) notify(msg map[string]any) error {
+	frame, err := json.Marshal(msg)
+	if err != nil {
+		return fmt.Errorf("marshal notification: %w", err)
+	}
+	if _, err := s.stdin.Write(append(frame, '\n')); err != nil {
+		return fmt.Errorf("write notification: %w", err)
+	}
+	return nil
+}
+
+func (s *persistentSession) call(ctx context.Context, req map[string]any) (map[string]any, time.Duration, error) {
+	frame, err := json.Marshal(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("marshal request: %w", err)
+	}
+
+	start := time.Now()
+	if _, err := s.stdin.Write(append(frame, '\n')); err != nil {
+		return nil, 0, fmt.Errorf("write request: %w", err)
+	}
+
+	select {
+	case res, ok := <-s.resCh:
+		elapsed := time.Since(start)
+		if !ok {
+			return nil, elapsed, fmt.Errorf("read response: %w", io.EOF)
+		}
+		if res.err != nil {
+			return nil, elapsed, res.err
+		}
+		if ver, ok := res.resp["jsonrpc"]; !ok || ver != "2.0" {
+			return nil, elapsed, fmt.Errorf("path jsonrpc = %v (present %v), want 2.0; response %v", ver, ok, res.resp)
+		}
+		if reqID, hasReqID := req["id"]; hasReqID {
+			respID, hasRespID := res.resp["id"]
+			if !hasRespID || !jsonValuesEqual(respID, reqID) {
+				return nil, elapsed, fmt.Errorf("path id = %v (present %v), want %v; response %v", respID, hasRespID, reqID, res.resp)
+			}
+		}
+		return res.resp, elapsed, nil
+	case <-ctx.Done():
+		return nil, time.Since(start), fmt.Errorf("timeout waiting for response: %w", ctx.Err())
+	}
+}
+
+func (s *persistentSession) close(forceKill bool) error {
+	s.closeOnce.Do(func() {
+		defer close(s.reapDoneCh)
+		defer s.cancel()
+		_ = s.stdin.Close()
+		if forceKill {
+			_ = killProcessGroup(s.cmd)
+		}
+		waitDone := make(chan error, 1)
+		go func() { waitDone <- s.cmd.Wait() }()
+		if forceKill {
+			s.closedErr = <-waitDone
+			return
+		}
+		select {
+		case werr := <-waitDone:
+			s.closedErr = werr
+		case <-time.After(exitGraceTimeout):
+			_ = killProcessGroup(s.cmd)
+			<-waitDone
+			s.closedErr = fmt.Errorf("server did not exit within %s after stdin EOF", exitGraceTimeout)
+		}
+	})
+	<-s.reapDoneCh
+	return s.closedErr
+}
+
+func checkToolCallResponse(toolName string, resp map[string]any) error {
+	if resp == nil {
+		return fmt.Errorf("tool %q: nil response", toolName)
+	}
+	if errVal, hasErr := resp["error"]; hasErr {
+		return fmt.Errorf("tool %q: unexpected JSON-RPC error %v", toolName, errVal)
+	}
+	result, ok := resp["result"].(map[string]any)
+	if !ok || result == nil {
+		return fmt.Errorf("tool %q: missing result object in response %v", toolName, resp)
+	}
+	if isErr, ok := result["isError"].(bool); ok && isErr {
+		return fmt.Errorf("tool %q: tool returned isError=true: %v", toolName, result)
+	}
+	if sc, ok := result["structuredContent"].(map[string]any); !ok || sc == nil {
+		return fmt.Errorf("tool %q: missing structuredContent object in result %v", toolName, result)
+	}
+	return nil
+}
+
+func buildToolCallRequest(id int64, probe latencyProbe) map[string]any {
+	args := probe.Arguments
+	if args == nil {
+		args = map[string]any{}
+	}
+	return map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      probe.Name,
+			"arguments": args,
+		},
+	}
+}
+
+func formatDurationMS(d time.Duration) string {
+	return fmt.Sprintf("%.2fms", float64(d)/float64(time.Millisecond))
+}
+
+func runLatencyTranscript(tr latencyTranscript, cmdName string, cmdArgs []string, timeout time.Duration, out io.Writer) error {
+	if err := validateLatencyTranscript(tr); err != nil {
+		return err
+	}
+
+	sess, err := startPersistentSession(cmdName, cmdArgs)
+	if err != nil {
+		return err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = sess.close(true)
+		}
+	}()
+
+	withStderr := func(err error) error {
+		if s := sess.stderrBuf.String(); s != "" {
+			return fmt.Errorf("%w (stderr: %s)", err, s)
+		}
+		return err
+	}
+
+	initCtx, initCancel := context.WithTimeout(context.Background(), timeout)
+	initResp, _, err := sess.call(initCtx, tr.Initialize)
+	initCancel()
+	if err != nil {
+		err = withStderr(fmt.Errorf("initialize: %w", err))
+		fmt.Fprintf(out, "FAIL: %v\n", err)
+		return err
+	}
+	if errVal, hasErr := initResp["error"]; hasErr {
+		err = withStderr(fmt.Errorf("initialize returned error: %v", errVal))
+		fmt.Fprintf(out, "FAIL: %v\n", err)
+		return err
+	}
+	if _, ok := initResp["result"].(map[string]any); !ok {
+		err = withStderr(fmt.Errorf("initialize missing result object: %v", initResp))
+		fmt.Fprintf(out, "FAIL: %v\n", err)
+		return err
+	}
+
+	if err := sess.notify(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "notifications/initialized",
+	}); err != nil {
+		err = withStderr(fmt.Errorf("notifications/initialized: %w", err))
+		fmt.Fprintf(out, "FAIL: %v\n", err)
+		return err
+	}
+
+	var nextID int64 = 2
+	if initID, ok := asInt64(tr.Initialize["id"]); ok && initID >= nextID {
+		nextID = initID + 1
+	}
+
+	warmup := tr.Probes[0]
+	if tr.Warmup != nil {
+		warmup = *tr.Warmup
+	}
+	warmReq := buildToolCallRequest(nextID, warmup)
+	nextID++
+	warmCtx, warmCancel := context.WithTimeout(context.Background(), timeout)
+	warmResp, _, err := sess.call(warmCtx, warmReq)
+	warmCancel()
+	if err != nil {
+		err = withStderr(fmt.Errorf("warmup %q: %w", warmup.Name, err))
+		fmt.Fprintf(out, "FAIL: %v\n", err)
+		return err
+	}
+	if err := checkToolCallResponse(warmup.Name, warmResp); err != nil {
+		err = withStderr(fmt.Errorf("warmup %w", err))
+		fmt.Fprintf(out, "FAIL: %v\n", err)
+		return err
+	}
+
+	samples := make([][]time.Duration, len(tr.Probes))
+	for i := range samples {
+		samples[i] = make([]time.Duration, 0, tr.Repeats)
+	}
+
+	for round := 0; round < tr.Repeats; round++ {
+		for pi, probe := range tr.Probes {
+			req := buildToolCallRequest(nextID, probe)
+			nextID++
+			callCtx, callCancel := context.WithTimeout(context.Background(), timeout)
+			resp, elapsed, err := sess.call(callCtx, req)
+			callCancel()
+			if err != nil {
+				err = withStderr(fmt.Errorf("probe %q round %d: %w", probe.Name, round+1, err))
+				fmt.Fprintf(out, "FAIL: %v\n", err)
+				return err
+			}
+			if err := checkToolCallResponse(probe.Name, resp); err != nil {
+				err = withStderr(fmt.Errorf("probe %q round %d: %w", probe.Name, round+1, err))
+				fmt.Fprintf(out, "FAIL: %v\n", err)
+				return err
+			}
+			samples[pi] = append(samples[pi], elapsed)
+		}
+	}
+
+	closed = true
+	if err := sess.close(false); err != nil {
+		err = withStderr(fmt.Errorf("server shutdown: %w", err))
+		fmt.Fprintf(out, "FAIL: %v\n", err)
+		return err
+	}
+
+	var failures []string
+	for pi, probe := range tr.Probes {
+		stats, err := computeLatencyStats(samples[pi])
+		if err != nil {
+			return err
+		}
+		budget := time.Duration(probe.BudgetMS * float64(time.Millisecond))
+		line := fmt.Sprintf("%s min=%s median=%s max=%s budget=%s",
+			probe.Name,
+			formatDurationMS(stats.Min),
+			formatDurationMS(stats.Median),
+			formatDurationMS(stats.Max),
+			formatDurationMS(budget),
+		)
+		if stats.Min > budget {
+			fmt.Fprintf(out, "FAIL: %s\n", line)
+			failures = append(failures, line)
+		} else {
+			fmt.Fprintf(out, "PASS: %s\n", line)
+		}
+	}
+
+	total := len(tr.Probes)
+	failed := len(failures)
+	if failed > 0 {
+		fmt.Fprintf(out, "FAIL: %d/%d latency probes failed\n", failed, total)
+		return errors.New(strings.Join(failures, "; "))
+	}
+	fmt.Fprintf(out, "PASS: %d/%d latency probes passed\n", total, total)
+	return nil
+}
+
 func runCLI(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("mcp-conformance", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	transcriptPath := fs.String("transcript", "", "path to MCP negotiation conformance transcript JSON (required)")
-	timeout := fs.Duration("timeout", defaultTimeout, "per-case timeout")
+	transcriptPath := fs.String("transcript", "", "path to MCP negotiation conformance transcript JSON")
+	latencyTranscriptPath := fs.String("latency-transcript", "", "path to persistent MCP latency transcript JSON")
+	timeout := fs.Duration("timeout", defaultTimeout, "per-case or per-call timeout")
 	fs.Usage = func() {
-		fmt.Fprintf(stderr, "Usage: mcp-conformance --transcript <path> [--timeout 5s] -- <server-cmd> [args...]\n")
+		fmt.Fprintf(stderr, "Usage: mcp-conformance (--transcript <path> | --latency-transcript <path>) [--timeout 5s] -- <server-cmd> [args...]\n")
 		fs.PrintDefaults()
 	}
 
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	if *transcriptPath == "" {
-		fmt.Fprintln(stderr, "error: --transcript is required")
+	if (*transcriptPath == "" && *latencyTranscriptPath == "") || (*transcriptPath != "" && *latencyTranscriptPath != "") {
+		fmt.Fprintln(stderr, "error: exactly one of --transcript or --latency-transcript is required")
 		fs.Usage()
 		return 2
 	}
@@ -476,6 +898,18 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error: server command is required after --")
 		fs.Usage()
 		return 2
+	}
+
+	if *latencyTranscriptPath != "" {
+		tr, err := loadLatencyTranscript(*latencyTranscriptPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if err := runLatencyTranscript(tr, cmdArgs[0], cmdArgs[1:], *timeout, stdout); err != nil {
+			return 1
+		}
+		return 0
 	}
 
 	tr, err := loadTranscript(*transcriptPath)

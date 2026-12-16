@@ -63,7 +63,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             if let Ok(resp) =
                 serde_json::from_value::<devmap_query::Response<devmap_query::SymbolHit>>(value)
             {
-                emit_search(&resp, cli.verbose);
+                emit_search(&resp, cli.verbose, None)?;
                 return Ok(());
             }
         }
@@ -94,8 +94,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&resp)?)?;
     } else {
-        emit_search(&resp, cli.verbose);
-        store.warn_incomplete()?;
+        emit_search(&resp, cli.verbose, Some(&store))?;
     }
     Ok(())
 }

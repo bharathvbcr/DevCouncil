@@ -13,6 +13,7 @@ use crate::model::*;
 // defined in this file: public ones are re-exported below, and private ones are
 // `pub(super)` there and imported here, so `engine::` names are unchanged.
 mod budget;
+pub mod context_pack;
 mod dependencies;
 mod gaps;
 mod hits;
@@ -1562,13 +1563,16 @@ impl<'a> StoreQueryEngine<'a> {
             };
             let (from, to) = req.query;
             let repo_root = self.latest_repo_root()?;
-            let from_norm = crate::path_norm::normalize_query_target(&from, repo_root.as_deref());
-            let to_norm = crate::path_norm::normalize_query_target(&to, repo_root.as_deref());
-            let from = from_norm.as_str();
-            let to = to_norm.as_str();
+            let from_norm =
+                crate::path_norm::normalize_query_target(from.trim(), repo_root.as_deref());
+            let to_norm = crate::path_norm::normalize_query_target(to.trim(), repo_root.as_deref());
+            let from = from_norm.trim();
+            let to = to_norm.trim();
             if from.is_empty() || to.is_empty() {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: "scoped trace endpoints must not be empty".to_string(),
+                    reason: "scoped trace endpoints must not be empty; pass a symbol name, file \
+path, or `file::symbol` for both `from` and `to`"
+                        .to_string(),
                 }));
             }
             // `trace X X` walked the graph from `X` looking for `X`, never counted
@@ -6304,9 +6308,9 @@ impl<'a> StoreQueryEngine<'a> {
                 self.store
                     .callers_page(&at_risk, canonical_path, min_confidence)?
             };
-            let (caller_edges, total_unfiltered) = match page {
-                Some(page) => (page.callers, page.total_unfiltered),
-                None => (Vec::new(), 0),
+            let (caller_edges, total_unfiltered, generation) = match page {
+                Some(page) => (page.callers, page.total_unfiltered, Some(page.generation)),
+                None => (Vec::new(), 0, None),
             };
             let callers: Vec<PreviewCaller> = caller_edges
                 .into_iter()
@@ -6358,6 +6362,28 @@ against nothing and no symbol can be reported as removed; this is not a clean de
                 None => (true, degraded_reason),
             };
 
+            let mut broken_callers = budget_take(callers, token_budget, |_| PREVIEW_CALLER_TOKENS);
+            // Match `Engine::impact` honesty guarantees: when at-risk symbols
+            // exist on an indexed generation, attach unresolved namesake
+            // candidates and corpus parse failures so zero confident callers
+            // cannot masquerade as a proven-safe edit.
+            if delta_available && !at_risk.is_empty() {
+                if let Some(generation) = generation {
+                    let starts: Vec<(String, String)> = at_risk
+                        .iter()
+                        .map(|qualified| (qualified.clone(), canonical_path.to_string()))
+                        .collect();
+                    self.attach_unresolved_namesakes_for_starts(
+                        generation,
+                        &at_risk,
+                        &starts,
+                        token_budget,
+                        &mut broken_callers,
+                    )?;
+                    self.note_failed_parses(&mut broken_callers)?;
+                }
+            }
+
             Ok(PreviewReport {
                 file_path: canonical_path.to_string(),
                 parse_status,
@@ -6368,7 +6394,7 @@ against nothing and no symbol can be reported as removed; this is not a clean de
                 symbols,
                 bodies_not_compared,
                 ambiguous_callers,
-                broken_callers: budget_take(callers, token_budget, |_| PREVIEW_CALLER_TOKENS),
+                broken_callers,
             })
         })
     }

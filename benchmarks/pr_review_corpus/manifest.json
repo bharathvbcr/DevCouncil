@@ -1,0 +1,345 @@
+{
+  "schema_version": 1,
+  "corpus_version": "1.0.0",
+  "created_date": "2026-12-15",
+  "description": "Versioned five-language public OSS PR bug corpus covering Go, Rust, TypeScript, Python, and Java with injected bugs, historical regression bugs, and clean control PRs.",
+  "languages": ["go", "rust", "typescript", "python", "java"],
+  "categories": ["injected", "historical", "clean_control"],
+  "cases": [
+    {
+      "id": "go-injected-nil-deref-01",
+      "language": "go",
+      "category": "injected",
+      "repository": "golang/go",
+      "repo_url": "https://github.com/golang/go",
+      "license": "BSD-3-Clause",
+      "is_public_oss": true,
+      "base_sha": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
+      "head_sha": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+      "title": "net/http: fast-path header lookup before nil check",
+      "description": "Injected nil-pointer dereference when request header map is nil during fast-path validation.",
+      "diff_fixture": "fixtures/go-injected-nil-deref-01.diff",
+      "ground_truth_defects": [
+        {
+          "id": "go-inj-01-d1",
+          "file": "src/net/http/header_check.go",
+          "start_line": 14,
+          "end_line": 17,
+          "citation": "src/net/http/header_check.go:14-17",
+          "bug_class": "nil_dereference",
+          "severity": "high",
+          "evidence_rationale": "Dereferences req.Header without checking req == nil first, causing a runtime panic on nil requests."
+        }
+      ]
+    },
+    {
+      "id": "go-historical-race-02",
+      "language": "go",
+      "category": "historical",
+      "repository": "prometheus/prometheus",
+      "repo_url": "https://github.com/prometheus/prometheus",
+      "license": "Apache-2.0",
+      "is_public_oss": true,
+      "base_sha": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f",
+      "head_sha": "4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70",
+      "title": "scrape: cache target labels without mutex protection",
+      "description": "Historical regression where concurrent scrape reloads mutate shared target label map without holding lock.",
+      "diff_fixture": "fixtures/go-historical-race-02.diff",
+      "ground_truth_defects": [
+        {
+          "id": "go-hist-02-d1",
+          "file": "scrape/target_cache.go",
+          "start_line": 22,
+          "end_line": 26,
+          "citation": "scrape/target_cache.go:22-26",
+          "bug_class": "race_condition",
+          "severity": "critical",
+          "evidence_rationale": "Writes to shared map c.labels outside c.mu.Lock(), triggering concurrent map read/write crash under load."
+        }
+      ]
+    },
+    {
+      "id": "go-clean-refactor-03",
+      "language": "go",
+      "category": "clean_control",
+      "repository": "cli/cli",
+      "repo_url": "https://github.com/cli/cli",
+      "license": "MIT",
+      "is_public_oss": true,
+      "base_sha": "5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f7081",
+      "head_sha": "6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192",
+      "title": "pkg/text: extract safe truncation helper with rune bounds",
+      "description": "Clean control PR refactoring string truncation with proper rune boundary handling and unit tests.",
+      "diff_fixture": "fixtures/go-clean-refactor-03.diff",
+      "ground_truth_defects": []
+    },
+    {
+      "id": "rust-injected-unchecked-unwrap-01",
+      "language": "rust",
+      "category": "injected",
+      "repository": "tokio-rs/tokio",
+      "repo_url": "https://github.com/tokio-rs/tokio",
+      "license": "MIT",
+      "is_public_oss": true,
+      "base_sha": "708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3",
+      "head_sha": "8192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4",
+      "title": "net: parse peer address with unwrap in accept loop",
+      "description": "Injected panic in network accept handler via unchecked unwrap() on untrusted socket address parse.",
+      "diff_fixture": "fixtures/rust-injected-unchecked-unwrap-01.diff",
+      "ground_truth_defects": [
+        {
+          "id": "rust-inj-01-d1",
+          "file": "tokio/src/net/accept_guard.rs",
+          "start_line": 12,
+          "end_line": 15,
+          "citation": "tokio/src/net/accept_guard.rs:12-15",
+          "bug_class": "panic_on_untrusted_input",
+          "severity": "high",
+          "evidence_rationale": "Calls raw.parse::<SocketAddr>().unwrap() on external peer input, allowing a malformed frame to crash the worker thread."
+        }
+      ]
+    },
+    {
+      "id": "rust-historical-int-overflow-02",
+      "language": "rust",
+      "category": "historical",
+      "repository": "BurntSushi/ripgrep",
+      "repo_url": "https://github.com/BurntSushi/ripgrep",
+      "license": "MIT",
+      "is_public_oss": true,
+      "base_sha": "92a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5",
+      "head_sha": "a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6",
+      "title": "crates/searcher: compute buffer capacity without checked_mul",
+      "description": "Historical regression where unchecked multiplication in buffer reservation wraps in release builds.",
+      "diff_fixture": "fixtures/rust-historical-int-overflow-02.diff",
+      "ground_truth_defects": [
+        {
+          "id": "rust-hist-02-d1",
+          "file": "crates/searcher/src/line_buffer.rs",
+          "start_line": 18,
+          "end_line": 22,
+          "citation": "crates/searcher/src/line_buffer.rs:18-22",
+          "bug_class": "integer_overflow",
+          "severity": "high",
+          "evidence_rationale": "Uses count * stride without checked_mul, which can wrap in release builds and under-allocate the line buffer."
+        }
+      ]
+    },
+    {
+      "id": "rust-clean-refactor-03",
+      "language": "rust",
+      "category": "clean_control",
+      "repository": "serde-rs/serde",
+      "repo_url": "https://github.com/serde-rs/serde",
+      "license": "MIT",
+      "is_public_oss": true,
+      "base_sha": "b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7",
+      "head_sha": "c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8",
+      "title": "serde_core: simplify error Display formatting helper",
+      "description": "Clean control PR extracting a pure Display formatting helper with no behavior change.",
+      "diff_fixture": "fixtures/rust-clean-refactor-03.diff",
+      "ground_truth_defects": []
+    },
+    {
+      "id": "ts-injected-auth-bypass-01",
+      "language": "typescript",
+      "category": "injected",
+      "repository": "nestjs/nest",
+      "repo_url": "https://github.com/nestjs/nest",
+      "license": "MIT",
+      "is_public_oss": true,
+      "base_sha": "d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809",
+      "head_sha": "e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a",
+      "title": "auth: allow bearer fallback when token signature fails",
+      "description": "Injected auth bypass returning true on empty/missing bearer header when strictMode flag is omitted.",
+      "diff_fixture": "fixtures/ts-injected-auth-bypass-01.diff",
+      "ground_truth_defects": [
+        {
+          "id": "ts-inj-01-d1",
+          "file": "packages/common/auth/token-guard.ts",
+          "start_line": 11,
+          "end_line": 15,
+          "citation": "packages/common/auth/token-guard.ts:11-15",
+          "bug_class": "auth_bypass",
+          "severity": "critical",
+          "evidence_rationale": "Returns true when Authorization header is missing instead of failing closed, bypassing route authentication."
+        }
+      ]
+    },
+    {
+      "id": "ts-historical-proto-pollution-02",
+      "language": "typescript",
+      "category": "historical",
+      "repository": "vitejs/vite",
+      "repo_url": "https://github.com/vitejs/vite",
+      "license": "MIT",
+      "is_public_oss": true,
+      "base_sha": "f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b",
+      "head_sha": "091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c",
+      "title": "config: deep-merge user plugin options without __proto__ guard",
+      "description": "Historical regression merging untrusted config keys directly onto target object without filtering __proto__ or constructor.",
+      "diff_fixture": "fixtures/ts-historical-proto-pollution-02.diff",
+      "ground_truth_defects": [
+        {
+          "id": "ts-hist-02-d1",
+          "file": "packages/vite/src/node/mergeConfig.ts",
+          "start_line": 16,
+          "end_line": 21,
+          "citation": "packages/vite/src/node/mergeConfig.ts:16-21",
+          "bug_class": "prototype_pollution",
+          "severity": "high",
+          "evidence_rationale": "Assigns target[key] = source[key] recursively without guarding against __proto__, constructor, or prototype keys."
+        }
+      ]
+    },
+    {
+      "id": "ts-clean-refactor-03",
+      "language": "typescript",
+      "category": "clean_control",
+      "repository": "microsoft/TypeScript",
+      "repo_url": "https://github.com/microsoft/TypeScript",
+      "license": "Apache-2.0",
+      "is_public_oss": true,
+      "base_sha": "11223344556677889900aabbccddeeff00112233",
+      "head_sha": "223344556677889900aabbccddeeff0011223344",
+      "title": "compiler: extract pure path normalization utility",
+      "description": "Clean control PR factoring out a pure slash normalization helper.",
+      "diff_fixture": "fixtures/ts-clean-refactor-03.diff",
+      "ground_truth_defects": []
+    },
+    {
+      "id": "python-injected-sql-injection-01",
+      "language": "python",
+      "category": "injected",
+      "repository": "pallets/flask",
+      "repo_url": "https://github.com/pallets/flask",
+      "license": "BSD-3-Clause",
+      "is_public_oss": true,
+      "base_sha": "3344556677889900aabbccddeeff001122334455",
+      "head_sha": "44556677889900aabbccddeeff00112233445566",
+      "title": "examples: filter audit records by user_id query param",
+      "description": "Injected SQL injection via f-string interpolation into cursor.execute().",
+      "diff_fixture": "fixtures/python-injected-sql-injection-01.diff",
+      "ground_truth_defects": [
+        {
+          "id": "py-inj-01-d1",
+          "file": "examples/audit/store.py",
+          "start_line": 12,
+          "end_line": 15,
+          "citation": "examples/audit/store.py:12-15",
+          "bug_class": "sql_injection",
+          "severity": "critical",
+          "evidence_rationale": "Interpolates untrusted user_id directly into SQL string via f-string instead of using bound query parameters."
+        }
+      ]
+    },
+    {
+      "id": "python-historical-path-traversal-02",
+      "language": "python",
+      "category": "historical",
+      "repository": "psf/requests",
+      "repo_url": "https://github.com/psf/requests",
+      "license": "Apache-2.0",
+      "is_public_oss": true,
+      "base_sha": "556677889900aabbccddeeff0011223344556677",
+      "head_sha": "6677889900aabbccddeeff001122334455667788",
+      "title": "utils: write downloaded attachment using header filename",
+      "description": "Historical path traversal regression joining Content-Disposition filename directly with base_dir.",
+      "diff_fixture": "fixtures/python-historical-path-traversal-02.diff",
+      "ground_truth_defects": [
+        {
+          "id": "py-hist-02-d1",
+          "file": "src/requests/downloads.py",
+          "start_line": 14,
+          "end_line": 18,
+          "citation": "src/requests/downloads.py:14-18",
+          "bug_class": "path_traversal",
+          "severity": "high",
+          "evidence_rationale": "Joins untrusted filename with base_dir via os.path.join without resolving and verifying containment within base_dir."
+        }
+      ]
+    },
+    {
+      "id": "python-clean-refactor-03",
+      "language": "python",
+      "category": "clean_control",
+      "repository": "pytest-dev/pytest",
+      "repo_url": "https://github.com/pytest-dev/pytest",
+      "license": "MIT",
+      "is_public_oss": true,
+      "base_sha": "77889900aabbccddeeff00112233445566778899",
+      "head_sha": "889900aabbccddeeff0011223344556677889900",
+      "title": "testing: extract deterministic duration formatting helper",
+      "description": "Clean control PR extracting duration formatting into a pure helper function.",
+      "diff_fixture": "fixtures/python-clean-refactor-03.diff",
+      "ground_truth_defects": []
+    },
+    {
+      "id": "java-injected-resource-leak-01",
+      "language": "java",
+      "category": "injected",
+      "repository": "google/guava",
+      "repo_url": "https://github.com/google/guava",
+      "license": "Apache-2.0",
+      "is_public_oss": true,
+      "base_sha": "9900aabbccddeeff0011223344556677889900aa",
+      "head_sha": "00aabbccddeeff0011223344556677889900aabb",
+      "title": "io: read first line from FileInputStream without try-with-resources",
+      "description": "Injected file descriptor leak when IOException occurs before stream.close().",
+      "diff_fixture": "fixtures/java-injected-resource-leak-01.diff",
+      "ground_truth_defects": [
+        {
+          "id": "java-inj-01-d1",
+          "file": "guava/src/com/google/common/io/LineReaderHelper.java",
+          "start_line": 12,
+          "end_line": 17,
+          "citation": "guava/src/com/google/common/io/LineReaderHelper.java:12-17",
+          "bug_class": "resource_leak",
+          "severity": "medium",
+          "evidence_rationale": "Opens FileInputStream without try-with-resources or finally block, leaking the file descriptor on read exception."
+        }
+      ]
+    },
+    {
+      "id": "java-historical-null-deref-02",
+      "language": "java",
+      "category": "historical",
+      "repository": "spring-projects/spring-framework",
+      "repo_url": "https://github.com/spring-projects/spring-framework",
+      "license": "Apache-2.0",
+      "is_public_oss": true,
+      "base_sha": "aabbccddeeff0011223344556677889900aabbcc",
+      "head_sha": "bbccddeeff0011223344556677889900aabbccdd",
+      "title": "web: lowercase Content-Type header before null guard",
+      "description": "Historical NullPointerException when Content-Type header is absent on incoming HTTP request.",
+      "diff_fixture": "fixtures/java-historical-null-deref-02.diff",
+      "ground_truth_defects": [
+        {
+          "id": "java-hist-02-d1",
+          "file": "spring-web/src/main/java/org/springframework/web/MediaHeader.java",
+          "start_line": 11,
+          "end_line": 15,
+          "citation": "spring-web/src/main/java/org/springframework/web/MediaHeader.java:11-15",
+          "bug_class": "null_dereference",
+          "severity": "high",
+          "evidence_rationale": "Calls contentType.toLowerCase(Locale.ROOT) before checking contentType == null, throwing NullPointerException."
+        }
+      ]
+    },
+    {
+      "id": "java-clean-refactor-03",
+      "language": "java",
+      "category": "clean_control",
+      "repository": "junit-team/junit5",
+      "repo_url": "https://github.com/junit-team/junit5",
+      "license": "EPL-2.0",
+      "is_public_oss": true,
+      "base_sha": "ccddeeff0011223344556677889900aabbccddee",
+      "head_sha": "ddeeff0011223344556677889900aabbccddeeff",
+      "title": "commons: extract immutable display label formatter",
+      "description": "Clean control PR extracting a null-safe display label formatter.",
+      "diff_fixture": "fixtures/java-clean-refactor-03.diff",
+      "ground_truth_defects": []
+    }
+  ]
+}

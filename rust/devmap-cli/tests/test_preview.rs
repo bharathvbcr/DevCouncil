@@ -375,3 +375,108 @@ fn ra4_preview_refuses_an_oversized_candidate_before_parsing() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn cli_preview_omits_no_calls_affected_and_warns_when_unresolved_namesakes_exist() {
+    use std::process::Command;
+
+    let dir = scratch("cli_unresolved_namesakes");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let ledger = "\
+class Ledger:
+    def settle_uniquely(self):
+        return 1
+
+    def keep(self):
+        return 2
+";
+    let untyped = "def untyped(book):\n    return book.settle_uniquely()\n";
+    std::fs::write(repo.join("ledger.py"), ledger).unwrap();
+    std::fs::write(repo.join("untyped.py"), untyped).unwrap();
+
+    let candidate = dir.join("candidate.py");
+    std::fs::write(
+        &candidate,
+        "class Ledger:\n    def keep(self):\n        return 2\n",
+    )
+    .unwrap();
+    let db = devmap_extract::paths::store_path(&repo);
+
+    let built = Command::new(env!("CARGO_BIN_EXE_devmap"))
+        .arg("--db")
+        .arg(&db)
+        .arg("build")
+        .arg(&repo)
+        .output()
+        .expect("devmap build must run");
+    assert!(
+        built.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let text_out = Command::new(env!("CARGO_BIN_EXE_devmap"))
+        .arg("--db")
+        .arg(&db)
+        .arg("preview")
+        .arg("--file")
+        .arg("ledger.py")
+        .arg("--content")
+        .arg(&candidate)
+        .output()
+        .expect("devmap preview must run");
+    assert!(
+        text_out.status.success(),
+        "preview failed: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        !stdout.contains("no calls from other files are affected"),
+        "preview text must not claim no calls are affected when unresolved namesakes exist:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("warning:"),
+        "preview text must emit warning: lines for coverage caveats:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("untyped.py::untyped"),
+        "preview text must list unresolved namesake candidate site:\n{stdout}"
+    );
+
+    let json_out = Command::new(env!("CARGO_BIN_EXE_devmap"))
+        .arg("--db")
+        .arg(&db)
+        .arg("--json")
+        .arg("preview")
+        .arg("--file")
+        .arg("ledger.py")
+        .arg("--content")
+        .arg(&candidate)
+        .output()
+        .expect("devmap --json preview must run");
+    assert!(
+        json_out.status.success(),
+        "preview --json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("preview --json must emit valid JSON");
+    assert!(
+        parsed["broken_callers"]["walk_incomplete"]
+            .as_str()
+            .is_some_and(|s| s.contains("settle_uniquely")),
+        "JSON preview must populate broken_callers.walk_incomplete: {parsed}"
+    );
+    assert!(
+        parsed["broken_callers"]["unresolved_namesakes"]["sites"]
+            .as_array()
+            .is_some_and(|sites| sites
+                .iter()
+                .any(|s| s["source_symbol"] == "untyped.py::untyped")),
+        "JSON preview must populate broken_callers.unresolved_namesakes.sites: {parsed}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

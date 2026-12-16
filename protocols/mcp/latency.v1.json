@@ -1,0 +1,49 @@
+{
+  "contract": "mcp-latency/v1",
+  "about": "Persistent stdio latency transcript for devmap mcp. Holds one stdio session open, runs initialize and one warmup tools/call, then executes 5 interleaved tools/call probes for devmap_search, devmap_impact, and devmap_neighbors against an indexed rust/testdata store. Fails closed on any protocol/tool error or when min-of-5 exceeds the per-tool budget.",
+  "initialize": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+      "protocolVersion": "2025-11-25",
+      "capabilities": {},
+      "clientInfo": {
+        "name": "mcp-conformance",
+        "version": "1"
+      }
+    }
+  },
+  "warmup": {
+    "name": "devmap_search",
+    "arguments": {
+      "query": "helper"
+    }
+  },
+  "repeats": 5,
+  "probes": [
+    {
+      "name": "devmap_search",
+      "arguments": {
+        "query": "helper"
+      },
+      "budget_ms": 200
+    },
+    {
+      "name": "devmap_impact",
+      "arguments": {
+        "target": "pkg/mod.py::helper"
+      },
+      "budget_ms": 200
+    },
+    {
+      "name": "devmap_neighbors",
+      "arguments": {
+        "targets": [
+          "pkg/mod.py::helper"
+        ]
+      },
+      "budget_ms": 200
+    }
+  ]
+}

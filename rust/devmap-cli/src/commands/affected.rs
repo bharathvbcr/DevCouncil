@@ -3,8 +3,8 @@ use devmap_query::ResolutionAvailability;
 use crate::cli::Cli;
 use crate::daemon_client::{try_query, DaemonQueryOutcome};
 use crate::output::{
-    emit_blast_radius, emit_daemon_answer, emit_truncation, emit_unavailable, emit_walk_incomplete,
-    open_for_read, WIDEN_BUDGET,
+    emit_blast_radius, emit_daemon_answer, emit_text_footer, emit_truncation, emit_unavailable,
+    emit_walk_incomplete, open_for_read, ReadStore, TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -44,7 +44,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 return Ok(());
             }
             if let Ok(report) = serde_json::from_value::<devmap_query::AffectedTestsReport>(value) {
-                emit_affected(&report, cli.verbose);
+                emit_affected(&report, cli.verbose, None)?;
                 return Ok(());
             }
         }
@@ -58,16 +58,22 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
-        emit_affected(&report, cli.verbose);
-        store.warn_incomplete()?;
+        emit_affected(&report, cli.verbose, Some(&store))?;
     }
     Ok(())
 }
 
-fn emit_affected(report: &devmap_query::AffectedTestsReport, verbose: bool) {
+fn emit_affected(
+    report: &devmap_query::AffectedTestsReport,
+    verbose: bool,
+    store: Option<&ReadStore>,
+) -> anyhow::Result<()> {
     if let ResolutionAvailability::Unavailable { reason } = &report.tests.resolution {
         emit_unavailable(reason);
-        return;
+        if let Some(store) = store {
+            store.warn_incomplete()?;
+        }
+        return Ok(());
     }
     for test in &report.tests.items {
         outln!(
@@ -88,4 +94,8 @@ fn emit_affected(report: &devmap_query::AffectedTestsReport, verbose: bool) {
         emit_walk_incomplete(reason, verbose);
     }
     emit_blast_radius(&report.blast_radius, verbose);
+    emit_text_footer(
+        &TextFooter::freshness_and_lane(Some(&report.tests.source_freshness), store),
+        verbose,
+    )
 }

@@ -1,0 +1,9 @@
+diff --git a/testing/format_duration.py b/testing/format_duration.py
+index 1111111..2222222 100644
+--- a/testing/format_duration.py
++++ b/testing/format_duration.py
+@@ -1,4 +1,9 @@
++def format_duration_ms(seconds: float) -> str:
++    """Format a non-negative duration in seconds as milliseconds."""
++    clamped = max(0.0, float(seconds))
++    return f"{clamped * 1000.0:.2f}ms"

@@ -284,48 +284,70 @@ fn match_cfg_test_attr(bytes: &[u8], start: usize) -> Option<usize> {
 /// source. Returns `None` if missing, malformed, or declared twice with
 /// conflicting values.
 pub fn extract_rust_constant(source: &str, name: &str) -> Option<i64> {
+    extract_rust_constant_with_visibility(source, name, false)
+}
+
+/// Extracts a single `pub const NAME: <int | &str> = N;` declaration from Rust
+/// source, optionally also matching `pub(crate) const NAME:` when
+/// `allow_pub_crate` is true (used for crate-internal schema constants re-exported
+/// through a crate root, such as `dc_grep::lexical::ingest::ENCODED_SCHEMA`).
+pub fn extract_rust_constant_with_visibility(
+    source: &str,
+    name: &str,
+    allow_pub_crate: bool,
+) -> Option<i64> {
     let cleaned = strip_cfg_test(&strip_comments(source, true));
     let mut found: Vec<i64> = Vec::new();
-    let needle = format!("pub const {name}:");
-    let mut search_from = 0;
+    let needles: Vec<String> = if allow_pub_crate {
+        vec![
+            format!("pub const {name}:"),
+            format!("pub(crate) const {name}:"),
+        ]
+    } else {
+        vec![format!("pub const {name}:")]
+    };
 
-    while let Some(rel) = cleaned[search_from..].find(&needle) {
-        let abs = search_from + rel;
-        search_from = abs + needle.len();
+    for needle in &needles {
+        let mut search_from = 0;
 
-        // Ensure `pub` is not glued to an identifier on the left.
-        if abs > 0 && is_ident_byte(cleaned.as_bytes()[abs - 1]) {
-            continue;
-        }
+        while let Some(rel) = cleaned[search_from..].find(needle.as_str()) {
+            let abs = search_from + rel;
+            search_from = abs + needle.len();
 
-        let after_colon = cleaned[abs + needle.len()..].trim_start();
-        let Some(semi_idx) = after_colon.find(';') else {
-            continue;
-        };
-        let decl = after_colon[..semi_idx].trim();
-        let Some((ty_part, val_part)) = decl.split_once('=') else {
-            continue;
-        };
-        let ty = ty_part.trim();
-        let val = val_part.trim();
+            // Ensure `pub` is not glued to an identifier on the left.
+            if abs > 0 && is_ident_byte(cleaned.as_bytes()[abs - 1]) {
+                continue;
+            }
 
-        let parsed = if is_rust_int_type(ty) {
-            if !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()) {
-                val.parse::<i64>().ok()
+            let after_colon = cleaned[abs + needle.len()..].trim_start();
+            let Some(semi_idx) = after_colon.find(';') else {
+                continue;
+            };
+            let decl = after_colon[..semi_idx].trim();
+            let Some((ty_part, val_part)) = decl.split_once('=') else {
+                continue;
+            };
+            let ty = ty_part.trim();
+            let val = val_part.trim();
+
+            let parsed = if is_rust_int_type(ty) {
+                if !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()) {
+                    val.parse::<i64>().ok()
+                } else {
+                    None
+                }
+            } else if is_rust_str_type(ty) {
+                val.strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|s| s.parse::<i64>().ok())
             } else {
                 None
-            }
-        } else if is_rust_str_type(ty) {
-            val.strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|s| s.parse::<i64>().ok())
-        } else {
-            None
-        };
+            };
 
-        if let Some(n) = parsed {
-            found.push(n);
+            if let Some(n) = parsed {
+                found.push(n);
+            }
         }
     }
 

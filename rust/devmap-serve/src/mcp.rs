@@ -458,18 +458,21 @@ untracked registry lists, or call through an unpinned server.",
                 ..
             } => {
                 if let Some(root) = explicit_root {
-                    if let Some(effective) = crate::root_resolve::effective_store_for_root(root)? {
+                    let resolved_root = crate::root_resolve::resolve_worktree_root_for_store(root);
+                    if let Some(effective) =
+                        crate::root_resolve::effective_store_for_root(&resolved_root)?
+                    {
                         let store = devmap_extract::safe_fs::resolve_file_alias(&effective)
                             .map_err(|error| format!("unsafe store path: {error}"))?;
                         if store.is_file() {
                             return Ok(RepositoryRef {
-                                root: root.clone(),
+                                root: resolved_root,
                                 store,
                                 resolved_from: "root",
                             });
                         }
                     }
-                    let expected = devmap_extract::paths::store_path(root);
+                    let expected = devmap_extract::paths::store_path(&resolved_root);
                     return Err(format!(
                         "could not resolve a DevMap store: --root {} has no readable store at {}. \
 Pass repo_path only when it names this same repository, or run `devmap build` there.",
@@ -525,12 +528,13 @@ with an absolute repository path."
                 // A pin is itself a candidate so status stays honest about what
                 // this process could answer for, even when resolution prefers it.
                 if let Some(root) = explicit_root {
+                    let resolved_root = crate::root_resolve::resolve_worktree_root_for_store(root);
                     if matches!(
-                        crate::root_resolve::effective_store_for_root(root),
+                        crate::root_resolve::effective_store_for_root(&resolved_root),
                         Ok(Some(_))
-                    ) && !candidates.iter().any(|c| c == root)
+                    ) && !candidates.iter().any(|c| c == &resolved_root)
                     {
-                        candidates.push(root.clone());
+                        candidates.push(resolved_root);
                     }
                 }
                 candidates
@@ -911,6 +915,30 @@ with an absolute repository path."
         self.cache_checkout(store_path, budget, cancel).await
     }
 
+    fn check_pin_matches(&self, requested_root: &Path) -> Result<(), String> {
+        let Some(pin) = self.explicit_root() else {
+            return Ok(());
+        };
+        let resolved_requested =
+            crate::root_resolve::resolve_worktree_root_for_store(requested_root);
+        let resolved_pin = crate::root_resolve::resolve_worktree_root_for_store(&pin);
+        if resolved_requested != resolved_pin
+            && !devmap_extract::same_registered_repo(&resolved_requested, &resolved_pin)
+        {
+            return Err(format!(
+                "repo_path {} does not match this server's --root pin {}. \
+A pinned MCP registration only answers for that repository (and its registered git worktrees) — \
+started with --workspace-tools, it also reads the repositories that repository's own untracked \
+registry lists, through the three workspace tools only; \
+pass the pin path, a registered worktree of that repository, or use an unpinned shared server \
+and select with repo_path.",
+                requested_root.display(),
+                pin.display()
+            ));
+        }
+        Ok(())
+    }
+
     async fn checkout_for_call(
         &self,
         repo_path: Option<&str>,
@@ -919,23 +947,7 @@ with an absolute repository path."
     ) -> Result<(StoreLease, RepositoryRef), String> {
         if let Some(raw) = repo_path {
             let requested_root = crate::root_resolve::validate_repo_path(raw)?;
-            if let Some(pin) = self.explicit_root() {
-                let pin_canon = canonicalize_path(&pin);
-                if requested_root != pin_canon
-                    && !devmap_extract::same_registered_repo(&requested_root, &pin_canon)
-                {
-                    return Err(format!(
-                        "repo_path {} does not match this server's --root pin {}. \
-A pinned MCP registration only answers for that repository (and its registered git worktrees) — \
-started with --workspace-tools, it also reads the repositories that repository's own untracked \
-registry lists, through the three workspace tools only; \
-pass the pin path, a registered worktree of that repository, or use an unpinned shared server \
-and select with repo_path.",
-                        requested_root.display(),
-                        pin.display()
-                    ));
-                }
-            }
+            self.check_pin_matches(&requested_root)?;
             let attr = store_for_repo_path(raw).map_err(|err| err.to_string())?;
             let lease = self.cache_checkout(&attr.store, budget, cancel).await?;
             return Ok((lease, attr));
@@ -1110,23 +1122,7 @@ and select with repo_path.",
     ) -> Result<(Arc<Store>, RepositoryRef), String> {
         if let Some(raw) = repo_path {
             let requested_root = crate::root_resolve::validate_repo_path(raw)?;
-            if let Some(pin) = self.explicit_root() {
-                let pin_canon = canonicalize_path(&pin);
-                if requested_root != pin_canon
-                    && !devmap_extract::same_registered_repo(&requested_root, &pin_canon)
-                {
-                    return Err(format!(
-                        "repo_path {} does not match this server's --root pin {}. \
-A pinned MCP registration only answers for that repository (and its registered git worktrees) — \
-started with --workspace-tools, it also reads the repositories that repository's own untracked \
-registry lists, through the three workspace tools only; \
-pass the pin path, a registered worktree of that repository, or use an unpinned shared server \
-and select with repo_path.",
-                        requested_root.display(),
-                        pin.display()
-                    ));
-                }
-            }
+            self.check_pin_matches(&requested_root)?;
             let attr = store_for_repo_path(raw).map_err(|err| err.to_string())?;
             let store = self.cache_open(&attr.store)?;
             return Ok((store, attr));
@@ -1477,9 +1473,14 @@ pub fn tool_for_command(tag: &str) -> Option<&'static str> {
 ///
 /// Co-located in one struct without `Default` so adding a new MCP tool fails
 /// compilation unless its narrowing parameters are declared alongside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ToolDef {
     name: &'static str,
     cmd: &'static str,
+    /// Connect-time prompt grouping used by [`instructions_all`].
+    category: ToolCategory,
+    /// Compact connect-time prompt hint; empty when the name says enough.
+    blurb: &'static str,
     narrowing_params: &'static [&'static str],
     budget_note: Option<&'static str>,
 }
@@ -1518,60 +1519,100 @@ fn cli_command_for_tool(name: &str) -> Option<String> {
     manifest_tool(name).map(|entry| entry.cli.clone())
 }
 
-/// The declared tool surface: MCP tool name, IPC command tag, and wire-budget
-/// narrowing parameters.
+/// Logical grouping of a [`ToolDef`] in the connect-time prompt assembled by
+/// [`instructions_all`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolCategory {
+    /// Index readiness check referenced in the closing fallback instruction.
+    Status,
+    Navigation,
+    Impact,
+    DiffAudit,
+    Routes,
+    Workspace,
+}
+
+impl ToolCategory {
+    const PROMPT_ORDER: &'static [(Self, &'static str)] = &[
+        (Self::Navigation, "Navigation"),
+        (Self::Impact, "Impact"),
+        (Self::DiffAudit, "Diff/audit"),
+        (Self::Routes, "Routes"),
+        (Self::Workspace, "Workspace"),
+    ];
+}
+
+/// The declared tool surface, in published order.
 ///
-/// A single array so the lists cannot fall out of step: `tool_specs` builds
-/// its entries from it, `to_ipc_command` resolves through it, and
-/// `tool_budget_spec` derives wire-budget guidance from it. Ordered, not a
+/// A single array so the wire catalog, IPC dispatch, and connect-time prompt
+/// cannot fall out of step: `tool_specs` builds its entries from it,
+/// `to_ipc_command` resolves through it, `tool_budget_spec` derives wire-budget
+/// guidance from it, and `instructions_for` assembles `INSTRUCTIONS_ALL` /
+/// `INSTRUCTIONS_CORE` directly from it. Ordered, not a
 /// hash map — `tools/list` output is a wire artifact and R4 forbids hash
 /// iteration reaching one.
 const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "devmap_status",
         cmd: "status",
+        category: ToolCategory::Status,
+        blurb: "",
         narrowing_params: &["summary"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_search",
         cmd: "search",
+        category: ToolCategory::Navigation,
+        blurb: "name",
         narrowing_params: &["budget", "paths", "languages", "kinds"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_ask",
         cmd: "ask",
+        category: ToolCategory::Navigation,
+        blurb: "behavior hits",
         narrowing_params: &["budget", "paths", "languages", "min_confidence"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_ask_evidence",
         cmd: "ask_evidence",
+        category: ToolCategory::Navigation,
+        blurb: "hits+source+tests",
         narrowing_params: &["budget", "paths", "languages", "min_confidence"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_dependencies",
         cmd: "deps",
+        category: ToolCategory::Navigation,
+        blurb: "outbound",
         narrowing_params: &["budget", "min_confidence", "min_rung"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_impact",
         cmd: "impact",
+        category: ToolCategory::Impact,
+        blurb: "callers",
         narrowing_params: &["budget", "depth", "min_rung"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_trace",
         cmd: "trace",
+        category: ToolCategory::Navigation,
+        blurb: "call paths",
         narrowing_params: &["budget", "depth", "min_rung"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_neighbors",
         cmd: "neighbors",
+        category: ToolCategory::Impact,
+        blurb: "batch callers+callees",
         narrowing_params: &["budget", "targets", "depth", "min_confidence", "min_rung"],
         budget_note: Some(
             "devmap_neighbors spends its budget once per target and once per direction, so the \
@@ -1582,48 +1623,64 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "devmap_dead_symbols",
         cmd: "dead",
+        category: ToolCategory::DiffAudit,
+        blurb: "unused code",
         narrowing_params: &["budget", "paths", "languages", "kinds", "min_confidence"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_skeleton",
         cmd: "skeleton",
+        category: ToolCategory::Navigation,
+        blurb: "outline",
         narrowing_params: &["budget"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_clones",
         cmd: "clones",
+        category: ToolCategory::DiffAudit,
+        blurb: "duplicate bodies",
         narrowing_params: &["budget", "kind", "min_nodes", "path"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_bloat",
         cmd: "bloat",
+        category: ToolCategory::DiffAudit,
+        blurb: "",
         narrowing_params: &["budget", "min_nodes", "min_bytes", "path"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_intel",
         cmd: "intel",
+        category: ToolCategory::DiffAudit,
+        blurb: "",
         narrowing_params: &["budget", "kind", "path"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_diagnostics",
         cmd: "diagnostics",
+        category: ToolCategory::DiffAudit,
+        blurb: "graph health",
         narrowing_params: &["budget", "check", "kind", "min_nodes", "path"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_preview",
         cmd: "preview",
+        category: ToolCategory::Impact,
+        blurb: "unsaved edit",
         narrowing_params: &["budget", "min_confidence"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_explore",
         cmd: "explore",
+        category: ToolCategory::Navigation,
+        blurb: "neighborhood",
         narrowing_params: &[
             "budget",
             "limit",
@@ -1638,108 +1695,144 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "devmap_literals",
         cmd: "literals",
+        category: ToolCategory::Navigation,
+        blurb: "strings",
         narrowing_params: &["budget", "exact"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_doc_drift",
         cmd: "doc_drift",
+        category: ToolCategory::DiffAudit,
+        blurb: "",
         narrowing_params: &["budget", "paths", "exclude"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_arch_check",
         cmd: "arch_check",
+        category: ToolCategory::DiffAudit,
+        blurb: "arch rules",
         narrowing_params: &["limit", "min_confidence"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_affected_tests",
         cmd: "affected",
+        category: ToolCategory::Impact,
+        blurb: "tests",
         narrowing_params: &["budget", "targets", "depth", "min_confidence"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_suspects",
         cmd: "suspects",
+        category: ToolCategory::DiffAudit,
+        blurb: "regression commits",
         narrowing_params: &["depth"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_blast",
         cmd: "blast",
+        category: ToolCategory::DiffAudit,
+        blurb: "diff/line impact",
         narrowing_params: &["depth"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_routes",
         cmd: "routes",
+        category: ToolCategory::Routes,
+        blurb: "",
         narrowing_params: &["budget", "filter"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_api_impact",
         cmd: "api_impact",
+        category: ToolCategory::Routes,
+        blurb: "",
         narrowing_params: &["route"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_cypher",
         cmd: "cypher",
+        category: ToolCategory::DiffAudit,
+        blurb: "",
         narrowing_params: &["limit"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_workspace_search",
         cmd: "workspace_search",
+        category: ToolCategory::Workspace,
+        blurb: "",
         narrowing_params: &["budget"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_workspace_links",
         cmd: "workspace_links",
+        category: ToolCategory::Workspace,
+        blurb: "",
         narrowing_params: &["limit"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_federate_impact",
         cmd: "federate_impact",
+        category: ToolCategory::Workspace,
+        blurb: "",
         narrowing_params: &["limit", "source_repo"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_architecture",
         cmd: "architecture",
+        category: ToolCategory::Navigation,
+        blurb: "layers, subsystems",
         narrowing_params: &["budget", "subsystem", "layer", "depth"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_semantic_conflicts",
         cmd: "semantic_conflicts",
+        category: ToolCategory::DiffAudit,
+        blurb: "branch/worktree overlap",
         narrowing_params: &["limit"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_workspace_clones",
         cmd: "workspace_clones",
+        category: ToolCategory::Workspace,
+        blurb: "",
         narrowing_params: &["limit", "min_nodes", "kind", "cross_repo_only"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_workspace_dead",
         cmd: "workspace_dead",
+        category: ToolCategory::Workspace,
+        blurb: "",
         narrowing_params: &["limit", "source_repo"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_access",
         cmd: "access",
+        category: ToolCategory::Impact,
+        blurb: "field access",
         narrowing_params: &["budget", "depth", "limit"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_writers",
         cmd: "writers",
+        category: ToolCategory::Impact,
+        blurb: "field writers",
         narrowing_params: &["budget", "depth", "limit"],
         budget_note: None,
     },
@@ -1824,6 +1917,18 @@ fn tool_manifest() -> &'static ToolManifest {
         serde_json::from_str(include_str!("../../../protocols/devmap/tools.v1.json"))
             .expect("protocols/devmap/tools.v1.json must be valid JSON")
     })
+}
+
+const EXP_CONTEXT_PACK_TOOL: (&str, &str) = ("devmap_context_pack", "context_pack");
+
+fn resolve_tool_cmd(name: &str, include_experimental: bool) -> Option<&'static str> {
+    if let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) {
+        return Some(tool.cmd);
+    }
+    if include_experimental && name == EXP_CONTEXT_PACK_TOOL.0 {
+        return Some(EXP_CONTEXT_PACK_TOOL.1);
+    }
+    None
 }
 
 fn manifest_tool(name: &str) -> Option<&'static ToolManifestEntry> {
@@ -2202,6 +2307,52 @@ that left out.",
                 "additionalProperties": false
             }),
         ),
+        "context_pack" => (
+            "Experimental graph-guided context packer (enabled via `DEVMAP_EXP_CONTEXT_PACK=1`). \
+Combines lexical symbol/docstring matches with file-body BM25 seeding, expands a bounded k-hop \
+CSR ego-graph under the confidence floor, and returns full source bodies for top focal symbols \
+plus compact skeletons for graph neighbors within the token budget, along with explicit omission \
+metadata.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "maxLength": 4096,
+                        "description": "A plain-language question or bug description."},
+                    "budget": budget_prop(devmap_query::CONTEXT_PACK_DEFAULT_BUDGET),
+                    "max_hops": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": devmap_query::CONTEXT_PACK_MAX_HOPS,
+                        "default": devmap_query::CONTEXT_PACK_DEFAULT_HOPS,
+                        "description": "Maximum k-hop ego-graph expansion depth."
+                    },
+                    "max_nodes": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": devmap_query::CONTEXT_PACK_MAX_NODES,
+                        "default": devmap_query::CONTEXT_PACK_DEFAULT_MAX_NODES,
+                        "description": "Maximum number of graph neighbors expanded."
+                    },
+                    "focal_count": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": devmap_query::CONTEXT_PACK_MAX_FOCAL_COUNT,
+                        "default": devmap_query::CONTEXT_PACK_DEFAULT_FOCAL_COUNT,
+                        "description": "Maximum number of top focal symbols packed with full bodies."
+                    },
+                    "min_confidence": confidence_prop_defaulting(devmap_query::CONTEXT_PACK_DEFAULT_MIN_CONFIDENCE),
+                    "min_rung": rung_prop(),
+                    "path": singular_filter_prop(
+                        "One repository-relative path prefix. Same as a single entry of paths."),
+                    "paths": scope_paths_prop("the question"),
+                    "language": singular_filter_prop(
+                        "One language, as the index labels it. Same as a single entry of languages."),
+                    "languages": scope_languages_prop("the question")
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+        ),
         "deps" => (
             "Direct outbound edges (imports, calls, references) from one file path or symbol \
 name. Use `devmap_dependencies` for immediate outbound dependencies; use `devmap_trace` instead \
@@ -2498,7 +2649,8 @@ and baseline delta comparison (`since`, `delta`) on `dead_symbols` and `clones`.
         "preview" => (
             "Speculative edit preview: given replacement content for a file, report which \
 callers the edit would break before it is written. Reads the index and the supplied content; \
-writes nothing.",
+writes nothing. Inspect `broken_callers.walk_incomplete`, `broken_callers.honesty`, and \
+`broken_callers.unresolved_namesakes` before treating zero callers as safe.",
             json!({
                 "type": "object",
                 "properties": {
@@ -3116,6 +3268,34 @@ fn describe_output(cmd: &str) -> Value {
             "Symbols matching a plain-language question, seeded by name/docstring TF-IDF and \
 re-ranked by personalized PageRank over call edges. Read `truncated` and `walk_incomplete`.",
         )),
+        "context_pack" => with_repository_output(json!({
+            "type": "object",
+            "properties": {
+                "index_state": {"type": "string"},
+                "recovery_action": {"type": ["object", "null"]},
+                "query": {"type": "string"},
+                "token_budget": {"type": "integer"},
+                "tokens_used": {"type": "integer"},
+                "max_hops": {"type": "integer"},
+                "max_nodes": {"type": "integer"},
+                "min_confidence": {"type": "number"},
+                "seed_count": {"type": "integer"},
+                "focal": {"type": "array"},
+                "neighbors": {"type": "array"},
+                "omissions": {"type": "object"},
+                "source_freshness": {"type": "object"},
+                "resolution": {"type": ["string", "object"]}
+            },
+            "required": [
+                "index_state",
+                "query",
+                "token_budget",
+                "tokens_used",
+                "focal",
+                "neighbors",
+                "omissions"
+            ]
+        })),
         "ask_evidence" => with_scope_output(json!({
             "type": "object",
             "properties": {
@@ -3977,13 +4157,13 @@ fn with_repository_output(schema: Value) -> Value {
 /// Why `value` does not satisfy the `outputSchema` `tool` published, if it does
 /// not.
 pub fn structured_content_violation(tool: &str, value: &Value) -> Option<String> {
-    let Some(entry) = TOOLS.iter().find(|entry| entry.name == tool) else {
+    let Some(cmd) = resolve_tool_cmd(tool, true) else {
         return Some(format!(
             "'{tool}' is not a tool this server declares, so there is no outputSchema to check \
 this against; a result cannot be reported as conforming to a schema that does not exist"
         ));
     };
-    let schema = describe_output(entry.cmd);
+    let schema = describe_output(cmd);
     devmap_query::contract::validate_output_against_schema(tool, &schema, value)
 }
 
@@ -4081,42 +4261,60 @@ pub fn mcp_contract_json() -> Value {
     })
 }
 
+fn build_tool_spec(name: &str, cmd: &str) -> Value {
+    let (description, schema) = describe(cmd);
+    json!({
+        "name": name,
+        "description": with_repo_path_guidance(description),
+        "inputSchema": schema,
+        // Declared because this server emits `structuredContent` on
+        // every successful call, and structured content a client cannot
+        // validate is structured content it has to guess at. The
+        // obligation this creates — "Servers MUST provide structured
+        // results that conform to this schema" — is enforced in
+        // `tool_success` rather than trusted.
+        "outputSchema": describe_output(cmd),
+        "annotations": {
+            // Every tool here reads the index and returns an answer.
+            // `preview` takes file content as an argument but writes
+            // nothing — it is a question about a hypothetical edit, not
+            // the edit. Annotating it read-only is a statement about
+            // what it does, and `dispatch` is where that stays true.
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            // Not idempotent in the strict sense: the index moves as the
+            // repository changes, so the same question can get a
+            // different answer tomorrow. Claiming idempotence would tell
+            // a client it may cache indefinitely.
+            "idempotentHint": false,
+            "openWorldHint": false
+        }
+    })
+}
+
 /// The specs of the tools `tool_set` serves, in [`TOOLS`] order.
 pub fn tool_specs_in(tool_set: ToolSet) -> Vec<Value> {
-    TOOLS
+    tool_specs_in_with_experimental(tool_set, false)
+}
+
+/// Like [`tool_specs_in`], optionally appending feature-flagged experimental
+/// tools (e.g. `devmap_context_pack` when `DEVMAP_EXP_CONTEXT_PACK=1`).
+pub fn tool_specs_in_with_experimental(
+    tool_set: ToolSet,
+    include_context_pack: bool,
+) -> Vec<Value> {
+    let mut specs: Vec<Value> = TOOLS
         .iter()
         .filter(|tool| tool_set.serves(tool.name))
-        .map(|tool| {
-            let (description, schema) = describe(tool.cmd);
-            json!({
-                "name": tool.name,
-                "description": with_repo_path_guidance(description),
-                "inputSchema": schema,
-                // Declared because this server emits `structuredContent` on
-                // every successful call, and structured content a client cannot
-                // validate is structured content it has to guess at. The
-                // obligation this creates — "Servers MUST provide structured
-                // results that conform to this schema" — is enforced in
-                // `tool_success` rather than trusted.
-                "outputSchema": describe_output(tool.cmd),
-                "annotations": {
-                    // Every tool here reads the index and returns an answer.
-                    // `preview` takes file content as an argument but writes
-                    // nothing — it is a question about a hypothetical edit, not
-                    // the edit. Annotating it read-only is a statement about
-                    // what it does, and `dispatch` is where that stays true.
-                    "readOnlyHint": true,
-                    "destructiveHint": false,
-                    // Not idempotent in the strict sense: the index moves as the
-                    // repository changes, so the same question can get a
-                    // different answer tomorrow. Claiming idempotence would tell
-                    // a client it may cache indefinitely.
-                    "idempotentHint": false,
-                    "openWorldHint": false
-                }
-            })
-        })
-        .collect()
+        .map(|tool| build_tool_spec(tool.name, tool.cmd))
+        .collect();
+    if include_context_pack {
+        specs.push(build_tool_spec(
+            EXP_CONTEXT_PACK_TOOL.0,
+            EXP_CONTEXT_PACK_TOOL.1,
+        ));
+    }
+    specs
 }
 
 /// Translate an MCP tool call into the socket protocol's own command type.
@@ -4131,14 +4329,19 @@ pub fn tool_specs_in(tool_set: ToolSet) -> Vec<Value> {
 /// over messages further down would be a second place for that judgement to
 /// live, and to drift.
 pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcCommand, RpcError> {
+    to_ipc_command_with_experimental(name, arguments, devmap_query::is_context_pack_enabled())
+}
+
+pub fn to_ipc_command_with_experimental(
+    name: &str,
+    arguments: Option<&Value>,
+    include_context_pack: bool,
+) -> Result<IpcCommand, RpcError> {
     // A request fault, not a tool-input fault: "any errors in *finding* the
     // tool ... should be reported as an MCP error response". The model cannot
     // fix a name that is not in the list it was given — the runtime that holds
     // the list can.
-    let cmd = TOOLS
-        .iter()
-        .find(|tool| tool.name == name)
-        .map(|tool| tool.cmd)
+    let cmd = resolve_tool_cmd(name, include_context_pack)
         .ok_or_else(|| RpcError::new(codes::INVALID_PARAMS, format!("unknown tool '{name}'")))?;
 
     // `arguments` absent and `arguments: {}` are the same request: the tools
@@ -4212,6 +4415,18 @@ pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcComman
         !known.iter().any(|name| name == "cmd"),
         "a tool declaring a 'cmd' property would let a client rename the command it runs"
     );
+
+    // Many LLM tool callers serialize omitted optional parameters as explicit
+    // JSON `null`. Strip `null` for non-required properties after the unknown-key
+    // check (preserving `additionalProperties: false`) and before schema
+    // constraints, alias folding, and serde deserialization. Required properties
+    // passed as `null` are kept so they continue to be rejected.
+    let required_keys: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    object.retain(|key, value| !value.is_null() || required_keys.contains(&key.as_str()));
 
     // Every *other* constraint the schema states is enforced here too, for the
     // same reason the unknown-key check exists: a declared constraint nothing
@@ -4316,10 +4531,10 @@ fn take_repo_scope_args(object: &mut Map<String, Value>) -> Result<Option<String
 /// and the disagreement would be silent in the direction that matters: a
 /// property declared but not accepted, or accepted but not declared.
 fn schema_properties(tool: &str) -> Vec<String> {
-    let Some(entry) = TOOLS.iter().find(|entry| entry.name == tool) else {
+    let Some(cmd) = resolve_tool_cmd(tool, true) else {
         return Vec::new();
     };
-    let (_, schema) = describe(entry.cmd);
+    let (_, schema) = describe(cmd);
     schema
         .get("properties")
         .and_then(Value::as_object)
@@ -4341,6 +4556,15 @@ fn check_constraints(key: &str, value: &Value, rules: &Value) -> Result<(), Stri
         if let Some(actual) = value.as_f64() {
             if actual < minimum {
                 return Err(format!("{key} must be at least {minimum}, got {actual}"));
+            }
+        }
+    }
+    if let Some(exclusive_minimum) = rules.get("exclusiveMinimum").and_then(Value::as_f64) {
+        if let Some(actual) = value.as_f64() {
+            if actual <= exclusive_minimum {
+                return Err(format!(
+                    "{key} must be greater than {exclusive_minimum}, got {actual}"
+                ));
             }
         }
     }
@@ -4374,15 +4598,18 @@ nothing.",
         if let Some(item_rules) = rules.get("items") {
             let case_insensitive = key == "kinds";
             for (index, item) in items.iter().enumerate() {
-                check_item_enum(
-                    &format!("{key}[{index}]"),
-                    item,
-                    item_rules,
-                    case_insensitive,
-                )?;
+                let item_key = format!("{key}[{index}]");
+                check_string_length(&item_key, item, item_rules)?;
+                check_item_enum(&item_key, item, item_rules, case_insensitive)?;
             }
         }
     }
+    check_string_length(key, value, rules)?;
+    check_item_enum(key, value, rules, key == "kind")?;
+    Ok(())
+}
+
+fn check_string_length(key: &str, value: &Value, rules: &Value) -> Result<(), String> {
     if let Some(text) = value.as_str() {
         if let Some(minimum) = rules.get("minLength").and_then(Value::as_u64) {
             if (text.len() as u64) < minimum {
@@ -4401,7 +4628,6 @@ nothing.",
             }
         }
     }
-    check_item_enum(key, value, rules, key == "kind")?;
     Ok(())
 }
 
@@ -4576,44 +4802,78 @@ fn discover_result(tool_set: ToolSet) -> Value {
     })
 }
 
-/// Guidance handed to the model on connect. One copy per [`ToolSet`], used by
-/// both eras (`initialize` and `server/discover`).
-///
-/// Kept compact (under 250 tokens for the full 24-tool set) because hosts
-/// inject `instructions` into every session prompt whether or not a tool is
-/// called.
-const INSTRUCTIONS_ALL: &str = "DevMap queries a local code index. Pass absolute repo_path on \
-every call and check repository.root (Cursor shares one process across tabs).\n\
-Tools:\n\
-- Navigation: devmap_search (name), devmap_literals (strings), devmap_skeleton (outline), \
-devmap_ask (behavior hits) vs devmap_ask_evidence (hits+source+tests), devmap_explore \
-(neighborhood), devmap_dependencies (outbound), devmap_trace (call paths), \
-devmap_architecture (layers, subsystems).\n\
-- Impact: devmap_impact (callers), devmap_neighbors (batch callers+callees), \
-devmap_affected_tests (tests), devmap_preview (unsaved edit).\n\
-- Diff/audit: devmap_blast (diff/line impact), devmap_suspects (regression commits), \
-devmap_dead_symbols, devmap_clones, devmap_diagnostics, devmap_bloat, devmap_intel, \
-devmap_semantic_conflicts (branch/worktree overlap), devmap_doc_drift, devmap_cypher.\n\
-- Routes: devmap_routes, devmap_api_impact.\n\
-- Workspace: devmap_workspace_search, devmap_workspace_links, devmap_federate_impact.\n\
-Check truncated and walk_incomplete before reading empty results as absence; if empty or \
-missing, inspect devmap_status and read source files directly.";
+fn format_prompt_tool(def: &ToolDef) -> String {
+    if def.blurb.is_empty() {
+        def.name.to_string()
+    } else {
+        format!("{} ({})", def.name, def.blurb)
+    }
+}
 
-/// Shorter connect-time guidance for `DEVMAP_MCP_TOOLS=core`.
-const INSTRUCTIONS_CORE: &str = "DevMap answers code-structure questions from a local index. Pass \
+/// Guidance handed to the model on connect. Assembled programmatically from
+/// [`TOOLS`] so every served tool appears automatically without manual lists,
+/// and bounded by a unit-tested token budget because hosts inject
+/// `instructions` into every session prompt whether or not a tool is called.
+fn instructions_all() -> &'static str {
+    static INSTRUCTIONS_ALL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTRUCTIONS_ALL
+        .get_or_init(|| {
+            let mut out = String::from(
+                "DevMap queries a local code index. Pass absolute repo_path on \
+every call and check repository.root (Cursor shares one process across tabs).\n\
+Tools:\n",
+            );
+            for (category, label) in ToolCategory::PROMPT_ORDER {
+                let items: Vec<String> = TOOLS
+                    .iter()
+                    .filter(|t| t.category == *category)
+                    .map(format_prompt_tool)
+                    .collect();
+                if !items.is_empty() {
+                    out.push_str("- ");
+                    out.push_str(label);
+                    out.push_str(": ");
+                    out.push_str(&items.join(", "));
+                    out.push_str(".\n");
+                }
+            }
+            out.push_str(
+                "Check truncated and walk_incomplete before reading empty results as absence; \
+if empty or missing, inspect devmap_status and read source files directly.",
+            );
+            out
+        })
+        .as_str()
+}
+
+/// Shorter connect-time guidance for `DEVMAP_MCP_TOOLS=core`, assembled
+/// programmatically from [`TOOLS`] filtered by [`CORE_TOOL_NAMES`].
+fn instructions_core() -> &'static str {
+    static INSTRUCTIONS_CORE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTRUCTIONS_CORE
+        .get_or_init(|| {
+            let items: Vec<String> = TOOLS
+                .iter()
+                .filter(|t| t.category != ToolCategory::Status && ToolSet::Core.serves(t.name))
+                .map(format_prompt_tool)
+                .collect();
+            format!(
+                "DevMap answers code-structure questions from a local index. Pass \
 absolute repo_path on every call and verify repository.root (Cursor shares one process across \
 tabs).\n\
-Core tools: devmap_search (name), devmap_ask_evidence (behavior+source+tests), devmap_explore \
-(symbol+neighborhood), devmap_impact (callers), devmap_trace (call paths), devmap_affected_tests \
-(tests), devmap_architecture (layers, subsystems), devmap_dead_symbols (unused code), \
-devmap_clones (duplicate bodies), devmap_diagnostics (dead code, clones, graph health).\n\
+Core tools: {}.\n\
 Check truncated and walk_incomplete before treating empty results as absence; if answers are \
-empty or missing, inspect devmap_status and read source files directly.";
+empty or missing, inspect devmap_status and read source files directly.",
+                items.join(", ")
+            )
+        })
+        .as_str()
+}
 
 fn instructions_for(tool_set: ToolSet) -> &'static str {
     match tool_set {
-        ToolSet::All => INSTRUCTIONS_ALL,
-        ToolSet::Core => INSTRUCTIONS_CORE,
+        ToolSet::All => instructions_all(),
+        ToolSet::Core => instructions_core(),
     }
 }
 
@@ -4638,7 +4898,9 @@ async fn call_tool(
     // naming the matching `devmap` CLI subcommand so the model can recover on
     // the next turn. Truly unknown tool names fall through to `to_ipc_command`
     // and still return JSON-RPC -32602 (`INVALID_PARAMS`).
-    if !store.tool_set().serves(&name) {
+    let is_exp_context_pack =
+        name == EXP_CONTEXT_PACK_TOOL.0 && devmap_query::is_context_pack_enabled();
+    if !is_exp_context_pack && !store.tool_set().serves(&name) {
         if let Some(cli_command) = cli_command_for_tool(&name) {
             return Ok(tool_error(format!(
                 "tool '{name}' is not served by this server because it is running in core mode \
@@ -4815,6 +5077,7 @@ async fn call_tool(
                 &attribution,
                 &candidates,
                 repo_path.is_some(),
+                store.tool_set(),
             ))
         }
         Ok(Ok(Err(err))) => {
@@ -5364,6 +5627,134 @@ fn lane_answer(
     Ok(value)
 }
 
+/// Explicit fallback mapping from a full-surface MCP tool name to a served
+/// [`ToolSet::Core`] equivalent.
+fn core_tool_equivalent(name: &str) -> Option<&'static str> {
+    match name {
+        "devmap_ask" => Some("devmap_ask_evidence"),
+        _ => None,
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Rewrite any unserved `devmap_*` MCP tool names mentioned in `message` to
+/// their served core equivalent or manifest CLI fallback command.
+///
+/// Scans on ASCII identifier boundaries so served names that share a prefix
+/// with an unserved tool (for example `devmap_ask_evidence` vs `devmap_ask`)
+/// and non-manifest `devmap_*` identifiers are left untouched.
+fn rewrite_recovery_message(message: &str, tool_set: ToolSet) -> String {
+    let bytes = message.as_bytes();
+    let mut out = String::with_capacity(message.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !is_ident_byte(bytes[i - 1]);
+        if at_boundary && message[i..].starts_with("devmap_") {
+            let mut end = i + "devmap_".len();
+            while end < bytes.len() && is_ident_byte(bytes[end]) {
+                end += 1;
+            }
+            let token = &message[i..end];
+            if tool_set.serves(token) {
+                out.push_str(token);
+            } else if let Some(mapped) =
+                core_tool_equivalent(token).filter(|eq| tool_set.serves(eq))
+            {
+                out.push_str(mapped);
+            } else if let Some(cli) = cli_command_for_tool(token) {
+                let already_backticked =
+                    i > 0 && bytes[i - 1] == b'`' && end < bytes.len() && bytes[end] == b'`';
+                if already_backticked {
+                    out.push_str(&cli);
+                } else {
+                    out.push('`');
+                    out.push_str(&cli);
+                    out.push('`');
+                }
+            } else {
+                out.push_str(token);
+            }
+            i = end;
+        } else {
+            let ch = message[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    out
+}
+
+/// Normalize a single `RecoveryHint` JSON object against the active [`ToolSet`].
+fn normalize_recovery_object(recovery: &mut serde_json::Map<String, Value>, tool_set: ToolSet) {
+    // Only touch objects that match the `RecoveryHint` contract (`kind` + `message`).
+    let is_recovery_hint = recovery.get("kind").and_then(Value::as_str).is_some()
+        && recovery.get("message").and_then(Value::as_str).is_some();
+    if !is_recovery_hint {
+        return;
+    }
+
+    let mut cleared_cli_fallback: Option<String> = None;
+    if let Some(next_tool) = recovery
+        .get("next_tool")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    {
+        if !tool_set.serves(&next_tool) {
+            if let Some(mapped) = core_tool_equivalent(&next_tool).filter(|eq| tool_set.serves(eq))
+            {
+                recovery.insert("next_tool".into(), Value::String(mapped.to_string()));
+            } else {
+                recovery.remove("next_tool");
+                cleared_cli_fallback = cli_command_for_tool(&next_tool);
+            }
+        }
+    }
+
+    if let Some(Value::String(msg)) = recovery.get_mut("message") {
+        let mut rewritten = rewrite_recovery_message(msg, tool_set);
+        if let Some(cli) = cleared_cli_fallback {
+            if !rewritten.contains(&cli) {
+                if !rewritten.is_empty() && !rewritten.ends_with(['.', '!', '?']) {
+                    rewritten.push('.');
+                }
+                if !rewritten.is_empty() {
+                    rewritten.push(' ');
+                }
+                rewritten.push_str(&format!("Run `{cli}` via the CLI."));
+            }
+        }
+        *msg = rewritten;
+    }
+}
+
+/// Recursively normalize top-level and nested `recovery` objects in a tool
+/// response payload against the active [`ToolSet`].
+fn normalize_recovery_hints(value: &mut Value, tool_set: ToolSet) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::Object(recovery)) = map.get_mut("recovery") {
+                normalize_recovery_object(recovery, tool_set);
+            }
+            for (key, child) in map.iter_mut() {
+                if key != "recovery" {
+                    normalize_recovery_hints(child, tool_set);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_recovery_hints(item, tool_set);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A successful tool result.
 ///
 /// The payload rides in `structuredContent` *and* as JSON text in `content`.
@@ -5377,6 +5768,7 @@ fn tool_success(
     attribution: &RepositoryRef,
     candidates: &[PathBuf],
     repo_path_provided: bool,
+    tool_set: ToolSet,
 ) -> Value {
     if let Some(object) = value.as_object_mut() {
         object.insert("repository".into(), attribution.to_json());
@@ -5394,6 +5786,10 @@ fn tool_success(
             object.insert("ambiguous".into(), json!(ambiguous));
         }
     }
+    // Normalize recovery hints against the active MCP profile before wire
+    // budgeting and outputSchema validation so `content[0].text` and
+    // `structuredContent` stay identical and schema-valid.
+    normalize_recovery_hints(&mut value, tool_set);
     // Fit the payload through the shared wire budgeter: cap `content[0].text`
     // at `TEXT_MIRROR_BYTES` (256 KiB), trim eligible arrays in
     // `structuredContent` when the frame exceeds the wire budget, and fall
@@ -5667,7 +6063,7 @@ without a cursor."
     // answering one cacheable method with a hint and the other without is a
     // client-visible inconsistency with no reason behind it.
     Ok(json!({
-        "tools": tool_specs_in(tool_set),
+        "tools": tool_specs_in_with_experimental(tool_set, devmap_query::is_context_pack_enabled()),
         "ttlMs": CACHE_TTL_MS,
         "cacheScope": "private"
     }))
@@ -7718,8 +8114,14 @@ mod cache_open_stat_and_poison_tests {
                 store: std::path::PathBuf::from("/tmp/repo/.devmap/devmap.sqlite"),
                 resolved_from: "test",
             };
-            let reply =
-                super::tool_success("devmap_dependencies", payload, &attribution, &[], false);
+            let reply = super::tool_success(
+                "devmap_dependencies",
+                payload,
+                &attribution,
+                &[],
+                false,
+                super::ToolSet::All,
+            );
             assert_eq!(
                 reply["isError"],
                 json!(expect_error),
@@ -7789,7 +8191,14 @@ mod cache_open_stat_and_poison_tests {
             "index_state": "ready",
             "source_freshness": {"fresh": null, "reason": "not verified in this unit test"},
         });
-        let medium_res = tool_success("devmap_search", medium, &attribution, &[], true);
+        let medium_res = tool_success(
+            "devmap_search",
+            medium,
+            &attribution,
+            &[],
+            true,
+            super::ToolSet::All,
+        );
         assert_eq!(medium_res["isError"], json!(false), "{medium_res}");
         let text = medium_res["content"][0]["text"].as_str().unwrap();
         assert!(
@@ -7825,7 +8234,14 @@ mod cache_open_stat_and_poison_tests {
             "index_state": "ready",
             "source_freshness": {"fresh": null, "reason": "not verified in this unit test"},
         });
-        let huge_res = tool_success("devmap_search", huge, &attribution, &[], true);
+        let huge_res = tool_success(
+            "devmap_search",
+            huge,
+            &attribution,
+            &[],
+            true,
+            super::ToolSet::All,
+        );
         assert_eq!(huge_res["isError"], json!(false), "{huge_res}");
         let sc = &huge_res["structuredContent"];
         let kept = sc["items"].as_array().unwrap().len() as u64;
@@ -7854,7 +8270,14 @@ mod cache_open_stat_and_poison_tests {
             "truncated": false,
             "giant": "z".repeat(MAX_RESULT_BYTES + 1024),
         });
-        let refused = tool_success("devmap_cypher", uncuttable_cypher, &attribution, &[], true);
+        let refused = tool_success(
+            "devmap_cypher",
+            uncuttable_cypher,
+            &attribution,
+            &[],
+            true,
+            super::ToolSet::All,
+        );
         assert_eq!(refused["isError"], json!(true), "{refused}");
         let msg = refused["content"][0]["text"].as_str().unwrap();
         assert!(msg.contains("`limit`"), "{msg}");
@@ -8948,6 +9371,373 @@ pub fn entry() -> i32 {
     }
 
     #[test]
+    fn context_pack_tool_is_omitted_by_default_and_exposed_when_enabled() {
+        for tool_set in [super::ToolSet::All, super::ToolSet::Core] {
+            let default_specs = super::tool_specs_in_with_experimental(tool_set, false);
+            assert!(
+                !default_specs
+                    .iter()
+                    .any(|t| t["name"] == "devmap_context_pack"),
+                "devmap_context_pack must be omitted when DEVMAP_EXP_CONTEXT_PACK is unset"
+            );
+            let exp_specs = super::tool_specs_in_with_experimental(tool_set, true);
+            assert!(
+                exp_specs.iter().any(|t| t["name"] == "devmap_context_pack"),
+                "devmap_context_pack must be listed when DEVMAP_EXP_CONTEXT_PACK=1"
+            );
+        }
+
+        let err = super::to_ipc_command_with_experimental(
+            "devmap_context_pack",
+            Some(&json!({"query": "how does lease work"})),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, super::codes::INVALID_PARAMS);
+
+        let cmd = super::to_ipc_command_with_experimental(
+            "devmap_context_pack",
+            Some(&json!({"query": "how does lease work", "budget": 2000, "max_hops": 2})),
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            cmd,
+            crate::protocol::IpcCommand::ContextPack {
+                budget: 2000,
+                max_hops: 2,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn pinned_subdirectory_repo_path_and_root_resolve_to_worktree_and_reject_nested_git() {
+        let _scratch = scratch("pinned-subdir-root");
+        let base = _scratch.0.clone();
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git_ok = |dir: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "devmap")
+                .env("GIT_AUTHOR_EMAIL", "devmap@example.com")
+                .env("GIT_COMMITTER_NAME", "devmap")
+                .env("GIT_COMMITTER_EMAIL", "devmap@example.com")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed in {}", dir.display());
+        };
+        git_ok(&repo, &["init", "-b", "main"]);
+        let subdir = repo.join("crates/api");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(subdir.join("lib.rs"), "pub fn api_entry() {}\n").unwrap();
+        git_ok(&repo, &["add", "."]);
+        git_ok(&repo, &["commit", "-m", "init"]);
+        let _repo_db = build_generations(&repo, 1);
+
+        // Registered linked worktree of `repo`, with its own store and subdirectory.
+        let wt = base.join("wt");
+        git_ok(
+            &repo,
+            &["worktree", "add", "-b", "wt-branch", wt.to_str().unwrap()],
+        );
+        let wt_subdir = wt.join("crates/web");
+        std::fs::create_dir_all(&wt_subdir).unwrap();
+        let _wt_db = build_generations(&wt, 1);
+
+        // Nested unrelated git repo inside `repo`, with its own store and subdirectory.
+        let nested = repo.join("vendor/other");
+        let nested_subdir = nested.join("src");
+        std::fs::create_dir_all(&nested_subdir).unwrap();
+        git_ok(&nested, &["init", "-b", "main"]);
+        let _nested_db = build_generations(&nested, 1);
+
+        // Unrelated outside repo.
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let _outside_db = build_generations(&outside, 1);
+
+        let repo_canon = repo.canonicalize().unwrap();
+        let wt_canon = wt.canonicalize().unwrap();
+        let cancel = devmap_query::Cancel::new();
+        let budget = std::time::Duration::from_secs(5);
+
+        // 1. Pinned with `--root repo`.
+        let pinned_repo = StoreSlot::resolving(None, base.clone(), Some(repo.clone()));
+        assert!(pinned_repo.resolve_path().is_ok());
+
+        let (_, attr) = pinned_repo
+            .open_for_call(Some(subdir.to_str().unwrap()))
+            .expect("subdirectory repo_path must match pinned repo");
+        assert_eq!(attr.root, repo_canon);
+        let (_, attr) = pinned_repo
+            .checkout_for_call(Some(subdir.to_str().unwrap()), budget, &cancel)
+            .await
+            .expect("checkout_for_call must accept subdirectory repo_path");
+        assert_eq!(attr.root, repo_canon);
+
+        let (_, attr) = pinned_repo
+            .open_for_call(Some(wt_subdir.to_str().unwrap()))
+            .expect("subdirectory of registered worktree must match pinned repo");
+        assert_eq!(attr.root, wt_canon);
+        let (_, attr) = pinned_repo
+            .checkout_for_call(Some(wt_subdir.to_str().unwrap()), budget, &cancel)
+            .await
+            .expect("checkout_for_call must accept registered worktree subdirectory");
+        assert_eq!(attr.root, wt_canon);
+
+        for rejected in [&nested, &nested_subdir, &outside] {
+            let err = pinned_repo
+                .open_for_call(Some(rejected.to_str().unwrap()))
+                .err()
+                .expect("nested unrelated git repo or outside dir must be rejected");
+            assert!(
+                err.contains("does not match this server's --root pin"),
+                "expected pin mismatch for {}: {err}",
+                rejected.display()
+            );
+            let err = pinned_repo
+                .checkout_for_call(Some(rejected.to_str().unwrap()), budget, &cancel)
+                .await
+                .err()
+                .expect("checkout_for_call must reject nested unrelated git repo or outside dir");
+            assert!(
+                err.contains("does not match this server's --root pin"),
+                "expected pin mismatch for {}: {err}",
+                rejected.display()
+            );
+        }
+
+        // 2. Pinned with subdirectory `--root repo/crates/api`.
+        let pinned_subdir = StoreSlot::resolving(None, base.clone(), Some(subdir.clone()));
+        let resolved_store = pinned_subdir
+            .resolve_path()
+            .expect("subdirectory --root must resolve to enclosing worktree store");
+        assert_eq!(
+            resolved_store.store.canonicalize().unwrap(),
+            devmap_extract::paths::store_path(&repo)
+                .canonicalize()
+                .unwrap()
+        );
+        let (_, attr) = pinned_subdir
+            .open_for_call(None)
+            .expect("open_for_call(None) with subdirectory --root must succeed");
+        assert_eq!(attr.root, repo_canon);
+        assert_eq!(attr.resolved_from, "root");
+        let (_, attr) = pinned_subdir
+            .checkout_for_call(None, budget, &cancel)
+            .await
+            .expect("checkout_for_call(None) with subdirectory --root must succeed");
+        assert_eq!(attr.root, repo_canon);
+        assert_eq!(attr.resolved_from, "root");
+        let (_, attr) = pinned_subdir
+            .open_for_call(Some(wt_subdir.to_str().unwrap()))
+            .expect("registered worktree subdir must match subdirectory --root pin");
+        assert_eq!(attr.root, wt_canon);
+        let err = pinned_subdir
+            .open_for_call(Some(nested_subdir.to_str().unwrap()))
+            .err()
+            .expect("nested unrelated git repo must still be rejected with subdirectory --root");
+        assert!(
+            err.contains("does not match this server's --root pin"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn optional_null_fields_are_stripped_while_required_null_and_unknown_keys_fail() {
+        // Optional parameters serialized as `null` must succeed across tools.
+        assert!(super::to_ipc_command(
+            "devmap_search",
+            Some(&json!({
+                "query": "foo",
+                "kind": null,
+                "budget": null,
+                "path": null,
+                "paths": null,
+                "language": null,
+                "semantic": null
+            }))
+        )
+        .is_ok());
+        assert!(super::to_ipc_command(
+            "devmap_impact",
+            Some(&json!({
+                "target": "foo",
+                "min_rung": null,
+                "budget": null,
+                "depth": null,
+                "min_confidence": null
+            }))
+        )
+        .is_ok());
+        let trace_cmd = super::to_ipc_command(
+            "devmap_trace",
+            Some(&json!({
+                "from": "foo",
+                "to": null,
+                "min_rung": null,
+                "budget": null
+            })),
+        )
+        .expect("devmap_trace with null optional fields must succeed");
+        match trace_cmd {
+            crate::protocol::IpcCommand::Trace { from, to, .. } => {
+                assert_eq!(from, "foo");
+                assert!(to.is_none());
+            }
+            other => panic!("expected Trace, got {other:?}"),
+        }
+        // Null singular alias must not collide with populated plural list.
+        let search_cmd = super::to_ipc_command(
+            "devmap_search",
+            Some(&json!({"query": "foo", "path": null, "paths": ["src/"]})),
+        )
+        .expect("null path must not conflict with paths");
+        match search_cmd {
+            crate::protocol::IpcCommand::Search { paths, .. } => {
+                assert_eq!(paths, vec!["src/".to_string()]);
+            }
+            other => panic!("expected Search, got {other:?}"),
+        }
+
+        // Required parameters passed as `null` must still be rejected.
+        for (tool, args) in [
+            ("devmap_search", json!({"query": null})),
+            ("devmap_impact", json!({"target": null})),
+            ("devmap_trace", json!({"from": null})),
+        ] {
+            let err = super::to_ipc_command(tool, Some(&args))
+                .expect_err("required null parameter must be rejected");
+            assert!(
+                err.is_tool_input_fault(),
+                "{tool} required null must be a tool-input fault: {err:?}"
+            );
+        }
+
+        // Unknown keys must remain rejected even when their value is `null`.
+        let err = super::to_ipc_command(
+            "devmap_search",
+            Some(&json!({"query": "foo", "bogus": null})),
+        )
+        .expect_err("unknown null argument must be rejected");
+        assert!(
+            err.message.contains("unknown argument"),
+            "expected unknown argument error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn check_constraints_enforces_item_lengths_and_exclusive_minimum() {
+        // items.minLength on paths and languages.
+        let empty_path = super::to_ipc_command(
+            "devmap_search",
+            Some(&json!({"query": "foo", "paths": [""]})),
+        )
+        .expect_err("empty item in paths must be rejected");
+        assert!(
+            empty_path.message.contains("paths[0]") && empty_path.message.contains("at least 1"),
+            "{}",
+            empty_path.message
+        );
+
+        let empty_lang = super::to_ipc_command(
+            "devmap_search",
+            Some(&json!({"query": "foo", "languages": [""]})),
+        )
+        .expect_err("empty item in languages must be rejected");
+        assert!(
+            empty_lang.message.contains("languages[0]")
+                && empty_lang.message.contains("at least 1"),
+            "{}",
+            empty_lang.message
+        );
+
+        // items.maxLength on languages (64) and targets (4096).
+        let long_lang = super::to_ipc_command(
+            "devmap_search",
+            Some(&json!({"query": "foo", "languages": ["a".repeat(65)]})),
+        )
+        .expect_err("over-long language item must be rejected");
+        assert!(
+            long_lang.message.contains("languages[0]") && long_lang.message.contains("64"),
+            "{}",
+            long_lang.message
+        );
+
+        let long_target = super::to_ipc_command(
+            "devmap_neighbors",
+            Some(&json!({"targets": ["a".repeat(4097)]})),
+        )
+        .expect_err("over-long target item must be rejected");
+        assert!(
+            long_target.message.contains("targets[0]") && long_target.message.contains("4096"),
+            "{}",
+            long_target.message
+        );
+
+        // exclusiveMinimum on devmap_clones.min_similarity (0.0).
+        for bad in [0.0, -0.25] {
+            let err = super::to_ipc_command("devmap_clones", Some(&json!({"min_similarity": bad})))
+                .expect_err("min_similarity <= 0.0 must be rejected");
+            assert!(
+                err.message.contains("min_similarity") && err.message.contains("greater than 0"),
+                "{}",
+                err.message
+            );
+        }
+        assert!(
+            super::to_ipc_command("devmap_clones", Some(&json!({"min_similarity": 0.01}))).is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn blank_search_explore_and_trace_return_is_error_with_recovery_hint() {
+        let _scratch = scratch("blank-query-errors");
+        let db = build_generations(&_scratch.0, 1);
+        let slot = Arc::new(StoreSlot::new(&db));
+
+        for (id, tool, arguments) in [
+            (1, "devmap_search", json!({"query": ""})),
+            (2, "devmap_search", json!({"query": "   \t "})),
+            (3, "devmap_explore", json!({"query": ""})),
+            (4, "devmap_explore", json!({"query": "  \n "})),
+            (5, "devmap_trace", json!({"from": ""})),
+            (6, "devmap_trace", json!({"from": "   "})),
+            (7, "devmap_trace", json!({"from": "foo", "to": ""})),
+            (8, "devmap_trace", json!({"from": "foo", "to": "   "})),
+        ] {
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": arguments}
+            })
+            .to_string();
+            let reply = handle_line(&slot, &frame).await.expect("tool call reply");
+            assert!(
+                reply.get("error").is_none(),
+                "{tool} {arguments} must return in-band tool error: {reply}"
+            );
+            assert_eq!(
+                reply["result"]["isError"],
+                json!(true),
+                "{tool} {arguments} must set isError: true: {reply}"
+            );
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .expect("error text");
+            assert!(
+                text.contains("pass "),
+                "{tool} {arguments} must include a recovery hint: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn dispatch_with_stacked_overlay_fails_closed_for_stacked_base_without_lease_but_allows_devmap_sqlite(
     ) {
         let dir = std::env::temp_dir().join(format!(
@@ -9017,5 +9807,410 @@ pub fn entry() -> i32 {
         assert!(ok.is_object(), "expected status JSON object: {ok}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instructions_cover_all_tools_and_respect_token_budget() {
+        let all = super::instructions_for(super::ToolSet::All);
+        let core = super::instructions_for(super::ToolSet::Core);
+
+        // Every served tool in TOOLS must appear in INSTRUCTIONS_ALL.
+        for name in super::TOOL_NAMES {
+            assert!(
+                all.contains(name),
+                "INSTRUCTIONS_ALL must include served tool '{name}':\n{all}"
+            );
+        }
+        for previously_omitted in [
+            "devmap_arch_check",
+            "devmap_workspace_clones",
+            "devmap_workspace_dead",
+        ] {
+            assert!(
+                all.contains(previously_omitted),
+                "INSTRUCTIONS_ALL must include '{previously_omitted}'"
+            );
+        }
+
+        // Every core tool in CORE_TOOL_NAMES must appear in INSTRUCTIONS_CORE.
+        for name in super::CORE_TOOL_NAMES {
+            assert!(
+                core.contains(name),
+                "INSTRUCTIONS_CORE must include core tool '{name}':\n{core}"
+            );
+        }
+
+        // Enforce a strict connect-time prompt budget so tool additions cannot
+        // silently bloat every session prompt.
+        const MAX_ALL_BYTES: usize = 1400;
+        const MAX_ALL_EST_TOKENS: usize = 350;
+        const MAX_CORE_BYTES: usize = 750;
+
+        let est_all_tokens = all.len().div_ceil(4);
+        assert!(
+            all.len() <= MAX_ALL_BYTES,
+            "INSTRUCTIONS_ALL exceeded byte budget: {} > {MAX_ALL_BYTES}\n{all}",
+            all.len()
+        );
+        assert!(
+            est_all_tokens <= MAX_ALL_EST_TOKENS,
+            "INSTRUCTIONS_ALL exceeded estimated token budget: {est_all_tokens} > {MAX_ALL_EST_TOKENS}\n{all}"
+        );
+        assert!(
+            core.len() <= MAX_CORE_BYTES,
+            "INSTRUCTIONS_CORE exceeded byte budget: {} > {MAX_CORE_BYTES}\n{core}",
+            core.len()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use devmap_store::Store;
+    use serde_json::{json, Value};
+
+    use super::{handle_line, normalize_recovery_hints, StoreSlot, ToolSet};
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TempDirGuard {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-mcp-recovery-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        TempDirGuard(root)
+    }
+
+    fn build_multi_hop_store(root: &Path) -> PathBuf {
+        let store_path = devmap_extract::paths::store_path(root);
+        std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+        let src = "\
+def verify_sig(token):
+    return token == 'ok'
+
+def authenticate(token):
+    return verify_sig(token)
+
+def handle_request(token):
+    return authenticate(token)
+";
+        let extraction = devmap_extract::extract_file("src/handlers.py", src);
+        let extractions = vec![extraction];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        let store = Store::open(&store_path).expect("create store");
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .expect("generation");
+        store_path
+    }
+
+    fn extract_devmap_tokens(text: &str) -> Vec<&str> {
+        let bytes = text.as_bytes();
+        let mut tokens = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let at_boundary =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if at_boundary && text[i..].starts_with("devmap_") {
+                let mut end = i + "devmap_".len();
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                tokens.push(&text[i..end]);
+                i = end;
+            } else {
+                i += text[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        tokens
+    }
+
+    #[tokio::test]
+    async fn trace_depth_exhaustion_recommends_depth_and_retry_succeeds_in_both_profiles() {
+        let scratch_dir = temp_dir("trace-depth");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_multi_hop_store(&root);
+
+        for tool_set in [ToolSet::Core, ToolSet::All] {
+            let slot = Arc::new(StoreSlot::new(&db).with_tool_set(tool_set));
+            let call = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "devmap_trace",
+                    "arguments": {
+                        "from": "handle_request",
+                        "to": "verify_sig",
+                        "depth": 1
+                    }
+                }
+            })
+            .to_string();
+            let reply = handle_line(&slot, &call)
+                .await
+                .expect("trace exhaustion reply");
+            assert!(reply.get("error").is_none(), "{tool_set:?}: {reply}");
+            assert_eq!(
+                reply["result"]["isError"],
+                json!(false),
+                "{tool_set:?}: {reply}"
+            );
+
+            let sc = &reply["result"]["structuredContent"];
+            let reason = sc["resolution"]["Unavailable"]["reason"]
+                .as_str()
+                .expect("Unavailable reason");
+            assert!(
+                reason.contains("depth") && !reason.contains("max_depth"),
+                "{tool_set:?}: resolution reason must name `depth`, not `max_depth`: {reason}"
+            );
+
+            let recovery = &sc["recovery"];
+            assert_eq!(recovery["kind"], json!("path_exhausted"), "{recovery}");
+            let msg = recovery["message"].as_str().expect("recovery.message");
+            assert!(
+                msg.contains("depth") && !msg.contains("max_depth"),
+                "{tool_set:?}: recovery.message must name `depth`, not `max_depth`: {msg}"
+            );
+            let next_tool = recovery["next_tool"].as_str().expect("recovery.next_tool");
+            assert_eq!(next_tool, "devmap_trace");
+
+            // Retry using the recommended tool and `depth` parameter.
+            let retry = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": next_tool,
+                    "arguments": {
+                        "from": "handle_request",
+                        "to": "verify_sig",
+                        "depth": 5
+                    }
+                }
+            })
+            .to_string();
+            let retry_reply = handle_line(&slot, &retry).await.expect("trace retry reply");
+            assert!(
+                retry_reply.get("error").is_none(),
+                "{tool_set:?}: {retry_reply}"
+            );
+            assert_eq!(
+                retry_reply["result"]["isError"],
+                json!(false),
+                "{tool_set:?}: {retry_reply}"
+            );
+            let items = retry_reply["result"]["structuredContent"]["items"]
+                .as_array()
+                .expect("trace retry items");
+            assert!(
+                !items.is_empty(),
+                "{tool_set:?}: retrying with larger depth must find the path"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn search_empty_normalizes_recovery_hints_per_profile_and_next_tool_executes() {
+        let scratch_dir = temp_dir("search-profile");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = build_multi_hop_store(&root);
+
+        for (tool_set, expected_next_tool) in [
+            (ToolSet::Core, "devmap_ask_evidence"),
+            (ToolSet::All, "devmap_ask"),
+        ] {
+            let slot = Arc::new(StoreSlot::new(&db).with_tool_set(tool_set));
+            let call = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "devmap_search",
+                    "arguments": {
+                        "query": "zzz_no_such_symbol_zzz"
+                    }
+                }
+            })
+            .to_string();
+            let reply = handle_line(&slot, &call).await.expect("empty search reply");
+            assert!(reply.get("error").is_none(), "{tool_set:?}: {reply}");
+            assert_eq!(
+                reply["result"]["isError"],
+                json!(false),
+                "{tool_set:?}: {reply}"
+            );
+
+            let sc = &reply["result"]["structuredContent"];
+            let text_val: Value = serde_json::from_str(
+                reply["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("text mirror"),
+            )
+            .expect("text mirror JSON");
+            assert_eq!(
+                &text_val, sc,
+                "{tool_set:?}: content[0].text and structuredContent must stay identical"
+            );
+
+            let recovery = &sc["recovery"];
+            let next_tool = recovery["next_tool"].as_str().expect("recovery.next_tool");
+            assert_eq!(
+                next_tool, expected_next_tool,
+                "{tool_set:?}: unexpected recovery.next_tool in {recovery}"
+            );
+            let msg = recovery["message"].as_str().expect("recovery.message");
+            match tool_set {
+                ToolSet::Core => {
+                    assert!(
+                        msg.contains("devmap_ask_evidence"),
+                        "Core recovery.message must recommend devmap_ask_evidence: {msg}"
+                    );
+                    assert!(
+                        msg.contains("devmap literals"),
+                        "Core recovery.message must substitute CLI guidance for devmap_literals: {msg}"
+                    );
+                    for tok in extract_devmap_tokens(msg) {
+                        assert!(
+                            tool_set.serves(tok),
+                            "Core recovery.message must not name unserved MCP tool `{tok}`: {msg}"
+                        );
+                    }
+                }
+                ToolSet::All => {
+                    assert!(
+                        msg.contains("devmap_ask"),
+                        "All recovery.message must retain devmap_ask: {msg}"
+                    );
+                    assert!(
+                        msg.contains("devmap_literals"),
+                        "All recovery.message must retain devmap_literals: {msg}"
+                    );
+                }
+            }
+
+            // Follow the emitted next_tool through handle_line and verify it succeeds cleanly.
+            let followup = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": next_tool,
+                    "arguments": {
+                        "query": "handle request"
+                    }
+                }
+            })
+            .to_string();
+            let followup_reply = handle_line(&slot, &followup).await.expect("followup reply");
+            assert!(
+                followup_reply.get("error").is_none(),
+                "{tool_set:?}: followup {next_tool} returned RPC error: {followup_reply}"
+            );
+            assert_eq!(
+                followup_reply["result"]["isError"],
+                json!(false),
+                "{tool_set:?}: followup {next_tool} returned tool error: {followup_reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_recovery_hints_handles_nested_cli_fallbacks_and_preserves_non_recovery_fields() {
+        let mut payload = json!({
+            "note": "Keep devmap_ask and devmap_literals intact outside recovery.",
+            "definitions": {
+                "recovery": {
+                    "kind": "route_not_found",
+                    "message": "No route matched '/health'. Use devmap_routes to list all routes.",
+                    "next_tool": "devmap_routes"
+                }
+            },
+            "groups": [
+                {
+                    "recovery": {
+                        "kind": "cypher_syntax_error",
+                        "message": "Unsupported clause in devmap_custom_symbol",
+                        "next_tool": "devmap_cypher"
+                    }
+                },
+                {
+                    "recovery": {
+                        "kind": "no_search_matches",
+                        "message": "Try devmap_ask_evidence or devmap_ask or devmap_literals.",
+                        "next_tool": "devmap_ask"
+                    }
+                }
+            ]
+        });
+
+        // Under ToolSet::All, all declared tools are served and nothing is rewritten.
+        let mut all_payload = payload.clone();
+        normalize_recovery_hints(&mut all_payload, ToolSet::All);
+        assert_eq!(all_payload, payload);
+
+        // Under ToolSet::Core, nested recoveries are normalized while non-recovery fields stay intact.
+        normalize_recovery_hints(&mut payload, ToolSet::Core);
+        assert_eq!(
+            payload["note"],
+            json!("Keep devmap_ask and devmap_literals intact outside recovery.")
+        );
+
+        let route_rec = &payload["definitions"]["recovery"];
+        assert!(
+            route_rec.get("next_tool").is_none(),
+            "unserved tool without core equivalent must clear next_tool: {route_rec}"
+        );
+        let route_msg = route_rec["message"].as_str().unwrap();
+        assert!(route_msg.contains("devmap routes"), "{route_msg}");
+        assert!(!route_msg.contains("devmap_routes"), "{route_msg}");
+
+        let cypher_rec = &payload["groups"][0]["recovery"];
+        assert!(
+            cypher_rec.get("next_tool").is_none(),
+            "devmap_cypher must clear next_tool in core mode: {cypher_rec}"
+        );
+        let cypher_msg = cypher_rec["message"].as_str().unwrap();
+        assert!(
+            cypher_msg.contains("devmap_custom_symbol"),
+            "non-manifest devmap_* identifier must stay intact: {cypher_msg}"
+        );
+        assert!(
+            cypher_msg.contains("devmap cypher"),
+            "cleared next_tool must append manifest CLI command when absent from message: {cypher_msg}"
+        );
+
+        let ask_rec = &payload["groups"][1]["recovery"];
+        assert_eq!(ask_rec["next_tool"], json!("devmap_ask_evidence"));
+        let ask_msg = ask_rec["message"].as_str().unwrap();
+        assert!(
+            !ask_msg.contains("devmap_ask_evidence_evidence"),
+            "must not double-rewrite served prefix-sharing tool names: {ask_msg}"
+        );
+        assert!(ask_msg.contains("devmap_ask_evidence"), "{ask_msg}");
+        assert!(ask_msg.contains("devmap literals"), "{ask_msg}");
+        for tok in extract_devmap_tokens(ask_msg) {
+            assert!(ToolSet::Core.serves(tok), "unserved token {tok}: {ask_msg}");
+        }
     }
 }
