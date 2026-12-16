@@ -428,14 +428,23 @@ async fn main() -> std::process::ExitCode {
     };
     // The durable log's last word, before anything below can exit.
     if let Err(error) = &outcome {
-        filelog::event(Level::ERROR, "devmap::main", &render_error(error));
+        if !error.is::<commands::semantic_conflicts::SemanticConflictsExit>() {
+            filelog::event(Level::ERROR, "devmap::main", &render_error(error));
+        }
     }
     filelog::finish(match &outcome {
         Ok(()) => 0,
-        Err(error) if error.is::<devmap_extract::BuildCancelled>() => {
-            i32::from(interrupt::EXIT_SIGINT)
+        Err(error) => {
+            if let Some(exit) =
+                error.downcast_ref::<commands::semantic_conflicts::SemanticConflictsExit>()
+            {
+                i32::from(exit.0)
+            } else if error.is::<devmap_extract::BuildCancelled>() {
+                i32::from(interrupt::EXIT_SIGINT)
+            } else {
+                1
+            }
         }
-        Err(_) => 1,
     });
     match outcome {
         Ok(()) => {
@@ -445,6 +454,14 @@ async fn main() -> std::process::ExitCode {
             std::process::ExitCode::SUCCESS
         }
         Err(error) => {
+            if let Some(exit) =
+                error.downcast_ref::<commands::semantic_conflicts::SemanticConflictsExit>()
+            {
+                if let Some(session) = &presentation {
+                    session.finish(exit.0 == 0);
+                }
+                return std::process::ExitCode::from(exit.0);
+            }
             // Capture the open stage before closing it as failed. Do not log
             // query arguments, preview buffers, or environment variables.
             let root = std::path::absolute(cli.root_hint())

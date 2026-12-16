@@ -2,6 +2,7 @@ package redact
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -37,6 +38,9 @@ func TestScrubFallbackPatternsAndNoFalsePositives(t *testing.T) {
 	pemHdr := "-----BEGIN " + "RSA PRIVATE KEY-----"
 	pemEnd := "-----END " + "RSA PRIVATE KEY-----"
 	pemBlock := pemHdr + "\nMIIEpAIBAAKCAQEAtestbody\n" + pemEnd
+	pkcs8End := "-----END " + "PRIVATE KEY-----"
+	partialPem := "-----BEGIN… (27 chars)\\nMIIEpAIBAAKCAQEApartialbody\\n" + pkcs8End
+	partialPemDots := "-----BEGIN... (27 chars)\nMIIEpAIBAAKCAQEApartialdots\n" + pkcs8End
 	jwtStd := "ey" + "JhbGciOiJIUzI1NiJ9." + "ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0." + "SynthSig0123456789ab"
 	jwtWs := "ey" + "AiYWxnIjogIkhTMjU2IiB9." + "ey" + "IwIjoiYWRtaW4ifQ." + "SynthSig0123456789ab"
 	jwtPad := "ey" + "JhbGciOiJSUzI1NiIsImtpZCI6IjEifQ==." + "ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0." + "SynthSig0123456789ab=="
@@ -63,6 +67,9 @@ func TestScrubFallbackPatternsAndNoFalsePositives(t *testing.T) {
 		{"anthropic_sk", "ant=" + skAnt, skAnt, "[REDACTED:anthropic-key]"},
 		{"pem_block", "cert:\n" + pemBlock + "\ndone", "MIIEpAIBAAKCAQEAtestbody", "[REDACTED:private-key]"},
 		{"pem_header_only", "prefix " + pemHdr + " suffix", pemHdr, "[REDACTED:private-key]"},
+		{"pem_partial_block_ellipsis", `{"k":"` + partialPem + `"}`, "MIIEpAIBAAKCAQEApartialbody", "[REDACTED:private-key]"},
+		{"pem_partial_block_dots", partialPemDots, "MIIEpAIBAAKCAQEApartialdots", "[REDACTED:private-key]"},
+		{"pem_orphaned_footer", "tail " + pkcs8End + " end", pkcs8End, "[REDACTED:private-key]"},
 		{"underscore_joined_aws_and_ghp", "pkg/" + awsKey + "_" + ghpTok + ".go", awsKey, "[REDACTED:aws-key]"},
 		{"underscore_joined_ghp_part", "pkg/" + awsKey + "_" + ghpTok + ".go", ghpTok, "[REDACTED:github-token]"},
 		{"jwt_standard", "Bearer " + jwtStd + ".", jwtStd, "[REDACTED:jwt]"},
@@ -296,4 +303,88 @@ func TestRealDCRedactBinaryInterop(t *testing.T) {
 			t.Fatalf("Scrubber leaked %q in %q", secret, scrubbed)
 		}
 	}
+
+	// Verify JSON, Markdown, and SARIF payloads with single-line, JSON-escaped,
+	// truncated, and multiline-inline PEM private keys redact cleanly while
+	// preserving document syntax.
+	ecHdr := "-----BEGIN " + "EC PRIVATE KEY-----"
+	ecEnd := "-----END " + "EC PRIVATE KEY-----"
+	rsaEnd := "-----END " + "RSA PRIVATE KEY-----"
+	body1 := "MHcCAQEEIGoInteropSecretBody0123456789abcdef=="
+	body2 := "MIIEowIBAAKCAQEAGoInteropSecondLineBody98765=="
+	scrubber := &Scrubber{Client: c, RequireBinary: true}
+
+	t.Run("json_service_account_escaped_pem", func(t *testing.T) {
+		payload := `{"type":"service_account","private_key":"` + ecHdr + `\n` + body1 + `\n` + ecEnd + `\n","client_email":"sa@example.iam.gserviceaccount.com"}`
+		got, err := scrubber.Scrub(ctx, payload)
+		if err != nil {
+			t.Fatalf("Scrub failed: %v", err)
+		}
+		for _, leaked := range []string{body1, ecEnd} {
+			if strings.Contains(got, leaked) {
+				t.Fatalf("leaked %q in %q", leaked, got)
+			}
+		}
+		var doc map[string]string
+		if err := json.Unmarshal([]byte(got), &doc); err != nil {
+			t.Fatalf("scrubbed JSON invalid (%v): %s", err, got)
+		}
+		if doc["client_email"] != "sa@example.iam.gserviceaccount.com" {
+			t.Fatalf("adjacent JSON field altered: %+v", doc)
+		}
+	})
+
+	t.Run("json_truncated_pem_preserves_syntax", func(t *testing.T) {
+		payload := `{"private_key":"` + ecHdr + `\n` + body1 + `","client_email":"sa@example.iam.gserviceaccount.com"}`
+		got, err := scrubber.Scrub(ctx, payload)
+		if err != nil {
+			t.Fatalf("Scrub failed: %v", err)
+		}
+		if strings.Contains(got, body1) {
+			t.Fatalf("leaked body in %q", got)
+		}
+		var doc map[string]string
+		if err := json.Unmarshal([]byte(got), &doc); err != nil {
+			t.Fatalf("scrubbed truncated JSON invalid (%v): %s", err, got)
+		}
+		if doc["client_email"] != "sa@example.iam.gserviceaccount.com" {
+			t.Fatalf("adjacent JSON field altered: %+v", doc)
+		}
+	})
+
+	t.Run("markdown_inline_and_multiline_inline_pem", func(t *testing.T) {
+		payload := "<!-- devcouncil:pr-gate -->\n- Inline: `" + ecHdr + " " + body1 + " " + ecEnd + "`\n- Multiline:\n" + pemHdr + " " + body1 + "\n" + body2 + "\n" + rsaEnd + "\n- Done\n"
+		got, err := scrubber.Scrub(ctx, payload)
+		if err != nil {
+			t.Fatalf("Scrub failed: %v", err)
+		}
+		for _, leaked := range []string{body1, body2, ecEnd, rsaEnd} {
+			if strings.Contains(got, leaked) {
+				t.Fatalf("leaked %q in %q", leaked, got)
+			}
+		}
+		if !strings.HasPrefix(got, "<!-- devcouncil:pr-gate -->\n") || !strings.HasSuffix(got, "\n- Done\n") {
+			t.Fatalf("markdown framing damaged: %q", got)
+		}
+	})
+
+	t.Run("sarif_escaped_pem_preserves_json", func(t *testing.T) {
+		payload := `{"version":"2.1.0","runs":[{"results":[{"ruleId":"secret","message":{"text":"Found key: ` + ecHdr + `\n` + body1 + `\n` + ecEnd + `"}}]}]}`
+		got, err := scrubber.Scrub(ctx, payload)
+		if err != nil {
+			t.Fatalf("Scrub failed: %v", err)
+		}
+		for _, leaked := range []string{body1, ecEnd} {
+			if strings.Contains(got, leaked) {
+				t.Fatalf("leaked %q in %q", leaked, got)
+			}
+		}
+		var sarif map[string]any
+		if err := json.Unmarshal([]byte(got), &sarif); err != nil {
+			t.Fatalf("scrubbed SARIF JSON invalid (%v): %s", err, got)
+		}
+		if sarif["version"] != "2.1.0" {
+			t.Fatalf("SARIF version altered: %+v", sarif)
+		}
+	})
 }

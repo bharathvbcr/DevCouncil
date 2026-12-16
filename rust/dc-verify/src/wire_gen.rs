@@ -91,6 +91,7 @@ pub struct CheckResponse {
     pub coverage_unmeasured: Vec<String>,
     pub coverage_gaps: Vec<WireCoverageGap>,
     pub coverage_skipped_by_type: Vec<String>,
+    pub coverage_warnings: Vec<String>,
     pub substance: WireSubstance,
     pub stub_ast_degraded: Vec<String>,
     pub binary_scan_degraded: Vec<BinaryScanDegradedEntry>,

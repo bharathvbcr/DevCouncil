@@ -299,6 +299,7 @@ fn expected_for_label(owner: &OwnerSchemas, label: &str) -> i64 {
         "code_graph" => owner.code_graph,
         "resolution_reuse_epoch" => owner.resolution_reuse_epoch,
         "stack lease" => owner.lease,
+        "dc-verify" => owner.dc_verify,
         "dc-evidence" => owner.dc_evidence,
         _ => unreachable!("unknown schema label {label}"),
     }
@@ -393,6 +394,11 @@ const PIN_SPECS: &[CrateConstSpec] = &[
         label: "stack lease",
         constant: "STACK_FORMAT_VERSION",
         rel_path: "devmap-query/src/stacked.rs",
+    },
+    CrateConstSpec {
+        label: "dc-verify",
+        constant: "SCHEMA_VERSION",
+        rel_path: "dc-verify/src/wire_gen.rs",
     },
 ];
 

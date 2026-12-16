@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -166,6 +167,9 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	} else if meta.GateMode == "" {
 		meta.GateMode = "off"
 	}
+	if verificationSkipped(meta.GateMode) && (in.EnvPolicy.Err != "" || in.VerificationConfig.Err != "") {
+		meta.GateMode = "enforce"
+	}
 	meta.Env = in.EnvPolicy
 	meta.Difficulty = in.Difficulty
 	if meta.Difficulty == "" && in.Task != nil {
@@ -289,9 +293,11 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		structEval := EvaluateStructuralDiagnostics(taskID, in.DevMapDiagnostics, in.DevMapDiagnosticsErr, scopePaths, meta.GateMode)
 		gaps = append(gaps, structEval.Gaps...)
 		meta.DegradedReasons = append(meta.DegradedReasons, structEval.DegradedReasons...)
-	}
-
-	if in.DevMap != nil {
+		if !verificationSkippedWithOrigin(meta.GateMode, meta.GateOrigin) {
+			report := structEval.Report
+			meta.Structural = &report
+		}
+	} else if in.DevMap != nil {
 		scopedFiles := in.ChangedFiles
 		if len(scopedFiles) == 0 {
 			scopedFiles = plannedExpectingChange(planned)
@@ -342,6 +348,7 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	}
 	meta.RigorApplied = rigor.applied
 	meta.RigorSkippedReason = rigor.skippedReason
+	meta.CoverageEnforced = isCoverageEnforced(in.VerificationConfig.DiffCoverage, in.VerificationConfig.Rigor, meta.Difficulty)
 	meta.CoverageMeasured = rigor.coverageMeasured
 	meta.CoverageSkippedReason = rigor.coverageSkippedReason
 	meta.DegradedReasons = append(meta.DegradedReasons, rigor.degradedReasons...)
@@ -376,6 +383,7 @@ type runMeta struct {
 	GateMode              string
 	Difficulty            string
 	DiffEmpty             bool
+	CoverageEnforced      bool
 	CoverageMeasured      bool
 	CoverageSkippedReason string
 	CompilerActive        bool
@@ -458,6 +466,22 @@ func Verdict(gaps []Gap, meta runMeta) (status string, passed bool, reasons []st
 		return status, passed, nil
 	}
 	reasons = append(reasons, meta.DegradedReasons...)
+	if meta.CoverageEnforced && !meta.CoverageMeasured && !meta.DiffEmpty {
+		hasCoverageReason := false
+		for _, r := range reasons {
+			if strings.HasPrefix(r, "diff coverage enforcement ") {
+				hasCoverageReason = true
+				break
+			}
+		}
+		if !hasCoverageReason {
+			reason := "diff coverage enforcement is active but coverage was not measured"
+			if meta.CoverageSkippedReason != "" {
+				reason += ": " + meta.CoverageSkippedReason
+			}
+			reasons = append(reasons, reason)
+		}
+	}
 	if modeAdvisory(meta.GateMode) {
 		for _, g := range gaps {
 			if g.Blocking && g.GapType == "test_failed" {
@@ -1271,36 +1295,55 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 			readOnlyOracles = append(readOnlyOracles, pf.Path)
 		}
 	}
-	var devMapCone *DevMapConeEvidence
+	var (
+		devMapCone    *DevMapConeEvidence
+		devMapDiag    *devmap.Diagnostics
+		devMapDiagErr error
+	)
 	if HasDevMapIndex(root) || devMapEnvOverride().Path != "" {
 		dm := DevMapClient(root)
 		if dm != nil {
 			defer dm.Close()
 		}
 		devMapCone = CollectDevMapCone(ctx, dm, root, state.Changed, task.PlannedFiles, "")
+		if !verificationSkippedWithOrigin(gate.Mode, gate.Origin) {
+			if dm == nil {
+				devMapDiagErr = errors.New("devmap binary unavailable for structural diagnostics")
+			} else {
+				diagPaths := state.Changed
+				if len(diagPaths) == 0 {
+					diagPaths = plannedExpectingChange(task.PlannedFiles)
+				}
+				devMapDiag, devMapDiagErr = dm.Diagnostics(ctx, devmap.DiagnosticsOptions{
+					Paths: diagPaths,
+				})
+			}
+		}
 	}
 	in := Input{
-		Requirements:       linked,
-		RequirementsErr:    linkedErr,
-		Reviews:            reviews,
-		Root:               root,
-		Task:               task,
-		Sandbox:            resolvedSandbox,
-		OraclePaths:        readOnlyOracles,
-		DevMapCone:         devMapCone,
-		GateMode:           gate.Mode,
-		GateOrigin:         gate.Origin,
-		GateConfigPath:     gate.ConfigPath,
-		GateConfigError:    gate.Error,
-		EnvPolicy:          envPolicy,
-		VerificationConfig: verifyCfg,
-		Difficulty:         task.Difficulty,
-		GitErr:             gitErr,
-		AllowNoRigor:       allowNoRigor(),
-		RunCommand:         runCmd,
-		Rigor:              RigorClient(root),
-		CoveragePath:       coveragePath,
-		Lappi:              LappiAsker(),
+		Requirements:         linked,
+		RequirementsErr:      linkedErr,
+		Reviews:              reviews,
+		Root:                 root,
+		Task:                 task,
+		Sandbox:              resolvedSandbox,
+		OraclePaths:          readOnlyOracles,
+		DevMapCone:           devMapCone,
+		DevMapDiagnostics:    devMapDiag,
+		DevMapDiagnosticsErr: devMapDiagErr,
+		GateMode:             gate.Mode,
+		GateOrigin:           gate.Origin,
+		GateConfigPath:       gate.ConfigPath,
+		GateConfigError:      gate.Error,
+		EnvPolicy:            envPolicy,
+		VerificationConfig:   verifyCfg,
+		Difficulty:           task.Difficulty,
+		GitErr:               gitErr,
+		AllowNoRigor:         allowNoRigor(),
+		RunCommand:           runCmd,
+		Rigor:                RigorClient(root),
+		CoveragePath:         coveragePath,
+		Lappi:                LappiAsker(),
 	}
 	in.WithGitState(state)
 	began := time.Now().UTC()

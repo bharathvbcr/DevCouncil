@@ -7,6 +7,7 @@
 //! - `ask_fts` damage triggers `full_text_damage` degraded open and `repair_fts` restores it
 //! - `MAX_ASK_FTS_DOCSTRING_TOKENS` bounds stored docstring tokens per symbol
 
+use std::collections::HashSet;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -14,7 +15,8 @@ use devmap_extract::extract_file;
 use devmap_resolve::Resolver;
 use devmap_store::ask_fts::MAX_ASK_FTS_DOCSTRING_TOKENS;
 use devmap_store::{
-    GenerationWriteOpts, ReaderMemory, Store, CURRENT_SCHEMA_VERSION, MIN_READER_SCHEMA_VERSION,
+    AskFtsOptions, GenerationWriteOpts, ReaderMemory, Store, CURRENT_SCHEMA_VERSION,
+    MIN_READER_SCHEMA_VERSION,
 };
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -74,9 +76,9 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
         .unwrap();
     }
 
-    // Re-opening as writer runs migrate_to_v32 (backfilling ask_fts), migrate_to_v33, migrate_to_v34, migrate_to_v35, migrate_to_v36, migrate_to_v37, migrate_to_v38 and migrate_to_v39.
+    // Re-opening as writer runs migrate_to_v32 (backfilling ask_fts) and every rung through migrate_to_v42.
     let store = Store::open(&db).unwrap();
-    assert_eq!(CURRENT_SCHEMA_VERSION, 39);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 42);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
 
     let conn = rusqlite::Connection::open(&db).unwrap();
@@ -98,8 +100,7 @@ fn v31_to_v32_migration_backfills_ask_fts_and_keeps_reader_floor_at_30() {
             &["llm".into(), "timeout".into()],
             &["llm".into(), "timeout".into(), "absentword".into()],
             50,
-            None,
-            false,
+            AskFtsOptions::default(),
         )
         .unwrap()
         .expect("generation exists");
@@ -125,8 +126,7 @@ fn seed_scrubbing_removes_all_docstring_tokens_from_ask_fts() {
                 &["xylophone".into(), "secret".into()],
                 &["xylophone".into()],
                 50,
-                None,
-                false,
+                AskFtsOptions::default(),
             )
             .unwrap()
             .unwrap();
@@ -143,8 +143,7 @@ fn seed_scrubbing_removes_all_docstring_tokens_from_ask_fts() {
             &["xylophone".into(), "secret".into(), "audit".into()],
             &["xylophone".into()],
             50,
-            None,
-            false,
+            AskFtsOptions::default(),
         )
         .unwrap()
         .unwrap();
@@ -160,8 +159,7 @@ fn seed_scrubbing_removes_all_docstring_tokens_from_ask_fts() {
             &["http".into(), "response".into()],
             &["http".into()],
             50,
-            None,
-            false,
+            AskFtsOptions::default(),
         )
         .unwrap()
         .unwrap();
@@ -232,7 +230,12 @@ fn ask_fts_rootpage_damage_tolerates_degraded_open() {
             .expect("degraded open must succeed when only ask_fts is damaged");
     assert!(degraded.full_text_damage().is_some());
     let ask_err = degraded
-        .ask_fts_candidates(&["evicts".into()], &["evicts".into()], 10, None, false)
+        .ask_fts_candidates(
+            &["evicts".into()],
+            &["evicts".into()],
+            10,
+            AskFtsOptions::default(),
+        )
         .expect_err("ask_fts_candidates must refuse on damaged index");
     assert!(
         Store::sqlite_error_is_full_text_damage(&ask_err),
@@ -261,7 +264,12 @@ fn ask_fts_unreadable_structure_is_repaired_by_repair_fts() {
 
     let reader = Store::open_read_only(&db).unwrap();
     let ask_err = reader
-        .ask_fts_candidates(&["evicts".into()], &["evicts".into()], 10, None, false)
+        .ask_fts_candidates(
+            &["evicts".into()],
+            &["evicts".into()],
+            10,
+            AskFtsOptions::default(),
+        )
         .expect_err("ask_fts_candidates must fail on unreadable ask_fts");
     assert!(
         Store::sqlite_error_is_full_text_damage(&ask_err),
@@ -276,7 +284,12 @@ fn ask_fts_unreadable_structure_is_repaired_by_repair_fts() {
 
     let repaired = Store::open_read_only(&db).expect("strict open succeeds after repair");
     let hits = repaired
-        .ask_fts_candidates(&["evicts".into()], &["evicts".into()], 10, None, false)
+        .ask_fts_candidates(
+            &["evicts".into()],
+            &["evicts".into()],
+            10,
+            AskFtsOptions::default(),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(hits.candidates.len(), 1);
@@ -306,4 +319,111 @@ fn docstring_tokens_in_ask_fts_are_bounded() {
         count, MAX_ASK_FTS_DOCSTRING_TOKENS,
         "docstring tokens must be bounded at MAX_ASK_FTS_DOCSTRING_TOKENS"
     );
+}
+
+#[test]
+fn ask_fts_names_only_and_kind_filters() {
+    let mut ext_a = extract_file(
+        "service/cache.py",
+        "class CacheManager:\n    pass\n\ndef cache_evict():\n    return 1\n",
+    );
+    for sym in &mut ext_a.symbols {
+        if sym.name == "cache_evict" {
+            sym.docstring = Some("docstringOnlyQuantumToken".to_string());
+        }
+    }
+    let ext_b = extract_file(
+        "other/worker.py",
+        "class CacheWorker:\n    pass\n\ndef cache_sync():\n    return 2\n",
+    );
+    let extractions = vec![ext_a, ext_b];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+        )
+        .unwrap();
+
+    // 1. Names-only mode must ignore docstring-only tokens for both matches and probes.
+    let doc_only = store
+        .ask_fts_candidates(
+            &["quantum".into()],
+            &["quantum".into(), "cache".into()],
+            20,
+            AskFtsOptions {
+                names_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(doc_only.candidates.is_empty());
+    assert!(!doc_only.present_terms.contains("quantum"));
+    assert!(doc_only.present_terms.contains("cache"));
+
+    // 2. Unscoped kind filter restricts candidates, total_matches, scoped_symbols, and probes.
+    let class_kinds: HashSet<String> = ["Class".to_string()].into_iter().collect();
+    let classes = store
+        .ask_fts_candidates(
+            &["cache".into()],
+            &["cache".into(), "evict".into()],
+            20,
+            AskFtsOptions {
+                allowed_kinds: Some(&class_kinds),
+                names_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(classes.total_matches, 2);
+    assert_eq!(classes.scoped_symbols, 2);
+    assert!(classes.candidates.iter().all(|c| c.symbol.kind == "Class"));
+    assert!(classes.present_terms.contains("cache"));
+    assert!(
+        !classes.present_terms.contains("evict"),
+        "evict only exists on a function, not a class: {:?}",
+        classes.present_terms
+    );
+
+    // 3. Path-scoped + kind-filtered + names-only.
+    let service_paths: HashSet<String> = ["service/cache.py".to_string()].into_iter().collect();
+    let scoped = store
+        .ask_fts_candidates(
+            &["cache".into()],
+            &["cache".into(), "worker".into(), "quantum".into()],
+            20,
+            AskFtsOptions {
+                allowed_paths: Some(&service_paths),
+                allowed_kinds: Some(&class_kinds),
+                names_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(scoped.total_matches, 1);
+    assert_eq!(scoped.scoped_symbols, 1);
+    assert_eq!(scoped.candidates[0].symbol.name, "CacheManager");
+    assert!(scoped.present_terms.contains("cache"));
+    assert!(!scoped.present_terms.contains("worker"));
+    assert!(!scoped.present_terms.contains("quantum"));
+
+    // 4. Lightweight kind stats without loading symbol rows.
+    let stats = store
+        .generation_kind_stats(None, Some(&class_kinds))
+        .unwrap()
+        .unwrap();
+    assert!(stats.present_kinds.contains("Class"));
+    assert!(stats.present_kinds.contains("Function"));
+    assert_eq!(stats.scoped_symbols, 2);
+    assert_eq!(stats.scoped_kind_files, 2);
 }

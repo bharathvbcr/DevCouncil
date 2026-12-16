@@ -705,6 +705,221 @@ fn rust_item_cfg_kind(node: Node, source: &str) -> Option<RustCfgKind> {
     has_cfg_attr.then_some(RustCfgKind::CfgAttr)
 }
 
+/// Whether a Rust `#[cfg(...)]` predicate requires `test` to be active.
+///
+/// - `test` -> `true`
+/// - `not(...)` -> `false` (specifically ensures `#[cfg(not(test))]` is never
+///   tagged as test-scoped)
+/// - `all(a, b, ...)` -> `true` if any conjunct requires `test` (e.g.
+///   `#[cfg(all(test, feature = "parse"))]`)
+/// - `any(a, b, ...)` -> `true` only if every disjunct requires `test` (so
+///   `#[cfg(any(test, feature = "bench"))]` stays production-scoped)
+pub(crate) fn cfg_predicate_requires_test(expr: &str) -> bool {
+    cfg_predicate_requires_test_inner(expr, 0)
+}
+
+fn cfg_predicate_requires_test_inner(expr: &str, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let expr = expr.trim();
+    if expr == "test" {
+        return true;
+    }
+    let Some(open) = expr.find('(') else {
+        return false;
+    };
+    let Some(args) = expr[open..]
+        .strip_prefix('(')
+        .and_then(|rest| rest.trim_end().strip_suffix(')'))
+    else {
+        return false;
+    };
+    let head = expr[..open].trim();
+    match head {
+        "not" => false,
+        "all" => rust_split_top_level_commas(args)
+            .into_iter()
+            .filter(|part| !part.trim().is_empty())
+            .any(|part| cfg_predicate_requires_test_inner(part, depth + 1)),
+        "any" => {
+            let parts: Vec<&str> = rust_split_top_level_commas(args)
+                .into_iter()
+                .filter(|part| !part.trim().is_empty())
+                .collect();
+            !parts.is_empty()
+                && parts
+                    .into_iter()
+                    .all(|part| cfg_predicate_requires_test_inner(part, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a Rust `attribute_item` or `inner_attribute_item` text is a
+/// `#[cfg(...)]` / `#![cfg(...)]` gate that requires `test`.
+///
+/// `#[cfg_attr(test, ...)]` does not gate the item's compilation and returns
+/// `false`.
+fn rust_attribute_is_cfg_test(attr_text: &str) -> bool {
+    let body = rust_attribute_body(attr_text);
+    let name_end = body
+        .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+        .unwrap_or(body.len());
+    if &body[..name_end] != "cfg" {
+        return false;
+    }
+    let rest = body[name_end..].trim();
+    let Some(args) = rest
+        .strip_prefix('(')
+        .and_then(|inner| inner.trim_end().strip_suffix(')'))
+    else {
+        return false;
+    };
+    cfg_predicate_requires_test(args)
+}
+
+fn rust_item_has_cfg_test_attr(node: Node, source: &str) -> bool {
+    let mut previous = crate::parent_index::prev_sibling_of(node);
+    while let Some(sibling) = previous {
+        match sibling.kind() {
+            "attribute_item" => {
+                let text = get_node_text(sibling, source);
+                if rust_attribute_is_cfg_test(&text) {
+                    return true;
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        previous = crate::parent_index::prev_sibling_of(sibling);
+    }
+    false
+}
+
+/// Collect byte spans of every Rust item/module gated by `#[cfg(test)]` (or
+/// `#[cfg(all(test, ...))]`), plus whether the entire file has `#![cfg(test)]`.
+///
+/// Returns `None` if the walk deadline passes.
+pub(super) fn collect_rust_cfg_test_spans(
+    root: Node,
+    source: &str,
+) -> Option<(Vec<(usize, usize)>, bool)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut file_is_cfg_test = false;
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        if visited.is_multiple_of(DEADLINE_CHECK_STRIDE as usize) && walk_deadline_passed() {
+            return None;
+        }
+        visited += 1;
+        match node.kind() {
+            "inner_attribute_item" => {
+                let text = get_node_text(node, source);
+                if rust_attribute_is_cfg_test(&text) {
+                    if let Some(parent) = node.parent() {
+                        if parent.kind() == "source_file" {
+                            file_is_cfg_test = true;
+                        } else {
+                            spans.push((parent.start_byte(), parent.end_byte()));
+                        }
+                    }
+                }
+            }
+            "mod_item"
+            | "function_item"
+            | "struct_item"
+            | "enum_item"
+            | "union_item"
+            | "trait_item"
+            | "impl_item"
+            | "const_item"
+            | "static_item"
+            | "type_item"
+            | "macro_definition"
+            | "use_declaration"
+            | "foreign_mod_item"
+            | "extern_crate_declaration"
+            | "associated_type"
+            | "function_signature_item"
+            | "field_declaration"
+                if rust_item_has_cfg_test_attr(node, source) =>
+            {
+                spans.push((node.start_byte(), node.end_byte()));
+            }
+            _ => {}
+        }
+        push_named_children(node, &mut cursor, &mut stack);
+    }
+    spans.sort_unstable();
+    spans.dedup();
+    Some((spans, file_is_cfg_test))
+}
+
+/// Tag every symbol in `extraction` that lives inside a test scope:
+/// - a test file (`WiringKind::TestFile`) or `#![cfg(test)]` file;
+/// - a Rust `#[cfg(test)]` module or item (excluding `#[cfg(not(test))]`);
+/// - a test-harness entry point (`is_test_harness_reason`), plus any symbol
+///   nested inside its span.
+pub(super) fn stamp_test_scopes(
+    extraction: &mut Extraction,
+    rust_cfg_test_spans: &[(usize, usize)],
+    rust_file_is_cfg_test: bool,
+) {
+    let is_test_file = rust_file_is_cfg_test
+        || extraction
+            .wiring
+            .iter()
+            .any(|w| w.kind == WiringKind::TestFile);
+    if is_test_file {
+        for sym in &mut extraction.symbols {
+            sym.is_test_scoped = true;
+        }
+        return;
+    }
+
+    let test_harness_targets: HashSet<String> = extraction
+        .wiring
+        .iter()
+        .filter(|w| {
+            w.kind == WiringKind::RuntimeEntryPoint
+                && crate::wiring::is_test_harness_reason(&w.details)
+        })
+        .map(|w| w.target_symbol.clone())
+        .collect();
+
+    if test_harness_targets.is_empty() && rust_cfg_test_spans.is_empty() {
+        return;
+    }
+
+    let harness_spans: Vec<(usize, usize)> = extraction
+        .symbols
+        .iter()
+        .filter(|sym| {
+            sym.kind != SymbolKind::File && test_harness_targets.contains(&sym.qualified_name)
+        })
+        .map(|sym| (sym.span.start_byte, sym.span.end_byte))
+        .collect();
+
+    for sym in &mut extraction.symbols {
+        if sym.kind == SymbolKind::File {
+            continue;
+        }
+        let in_harness = test_harness_targets.contains(&sym.qualified_name)
+            || harness_spans
+                .iter()
+                .any(|&(s, e)| s <= sym.span.start_byte && sym.span.end_byte <= e);
+        let in_cfg_test = rust_cfg_test_spans
+            .iter()
+            .any(|&(s, e)| s <= sym.span.start_byte && sym.span.end_byte <= e);
+        if in_harness || in_cfg_test {
+            sym.is_test_scoped = true;
+        }
+    }
+}
+
 /// The std derives that emit an `impl` and nothing else.
 const STD_DERIVES: &[&str] = &[
     "Debug",
