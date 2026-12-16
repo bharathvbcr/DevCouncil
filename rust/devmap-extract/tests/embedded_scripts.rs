@@ -1180,8 +1180,9 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     assert_eq!(
         // v129 adds AST-level `is_test_scoped` tagging for test files, Rust
         // `#[cfg(test)]` items and test-harness entry points (stamped 124 on its branch).
+        // v130 normalizes Rust postfix `?` try-expression call receivers to the inner expression plus a `?` marker (pull request #571).
         EXTRACTION_SCHEMA_VERSION,
-        "129",
+        "130",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

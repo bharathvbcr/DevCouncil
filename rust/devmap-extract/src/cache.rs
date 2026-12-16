@@ -1115,7 +1115,15 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// (`is_test_harness_reason`). A v128 payload lacks `is_test_scoped` on inline
 /// test helpers and test-scoped symbols.
 /// (Its branch stamped 124; the merge takes 129.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "129";
+///
+/// v130 normalizes a Rust postfix `try_expression` receiver in
+/// `receiver_identity` to its inner expression plus a `?` marker
+/// (`open_for_read(cli)?.require_plain()` has receiver `open_for_read?`,
+/// multi-step chains `a?.b?`), leaving Swift prefix `try` alone. A v129 Rust
+/// row carries the raw `try_expression` text as the receiver, which the
+/// resolver's call-result and `?` peeling rungs cannot read. (Pull request
+/// #571 did not bump; the wave 7 merge takes 130.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "130";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

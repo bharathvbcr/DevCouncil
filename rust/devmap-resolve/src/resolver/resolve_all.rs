@@ -98,7 +98,14 @@ use super::*;
 /// external helper (`writable()`) classifies `External` unless a local shadows
 /// it. Stored JS/TS edges and unresolved classes are stale. (Pull request #569
 /// did not bump; the wave 7 merge takes 19.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "19";
+/// 20: Rust call-result receivers type through the callee's written return
+/// type, peeling one `Result`/`Option` layer for `.unwrap()`, `.expect()`,
+/// `.unwrap_or*()` and `?` (extraction v130's `?` markers), and an unresolved
+/// call on a repo-local call result or chain whose inferred outer type is a
+/// Rust prelude type classifies `Builtin` unless a repo type shadows it, so
+/// stored Rust edges and unresolved classes are stale. (Pull request #571 did
+/// not bump; the wave 7 merge takes 20.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "20";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
