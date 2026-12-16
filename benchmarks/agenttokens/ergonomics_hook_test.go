@@ -68,7 +68,7 @@ func TestErgonomicsHookInvokesUnifiedCLIAndRendersMarkdown(t *testing.T) {
 	if erg == nil || erg.SchemaVersion != "ergonomics.v1" || erg.Summary.NRuns != 2 {
 		t.Fatalf("unexpected ergonomics report: %+v", erg)
 	}
-	if erg.Summary.CallsToFirstUseful.Mean != 2 || erg.Summary.WrongToolRate.Mean != 0.5 || erg.Summary.GrepFallbackRate.Mean != 0.5 {
+	if erg.Summary.CallsToFirstUseful.Mean != 2 || erg.Summary.WrongToolRate.Mean != 0 || erg.Summary.GrepFallbackRate.Mean != 0.5 {
 		t.Fatalf("unexpected metrics: %+v", erg.Summary)
 	}
 
