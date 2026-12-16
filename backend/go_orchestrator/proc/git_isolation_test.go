@@ -86,7 +86,7 @@ func runGitCommand(t *testing.T, root string, args ...string) (string, error) {
 // reaching the credential helper), no askpass program standing in for the
 // planted one, and no_proxy naming loopback.
 func pinNetworkEnv(env []string) []string {
-	drop := []string{"HTTP_PROXY=", "http_proxy=", "HTTPS_PROXY=", "https_proxy=", "ALL_PROXY=", "all_proxy=", "NO_PROXY=", "no_proxy=", "GIT_ASKPASS=", "SSH_ASKPASS="}
+	drop := []string{"HTTP_PROXY=", "http_proxy=", "HTTPS_PROXY=", "https_proxy=", "ALL_PROXY=", "all_proxy=", "NO_PROXY=", "no_proxy=", "GIT_ASKPASS=", "SSH_ASKPASS=", "GIT_SSH=", "GIT_SSH_COMMAND="}
 	pinned := make([]string, 0, len(env)+2)
 	for _, entry := range env {
 		if !slices.ContainsFunc(drop, func(prefix string) bool { return strings.HasPrefix(entry, prefix) }) {
