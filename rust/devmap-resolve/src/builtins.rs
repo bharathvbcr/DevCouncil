@@ -538,6 +538,12 @@ pub fn host_global_object(family: LangFamily, name: &str) -> Option<&'static str
     if family != LangFamily::JsTs {
         return None;
     }
+    if name
+        .strip_prefix('$')
+        .is_some_and(devmap_extract::languages::is_svelte_rune)
+    {
+        return Some("svelte");
+    }
     HOST_GLOBAL_OBJECTS
         .binary_search_by_key(&name, |(global, _)| *global)
         .ok()

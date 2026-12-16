@@ -697,6 +697,19 @@ pub struct Resolver {
     /// `file` → how each of its module-scope JS/TS const objects is built, in
     /// source order. Read only through [`Self::object_member_target`].
     js_objects: TrackedMap<String, jsobjects::FileObjects>,
+    /// `(file, scope, name)` → unwrapped nominal payload type `T` for a Svelte
+    /// store binding (`Readable<T>`/`Writable<T>`/`writable<T>`/`readable<T>`/
+    /// `derived`), or `None` when poisoned by conflicting payload types.
+    svelte_store_bindings: TrackedMap<(String, Option<String>, String), Option<String>>,
+    /// `(file, type_name)` → unwrapped nominal payload type `T` for an interface
+    /// or type alias extending/aliasing `Readable<T>`/`Writable<T>`.
+    svelte_store_types: TrackedMap<(String, String), Option<String>>,
+    /// `type_name` → unwrapped nominal payload type `T` when every JS/TS file
+    /// defining `type_name` as a Svelte store type agrees on `T`.
+    svelte_store_types_by_name: TrackedMap<String, Option<String>>,
+    /// `(file, factory_name)` → unwrapped nominal payload type `T` for a custom
+    /// Svelte store factory function returning `subscribe`.
+    svelte_store_factories: TrackedMap<(String, String), Option<String>>,
     /// `(file, qualified name)` → the return type a callable's declaration
     /// writes, as the extractor recorded it. What types a factory-built value;
     /// read only through [`Self::factory_return_type`].
@@ -1212,6 +1225,10 @@ impl Resolver {
             star_export_files: TrackedSet::new(TableId::StarExportFiles),
             module_value_members: TrackedMap::new(TableId::ModuleValueMembers),
             js_objects: TrackedMap::new(TableId::JsObjects),
+            svelte_store_bindings: TrackedMap::new(TableId::SvelteStoreBindings),
+            svelte_store_types: TrackedMap::new(TableId::SvelteStoreTypes),
+            svelte_store_types_by_name: TrackedMap::new(TableId::SvelteStoreTypesByName),
+            svelte_store_factories: TrackedMap::new(TableId::SvelteStoreFactories),
             return_types: TrackedMap::new(TableId::ReturnTypes),
             module_value_factories: TrackedMap::new(TableId::ModuleValueFactories),
             declared_types: TrackedMap::new(TableId::DeclaredTypes),
@@ -1386,6 +1403,10 @@ impl Resolver {
         self.star_export_files.write_fingerprints(&mut out);
         self.module_value_members.write_fingerprints(&mut out);
         self.js_objects.write_fingerprints(&mut out);
+        self.svelte_store_bindings.write_fingerprints(&mut out);
+        self.svelte_store_types.write_fingerprints(&mut out);
+        self.svelte_store_types_by_name.write_fingerprints(&mut out);
+        self.svelte_store_factories.write_fingerprints(&mut out);
         self.return_types.write_fingerprints(&mut out);
         self.module_value_factories.write_fingerprints(&mut out);
         self.declared_types.write_fingerprints(&mut out);
