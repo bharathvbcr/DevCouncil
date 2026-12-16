@@ -1184,8 +1184,9 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v131 records intermediate lowercase Rust scoped-path module segments as `TypeQualifier` with no `assigned_to` (pull request #572).
         // v132 stops Rust pattern constructors (`Some(x)`, `Ok(v)`, tuple-struct and struct patterns) on a binding wrapper's `type` field being recorded as local bindings (pull request #575).
         // v133 adds `GoFacts::member_sites` for non-call Go `selector_expression` sites.
+        // v134 adds `Extraction::svelte_store_payloads` (Svelte store payload types; pull request #586).
         EXTRACTION_SCHEMA_VERSION,
-        "133",
+        "134",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

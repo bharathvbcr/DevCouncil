@@ -124,7 +124,14 @@ use super::*;
 /// (`exec.Command(..).Dir`) types `External`, so stored Go edges and
 /// unresolved classes are stale. (Pull request #582 did not bump; the wave 9
 /// merge takes 23.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "23";
+/// 24: a Svelte `$store` receiver in a `.svelte` file (direct or chained)
+/// resolves through extraction v134's `svelte_store_payloads` to the store's
+/// payload type, and a Svelte 5 rune member call (`$derived.by`,
+/// `$state.raw`, `$props.id`, ...) classifies `HostGlobal` (`svelte`)
+/// instead of `uninferred_receiver` / `no_namesake`, so stored JS/TS and
+/// Svelte edges and unresolved classes are stale. (Pull request #586 did not
+/// bump; the wave 11 merge takes 24.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "24";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

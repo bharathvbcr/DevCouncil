@@ -1147,7 +1147,17 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `MAX_MEMBER_SITES`. A v132 Go row lacks `member_sites`, so Go field
 /// references would bypass `GoModel` and fall back to bare-name receiver
 /// matching.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "133";
+///
+/// v134 adds `Extraction::svelte_store_payloads` (`SvelteStorePayload` rows):
+/// the unwrapped nominal payload type of a Svelte store binding
+/// (`Readable<T>` / `Writable<T>` annotations, `writable<T>` / `readable<T>` /
+/// typed `derived` initializers), of an interface or alias extending
+/// `Readable<T>` / `Writable<T>`, and of a custom store factory returning
+/// `subscribe`, merged from `<script>` blocks into the parent `.svelte` row.
+/// A v133 JS/TS or Svelte row lacks those payloads (the field defaults to
+/// empty), so `$store.member` reads would stay unresolved. (Pull request #586
+/// did not bump; the wave 11 merge takes 134.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "134";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
