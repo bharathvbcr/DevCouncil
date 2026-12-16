@@ -8,16 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"regexp"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-)
-
-var (
-	commentSingleLineRegex = regexp.MustCompile(`(?m)//.*$|#.*$|--.*$`)
-	commentMultiLineRegex  = regexp.MustCompile(`(?s)/\*.*?\*/`)
 )
 
 // StripComments removes freeform single-line and multi-line comments from diff

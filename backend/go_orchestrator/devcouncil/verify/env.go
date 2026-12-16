@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gatescfg"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -20,9 +21,27 @@ const envAllowKey = gatescfg.EnvAllowKey
 // the toolchain roots and terminal settings, no credential). A repository
 // whose tests need more says so in `verify.env_allow`.
 
+func isValidEnvName(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 var (
-	envNameRE    = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	secretNameRE = regexp.MustCompile(`(?i)(KEY|SECRET|TOKEN|PASSW|CREDENTIAL|AUTH|PRIVATE|COOKIE)`)
+	secretNameRE = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)(KEY|SECRET|TOKEN|PASSW|CREDENTIAL|AUTH|PRIVATE|COOKIE)`)
+	})
 	// credentialNameRE names variables that carry a credential without saying
 	// so in the secretNameRE vocabulary. It is a NAME rule: it cannot promise
 	// that no credential gets through, only that these shapes do not. Classes:
@@ -42,8 +61,12 @@ var (
 	//     _URL or _URI followed by _, a digit or the end (DATABASE_URL_TEST,
 	//     DB_URL_RO, DATABASE_URL2), and any *_INDEX_URL (PIP/UV).
 	// A plain CI_URL or API_URL (no credential by convention) stays admitted.
-	credentialNameRE = regexp.MustCompile(`(?i)((^|_)(DSN|PAT|JWT|PASS|HOOK|WEBHOOKS?)($|_)|DSN$|WEBHOOK|PGPASS|PASSPHRASE|NETRC|ASKPASS|CONNECTION_?STRING|CONNSTR|PROXY$|((^|_)(DATABASE|DB|REDIS|AMQP|MONGO|MONGODB|POSTGRES|POSTGRESQL|PG|JDBC|DATASOURCE|MYSQL|MARIADB|MSSQL|SQLSERVER|SQLITE|COUCHDB|NEO4J|ELASTICSEARCH|OPENSEARCH|CLICKHOUSE|KAFKA|RABBITMQ|NATS|MEMCACHED|SMTP|LDAP|BROKER|CACHE)(_[A-Z0-9]+)*|_INDEX)_(URL|URI)($|_|[0-9]))`)
-	pwdTokenRE       = regexp.MustCompile(`(?i)(^|_)PWD($|_)`)
+	credentialNameRE = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)((^|_)(DSN|PAT|JWT|PASS|HOOK|WEBHOOKS?)($|_)|DSN$|WEBHOOK|PGPASS|PASSPHRASE|NETRC|ASKPASS|CONNECTION_?STRING|CONNSTR|PROXY$|((^|_)(DATABASE|DB|REDIS|AMQP|MONGO|MONGODB|POSTGRES|POSTGRESQL|PG|JDBC|DATASOURCE|MYSQL|MARIADB|MSSQL|SQLSERVER|SQLITE|COUCHDB|NEO4J|ELASTICSEARCH|OPENSEARCH|CLICKHOUSE|KAFKA|RABBITMQ|NATS|MEMCACHED|SMTP|LDAP|BROKER|CACHE)(_[A-Z0-9]+)*|_INDEX)_(URL|URI)($|_|[0-9]))`)
+	})
+	pwdTokenRE = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)(^|_)PWD($|_)`)
+	})
 )
 
 // isCredentialName is the one name rule for what a repository's own config may
@@ -53,10 +76,10 @@ var (
 // PWD token (DB_PWD, MYSQL_PWD) is a password, but the bare shell variable PWD
 // is the working directory and stays admitted.
 func isCredentialName(name string) bool {
-	if secretNameRE.MatchString(name) || credentialNameRE.MatchString(name) {
+	if secretNameRE().MatchString(name) || credentialNameRE().MatchString(name) {
 		return true
 	}
-	return !strings.EqualFold(name, "PWD") && pwdTokenRE.MatchString(name)
+	return !strings.EqualFold(name, "PWD") && pwdTokenRE().MatchString(name)
 }
 
 // EnvPolicy is the environment a verification command runs with: the base
@@ -114,7 +137,7 @@ func LoadEnvPolicy(root string) EnvPolicy {
 			continue
 		}
 		seen[name] = struct{}{}
-		if !envNameRE.MatchString(name) || isCredentialName(name) {
+		if !isValidEnvName(name) || isCredentialName(name) {
 			p.Refused = append(p.Refused, name)
 			continue
 		}

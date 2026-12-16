@@ -3,6 +3,7 @@ package durablelog
 import (
 	"regexp"
 	"strings"
+	"sync"
 )
 
 const redacted = "[REDACTED]"
@@ -40,21 +41,23 @@ func isTokenCount(match []string) bool {
 // record cannot make the writer spend unbounded time in the regexes.
 const maxRedactInput = 64 << 10
 
-var redactRules = []redactRule{
-	{re: regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`), repl: "[REDACTED:private-key]"},
-	{re: regexp.MustCompile(`(?i)(authorization["']?\s*[:=]\s*["']?)(?:(?:bearer|basic|token)\s+)?[^\s"',;]+`), repl: "${1}" + redacted},
-	{re: regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`), repl: "${1} " + redacted},
-	{re: regexp.MustCompile(`(?i)([a-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credentials?)[a-z0-9_.-]*["']?\s*[:=]\s*)(\[REDACTED[^\]]*\]|"[^"]*"|'[^']*'|[^\s"',;&})]+)`), repl: "${1}" + redacted, keep: isTokenCount},
-	{re: regexp.MustCompile(`(://[^/\s:@]+:)[^@\s/]+@`), repl: "${1}" + redacted + "@"},
-	{re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`), repl: redacted},
-	{re: regexp.MustCompile(`(^|[^A-Za-z0-9])(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16,}`), repl: "${1}" + redacted},
-	{re: regexp.MustCompile(`(^|[^A-Za-z0-9])(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9_]{20,})`), repl: "${1}" + redacted},
-	{re: regexp.MustCompile(`(^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}`), repl: "${1}" + redacted},
-	{re: regexp.MustCompile(`(^|[^A-Za-z0-9])(?:sk|rk)_(?:live|test|prod)_[A-Za-z0-9]{10,}`), repl: "${1}" + redacted},
-	{re: regexp.MustCompile(`(^|[^A-Za-z0-9])whsec_[A-Za-z0-9]{18,}`), repl: "${1}" + redacted},
-	{re: regexp.MustCompile(`(^|[^A-Za-z0-9])(?:AIza[A-Za-z0-9_-]{26,}|GOCSPX-[A-Za-z0-9_-]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[bpoase]-[A-Za-z0-9-]{20,})`), repl: "${1}" + redacted},
-	{re: regexp.MustCompile(`(^|[^A-Za-z0-9])(?:npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{24,})`), repl: "${1}" + redacted},
-}
+var redactRules = sync.OnceValue(func() []redactRule {
+	return []redactRule{
+		{re: regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`), repl: "[REDACTED:private-key]"},
+		{re: regexp.MustCompile(`(?i)(authorization["']?\s*[:=]\s*["']?)(?:(?:bearer|basic|token)\s+)?[^\s"',;]+`), repl: "${1}" + redacted},
+		{re: regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`), repl: "${1} " + redacted},
+		{re: regexp.MustCompile(`(?i)([a-z0-9_.-]*(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|credentials?)[a-z0-9_.-]*["']?\s*[:=]\s*)(\[REDACTED[^\]]*\]|"[^"]*"|'[^']*'|[^\s"',;&})]+)`), repl: "${1}" + redacted, keep: isTokenCount},
+		{re: regexp.MustCompile(`(://[^/\s:@]+:)[^@\s/]+@`), repl: "${1}" + redacted + "@"},
+		{re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`), repl: redacted},
+		{re: regexp.MustCompile(`(^|[^A-Za-z0-9])(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16,}`), repl: "${1}" + redacted},
+		{re: regexp.MustCompile(`(^|[^A-Za-z0-9])(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9_]{20,})`), repl: "${1}" + redacted},
+		{re: regexp.MustCompile(`(^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}`), repl: "${1}" + redacted},
+		{re: regexp.MustCompile(`(^|[^A-Za-z0-9])(?:sk|rk)_(?:live|test|prod)_[A-Za-z0-9]{10,}`), repl: "${1}" + redacted},
+		{re: regexp.MustCompile(`(^|[^A-Za-z0-9])whsec_[A-Za-z0-9]{18,}`), repl: "${1}" + redacted},
+		{re: regexp.MustCompile(`(^|[^A-Za-z0-9])(?:AIza[A-Za-z0-9_-]{26,}|GOCSPX-[A-Za-z0-9_-]{20,}|glpat-[A-Za-z0-9_-]{20,}|xox[bpoase]-[A-Za-z0-9-]{20,})`), repl: "${1}" + redacted},
+		{re: regexp.MustCompile(`(^|[^A-Za-z0-9])(?:npm_[A-Za-z0-9]{30,}|hf_[A-Za-z0-9]{24,})`), repl: "${1}" + redacted},
+	}
+})
 
 // Redact replaces secrets in s with [REDACTED] markers: PEM private keys,
 // Authorization headers and bearer/basic credentials, key=value and "key":
@@ -70,7 +73,7 @@ func Redact(s string) string {
 	if len(s) > maxRedactInput {
 		s = s[:maxRedactInput] + "…[truncated]"
 	}
-	for _, r := range redactRules {
+	for _, r := range redactRules() {
 		if r.keep == nil {
 			s = r.re.ReplaceAllString(s, r.repl)
 			continue

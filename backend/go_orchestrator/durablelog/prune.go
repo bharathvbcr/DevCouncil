@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -24,7 +25,9 @@ type Summary struct {
 	KeptBytes    int64 // owned archive bytes left
 }
 
-var archiveRE = regexp.MustCompile(`^(.+?)\.(\d{4}-\d{2}-\d{2}T\d{6}Z)(?:\.(\d+))?\.log$`)
+var archiveRE = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^(.+?)\.(\d{4}-\d{2}-\d{2}T\d{6}Z)(?:\.(\d+))?\.log$`)
+})
 
 // Prune removes owned archives (<stem>.<timestamp>[.n].log) whose mtime is
 // more than RetentionDays before now, then the oldest owned archives until the
@@ -61,7 +64,7 @@ func Prune(dir string, ownedStems []string, now time.Time, policy Policy) (Summa
 		if !e.Type().IsRegular() {
 			continue
 		}
-		m := archiveRE.FindStringSubmatch(e.Name())
+		m := archiveRE().FindStringSubmatch(e.Name())
 		if m == nil || !owned[m[1]] {
 			continue
 		}

@@ -52,7 +52,7 @@ func archives(t *testing.T, dir, stem string) []string {
 	ents, _ := os.ReadDir(dir)
 	var out []string
 	for _, e := range ents {
-		if m := archiveRE.FindStringSubmatch(e.Name()); m != nil && m[1] == stem {
+		if m := archiveRE().FindStringSubmatch(e.Name()); m != nil && m[1] == stem {
 			out = append(out, e.Name())
 		}
 	}
