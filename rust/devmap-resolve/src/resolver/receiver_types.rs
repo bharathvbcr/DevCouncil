@@ -424,6 +424,33 @@ impl Resolver {
                 return Some(chained);
             }
         }
+        // A bare JS/TS destructured call receiver (`const { dispatch } = useControlPlane()`,
+        // emitted as `useControlPlane()`): resolve the factory's nominal return type unless
+        // the current scope shadows the callee with a local binding or nested declaration.
+        if self.family_of_file(file) == Some(LangFamily::JsTs) {
+            if let Some(callee) = Self::called_receiver(name).filter(|c| !c.contains('.')) {
+                let shadowed = binding.is_some_and(|b| {
+                    b.name == callee
+                        && b.scope
+                            .as_deref()
+                            .is_some_and(|s| !s.is_empty() && s != file)
+                }) || scope.is_some_and(|s| {
+                    self.scope_declares_local(file, s, callee)
+                        || (!s.is_empty()
+                            && s != file
+                            && self.symbol_index.get(callee).is_some_and(|hits| {
+                                let expected = format!("{s}.{callee}");
+                                hits.iter().any(|(path, _, _, identity)| {
+                                    path == file && **identity == *expected
+                                })
+                            }))
+                });
+                if shadowed {
+                    return None;
+                }
+                return self.factory_return_type(LangFamily::JsTs, file, scope, callee);
+            }
+        }
         if let Some((root, field)) = Self::one_hop_field(name) {
             let root_binding = binding.filter(|b| b.name == root);
             let owner = self
@@ -1365,18 +1392,29 @@ impl Resolver {
         chain: &str,
         binding: Option<&devmap_extract::model::LocalBinding>,
     ) -> Option<String> {
-        let (prefix, member) = Self::split_last_member(chain)?;
+        let (prefix, raw_member) = Self::split_last_member(chain)?;
+        let family = self.family_of_file(file)?;
+        let (member, is_call) = if family == LangFamily::JsTs {
+            match Self::called_receiver(raw_member) {
+                Some(callee) => (callee, true),
+                None => (raw_member, false),
+            }
+        } else {
+            (raw_member, false)
+        };
         if !Self::is_plain_ident(member) {
             return None;
         }
-        let family = self.family_of_file(file)?;
         let root = Self::path_root(prefix);
         if let Some(base_type) =
             self.receiver_type_for(file, scope, prefix, binding.filter(|b| b.name == root))
         {
-            // 1. Check if member is a declared field on base_type
-            if let Some(field_type) = self.field_type_through(file, scope, &base_type, member) {
-                return Some(field_type);
+            // 1. Check if member is a declared field on base_type (skipped when
+            //    `()` marks an explicit call so a field cannot shadow a method).
+            if !is_call {
+                if let Some(field_type) = self.field_type_through(file, scope, &base_type, member) {
+                    return Some(field_type);
+                }
             }
 
             // 2. Check if member is a method on base_type
