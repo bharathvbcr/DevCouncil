@@ -1,0 +1,108 @@
+diff --git a/packages/treeshake/bundle-size.test.ts b/packages/treeshake/bundle-size.test.ts
+index 4c4d46a..049593f 100644
+--- a/packages/treeshake/bundle-size.test.ts
++++ b/packages/treeshake/bundle-size.test.ts
+@@ -53,7 +53,8 @@ const CEILINGS: Record<string, number> = {
+   // Lowered by the measured −17 / −16 / −16 from making z.properties() a check again: the symbol-key loop in `util.members` and the memoizer's callable arm left with the schema role. Measured 3044 / 3418 / 4629 locally plus 18 headroom; the object ceiling had been overtaken to zero headroom on main, so its number moves up by two while the bundle moves down.
+ 
+   // factory check snapshots on the check-only properties base measure 3438 gzip bytes plus 28 headroom
+-  "zod-mini-string": 3466,
++  // Also carries the `message` stringify that skips the bigint replacer unless a bigint throws, about +10 bytes. Measured 3472 locally plus 18 headroom.
++  "zod-mini-string": 3490,
+   // Also carries the construction-time discriminator check, which writes a WeakMap entry from `$ZodObject`, so every bundle containing `z.object` pays for it whether or not it builds a discriminated union.
+   // Also carries the declared symbol keys from #6448: `normalizeDef` collects the shape's own symbols and the parse loop walks them. Almost none of that is the `Reflect.ownKeys` conversions — reverting all eight of them measures a byte larger.
+   // Also carries the memoizer seam from #6482: each container init reads `globalConfig.memoizer` and calls `attach`, which is what lets `zod/mini` opt into cycle support. Measured 4512 locally but 4533 on CI — the gzip stream differs across zlib builds — so the headroom rides on the CI number.
+@@ -64,7 +65,8 @@ const CEILINGS: Record<string, number> = {
+   // Lowered by the measured −69 for the same bag strip: the string and number inits no longer carry pattern derivation or attach-time metadata writes.
+ 
+   // factory check snapshots on the check-only properties base measure 4654 gzip bytes plus 28 headroom
+-  "zod-mini-object": 4682,
++  // Also carries the `message` stringify that skips the bigint replacer unless a bigint throws, about +10 bytes. Measured 4687 locally plus 18 headroom.
++  "zod-mini-object": 4705,
+ };
+ 
+ /**
+diff --git a/packages/zod/src/v4/classic/errors.ts b/packages/zod/src/v4/classic/errors.ts
+index 7611070..e3986a3 100644
+--- a/packages/zod/src/v4/classic/errors.ts
++++ b/packages/zod/src/v4/classic/errors.ts
+@@ -59,11 +59,11 @@ const initializer = (inst: ZodError, issues: core.$ZodIssue[]) => {
+   _lazyMethod(proto, "flatten", (self) => (mapper: any) => core.flattenError(self, mapper));
+   _lazyMethod(proto, "addIssue", (self) => (issue: any) => {
+     self.issues.push(issue);
+-    self.message = JSON.stringify(self.issues, util.jsonStringifyReplacer, 2);
++    self.message = util.stringifyIssues(self.issues);
+   });
+   _lazyMethod(proto, "addIssues", (self) => (issues: any) => {
+     self.issues.push(...issues);
+-    self.message = JSON.stringify(self.issues, util.jsonStringifyReplacer, 2);
++    self.message = util.stringifyIssues(self.issues);
+   });
+   Object.defineProperty(proto, "isEmpty", {
+     configurable: true,
+diff --git a/packages/zod/src/v4/classic/tests/error.test.ts b/packages/zod/src/v4/classic/tests/error.test.ts
+index 834a592..865c35b 100644
+--- a/packages/zod/src/v4/classic/tests/error.test.ts
++++ b/packages/zod/src/v4/classic/tests/error.test.ts
+@@ -874,6 +874,28 @@ test("error helpers survive detaching", () => {
+   expect(empty.message).toContain("added");
+ });
+ 
++test("message stringifies bigints as strings", () => {
++  const plain = z.string().safeParse(1).error!;
++  expect(plain.message).toEqual(JSON.stringify(plain.issues, null, 2));
++
++  const big = z.bigint().max(5n).safeParse(10n).error!;
++  expect(big.message).toMatchInlineSnapshot(`
++    "[
++      {
++        "origin": "bigint",
++        "code": "too_big",
++        "maximum": "5",
++        "inclusive": true,
++        "path": [],
++        "message": "Too big: expected bigint to be <=5"
++      }
++    ]"
++  `);
++
++  plain.addIssue(big.issues[0]!);
++  expect(plain.message).toContain(`"maximum": "5"`);
++});
++
+ test("an error is a real Error, minus the captured frames", () => {
+   const err = z.string().safeParse(123).error!;
+ 
+diff --git a/packages/zod/src/v4/core/errors.ts b/packages/zod/src/v4/core/errors.ts
+index 16787cf..9e96753 100644
+--- a/packages/zod/src/v4/core/errors.ts
++++ b/packages/zod/src/v4/core/errors.ts
+@@ -239,7 +239,7 @@ export interface $ZodError<T = unknown> extends Error {
+  * overwrite `message`. */
+ function _getMessage(this: $ZodError): string {
+   const internals = this._zod as { def: $ZodIssue[]; message?: string };
+-  internals.message ??= JSON.stringify(internals.def, util.jsonStringifyReplacer, 2);
++  internals.message ??= util.stringifyIssues(internals.def);
+   return internals.message;
+ }
+ function _setMessage(this: $ZodError, value: string): void {
+diff --git a/packages/zod/src/v4/core/util.ts b/packages/zod/src/v4/core/util.ts
+index 9ecf00b..c170601 100644
+--- a/packages/zod/src/v4/core/util.ts
++++ b/packages/zod/src/v4/core/util.ts
+@@ -290,6 +290,15 @@ export function jsonStringifyReplacer(_: string, value: any): any {
+   return value;
+ }
+ 
++// any replacer drops V8 off its JSON fast path, so only retry with it when a bigint throws
++export function stringifyIssues(issues: unknown): string {
++  try {
++    return JSON.stringify(issues, null, 2);
++  } catch {
++    return JSON.stringify(issues, jsonStringifyReplacer, 2);
++  }
++}
++
+ // the accessor lives on a shared prototype: an own accessor makes every box a dictionary-mode object (~360 B and a slow load per read against ~100 B and an inlined getter here)
+ class Cached<T> {
+   _getter: (() => T) | undefined;

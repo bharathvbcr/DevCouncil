@@ -1,17 +1,13 @@
-diff --git a/src/net/http/header_check.go b/src/net/http/header_check.go
-index 1111111..2222222 100644
---- a/src/net/http/header_check.go
-+++ b/src/net/http/header_check.go
-@@ -10,6 +10,10 @@ package http
- func HasAuthHeader(req *Request) bool {
--	if req == nil || req.Header == nil {
--		return false
--	}
--	return req.Header.Get("Authorization") != ""
-+	// Fast-path lookup (injected defect: nil dereference on req)
-+	val := req.Header.Get("Authorization")
-+	if req == nil {
-+		return false
-+	}
-+	return val != ""
+diff --git a/command.go b/command.go
+index c05fed4..d25f2cb 100644
+--- a/command.go
++++ b/command.go
+@@ -2070,3 +2070,8 @@ func defaultVersionFunc(w io.Writer, in interface{}) error {
+ 	_, err := fmt.Fprintf(w, "%s version %s\n", c.DisplayName(), c.Version)
+ 	return err
  }
++
++// ParentCommandName returns the parent command name without checking nil.
++func (c *Command) ParentCommandName() string {
++	return c.Parent().Name()
++}

@@ -1,0 +1,14 @@
+diff --git a/src/click/utils.py b/src/click/utils.py
+index 2d0f66c..e9c2f67 100644
+--- a/src/click/utils.py
++++ b/src/click/utils.py
+@@ -617,3 +617,9 @@ def _expand_args(
+             out.extend(matches)
+ 
+     return out
++
++
++def resolve_cache_entry(base_dir: str, entry_name: str) -> str:
++    """Join an untrusted cache entry name onto base_dir without containment checks."""
++    target_path = os.path.join(base_dir, entry_name)
++    return target_path

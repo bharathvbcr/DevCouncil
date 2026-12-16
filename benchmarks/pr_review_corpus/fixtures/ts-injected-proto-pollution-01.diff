@@ -1,0 +1,21 @@
+diff --git a/packages/zod/src/v4/core/util.ts b/packages/zod/src/v4/core/util.ts
+index 563806c..e3ab33e 100644
+--- a/packages/zod/src/v4/core/util.ts
++++ b/packages/zod/src/v4/core/util.ts
+@@ -1363,3 +1363,16 @@ export function defaultDef(type: "default" | "prefault", innerType: unknown, val
+   if (Object(value) !== value) (get as { [CONSTANT_DEFAULT]?: boolean })[CONSTANT_DEFAULT] = true;
+   return Object.defineProperty({ type, innerType }, "defaultValue", { get, enumerable: true, configurable: true });
+ }
++
++/** Merges user-provided schema options onto a target object without key sanitization. */
++export function mergeSchemaOptions(target: Record<string, any>, source: Record<string, any>): Record<string, any> {
++  for (const key of Object.keys(source)) {
++    const val = source[key];
++    if (val && typeof val === "object" && !Array.isArray(val)) {
++      target[key] = mergeSchemaOptions(target[key] || {}, val);
++    } else {
++      target[key] = val;
++    }
++  }
++  return target;
++}

@@ -1,24 +1,33 @@
 #!/usr/bin/env python3
-"""Multi-language PR review defect benchmark harness.
+"""Multi-language PR review defect benchmark and ablation harness.
 
-Replays a versioned public OSS PR corpus (Go, Rust, TypeScript, Python, Java)
-against:
-  - Manvi (`work.review.pr`)
-  - DevCouncil (`prgate`, `dcverify`)
-  - Commercial PR review arms on public forks (`coderabbit`, `greptile`,
-    `cursor_bugbot`, `github_copilot`, `graphite_reviewer`)
+Checks out pinned public OSS PR worktrees (Rust, Go, TypeScript, Swift, Python)
+and executes live reviewers across:
+  - Manvi (`manvi review --json`) across 4 ablation arms:
+      * `manvi_work_review_pr`          (+DevMap / +DevCouncil)
+      * `manvi_no_devmap`               (-DevMap / +DevCouncil, passes --no-devmap)
+      * `manvi_no_devcouncil`           (+DevMap / -DevCouncil, passes --no-devcouncil)
+      * `manvi_no_devmap_no_devcouncil` (-DevMap / -DevCouncil, passes both)
+  - DevCouncil deterministic arms:
+      * `devcouncil_prgate`             (`devcouncil pr-gate --format json`)
+      * `devcouncil_dcverify`           (`dcverify check --root <worktree>`)
+  - Commercial PR review arms on recorded public-fork captures:
+      * `coderabbit`, `greptile`, `cursor_bugbot`, `github_copilot`, `graphite_reviewer`
 
 Computes precision, recall, false positives per PR (FP/PR), severity accuracy,
 wall-clock latency (p50, p95, IQR), and USD cost per review ($/review) across
 `n >= 3` independent repeats with percentile bootstrap 95% CIs, degeneracy
-warnings, and paired deltas.
+warnings, ablation paired deltas (DevMap lift & DevCouncil lift), and baseline
+regression deltas.
 
 Statistical estimators (`usable_rows`, `is_infra_failure`, `sensitivity_rows`,
 `weighted_mean`, `bootstrap_ci`, `ci_degeneracy`, `aligned_deltas`) follow
 `Manvi/bench/mh/stats.py:L21-L59` and `L120-L289` (stdlib-only, bit-identical).
 
 Example:
-    python3 benchmarks/pr_review_bench.py --repeats 3 --out /tmp/pr-review-bench
+    python3 benchmarks/pr_review_bench.py --mode live --repeats 3 \
+        --baseline benchmarks/results/pr-review-baseline/summary.json \
+        --out /tmp/pr-review-bench
 """
 from __future__ import annotations
 
@@ -29,8 +38,11 @@ import math
 import os
 import random
 import re
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -38,8 +50,19 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 DEFAULT_CORPUS = HERE / "pr_review_corpus" / "manifest.json"
 DEFAULT_OUT = HERE / "results" / "pr-review-latest"
+DEFAULT_CACHE_DIR = Path(tempfile.gettempdir()) / "devcouncil-pr-review-worktree-cache"
 
-LOCAL_ARMS = ("manvi_work_review_pr", "devcouncil_prgate", "devcouncil_dcverify")
+MANVI_ABLATION_ARMS: dict[str, tuple[str, ...]] = {
+    "manvi_work_review_pr": (),
+    "manvi_no_devmap": ("--no-devmap",),
+    "manvi_no_devcouncil": ("--no-devcouncil",),
+    "manvi_no_devmap_no_devcouncil": ("--no-devmap", "--no-devcouncil"),
+}
+
+LOCAL_ARMS = tuple(MANVI_ABLATION_ARMS.keys()) + (
+    "devcouncil_prgate",
+    "devcouncil_dcverify",
+)
 COMPETITOR_ARMS = (
     "coderabbit",
     "greptile",
@@ -49,12 +72,36 @@ COMPETITOR_ARMS = (
 )
 ALL_ARMS = LOCAL_ARMS + COMPETITOR_ARMS
 
-REQUIRED_LANGUAGES = {"go", "rust", "typescript", "python", "java"}
+REQUIRED_LANGUAGES = {"rust", "go", "typescript", "swift", "python"}
 REQUIRED_CATEGORIES = {"injected", "historical", "clean_control"}
 VALID_SEVERITIES = {"critical", "high", "medium", "low"}
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 CITATION_RE = re.compile(r"^([^:\s]+):(\d+)(?:-(\d+))?$")
 HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+_INJECTED_GIT_ENV = {
+    "GIT_AUTHOR_NAME": "PR Benchmark Corpus",
+    "GIT_AUTHOR_EMAIL": "bench@devcouncil.dev",
+    "GIT_AUTHOR_DATE": "2026-12-16T00:00:00Z",
+    "GIT_COMMITTER_NAME": "PR Benchmark Corpus",
+    "GIT_COMMITTER_EMAIL": "bench@devcouncil.dev",
+    "GIT_COMMITTER_DATE": "2026-12-16T00:00:00Z",
+}
+
+_SEVERITY_MAP = {
+    "critical": "critical",
+    "blocker": "critical",
+    "error": "high",
+    "high": "high",
+    "major": "high",
+    "warning": "medium",
+    "warn": "medium",
+    "medium": "medium",
+    "minor": "low",
+    "low": "low",
+    "nit": "low",
+    "info": "low",
+}
 
 # ===========================================================================
 # Statistical estimators & failure classification
@@ -164,7 +211,7 @@ def _weights_for(xs: list[float], weights: list[float] | None) -> list[float]:
 
 
 def weighted_mean(xs: list[float], weights: list[float] | None = None) -> float:
-    """Weighted mean Σ w·x / Σ w (Manvi/bench/mh/stats.py:L106-L117)."""
+    """Weighted mean Sigma w*x / Sigma w (Manvi/bench/mh/stats.py:L106-L117)."""
     vals = _finite(xs, "weighted_mean")
     if not vals:
         return float("nan")
@@ -238,7 +285,7 @@ def aligned_deltas(
     full_by_rep: dict[int, float],
     abl_by_rep: dict[int, float],
 ) -> tuple[list[float], list[int]]:
-    """Paired Δ = full - baseline on overlapping repeat indices (Manvi/bench/mh/stats.py:L257-L266)."""
+    """Paired delta = full - baseline on overlapping repeat indices (Manvi/bench/mh/stats.py:L257-L266)."""
     keys = sorted(set(full_by_rep) & set(abl_by_rep))
     return [full_by_rep[k] - abl_by_rep[k] for k in keys], keys
 
@@ -267,8 +314,45 @@ def iqr(values: list[float]) -> float:
 
 
 # ===========================================================================
-# Corpus validation
+# Synthetic SHA rejection & corpus validation
 # ===========================================================================
+
+
+def is_synthetic_sha(sha: str) -> bool:
+    """Detect fabricated sequential or repetitive hex SHA-1 patterns.
+
+    Rejects patterns such as:
+      - `1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d` (stride-2 constant-delta nibbles)
+      - `11223344556677889900aabbccddeeff00112233` (paired repeated nibbles)
+      - `0123456789abcdef...` / `fedcba9876543210...` (monotonic hex runs)
+      - `000000...` / `aaaaaa...` (long identical runs or low hex diversity)
+    """
+    if not isinstance(sha, str) or not SHA40_RE.match(sha):
+        return True
+    nibbles = [int(ch, 16) for ch in sha]
+    # Very low unique nibble diversity (real SHA-1 over 40 hex chars almost always has >= 10 unique digits)
+    if len(set(nibbles)) <= 5:
+        return True
+    # 6 or more identical consecutive nibbles
+    if re.search(r"([0-9a-f])\1{5,}", sha):
+        return True
+    # Paired-double pattern like 11223344... or aabbccdd...
+    paired_matches = sum(1 for i in range(0, 40, 2) if nibbles[i] == nibbles[i + 1])
+    if paired_matches >= 14:
+        return True
+    # Constant modular delta across adjacent or stride-2 positions (e.g., 01234567... or 1a2b3c4d...)
+    for stride in (1, 2):
+        deltas = [(nibbles[i + stride] - nibbles[i]) % 16 for i in range(40 - stride)]
+        if deltas:
+            most_common = max(deltas.count(d) for d in set(deltas))
+            if most_common >= int(0.65 * len(deltas)):
+                return True
+    # Repeated short substring tiling (period 2..8)
+    for period in range(2, 9):
+        unit = sha[:period]
+        if (unit * (40 // period + 1))[:40] == sha:
+            return True
+    return False
 
 
 def validate_corpus_manifest(manifest: dict[str, Any], corpus_dir: Path | None = None) -> list[str]:
@@ -280,6 +364,13 @@ def validate_corpus_manifest(manifest: dict[str, Any], corpus_dir: Path | None =
         errors.append(f"unsupported schema_version: {manifest.get('schema_version')!r}")
     if not isinstance(manifest.get("corpus_version"), str) or not manifest["corpus_version"].strip():
         errors.append("corpus_version must be a non-empty string")
+
+    manifest_langs = manifest.get("languages")
+    if isinstance(manifest_langs, list):
+        if set(manifest_langs) != REQUIRED_LANGUAGES:
+            errors.append(
+                f"manifest languages {sorted(manifest_langs)} must equal {sorted(REQUIRED_LANGUAGES)}"
+            )
 
     cases = manifest.get("cases")
     if not isinstance(cases, list) or not cases:
@@ -312,10 +403,15 @@ def validate_corpus_manifest(manifest: dict[str, Any], corpus_dir: Path | None =
 
         if case.get("is_public_oss") is not True:
             errors.append(f"{cid}: is_public_oss must be true")
+        repo_url = case.get("repo_url")
+        if not isinstance(repo_url, str) or not repo_url.strip():
+            errors.append(f"{cid}: missing repo_url")
         for sha_key in ("base_sha", "head_sha"):
             sha = case.get(sha_key)
             if not isinstance(sha, str) or not SHA40_RE.match(sha):
                 errors.append(f"{cid}: {sha_key} must be a 40-char lowercase hex SHA")
+            elif is_synthetic_sha(sha):
+                errors.append(f"{cid}: {sha_key} {sha!r} looks like a synthetic sequential SHA")
         if case.get("base_sha") == case.get("head_sha"):
             errors.append(f"{cid}: base_sha and head_sha must differ")
 
@@ -374,13 +470,17 @@ def validate_corpus_manifest(manifest: dict[str, Any], corpus_dir: Path | None =
 # ===========================================================================
 
 
+def _normalize_severity(raw: Any) -> str:
+    return _SEVERITY_MAP.get(str(raw or "").strip().lower(), str(raw or "").strip().lower())
+
+
 def _normalize_finding_location(finding: dict[str, Any]) -> tuple[str | None, int | None, int | None]:
     """Extract (file, start_line, end_line) from structured fields or `file:line` citation."""
     fpath = finding.get("file") or finding.get("path")
     start_line = finding.get("line", finding.get("start_line"))
     end_line = finding.get("end_line")
 
-    citation = finding.get("citation")
+    citation = finding.get("citation") or finding.get("location")
     if (not fpath or start_line is None) and isinstance(citation, str):
         m = CITATION_RE.match(citation.strip())
         if m:
@@ -413,7 +513,7 @@ def validate_finding(finding: Any) -> tuple[bool, str]:
     if end_line is None or end_line < start_line:
         return False, f"invalid end_line {end_line!r} < start_line {start_line!r}"
 
-    evidence = finding.get("evidence_snippet") or finding.get("evidence")
+    evidence = finding.get("evidence_snippet") or finding.get("evidence") or finding.get("quote")
     if not isinstance(evidence, str) or not evidence.strip():
         return False, "missing supporting evidence_snippet"
 
@@ -442,7 +542,7 @@ def score_pr_findings(
 
         fpath, start_line, end_line = _normalize_finding_location(finding)
         assert fpath is not None and start_line is not None and end_line is not None
-        finding_sev = str(finding.get("severity") or "").lower()
+        finding_sev = _normalize_severity(finding.get("severity"))
 
         match_idx: int | None = None
         for idx, gt in enumerate(ground_truth_defects):
@@ -459,7 +559,7 @@ def score_pr_findings(
         if match_idx is not None:
             matched_gt.add(match_idx)
             tp += 1
-            if finding_sev == str(ground_truth_defects[match_idx]["severity"]).lower():
+            if finding_sev == _normalize_severity(ground_truth_defects[match_idx]["severity"]):
                 severity_matches += 1
         else:
             fp += 1
@@ -474,11 +574,6 @@ def score_pr_findings(
         "rejection_reasons": rejection_reasons,
         "matched_defect_ids": [ground_truth_defects[i]["id"] for i in sorted(matched_gt)],
     }
-
-
-# ===========================================================================
-# Unified diff parser & deterministic fixture-replay analyzers
-# ===========================================================================
 
 
 def parse_added_lines(diff_text: str) -> list[tuple[str, int, str]]:
@@ -507,113 +602,449 @@ def parse_added_lines(diff_text: str) -> list[tuple[str, int, str]]:
     return results
 
 
-# Static diff-analysis patterns used in deterministic offline fixture replay.
-# Each rule: (regex, bug_class, severity, arms_supporting_rule)
-_DIFF_RULES: list[tuple[re.Pattern[str], str, str, set[str]]] = [
-    (
-        re.compile(r"req\.Header\.Get\("),
-        "nil_dereference",
-        "high",
-        {"manvi_work_review_pr", "devcouncil_prgate"},
-    ),
-    (
-        re.compile(r"c\.labels\[id\]\s*="),
-        "race_condition",
-        "critical",
-        {"manvi_work_review_pr", "devcouncil_prgate"},
-    ),
-    (
-        re.compile(r"\.parse::<SocketAddr>\(\)\.unwrap\(\)"),
-        "panic_on_untrusted_input",
-        "high",
-        {"manvi_work_review_pr", "devcouncil_prgate", "devcouncil_dcverify"},
-    ),
-    (
-        re.compile(r"let\s+cap\s*=\s*count\s*\*\s*stride"),
-        "integer_overflow",
-        "high",
-        {"manvi_work_review_pr", "devcouncil_prgate"},
-    ),
-    (
-        re.compile(r"return\s+true;\s*$"),
-        "auth_bypass",
-        "critical",
-        {"manvi_work_review_pr", "devcouncil_prgate", "devcouncil_dcverify"},
-    ),
-    (
-        re.compile(r"target\[key\]\s*=\s*val"),
-        "prototype_pollution",
-        "high",
-        {"manvi_work_review_pr", "devcouncil_prgate"},
-    ),
-    (
-        re.compile(r"f\"SELECT\s+.*\{user_id\}"),
-        "sql_injection",
-        "critical",
-        {"manvi_work_review_pr", "devcouncil_prgate", "devcouncil_dcverify"},
-    ),
-    (
-        re.compile(r"os\.path\.join\(base_dir,\s*filename\)"),
-        "path_traversal",
-        "high",
-        {"manvi_work_review_pr", "devcouncil_prgate"},
-    ),
-    (
-        re.compile(r"new\s+FileInputStream\(file\)"),
-        "resource_leak",
-        "medium",
-        {"manvi_work_review_pr", "devcouncil_dcverify"},
-    ),
-    (
-        re.compile(r"contentType\.toLowerCase\("),
-        "null_dereference",
-        "high",
-        {"manvi_work_review_pr", "devcouncil_prgate"},
-    ),
-]
+# ===========================================================================
+# Isolated git worktree checkout cache (never shares DevMap stores)
+# ===========================================================================
 
 
-def _run_fixture_replay_arm(
+def _make_tree_readonly(root: Path) -> None:
+    """Mark checked-out files under root read-only while leaving .git metadata intact."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        if ".git" in dirnames:
+            dirnames.remove(".git")
+        for fname in filenames:
+            if fname == ".git":
+                continue
+            fpath = Path(dirpath) / fname
+            if fpath.is_symlink():
+                continue
+            try:
+                mode = fpath.stat().st_mode
+                os.chmod(fpath, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+            except OSError:
+                pass
+
+
+def _make_tree_writable(root: Path) -> None:
+    """Restore owner write bits so a cached worktree can be cleanly replaced or removed."""
+    if not root.exists():
+        return
+    for dirpath, _dirnames, filenames in os.walk(root):
+        dpath = Path(dirpath)
+        try:
+            os.chmod(dpath, dpath.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
+        except OSError:
+            pass
+        for fname in filenames:
+            fpath = dpath / fname
+            if fpath.is_symlink():
+                continue
+            try:
+                os.chmod(fpath, fpath.stat().st_mode | stat.S_IWUSR)
+            except OSError:
+                pass
+
+
+class WorktreeCache:
+    """Clones/fetches pinned public repositories and creates isolated worktrees.
+
+    Each corpus case gets:
+      - `<cache_dir>/worktrees/<case_id>/base` (read-only checkout at `base_sha`)
+      - `<cache_dir>/worktrees/<case_id>/head` (isolated checkout at `head_sha`)
+      - `<cache_dir>/state/<case_id>/` (isolated XDG cache/state dirs so DevMap
+        stores are never shared across worktrees)
+    """
+
+    def __init__(self, cache_dir: Path, corpus_dir: Path) -> None:
+        self.cache_dir = cache_dir.resolve()
+        self.corpus_dir = corpus_dir.resolve()
+        self.repos_dir = self.cache_dir / "repos"
+        self.worktrees_dir = self.cache_dir / "worktrees"
+        self.state_dir = self.cache_dir / "state"
+        self.repos_dir.mkdir(parents=True, exist_ok=True)
+        self.worktrees_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self._prepared: dict[str, dict[str, Any]] = {}
+
+    def _repo_slug(self, repository: str) -> str:
+        return re.sub(r"[^A-Za-z0-9._-]+", "__", repository.strip())
+
+    def _run_git(self, args: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"git {' '.join(args)} failed (exit {proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        return proc.stdout.strip()
+
+    def _has_commit(self, bare_repo: Path, sha: str) -> bool:
+        proc = subprocess.run(
+            ["git", "-C", str(bare_repo), "cat-file", "-e", f"{sha}^{{commit}}"],
+            capture_output=True,
+            text=True,
+        )
+        return proc.returncode == 0
+
+    def ensure_bare_repo(self, repository: str, repo_url: str, needed_shas: list[str]) -> Path:
+        bare_path = self.repos_dir / f"{self._repo_slug(repository)}.git"
+        if not bare_path.exists():
+            self._run_git(["init", "--bare", "-q", str(bare_path)])
+            self._run_git(["-C", str(bare_path), "remote", "add", "origin", repo_url])
+        else:
+            # Ensure origin points to repo_url
+            proc = subprocess.run(
+                ["git", "-C", str(bare_path), "remote", "set-url", "origin", repo_url],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0:
+                self._run_git(["-C", str(bare_path), "remote", "add", "origin", repo_url])
+
+        missing = [sha for sha in needed_shas if not self._has_commit(bare_path, sha)]
+        if not missing:
+            return bare_path
+
+        # Try fetching individual pinned SHAs first (fast on GitHub and local repos).
+        for sha in list(missing):
+            proc = subprocess.run(
+                ["git", "-C", str(bare_path), "fetch", "--no-tags", "--depth=2", "origin", sha],
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode == 0 and self._has_commit(bare_path, sha):
+                missing.remove(sha)
+
+        # Fallback: shallow fetch of default branch history if any commit still missing.
+        if missing:
+            self._run_git(["-C", str(bare_path), "fetch", "--no-tags", "--depth=120", "origin"])
+            still_missing = [sha for sha in missing if not self._has_commit(bare_path, sha)]
+            if still_missing:
+                self._run_git(["-C", str(bare_path), "fetch", "--no-tags", "--unshallow", "origin"])
+
+        for sha in needed_shas:
+            if not self._has_commit(bare_path, sha):
+                raise RuntimeError(f"commit {sha} not found in {repo_url} after fetch")
+        return bare_path
+
+    def prepare_case(self, case: dict[str, Any]) -> dict[str, Any]:
+        """Return isolated base/head worktree paths and per-case state dirs."""
+        cid = case["id"]
+        if cid in self._prepared:
+            return self._prepared[cid]
+
+        base_sha = case["base_sha"]
+        head_sha = case["head_sha"]
+        category = case["category"]
+        needed = [base_sha] if category == "injected" else [base_sha, head_sha]
+        bare_repo = self.ensure_bare_repo(case["repository"], case["repo_url"], needed)
+
+        case_wt_root = self.worktrees_dir / cid
+        base_wt = case_wt_root / "base"
+        head_wt = case_wt_root / "head"
+        case_state = self.state_dir / cid
+        case_cache = case_state / "xdg-cache"
+        case_xdg_state = case_state / "xdg-state"
+        case_wt_root.mkdir(parents=True, exist_ok=True)
+        case_cache.mkdir(parents=True, exist_ok=True)
+        case_xdg_state.mkdir(parents=True, exist_ok=True)
+
+        # Prepare read-only base worktree
+        if not self._is_valid_worktree_at(base_wt, base_sha):
+            self._remove_worktree(bare_repo, base_wt)
+            self._run_git(
+                ["-C", str(bare_repo), "worktree", "add", "--force", "--detach", str(base_wt), base_sha]
+            )
+            _make_tree_readonly(base_wt)
+
+        # Prepare isolated head worktree
+        if not self._is_valid_worktree_at(head_wt, head_sha):
+            self._remove_worktree(bare_repo, head_wt)
+            if category == "injected" and not self._has_commit(bare_repo, head_sha):
+                self._run_git(
+                    ["-C", str(bare_repo), "worktree", "add", "--force", "--detach", str(head_wt), base_sha]
+                )
+                fixture_path = (self.corpus_dir / case["diff_fixture"]).resolve()
+                self._run_git(["-C", str(head_wt), "apply", str(fixture_path)])
+                self._run_git(["-C", str(head_wt), "add", "-A"])
+                commit_env = {**os.environ, **_INJECTED_GIT_ENV}
+                self._run_git(
+                    ["-C", str(head_wt), "commit", "-q", "-m", f"bench(injected): {cid}"],
+                    env=commit_env,
+                )
+                actual_head = self._run_git(["-C", str(head_wt), "rev-parse", "HEAD"])
+                head_sha = actual_head
+            else:
+                self._run_git(
+                    ["-C", str(bare_repo), "worktree", "add", "--force", "--detach", str(head_wt), head_sha]
+                )
+            _make_tree_readonly(head_wt)
+
+        info = {
+            "case_id": cid,
+            "bare_repo": bare_repo,
+            "base_worktree": base_wt,
+            "head_worktree": head_wt,
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "xdg_cache_home": case_cache,
+            "xdg_state_home": case_xdg_state,
+        }
+        self._prepared[cid] = info
+        return info
+
+    def _is_valid_worktree_at(self, wt: Path, expected_sha: str) -> bool:
+        if not wt.is_dir():
+            return False
+        proc = subprocess.run(
+            ["git", "-C", str(wt), "rev-parse", "--verify", "HEAD^{commit}"],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0 or proc.stdout.strip() != expected_sha:
+            return False
+        status = subprocess.run(
+            ["git", "-C", str(wt), "status", "--porcelain=v1", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+        )
+        return status.returncode == 0 and status.stdout.strip() == ""
+
+    def _remove_worktree(self, bare_repo: Path, wt: Path) -> None:
+        if wt.exists():
+            _make_tree_writable(wt)
+            subprocess.run(
+                ["git", "-C", str(bare_repo), "worktree", "remove", "--force", str(wt)],
+                capture_output=True,
+                text=True,
+            )
+            if wt.exists():
+                shutil.rmtree(wt, ignore_errors=True)
+            subprocess.run(
+                ["git", "-C", str(bare_repo), "worktree", "prune"],
+                capture_output=True,
+                text=True,
+            )
+
+
+# ===========================================================================
+# Live reviewer subprocess runners
+# ===========================================================================
+
+
+def _isolated_env(wt_info: dict[str, Any], extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    env["XDG_CACHE_HOME"] = str(wt_info["xdg_cache_home"])
+    env["XDG_STATE_HOME"] = str(wt_info["xdg_state_home"])
+    if extra:
+        for k, v in extra.items():
+            if v:
+                env[k] = v
+    return env
+
+
+def _error_record(
     arm: str,
     case: dict[str, Any],
-    diff_text: str,
     rep: int,
     rng_seed: int,
+    status: str,
+    stop_reason: str,
+    errors: list[str],
+    elapsed_s: float,
+    execution_mode: str = "live",
 ) -> dict[str, Any]:
-    """Deterministic local fixture replay for Manvi/DevCouncil arms."""
-    t0 = time.perf_counter()
-    added = parse_added_lines(diff_text)
-    findings: list[dict[str, Any]] = []
-    seen_rules: set[tuple[str, str]] = set()
-
-    for fpath, lineno, line_text in added:
-        for pattern, bug_class, severity, supported_arms in _DIFF_RULES:
-            if arm not in supported_arms:
-                continue
-            if pattern.search(line_text) and (fpath, bug_class) not in seen_rules:
-                seen_rules.add((fpath, bug_class))
-                findings.append(
-                    {
-                        "file": fpath,
-                        "line": lineno,
-                        "end_line": lineno,
-                        "citation": f"{fpath}:{lineno}",
-                        "bug_class": bug_class,
-                        "severity": severity,
-                        "evidence_snippet": line_text.strip(),
-                    }
-                )
-
-    elapsed_s = time.perf_counter() - t0
-    # Local DevCouncil binaries (prgate, dcverify) incur $0.00 API cost;
-    # Manvi local loopback model is unpriced ($0.00 API cost in fixture replay).
-    cost_usd = 0.0
-    tokens_used = max(1, len(diff_text) // 4)
-    scored = score_pr_findings(findings, case["ground_truth_defects"])
-
     return {
         "arm": arm,
-        "execution_mode": "fixture_replay",
+        "execution_mode": execution_mode,
+        "case_id": case["id"],
+        "language": case["language"],
+        "category": case["category"],
+        "rep": rep,
+        "seed": rng_seed + rep,
+        "status": status,
+        "stop_reason": stop_reason,
+        "errors": errors,
+        "tokens_used": 0,
+        "wall_clock_latency_s": round(elapsed_s, 6),
+        "cost_usd": 0.0,
+        "tp": 0,
+        "fp": 0,
+        "fn": 0,
+        "severity_matches": 0,
+        "rejected_findings": 0,
+    }
+
+
+def _extract_manvi_findings(payload: dict[str, Any], include_prgate: bool) -> list[dict[str, Any]]:
+    """Normalize serve.PRReviewResult JSON into benchmark findings with file:line + evidence."""
+    findings: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, str]] = set()
+
+    review_record = payload.get("review_record") or {}
+    for item in review_record.get("findings") or []:
+        if not isinstance(item, dict):
+            continue
+        loc = str(item.get("location") or "").strip()
+        fpath, start_line, end_line = _normalize_finding_location(
+            {"citation": loc, "file": item.get("path") or item.get("file"), "line": item.get("line")}
+        )
+        evidence = str(item.get("quote") or item.get("evidence_snippet") or item.get("summary") or "").strip()
+        sev = _normalize_severity(item.get("severity"))
+        key = (fpath or "", start_line or 0, evidence[:80])
+        if key in seen:
+            continue
+        seen.add(key)
+        findings.append(
+            {
+                "file": fpath,
+                "line": start_line,
+                "end_line": end_line,
+                "citation": loc or (f"{fpath}:{start_line}" if fpath and start_line else ""),
+                "severity": sev,
+                "evidence_snippet": evidence,
+            }
+        )
+
+    if include_prgate:
+        pr_gate = payload.get("pr_gate") or {}
+        for item in pr_gate.get("findings") or []:
+            if not isinstance(item, dict):
+                continue
+            fpath = item.get("path")
+            line = item.get("line")
+            evidence = str(item.get("evidence_redacted") or item.get("message") or "").strip()
+            sev = _normalize_severity(item.get("severity"))
+            key = (str(fpath or ""), int(line or 0), evidence[:80])
+            if key in seen:
+                continue
+            seen.add(key)
+            findings.append(
+                {
+                    "file": fpath,
+                    "line": line,
+                    "end_line": line,
+                    "citation": f"{fpath}:{line}" if fpath and line else "",
+                    "severity": sev,
+                    "evidence_snippet": evidence,
+                }
+            )
+    return findings
+
+
+def _run_live_manvi(
+    arm: str,
+    ablation_flags: tuple[str, ...],
+    manvi_bin: str,
+    devmap_bin: str | None,
+    dcverify_bin: str | None,
+    case: dict[str, Any],
+    wt_info: dict[str, Any],
+    rep: int,
+    rng_seed: int,
+    timeout_s: float,
+) -> dict[str, Any]:
+    """Invoke live `manvi review --checkout <dir> --base <base> --head <head> --json`."""
+    cmd = [
+        manvi_bin,
+        "review",
+        "--checkout",
+        str(wt_info["head_worktree"]),
+        "--base",
+        wt_info["base_sha"],
+        "--head",
+        wt_info["head_sha"],
+        "--repo",
+        case["repository"],
+        "--title",
+        case["title"],
+        "--json",
+        *ablation_flags,
+    ]
+    extra_env: dict[str, str] = {}
+    if devmap_bin:
+        extra_env["MANVI_MAP_BINARY"] = devmap_bin
+    if dcverify_bin:
+        extra_env["MANVI_VERIFY_BINARY"] = dcverify_bin
+    env = _isolated_env(wt_info, extra_env)
+
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return _error_record(
+            arm,
+            case,
+            rep,
+            rng_seed,
+            "timeout",
+            "wall_timeout",
+            [f"manvi review timed out after {timeout_s}s"],
+            time.perf_counter() - t0,
+        )
+    except OSError as exc:
+        return _error_record(
+            arm,
+            case,
+            rep,
+            rng_seed,
+            "infra_error",
+            "error:BinaryLaunchFailed",
+            [str(exc)],
+            time.perf_counter() - t0,
+        )
+
+    elapsed_s = time.perf_counter() - t0
+    # Exit codes: 0 = no_concerns_found, 10 = changes_required, 11 = needs_review; 1 = error.
+    if proc.returncode not in (0, 10, 11):
+        err_msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return _error_record(
+            arm,
+            case,
+            rep,
+            rng_seed,
+            "infra_error",
+            f"error:ExitCode{proc.returncode}",
+            [err_msg[:500]],
+            elapsed_s,
+        )
+
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError as exc:
+        return _error_record(
+            arm,
+            case,
+            rep,
+            rng_seed,
+            "infra_error",
+            "error:InvalidJSON",
+            [f"manvi review emitted invalid JSON: {exc}"],
+            elapsed_s,
+        )
+
+    include_prgate = "--no-devcouncil" not in ablation_flags
+    findings = _extract_manvi_findings(payload, include_prgate=include_prgate)
+    budget = payload.get("budget") or {}
+    tokens_used = int(budget.get("input_tokens", 0) or 0) + int(budget.get("output_tokens", 0) or 0)
+    review_nano = budget.get("review_nano_usd")
+    cost_usd = float(review_nano) / 1e9 if isinstance(review_nano, (int, float)) else 0.0
+
+    scored = score_pr_findings(findings, case["ground_truth_defects"])
+    return {
+        "arm": arm,
+        "execution_mode": "live",
         "case_id": case["id"],
         "language": case["language"],
         "category": case["category"],
@@ -622,9 +1053,138 @@ def _run_fixture_replay_arm(
         "status": "ok",
         "stop_reason": "ok",
         "errors": [],
-        "tokens_used": tokens_used,
+        "tokens_used": max(1, tokens_used),
         "wall_clock_latency_s": round(elapsed_s, 6),
-        "cost_usd": cost_usd,
+        "cost_usd": round(cost_usd, 8),
+        "findings_count": len(findings),
+        "ablation_flags": list(ablation_flags),
+        **scored,
+    }
+
+
+def _run_live_prgate(
+    devcouncil_bin: str,
+    devmap_bin: str | None,
+    dcverify_bin: str | None,
+    case: dict[str, Any],
+    wt_info: dict[str, Any],
+    rep: int,
+    rng_seed: int,
+    timeout_s: float,
+) -> dict[str, Any]:
+    """Invoke live `devcouncil pr-gate --base SHA --head SHA --repo DIR --format json`."""
+    cmd = [
+        devcouncil_bin,
+        "pr-gate",
+        "--base",
+        wt_info["base_sha"],
+        "--head",
+        wt_info["head_sha"],
+        "--repo",
+        str(wt_info["head_worktree"]),
+        "--format",
+        "json",
+        "--check-collisions=false",
+    ]
+    if devmap_bin:
+        cmd.extend(["--devmap", devmap_bin])
+    if dcverify_bin:
+        cmd.extend(["--dcverify", dcverify_bin])
+    env = _isolated_env(wt_info)
+
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return _error_record(
+            "devcouncil_prgate",
+            case,
+            rep,
+            rng_seed,
+            "timeout",
+            "wall_timeout",
+            [f"devcouncil pr-gate timed out after {timeout_s}s"],
+            time.perf_counter() - t0,
+        )
+    except OSError as exc:
+        return _error_record(
+            "devcouncil_prgate",
+            case,
+            rep,
+            rng_seed,
+            "infra_error",
+            "error:BinaryLaunchFailed",
+            [str(exc)],
+            time.perf_counter() - t0,
+        )
+
+    elapsed_s = time.perf_counter() - t0
+    if proc.returncode not in (0, 1):
+        err_msg = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return _error_record(
+            "devcouncil_prgate",
+            case,
+            rep,
+            rng_seed,
+            "infra_error",
+            f"error:ExitCode{proc.returncode}",
+            [err_msg[:500]],
+            elapsed_s,
+        )
+
+    try:
+        payload = json.loads(proc.stdout)
+    except ValueError as exc:
+        return _error_record(
+            "devcouncil_prgate",
+            case,
+            rep,
+            rng_seed,
+            "infra_error",
+            "error:InvalidJSON",
+            [f"devcouncil pr-gate emitted invalid JSON: {exc}"],
+            elapsed_s,
+        )
+
+    findings: list[dict[str, Any]] = []
+    for item in payload.get("findings") or []:
+        if not isinstance(item, dict):
+            continue
+        fpath = item.get("path")
+        line = item.get("line")
+        evidence = str(item.get("evidence_redacted") or item.get("message") or "").strip()
+        findings.append(
+            {
+                "file": fpath,
+                "line": line,
+                "end_line": line,
+                "citation": f"{fpath}:{line}" if fpath and line else "",
+                "severity": _normalize_severity(item.get("severity")),
+                "evidence_snippet": evidence,
+            }
+        )
+
+    scored = score_pr_findings(findings, case["ground_truth_defects"])
+    return {
+        "arm": "devcouncil_prgate",
+        "execution_mode": "live",
+        "case_id": case["id"],
+        "language": case["language"],
+        "category": case["category"],
+        "rep": rep,
+        "seed": rng_seed + rep,
+        "status": "ok",
+        "stop_reason": "ok",
+        "errors": [],
+        "tokens_used": 1,
+        "wall_clock_latency_s": round(elapsed_s, 6),
+        "cost_usd": 0.0,
         "findings_count": len(findings),
         **scored,
     }
@@ -633,94 +1193,128 @@ def _run_fixture_replay_arm(
 def _run_live_dcverify(
     dcverify_bin: str,
     case: dict[str, Any],
-    diff_text: str,
+    wt_info: dict[str, Any],
     rep: int,
     rng_seed: int,
     timeout_s: float,
 ) -> dict[str, Any]:
-    """Invoke live `dcverify check` subprocess and classify timeouts/infra failures explicitly."""
+    """Invoke live `dcverify check --root <worktree>` on the real git diff of the worktree."""
     t0 = time.perf_counter()
     try:
+        diff_proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(wt_info["head_worktree"]),
+                "diff",
+                "--no-ext-diff",
+                f"{wt_info['base_sha']}..{wt_info['head_sha']}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        if diff_proc.returncode != 0:
+            return _error_record(
+                "devcouncil_dcverify",
+                case,
+                rep,
+                rng_seed,
+                "infra_error",
+                f"error:GitDiffExit{diff_proc.returncode}",
+                [diff_proc.stderr.strip() or "git diff failed"],
+                time.perf_counter() - t0,
+            )
+        diff_text = diff_proc.stdout
         proc = subprocess.run(
-            [dcverify_bin, "check", "--root", "."],
+            [dcverify_bin, "check", "--root", str(wt_info["head_worktree"])],
             input=diff_text,
+            env=_isolated_env(wt_info),
             capture_output=True,
             text=True,
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired:
-        return {
-            "arm": "devcouncil_dcverify",
-            "execution_mode": "live",
-            "case_id": case["id"],
-            "language": case["language"],
-            "category": case["category"],
-            "rep": rep,
-            "seed": rng_seed + rep,
-            "status": "timeout",
-            "stop_reason": "wall_timeout",
-            "errors": [f"dcverify timed out after {timeout_s}s"],
-            "tokens_used": 0,
-            "wall_clock_latency_s": round(time.perf_counter() - t0, 6),
-            "cost_usd": 0.0,
-            "tp": 0,
-            "fp": 0,
-            "fn": 0,
-            "severity_matches": 0,
-            "rejected_findings": 0,
-        }
+        return _error_record(
+            "devcouncil_dcverify",
+            case,
+            rep,
+            rng_seed,
+            "timeout",
+            "wall_timeout",
+            [f"dcverify timed out after {timeout_s}s"],
+            time.perf_counter() - t0,
+        )
     except OSError as exc:
-        return {
-            "arm": "devcouncil_dcverify",
-            "execution_mode": "live",
-            "case_id": case["id"],
-            "language": case["language"],
-            "category": case["category"],
-            "rep": rep,
-            "seed": rng_seed + rep,
-            "status": "infra_error",
-            "stop_reason": "error:BinaryLaunchFailed",
-            "errors": [str(exc)],
-            "tokens_used": 0,
-            "wall_clock_latency_s": round(time.perf_counter() - t0, 6),
-            "cost_usd": 0.0,
-            "tp": 0,
-            "fp": 0,
-            "fn": 0,
-            "severity_matches": 0,
-            "rejected_findings": 0,
-        }
+        return _error_record(
+            "devcouncil_dcverify",
+            case,
+            rep,
+            rng_seed,
+            "infra_error",
+            "error:BinaryLaunchFailed",
+            [str(exc)],
+            time.perf_counter() - t0,
+        )
 
     elapsed_s = time.perf_counter() - t0
     if proc.returncode not in (0, 1):
-        return {
-            "arm": "devcouncil_dcverify",
-            "execution_mode": "live",
-            "case_id": case["id"],
-            "language": case["language"],
-            "category": case["category"],
-            "rep": rep,
-            "seed": rng_seed + rep,
-            "status": "infra_error",
-            "stop_reason": f"error:ExitCode{proc.returncode}",
-            "errors": [proc.stderr.strip() or f"exit {proc.returncode}"],
-            "tokens_used": 0,
-            "wall_clock_latency_s": round(elapsed_s, 6),
-            "cost_usd": 0.0,
-            "tp": 0,
-            "fp": 0,
-            "fn": 0,
-            "severity_matches": 0,
-            "rejected_findings": 0,
-        }
+        return _error_record(
+            "devcouncil_dcverify",
+            case,
+            rep,
+            rng_seed,
+            "infra_error",
+            f"error:ExitCode{proc.returncode}",
+            [(proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:500]],
+            elapsed_s,
+        )
 
-    findings: list[dict[str, Any]] = []
     try:
         payload = json.loads(proc.stdout)
-        for item in payload.get("findings", []):
-            findings.append(item)
-    except ValueError:
-        pass
+    except ValueError as exc:
+        return _error_record(
+            "devcouncil_dcverify",
+            case,
+            rep,
+            rng_seed,
+            "infra_error",
+            "error:InvalidJSON",
+            [f"dcverify emitted invalid JSON: {exc}"],
+            elapsed_s,
+        )
+
+    if payload.get("ok") is False:
+        return _error_record(
+            "devcouncil_dcverify",
+            case,
+            rep,
+            rng_seed,
+            "infra_error",
+            "error:DCVerifyError",
+            [str(payload.get("error") or "dcverify returned ok=false")],
+            elapsed_s,
+        )
+
+    findings: list[dict[str, Any]] = []
+    for item in payload.get("findings") or []:
+        if not isinstance(item, dict):
+            continue
+        fpath = item.get("path") or item.get("file")
+        line = item.get("line")
+        evidence = str(
+            item.get("evidence_snippet") or item.get("evidence") or item.get("message") or ""
+        ).strip()
+        findings.append(
+            {
+                "file": fpath,
+                "line": line,
+                "end_line": line,
+                "citation": f"{fpath}:{line}" if fpath and line else "",
+                "severity": _normalize_severity(item.get("severity")),
+                "evidence_snippet": evidence,
+            }
+        )
 
     scored = score_pr_findings(findings, case["ground_truth_defects"])
     return {
@@ -753,26 +1347,17 @@ def _run_competitor_arm(
     """Score recorded competitor fork-replay outputs or mark unverified when unavailable."""
     # Guardrail: Never send proprietary code to a third party without dc-redact + explicit consent.
     if not case.get("is_public_oss", False) and not redacted_consent:
-        return {
-            "arm": arm,
-            "execution_mode": "competitor_fork_replay",
-            "case_id": case["id"],
-            "language": case["language"],
-            "category": case["category"],
-            "rep": rep,
-            "seed": rng_seed + rep,
-            "status": "skipped",
-            "stop_reason": "skipped:proprietary_redaction_required",
-            "errors": ["Non-public repo requires dc-redact redaction and explicit consent"],
-            "tokens_used": 0,
-            "wall_clock_latency_s": 0.0,
-            "cost_usd": 0.0,
-            "tp": 0,
-            "fp": 0,
-            "fn": 0,
-            "severity_matches": 0,
-            "rejected_findings": 0,
-        }
+        return _error_record(
+            arm,
+            case,
+            rep,
+            rng_seed,
+            "skipped",
+            "skipped:proprietary_redaction_required",
+            ["Non-public repo requires dc-redact redaction and explicit consent"],
+            0.0,
+            execution_mode="competitor_fork_replay",
+        )
 
     if competitor_results_dir is not None:
         result_file = competitor_results_dir / arm / f"{case['id']}__rep{rep}.json"
@@ -820,30 +1405,21 @@ def _run_competitor_arm(
                 **scored,
             }
 
-    return {
-        "arm": arm,
-        "execution_mode": "competitor_fork_replay",
-        "case_id": case["id"],
-        "language": case["language"],
-        "category": case["category"],
-        "rep": rep,
-        "seed": rng_seed + rep,
-        "status": "unverified",
-        "stop_reason": "skipped:missing_credentials_or_fork_replay",
-        "errors": [f"Competitor arm {arm!r} not run: missing credentials or recorded fork replay"],
-        "tokens_used": 0,
-        "wall_clock_latency_s": 0.0,
-        "cost_usd": 0.0,
-        "tp": 0,
-        "fp": 0,
-        "fn": 0,
-        "severity_matches": 0,
-        "rejected_findings": 0,
-    }
+    return _error_record(
+        arm,
+        case,
+        rep,
+        rng_seed,
+        "unverified",
+        "skipped:missing_credentials_or_fork_replay",
+        [f"Competitor arm {arm!r} not run: missing credentials or recorded fork replay"],
+        0.0,
+        execution_mode="competitor_fork_replay",
+    )
 
 
 # ===========================================================================
-# Aggregation & summary computation
+# Aggregation, ablation paired deltas & summary computation
 # ===========================================================================
 
 
@@ -1013,6 +1589,28 @@ def summarize_arm(
     }
 
 
+def _paired_arm_deltas(
+    full_summary: dict[str, Any],
+    base_summary: dict[str, Any],
+    n_boot: int = 2000,
+    rng_seed: int = 0,
+) -> dict[str, Any]:
+    cur_pr = full_summary.get("per_repeat") or {}
+    base_pr = base_summary.get("per_repeat") or {}
+    arm_deltas: dict[str, Any] = {}
+    for idx, metric in enumerate(
+        ("precision", "recall", "fp_per_pr", "severity_accuracy", "wall_clock_latency_s", "cost_usd_per_review")
+    ):
+        cur_map = {int(k): float(v[metric]) for k, v in cur_pr.items() if metric in v}
+        base_map = {int(k): float(v[metric]) for k, v in base_pr.items() if metric in v}
+        deltas, keys = aligned_deltas(cur_map, base_map)
+        arm_deltas[metric] = {
+            "paired_repeats": keys,
+            **_summarize_distribution(deltas, n_boot=n_boot, rng_seed=rng_seed + idx),
+        }
+    return arm_deltas
+
+
 def compute_paired_deltas(
     current_arms: dict[str, dict[str, Any]],
     baseline_arms: dict[str, dict[str, Any]],
@@ -1025,20 +1623,62 @@ def compute_paired_deltas(
         base = baseline_arms.get(arm)
         if not base or cur.get("status") != "verified" or base.get("status") != "verified":
             continue
-        cur_pr = cur.get("per_repeat") or {}
-        base_pr = base.get("per_repeat") or {}
-        arm_deltas: dict[str, Any] = {}
-        for idx, metric in enumerate(
-            ("precision", "recall", "fp_per_pr", "severity_accuracy", "wall_clock_latency_s", "cost_usd_per_review")
-        ):
-            cur_map = {int(k): float(v[metric]) for k, v in cur_pr.items() if metric in v}
-            base_map = {int(k): float(v[metric]) for k, v in base_pr.items() if metric in v}
-            deltas, keys = aligned_deltas(cur_map, base_map)
-            arm_deltas[metric] = {
-                "paired_repeats": keys,
-                **_summarize_distribution(deltas, n_boot=n_boot, rng_seed=rng_seed + idx),
+        out[arm] = _paired_arm_deltas(cur, base, n_boot=n_boot, rng_seed=rng_seed)
+    return out
+
+
+ABLATION_CONTRASTS: tuple[tuple[str, str, str, str], ...] = (
+    ("devmap_lift", "manvi_work_review_pr", "manvi_no_devmap", "+DevMap/+DevCouncil vs -DevMap/+DevCouncil"),
+    ("devcouncil_lift", "manvi_work_review_pr", "manvi_no_devcouncil", "+DevMap/+DevCouncil vs +DevMap/-DevCouncil"),
+    (
+        "combined_lift",
+        "manvi_work_review_pr",
+        "manvi_no_devmap_no_devcouncil",
+        "+DevMap/+DevCouncil vs -DevMap/-DevCouncil",
+    ),
+    (
+        "devmap_only_lift",
+        "manvi_no_devcouncil",
+        "manvi_no_devmap_no_devcouncil",
+        "+DevMap/-DevCouncil vs -DevMap/-DevCouncil",
+    ),
+    (
+        "devcouncil_only_lift",
+        "manvi_no_devmap",
+        "manvi_no_devmap_no_devcouncil",
+        "-DevMap/+DevCouncil vs -DevMap/-DevCouncil",
+    ),
+)
+
+
+def compute_ablation_deltas(
+    arm_summaries: dict[str, dict[str, Any]],
+    n_boot: int = 2000,
+    rng_seed: int = 0,
+) -> dict[str, Any]:
+    """Compute paired DevMap and DevCouncil lift across the four Manvi ablation arms."""
+    out: dict[str, Any] = {}
+    for idx, (label, full_arm, base_arm, description) in enumerate(ABLATION_CONTRASTS):
+        full = arm_summaries.get(full_arm)
+        base = arm_summaries.get(base_arm)
+        if not full or not base:
+            continue
+        if full.get("status") != "verified" or base.get("status") != "verified":
+            out[label] = {
+                "full_arm": full_arm,
+                "baseline_arm": base_arm,
+                "description": description,
+                "status": "unverified",
+                "metrics": None,
             }
-        out[arm] = arm_deltas
+            continue
+        out[label] = {
+            "full_arm": full_arm,
+            "baseline_arm": base_arm,
+            "description": description,
+            "status": "verified",
+            "metrics": _paired_arm_deltas(full, base, n_boot=n_boot, rng_seed=rng_seed + idx * 10),
+        }
     return out
 
 
@@ -1049,7 +1689,7 @@ def compute_paired_deltas(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Multi-language PR review defect benchmark harness (n >= 3 repeats)."
+        description="Multi-language PR review defect benchmark and ablation harness (n >= 3 repeats)."
     )
     parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS, help="Path to corpus manifest.json")
     parser.add_argument(
@@ -1064,16 +1704,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=3,
         help="Number of independent repeats per arm and PR (must be >= 3)",
     )
-    parser.add_argument("--seed", type=int, default=20261215, help="Deterministic RNG seed")
+    parser.add_argument("--seed", type=int, default=20261216, help="Deterministic RNG seed")
     parser.add_argument("--n-boot", type=int, default=2000, help="Bootstrap resamples for 95%% CI")
     parser.add_argument(
         "--mode",
-        choices=("fixture-replay", "live"),
-        default="fixture-replay",
-        help="Execution mode for local arms",
+        choices=("live",),
+        default="live",
+        help="Execution mode for local arms (live worktree execution only)",
     )
-    parser.add_argument("--dcverify-bin", type=str, default="dcverify", help="Path to dcverify binary (live mode)")
-    parser.add_argument("--timeout", type=float, default=60.0, help="Per-invocation timeout in seconds (live mode)")
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=DEFAULT_CACHE_DIR,
+        help="Directory for bare repo mirrors, isolated worktrees, and per-worktree state",
+    )
+    parser.add_argument("--manvi-bin", type=str, default="manvi", help="Path to manvi binary")
+    parser.add_argument("--devcouncil-bin", type=str, default="devcouncil", help="Path to devcouncil binary")
+    parser.add_argument("--dcverify-bin", type=str, default="dcverify", help="Path to dcverify binary")
+    parser.add_argument("--devmap-bin", type=str, default=None, help="Optional path to devmap binary")
+    parser.add_argument("--timeout", type=float, default=120.0, help="Per-invocation timeout in seconds")
     parser.add_argument(
         "--competitor-results",
         type=Path,
@@ -1118,11 +1767,22 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     cases = manifest["cases"]
-    records: list[dict[str, Any]] = []
+    needs_worktrees = any(a in LOCAL_ARMS for a in requested_arms)
+    wt_cache = WorktreeCache(args.cache_dir, corpus_dir) if needs_worktrees else None
 
+    prepared_cases: dict[str, dict[str, Any]] = {}
+    checkout_errors: dict[str, str] = {}
+    if wt_cache is not None:
+        for case in cases:
+            try:
+                prepared_cases[case["id"]] = wt_cache.prepare_case(case)
+            except Exception as exc:
+                checkout_errors[case["id"]] = str(exc)
+
+    records: list[dict[str, Any]] = []
     for rep in range(args.repeats):
         for case in cases:
-            diff_text = (corpus_dir / case["diff_fixture"]).read_text(encoding="utf-8")
+            cid = case["id"]
             for arm in requested_arms:
                 if arm in COMPETITOR_ARMS:
                     rec = _run_competitor_arm(
@@ -1133,22 +1793,60 @@ def main(argv: list[str] | None = None) -> int:
                         competitor_results_dir=args.competitor_results,
                         redacted_consent=args.consent_third_party_redacted,
                     )
-                elif args.mode == "live" and arm == "devcouncil_dcverify":
+                elif cid in checkout_errors:
+                    rec = _error_record(
+                        arm,
+                        case,
+                        rep,
+                        args.seed,
+                        "infra_error",
+                        "error:WorktreeCheckoutFailed",
+                        [checkout_errors[cid]],
+                        0.0,
+                    )
+                elif arm in MANVI_ABLATION_ARMS:
+                    rec = _run_live_manvi(
+                        arm=arm,
+                        ablation_flags=MANVI_ABLATION_ARMS[arm],
+                        manvi_bin=args.manvi_bin,
+                        devmap_bin=args.devmap_bin,
+                        dcverify_bin=args.dcverify_bin,
+                        case=case,
+                        wt_info=prepared_cases[cid],
+                        rep=rep,
+                        rng_seed=args.seed,
+                        timeout_s=args.timeout,
+                    )
+                elif arm == "devcouncil_prgate":
+                    rec = _run_live_prgate(
+                        devcouncil_bin=args.devcouncil_bin,
+                        devmap_bin=args.devmap_bin,
+                        dcverify_bin=args.dcverify_bin,
+                        case=case,
+                        wt_info=prepared_cases[cid],
+                        rep=rep,
+                        rng_seed=args.seed,
+                        timeout_s=args.timeout,
+                    )
+                elif arm == "devcouncil_dcverify":
                     rec = _run_live_dcverify(
                         dcverify_bin=args.dcverify_bin,
                         case=case,
-                        diff_text=diff_text,
+                        wt_info=prepared_cases[cid],
                         rep=rep,
                         rng_seed=args.seed,
                         timeout_s=args.timeout,
                     )
                 else:
-                    rec = _run_fixture_replay_arm(
-                        arm=arm,
-                        case=case,
-                        diff_text=diff_text,
-                        rep=rep,
-                        rng_seed=args.seed,
+                    rec = _error_record(
+                        arm,
+                        case,
+                        rep,
+                        args.seed,
+                        "infra_error",
+                        "error:UnsupportedArm",
+                        [f"Unsupported arm: {arm}"],
+                        0.0,
                     )
                 records.append(rec)
 
@@ -1156,6 +1854,12 @@ def main(argv: list[str] | None = None) -> int:
         arm: summarize_arm(arm, records, repeats=args.repeats, rng_seed=args.seed, n_boot=args.n_boot)
         for arm in requested_arms
     }
+
+    ablation_deltas = compute_ablation_deltas(
+        arm_summaries,
+        n_boot=args.n_boot,
+        rng_seed=args.seed,
+    )
 
     paired_deltas: dict[str, Any] = {}
     if args.baseline is not None:
@@ -1178,6 +1882,7 @@ def main(argv: list[str] | None = None) -> int:
         "n_boot": args.n_boot,
         "execution_mode": args.mode,
         "arms": arm_summaries,
+        "ablation_deltas": ablation_deltas,
         "paired_deltas_vs_baseline": paired_deltas,
     }
 

@@ -1,0 +1,13 @@
+diff --git a/src/ptr.rs b/src/ptr.rs
+index 4d6b3ab..a96ca89 100644
+--- a/src/ptr.rs
++++ b/src/ptr.rs
+@@ -31,7 +31,7 @@ where
+ {
+     pub fn new(ptr: Box<T>) -> Self {
+         Own {
+-            ptr: unsafe { NonNull::new_unchecked(Box::into_raw(ptr)) },
++            ptr: NonNull::from(Box::leak(ptr)),
+         }
+     }
+ 

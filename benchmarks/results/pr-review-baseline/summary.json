@@ -1,0 +1,1462 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-16T23:18:00.443007+00:00",
+  "corpus_version": "2.0.0",
+  "corpus_cases": 15,
+  "languages": [
+    "go",
+    "python",
+    "rust",
+    "swift",
+    "typescript"
+  ],
+  "repeats": 3,
+  "seed": 20261216,
+  "n_boot": 2000,
+  "execution_mode": "live",
+  "arms": {
+    "manvi_work_review_pr": {
+      "arm": "manvi_work_review_pr",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 45,
+        "timeouts": 0,
+        "serving_errors": 45,
+        "cases": [
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-historical-boxed-downcast-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-clean-clippy-nonnull-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-injected-nil-deref-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-historical-completion-func-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-clean-const-refactor-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-injected-proto-pollution-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-historical-union-hoist-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-clean-error-stringify-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-historical-multiplex-metadata-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-clean-localtime-r-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-injected-path-traversal-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-historical-param-deprecation-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-clean-dataclass-tables-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-historical-boxed-downcast-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-clean-clippy-nonnull-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-injected-nil-deref-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-historical-completion-func-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-clean-const-refactor-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-injected-proto-pollution-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-historical-union-hoist-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-clean-error-stringify-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-historical-multiplex-metadata-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-clean-localtime-r-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-injected-path-traversal-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-historical-param-deprecation-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-clean-dataclass-tables-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-historical-boxed-downcast-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-clean-clippy-nonnull-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-injected-nil-deref-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-historical-completion-func-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-clean-const-refactor-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-injected-proto-pollution-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-historical-union-hoist-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-clean-error-stringify-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-historical-multiplex-metadata-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-clean-localtime-r-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-injected-path-traversal-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-historical-param-deprecation-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-clean-dataclass-tables-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          }
+        ]
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "manvi_no_devmap": {
+      "arm": "manvi_no_devmap",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 45,
+        "timeouts": 0,
+        "serving_errors": 45,
+        "cases": [
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-historical-boxed-downcast-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-clean-clippy-nonnull-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-injected-nil-deref-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-historical-completion-func-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-clean-const-refactor-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-injected-proto-pollution-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-historical-union-hoist-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-clean-error-stringify-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-historical-multiplex-metadata-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-clean-localtime-r-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-injected-path-traversal-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-historical-param-deprecation-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-clean-dataclass-tables-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-historical-boxed-downcast-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-clean-clippy-nonnull-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-injected-nil-deref-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-historical-completion-func-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-clean-const-refactor-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-injected-proto-pollution-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-historical-union-hoist-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-clean-error-stringify-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-historical-multiplex-metadata-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-clean-localtime-r-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-injected-path-traversal-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-historical-param-deprecation-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-clean-dataclass-tables-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-historical-boxed-downcast-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-clean-clippy-nonnull-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-injected-nil-deref-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-historical-completion-func-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-clean-const-refactor-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-injected-proto-pollution-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-historical-union-hoist-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-clean-error-stringify-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-historical-multiplex-metadata-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-clean-localtime-r-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-injected-path-traversal-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-historical-param-deprecation-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-clean-dataclass-tables-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          }
+        ]
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "manvi_no_devcouncil": {
+      "arm": "manvi_no_devcouncil",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 45,
+        "timeouts": 0,
+        "serving_errors": 45,
+        "cases": [
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-historical-boxed-downcast-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-clean-clippy-nonnull-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-injected-nil-deref-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-historical-completion-func-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-clean-const-refactor-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-injected-proto-pollution-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-historical-union-hoist-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-clean-error-stringify-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-historical-multiplex-metadata-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-clean-localtime-r-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-injected-path-traversal-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-historical-param-deprecation-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-clean-dataclass-tables-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-historical-boxed-downcast-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-clean-clippy-nonnull-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-injected-nil-deref-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-historical-completion-func-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-clean-const-refactor-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-injected-proto-pollution-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-historical-union-hoist-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-clean-error-stringify-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-historical-multiplex-metadata-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-clean-localtime-r-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-injected-path-traversal-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-historical-param-deprecation-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-clean-dataclass-tables-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-historical-boxed-downcast-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-clean-clippy-nonnull-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-injected-nil-deref-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-historical-completion-func-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-clean-const-refactor-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-injected-proto-pollution-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-historical-union-hoist-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-clean-error-stringify-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-historical-multiplex-metadata-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-clean-localtime-r-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-injected-path-traversal-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-historical-param-deprecation-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-clean-dataclass-tables-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          }
+        ]
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "manvi_no_devmap_no_devcouncil": {
+      "arm": "manvi_no_devmap_no_devcouncil",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 45,
+        "timeouts": 0,
+        "serving_errors": 45,
+        "cases": [
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-historical-boxed-downcast-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-clean-clippy-nonnull-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-injected-nil-deref-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-historical-completion-func-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-clean-const-refactor-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-injected-proto-pollution-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-historical-union-hoist-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-clean-error-stringify-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-historical-multiplex-metadata-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-clean-localtime-r-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-injected-path-traversal-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-historical-param-deprecation-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-clean-dataclass-tables-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-historical-boxed-downcast-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-clean-clippy-nonnull-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-injected-nil-deref-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-historical-completion-func-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-clean-const-refactor-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-injected-proto-pollution-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-historical-union-hoist-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-clean-error-stringify-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-historical-multiplex-metadata-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-clean-localtime-r-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-injected-path-traversal-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-historical-param-deprecation-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-clean-dataclass-tables-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-historical-boxed-downcast-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "rust-clean-clippy-nonnull-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-injected-nil-deref-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-historical-completion-func-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "go-clean-const-refactor-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-injected-proto-pollution-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-historical-union-hoist-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "ts-clean-error-stringify-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-historical-multiplex-metadata-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "swift-clean-localtime-r-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-injected-path-traversal-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-historical-param-deprecation-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          },
+          {
+            "case_id": "python-clean-dataclass-tables-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          }
+        ]
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "devcouncil_prgate": {
+      "arm": "devcouncil_prgate",
+      "status": "verified",
+      "execution_modes": [
+        "live"
+      ],
+      "requested_repeats": 3,
+      "completed_repeats": 3,
+      "total_records": 45,
+      "usable_runs": 30,
+      "rejected_findings_total": 567,
+      "infra_failures": {
+        "count": 15,
+        "timeouts": 0,
+        "serving_errors": 15,
+        "cases": [
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 0,
+            "stop_reason": "error:ExitCode2"
+          },
+          {
+            "case_id": "rust-clean-clippy-nonnull-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode2"
+          },
+          {
+            "case_id": "ts-historical-union-hoist-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode2"
+          },
+          {
+            "case_id": "python-historical-param-deprecation-02",
+            "rep": 0,
+            "stop_reason": "error:ExitCode2"
+          },
+          {
+            "case_id": "python-clean-dataclass-tables-03",
+            "rep": 0,
+            "stop_reason": "error:ExitCode2"
+          },
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 1,
+            "stop_reason": "error:ExitCode2"
+          },
+          {
+            "case_id": "rust-clean-clippy-nonnull-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode2"
+          },
+          {
+            "case_id": "ts-historical-union-hoist-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode2"
+          },
+          {
+            "case_id": "python-historical-param-deprecation-02",
+            "rep": 1,
+            "stop_reason": "error:ExitCode2"
+          },
+          {
+            "case_id": "python-clean-dataclass-tables-03",
+            "rep": 1,
+            "stop_reason": "error:ExitCode2"
+          },
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode2"
+          },
+          {
+            "case_id": "rust-clean-clippy-nonnull-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode2"
+          },
+          {
+            "case_id": "ts-historical-union-hoist-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode2"
+          },
+          {
+            "case_id": "python-historical-param-deprecation-02",
+            "rep": 2,
+            "stop_reason": "error:ExitCode2"
+          },
+          {
+            "case_id": "python-clean-dataclass-tables-03",
+            "rep": 2,
+            "stop_reason": "error:ExitCode2"
+          }
+        ]
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "latency_p50_s": 3.613876,
+      "latency_p95_s": 8.63107,
+      "latency_iqr_s": 2.727047,
+      "metrics": {
+        "precision": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "recall": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "fp_per_pr": {
+          "median": 2.7,
+          "iqr": 0.0,
+          "mean": 2.7,
+          "ci_95_low": 2.7,
+          "ci_95_high": 2.7,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 2.7): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "severity_accuracy": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "wall_clock_latency_s": {
+          "median": 4.2016,
+          "iqr": 1.654108,
+          "mean": 5.24165,
+          "ci_95_low": 4.107567,
+          "ci_95_high": 7.415783,
+          "n_repeats": 3,
+          "degeneracy_warning": null
+        },
+        "cost_usd_per_review": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        }
+      },
+      "per_repeat": {
+        "0": {
+          "usable_prs": 10,
+          "tp": 0,
+          "fp": 27,
+          "fn": 7,
+          "rejected_findings": 189,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 2.7,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 7.415783,
+          "cost_usd_per_review": 0.0
+        },
+        "1": {
+          "usable_prs": 10,
+          "tp": 0,
+          "fp": 27,
+          "fn": 7,
+          "rejected_findings": 189,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 2.7,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 4.2016,
+          "cost_usd_per_review": 0.0
+        },
+        "2": {
+          "usable_prs": 10,
+          "tp": 0,
+          "fp": 27,
+          "fn": 7,
+          "rejected_findings": 189,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 2.7,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 4.107567,
+          "cost_usd_per_review": 0.0
+        }
+      }
+    },
+    "devcouncil_dcverify": {
+      "arm": "devcouncil_dcverify",
+      "status": "verified",
+      "execution_modes": [
+        "live"
+      ],
+      "requested_repeats": 3,
+      "completed_repeats": 3,
+      "total_records": 45,
+      "usable_runs": 45,
+      "rejected_findings_total": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "latency_p50_s": 0.056771,
+      "latency_p95_s": 0.373439,
+      "latency_iqr_s": 0.099326,
+      "metrics": {
+        "precision": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "recall": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "fp_per_pr": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "severity_accuracy": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "wall_clock_latency_s": {
+          "median": 0.090075,
+          "iqr": 0.000209,
+          "mean": 0.090137,
+          "ci_95_low": 0.089959,
+          "ci_95_high": 0.090378,
+          "n_repeats": 3,
+          "degeneracy_warning": null
+        },
+        "cost_usd_per_review": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        }
+      },
+      "per_repeat": {
+        "0": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 0.090075,
+          "cost_usd_per_review": 0.0
+        },
+        "1": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 0.090378,
+          "cost_usd_per_review": 0.0
+        },
+        "2": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 0.089959,
+          "cost_usd_per_review": 0.0
+        }
+      }
+    },
+    "coderabbit": {
+      "arm": "coderabbit",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_credentials_or_fork_replay"
+        ]
+      },
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "greptile": {
+      "arm": "greptile",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_credentials_or_fork_replay"
+        ]
+      },
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "cursor_bugbot": {
+      "arm": "cursor_bugbot",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_credentials_or_fork_replay"
+        ]
+      },
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "github_copilot": {
+      "arm": "github_copilot",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_credentials_or_fork_replay"
+        ]
+      },
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "graphite_reviewer": {
+      "arm": "graphite_reviewer",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_credentials_or_fork_replay"
+        ]
+      },
+      "metrics": null,
+      "per_repeat": {}
+    }
+  },
+  "ablation_deltas": {
+    "devmap_lift": {
+      "full_arm": "manvi_work_review_pr",
+      "baseline_arm": "manvi_no_devmap",
+      "description": "+DevMap/+DevCouncil vs -DevMap/+DevCouncil",
+      "status": "unverified",
+      "metrics": null
+    },
+    "devcouncil_lift": {
+      "full_arm": "manvi_work_review_pr",
+      "baseline_arm": "manvi_no_devcouncil",
+      "description": "+DevMap/+DevCouncil vs +DevMap/-DevCouncil",
+      "status": "unverified",
+      "metrics": null
+    },
+    "combined_lift": {
+      "full_arm": "manvi_work_review_pr",
+      "baseline_arm": "manvi_no_devmap_no_devcouncil",
+      "description": "+DevMap/+DevCouncil vs -DevMap/-DevCouncil",
+      "status": "unverified",
+      "metrics": null
+    },
+    "devmap_only_lift": {
+      "full_arm": "manvi_no_devcouncil",
+      "baseline_arm": "manvi_no_devmap_no_devcouncil",
+      "description": "+DevMap/-DevCouncil vs -DevMap/-DevCouncil",
+      "status": "unverified",
+      "metrics": null
+    },
+    "devcouncil_only_lift": {
+      "full_arm": "manvi_no_devmap",
+      "baseline_arm": "manvi_no_devmap_no_devcouncil",
+      "description": "-DevMap/+DevCouncil vs -DevMap/-DevCouncil",
+      "status": "unverified",
+      "metrics": null
+    }
+  },
+  "paired_deltas_vs_baseline": {}
+}

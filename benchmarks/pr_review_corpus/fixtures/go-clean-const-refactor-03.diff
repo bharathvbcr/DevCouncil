@@ -1,0 +1,13 @@
+diff --git a/command.go b/command.go
+index 7dfee35..c05fed4 100644
+--- a/command.go
++++ b/command.go
+@@ -557,7 +557,7 @@ func (c *Command) FlagErrorFunc() (f func(*Command, error) error) {
+ 	}
+ }
+ 
+-var minUsagePadding = 25
++const minUsagePadding = 25
+ 
+ // UsagePadding return padding for the usage.
+ func (c *Command) UsagePadding() int {

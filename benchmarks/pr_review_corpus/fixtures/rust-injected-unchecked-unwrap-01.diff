@@ -1,11 +1,14 @@
-diff --git a/tokio/src/net/accept_guard.rs b/tokio/src/net/accept_guard.rs
-index 1111111..2222222 100644
---- a/tokio/src/net/accept_guard.rs
-+++ b/tokio/src/net/accept_guard.rs
-@@ -9,6 +9,9 @@ use std::net::SocketAddr;
- pub fn parse_peer_addr(raw: &str) -> SocketAddr {
--    raw.parse::<SocketAddr>()
--        .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0)))
-+    // Injected defect: unchecked unwrap on untrusted peer address
-+    raw.parse::<SocketAddr>().unwrap()
+diff --git a/src/fmt.rs b/src/fmt.rs
+index 9a108cb..7903b7d 100644
+--- a/src/fmt.rs
++++ b/src/fmt.rs
+@@ -156,3 +156,9 @@ mod tests {
+         assert_eq!(expected, output);
+     }
  }
++
++/// Formats the first frame of an error chain without bounds checking.
++pub fn format_first_cause(causes: &[&str]) -> String {
++    let first = causes.first().unwrap();
++    format!("root cause: {}", first)
++}

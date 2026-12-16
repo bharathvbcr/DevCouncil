@@ -1,0 +1,15 @@
+diff --git a/Sources/Logging/Handlers/StreamLogHandler.swift b/Sources/Logging/Handlers/StreamLogHandler.swift
+index efd8c83..f9f8c90 100644
+--- a/Sources/Logging/Handlers/StreamLogHandler.swift
++++ b/Sources/Logging/Handlers/StreamLogHandler.swift
+@@ -577,3 +577,10 @@ internal struct StdioOutputStream: TextOutputStream, @unchecked Sendable {
+         case always
+     }
+ }
++
++extension StreamLogHandler {
++    /// Extracts a required metadata value using force unwrap on optional dictionary.
++    public func requiredMetadataValue(forKey key: String, in extra: Logger.Metadata?) -> String {
++        return extra![key]!.description
++    }
++}
