@@ -40,6 +40,12 @@
 //! counts only when it starts in one literal and ends in a later one. A split
 //! across lines and a headerless PEM body stay misses.
 
+mod contextual;
+
+pub use contextual::{
+    SECRET_FIELD_NAMES, SECRET_FIELD_SUFFIXES, SECRET_KEY_ASSIGNMENT_NAMES, redact_contextual,
+};
+
 /// A credential shape worth stopping a commit for.
 struct SecretPattern {
     name: &'static str,
@@ -113,19 +119,43 @@ impl SecretPattern {
         content: &'a str,
         boundary: &'a dyn Fn(usize) -> bool,
     ) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
-        let pem = self.prefix == "-----BEGIN";
+        let pem_begin = self.prefix == "-----BEGIN";
+        let pem_end = self.prefix == "-----END";
+        let pem = pem_begin || pem_end;
+        let bytes = content.as_bytes();
+        let mut quote_pos = 0;
+        let mut quote_state: Option<u8> = None;
         let mut token_end = 0;
         let mut consumed = 0;
         content
             .match_indices(self.prefix)
             .filter_map(move |(start, _)| {
-                // A PEM header opens with its own dashes, which are the
+                // A PEM header or footer opens with its own dashes, which are the
                 // boundary; one glued to the word before it is still a header.
                 if start < consumed || !(pem || starts_a_token(content, start) || boundary(start)) {
                     return None;
                 }
-                let end = if pem {
-                    pem_private_header_end(content, start + self.prefix.len())?
+                let end = if pem_begin {
+                    let (header_end, header_label) =
+                        pem_private_header(content, start + self.prefix.len())?;
+                    quote_state = advance_quote_state(bytes, quote_pos, start, quote_state);
+                    quote_pos = start;
+                    let limit = match quote_state {
+                        Some(q) => {
+                            find_unescaped_quote(bytes, header_end, q).unwrap_or(content.len())
+                        }
+                        None => content.len(),
+                    };
+                    let end = first_pem_private_footer_end_matching(
+                        &content[..limit],
+                        header_end,
+                        header_label,
+                    )
+                    .unwrap_or(limit);
+                    quote_pos = end;
+                    end
+                } else if pem_end {
+                    pem_private_footer_end(content, start + self.prefix.len())?
                 } else {
                     // Reuse the token boundary when rejected prefixes occur in
                     // one long token, avoiding repeated scans of the same suffix.
@@ -178,14 +208,14 @@ fn is_key_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '=')
 }
 
-/// The end of a private-key PEM header whose `-----BEGIN` ends at `label_at`,
+/// The end and label of a private-key PEM header whose `-----BEGIN` ends at `label_at`,
 /// in RFC 7468's shape: one space, a label of printable ASCII other than `-`,
 /// then `-----`. The label must name a private key.
 ///
 /// Accepting any text up to the next `-----` let a header span other content.
 /// A redacted header keeps its `-----BEGIN`, so the redactor's own output then
 /// joined a later `… PRIVATE KEY-----` into a new match and was flagged again.
-fn pem_private_header_end(content: &str, label_at: usize) -> Option<usize> {
+fn pem_private_header(content: &str, label_at: usize) -> Option<(usize, &str)> {
     let label_start = label_at + content[label_at..].strip_prefix(' ').map(|_| 1)?;
     let label_len = content[label_start..]
         .find(|c: char| c == '-' || !(c == ' ' || c.is_ascii_graphic()))
@@ -193,37 +223,25 @@ fn pem_private_header_end(content: &str, label_at: usize) -> Option<usize> {
     let label = &content[label_start..label_start + label_len];
     let end = label_start + label_len;
     (content[end..].starts_with("-----") && label.to_ascii_lowercase().contains("private key"))
-        .then_some(end + 5)
+        .then_some((end + 5, label))
 }
 
-/// The end of a private-key PEM footer whose `-----END` ends at `label_at`,
-/// mirroring [`pem_private_header_end`] in RFC 7468's shape.
+/// The end and label of a private-key PEM footer whose `-----END` ends at `label_at`,
+/// mirroring [`pem_private_header`] in RFC 7468's shape.
+fn pem_private_footer(content: &str, label_at: usize) -> Option<(usize, &str)> {
+    let label_start = label_at + content[label_at..].strip_prefix(' ').map(|_| 1)?;
+    let label_len = content[label_start..]
+        .find(|c: char| c == '-' || !(c == ' ' || c.is_ascii_graphic()))
+        .unwrap_or(content.len() - label_start);
+    let label = &content[label_start..label_start + label_len];
+    let end = label_start + label_len;
+    (content[end..].starts_with("-----") && label.to_ascii_lowercase().contains("private key"))
+        .then_some((end + 5, label))
+}
+
+/// The end offset of a private-key PEM footer whose `-----END` ends at `label_at`.
 fn pem_private_footer_end(content: &str, label_at: usize) -> Option<usize> {
-    let label_start = label_at + content[label_at..].strip_prefix(' ').map(|_| 1)?;
-    let label_len = content[label_start..]
-        .find(|c: char| c == '-' || !(c == ' ' || c.is_ascii_graphic()))
-        .unwrap_or(content.len() - label_start);
-    let label = &content[label_start..label_start + label_len];
-    let end = label_start + label_len;
-    (content[end..].starts_with("-----") && label.to_ascii_lowercase().contains("private key"))
-        .then_some(end + 5)
-}
-
-/// The end offset of the last private-key PEM header on `line`, if any.
-fn last_pem_private_header_end(line: &str) -> Option<usize> {
-    let prefix = "-----BEGIN";
-    let mut consumed = 0;
-    let mut last = None;
-    for (start, _) in line.match_indices(prefix) {
-        if start < consumed {
-            continue;
-        }
-        if let Some(end) = pem_private_header_end(line, start + prefix.len()) {
-            consumed = end;
-            last = Some(end);
-        }
-    }
-    last
+    pem_private_footer(content, label_at).map(|(end, _)| end)
 }
 
 /// The end offset of the first private-key PEM footer on `line` at or after `from`.
@@ -238,12 +256,164 @@ fn first_pem_private_footer_end(line: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// Whether `line` opens a private-key PEM block that is not closed on the same line.
-fn opens_unclosed_pem_block(line: &str) -> bool {
-    match last_pem_private_header_end(line) {
-        Some(header_end) => first_pem_private_footer_end(line, header_end).is_none(),
-        None => false,
+/// The end offset of the first private-key PEM footer on `line` at or after `from`,
+/// preferring a footer whose label matches `header_label` (case-insensitively) and
+/// falling back to the first private-key footer if none matches exactly.
+fn first_pem_private_footer_end_matching(
+    line: &str,
+    from: usize,
+    header_label: &str,
+) -> Option<usize> {
+    let prefix = "-----END";
+    let mut first_any = None;
+    for (rel, _) in line[from..].match_indices(prefix) {
+        let start = from + rel;
+        if let Some((end, label)) = pem_private_footer(line, start + prefix.len()) {
+            if label.eq_ignore_ascii_case(header_label) {
+                return Some(end);
+            }
+            first_any.get_or_insert(end);
+        }
     }
+    first_any
+}
+
+/// Advances enclosing quote state across `bytes[from..to]`, handling backslash
+/// escapes inside quotes and ignoring single-quote apostrophes inside English words.
+fn advance_quote_state(bytes: &[u8], from: usize, to: usize, mut quote: Option<u8>) -> Option<u8> {
+    let mut i = from;
+    while i < to {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'`' {
+                    quote = Some(b);
+                } else if b == b'\'' {
+                    let prev_alpha = i > 0 && bytes[i - 1].is_ascii_alphabetic();
+                    let next_alpha = i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic();
+                    if !(prev_alpha && next_alpha) {
+                        quote = Some(b);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    quote
+}
+
+/// Returns the byte offset of the first unescaped `quote` in `bytes[from..]`.
+fn find_unescaped_quote(bytes: &[u8], from: usize, quote: u8) -> Option<usize> {
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether `line` opens a private-key PEM block that is not closed on the same line
+/// (neither by a same-line footer nor by a closing quote of its enclosing string literal).
+fn opens_unclosed_pem_block(line: &str) -> bool {
+    let prefix = "-----BEGIN";
+    let bytes = line.as_bytes();
+    let mut quote_pos = 0;
+    let mut quote_state: Option<u8> = None;
+    let mut consumed = 0;
+    let mut opens = false;
+    for (start, _) in line.match_indices(prefix) {
+        if start < consumed {
+            continue;
+        }
+        let Some((header_end, header_label)) = pem_private_header(line, start + prefix.len())
+        else {
+            continue;
+        };
+        quote_state = advance_quote_state(bytes, quote_pos, start, quote_state);
+        let closing_quote = quote_state.and_then(|q| find_unescaped_quote(bytes, header_end, q));
+        let limit = closing_quote.unwrap_or(line.len());
+        if let Some(footer_end) =
+            first_pem_private_footer_end_matching(&line[..limit], header_end, header_label)
+        {
+            consumed = footer_end;
+            quote_pos = footer_end;
+            opens = false;
+        } else if let Some(close) = closing_quote {
+            consumed = close;
+            quote_pos = close;
+            opens = false;
+        } else {
+            return true;
+        }
+    }
+    opens
+}
+
+/// Matches a partially rewritten PEM private-key block on a single line:
+/// a redacted `-----BEGIN… (N chars)` prefix followed by a private-key footer
+/// within the same quoted literal (or unquoted line).
+fn pem_partial_block_spans(
+    line: &str,
+    _boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
+    let prefix = "-----BEGIN";
+    if !line.contains("-----END") || !line.contains(prefix) {
+        return Vec::new();
+    }
+    let bytes = line.as_bytes();
+    let mut quote_pos = 0;
+    let mut quote_state: Option<u8> = None;
+    let mut consumed = 0;
+    let mut spans = Vec::new();
+    for (start, _) in line.match_indices(prefix) {
+        if start < consumed {
+            continue;
+        }
+        let after_prefix = &line[start + prefix.len()..];
+        let rest = if let Some(r) = after_prefix.strip_prefix("… (") {
+            r
+        } else if let Some(r) = after_prefix.strip_prefix("... (") {
+            r
+        } else {
+            continue;
+        };
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 || !rest[digits_len..].starts_with(" chars)") {
+            continue;
+        }
+        let marker_end =
+            start + prefix.len() + (after_prefix.len() - rest.len()) + digits_len + " chars)".len();
+        quote_state = advance_quote_state(bytes, quote_pos, start, quote_state);
+        quote_pos = start;
+        let limit = match quote_state {
+            Some(q) => find_unescaped_quote(bytes, marker_end, q).unwrap_or(line.len()),
+            None => line.len(),
+        };
+        if let Some(footer_end) = first_pem_private_footer_end(&line[..limit], marker_end) {
+            spans.push(start..footer_end);
+            consumed = footer_end;
+            quote_pos = footer_end;
+        } else if first_pem_private_footer_end(line, marker_end).is_none() {
+            break;
+        }
+    }
+    spans
 }
 
 /// Whether `line` starts with a unified diff marker (`+`, `-`, or space) before a PEM header.
@@ -975,6 +1145,12 @@ const SECRET_PATTERNS: &[SecretPattern] = &[
         min_len: 20,
         body: Body::Any,
     },
+    SecretPattern {
+        name: "private key block",
+        prefix: "-----END",
+        min_len: 18,
+        body: Body::Any,
+    },
 ];
 
 /// Whether every byte of `body` is in standard base64's alphabet, padding
@@ -1052,7 +1228,7 @@ fn slack_legacy_workspace_body(body: &str) -> bool {
 /// wolf gets waved through — so each requires the *literal* value and refuses
 /// a reference to one: an environment lookup, a template, a variable, a
 /// placeholder.
-type ContextSpanFn = fn(&str, &dyn Fn(usize) -> bool) -> Vec<std::ops::Range<usize>>;
+type ContextSpanFn = fn(&str, &dyn Fn(usize) -> bool, ScanOptions) -> Vec<std::ops::Range<usize>>;
 
 struct ContextPattern {
     name: &'static str,
@@ -1065,6 +1241,11 @@ struct ContextPattern {
 /// vendor even where it is also assigned to a credential-named key.
 const CONTEXT_PATTERNS: &[ContextPattern] = &[
     ContextPattern {
+        name: "private key block",
+        keep: "-----BEGIN".len(),
+        spans: pem_partial_block_spans,
+    },
+    ContextPattern {
         name: "json web token",
         keep: 3,
         spans: jwt_spans,
@@ -1073,6 +1254,16 @@ const CONTEXT_PATTERNS: &[ContextPattern] = &[
         name: "http authorization credential",
         keep: 0,
         spans: auth_scheme_spans,
+    },
+    ContextPattern {
+        name: "http cookie credential",
+        keep: 0,
+        spans: cookie_header_spans,
+    },
+    ContextPattern {
+        name: "http auth header",
+        keep: 0,
+        spans: auth_header_spans,
     },
     ContextPattern {
         name: "password in a url",
@@ -1639,8 +1830,9 @@ fn join_quoted_literals(line: &str) -> Option<Joined> {
 /// a span that crosses its pieces is mapped back onto the original.
 fn detections(
     line: &str,
+    options: ScanOptions,
 ) -> impl Iterator<Item = (&'static str, std::ops::Range<usize>, usize)> + '_ {
-    detections_at(line, &|_| false)
+    detections_at(line, &|_| false, options)
 }
 
 /// [`detections`] where `boundary(p)` also says that a token may start at byte
@@ -1648,13 +1840,14 @@ fn detections(
 fn detections_at<'a>(
     line: &'a str,
     boundary: &'a dyn Fn(usize) -> bool,
+    options: ScanOptions,
 ) -> impl Iterator<Item = (&'static str, std::ops::Range<usize>, usize)> + 'a {
     let prefixed = SECRET_PATTERNS.iter().flat_map(move |p| {
         p.spans(line, boundary)
             .map(move |s| (p.name, s, p.prefix.len()))
     });
     let contextual = CONTEXT_PATTERNS.iter().flat_map(move |p| {
-        (p.spans)(line, boundary)
+        (p.spans)(line, boundary, options)
             .into_iter()
             .map(move |s| (p.name, s, p.keep))
     });
@@ -1674,7 +1867,11 @@ const MAX_JWT_HEADER_LEN: usize = 4096;
 /// Each run of base64url characters, dots, and optional `=` padding is split
 /// on `.` once in linear time and scanned across adjacent 5-segment JWE and
 /// 3-segment JWT windows.
-fn jwt_spans(line: &str, boundary: &dyn Fn(usize) -> bool) -> Vec<std::ops::Range<usize>> {
+fn jwt_spans(
+    line: &str,
+    boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
     let in_run = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'=');
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
@@ -2020,13 +2217,25 @@ fn json_parse_number(bytes: &[u8], i: &mut usize) -> bool {
 
 /// An HTTP authorization credential: `Bearer <token>` or `Token <token>`
 /// whose token is a literal — long, with both a letter and a digit, so
-/// `Bearer ${TOKEN}` and prose do not match — or `Basic <base64>` whose value
-/// decodes to `user:password`.
-fn auth_scheme_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::ops::Range<usize>> {
+/// `Bearer ${TOKEN}` and prose do not match — `Negotiate <token>`,
+/// `Digest ...response="<hex>"`, `AWS4-HMAC-SHA256 ...`, or `Basic <base64>`
+/// whose value decodes to `user:password`.
+fn auth_scheme_spans(
+    line: &str,
+    _boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
     let lowered = line.to_ascii_lowercase();
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
-    for scheme in ["bearer", "token", "basic"] {
+    for scheme in [
+        "bearer",
+        "token",
+        "basic",
+        "negotiate",
+        "digest",
+        "aws4-hmac-sha256",
+    ] {
         for (at, word) in lowered.match_indices(scheme) {
             if !starts_a_token(line, at) {
                 continue;
@@ -2038,6 +2247,47 @@ fn auth_scheme_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::
             let mut start = after + 1;
             while matches!(bytes.get(start), Some(b' ' | b'\t')) {
                 start += 1;
+            }
+            if scheme == "digest" {
+                let end = line[start..]
+                    .find(['\r', '\n', '"', '\''])
+                    .map_or(line.len(), |n| start + n);
+                // Digest params often include quoted fields (`username="...", response="..."`),
+                // so scan to EOL/closing header quote if `response=` is present.
+                let line_end = line[start..]
+                    .find(['\r', '\n'])
+                    .map_or(line.len(), |n| start + n);
+                let rest = &lowered[start..line_end];
+                if let Some(resp_rel) = rest.find("response=") {
+                    let vstart = start + resp_rel + "response=".len();
+                    let quoted = bytes.get(vstart) == Some(&b'"');
+                    let val_from = if quoted { vstart + 1 } else { vstart };
+                    let vlen = line[val_from..line_end]
+                        .find(|c: char| !c.is_ascii_hexdigit())
+                        .unwrap_or(line_end - val_from);
+                    if vlen >= 16 {
+                        spans.push(val_from..val_from + vlen);
+                    }
+                } else {
+                    let _ = end;
+                }
+                continue;
+            }
+            if scheme == "aws4-hmac-sha256" {
+                let line_end = line[start..]
+                    .find(['\r', '\n'])
+                    .map_or(line.len(), |n| start + n);
+                let rest = &lowered[start..line_end];
+                if let Some(sig_rel) = rest.find("signature=") {
+                    let vstart = start + sig_rel + "signature=".len();
+                    let vlen = line[vstart..line_end]
+                        .find(|c: char| !c.is_ascii_hexdigit())
+                        .unwrap_or(line_end - vstart);
+                    if vlen >= 16 {
+                        spans.push(vstart..vstart + vlen);
+                    }
+                }
+                continue;
             }
             let len = line[start..]
                 .find(|c: char| !(c.is_ascii_alphanumeric() || "-._~+/=".contains(c)))
@@ -2051,6 +2301,186 @@ fn auth_scheme_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::
                     && token.bytes().any(|b| b.is_ascii_alphabetic())
             };
             if literal {
+                spans.push(start..start + len);
+            }
+        }
+    }
+    spans
+}
+
+/// An HTTP `Cookie:` or `Set-Cookie:` header carrying a literal credential
+/// value (e.g. `Cookie: session=a8f9c2e1b4d7093f` or `Set-Cookie: sid=...; HttpOnly`).
+///
+/// Requires a concrete non-placeholder value containing both a letter and a
+/// digit (or >= 16 chars of token characters) so type annotations, boolean
+/// flags, and example docs do not false-positive.
+fn cookie_header_spans(
+    line: &str,
+    _boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
+    let lowered = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = lowered[cursor..].find("cookie") {
+        let at = cursor + rel;
+        let name_start = if at >= 4 && &lowered.as_bytes()[at - 4..at] == b"set-" {
+            at - 4
+        } else {
+            at
+        };
+        if !starts_a_token(line, name_start) {
+            cursor = at + 6;
+            continue;
+        }
+        let after_name = at + 6;
+        // Skip optional closing quote around header name (`"Cookie": ...`).
+        let mut p = after_name;
+        if matches!(bytes.get(p), Some(b'"' | b'\'')) {
+            p += 1;
+        }
+        while matches!(bytes.get(p), Some(b' ' | b'\t')) {
+            p += 1;
+        }
+        if bytes.get(p) != Some(&b':') {
+            cursor = after_name;
+            continue;
+        }
+        p += 1;
+        while matches!(bytes.get(p), Some(b' ' | b'\t')) {
+            p += 1;
+        }
+        // Optional opening quote around header value.
+        let quote = bytes.get(p).copied().filter(|b| matches!(b, b'"' | b'\''));
+        let val_start = if quote.is_some() { p + 1 } else { p };
+        let val_end = match quote {
+            Some(q) => line[val_start..]
+                .find(|c: char| c as u8 == q || c == '\r' || c == '\n')
+                .map_or(line.len(), |n| val_start + n),
+            None => line[val_start..]
+                .find(['\r', '\n'])
+                .map_or(line.len(), |n| val_start + n),
+        };
+        let raw_val = line[val_start..val_end].trim_end();
+        if raw_val.is_empty() || raw_val == "<redacted>" || is_placeholder(raw_val) {
+            cursor = val_end;
+            continue;
+        }
+        // Inspect `;`-separated pairs; skip Set-Cookie metadata attributes.
+        let mut seg_offset = 0usize;
+        for part in raw_val.split(';') {
+            let trimmed = part.trim();
+            let lead_ws = part.len() - part.trim_start().len();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let k_low = k.trim().to_ascii_lowercase();
+                let is_attr = matches!(
+                    k_low.as_str(),
+                    "path" | "domain" | "expires" | "max-age" | "samesite" | "priority"
+                );
+                let v_trimmed = v.trim();
+                let (v, inner_offset) = if v_trimmed.len() >= 2
+                    && ((v_trimmed.starts_with('"') && v_trimmed.ends_with('"'))
+                        || (v_trimmed.starts_with('\'') && v_trimmed.ends_with('\'')))
+                {
+                    (&v_trimmed[1..v_trimmed.len() - 1], 1usize)
+                } else {
+                    (v_trimmed, 0usize)
+                };
+                if !is_attr
+                    && v.len() >= MIN_LITERAL_LEN
+                    && !is_placeholder(v)
+                    && v != "<redacted>"
+                    && !v.contains("${")
+                    && !v.contains("{{")
+                    && v.bytes().any(|b| b.is_ascii_digit())
+                    && v.bytes().any(|b| b.is_ascii_alphabetic())
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=%".contains(&b))
+                {
+                    let eq_pos = trimmed.find('=').unwrap_or(0);
+                    let after_eq = &trimmed[eq_pos + 1..];
+                    let v_ws = after_eq.len() - after_eq.trim_start().len();
+                    let span_start =
+                        val_start + seg_offset + lead_ws + eq_pos + 1 + v_ws + inner_offset;
+                    let span_end = span_start + v.len();
+                    if span_end <= line.len() {
+                        spans.push(span_start..span_end);
+                    }
+                }
+            }
+            seg_offset += part.len() + 1;
+        }
+        cursor = val_end;
+    }
+    spans
+}
+
+/// Explicit HTTP authentication headers whose value is a credential even when
+/// it carries no vendor prefix or `Bearer`/`Basic` scheme (e.g. GitLab's
+/// `PRIVATE-TOKEN: <token>`, `X-API-Key: <token>`, `X-Auth-Token: <token>`,
+/// `X-Access-Token: <token>`).
+fn auth_header_spans(
+    line: &str,
+    _boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
+    const HEADERS: &[&str] = &[
+        "private-token",
+        "x-api-key",
+        "x-auth-token",
+        "x-access-token",
+    ];
+    let lowered = line.to_ascii_lowercase();
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    for header in HEADERS {
+        let mut scanned_until = 0usize;
+        for (at, word) in lowered.match_indices(header) {
+            if at < scanned_until
+                || !starts_a_token(line, at)
+                || at.checked_sub(1).is_some_and(|prev| bytes[prev] == b'-')
+            {
+                continue;
+            }
+            let mut pos = at + word.len();
+            while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+                pos += 1;
+            }
+            if !matches!(bytes.get(pos), Some(b':' | b'=')) {
+                continue;
+            }
+            pos += 1;
+            while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+                pos += 1;
+            }
+            let quote = matches!(bytes.get(pos), Some(b'"' | b'\'')).then(|| {
+                let q = bytes[pos];
+                pos += 1;
+                q
+            });
+            let start = pos;
+            let len = if let Some(q) = quote {
+                let mut end = start;
+                while end < bytes.len() {
+                    if bytes[end] == b'\\' && end + 1 < bytes.len() {
+                        end += 2;
+                        continue;
+                    }
+                    if bytes[end] == q {
+                        break;
+                    }
+                    end += 1;
+                }
+                end - start
+            } else {
+                line[start..]
+                    .find(|c: char| c.is_whitespace() || ",;\"'`)]\\".contains(c))
+                    .unwrap_or(line.len() - start)
+            };
+            scanned_until = start + len;
+            let value = &line[start..start + len];
+            if value.len() >= 4 && !is_placeholder(value) {
                 spans.push(start..start + len);
             }
         }
@@ -2122,11 +2552,14 @@ fn decode_base64url(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `scheme://user:password@host`: the password, when it is a literal.
+/// `scheme://user:password@host` or single-token `scheme://<token>@host`:
+/// the credential in URL userinfo, when it is a literal.
 fn url_password_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
+    const GENERIC: &[&str] = &["pass", "password", "passwd", "pwd", "secret", "test"];
     line.match_indices("://")
         .filter_map(|(at, sep)| {
             let authority_start = at + sep.len();
@@ -2135,17 +2568,28 @@ fn url_password_spans(
                 .find(|c: char| c.is_whitespace() || "/?#\"'`".contains(c))
                 .unwrap_or(rest.len())];
             let userinfo = &authority[..authority.rfind('@')?];
-            let colon = userinfo.find(':')?;
-            let (user, password) = (&userinfo[..colon], &userinfo[colon + 1..]);
-            let start = authority_start + colon + 1;
-            // No length floor: in a URL's userinfo the context says what the
-            // value is, and a short password on a real host is still one. What
-            // is excused is a generic word and a password that repeats the
-            // user name — a documented default like RabbitMQ's `guest:guest`.
-            const GENERIC: &[&str] = &["pass", "password", "passwd", "pwd", "secret", "test"];
-            let generic = GENERIC.contains(&password.to_ascii_lowercase().as_str());
-            (!password.is_empty() && !generic && password != user && !is_placeholder(password))
-                .then(|| start..start + password.len())
+            if let Some(colon) = userinfo.find(':') {
+                let (user, password) = (&userinfo[..colon], &userinfo[colon + 1..]);
+                let start = authority_start + colon + 1;
+                // No length floor: in a URL's userinfo the context says what the
+                // value is, and a short password on a real host is still one. What
+                // is excused is a generic word and a password that repeats the
+                // user name — a documented default like RabbitMQ's `guest:guest`.
+                let generic = GENERIC.contains(&password.to_ascii_lowercase().as_str());
+                (!password.is_empty() && !generic && password != user && !is_placeholder(password))
+                    .then(|| start..start + password.len())
+            } else {
+                // Single-token URL userinfo (`https://<token>@host/repo.git`):
+                // require token-like shape (length + mixed letter/digit) so plain
+                // usernames like `ssh://git@github.com` or `https://alice@host`
+                // are never false positives.
+                let generic = GENERIC.contains(&userinfo.to_ascii_lowercase().as_str());
+                let token_shaped = userinfo.len() >= 12
+                    && userinfo.bytes().any(|b| b.is_ascii_digit())
+                    && userinfo.bytes().any(|b| b.is_ascii_alphabetic());
+                (token_shaped && !generic && !is_placeholder(userinfo))
+                    .then(|| authority_start..authority_start + userinfo.len())
+            }
         })
         .collect()
 }
@@ -2163,6 +2607,7 @@ fn url_password_spans(
 fn gitlab_incoming_email_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     /// Longest local part read. RFC 5321 allows 64 octets; a long project
     /// path can pass that, and the bound keeps a line of `incoming+` from
@@ -2232,56 +2677,199 @@ fn gitlab_incoming_email_spans(
 /// a credential — `token_ttl`, `secret_name`, `PASSWORD_MIN_LENGTH`. The value
 /// must then be a literal: no template, environment lookup, call, member
 /// access or variable name.
-fn assignment_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::ops::Range<usize>> {
-    #[derive(Clone, Copy)]
+/// Finds sorted, non-overlapping byte ranges `(start, end)` of balanced,
+/// closed template expressions on `line` whose interior `=` and `:` separators
+/// are template syntax rather than credential assignments.
+///
+/// Tracks inline block comments (`/* ... */`), line comments (`//`, excluding
+/// `://` and `///` URL sequences), quotes (`"`, `'`, `` ` ``) with backslash
+/// escapes, and balanced brace depth in a single `O(n)` pass. Template frames
+/// are scoped to the lexical context in which they opened so openers inside
+/// comments or quotes can never leak into surrounding code, and unclosed
+/// templates are discarded fail-closed.
+fn template_suppressed_ranges(line: &str, allow_double_brace: bool) -> Vec<(usize, usize)> {
+    if !line.contains("${") && !(allow_double_brace && line.contains("{{")) {
+        return Vec::new();
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
     enum TemplateKind {
         DollarBrace,
         DoubleBrace,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Scope {
+        Code,
+        Quote(u8),
+        BlockComment,
+        LineComment,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Frame {
+        kind: TemplateKind,
+        start: usize,
+        depth: usize,
+        scope: Scope,
+    }
+
+    fn push_suppressed(ranges: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+        while ranges.last().is_some_and(|&(s, _)| s >= start) {
+            ranges.pop();
+        }
+        ranges.push((start, end));
+    }
+
+    let bytes = line.as_bytes();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut scope = Scope::Code;
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        let prev = i.checked_sub(1).map(|j| bytes[j]);
+        let next = bytes.get(i + 1).copied();
+
+        match scope {
+            Scope::BlockComment => {
+                if b == b'*' && next == Some(b'/') {
+                    scope = Scope::Code;
+                    while stack
+                        .last()
+                        .is_some_and(|frame| frame.scope == Scope::BlockComment)
+                    {
+                        stack.pop();
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            Scope::LineComment => {}
+            Scope::Quote(q) => {
+                if escaped {
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                    i += 1;
+                    continue;
+                }
+                if b == q {
+                    scope = Scope::Code;
+                    while stack
+                        .last()
+                        .is_some_and(|frame| frame.scope == Scope::Quote(q))
+                    {
+                        stack.pop();
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            Scope::Code => {
+                if b == b'/' && next == Some(b'*') {
+                    scope = Scope::BlockComment;
+                    i += 2;
+                    continue;
+                }
+                if b == b'/' && next == Some(b'/') && prev != Some(b':') && prev != Some(b'/') {
+                    scope = Scope::LineComment;
+                    i += 2;
+                    continue;
+                }
+                let opens_quote = matches!(b, b'"' | b'`')
+                    || (b == b'\''
+                        && !(prev.is_some_and(|p| p.is_ascii_alphanumeric())
+                            && next.is_some_and(|n| n.is_ascii_alphanumeric())));
+                if opens_quote {
+                    scope = Scope::Quote(b);
+                    escaped = false;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        let in_comment = matches!(scope, Scope::BlockComment | Scope::LineComment);
+
+        if b == b'$' && next == Some(b'{') {
+            stack.push(Frame {
+                kind: TemplateKind::DollarBrace,
+                start: i,
+                depth: 1,
+                scope,
+            });
+            i += 2;
+            continue;
+        }
+        if allow_double_brace && !in_comment && b == b'{' && next == Some(b'{') {
+            stack.push(Frame {
+                kind: TemplateKind::DoubleBrace,
+                start: i,
+                depth: 1,
+                scope,
+            });
+            i += 2;
+            continue;
+        }
+        if b == b'{' {
+            if let Some(top) = stack.last_mut()
+                && top.scope == scope
+                && top.kind == TemplateKind::DollarBrace
+            {
+                top.depth += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'}'
+            && let Some(top) = stack.last_mut()
+            && top.scope == scope
+        {
+            match top.kind {
+                TemplateKind::DollarBrace => {
+                    top.depth -= 1;
+                    if top.depth == 0 {
+                        let frame = stack.pop().unwrap();
+                        push_suppressed(&mut ranges, frame.start, i);
+                    }
+                    i += 1;
+                    continue;
+                }
+                TemplateKind::DoubleBrace if next == Some(b'}') => {
+                    let frame = stack.pop().unwrap();
+                    push_suppressed(&mut ranges, frame.start, i);
+                    i += 2;
+                    continue;
+                }
+                TemplateKind::DoubleBrace => {}
+            }
+        }
+        i += 1;
+    }
+
+    ranges
+}
+
+fn assignment_spans(
+    line: &str,
+    _boundary: &dyn Fn(usize) -> bool,
+    options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
-    // Track quote state and open template markers (`${` vs `{{`) forward in
-    // one pass so minified lines stay linear. An opener inside a quoted string
-    // cannot extend past that string's matching unescaped closing quote, and
-    // `{{` closes only on `}}`.
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    let mut open_tpl: Option<(TemplateKind, bool)> = None;
-    let final_single_close = line.rfind('}');
-    let final_double_close = line.rfind("}}");
+    let suppressed =
+        template_suppressed_ranges(line, options.templates == TemplatePolicy::AllowDoubleBrace);
+    let mut sup_idx = 0;
     let mut ends = ValueEnds::default();
     for (i, &b) in bytes.iter().enumerate() {
         let prev = i.checked_sub(1).map(|j| bytes[j]);
         let next = bytes.get(i + 1).copied();
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == q {
-                quote = None;
-                if open_tpl.is_some_and(|(_, in_quote)| in_quote) {
-                    open_tpl = None;
-                }
-            }
-        } else if matches!(b, b'"' | b'\'' | b'`') {
-            quote = Some(b);
-            escaped = false;
-        }
-        if !escaped {
-            if b == b'{' && prev == Some(b'$') {
-                open_tpl = Some((TemplateKind::DollarBrace, quote.is_some()));
-            } else if b == b'{' && prev == Some(b'{') {
-                open_tpl = Some((TemplateKind::DoubleBrace, quote.is_some()));
-            } else if b == b'}' {
-                match open_tpl {
-                    Some((TemplateKind::DollarBrace, _)) => open_tpl = None,
-                    Some((TemplateKind::DoubleBrace, _)) if prev == Some(b'}') => open_tpl = None,
-                    _ => {}
-                }
-            }
-        }
         let value_from = match b {
             b'=' if matches!(next, Some(b'=' | b'>'))
                 || matches!(prev, Some(b'=' | b'!' | b'<' | b'>' | b':')) =>
@@ -2294,18 +2882,13 @@ fn assignment_spans(line: &str, _boundary: &dyn Fn(usize) -> bool) -> Vec<std::o
             b':' => i + 1,
             _ => continue,
         };
-        // Inside an unclosed `${…}` or `{{…}}` a separator is template
-        // syntax (`${API_KEY:?missing}`), not an assignment.
-        let in_template = match open_tpl {
-            Some((TemplateKind::DollarBrace, _)) => {
-                final_single_close.is_some_and(|close| close > i)
-            }
-            Some((TemplateKind::DoubleBrace, _)) => {
-                final_double_close.is_some_and(|close| close > i)
-            }
-            None => false,
-        };
-        if in_template {
+        // Inside a balanced, closed `${…}` (or `{{…}}` when enabled by policy)
+        // outside comments, a separator is template syntax (`${API_KEY:?missing}`),
+        // not an assignment.
+        while sup_idx < suppressed.len() && suppressed[sup_idx].1 <= i {
+            sup_idx += 1;
+        }
+        if sup_idx < suppressed.len() && suppressed[sup_idx].0 <= i {
             continue;
         }
         let Some(key) = declared_name(line, i) else {
@@ -2411,6 +2994,9 @@ fn names_a_credential(key: &str) -> bool {
         ("account", "key"),
         ("signing", "key"),
         ("encryption", "key"),
+        ("master", "key"),
+        ("jwt", "key"),
+        ("secret", "key"),
     ];
     // A last word that makes the key a fact *about* a credential.
     const ABOUT: &[&str] = &[
@@ -2729,6 +3315,7 @@ fn reads_as_words(text: &str, min: usize) -> bool {
 fn cli_password_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     const ATTACHED: &[&str] = &[
         "mysql",
@@ -2954,6 +3541,81 @@ fn annotates_a_type(line: &str, colon: usize) -> bool {
     assigned || named_type
 }
 
+/// Policy for suppressing assignment separators (`=`, `:`) inside template
+/// delimiters on a line.
+///
+/// Balanced, closed `${...}` parameter expansions outside comments are always
+/// suppressed. Unquoted `{{...}}` collides with Go composite literals
+/// (`[]Cred{{Password: "..."}}`) and JSX object props (`config={{ apiKey: "..." }}`),
+/// so `{{...}}` suppression is opt-in for dedicated template files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TemplatePolicy {
+    /// Suppress only balanced `${...}` expansions (default for raw text and
+    /// programming-language source files).
+    #[default]
+    DollarBraceOnly,
+    /// Suppress balanced `${...}` expansions and closed `{{...}}` blocks (for
+    /// dedicated template files such as `.tmpl`, `.gotmpl`, `.j2`, `.hbs`).
+    AllowDoubleBrace,
+}
+
+/// Configuration for secret scanning and redaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct ScanOptions {
+    /// Whether closed `{{...}}` blocks suppress interior `=` and `:` separators.
+    pub templates: TemplatePolicy,
+}
+
+impl ScanOptions {
+    /// Default fail-closed scan options for raw text and source files.
+    pub const fn new() -> Self {
+        Self {
+            templates: TemplatePolicy::DollarBraceOnly,
+        }
+    }
+
+    /// Returns a copy of these options with the given [`TemplatePolicy`].
+    pub const fn with_templates(mut self, templates: TemplatePolicy) -> Self {
+        self.templates = templates;
+        self
+    }
+}
+
+/// Controls how aggressively secrets are detected and redacted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RedactionMode {
+    /// High-confidence vendor and contextual detection (low false-positive
+    /// rate; safe for source-code secret gates like `dc-verify` and
+    /// `leak_scan`).
+    #[default]
+    HighConfidence,
+    /// Full contextual redaction for logs, command lines, headers, and ledger
+    /// records: strips PEM private key bodies, `Authorization` and
+    /// `Cookie`/`Set-Cookie` headers, URL passwords/userinfo tokens, named
+    /// credential assignments, and shell secret flags in addition to vendor
+    /// tokens.
+    Full,
+}
+
+/// Redacts credentials in `text` according to `mode`.
+pub fn redact_secrets_with_mode(text: &str, mode: RedactionMode) -> String {
+    match mode {
+        RedactionMode::HighConfidence => redact_secrets(text),
+        RedactionMode::Full => redact_contextual(text),
+    }
+}
+
+/// Searches `line` for a credential according to `mode`.
+pub fn find_secret_with_mode(line: &str, mode: RedactionMode) -> Option<SecretMatch> {
+    match mode {
+        RedactionMode::HighConfidence => find_secret(line),
+        RedactionMode::Full => {
+            find_secret(line).or_else(|| contextual::find_contextual_secret(line))
+        }
+    }
+}
+
 /// A credential found on a line: which shape it has, and the token rendered
 /// the way every report shows it — the identifying prefix, then its length.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2973,7 +3635,13 @@ pub struct SecretMatch {
 /// of another's evidence field. Table order is what makes the most specific
 /// vendor win when one prefix starts another.
 pub fn find_secret(line: &str) -> Option<SecretMatch> {
-    if let Some((name, span, keep)) = detections(line).next() {
+    find_secret_with_options(line, ScanOptions::default())
+}
+
+/// [`find_secret`] with explicit [`ScanOptions`] (such as enabling `{{...}}`
+/// template suppression for dedicated template files).
+pub fn find_secret_with_options(line: &str, options: ScanOptions) -> Option<SecretMatch> {
+    if let Some((name, span, keep)) = detections(line, options).next() {
         return Some(SecretMatch {
             name,
             redacted: redact(&line[span], keep),
@@ -2983,7 +3651,7 @@ pub fn find_secret(line: &str) -> Option<SecretMatch> {
     // only in the joined copy, and only when the match itself crosses.
     let joined = join_quoted_literals(line)?;
     let boundary = |p: usize| joined.is_piece_start(p);
-    detections_at(&joined.shadow, &boundary)
+    detections_at(&joined.shadow, &boundary, options)
         .find(|(_, span, _)| joined.crosses(span))
         .map(|(name, span, keep)| SecretMatch {
             name,
@@ -3001,7 +3669,12 @@ pub fn find_secret(line: &str) -> Option<SecretMatch> {
 /// gate reports. A token is replaced wherever it appears, not only at its
 /// first occurrence.
 pub fn redact_secrets(text: &str) -> String {
-    redact_text(text, None)
+    redact_secrets_with_options(text, ScanOptions::default())
+}
+
+/// [`redact_secrets`] with explicit [`ScanOptions`].
+pub fn redact_secrets_with_options(text: &str, options: ScanOptions) -> String {
+    redact_text(text, options, None)
 }
 
 /// What [`redact_secrets_report`] answers: the redacted text and an exact
@@ -3027,8 +3700,13 @@ pub struct RedactionReport {
 /// shapes it matched, where [`find_secret`] names only the first shape on a
 /// line. Additive: the output text is identical to `redact_secrets`.
 pub fn redact_secrets_report(text: &str) -> RedactionReport {
+    redact_secrets_report_with_options(text, ScanOptions::default())
+}
+
+/// [`redact_secrets_report`] with explicit [`ScanOptions`].
+pub fn redact_secrets_report_with_options(text: &str, options: ScanOptions) -> RedactionReport {
     let mut tally = Tally::default();
-    let text = redact_text(text, Some(&mut tally));
+    let text = redact_text(text, options, Some(&mut tally));
     RedactionReport {
         text,
         spans: tally.spans,
@@ -3043,7 +3721,7 @@ struct Tally {
     kinds: std::collections::BTreeSet<&'static str>,
 }
 
-fn redact_text(text: &str, mut tally: Option<&mut Tally>) -> String {
+fn redact_text(text: &str, options: ScanOptions, mut tally: Option<&mut Tally>) -> String {
     // One line at a time, as `contains_secret` reads, plus cross-line state for
     // PEM private-key blocks so base64 body lines between a private-key header
     // and its matching footer (or EOF, failing closed) are redacted without
@@ -3059,7 +3737,7 @@ fn redact_text(text: &str, mut tally: Option<&mut Tally>) -> String {
                 out.push_str(&redact_pem_segment(&line[..footer_end], pem_diff_mode));
                 let tail = &line[footer_end..];
                 if !tail.is_empty() {
-                    out.push_str(&redact_line(tail, tally.as_deref_mut()));
+                    out.push_str(&redact_line(tail, options, tally.as_deref_mut()));
                 }
                 in_pem_block = opens_unclosed_pem_block(tail);
                 pem_diff_mode = in_pem_block && is_diff_prefixed_pem_header(tail);
@@ -3067,7 +3745,7 @@ fn redact_text(text: &str, mut tally: Option<&mut Tally>) -> String {
                 out.push_str(&redact_pem_segment(line, pem_diff_mode));
             }
         } else {
-            out.push_str(&redact_line(line, tally.as_deref_mut()));
+            out.push_str(&redact_line(line, options, tally.as_deref_mut()));
             if opens_unclosed_pem_block(line) {
                 in_pem_block = true;
                 pem_diff_mode = is_diff_prefixed_pem_header(line);
@@ -3092,13 +3770,13 @@ const MAX_REDACTION_PASSES: usize = 16;
 /// a single pass. Redaction must leave nothing a scan would still stop, so it
 /// runs until a scan stops nothing. A line that has not converged at the cap
 /// is redacted whole: fail closed, never return a line still carrying one.
-fn redact_line(line: &str, mut tally: Option<&mut Tally>) -> String {
-    let mut text = redact_pass(line, tally.as_deref_mut());
+fn redact_line(line: &str, options: ScanOptions, mut tally: Option<&mut Tally>) -> String {
+    let mut text = redact_pass(line, options, tally.as_deref_mut());
     if text == line {
         return text;
     }
     for _ in 1..MAX_REDACTION_PASSES {
-        let next = redact_pass(&text, tally.as_deref_mut());
+        let next = redact_pass(&text, options, tally.as_deref_mut());
         if next == text {
             return text;
         }
@@ -3117,10 +3795,10 @@ fn redact_line(line: &str, mut tally: Option<&mut Tally>) -> String {
 /// are merged in line coordinates exactly as a line with no join is, and a
 /// merged span's marker is rendered from the whole merged text, so a line
 /// with no join comes out byte for byte as it always did.
-fn redact_pass(text: &str, mut tally: Option<&mut Tally>) -> String {
+fn redact_pass(text: &str, options: ScanOptions, mut tally: Option<&mut Tally>) -> String {
     // (span in `text`, bytes kept, found on the joined copy)
     let mut hits: Vec<(std::ops::Range<usize>, usize, bool)> = Vec::new();
-    for (name, span, keep) in detections(text) {
+    for (name, span, keep) in detections(text, options) {
         if let Some(tally) = tally.as_deref_mut() {
             tally.kinds.insert(name);
         }
@@ -3129,7 +3807,7 @@ fn redact_pass(text: &str, mut tally: Option<&mut Tally>) -> String {
     let joined = join_quoted_literals(text);
     if let Some(joined) = &joined {
         let boundary = |p: usize| joined.is_piece_start(p);
-        for (name, span, keep) in detections_at(&joined.shadow, &boundary) {
+        for (name, span, keep) in detections_at(&joined.shadow, &boundary, options) {
             if !joined.crosses(&span) {
                 continue;
             }
@@ -3206,11 +3884,17 @@ fn redact_pass(text: &str, mut tally: Option<&mut Tally>) -> String {
 /// Callers that must *refuse* rather than redact use this: a value that cannot
 /// be safely stored is not the same as one that was stored redacted.
 pub fn contains_secret(text: &str) -> bool {
+    contains_secret_with_options(text, ScanOptions::default())
+}
+
+/// [`contains_secret`] with explicit [`ScanOptions`].
+pub fn contains_secret_with_options(text: &str, options: ScanOptions) -> bool {
     text.lines().any(|line| {
-        detections(line).next().is_some()
+        detections(line, options).next().is_some()
             || join_quoted_literals(line).is_some_and(|joined| {
                 let boundary = |p: usize| joined.is_piece_start(p);
-                detections_at(&joined.shadow, &boundary).any(|(_, span, _)| joined.crosses(&span))
+                detections_at(&joined.shadow, &boundary, options)
+                    .any(|(_, span, _)| joined.crosses(&span))
             })
     })
 }
@@ -4005,6 +4689,122 @@ mod redaction_tests {
         );
     }
 
+    #[test]
+    fn single_line_json_escaped_truncated_and_inline_pem_keys_redact_without_leaks() {
+        let ec_head = concat!("-----BEGIN EC PRIVATE", " KEY-----");
+        let ec_end = concat!("-----END EC PRIVATE", " KEY-----");
+        let rsa_head = concat!("-----BEGIN RSA PRIVATE", " KEY-----");
+        let rsa_end = concat!("-----END RSA PRIVATE", " KEY-----");
+        let pkcs8_head = concat!("-----BEGIN PRIVATE", " KEY-----");
+        let pkcs8_end = concat!("-----END PRIVATE", " KEY-----");
+        let body = "MHcCAQEEIExampleSecretKeyMaterial0123456789abcdef+/==";
+
+        // 1. JSON-escaped EC private key preserves valid JSON and adjacent fields.
+        let json_escaped = format!(
+            r#"{{"type":"service_account","private_key":"{ec_head}\n{body}\n{ec_end}\n","client_email":"sa@example.iam.gserviceaccount.com"}}"#
+        );
+        assert!(contains_secret(&json_escaped));
+        let json_out = redact_secrets(&json_escaped);
+        assert!(!json_out.contains(body), "leaked body: {json_out}");
+        assert!(!json_out.contains(ec_end), "leaked footer: {json_out}");
+        assert!(
+            json_out.contains(r#""client_email":"sa@example.iam.gserviceaccount.com""#),
+            "adjacent JSON field damaged: {json_out}"
+        );
+        assert!(!contains_secret(&json_out), "still flagged: {json_out}");
+        assert_eq!(redact_secrets(&json_out), json_out, "not idempotent");
+
+        // 2. Single-line inline PEM key preserves surrounding text.
+        let inline = format!("prefix {rsa_head} {body} {rsa_end} suffix");
+        let inline_report = redact_secrets_report(&inline);
+        assert_eq!(inline_report.spans, 1, "{}", inline_report.text);
+        assert_eq!(inline_report.kinds, vec!["private key block"]);
+        assert!(!inline_report.text.contains(body), "{}", inline_report.text);
+        assert!(
+            !inline_report.text.contains(rsa_end),
+            "{}",
+            inline_report.text
+        );
+        assert!(
+            inline_report.text.starts_with("prefix ") && inline_report.text.ends_with(" suffix"),
+            "surrounding text damaged: {}",
+            inline_report.text
+        );
+        assert!(!contains_secret(&inline_report.text));
+        assert_eq!(redact_secrets(&inline_report.text), inline_report.text);
+
+        // 3. Truncated quoted PEM inside single-line and pretty-printed JSON stops at closing quote.
+        let truncated_single =
+            format!(r#"{{"private_key":"{pkcs8_head}\n{body}","client_email":"a@b.com"}}"#);
+        let trunc_single_out = redact_secrets(&truncated_single);
+        assert!(!trunc_single_out.contains(body), "{trunc_single_out}");
+        assert!(
+            trunc_single_out.ends_with(r#"","client_email":"a@b.com"}"#)
+                || trunc_single_out.contains(r#""client_email":"a@b.com""#),
+            "adjacent JSON field damaged: {trunc_single_out}"
+        );
+        assert!(!contains_secret(&trunc_single_out));
+        assert_eq!(redact_secrets(&trunc_single_out), trunc_single_out);
+
+        let truncated_pretty = format!(
+            "{{\n  \"private_key\": \"{pkcs8_head}\\n{body}\",\n  \"client_email\": \"a@b.com\"\n}}\n"
+        );
+        let trunc_pretty_out = redact_secrets(&truncated_pretty);
+        assert!(!trunc_pretty_out.contains(body), "{trunc_pretty_out}");
+        assert!(
+            trunc_pretty_out.contains("  \"client_email\": \"a@b.com\"\n}\n"),
+            "subsequent JSON lines corrupted: {trunc_pretty_out}"
+        );
+        assert!(!contains_secret(&trunc_pretty_out));
+        assert_eq!(redact_secrets(&trunc_pretty_out), trunc_pretty_out);
+
+        // 4. Unquoted truncated PEM redacts through end of line.
+        let truncated_unquoted = format!("key={rsa_head} {body}");
+        let trunc_unquoted_out = redact_secrets(&truncated_unquoted);
+        assert!(!trunc_unquoted_out.contains(body), "{trunc_unquoted_out}");
+        assert!(trunc_unquoted_out.starts_with("key=-----BEGIN"));
+        assert!(!contains_secret(&trunc_unquoted_out));
+        assert_eq!(redact_secrets(&trunc_unquoted_out), trunc_unquoted_out);
+
+        // 5. Multiline PEM with inline body bytes on line 1 redacts line 1 and subsequent lines.
+        let body2 = "SECONDLINEBASE64KEYMATERIAL9876543210==";
+        let multiline_inline = format!("before\n{rsa_head} {body}\n{body2}\n{rsa_end}\nafter\n");
+        let ml_report = redact_secrets_report(&multiline_inline);
+        assert_eq!(ml_report.spans, 1, "{}", ml_report.text);
+        assert!(!ml_report.text.contains(body), "{}", ml_report.text);
+        assert!(!ml_report.text.contains(body2), "{}", ml_report.text);
+        assert!(!ml_report.text.contains(rsa_end), "{}", ml_report.text);
+        assert!(ml_report.text.starts_with("before\n"));
+        assert!(ml_report.text.ends_with("\nafter\n"));
+        assert!(!contains_secret(&ml_report.text));
+        assert_eq!(redact_secrets(&ml_report.text), ml_report.text);
+
+        // 6. Orphaned private-key footer and partially rewritten PEM block are detected & redacted.
+        assert!(contains_secret(pkcs8_end));
+        let orphan_out = redact_secrets(pkcs8_end);
+        assert!(!orphan_out.contains(pkcs8_end), "{orphan_out}");
+        assert!(!contains_secret(&orphan_out));
+        assert_eq!(redact_secrets(&orphan_out), orphan_out);
+
+        let partial = format!(r#"{{"k":"-----BEGIN… (27 chars)\n{body}\n{pkcs8_end}","ok":true}}"#);
+        assert!(contains_secret(&partial));
+        let partial_out = redact_secrets(&partial);
+        assert!(!partial_out.contains(body), "{partial_out}");
+        assert!(!partial_out.contains(pkcs8_end), "{partial_out}");
+        assert!(partial_out.contains(r#""ok":true"#), "{partial_out}");
+        assert!(!contains_secret(&partial_out));
+        assert_eq!(redact_secrets(&partial_out), partial_out);
+
+        // 7. Non-private PEM footers remain untouched.
+        for benign in [
+            concat!("-----END ", "CERTIFICATE-----"),
+            concat!("-----END ", "PUBLIC KEY-----"),
+        ] {
+            assert!(!contains_secret(benign), "flagged benign: {benign}");
+            assert_eq!(redact_secrets(benign), benign);
+        }
+    }
+
     /// Every detector's worst line, at 400 KB, in linear time. The JWT
     /// detector rescanned to the end of a dotted run from every `eyJ` in it,
     /// so a line of `eyJ.` took seconds per hundred kilobytes and grew with
@@ -4220,7 +5020,7 @@ mod redaction_tests {
                 state ^= state << 17;
                 line.push_str(pieces[(state >> 32) as usize % pieces.len()]);
             }
-            let mut got = jwt_spans(&line, &|_| false);
+            let mut got = jwt_spans(&line, &|_| false, ScanOptions::default());
             got.sort_by_key(|r| r.start);
             assert_eq!(got, reference(&line), "{line:?}");
             hits += usize::from(!got.is_empty());
@@ -5068,6 +5868,340 @@ mod redaction_tests {
             fixture("Authorization: Bear¦erAb12Cd34Ef56Gh78Ij90"),
             fixture("Authorization: Bear¦er\tshort1"),
             fixture("Authorization: Bas¦ic\tnot_base64"),
+        ] {
+            assert!(!contains_secret(line), "flagged: {line}");
+        }
+    }
+
+    /// Unquoted `{{...}}` in Go composite literals and JSX object props, as
+    /// well as `${` inside inline comments or unclosed `${` before an object
+    /// literal, must be caught by default fail-closed scanning.
+    #[test]
+    fn double_brace_code_and_comment_openers_do_not_bypass_redaction() {
+        for (line, secret) in [
+            (
+                fixture(r#"[]Cred{{Password¦: "SuperSecretPassword123!"}}"#),
+                "SuperSecretPassword123!",
+            ),
+            (
+                fixture(r#"<Client config={{ apiKey¦: "SuperSecretKey12345!" }} />"#),
+                "SuperSecretKey12345!",
+            ),
+            (
+                fixture(r#"/* ${env */ const cfg = { password¦: "SuperSecretPassword123!" };"#),
+                "SuperSecretPassword123!",
+            ),
+            (
+                fixture(
+                    r#"/*/*/ /* ${env */ const cfg = { password¦: "SuperSecretPassword123!" };"#,
+                ),
+                "SuperSecretPassword123!",
+            ),
+            (
+                fixture(r#"// ${env} password¦ = "SuperSecretPassword123!""#),
+                "SuperSecretPassword123!",
+            ),
+            (
+                fixture(r#"// password¦ = "SuperSecretPassword123!""#),
+                "SuperSecretPassword123!",
+            ),
+            (
+                fixture(r#"/* api_key¦: "SuperSecretKey12345!" */"#),
+                "SuperSecretKey12345!",
+            ),
+            (
+                fixture(
+                    r#"const x = ${unclosed ; const cfg = { password¦: "SuperSecretPassword123!" };"#,
+                ),
+                "SuperSecretPassword123!",
+            ),
+        ] {
+            assert!(contains_secret(line), "missed: {line}");
+            let out = redact_secrets(line);
+            assert!(!out.contains(secret), "{line} -> {out}");
+        }
+    }
+
+    /// Balanced `${...}` expansions outside comments remain suppressed
+    /// everywhere, while `{{...}}` interior suppression is opt-in via
+    /// `TemplatePolicy::AllowDoubleBrace`.
+    #[test]
+    fn template_policy_controls_double_brace_suppression() {
+        let tpl_opts = ScanOptions::new().with_templates(TemplatePolicy::AllowDoubleBrace);
+
+        // Genuine `${...}` templates stay unflagged in both modes, including
+        // after `https://` URLs.
+        for line in [
+            "api_key: ${API_KEY:?missing}",
+            "url=https://example.test/?k=${API_KEY:?missing}",
+            "api_key: ${API_KEY:?isn't_set1234}",
+            "token: ${{ secrets.DEPLOY_KEY }}",
+        ] {
+            assert!(!contains_secret(line), "flagged default: {line}");
+            assert!(
+                !contains_secret_with_options(line, tpl_opts),
+                "flagged template: {line}"
+            );
+        }
+
+        // Closed `{{...}}` with interior `:`/`=` is suppressed only when
+        // `AllowDoubleBrace` is enabled.
+        let double_brace_expr = fixture(r#"{{ dict "api_key"¦: "SuperSecretKey12345!" }}"#);
+        assert!(
+            contains_secret(double_brace_expr),
+            "default mode must catch: {double_brace_expr}"
+        );
+        assert!(
+            !contains_secret_with_options(double_brace_expr, tpl_opts),
+            "template mode must suppress: {double_brace_expr}"
+        );
+
+        // Even with `AllowDoubleBrace`, `{{` inside a comment or unclosed `{{`
+        // must not hide later credentials.
+        for line in [
+            fixture(r#"/* {{ */ const password¦ = "SuperSecretPassword123!"; /* }} */"#),
+            fixture(r#"{{ unclosed ; password¦ = "SuperSecretPassword123!""#),
+            fixture(r#"{{ .Values.ok }} password¦ = "SuperSecretPassword123!""#),
+        ] {
+            assert!(
+                contains_secret_with_options(line, tpl_opts),
+                "template mode must still catch: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_cookie_and_set_cookie_headers_are_detected_and_redacted() {
+        let cookie_line = fixture("Coo¦kie: session=a8f9c2e1b4d7093f; theme=dark");
+        assert!(contains_secret(cookie_line), "missed: {cookie_line}");
+        let found = find_secret(cookie_line).expect("cookie detected");
+        assert_eq!(found.name, "http cookie credential");
+        let redacted = redact_secrets(cookie_line);
+        assert!(!redacted.contains("a8f9c2e1b4d7093f"), "{redacted}");
+        assert!(redacted.contains("theme=dark"), "{redacted}");
+
+        let set_cookie =
+            fixture("Set-Coo¦kie: sid=Xy98Zw76Vu54Ts32; Path=/; HttpOnly; SameSite=Strict");
+        assert!(contains_secret(set_cookie), "missed: {set_cookie}");
+        let redacted_sc = redact_secrets(set_cookie);
+        assert!(!redacted_sc.contains("Xy98Zw76Vu54Ts32"), "{redacted_sc}");
+        assert!(redacted_sc.contains("HttpOnly"), "{redacted_sc}");
+
+        // Benign / non-secret lines must not trigger high-confidence mode.
+        for benign in [
+            "cookie: string",
+            "Cookie: theme=dark",
+            "Set-Cookie: lang=en; Path=/; HttpOnly",
+            "Cookie: <redacted>",
+        ] {
+            assert!(!contains_secret(benign), "false positive on: {benign}");
+        }
+    }
+
+    #[test]
+    fn single_line_pem_block_body_is_redacted() {
+        let pem = format!(
+            "{}MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj{}",
+            concat!("-----BEGIN RSA PRIVATE", " KEY-----"),
+            concat!("-----END RSA PRIVATE", " KEY-----"),
+        );
+        assert!(contains_secret(&pem));
+        let redacted = redact_secrets(&pem);
+        assert!(!redacted.contains("MIIEvQIBADAN"), "{redacted}");
+        assert!(!contains_secret(&redacted), "{redacted}");
+    }
+
+    #[test]
+    fn extended_auth_schemes_and_key_names_are_detected() {
+        let negotiate = fixture("Authorization: Nego¦tiate YIIF1QYGKwYBBQUCoIIFyTCCBcWg");
+        assert!(contains_secret(negotiate));
+        assert!(!redact_secrets(negotiate).contains("YIIF1QYGKwYBBQUCoIIFyTCCBcWg"));
+
+        let aws4 = fixture(
+            "Authorization: AWS4-HMAC-SHA¦256 Credential=x/2026/us-east-1/s3/aws4_request, Signature=0123456789abcdef0123456789abcdef",
+        );
+        assert!(contains_secret(aws4));
+        assert!(!redact_secrets(aws4).contains("0123456789abcdef0123456789abcdef"));
+
+        let master = fixture("master_¦key = \"K9mP4xQ7vL2nR8wT\"");
+        assert!(contains_secret(master));
+        let jwt_k = fixture("jwt_¦key = \"J8nR4xM2qW9pL5vT\"");
+        assert!(contains_secret(jwt_k));
+    }
+
+    #[test]
+    fn full_contextual_mode_handles_pem_headers_urls_and_cli_flags() {
+        let pem = format!(
+            "{}\nMIIEvQIBADANBgkqhkiG9w0\n{}",
+            concat!("-----BEGIN PRIVATE", " KEY-----"),
+            concat!("-----END PRIVATE", " KEY-----"),
+        );
+        assert_eq!(
+            redact_secrets_with_mode(&pem, RedactionMode::Full),
+            "<private key redacted>"
+        );
+
+        let auth = fixture("Author¦ization: Bearer shorttok");
+        assert_eq!(
+            redact_secrets_with_mode(auth, RedactionMode::Full),
+            "Authorization: Bearer <redacted>"
+        );
+        assert!(find_secret_with_mode(auth, RedactionMode::HighConfidence).is_none());
+        assert!(find_secret_with_mode(auth, RedactionMode::Full).is_some());
+
+        let cookie = fixture("Coo¦kie: sid=abc");
+        assert_eq!(
+            redact_secrets_with_mode(cookie, RedactionMode::Full),
+            "Cookie: <redacted>"
+        );
+
+        let url = fixture("https:/¦/alice:s3cret@example.com/repo.git");
+        assert_eq!(
+            redact_secrets_with_mode(url, RedactionMode::Full),
+            "https://alice:<redacted>@example.com/repo.git"
+        );
+        assert_eq!(
+            redact_contextual("https://registry.example.com:8443/@scope/pkg"),
+            "https://registry.example.com:8443/@scope/pkg"
+        );
+
+        let cli = fixture("cu¦rl --tok¦en mytok -¦u alice¦:pw123 https://api.example.com");
+        assert_eq!(
+            redact_contextual(cli),
+            "curl --token <redacted> -u <redacted> https://api.example.com"
+        );
+
+        // Non-ASCII bytes immediately preceding "cookie" must not panic on char boundaries.
+        let rtl = "\u{202e}\\cookie=";
+        assert!(!contains_secret(rtl));
+        assert_eq!(redact_secrets(rtl), rtl);
+
+        // Unicode simple case folding (Kelvin sign U+212A -> k, long s U+017F -> s).
+        for folded in [
+            "api_\u{212a}ey=opaque-value",
+            "pa\u{17f}\u{17f}word=opaque-value",
+            "\u{17f}ecret=opaque-value",
+        ] {
+            assert!(
+                !redact_contextual(folded).contains("opaque-value"),
+                "{folded:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_cookie_digest_escaped_quotes_and_json_brace_redaction() {
+        // 1. Quoted cookie values in both high-confidence and contextual modes.
+        let quoted_cookie = fixture("Coo¦kie: session=\"a8f9c2e1b4d7093f\"; theme=dark");
+        assert!(contains_secret(quoted_cookie), "missed: {quoted_cookie}");
+        let hc_cookie = redact_secrets(quoted_cookie);
+        assert!(!hc_cookie.contains("a8f9c2e1b4d7093f"), "{hc_cookie}");
+        assert!(hc_cookie.contains("theme=dark"), "{hc_cookie}");
+        let full_cookie = redact_contextual(quoted_cookie);
+        assert!(!full_cookie.contains("a8f9c2e1b4d7093f"), "{full_cookie}");
+        assert_eq!(full_cookie, "Cookie: <redacted>");
+
+        let quoted_set_cookie = fixture("Set-Coo¦kie: sid='Xy98Zw76Vu54Ts32'; Path=/; HttpOnly");
+        assert!(contains_secret(quoted_set_cookie));
+        assert!(!redact_secrets(quoted_set_cookie).contains("Xy98Zw76Vu54Ts32"));
+        assert_eq!(
+            redact_contextual(quoted_set_cookie),
+            "Set-Cookie: <redacted>"
+        );
+
+        // 2. Digest Authorization header with quoted parameters before `response`.
+        let digest = fixture(
+            "Author¦ization: Digest username=\"alice\", realm=\"api\", nonce=\"abc\", response=\"deadbeef12345678\"",
+        );
+        let redacted_digest = redact_contextual(digest);
+        assert!(
+            !redacted_digest.contains("deadbeef12345678"),
+            "{redacted_digest}"
+        );
+        assert_eq!(redacted_digest, "Authorization: Digest <redacted>");
+
+        // Digest embedded inside single-quoted curl -H argument.
+        let embedded_digest = fixture(
+            "cu¦rl -H 'Author¦ization: Digest username=\"alice\", response=\"deadbeef12345678\"' https://example.com",
+        );
+        assert_eq!(
+            redact_contextual(embedded_digest),
+            "curl -H 'Authorization: Digest <redacted>' https://example.com"
+        );
+
+        // 3. Escaped quotes inside quoted credential values.
+        let escaped_pw = fixture("{\"pass¦word\": \"abc\\\"def123secret\"}");
+        let redacted_pw = redact_contextual(escaped_pw);
+        assert!(!redacted_pw.contains("def123secret"), "{redacted_pw}");
+        assert_eq!(redacted_pw, "{\"password\": \"<redacted>\"}");
+
+        let escaped_single = fixture("pass¦word='abc\\'def123secret'");
+        let redacted_single = redact_contextual(escaped_single);
+        assert!(
+            !redacted_single.contains("def123secret"),
+            "{redacted_single}"
+        );
+        assert_eq!(redacted_single, "password='<redacted>'");
+
+        // 4. Bare credential value inside JSON object preserves closing brace `}`.
+        let bare_json = fixture("{\"pass¦word\":12345}");
+        assert_eq!(redact_contextual(bare_json), "{\"password\":<redacted>}");
+    }
+
+    #[test]
+    fn http_auth_headers_including_private_token_are_redacted() {
+        for (line, secret) in [
+            (
+                fixture("PRIVATE-TOKE¦N: gl_secret_token_987654"),
+                "gl_secret_token_987654",
+            ),
+            (
+                fixture("private-toke¦n=abc123xyz789secret"),
+                "abc123xyz789secret",
+            ),
+            (
+                fixture("ERROR auth header x-api-ke¦y: secret_api_header_val_999 failed"),
+                "secret_api_header_val_999",
+            ),
+            (fixture("X-Auth-Toke¦n: tok_9988776655"), "tok_9988776655"),
+            (fixture("X-Access-Toke¦n: acc_1122334455"), "acc_1122334455"),
+        ] {
+            assert!(contains_secret(line), "missed: {line}");
+            let out = redact_secrets(line);
+            assert!(!out.contains(secret), "{line} -> {out}");
+        }
+        for line in [
+            "PRIVATE-TOKEN: <your-token>",
+            "PRIVATE-TOKEN: ${GITLAB_TOKEN}",
+            "X-API-Key: REDACTED",
+            "X-API-Key: {token}",
+        ] {
+            assert!(!contains_secret(line), "flagged: {line}");
+        }
+    }
+
+    #[test]
+    fn single_token_url_userinfo_is_redacted_without_flagging_plain_usernames() {
+        for (line, secret) in [
+            (
+                fixture("https:¦//tok_single_987654321@gitlab.com/org/repo.git"),
+                "tok_single_987654321",
+            ),
+            (
+                fixture("https:¦//0123456789abcdef0123456789abcdef@github.com/org/repo.git"),
+                "0123456789abcdef0123456789abcdef",
+            ),
+        ] {
+            assert!(contains_secret(line), "missed: {line}");
+            let out = redact_secrets(line);
+            assert!(!out.contains(secret), "{line} -> {out}");
+            assert!(out.contains('@'), "{line} -> {out}");
+        }
+        for line in [
+            "ssh://git@github.com/org/repo.git",
+            "https://alice@example.com/org/repo.git",
+            "https://${TOKEN}@github.com/org/repo.git",
+            "postgres://postgres@localhost:5432/app",
         ] {
             assert!(!contains_secret(line), "flagged: {line}");
         }

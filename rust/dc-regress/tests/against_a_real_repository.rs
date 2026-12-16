@@ -266,10 +266,95 @@ fn a_symptom_the_graph_does_not_know_is_named_as_such() {
     };
     let report = suspects(&repo, &graph, "nope", &base, &base, 3);
     assert!(!report.complete);
+    assert!(report.resolved_targets.is_empty());
     assert!(matches!(
         report.unavailable[0],
         dc_regress::Unavailable::SymptomNotFound { .. }
     ));
+}
+
+#[test]
+fn an_ambiguous_bare_symptom_is_refused_with_sorted_capped_candidates() {
+    let repo = init_repo("ambiguous-symptom");
+    write(&repo, "src/lib.rs", V1);
+    let base = commit(&repo, "v1");
+
+    // Multiple distinct namesakes returned out of order with duplicates.
+    let graph = FakeGraph {
+        symbols: Vec::new(),
+        cone: vec![ConeEntry {
+            qualified_name: "src/a.rs::A.run".into(),
+            file_path: "src/a.rs".into(),
+            distance: 0,
+        }],
+        basis: BlobIdentity::Unknown,
+        resolves_to: vec![
+            "src/b.rs::B.run".into(),
+            "src/a.rs::A.run".into(),
+            "src/b.rs::B.run".into(),
+        ],
+    };
+    let report = suspects(&repo, &graph, "run", &base, &base, 3);
+    assert!(!report.complete);
+    assert!(report.suspects.is_empty());
+    assert!(report.resolved_targets.is_empty());
+    assert_eq!(report.cone_size, 0);
+    assert_eq!(
+        report.unavailable,
+        vec![dc_regress::Unavailable::SymptomAmbiguous {
+            symptom: "run".into(),
+            candidates: vec!["src/a.rs::A.run".into(), "src/b.rs::B.run".into()],
+            omitted: 0,
+        }]
+    );
+
+    // Exceeding MAX_LISTED_ALTERNATIVES caps candidates and records omitted count.
+    let many: Vec<String> = (0..(dc_regress::MAX_LISTED_ALTERNATIVES + 5))
+        .map(|i| format!("src/m{i:02}.rs::run"))
+        .collect();
+    let capped_graph = FakeGraph {
+        symbols: Vec::new(),
+        cone: Vec::new(),
+        basis: BlobIdentity::Unknown,
+        resolves_to: many,
+    };
+    let capped = suspects(&repo, &capped_graph, "run", &base, &base, 3);
+    assert!(!capped.complete);
+    match &capped.unavailable[0] {
+        dc_regress::Unavailable::SymptomAmbiguous {
+            symptom,
+            candidates,
+            omitted,
+        } => {
+            assert_eq!(symptom, "run");
+            assert_eq!(candidates.len(), dc_regress::MAX_LISTED_ALTERNATIVES);
+            assert_eq!(*omitted, 5);
+            assert!(capped.unavailable[0].describe().contains("… and 5 more"));
+        }
+        other => panic!("expected SymptomAmbiguous, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_unique_symptom_populates_resolved_targets() {
+    let repo = init_repo("resolved-targets");
+    write(&repo, "src/lib.rs", V1);
+    let base = commit(&repo, "v1");
+    let head = base.clone();
+    let head_blob = git(&repo, &["rev-parse", &format!("{head}:src/lib.rs")]);
+    let graph = FakeGraph {
+        symbols: spans_for(V1),
+        cone: vec![ConeEntry {
+            qualified_name: "src/lib.rs::helper".into(),
+            file_path: "src/lib.rs".into(),
+            distance: 0,
+        }],
+        basis: BlobIdentity::Blob(head_blob),
+        resolves_to: vec!["src/lib.rs::helper".into()],
+    };
+    let report = suspects(&repo, &graph, "helper", &base, &head, 3);
+    assert!(report.complete, "{:?}", report.unavailable);
+    assert_eq!(report.resolved_targets, vec!["src/lib.rs::helper"]);
 }
 
 /// A repository that is not one. The analysis must say git refused, not return

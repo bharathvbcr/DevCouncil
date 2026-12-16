@@ -577,6 +577,9 @@ fn pin_checks_detect_drift_across_all_newly_added_constants_and_vendored_host_co
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "dc-parity-test")
             .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "commit.gpgsign")
+            .env("GIT_CONFIG_VALUE_0", "false")
             .output()
             .expect("git must run");
         assert!(
@@ -714,6 +717,204 @@ fn pin_checks_detect_drift_across_all_newly_added_constants_and_vendored_host_co
         stale_vendored.detail.contains("host contract"),
         "{}",
         stale_vendored.detail
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn manvi_pin_checks_dc_verify_schema_and_flags_stale_pin() {
+    let tmp = std::env::temp_dir().join(format!("dc-parity-pin-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let owner = OwnerSchemas::compiled();
+    let fake_dc = tmp.join("DevCouncil");
+    std::fs::create_dir_all(&fake_dc).unwrap();
+
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&fake_dc)
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "commit.gpgsign")
+            .env("GIT_CONFIG_VALUE_0", "false")
+            .output()
+            .expect("git must run");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let write_pin_sources = |dc_verify_version: i64| {
+        let files = [
+            (
+                "rust/devmap-store/src/schema.rs",
+                format!(
+                    "pub const CURRENT_SCHEMA_VERSION: i32 = {};\npub const MIN_READER_SCHEMA_VERSION: i32 = {};\n",
+                    owner.store, owner.min_reader_store
+                ),
+            ),
+            (
+                "rust/dc-store/src/lib.rs",
+                format!("pub const SCHEMA_VERSION: u32 = {};\n", owner.dc_store),
+            ),
+            (
+                "rust/dc-store/src/workbench/mod.rs",
+                format!("pub const WORKBENCH_SCHEMA: i64 = {};\n", owner.workbench),
+            ),
+            (
+                "rust/devmap-extract/src/cache.rs",
+                format!(
+                    "pub const EXTRACTION_SCHEMA_VERSION: &str = \"{}\";\n",
+                    owner.extract
+                ),
+            ),
+            (
+                "rust/devmap-query/src/code_graph.rs",
+                format!(
+                    "pub const CODE_GRAPH_SCHEMA_VERSION: u32 = {};\n",
+                    owner.code_graph
+                ),
+            ),
+            (
+                "rust/devmap-resolve/src/resolver/resolve_all.rs",
+                format!(
+                    "pub const RESOLUTION_REUSE_EPOCH: &str = \"{}\";\n",
+                    owner.resolution_reuse_epoch
+                ),
+            ),
+            (
+                "rust/devmap-query/src/stacked.rs",
+                format!("pub const STACK_FORMAT_VERSION: u32 = {};\n", owner.lease),
+            ),
+            (
+                "rust/devmap-query/src/contract.rs",
+                format!(
+                    "pub const HOST_CONTRACT_VERSION: u32 = {};\n",
+                    owner.host_contract
+                ),
+            ),
+            (
+                "rust/dc-verify/src/wire_gen.rs",
+                format!("pub const SCHEMA_VERSION: u32 = {};\n", dc_verify_version),
+            ),
+            (
+                "rust/dc-evidence/src/lib.rs",
+                format!("pub const SCHEMA_VERSION: u32 = {};\n", owner.dc_evidence),
+            ),
+            (
+                "rust/dc-grep/src/lib.rs",
+                format!("pub const SCHEMA_VERSION: u32 = {};\n", owner.dc_grep),
+            ),
+            (
+                "rust/dc-grep/src/index.rs",
+                format!("pub const CACHE_SCHEMA: u32 = {};\n", owner.dc_grep_cache),
+            ),
+            (
+                "rust/dc-grep/src/lexical/store.rs",
+                format!("pub const SCHEMA: u32 = {};\n", owner.dc_grep_lexical_store),
+            ),
+            (
+                "rust/dc-grep/src/lexical/ingest.rs",
+                format!(
+                    "pub(crate) const ENCODED_SCHEMA: u32 = {};\n",
+                    owner.dc_grep_lexical_encoded
+                ),
+            ),
+        ];
+        for (rel, body) in files {
+            let full = fake_dc.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, body).unwrap();
+        }
+    };
+
+    git(&["init", "-q"]);
+    write_pin_sources(owner.dc_verify - 1);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "dc-verify v1"]);
+    let stale_rev = git(&["rev-parse", "HEAD"]);
+
+    write_pin_sources(owner.dc_verify);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "dc-verify v2"]);
+    let current_rev = git(&["rev-parse", "HEAD"]);
+
+    let fake_manvi = tmp.join("Manvi");
+    std::fs::create_dir_all(fake_manvi.join("scripts")).unwrap();
+    let pin_file = fake_manvi.join("scripts").join("module-pins.txt");
+
+    // Stale pin must fail with Verdict::Stale naming dc-verify.
+    std::fs::write(
+        &pin_file,
+        format!("DevCouncil\thttps://example.invalid/DevCouncil.git\t{stale_rev}\n"),
+    )
+    .unwrap();
+    let stale_report = run_parity(&Options {
+        devcouncil: Some(fake_dc.clone()),
+        waylode: Some(tmp.join("absent-waylode")),
+        manvi: Some(fake_manvi.clone()),
+        jarvis: Some(tmp.join("absent-jarvis")),
+        app: tmp.join("absent.app"),
+        ..Default::default()
+    });
+    let stale_row = stale_report
+        .rows
+        .iter()
+        .find(|r| r.reader == "Manvi pin (scripts/module-pins.txt)")
+        .expect("Manvi pin row must exist");
+    assert_eq!(
+        stale_row.verdict,
+        Verdict::Stale,
+        "detail: {}",
+        stale_row.detail
+    );
+    assert!(
+        stale_row.detail.contains(&format!(
+            "dc-verify {}, DevCouncil writes {}",
+            owner.dc_verify - 1,
+            owner.dc_verify
+        )),
+        "expected dc-verify mismatch in detail, got: {}",
+        stale_row.detail
+    );
+    assert!(!stale_report.ok);
+
+    // Current pin must match and report dc-verify.
+    std::fs::write(
+        &pin_file,
+        format!("DevCouncil\thttps://example.invalid/DevCouncil.git\t{current_rev}\n"),
+    )
+    .unwrap();
+    let ok_report = run_parity(&Options {
+        devcouncil: Some(fake_dc),
+        waylode: Some(tmp.join("absent-waylode")),
+        manvi: Some(fake_manvi),
+        jarvis: Some(tmp.join("absent-jarvis")),
+        app: tmp.join("absent.app"),
+        ..Default::default()
+    });
+    let ok_row = ok_report
+        .rows
+        .iter()
+        .find(|r| r.reader == "Manvi pin (scripts/module-pins.txt)")
+        .expect("Manvi pin row must exist");
+    assert_eq!(ok_row.verdict, Verdict::Match, "detail: {}", ok_row.detail);
+    assert!(
+        ok_row
+            .detail
+            .contains(&format!("dc-verify {}", owner.dc_verify)),
+        "expected dc-verify version in match detail, got: {}",
+        ok_row.detail
     );
 
     let _ = std::fs::remove_dir_all(&tmp);

@@ -1071,7 +1071,51 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `IsPackable != true`), and recognizes `CMakeLists.txt` and `*.csproj` as
 /// config manifests. A v122 row for those manifests lacks `ModulePrivateScope`
 /// wiring annotations. (Its branch stamped 119; the merge takes 123.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "123";
+///
+/// v124 adds optional C++ template metadata (`cpp_template_fn_facts`,
+/// `cpp_call_type_args`) for propagating call-site template type arguments into
+/// factory resolution, and emits `ReferenceKind::Constructor` and `ExtractedCall`
+/// for C++ `compound_literal_expression` (`Service{1}`) and stack direct/brace
+/// initializers (`Service s(1)`, `Service s{1}`). A v123 row carries empty C++
+/// template facts and no RAII/brace constructor edges. (Its branch stamped
+/// 119; the merge takes 124.)
+///
+/// v125 extends `ReceiverChain` with typed `steps` (`Root`, `Field`,
+/// `MethodCall`, `Constructor`) and populates structured receiver chains for
+/// chained field, method, and constructor receivers across Java, C#, Kotlin,
+/// Dart, PHP, and Ruby. A v124 row carries no typed `steps` and no structured
+/// receiver chains for method calls, constructors, Kotlin, Dart, PHP, or Ruby.
+/// (Its branch stamped 119; the merge takes 125.)
+///
+/// v126 extracts Java 8+ `method_reference` expressions (`Type::m`,
+/// `obj::m`, `this::m`, `super::m`, non-array `Type::new`) as calls and
+/// constructor references and keeps `super.m()` / `Interface.super.m()` calls
+/// with a `super` receiver. A v125 Java row has none of those calls. (Its
+/// branch did not bump; the merge takes 126.)
+///
+/// v127 skips framework route extraction for test files (`is_test_path`),
+/// excludes comments, string/raw-string literals, and Rust `#[cfg(test)]` /
+/// `#[test]` items via the syntax tree, and adds deterministic `hyper` route
+/// extraction for Rust handlers. A v126 cached payload retains test-fixture
+/// routes and lacks `hyper` endpoints.
+/// (Its branch stamped 124; the merge takes 127.)
+///
+/// v128 makes bare assignment targets language-aware so explicit-declaration
+/// languages (Go, Rust, TypeScript, etc.) and Python `global`/`nonlocal`
+/// scopes emit write, read-write, and subsequent read references for mutated
+/// module variables instead of treating them as shadowing locals, and fixes
+/// `classify_access_mode` for Swift `target` writes and Go/C-family compound
+/// assignment operators (`+=`, `-=`, etc.). A v127 payload omits those
+/// references and misclassifies Swift writes and Go compound assignments.
+/// (Its branch stamped 124; the merge takes 128.)
+///
+/// v129 adds AST-level `ExtractedSymbol::is_test_scoped` tagging for symbols
+/// inside test files (`WiringKind::TestFile`), Rust `#[cfg(test)]` modules and
+/// items (excluding `#[cfg(not(test))]`), and test-harness entry points
+/// (`is_test_harness_reason`). A v128 payload lacks `is_test_scoped` on inline
+/// test helpers and test-scoped symbols.
+/// (Its branch stamped 124; the merge takes 129.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "129";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

@@ -859,3 +859,337 @@ fn latest_extractions_until_stops_during_fetch_and_during_decode() {
     assert!(err.contains("c.py"), "{err}");
     assert!(err.contains("not a zstd frame"), "{err}");
 }
+
+#[cfg(feature = "parse")]
+fn cold_commit_fixture(
+    files: &[(&str, &str)],
+) -> (
+    Vec<devmap_extract::model::Extraction>,
+    devmap_resolve::model::ResolutionResult,
+    devmap_analyze::model::AnalysisSummary,
+) {
+    use devmap_analyze::analyze;
+    use devmap_extract::extract_file;
+    use devmap_resolve::Resolver;
+
+    let extractions: Vec<_> = files
+        .iter()
+        .map(|(path, src)| extract_file(path, src))
+        .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).expect("resolve");
+    let analysis = analyze(&extractions, &resolution);
+    (extractions, resolution, analysis)
+}
+
+#[cfg(feature = "parse")]
+fn wal_file_bytes(db_path: &std::path::Path) -> u64 {
+    let mut wal_name = db_path.as_os_str().to_os_string();
+    wal_name.push("-wal");
+    let wal_path = std::path::PathBuf::from(wal_name);
+    std::fs::metadata(wal_path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// An initial cold generation write on an empty file-backed store commits in
+/// `MEMORY` journal mode (bypassing the WAL) and restores `WAL` mode
+/// immediately after commit, leaving zero WAL bytes behind.
+#[cfg(feature = "parse")]
+#[test]
+fn cold_generation_commit_uses_memory_journal_and_restores_wal_with_zero_wal_bytes() {
+    let dir = scratch("cold-memory-journal");
+    let db_path = dir.join("devmap.sqlite");
+    let store = Store::open(&db_path).expect("store");
+
+    let (extractions, resolution, analysis) =
+        cold_commit_fixture(&[("a.py", "def alpha():\n    return 1\n")]);
+    let (gen_id, _breakdown) = store
+        .save_generation_timed_with_policy(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+            "0000000000000000000000000000000000000001",
+            None,
+            None,
+        )
+        .expect("cold generation commit");
+    assert_eq!(gen_id, 1);
+
+    let mode: String = lock_conn(&store.conn)
+        .expect("connection")
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("journal_mode");
+    assert_eq!(
+        mode.to_ascii_lowercase(),
+        "wal",
+        "cold generation commit must restore WAL mode after commit"
+    );
+    assert_eq!(
+        wal_file_bytes(&db_path),
+        0,
+        "cold generation commit should bypass WAL and leave zero WAL bytes"
+    );
+    store
+        .checkpoint_wal()
+        .expect("immediate checkpoint_wal after cold commit must succeed");
+    assert_eq!(store.latest_generation_id().expect("gen"), Some(1));
+    assert!(store.latest_file("a.py").expect("file").is_some());
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cold generation write that errors mid-transaction rolls back cleanly in
+/// `MEMORY` journal mode and unconditionally restores `WAL` mode.
+#[cfg(feature = "parse")]
+#[test]
+fn failed_cold_generation_commit_rolls_back_and_restores_wal() {
+    let dir = scratch("cold-memory-journal-rollback");
+    let db_path = dir.join("devmap.sqlite");
+    let store = Store::open(&db_path).expect("store");
+
+    let (extractions, resolution, mut analysis) = cold_commit_fixture(&[(
+        "a.py",
+        "def callee():\n    return 1\n\ndef caller():\n    return callee()\n",
+    )]);
+    // Force an in-transaction refusal after rows have already been inserted.
+    analysis.total_edges += 1;
+
+    let err = store
+        .save_generation_timed_with_policy(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+            "0000000000000000000000000000000000000001",
+            None,
+            None,
+        )
+        .expect_err("mismatched analysis edge count must fail mid-transaction");
+    assert!(err.to_string().contains("edges"), "unexpected error: {err}");
+
+    let conn = lock_conn(&store.conn).expect("connection");
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("journal_mode");
+    assert_eq!(
+        mode.to_ascii_lowercase(),
+        "wal",
+        "failed cold commit must still restore WAL mode"
+    );
+    let gen_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM generations", [], |row| row.get(0))
+        .expect("generations count");
+    let path_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM paths", [], |row| row.get(0))
+        .expect("paths count");
+    assert_eq!(
+        gen_count, 0,
+        "failed cold commit must roll back generations"
+    );
+    assert_eq!(path_count, 0, "failed cold commit must roll back paths");
+    drop(conn);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// If a concurrent reader already holds a read lock on the empty database when
+/// the cold commit starts, switching to `MEMORY` journal mode falls back to
+/// `WAL` rather than failing the build.
+#[cfg(feature = "parse")]
+#[test]
+fn cold_generation_commit_falls_back_to_wal_under_concurrent_reader_lock() {
+    let dir = scratch("cold-memory-journal-busy");
+    let db_path = dir.join("devmap.sqlite");
+    let store = Store::open(&db_path).expect("store");
+
+    let reader = Connection::open(&db_path).expect("reader connection");
+    reader
+        .execute_batch("BEGIN; SELECT COUNT(*) FROM generations;")
+        .expect("hold shared read lock on empty WAL database");
+
+    let (extractions, resolution, analysis) =
+        cold_commit_fixture(&[("a.py", "def alpha():\n    return 1\n")]);
+    let (gen_id, _breakdown) = store
+        .save_generation_timed_with_policy(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+            "0000000000000000000000000000000000000001",
+            None,
+            None,
+        )
+        .expect("cold commit must fall back to WAL instead of failing on lock contention");
+    assert_eq!(gen_id, 1);
+
+    reader.execute_batch("COMMIT;").expect("release reader");
+    drop(reader);
+
+    let mode: String = lock_conn(&store.conn)
+        .expect("connection")
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("journal_mode");
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+    assert_eq!(store.latest_generation_id().expect("gen"), Some(1));
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Incremental generation writes (when at least one generation already exists)
+/// keep `WAL` mode unchanged and write through the WAL without disrupting
+/// concurrent readers.
+#[cfg(feature = "parse")]
+#[test]
+fn incremental_generation_commit_keeps_wal_unchanged() {
+    let dir = scratch("incremental-keeps-wal");
+    let db_path = dir.join("devmap.sqlite");
+    let store = Store::open(&db_path).expect("store");
+
+    let (ext1, res1, ana1) = cold_commit_fixture(&[("a.py", "def alpha():\n    return 1\n")]);
+    let (gen1, _) = store
+        .save_generation_timed_with_policy(
+            &ext1,
+            &res1,
+            &ana1,
+            GenerationWriteOpts::default(),
+            "0000000000000000000000000000000000000001",
+            None,
+            None,
+        )
+        .expect("cold commit");
+    assert_eq!(gen1, 1);
+    assert_eq!(wal_file_bytes(&db_path), 0);
+
+    // Hold a reader snapshot on generation 1 while generation 2 commits.
+    let reader = Connection::open(&db_path).expect("reader connection");
+    reader
+        .execute_batch("BEGIN;")
+        .expect("begin reader snapshot");
+    let seen_before: i64 = reader
+        .query_row("SELECT COUNT(*) FROM generations", [], |row| row.get(0))
+        .expect("reader count before");
+    assert_eq!(seen_before, 1);
+
+    let (ext2, res2, ana2) = cold_commit_fixture(&[
+        ("a.py", "def alpha():\n    return 1\n"),
+        ("b.py", "def beta():\n    return 2\n"),
+    ]);
+    let (gen2, _) = store
+        .save_generation_timed_with_policy(
+            &ext2,
+            &res2,
+            &ana2,
+            GenerationWriteOpts::default(),
+            "0000000000000000000000000000000000000002",
+            None,
+            None,
+        )
+        .expect("incremental commit");
+    assert_eq!(gen2, 2);
+
+    let mode: String = lock_conn(&store.conn)
+        .expect("connection")
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("journal_mode");
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+    assert!(
+        wal_file_bytes(&db_path) > 0,
+        "incremental write must stay in WAL mode and append frames to the WAL"
+    );
+
+    // Reader snapshot remained isolated throughout the incremental write.
+    let seen_during: i64 = reader
+        .query_row("SELECT COUNT(*) FROM generations", [], |row| row.get(0))
+        .expect("reader count during");
+    assert_eq!(seen_during, 1);
+    reader.execute_batch("COMMIT;").expect("end snapshot");
+    drop(reader);
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchanged() {
+    use devmap_analyze::{AnalysisSummary, DeadSymbolReport, TestReachability};
+
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 42);
+    assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
+
+    let store = Store::open_in_memory().expect("store");
+    let analysis = AnalysisSummary {
+        dead_symbols: vec![
+            DeadSymbolReport {
+                symbol_name: "tested_helper".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                confidence: 0.9,
+                is_exempt: false,
+                exemption_reason: None,
+                evidence: None,
+                delta_status: None,
+                test_reachability: Some(TestReachability::TestedOnly),
+                test_caller_count: Some(2),
+            },
+            DeadSymbolReport {
+                symbol_name: "orphan_helper".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                confidence: 0.9,
+                is_exempt: false,
+                exemption_reason: None,
+                evidence: None,
+                delta_status: None,
+                test_reachability: Some(TestReachability::Unreferenced),
+                test_caller_count: Some(0),
+            },
+            DeadSymbolReport {
+                symbol_name: "tests::builder".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                confidence: 0.3,
+                is_exempt: true,
+                exemption_reason: Some(devmap_analyze::TEST_SCOPE_EXEMPT_REASON.to_string()),
+                evidence: None,
+                delta_status: None,
+                test_reachability: None,
+                test_caller_count: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let resolution = devmap_resolve::ResolutionResult {
+        edges: Vec::new(),
+        unresolved: Vec::new(),
+        receiver_types: Default::default(),
+        reexport_chains: Default::default(),
+    };
+    let _gen_id = store
+        .save_generation(&[], &resolution, &analysis)
+        .expect("save generation");
+
+    let rows = store.latest_dead_symbols().expect("read back dead symbols");
+    assert_eq!(rows.len(), 3);
+    let tested = rows
+        .iter()
+        .find(|r| r.symbol_name == "tested_helper")
+        .expect("tested_helper");
+    assert_eq!(tested.test_reachability, Some(TestReachability::TestedOnly));
+    assert_eq!(tested.test_caller_count, Some(2));
+    let orphan = rows
+        .iter()
+        .find(|r| r.symbol_name == "orphan_helper")
+        .expect("orphan_helper");
+    assert_eq!(
+        orphan.test_reachability,
+        Some(TestReachability::Unreferenced)
+    );
+    assert_eq!(orphan.test_caller_count, Some(0));
+    let builder = rows
+        .iter()
+        .find(|r| r.symbol_name == "tests::builder")
+        .expect("tests::builder");
+    assert_eq!(builder.test_reachability, None);
+    assert_eq!(builder.test_caller_count, None);
+}

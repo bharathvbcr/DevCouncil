@@ -98,6 +98,13 @@ pub fn build_ask_match_query(terms: &[String]) -> Option<String> {
     Some(parts.join(" OR "))
 }
 
+/// Build an FTS5 `MATCH` expression restricting `build_ask_match_query` to
+/// the `name` and `qualified_name` columns (excluding `docstring`).
+pub fn build_ask_names_only_match_query(terms: &[String]) -> Option<String> {
+    let inner = build_ask_match_query(terms)?;
+    Some(format!("{{name qualified_name}} : ({inner})"))
+}
+
 /// Build an FTS5 `MATCH` expression for a single term probe.
 pub fn build_single_term_match_query(term: &str) -> Option<String> {
     let trimmed = term.trim();
@@ -105,6 +112,13 @@ pub fn build_single_term_match_query(term: &str) -> Option<String> {
         return None;
     }
     Some(format!("\"{}\"", trimmed.replace('"', "\"\"")))
+}
+
+/// Build an FTS5 `MATCH` expression for a single term probe restricted to
+/// the `name` and `qualified_name` columns (excluding `docstring`).
+pub fn build_single_term_names_only_match_query(term: &str) -> Option<String> {
+    let inner = build_single_term_match_query(term)?;
+    Some(format!("{{name qualified_name}} : {inner}"))
 }
 
 /// Convert SQLite FTS5's negative unbounded `bm25()` value into a strictly
@@ -127,9 +141,13 @@ pub fn positive_bm25_score(raw_bm25: f64) -> f32 {
 /// columns are `(name_tokens, qname_tokens, doc_tokens)`, against corpus
 /// statistics `(total_docs, avg_doc_len, doc_freqs)`.
 ///
-/// Used both for scoped `ask` queries (where IDF must reflect the scoped
-/// corpus rather than the whole store) and for stacked worktree delta symbols
-/// merged alongside base `ask_fts` candidates.
+/// When `names_only` is `true`, `doc_tokens` is ignored (both for term
+/// frequency and document length), matching names-only semantic search.
+///
+/// Used both for scoped `ask` / semantic queries (where IDF must reflect the
+/// scoped corpus rather than the whole store) and for stacked worktree delta
+/// symbols merged alongside base `ask_fts` candidates.
+#[allow(clippy::too_many_arguments)]
 pub fn bm25_score_columns(
     query_terms: &[String],
     name_tokens: &str,
@@ -138,6 +156,7 @@ pub fn bm25_score_columns(
     total_docs: f64,
     avg_doc_len: f64,
     doc_freqs: &HashMap<String, f64>,
+    names_only: bool,
 ) -> f32 {
     const K1: f64 = 1.2;
     const B: f64 = 0.75;
@@ -145,11 +164,23 @@ pub fn bm25_score_columns(
     let mut weighted_tf: HashMap<&str, f64> = HashMap::new();
     let mut doc_len = 0.0f64;
 
-    for (col, weight) in [
+    let columns: [(&str, f64); 3] = [
         (name_tokens, ASK_FTS_BM25_WEIGHT_NAME),
         (qname_tokens, ASK_FTS_BM25_WEIGHT_QUALIFIED_NAME),
-        (doc_tokens, ASK_FTS_BM25_WEIGHT_DOCSTRING),
-    ] {
+        (
+            doc_tokens,
+            if names_only {
+                0.0
+            } else {
+                ASK_FTS_BM25_WEIGHT_DOCSTRING
+            },
+        ),
+    ];
+
+    for (col, weight) in columns {
+        if weight == 0.0 {
+            continue;
+        }
         for tok in col.split_whitespace() {
             *weighted_tf.entry(tok).or_insert(0.0) += weight;
             doc_len += 1.0;
@@ -218,6 +249,51 @@ mod tests {
             build_ask_match_query(&terms).as_deref(),
             Some("\"cache\" OR \"not\" OR \"or\"")
         );
+    }
+
+    #[test]
+    fn build_ask_names_only_match_query_scopes_to_name_columns() {
+        let terms = vec!["cache".to_string(), "or".to_string()];
+        assert_eq!(
+            build_ask_names_only_match_query(&terms).as_deref(),
+            Some("{name qualified_name} : (\"cache\" OR \"or\")")
+        );
+        assert_eq!(
+            build_single_term_names_only_match_query("cache").as_deref(),
+            Some("{name qualified_name} : \"cache\"")
+        );
+        assert_eq!(build_ask_names_only_match_query(&[]), None);
+        assert_eq!(build_single_term_names_only_match_query("   "), None);
+    }
+
+    #[test]
+    fn bm25_score_columns_skips_docstring_in_names_only_mode() {
+        let mut df = HashMap::new();
+        df.insert("evict".to_string(), 1.0);
+        df.insert("cache".to_string(), 1.0);
+        let q_doc = vec!["evict".to_string()];
+        let score_full = bm25_score_columns(
+            &q_doc,
+            "obscure name",
+            "mod obscure name",
+            "evict stale cache",
+            10.0,
+            6.0,
+            &df,
+            false,
+        );
+        let score_names_only = bm25_score_columns(
+            &q_doc,
+            "obscure name",
+            "mod obscure name",
+            "evict stale cache",
+            10.0,
+            6.0,
+            &df,
+            true,
+        );
+        assert!(score_full > 0.0);
+        assert_eq!(score_names_only, 0.0);
     }
 
     #[test]

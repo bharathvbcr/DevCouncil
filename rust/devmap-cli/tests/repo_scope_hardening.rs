@@ -588,6 +588,96 @@ fn an_unresolved_marketplace_source_is_reported_not_assumed() {
     );
 }
 
+/// After uninstalling the plugin, `known_marketplaces.json` may still list
+/// `devmap-local` while `installed_plugins.json` has no `devmap` record and
+/// `enabledPlugins` omits `devmap@devmap-local`. Neither a drifted folder left
+/// on disk nor a deleted folder may trigger `plugin_warning`.
+#[test]
+fn uninstalled_local_marketplace_with_drifted_folder_emits_no_plugin_warning() {
+    let home = scratch("uninstalled-drifted-home");
+    let cwd = scratch("uninstalled-drifted-cwd");
+    let market = scratch("uninstalled-drifted-market");
+    local_marketplace(&home, &market, "0.0.1");
+    std::fs::write(
+        home.join(".claude/plugins/installed_plugins.json"),
+        serde_json::json!({"version": 2, "plugins": {}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".claude/settings.json"),
+        serde_json::json!({"enabledPlugins": {}}).to_string(),
+    )
+    .unwrap();
+    let payload = doctor_payload(&home, &cwd);
+    assert!(
+        payload["plugin_warning"].is_null(),
+        "an uninstalled local marketplace plugin must not warn on a leftover drifted folder: {payload}"
+    );
+}
+
+#[test]
+fn uninstalled_local_marketplace_with_deleted_folder_emits_no_plugin_warning() {
+    let home = scratch("uninstalled-deleted-home");
+    let cwd = scratch("uninstalled-deleted-cwd");
+    let market = scratch("uninstalled-deleted-market");
+    local_marketplace(&home, &market, env!("CARGO_PKG_VERSION"));
+    std::fs::remove_dir_all(&market).unwrap();
+    std::fs::write(
+        home.join(".claude/plugins/installed_plugins.json"),
+        serde_json::json!({"version": 2, "plugins": {}}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".claude/settings.json"),
+        serde_json::json!({"enabledPlugins": {}}).to_string(),
+    )
+    .unwrap();
+    let payload = doctor_payload(&home, &cwd);
+    assert!(
+        payload["plugin_warning"].is_null(),
+        "an uninstalled local marketplace plugin must not warn when its folder was deleted: {payload}"
+    );
+}
+
+/// Explicitly disabling `devmap@devmap-local` suppresses both loaded-copy
+/// warnings and marketplace `load_error` warnings.
+#[test]
+fn disabled_local_marketplace_plugin_suppresses_loaded_and_load_error_warnings() {
+    let home = scratch("disabled-loaded-home");
+    let cwd = scratch("disabled-loaded-cwd");
+    let market = scratch("disabled-loaded-market");
+    install_plugin(&home, "0.0.1", false);
+    local_marketplace(&home, &market, "0.0.1");
+    let payload = doctor_payload(&home, &cwd);
+    assert!(
+        payload["plugin_warning"].is_null(),
+        "a disabled plugin must not warn on a drifted local marketplace copy: {payload}"
+    );
+
+    // Deleting the marketplace folder or switching to an unresolved `file`
+    // source must also stay quiet while the plugin is disabled.
+    std::fs::remove_dir_all(&market).unwrap();
+    let deleted_payload = doctor_payload(&home, &cwd);
+    assert!(
+        deleted_payload["plugin_warning"].is_null(),
+        "a disabled plugin must not warn on a deleted local marketplace folder: {deleted_payload}"
+    );
+
+    std::fs::write(
+        home.join(".claude/plugins/known_marketplaces.json"),
+        serde_json::json!({"devmap-local": {
+            "source": {"source": "file", "path": "/m/.claude-plugin/marketplace.json"},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let file_src_payload = doctor_payload(&home, &cwd);
+    assert!(
+        file_src_payload["plugin_warning"].is_null(),
+        "a disabled plugin must not warn on an unresolved `file` marketplace source: {file_src_payload}"
+    );
+}
+
 fn integrate_claude(home: &Path, project: &Path, extra: &[&str]) -> Value {
     let project_arg = project.display().to_string();
     let mut args = vec![

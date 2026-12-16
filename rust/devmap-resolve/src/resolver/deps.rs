@@ -352,6 +352,9 @@ pub(super) enum TableId {
     PhpTypeMembers = 143,
     TypeFields = 144,
     Contracts = 145,
+    CppTemplateFnFacts = 146,
+    CppBindingTypeArgs = 147,
+    CSharpNamespaceFiles = 148,
 }
 
 #[inline]

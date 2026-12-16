@@ -107,7 +107,7 @@ describe("check:workflows", () => {
     }
     const pins = {
       "actions/checkout": "3d3c42e5aac5ba805825da76410c181273ba90b1 # v7",
-      "actions/setup-node": "949feb2413d6458794dcd2491c4babbbce0c15c1 # v7",
+      "actions/setup-node": "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7",
       "actions/setup-go": "d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0",
       "actions/upload-artifact": "cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7",
       "actions/download-artifact": "9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8",
@@ -120,13 +120,19 @@ describe("check:workflows", () => {
       assert.ok(matched, name);
       return matched[1];
     };
-    for (const name of ["identity", "plan", "build-local-artifacts", "build-global-artifacts", "announce"]) {
+    for (const name of ["identity", "ci-gate", "plan", "build-local-artifacts", "build-global-artifacts", "verify-standalone-bundles", "announce"]) {
       assert.match(job(name), /"contents": "read"/, name);
       assert.doesNotMatch(job(name), /"contents": "write"/, name);
     }
+    assert.match(job("ci-gate"), /"actions": "read"/, "ci-gate must grant actions: read");
+    assert.doesNotMatch(head, /"actions": "read"/, "workflow-level permissions must not grant actions: read");
     for (const name of ["create-release", "host"]) {
       assert.match(job(name), /"contents": "write"/, name);
     }
+    assert.ok(source.includes("workflow_dispatch:"), "release.yml must support workflow_dispatch dry-run");
+    assert.ok(!source.includes("store schema 30"), "release.yml must not hardcode store schema 30");
+    assert.ok(!source.includes("(schema 30)"), "release.yml must not hardcode schema 30 in step names");
+    assert.ok(source.includes("protocols/schema-versions/v1.json"), "release.yml must read schema version from protocols/schema-versions/v1.json");
     assert.ok(source.includes("persist-credentials: false"));
     assert.ok(source.includes("dist host --steps=create"));
     assert.ok(source.includes('dist host --steps=upload --steps=release --tag="$DIST_TAG"'));

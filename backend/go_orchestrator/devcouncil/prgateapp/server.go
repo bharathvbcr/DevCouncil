@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -54,8 +55,8 @@ type prGateJob struct {
 	installation InstallationRef
 	owner        string
 	repoName     string
-	// headRef and crossRepository describe the pull request head branch for
-	// auto-fix intents; both are zero for merge_group jobs.
+	// headRef carries the pull request head branch for auto-fix intents, or
+	// MergeGroup.HeadRef as a fallback PR-number hint for merge_group jobs.
 	headRef         string
 	crossRepository bool
 }
@@ -271,6 +272,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		baseRef = normalizeBranchRef(ev.MergeGroup.BaseRef)
 		baseSHA = ev.MergeGroup.BaseSHA
 		headSHA = ev.MergeGroup.HeadSHA
+		headRef = strings.TrimSpace(ev.MergeGroup.HeadRef)
 		repository = ev.Repository
 		installation = ev.Installation
 
@@ -538,27 +540,67 @@ func (s *Server) processJob(job prGateJob) {
 }
 
 func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGateJob) ([]SiblingPR, int, []string) {
-	openPRs, err := s.cfg.GitHub.ListOpenPullRequests(ctx, token, job.owner, job.repoName, job.baseRef, MaxSiblingPRs)
+	snapshot, err := s.cfg.GitHub.QuerySiblingPRs(ctx, token, job.owner, job.repoName, job.baseRef, MaxSiblingPRs, MaxPRFilesPerPR)
 	if err != nil {
 		return nil, 0, []string{"list_open_prs_failed"}
 	}
 
-	// Exclude self (by PR number or identical head SHA).
-	var candidates []OpenPullRequest
-	for _, pr := range openPRs {
-		if job.pullNumber > 0 && pr.Number == job.pullNumber {
-			continue
-		}
-		if pr.Head.SHA == "" || pr.Head.SHA == job.headSHA {
-			continue
-		}
-		candidates = append(candidates, pr)
-		if len(candidates) >= MaxSiblingPRs {
-			break
+	var degraded []string
+	if snapshot.OpenPRsHasNextPage {
+		degraded = append(degraded, "open_prs_truncated")
+	}
+	if snapshot.MergeQueueHasNextPage {
+		degraded = append(degraded, "merge_queue_entries_truncated")
+	}
+
+	// Exclude self ONLY by PR number (for pull_request) or active merge-queue
+	// membership (for merge_group, with MergeGroup.HeadRef parsing fallback
+	// when mergeQueue is null or unsupported). Never skip distinct PRs that
+	// happen to share job.headSHA.
+	excludedPRs := make(map[int]struct{})
+	if job.pullNumber > 0 {
+		excludedPRs[job.pullNumber] = struct{}{}
+	}
+	if job.eventType == "merge_group" || job.pullNumber <= 0 {
+		if snapshot.MergeQueueAvailable && len(snapshot.MergeQueuePRNumbers) > 0 {
+			for _, num := range snapshot.MergeQueuePRNumbers {
+				if num > 0 {
+					excludedPRs[num] = struct{}{}
+				}
+			}
+		} else if num, ok := parseMergeGroupHeadRefPRNumber(job.headRef); ok {
+			excludedPRs[num] = struct{}{}
 		}
 	}
+
+	var (
+		targetPR   *GraphQLPullRequest
+		candidates []GraphQLPullRequest
+	)
+	for i := range snapshot.OpenPRs {
+		pr := snapshot.OpenPRs[i]
+		if job.pullNumber > 0 && pr.Number == job.pullNumber {
+			prCopy := pr
+			targetPR = &prCopy
+			if pr.FilesHasNextPage {
+				degraded = append(degraded, "target_pr_files_truncated")
+			}
+			continue
+		}
+		if _, excluded := excludedPRs[pr.Number]; excluded {
+			continue
+		}
+		if pr.HeadSHA == "" {
+			continue
+		}
+		if len(candidates) >= MaxSiblingPRs {
+			degraded = append(degraded, "open_prs_truncated")
+			break
+		}
+		candidates = append(candidates, pr)
+	}
 	if len(candidates) == 0 {
-		return nil, 0, nil
+		return nil, 0, dedupAndSortStrings(degraded)
 	}
 
 	// Deterministic ordering by PR number ascending.
@@ -567,69 +609,138 @@ func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGat
 	})
 
 	// For merge_group events (pullNumber == 0), select up to MaxSiblingFetches
-	// open sibling PRs on the same base branch so CLIRunner can diff target
-	// files locally and run patch-id + merge-tree checks.
+	// non-queued open sibling PRs on the same base branch so CLIRunner can diff
+	// target files locally and run patch-id + merge-tree checks.
 	if job.pullNumber <= 0 {
+		for _, pr := range candidates {
+			if pr.FilesHasNextPage {
+				degraded = append(degraded, fmt.Sprintf("sibling_files_truncated_pr_%d", pr.Number))
+			}
+		}
 		limit := len(candidates)
 		if limit > MaxSiblingFetches {
 			limit = MaxSiblingFetches
+			degraded = append(degraded, "sibling_fetches_truncated")
 		}
 		out := make([]SiblingPR, 0, limit)
 		for _, pr := range candidates[:limit] {
 			out = append(out, SiblingPR{
 				Number:  pr.Number,
-				HeadSHA: pr.Head.SHA,
-				BaseSHA: pr.Base.SHA,
+				HeadSHA: pr.HeadSHA,
+				BaseSHA: pr.BaseSHA,
 			})
 		}
-		return out, len(candidates), nil
+		return out, len(candidates), dedupAndSortStrings(degraded)
 	}
 
-	targetFiles, err := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, job.pullNumber, MaxPRFilesPerPR)
-	if err != nil {
-		return nil, len(candidates), []string{"list_target_pr_files_failed"}
-	}
-	targetSet := make(map[string]struct{}, len(targetFiles))
-	for _, f := range targetFiles {
-		if f.Filename != "" && gitrev.CheckRepoPath(f.Filename) == nil {
-			targetSet[f.Filename] = struct{}{}
+	targetSet := make(map[string]struct{})
+	if targetPR != nil {
+		for _, path := range targetPR.Files {
+			if path != "" && gitrev.CheckRepoPath(path) == nil {
+				targetSet[path] = struct{}{}
+			}
+		}
+	} else {
+		targetFiles, fileErr := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, job.pullNumber, MaxPRFilesPerPR)
+		if fileErr != nil {
+			degraded = append(degraded, "list_target_pr_files_failed")
+			return nil, len(candidates), dedupAndSortStrings(degraded)
+		}
+		for _, f := range targetFiles {
+			if f.Filename != "" && gitrev.CheckRepoPath(f.Filename) == nil {
+				targetSet[f.Filename] = struct{}{}
+			}
 		}
 	}
 	if len(targetSet) == 0 {
-		return nil, len(candidates), nil
+		return nil, len(candidates), dedupAndSortStrings(degraded)
 	}
 
-	var (
-		overlapping []SiblingPR
-		degraded    []string
-	)
+	var overlapping []SiblingPR
 	for _, pr := range candidates {
-		sibFiles, fileErr := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, pr.Number, MaxPRFilesPerPR)
-		if fileErr != nil {
-			degraded = append(degraded, fmt.Sprintf("list_sibling_files_failed_pr_%d", pr.Number))
-			continue
+		if pr.FilesHasNextPage {
+			degraded = append(degraded, fmt.Sprintf("sibling_files_truncated_pr_%d", pr.Number))
 		}
 		var shared []string
-		for _, f := range sibFiles {
-			if _, ok := targetSet[f.Filename]; ok {
-				shared = append(shared, f.Filename)
+		seenPath := make(map[string]struct{})
+		for _, path := range pr.Files {
+			if _, ok := targetSet[path]; ok {
+				if _, dup := seenPath[path]; !dup {
+					seenPath[path] = struct{}{}
+					shared = append(shared, path)
+				}
 			}
 		}
 		if len(shared) == 0 {
 			continue
 		}
+		if len(overlapping) >= MaxSiblingFetches {
+			degraded = append(degraded, "sibling_fetches_truncated")
+			break
+		}
 		sort.Strings(shared)
 		overlapping = append(overlapping, SiblingPR{
 			Number:           pr.Number,
-			HeadSHA:          pr.Head.SHA,
-			BaseSHA:          pr.Base.SHA,
+			HeadSHA:          pr.HeadSHA,
+			BaseSHA:          pr.BaseSHA,
 			OverlappingPaths: shared,
 		})
-		if len(overlapping) >= MaxSiblingFetches {
-			break
+	}
+	return overlapping, len(candidates), dedupAndSortStrings(degraded)
+}
+
+// parseMergeGroupHeadRefPRNumber extracts the pull request number from a GitHub
+// Merge Queue branch ref such as `refs/heads/gh-readonly-queue/main/pr-42-abc123`
+// or `refs/heads/gh-readonly-queue/main/pr-42`. Used only as a fallback when
+// GraphQL `repository.mergeQueue` is unavailable or returns null.
+func parseMergeGroupHeadRefPRNumber(headRef string) (int, bool) {
+	trimmed := strings.TrimSpace(headRef)
+	if trimmed == "" {
+		return 0, false
+	}
+	idx := strings.LastIndex(trimmed, "/pr-")
+	var rest string
+	if idx >= 0 {
+		rest = trimmed[idx+len("/pr-"):]
+	} else if strings.HasPrefix(trimmed, "pr-") {
+		rest = trimmed[len("pr-"):]
+	} else {
+		return 0, false
+	}
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0, false
+	}
+	num, err := strconv.Atoi(rest[:end])
+	if err != nil || num <= 0 {
+		return 0, false
+	}
+	return num, true
+}
+
+func dedupAndSortStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, s := range items {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
 		}
 	}
-	return overlapping, len(candidates), degraded
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (s *Server) checkPrivateEntitlement(ctx context.Context, job prGateJob) *CheckRunRequest {
@@ -694,36 +805,45 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, job prGateJob) *Ch
 }
 
 func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report prgate.Report) CheckRunRequest {
-	isDegraded := len(report.Degraded) > 0 ||
-		report.Summary.Degraded > 0 ||
-		len(report.Blast.Degraded) > 0 ||
-		report.Blast.Error ||
-		report.Outcome == prgate.OutcomeError
-
-	// CRITICAL INVARIANT: Degraded NEVER maps to `neutral` or `success`.
-	conclusion := "failure"
-	if report.Outcome == prgate.OutcomeSuccess && !isDegraded && report.Summary.BlockingFindings == 0 {
-		conclusion = "success"
-	}
-
-	title := buildCheckTitle(report, conclusion, isDegraded)
-
 	rendered, err := prgate.RenderScrubbed(ctx, report, s.cfg.Scrubber)
-	var summary string
 	if err != nil {
-		// Fail closed if egress scrubbing itself fails: never leak unscrubbed output
-		// and never report success when egress scrubbing failed.
-		conclusion = "failure"
-		title = "DevCouncil PR Gate: egress scrubbing failed (failing closed)"
-		summary = "Egress redaction failed while rendering the PR Gate summary; failing closed."
-	} else {
-		summary = rendered.Markdown
-		if len(summary) > MaxCheckRunSummaryBytes {
-			summary = summary[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
+		// Fail closed if egress scrubbing itself fails: never leak unscrubbed output,
+		// never publish annotations, and never report success when egress scrubbing failed.
+		return CheckRunRequest{
+			Name:       CheckRunName,
+			HeadSHA:    headSHA,
+			Status:     "completed",
+			Conclusion: "failure",
+			Output: CheckRunOutput{
+				Title:       "DevCouncil PR Gate: egress scrubbing failed (failing closed)",
+				Summary:     "Egress redaction failed while rendering the PR Gate summary; failing closed.",
+				Annotations: nil,
+			},
 		}
 	}
 
-	annotations := buildCheckAnnotations(report)
+	scrubbed := rendered.Report
+	r := scrubbed.Report()
+
+	isDegraded := len(r.Degraded) > 0 ||
+		r.Summary.Degraded > 0 ||
+		len(r.Blast.Degraded) > 0 ||
+		r.Blast.Error ||
+		r.Outcome == prgate.OutcomeError
+
+	// CRITICAL INVARIANT: Degraded NEVER maps to `neutral` or `success`.
+	conclusion := "failure"
+	if r.Outcome == prgate.OutcomeSuccess && !isDegraded && r.Summary.BlockingFindings == 0 {
+		conclusion = "success"
+	}
+
+	title := buildCheckTitle(scrubbed, conclusion, isDegraded)
+	summary := rendered.Markdown
+	if len(summary) > MaxCheckRunSummaryBytes {
+		summary = summary[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
+	}
+
+	annotations := buildCheckAnnotations(scrubbed)
 
 	return CheckRunRequest{
 		Name:       CheckRunName,
@@ -751,7 +871,8 @@ func buildDegradedCheckRun(headSHA, summary string) CheckRunRequest {
 	}
 }
 
-func buildCheckTitle(report prgate.Report, conclusion string, isDegraded bool) string {
+func buildCheckTitle(scrubbed prgate.ScrubbedReport, conclusion string, isDegraded bool) string {
+	report := scrubbed.Report()
 	if isDegraded {
 		return fmt.Sprintf("DevCouncil PR Gate: degraded (%d incomplete check(s); failing closed)", max(len(report.Degraded), report.Summary.Degraded))
 	}
@@ -761,7 +882,8 @@ func buildCheckTitle(report prgate.Report, conclusion string, isDegraded bool) s
 	return fmt.Sprintf("DevCouncil PR Gate: blocked (%d blocking finding(s))", report.Summary.BlockingFindings)
 }
 
-func buildCheckAnnotations(report prgate.Report) []CheckRunAnnotation {
+func buildCheckAnnotations(scrubbed prgate.ScrubbedReport) []CheckRunAnnotation {
+	report := scrubbed.Report()
 	var out []CheckRunAnnotation
 	for _, f := range report.Findings {
 		if len(out) >= MaxCheckRunAnnotations {
@@ -798,7 +920,7 @@ func buildCheckAnnotations(report prgate.Report) []CheckRunAnnotation {
 		if len(out) >= MaxCheckRunAnnotations {
 			break
 		}
-		if d.Path == "" {
+		if d.Path == "" || d.Path == "[withheld-secret-path]" {
 			continue
 		}
 		if err := gitrev.CheckRepoPath(d.Path); err != nil {
