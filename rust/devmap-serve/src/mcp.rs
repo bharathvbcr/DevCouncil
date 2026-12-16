@@ -8160,6 +8160,21 @@ mod cache_open_stat_and_poison_tests {
             .unwrap()
             .expect("cached docstrings");
 
+        let normalize_payload = |reply: &Value| -> Value {
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text content");
+            let mut payload: Value = serde_json::from_str(text).expect("valid JSON payload");
+            if let Some(obj) = payload.as_object_mut() {
+                obj.remove("source_freshness");
+                if let Some(rt) = obj.get_mut("related_tests").and_then(Value::as_object_mut) {
+                    rt.remove("source_freshness");
+                }
+            }
+            payload
+        };
+        let first_payload = normalize_payload(&first_reply);
+
         for i in 2..=4 {
             let reply = handle_line(&slot, &frame).await.expect("sequential call");
             assert_eq!(
@@ -8167,7 +8182,7 @@ mod cache_open_stat_and_poison_tests {
                 json!(false),
                 "call {i} failed: {reply}"
             );
-            assert_eq!(reply["result"]["content"], first_reply["result"]["content"]);
+            assert_eq!(normalize_payload(&reply), first_payload);
         }
 
         let cached_docs_after = cached_store
