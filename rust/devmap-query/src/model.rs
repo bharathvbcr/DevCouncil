@@ -749,6 +749,15 @@ pub struct CloneReport {
     /// Symbols with none: below the size floor, a kind with no comparable body,
     /// or a file no grammar parsed.
     pub unsigned_symbols: usize,
+    /// Number of LSH band buckets skipped because they exceeded `MAX_LSH_BUCKET` (256).
+    #[serde(default)]
+    pub lsh_buckets_skipped: usize,
+    /// Number of distinct candidates belonging to at least one skipped LSH bucket.
+    #[serde(default)]
+    pub lsh_candidates_affected: usize,
+    /// True when at least one LSH bucket exceeded `MAX_LSH_BUCKET` (256).
+    #[serde(default)]
+    pub lsh_incomplete: bool,
     /// Baseline comparison provenance when `--since` / `--delta` is active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_basis: Option<DeltaBasis>,

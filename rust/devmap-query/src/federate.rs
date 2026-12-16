@@ -4521,9 +4521,8 @@ fn federate_dead_in_with_limits(
             .map(|f| devmap_extract::model::confidence_millis(f.min_confidence));
         detailed.retain(|cand| {
             let (repo, file_path) = split_namespaced_path(&cand.path);
-            let conf_ok = min_millis.is_none_or(|min| {
-                devmap_extract::model::confidence_millis(cand.confidence) >= min
-            });
+            let conf_ok = min_millis
+                .is_none_or(|min| devmap_extract::model::confidence_millis(cand.confidence) >= min);
             conf_ok
                 && matches_repo(repo)
                 && matches_path(repo, file_path)

@@ -39,9 +39,9 @@ pub use bloat::{
 };
 pub use clones::{
     block_candidates_from_extractions, candidates_from_extractions, clone_coverage,
-    clone_signatures_under, group_clones, group_clones_with_options, path_is_under, CloneCandidate,
-    CloneCoverage, CloneGranularity, CloneGroup, CloneGroupOptions, CloneKind, CloneMember,
-    CloneSummary, DEFAULT_NEAR_MIN_SIMILARITY,
+    clone_group_confidence, clone_signatures_under, group_clones, group_clones_with_options,
+    path_is_under, CloneCandidate, CloneCoverage, CloneGranularity, CloneGroup, CloneGroupOptions,
+    CloneKind, CloneMember, CloneSummary, DEFAULT_NEAR_MIN_SIMILARITY, MAX_LSH_BUCKET,
 };
 pub use clustering::{detect_communities, detect_communities_with_packages, CommunityDetection};
 pub use dead_clusters::{

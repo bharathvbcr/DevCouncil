@@ -594,7 +594,9 @@ pub fn unwired_candidates(extractions: &[Extraction], edges: &[ResolvedEdge]) ->
         // Wiring evidence first, and uncounted: a file something live depends
         // on is not *excluded* from the finding, it simply is not one.
         let has_live_wiring = reached_dynamically(&ext.file_path, &dynamic_forms)
-            || in_adj[id].iter().any(|&src| unwired_reason[src as usize].is_none());
+            || in_adj[id]
+                .iter()
+                .any(|&src| unwired_reason[src as usize].is_none());
         if has_live_wiring {
             continue;
         }

@@ -618,10 +618,19 @@ fn dead_filter_min_confidence_filters_unwired_candidates_and_detailed_identicall
     // src/direct.py (direct_zero_inbound, 0.90) -> src/chained.py (peeled_dead_chain, 0.75)
     // src/cycle_a.py <-> src/cycle_b.py (isolated_import_cycle, 0.60)
     let extractions = vec![
-        extract_file("src/direct.py", "from src import chained\ndef d(): return chained.c()\n"),
+        extract_file(
+            "src/direct.py",
+            "from src import chained\ndef d(): return chained.c()\n",
+        ),
         extract_file("src/chained.py", "def c(): return 1\n"),
-        extract_file("src/cycle_a.py", "from src import cycle_b\ndef a(): return cycle_b.b()\n"),
-        extract_file("src/cycle_b.py", "from src import cycle_a\ndef b(): return cycle_a.a()\n"),
+        extract_file(
+            "src/cycle_a.py",
+            "from src import cycle_b\ndef a(): return cycle_b.b()\n",
+        ),
+        extract_file(
+            "src/cycle_b.py",
+            "from src import cycle_a\ndef b(): return cycle_a.a()\n",
+        ),
     ];
     let mut resolver = Resolver::new();
     resolver.index_extractions(&extractions);

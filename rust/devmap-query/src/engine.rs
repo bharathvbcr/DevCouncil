@@ -3892,6 +3892,17 @@ path, or `file::symbol` for both `from` and `to`"
                     ),
                 }));
             }
+            if !options.min_confidence.is_finite()
+                || options.min_confidence < 0.0
+                || options.min_confidence > 1.0
+            {
+                return Err(anyhow::Error::new(InvalidParameter {
+                    message: format!(
+                        "clone min_confidence must be a finite number in [0.0, 1.0], got {}",
+                        options.min_confidence
+                    ),
+                }));
+            }
             if options.delta && options.since.is_none() {
                 return Err(anyhow::Error::new(InvalidParameter {
                     message: "--delta requires --since <REV> to select a base revision".to_string(),
@@ -3904,6 +3915,9 @@ path, or `file::symbol` for both `from` and `to`"
                     }),
                     signed_symbols: 0,
                     unsigned_symbols: 0,
+                    lsh_buckets_skipped: 0,
+                    lsh_candidates_affected: 0,
+                    lsh_incomplete: false,
                     delta_basis: None,
                 });
             };
@@ -3996,6 +4010,9 @@ path, or `file::symbol` for both `from` and `to`"
                         groups,
                         signed_symbols,
                         unsigned_symbols: unsigned,
+                        lsh_buckets_skipped: 0,
+                        lsh_candidates_affected: 0,
+                        lsh_incomplete: false,
                         delta_basis: Some(basis),
                     });
                 }
@@ -4025,6 +4042,9 @@ path, or `file::symbol` for both `from` and `to`"
                                     groups,
                                     signed_symbols,
                                     unsigned_symbols: unsigned,
+                                    lsh_buckets_skipped: 0,
+                                    lsh_candidates_affected: 0,
+                                    lsh_incomplete: false,
                                     delta_basis: Some(basis),
                                 });
                             }
@@ -4053,6 +4073,9 @@ path, or `file::symbol` for both `from` and `to`"
                     groups,
                     signed_symbols,
                     unsigned_symbols: unsigned,
+                    lsh_buckets_skipped: 0,
+                    lsh_candidates_affected: 0,
+                    lsh_incomplete: false,
                     delta_basis,
                 });
             }
@@ -4070,11 +4093,18 @@ path, or `file::symbol` for both `from` and `to`"
                     under: &under_refs,
                 },
             );
+            let min_conf_millis = (options.min_confidence > 0.0)
+                .then(|| devmap_extract::model::confidence_millis(options.min_confidence));
             let mut matching: Vec<_> = summary
                 .groups
                 .into_iter()
                 .filter(|group| options.kind.is_none_or(|wanted| group.kind == wanted))
                 .filter(|group| group.min_nodes >= options.min_nodes)
+                .filter(|group| {
+                    min_conf_millis.is_none_or(|min| {
+                        devmap_extract::model::confidence_millis(group.confidence) >= min
+                    })
+                })
                 .filter(|group| match options.granularity {
                     devmap_analyze::CloneGranularity::Symbols => !group.is_block,
                     devmap_analyze::CloneGranularity::Blocks => group.is_block,
@@ -4108,6 +4138,9 @@ path, or `file::symbol` for both `from` and `to`"
                         groups,
                         signed_symbols: summary.signed_symbols,
                         unsigned_symbols: summary.unsigned_symbols,
+                        lsh_buckets_skipped: summary.lsh_buckets_skipped,
+                        lsh_candidates_affected: summary.lsh_candidates_affected,
+                        lsh_incomplete: summary.lsh_incomplete,
                         delta_basis,
                     });
                 };
@@ -4149,6 +4182,9 @@ path, or `file::symbol` for both `from` and `to`"
                 groups,
                 signed_symbols: summary.signed_symbols,
                 unsigned_symbols: summary.unsigned_symbols,
+                lsh_buckets_skipped: summary.lsh_buckets_skipped,
+                lsh_candidates_affected: summary.lsh_candidates_affected,
+                lsh_incomplete: summary.lsh_incomplete,
                 delta_basis,
             })
         })
@@ -4550,6 +4586,9 @@ path, or `file::symbol` for both `from` and `to`"
                         }),
                         signed_symbols: 0,
                         unsigned_symbols: 0,
+                        lsh_buckets_skipped: 0,
+                        lsh_candidates_affected: 0,
+                        lsh_incomplete: false,
                         delta_basis: None,
                     },
                     graph_intel: DiagnosticsGraphIntel {
@@ -4620,6 +4659,7 @@ path, or `file::symbol` for both `from` and `to`"
                     include_tests: options.include_tests,
                     cross_file_only: options.cross_file_only,
                     min_similarity: options.min_similarity,
+                    min_confidence: 0.0,
                     granularity: options.granularity,
                     since: options.since,
                     delta: options.delta,
@@ -6487,6 +6527,7 @@ pub struct CloneQueryOptions<'a> {
     pub include_tests: bool,
     pub cross_file_only: bool,
     pub min_similarity: f32,
+    pub min_confidence: f32,
     pub granularity: devmap_analyze::CloneGranularity,
     pub since: Option<&'a str>,
     pub delta: bool,
@@ -6502,6 +6543,7 @@ impl Default for CloneQueryOptions<'_> {
             include_tests: false,
             cross_file_only: false,
             min_similarity: devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
+            min_confidence: 0.0,
             granularity: devmap_analyze::CloneGranularity::Symbols,
             since: None,
             delta: false,
