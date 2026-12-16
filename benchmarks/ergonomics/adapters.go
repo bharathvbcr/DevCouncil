@@ -309,6 +309,7 @@ func ParseManviStream(r io.Reader) CanonicalTranscript {
 	sc.Buffer(make([]byte, 1<<20), 64<<20)
 	seq := 0
 	var finalChunks []string
+	sawTurnEnd := false
 
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
@@ -399,21 +400,37 @@ func ParseManviStream(r io.Reader) CanonicalTranscript {
 					Text: e.Text,
 				})
 			}
+		case "turn.end":
+			sawTurnEnd = true
+			finalText := strings.Join(finalChunks, "")
+			if strings.TrimSpace(finalText) != "" {
+				t.SawFinal = true
+				seq++
+				t.Events = append(t.Events, CanonicalEvent{
+					Seq:             seq,
+					Kind:            EventFinalAnswer,
+					Text:            finalText,
+					IsFinalBoundary: true,
+				})
+			}
+			finalChunks = nil
 		}
 	}
 	if err := sc.Err(); err != nil {
 		t.BadLines++
 	}
-	finalText := strings.Join(finalChunks, "")
-	if strings.TrimSpace(finalText) != "" {
-		t.SawFinal = true
-		seq++
-		t.Events = append(t.Events, CanonicalEvent{
-			Seq:             seq,
-			Kind:            EventFinalAnswer,
-			Text:            finalText,
-			IsFinalBoundary: true,
-		})
+	if !sawTurnEnd {
+		finalText := strings.Join(finalChunks, "")
+		if strings.TrimSpace(finalText) != "" {
+			t.SawFinal = true
+			seq++
+			t.Events = append(t.Events, CanonicalEvent{
+				Seq:             seq,
+				Kind:            EventFinalAnswer,
+				Text:            finalText,
+				IsFinalBoundary: true,
+			})
+		}
 	}
 	return t
 }
@@ -455,13 +472,17 @@ func classifyTool(name string, args map[string]any) string {
 	case "read", "read_file", "devcouncil_read_file":
 		return "read"
 	case "edit", "write", "multiedit", "notebookedit", "edit_file", "write_file", "patch_file",
-		"devcouncil_write_file", "devcouncil_edit_file", "devcouncil_patch_file":
+		"devcouncil_write_file", "devcouncil_edit_file", "devcouncil_patch_file", "devcouncil_delete_file":
 		return "edit"
-	case "glob", "find_files", "devcouncil_find_files", "list_dir":
+	case "glob", "find_files", "devcouncil_find_files", "list_dir", "devcouncil_list_dir":
 		return "glob"
 	case "devcouncil_batch", "devcouncil_script":
 		return "batch"
-	case "bash", "shell", "exec", "devcouncil_bash", "devcouncil_shell", "devcouncil_exec", "run_command":
+	case "devcouncil_code", "devcouncil_code_dead", "devcouncil_code_extended",
+		"devcouncil_graph_context", "devcouncil_graph_query", "devcouncil_impact":
+		return "devmap"
+	case "bash", "shell", "exec", "devcouncil_bash", "devcouncil_shell", "devcouncil_exec",
+		"devcouncil_exec_command", "run_command", "run_shell":
 		cmd := extractShellCommand(args)
 		if shellRunsGrep(cmd) {
 			return "grep"
@@ -474,8 +495,7 @@ func classifyTool(name string, args map[string]any) string {
 	if strings.HasPrefix(lower, "mcp__devmap__") ||
 		strings.HasPrefix(lower, "mcp__waylode__") ||
 		strings.HasPrefix(lower, "mcp__gitpulse__") ||
-		strings.HasPrefix(lower, "devmap_") ||
-		strings.HasPrefix(lower, "devcouncil_") {
+		strings.HasPrefix(lower, "devmap_") {
 		return "devmap"
 	}
 	return "other"

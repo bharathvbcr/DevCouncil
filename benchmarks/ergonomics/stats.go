@@ -34,6 +34,7 @@ type DeltaSummary struct {
 // GroupSummary aggregates all 4 canonical metrics for a set of runs.
 type GroupSummary struct {
 	NRuns              int           `json:"n_runs"`
+	NCompleted         int           `json:"n_completed"`
 	TotalBadLines      int           `json:"total_bad_lines"`
 	CallsToFirstUseful MetricSummary `json:"calls_to_first_useful_answer"`
 	WrongToolRate      MetricSummary `json:"wrong_tool_rate"`
@@ -200,10 +201,14 @@ func summarizeUnpairedDelta(baseVals, candVals []float64, cfg BootstrapConfig, s
 			dir = "decrease"
 		}
 	}
+	median := 0.0
+	if n > 0 {
+		median = medianFloat(candVals) - medianFloat(baseVals)
+	}
 	return DeltaSummary{
 		N:            n,
 		Mean:         m,
-		Median:       medianFloat(candVals) - medianFloat(baseVals),
+		Median:       median,
 		CI95:         [2]float64{lo, hi},
 		CILevel:      round6(1 - cfg.Alpha),
 		CrossesZero:  crosses,
@@ -213,14 +218,17 @@ func summarizeUnpairedDelta(baseVals, candVals []float64, cfg BootstrapConfig, s
 }
 
 // AggregateRuns summarizes all 4 canonical metrics across repeated runs.
+// CallsToFirstUseful is aggregated only over completed runs (HasUsefulAnswer == true).
 func AggregateRuns(runs []RunErgonomics, cfg BootstrapConfig) GroupSummary {
-	calls := make([]float64, len(runs))
+	calls := make([]float64, 0, len(runs))
 	wrong := make([]float64, len(runs))
 	grep := make([]float64, len(runs))
 	outTok := make([]float64, len(runs))
 	badLines := 0
 	for i, r := range runs {
-		calls[i] = float64(r.CallsToFirstUseful)
+		if r.HasUsefulAnswer {
+			calls = append(calls, float64(r.CallsToFirstUseful))
+		}
 		wrong[i] = r.WrongToolRate
 		grep[i] = r.GrepFallbackRate
 		outTok[i] = float64(r.ToolOutputTokens)
@@ -228,6 +236,7 @@ func AggregateRuns(runs []RunErgonomics, cfg BootstrapConfig) GroupSummary {
 	}
 	return GroupSummary{
 		NRuns:              len(runs),
+		NCompleted:         len(calls),
 		TotalBadLines:      badLines,
 		CallsToFirstUseful: summarizeMetric(calls, cfg, 1),
 		WrongToolRate:      summarizeMetric(wrong, cfg, 2),
@@ -261,13 +270,15 @@ func CompareRuns(baseLabel, candLabel string, baseline, candidate []RunErgonomic
 	sort.Strings(keys)
 
 	if len(keys) > 0 {
-		dCalls := make([]float64, len(keys))
+		dCalls := make([]float64, 0, len(keys))
 		dWrong := make([]float64, len(keys))
 		dGrep := make([]float64, len(keys))
 		dOut := make([]float64, len(keys))
 		for i, k := range keys {
 			b, c := baseMap[k], candMap[k]
-			dCalls[i] = float64(c.CallsToFirstUseful - b.CallsToFirstUseful)
+			if b.HasUsefulAnswer && c.HasUsefulAnswer {
+				dCalls = append(dCalls, float64(c.CallsToFirstUseful-b.CallsToFirstUseful))
+			}
 			dWrong[i] = c.WrongToolRate - b.WrongToolRate
 			dGrep[i] = c.GrepFallbackRate - b.GrepFallbackRate
 			dOut[i] = float64(c.ToolOutputTokens - b.ToolOutputTokens)
@@ -284,7 +295,12 @@ func CompareRuns(baseLabel, candLabel string, baseline, candidate []RunErgonomic
 		}
 	}
 
-	bCalls, cCalls := extractMetric(baseline, func(r RunErgonomics) float64 { return float64(r.CallsToFirstUseful) }), extractMetric(candidate, func(r RunErgonomics) float64 { return float64(r.CallsToFirstUseful) })
+	bCalls := extractMetricFiltered(baseline, func(r RunErgonomics) (float64, bool) {
+		return float64(r.CallsToFirstUseful), r.HasUsefulAnswer
+	})
+	cCalls := extractMetricFiltered(candidate, func(r RunErgonomics) (float64, bool) {
+		return float64(r.CallsToFirstUseful), r.HasUsefulAnswer
+	})
 	bWrong, cWrong := extractMetric(baseline, func(r RunErgonomics) float64 { return r.WrongToolRate }), extractMetric(candidate, func(r RunErgonomics) float64 { return r.WrongToolRate })
 	bGrep, cGrep := extractMetric(baseline, func(r RunErgonomics) float64 { return r.GrepFallbackRate }), extractMetric(candidate, func(r RunErgonomics) float64 { return r.GrepFallbackRate })
 	bOut, cOut := extractMetric(baseline, func(r RunErgonomics) float64 { return float64(r.ToolOutputTokens) }), extractMetric(candidate, func(r RunErgonomics) float64 { return float64(r.ToolOutputTokens) })
@@ -305,6 +321,16 @@ func extractMetric(runs []RunErgonomics, fn func(RunErgonomics) float64) []float
 	out := make([]float64, len(runs))
 	for i, r := range runs {
 		out[i] = fn(r)
+	}
+	return out
+}
+
+func extractMetricFiltered(runs []RunErgonomics, fn func(RunErgonomics) (float64, bool)) []float64 {
+	out := make([]float64, 0, len(runs))
+	for _, r := range runs {
+		if v, ok := fn(r); ok {
+			out = append(out, v)
+		}
 	}
 	return out
 }

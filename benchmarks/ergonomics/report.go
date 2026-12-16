@@ -23,14 +23,14 @@ func FormatMarkdown(rep Report) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Transcript Ergonomics Report\n\n")
 	fmt.Fprintf(&b, "- Schema: `%s`\n", rep.SchemaVersion)
-	fmt.Fprintf(&b, "- Runs analyzed: %d (bad lines: %d)\n\n", rep.Summary.NRuns, rep.Summary.TotalBadLines)
+	fmt.Fprintf(&b, "- Runs analyzed: %d (completed: %d, bad lines: %d)\n\n", rep.Summary.NRuns, rep.Summary.NCompleted, rep.Summary.TotalBadLines)
 
 	b.WriteString("## Overall Summary\n\n")
 	writeGroupTable(&b, rep.Summary)
 
 	if len(rep.Arms) > 0 {
 		b.WriteString("\n## Per-Arm Summary\n\n")
-		b.WriteString("| Arm | Runs | Calls to 1st Useful Answer (mean [95% CI]) | Wrong-Tool Rate | Grep Fallback Rate | Tool Output Tokens |\n")
+		b.WriteString("| Arm | Runs (Completed) | Calls to 1st Useful Answer (mean [95% CI]) | Wrong-Tool Rate | Grep Fallback Rate | Tool Output Tokens |\n")
 		b.WriteString("|---|---:|---|---|---|---|\n")
 		arms := make([]string, 0, len(rep.Arms))
 		for a := range rep.Arms {
@@ -39,8 +39,8 @@ func FormatMarkdown(rep Report) string {
 		sort.Strings(arms)
 		for _, a := range arms {
 			g := rep.Arms[a]
-			fmt.Fprintf(&b, "| %s | %d | %.2f [%.2f, %.2f] | %.3f [%.3f, %.3f] | %.3f [%.3f, %.3f] | %.1f [%.1f, %.1f] |\n",
-				a, g.NRuns,
+			fmt.Fprintf(&b, "| %s | %d (%d) | %.2f [%.2f, %.2f] | %.3f [%.3f, %.3f] | %.3f [%.3f, %.3f] | %.1f [%.1f, %.1f] |\n",
+				a, g.NRuns, g.NCompleted,
 				g.CallsToFirstUseful.Mean, g.CallsToFirstUseful.CI95[0], g.CallsToFirstUseful.CI95[1],
 				g.WrongToolRate.Mean, g.WrongToolRate.CI95[0], g.WrongToolRate.CI95[1],
 				g.GrepFallbackRate.Mean, g.GrepFallbackRate.CI95[0], g.GrepFallbackRate.CI95[1],
