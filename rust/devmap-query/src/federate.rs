@@ -604,16 +604,25 @@ fn admit_root(
 ) -> std::result::Result<PathBuf, String> {
     let resolved_root = lexically_normalize(&resolve_repo_root(workspace_dir, &repo.root));
     if policy.confined {
-        let base = workspace_dir
+        // Containment is decided on resolved locations only: a lexical prefix
+        // match admits `link/repo` when `link` points outside the workspace.
+        // A manifest named by a bare relative path has an empty parent, which
+        // is the current directory.
+        let dir = if workspace_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            workspace_dir
+        };
+        let canonical_root = resolved_root.canonicalize().map_err(|e| {
+            format!(
+                "repository root {} is unreadable: {e}",
+                resolved_root.display()
+            )
+        })?;
+        let inside = dir
             .canonicalize()
-            .unwrap_or_else(|_| lexically_normalize(workspace_dir));
-        let norm_base = lexically_normalize(workspace_dir);
-        let inside_lexical = resolved_root.starts_with(&norm_base);
-        let inside_canon = resolved_root
-            .canonicalize()
-            .ok()
-            .is_some_and(|c| c.starts_with(&base));
-        if !inside_lexical && !inside_canon {
+            .is_ok_and(|base| canonical_root.starts_with(base));
+        if !inside {
             return Err(format!(
                 "refused: repository root {} lies outside workspace directory {}: {} (pass --allow-external-roots to allow)",
                 resolved_root.display(),
@@ -4736,6 +4745,52 @@ mod tests {
             "{}",
             ext_status.repos_degraded[0].degraded_reason
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A confined root is admitted only when its resolved location lies inside
+    /// the manifest's resolved directory: `link/repo` under the workspace,
+    /// with `link` pointing outside it, is refused unless external roots were
+    /// allowed.
+    #[cfg(unix)]
+    #[test]
+    fn confined_roots_must_resolve_inside_the_manifest_directory() {
+        let root = scratch("canonical-confinement");
+        let ws_dir = root.join("ws");
+        let outside_repo = root.join("outside").join("repo");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&outside_repo).unwrap();
+        std::fs::create_dir_all(ws_dir.join("inside")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), ws_dir.join("link")).unwrap();
+
+        let confined = RootConfinement {
+            confined: true,
+            reason: "test".to_string(),
+        };
+        let open = RootConfinement {
+            confined: false,
+            reason: "test".to_string(),
+        };
+        let spec = |raw: &str| FederatedRepoSpec {
+            name: "r".to_string(),
+            root: PathBuf::from(raw),
+            db: None,
+        };
+
+        let err = admit_root(&ws_dir, &spec("link/repo"), &confined)
+            .expect_err("a root reached through a symlink to outside must be refused");
+        assert!(err.contains("lies outside workspace directory"), "{err}");
+        assert!(
+            admit_root(&ws_dir, &spec("link/repo"), &open).is_ok(),
+            "the external-roots opt-in still admits it"
+        );
+        assert!(admit_root(&ws_dir, &spec("inside"), &confined).is_ok());
+
+        // A manifest named by a bare relative path has an empty parent.
+        let err = admit_root(Path::new(""), &spec("/"), &confined)
+            .expect_err("a relative manifest must not admit the filesystem root");
+        assert!(err.contains("lies outside workspace directory"), "{err}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

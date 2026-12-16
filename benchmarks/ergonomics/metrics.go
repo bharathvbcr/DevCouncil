@@ -22,19 +22,39 @@ type RunErgonomics struct {
 	BadLines           int     `json:"bad_lines"`
 }
 
-// wrongToolMarkers identify harness refusals or wrong-tool failures in tool results
-// even when a runtime did not set is_error=true.
+// wrongToolMarkers identify wrong-tool, schema, policy-denial, or harness-refusal
+// failures in tool results without counting routine runtime errors (e.g., failing
+// tests, grep exit-1, or missing files).
 var wrongToolMarkers = []string{
 	"refused, not run:",
+	"harness: refused",
+	"call was refused",
+	"tool call refused",
+	"refused by the gate",
+	"refused by policy",
+	"denied by policy",
+	"policy denied",
+	"blocked by policy",
+	"policy refusal",
+	"not allowed by policy",
+	"permission denied by policy",
 	"unknown tool",
 	"tool not found",
 	"invalid tool",
+	"no such tool",
+	"tool not allowed",
+	"tool is not active",
+	"not active in this session",
+	"invalid arguments",
+	"invalid input",
+	"input validation",
+	"schema validation",
+	"missing required",
+	"additional properties",
+	"additionalproperties",
 }
 
 func isWrongToolResult(ev CanonicalEvent) bool {
-	if ev.IsError {
-		return true
-	}
 	lower := strings.ToLower(ev.Text)
 	for _, marker := range wrongToolMarkers {
 		if strings.Contains(lower, marker) {
@@ -92,9 +112,6 @@ func ComputeRunMetrics(t CanonicalTranscript) RunErgonomics {
 		}
 	}
 
-	if !foundFirstUseful {
-		out.CallsToFirstUseful = out.TotalToolCalls
-	}
 	if out.TotalToolCalls > 0 {
 		out.WrongToolRate = float64(out.WrongToolCalls) / float64(out.TotalToolCalls)
 		out.GrepFallbackRate = float64(out.GrepFallbackCalls) / float64(out.TotalToolCalls)
