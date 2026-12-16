@@ -1141,16 +1141,23 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// constructor calls in the same function. (Pull request #575 did not bump; the
 /// wave 7 merge takes 132.)
 ///
-/// v133 extends JavaScript and TypeScript extraction to emit `assigned_to`
+/// v133 adds `GoFacts::member_sites` (`Vec<GoMemberSite>`) recording non-call
+/// Go `selector_expression` sites (field accesses and method values) with their
+/// structured receiver expression and `field` identifier byte span, capped by
+/// `MAX_MEMBER_SITES`. A v132 Go row lacks `member_sites`, so Go field
+/// references would bypass `GoModel` and fall back to bare-name receiver
+/// matching.
+///
+/// v134 extends JavaScript and TypeScript extraction to emit `assigned_to`
 /// bindings for `array_type` (`T[]`, `readonly T[]` as `Array`), container
 /// generics (`Array<T>`, `ReadonlyArray<T>`, `Map<K, V>`, `ReadonlyMap<K, V>`,
 /// `Set<T>`, `ReadonlySet<T>`, `Record<K, V>`, `WeakMap<K, V>`, `WeakSet<T>`),
 /// `predefined_type` primitives (`string`, `number`, `boolean`, `bigint`,
 /// `symbol`), class field type annotations and initializers (`this.<field>`),
 /// and JS/TS literal initializers (`[]` as `Array`, string literals as
-/// `string`, regex literals as `RegExp`). A v132 JS/TS payload omits those
+/// `string`, regex literals as `RegExp`). A v133 JS/TS payload omits those
 /// bindings, leaving builtin value receivers in `uninferred_receiver`.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "133";
+pub const EXTRACTION_SCHEMA_VERSION: &str = "134";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

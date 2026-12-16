@@ -4537,7 +4537,8 @@ pub fn analyze_liveness_with_coverage(
     let supertypes = supertypes_by_type(resolution);
     let external_bases = external_supertypes(extractions, &supertypes);
 
-    // Non-exempt dead symbols (outside call-blind files) and their published
+    // Confirmed/unreferenced non-exempt dead symbols (outside call-blind files
+    // and excluding caller-uncertain 0.4-tier reports) and their published
     // confidence, used both to seed Kahn-style dead-chain peeling and to hand
     // the peeled set to `dead_clusters`.
     let mut dead_confidence: BTreeMap<String, f32> = BTreeMap::new();
@@ -4652,7 +4653,9 @@ pub fn analyze_liveness_with_coverage(
                 .flatten();
 
             let report_idx = reports.len();
+            let mut caller_uncertain = false;
             if is_ambiguously_called && !is_exported && unspared {
+                caller_uncertain = true;
                 pending.push((report_idx, ext.file_path.as_str(), sym));
                 reports.push(DeadSymbolReport {
                     symbol_name: identity,
@@ -4676,6 +4679,7 @@ pub fn analyze_liveness_with_coverage(
                     test_caller_count: None,
                 });
             } else if !is_exported && unspared && unresolved_names.contains(sym.name.as_str()) {
+                caller_uncertain = true;
                 pending.push((report_idx, ext.file_path.as_str(), sym));
                 reports.push(DeadSymbolReport {
                     symbol_name: identity,
@@ -4689,6 +4693,7 @@ pub fn analyze_liveness_with_coverage(
                     test_caller_count: None,
                 });
             } else if let Some(reason) = dispatch_reason {
+                caller_uncertain = true;
                 pending.push((report_idx, ext.file_path.as_str(), sym));
                 reports.push(DeadSymbolReport {
                     symbol_name: identity,
@@ -4797,7 +4802,7 @@ pub fn analyze_liveness_with_coverage(
                         sym.qualified_name.as_str(),
                         sym.name.as_str(),
                     ));
-                    if !guards.file_is_call_blind {
+                    if !guards.file_is_call_blind && !caller_uncertain {
                         dead_confidence.insert(sym.qualified_name.clone(), report.confidence);
                         if let Some(variants) =
                             cfg_variants_by_canonical.get(sym.qualified_name.as_str())
@@ -4929,7 +4934,9 @@ pub fn analyze_liveness_with_coverage(
                     .flatten();
 
                 let report_idx = reports.len();
+                let mut caller_uncertain = false;
                 let report = if cand.is_ambiguously_called && !cand.sym.is_exported {
+                    caller_uncertain = true;
                     pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
                     DeadSymbolReport {
                         symbol_name: cand.identity.clone(),
@@ -4956,6 +4963,7 @@ pub fn analyze_liveness_with_coverage(
                     }
                 } else if !cand.sym.is_exported && unresolved_names.contains(cand.sym.name.as_str())
                 {
+                    caller_uncertain = true;
                     pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
                     DeadSymbolReport {
                         symbol_name: cand.identity.clone(),
@@ -4969,6 +4977,7 @@ pub fn analyze_liveness_with_coverage(
                         test_caller_count: None,
                     }
                 } else if let Some(reason) = dispatch_reason {
+                    caller_uncertain = true;
                     pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
                     DeadSymbolReport {
                         symbol_name: cand.identity.clone(),
@@ -5024,14 +5033,16 @@ pub fn analyze_liveness_with_coverage(
                     cand.sym.name.as_str(),
                 ));
 
-                dead_confidence.insert(cand.sym.qualified_name.clone(), published_conf);
-                worklist.push_back(cand.sym.qualified_name.clone());
-                if let Some(variants) =
-                    cfg_variants_by_canonical.get(cand.sym.qualified_name.as_str())
-                {
-                    for variant in variants {
-                        dead_confidence.insert((*variant).to_string(), published_conf);
-                        worklist.push_back((*variant).to_string());
+                if !caller_uncertain {
+                    dead_confidence.insert(cand.sym.qualified_name.clone(), published_conf);
+                    worklist.push_back(cand.sym.qualified_name.clone());
+                    if let Some(variants) =
+                        cfg_variants_by_canonical.get(cand.sym.qualified_name.as_str())
+                    {
+                        for variant in variants {
+                            dead_confidence.insert((*variant).to_string(), published_conf);
+                            worklist.push_back((*variant).to_string());
+                        }
                     }
                 }
             }

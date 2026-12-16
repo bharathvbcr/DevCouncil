@@ -683,3 +683,251 @@ fn dead_clusters_shares_liveness_guards_and_module_private_semantics() {
         rs_scan.clusters[0]
     );
 }
+
+/// Helper: assert `caller` is reported as non-exempt with a reason matching
+/// `expected_prefix`, and `callee` is NOT peeled into `only_dead_callers`.
+fn assert_uncertain_caller_does_not_peel(
+    files: &[(&str, &str)],
+    caller: &str,
+    expected_prefix: &str,
+    callee: &str,
+) {
+    let (extractions, resolution) = resolve(files);
+    let summary = analyze(&extractions, &resolution);
+
+    let caller_report = summary
+        .dead_symbols
+        .iter()
+        .find(|r| r.symbol_name == caller && !r.is_exempt)
+        .unwrap_or_else(|| {
+            panic!(
+                "expected uncertain caller `{caller}` in dead_symbols; got: {:?}",
+                summary.dead_symbols
+            )
+        });
+    assert!(
+        caller_report
+            .exemption_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with(expected_prefix)),
+        "expected `{caller}` reason to start with `{expected_prefix}`, got: {caller_report:?}"
+    );
+
+    let callee_report = summary
+        .dead_symbols
+        .iter()
+        .find(|r| r.symbol_name == callee && !r.is_exempt);
+    assert!(
+        callee_report.is_none(),
+        "callee `{callee}` of uncertain `{expected_prefix}` caller `{caller}` must not peel: {callee_report:?}"
+    );
+}
+
+/// Uncertain 0.4-tier reports (`unresolved_namesake`, `only_ambiguous_callers`,
+/// `reached_by_dispatch`, `external_supertype`, `object_literal_member`) must
+/// not seed iterative dead-code peeling, nor mark their callees `only_dead_callers`.
+#[test]
+fn uncertain_callers_do_not_peel_their_callees() {
+    // 1. unresolved_namesake: `obj.signOut()` is unresolved, making `signOut` an
+    //    `unresolved_namesake` report; its deterministic callee `doSignOut` must not peel.
+    assert_uncertain_caller_does_not_peel(
+        &[(
+            "auth.ts",
+            "function doSignOut(): void {}\n\
+             function signOut(): void { doSignOut(); }\n\
+             export function run(obj: any): void { obj.signOut(); }\n",
+        )],
+        "signOut",
+        UNRESOLVED_NAMESAKE_REASON,
+        "doSignOut",
+    );
+
+    // 2. only_ambiguous_callers: two Python modules define `helper`, and
+    //    `main.py` calls `helper()` ambiguously; `helper`'s deterministic
+    //    callee `leaf_a` must not peel.
+    assert_uncertain_caller_does_not_peel(
+        &[
+            (
+                "pkg/a.py",
+                "def leaf_a():\n    return 1\n\n\ndef helper():\n    return leaf_a()\n",
+            ),
+            ("pkg/b.py", "def helper():\n    return 2\n"),
+            (
+                "main.py",
+                "def entry():\n    return helper()\n\n\nif __name__ == \"__main__\":\n    entry()\n",
+            ),
+        ],
+        "helper",
+        "only_ambiguous_callers",
+        "leaf_a",
+    );
+
+    // 3. reached_by_dispatch: two implementers of `Greeter.hello` called through
+    //    the interface land in `reached_by_dispatch`; `englishLeaf` called by
+    //    `English.hello` must not peel.
+    assert_uncertain_caller_does_not_peel(
+        &[(
+            "dispatch.ts",
+            "interface Greeter { hello(): string }\n\
+             function englishLeaf(): string { return \"hi\"; }\n\
+             class English implements Greeter { hello(): string { return englishLeaf(); } }\n\
+             class French implements Greeter { hello(): string { return \"salut\"; } }\n\
+             export function greetAll(g: Greeter): string { return g.hello(); }\n",
+        )],
+        "English.hello",
+        devmap_analyze::liveness::REACHED_BY_DISPATCH,
+        "englishLeaf",
+    );
+
+    // 4. external_supertype: `MyWidget` extends an unknown external base class,
+    //    so `MyWidget.paint` lands in `external_supertype`; its callee
+    //    `paintHelper` must not peel.
+    assert_uncertain_caller_does_not_peel(
+        &[(
+            "widget.ts",
+            "import { ExternalBase } from \"some-unknown-lib\";\n\
+             function paintHelper(): number { return 1; }\n\
+             class MyWidget extends ExternalBase {\n\
+               paint(): number { return paintHelper(); }\n\
+             }\n\
+             export const w = new MyWidget();\n",
+        )],
+        "MyWidget.paint",
+        EXTERNAL_SUPERTYPE,
+        "paintHelper",
+    );
+
+    // 5. object_literal_member: method on an object literal lands in
+    //    `object_literal_member`; its callee `onClickHelper` must not peel.
+    assert_uncertain_caller_does_not_peel(
+        &[(
+            "handlers.ts",
+            "function onClickHelper(): number { return 1; }\n\
+             const handlers = {\n\
+               onClick(): number { return onClickHelper(); }\n\
+             };\n\
+             export function getHandlers() { return handlers; }\n",
+        )],
+        "handlers.onClick",
+        OBJECT_LITERAL_MEMBER,
+        "onClickHelper",
+    );
+}
+
+/// Edge cases for uncertain-caller peeling exclusion:
+/// - A callee with one confirmed-dead caller and one `unresolved_namesake`
+///   caller must not peel.
+/// - A newly peeled candidate inside the Kahn loop that lands in an uncertain
+///   branch must not re-enter `dead_confidence` / `worklist` to peel its own
+///   callees.
+/// - Confirmed-dead (0.9) and `exported_unreferenced` (`module_private`) callers
+///   must continue to peel their callees into `only_dead_callers`.
+#[test]
+fn uncertain_peeling_edge_cases_and_positive_controls() {
+    // 1. Mixed callers: `sharedLeaf` is called by confirmed-dead `deadCaller`
+    //    AND `unresolved_namesake` caller `maybeLive`. Because `maybeLive` is
+    //    not confirmed dead, `sharedLeaf` must not peel.
+    let (mix_ext, mix_res) = resolve(&[(
+        "mixed.ts",
+        "function sharedLeaf(): number { return 1; }\n\
+         function deadCaller(): number { return sharedLeaf(); }\n\
+         function maybeLive(): number { return sharedLeaf(); }\n\
+         export function run(obj: any): number { return obj.maybeLive(); }\n",
+    )]);
+    let mix_summary = analyze(&mix_ext, &mix_res);
+    assert!(
+        mix_summary
+            .dead_symbols
+            .iter()
+            .any(|r| r.symbol_name == "deadCaller" && !r.is_exempt),
+        "deadCaller should be reported dead: {:?}",
+        mix_summary.dead_symbols
+    );
+    assert!(
+        mix_summary.dead_symbols.iter().any(|r| {
+            r.symbol_name == "maybeLive"
+                && !r.is_exempt
+                && r.exemption_reason.as_deref() == Some(UNRESOLVED_NAMESAKE_REASON)
+        }),
+        "maybeLive should be unresolved_namesake: {:?}",
+        mix_summary.dead_symbols
+    );
+    assert!(
+        mix_summary
+            .dead_symbols
+            .iter()
+            .all(|r| r.symbol_name != "sharedLeaf" || r.is_exempt),
+        "sharedLeaf has an uncertain caller and must not peel: {:?}",
+        mix_summary.dead_symbols
+    );
+
+    // 2. Kahn loop re-enqueue gate: `deadRoot` (0.9) -> `uncertainMid`
+    //    (peeled, but lands in `unresolved_namesake`) -> `deepLeaf`.
+    //    `uncertainMid` is reported as `unresolved_namesake`, and must NOT
+    //    re-enter the worklist to peel `deepLeaf`.
+    let (kahn_ext, kahn_res) = resolve(&[(
+        "kahn.ts",
+        "function deepLeaf(): number { return 1; }\n\
+         function uncertainMid(): number { return deepLeaf(); }\n\
+         function deadRoot(): number { return uncertainMid(); }\n\
+         export function run(obj: any): number { return obj.uncertainMid(); }\n",
+    )]);
+    let kahn_summary = analyze(&kahn_ext, &kahn_res);
+    assert!(
+        kahn_summary.dead_symbols.iter().any(|r| {
+            r.symbol_name == "uncertainMid"
+                && !r.is_exempt
+                && r.exemption_reason.as_deref() == Some(UNRESOLVED_NAMESAKE_REASON)
+        }),
+        "uncertainMid should peel into unresolved_namesake: {:?}",
+        kahn_summary.dead_symbols
+    );
+    assert!(
+        kahn_summary
+            .dead_symbols
+            .iter()
+            .all(|r| r.symbol_name != "deepLeaf" || r.is_exempt),
+        "deepLeaf must not peel through an uncertainMid re-enqueue: {:?}",
+        kahn_summary.dead_symbols
+    );
+
+    // 3. Positive control: `exported_unreferenced` (`pub(crate)` in Rust) and
+    //    confirmed-dead (0.9) callers still peel their callees into
+    //    `only_dead_callers`.
+    let (pos_ext, pos_res) = resolve(&[(
+        "src/lib.rs",
+        "pub(crate) fn module_priv_caller() -> i32 { peeled_from_mod_priv() }\n\
+         fn peeled_from_mod_priv() -> i32 { 1 }\n\
+         fn dead_caller() -> i32 { peeled_from_confirmed() }\n\
+         fn peeled_from_confirmed() -> i32 { 2 }\n",
+    )]);
+    let pos_summary = analyze(&pos_ext, &pos_res);
+    assert!(
+        pos_summary.dead_symbols.iter().any(|r| {
+            r.symbol_name == "module_priv_caller"
+                && !r.is_exempt
+                && r.exemption_reason
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with(EXPORTED_UNREFERENCED))
+        }),
+        "module_priv_caller should be exported_unreferenced: {:?}",
+        pos_summary.dead_symbols
+    );
+    for peeled in ["peeled_from_mod_priv", "peeled_from_confirmed"] {
+        let report = pos_summary
+            .dead_symbols
+            .iter()
+            .find(|r| r.symbol_name == peeled && !r.is_exempt)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected `{peeled}` to peel into only_dead_callers; got: {:?}",
+                    pos_summary.dead_symbols
+                )
+            });
+        assert_eq!(
+            report.exemption_reason.as_deref(),
+            Some(ONLY_DEAD_CALLERS_REASON),
+            "`{peeled}` must carry only_dead_callers reason: {report:?}"
+        );
+    }
+}

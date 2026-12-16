@@ -3,12 +3,21 @@ package verify
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"regexp"
 	"sort"
 	"strings"
 )
 
-var nonAlnum = regexp.MustCompile(`[^A-Za-z0-9]`)
+func stripNonAlnum(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
 
 // StableGapID mirrors Python verification.gap_ids.stable_gap_id so golden
 // fixtures keep matching across the hard cut.
@@ -20,7 +29,7 @@ func StableGapID(taskID, kind string, identity ...string) string {
 	key := taskID + "|" + kind + "|" + id
 	sum := sha256.Sum256([]byte(key))
 	digest := hex.EncodeToString(sum[:])[:10]
-	safe := nonAlnum.ReplaceAllString(kind, "")
+	safe := stripNonAlnum(kind)
 	if len(safe) > 16 {
 		safe = safe[:16]
 	}

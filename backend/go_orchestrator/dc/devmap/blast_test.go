@@ -17,7 +17,7 @@ func blastDoc(unavailable, unattributed string) string {
   "complete": false,
   "changed_files": [{"path": "rust/dc-grep/src/index.rs", "status": {"kind": "modified"}, "ranges": [{"start_line": 1, "end_line": 2, "deletion_only": false}]}],
   "files": [], "modules": [], "owners": [],
-  "impacted": [{"distance": 1, "file_path": "rust/dc-grep/src/bin/dcgrep.rs", "qualified_name": "rust/dc-grep/src/bin/dcgrep.rs::rank"}],
+  "impacted": [{"distance": 1, "file_path": "rust/dc-grep/src/bin/dcgrep.rs", "qualified_name": "rust/dc-grep/src/bin/dcgrep.rs::rank", "confidence": 0.85}],
   "seeds": [{"changed_lines": 3, "deletion_only": false, "end_line": 9, "file_path": "rust/dc-grep/src/index.rs", "qualified_name": "rust/dc-grep/src/index.rs::open", "start_line": 4}],
   "tests": [{"distance": 0, "path": "rust/dc-grep/src/index.rs"}, {"distance": 2, "path": "rust/dc-grep/tests/walk.rs"}],
   "unattributed": ` + unattributed + `,
@@ -44,7 +44,7 @@ func TestBlastDecodesEveryFieldADecisionRestsOn(t *testing.T) {
 	if len(b.Tests) != 2 || b.Tests[1].Path != "rust/dc-grep/tests/walk.rs" || b.Tests[1].Distance != 2 {
 		t.Errorf("tests = %+v", b.Tests)
 	}
-	if len(b.ChangedFiles) != 1 || b.ChangedFiles[0].Status != "modified" || len(b.Impacted) != 1 {
+	if len(b.ChangedFiles) != 1 || b.ChangedFiles[0].Status != "modified" || len(b.Impacted) != 1 || b.Impacted[0].Confidence != 0.85 {
 		t.Errorf("changed=%+v impacted=%+v", b.ChangedFiles, b.Impacted)
 	}
 	if len(b.Unattributed) != 1 || b.Unattributed[0].Reason != "outside_every_symbol" ||
@@ -212,5 +212,46 @@ func TestClientBlastFailsRatherThanReturningAnEmptyAnswer(t *testing.T) {
 	c = fake(t, map[string]string{"blast": `devmap: no index`})
 	if _, err := c.Blast(context.Background(), "HEAD~1"); err == nil {
 		t.Error("unparseable output was accepted")
+	}
+}
+
+func TestBlastImpactedConfidenceValidation(t *testing.T) {
+	for _, valid := range []string{"0", "0.25", "1"} {
+		doc := strings.Replace(blastDoc(limitIncomplete, "[]"), `"confidence": 0.85`, `"confidence": `+valid, 1)
+		b, err := DecodeBlast([]byte(doc))
+		if err != nil {
+			t.Errorf("valid confidence %s failed: %v", valid, err)
+			continue
+		}
+		if len(b.Impacted) != 1 {
+			t.Fatalf("impacted = %+v", b.Impacted)
+		}
+	}
+	// Legacy host-contract-v2 producers omit per-row confidence; decode cleanly as 1.0.
+	omitted := strings.Replace(blastDoc(limitIncomplete, "[]"), `, "confidence": 0.85`, ``, 1)
+	b, err := DecodeBlast([]byte(omitted))
+	if err != nil {
+		t.Fatalf("omitted confidence should decode cleanly for v2 compatibility: %v", err)
+	}
+	if len(b.Impacted) != 1 || b.Impacted[0].Confidence != 1.0 {
+		t.Errorf("omitted confidence decoded as %+v, want Confidence=1.0", b.Impacted)
+	}
+	for name, mutate := range map[string]func(string) string{
+		"null confidence": func(d string) string {
+			return strings.Replace(d, `"confidence": 0.85`, `"confidence": null`, 1)
+		},
+		"non-numeric confidence": func(d string) string {
+			return strings.Replace(d, `"confidence": 0.85`, `"confidence": "high"`, 1)
+		},
+		"negative confidence": func(d string) string {
+			return strings.Replace(d, `"confidence": 0.85`, `"confidence": -0.01`, 1)
+		},
+		"greater than one": func(d string) string {
+			return strings.Replace(d, `"confidence": 0.85`, `"confidence": 1.01`, 1)
+		},
+	} {
+		if _, err := DecodeBlast([]byte(mutate(blastDoc(limitIncomplete, "[]")))); err == nil {
+			t.Errorf("%s decoded", name)
+		}
 	}
 }

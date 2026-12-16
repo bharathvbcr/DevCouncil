@@ -45,5 +45,6 @@ exported_unreferenced	app/src/main/java/com/fx/app/Greeter.kt::Door	only used by
 exported_unreferenced	app/src/main/java/com/fx/app/Greeter.kt::English	only constructed in greetAll (Greeter.kt:19), which nothing calls
 exported_unreferenced	app/src/main/java/com/fx/app/Greeter.kt::Greeter	only named by greetAll, which nothing calls
 exported_unreferenced	app/src/main/java/com/fx/app/Greeter.kt::Greeter.hello	only callers Greeter.greet and greetAll, both dead
-exported_unreferenced	app/src/main/java/com/fx/app/HabitFilter.kt::FilterTemplate	only used by filterTemplates, which nothing calls
-exported_unreferenced	app/src/main/java/com/fx/app/HabitFilter.kt::FilterTemplate.name	only read by matchesFilterTerm, reached only from the dead filterTemplates
+# FilterTemplate and FilterTemplate.name are referenced by FilterTemplate.matchesFilterTerm
+# (unresolved_namesake due to template::matchesFilterTerm), so they no longer peel once
+# uncertain 0.4-tier callers are excluded from dead-code peeling.

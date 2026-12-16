@@ -22,7 +22,7 @@ type FileInfo struct {
 }
 
 func parseName(name string) (stem string, live, ok bool) {
-	if m := archiveRE.FindStringSubmatch(name); m != nil {
+	if m := archiveRE().FindStringSubmatch(name); m != nil {
 		return m[1], false, true
 	}
 	if strings.HasSuffix(name, ".log") && len(name) > len(".log") {
