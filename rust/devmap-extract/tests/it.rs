@@ -100,6 +100,8 @@ mod js_object_facts;
 #[cfg(feature = "parse")]
 mod js_ts_builtin_bindings;
 #[cfg(feature = "parse")]
+mod js_ts_collection_element_types;
+#[cfg(feature = "parse")]
 mod kotlin_followups;
 #[cfg(feature = "parse")]
 mod kotlin_node_recall;

@@ -830,6 +830,16 @@ pub(super) fn collect_site_bindings<'tree>(
     let mut parameters: HashMap<usize, BTreeSet<String>> = HashMap::new();
     // Rust only; built lazily per block, so it costs nothing elsewhere.
     let mut binders = crate::rustlocal::Binders::new(source);
+    // JS/TS/TSX only; built lazily per block to avoid O(N^2) scans on large blocks.
+    // Skip entirely when the file has no JS_ELEMENT_SLOT collection declarations.
+    let has_js_elements = matches!(lang, "javascript" | "typescript" | "tsx")
+        && references.iter().any(|r| {
+            r.kind == ReferenceKind::Type
+                && r.assigned_to
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with(crate::model::JS_ELEMENT_SLOT))
+        });
+    let mut js_blocks = JsBlockIndex::default();
     let inputs = calls
         .iter()
         .map(|call| {
@@ -868,6 +878,7 @@ pub(super) fn collect_site_bindings<'tree>(
             continue;
         };
         let mut ancestor = bounded_parent(node);
+        let mut emitted_binding = false;
         while let Some(scope) = ancestor {
             let swift_scope = lang == "swift" && crate::swiftscope::is_scope(scope);
             if is_callable_node(scope) || swift_scope || java_constructor(lang, scope) {
@@ -1029,6 +1040,17 @@ pub(super) fn collect_site_bindings<'tree>(
                                 && declared_type.is_none())
                             .then(|| kotlin_lambda_param_of(scope, source, name))
                             .flatten();
+                            let element_of = (has_js_elements && declared_type.is_none())
+                                .then(|| {
+                                    js_ts_element_of_at(
+                                        node,
+                                        Some(scope),
+                                        source,
+                                        name,
+                                        &mut js_blocks,
+                                    )
+                                })
+                                .flatten();
                             sites.insert(LocalBinding {
                                 start_byte: span.start_byte,
                                 name: name.to_string(),
@@ -1036,15 +1058,30 @@ pub(super) fn collect_site_bindings<'tree>(
                                 declared_type,
                                 initializer,
                                 held_by,
-                                element_of: None,
+                                element_of,
                                 lambda_param_of,
                             });
+                            emitted_binding = true;
                         }
                         break;
                     }
                 }
             }
             ancestor = bounded_parent(scope);
+        }
+        if !emitted_binding && has_js_elements {
+            if let Some(coll) = js_ts_element_of_at(node, None, source, name, &mut js_blocks) {
+                sites.insert(LocalBinding {
+                    start_byte: span.start_byte,
+                    name: name.to_string(),
+                    scope: Some(file_symbol_name.to_string()),
+                    declared_type: None,
+                    initializer: None,
+                    held_by: None,
+                    element_of: Some(coll),
+                    lambda_param_of: None,
+                });
+            }
         }
     }
     if matches!(lang, "javascript" | "typescript" | "tsx") {
@@ -3217,6 +3254,622 @@ pub(super) fn js_literal_initializer_type(mut node: Node) -> Option<&'static str
         "regex" => Some("RegExp"),
         _ => None,
     }
+}
+
+/// Whether `name` is a JS/TS primitive, special type, or builtin container/utility
+/// type that must not be emitted as a nominal collection element type.
+fn ts_is_non_nominal_element_type(name: &str) -> bool {
+    matches!(
+        name,
+        "any"
+            | "unknown"
+            | "never"
+            | "void"
+            | "null"
+            | "undefined"
+            | "object"
+            | "string"
+            | "number"
+            | "boolean"
+            | "bigint"
+            | "symbol"
+            | "Array"
+            | "ReadonlyArray"
+            | "Set"
+            | "ReadonlySet"
+            | "Map"
+            | "ReadonlyMap"
+            | "WeakMap"
+            | "WeakSet"
+            | "Record"
+            | "Promise"
+            | "Function"
+            | "Object"
+            | "Date"
+            | "RegExp"
+            | "Error"
+            | "Readonly"
+            | "Partial"
+            | "Required"
+            | "Pick"
+            | "Omit"
+            | "Exclude"
+            | "Extract"
+            | "NonNullable"
+            | "ReturnType"
+            | "Parameters"
+            | "InstanceType"
+    )
+}
+
+/// Whether `name` is declared as a generic type parameter (`<T>`) on any
+/// enclosing TypeScript function, method, class, interface, or type alias.
+fn ts_is_enclosing_type_parameter(node: Node, source: &str, name: &str) -> bool {
+    let mut current = Some(node);
+    for _ in 0..64 {
+        let Some(cur) = current else {
+            break;
+        };
+        if let Some(params) = cur.child_by_field_name("type_parameters") {
+            let mut cursor = params.walk();
+            for child in params.named_children(&mut cursor) {
+                if child.kind() == "type_parameter" {
+                    let param_name = child
+                        .child_by_field_name("name")
+                        .or_else(|| child.named_child(0));
+                    if let Some(param_name) = param_name {
+                        if get_node_text(param_name, source).trim() == name {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        current = bounded_parent(cur);
+    }
+    false
+}
+
+/// Extract a single nominal `type_identifier` from an element type node,
+/// peeling parentheses, `readonly`, `Readonly<T>`, and single-non-nullish
+/// unions (`T | null`). Fails closed on multi-type unions, tuples,
+/// intersections, inline object types, primitives, `any`/`unknown`, nested
+/// arrays, and enclosing generic type parameters.
+fn ts_unwrap_nominal_element_type(mut node: Node, source: &str) -> Option<String> {
+    for _ in 0..8 {
+        match node.kind() {
+            "parenthesized_type" | "readonly_type" => {
+                node = node.named_child(0)?;
+            }
+            "union_type" => {
+                node = ts_single_non_nullish_union_member(node, source)?;
+            }
+            "generic_type" => {
+                let head = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.named_child(0))?;
+                if get_node_text(head, source) != "Readonly" {
+                    return None;
+                }
+                let args = node.child_by_field_name("type_arguments")?;
+                if args.named_child_count() != 1 {
+                    return None;
+                }
+                node = args.named_child(0)?;
+            }
+            "type_identifier" => {
+                let name = get_node_text(node, source);
+                if !is_user_ident(&name)
+                    || ts_is_non_nominal_element_type(&name)
+                    || ts_is_enclosing_type_parameter(node, source, &name)
+                {
+                    return None;
+                }
+                return Some(name);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Explicit nominal element type `T` from a TypeScript collection annotation:
+/// `T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`, `Set<T>`,
+/// `ReadonlySet<T>`, and nullable single-type forms like `T[] | null`.
+pub(super) fn ts_type_annotation_collection_element(
+    mut node: Node,
+    source: &str,
+) -> Option<String> {
+    for _ in 0..8 {
+        match node.kind() {
+            "type_annotation" | "parenthesized_type" | "readonly_type" => {
+                node = node.named_child(0)?;
+            }
+            "union_type" => {
+                node = ts_single_non_nullish_union_member(node, source)?;
+            }
+            "array_type" => {
+                let elem = node.named_child(0)?;
+                return ts_unwrap_nominal_element_type(elem, source);
+            }
+            "generic_type" => {
+                let head = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.named_child(0))?;
+                let head_name = get_node_text(head, source);
+                if !matches!(
+                    head_name.as_str(),
+                    "Array" | "ReadonlyArray" | "Set" | "ReadonlySet"
+                ) {
+                    return None;
+                }
+                let args = node.child_by_field_name("type_arguments")?;
+                if args.named_child_count() != 1 {
+                    return None;
+                }
+                let elem = args.named_child(0)?;
+                return ts_unwrap_nominal_element_type(elem, source);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Explicit nominal element type `T` from `new Set<T>()` or `new Array<T>()`.
+pub(super) fn ts_new_collection_element(mut node: Node, source: &str) -> Option<String> {
+    for _ in 0..4 {
+        if node.kind() == "parenthesized_expression" {
+            node = node.named_child(0)?;
+        } else {
+            break;
+        }
+    }
+    if node.kind() != "new_expression" {
+        return None;
+    }
+    let ctor = node.child_by_field_name("constructor")?;
+    if ctor.kind() != "identifier" {
+        return None;
+    }
+    let ctor_name = get_node_text(ctor, source);
+    if !matches!(ctor_name.as_str(), "Set" | "Array") {
+        return None;
+    }
+    let args = node.child_by_field_name("type_arguments")?;
+    if args.named_child_count() != 1 {
+        return None;
+    }
+    let elem = args.named_child(0)?;
+    ts_unwrap_nominal_element_type(elem, source)
+}
+
+/// Extract the collection receiver name (`nodes` or `this.nodes`) from a JS/TS
+/// collection expression, unwrapping parentheses, non-null assertions,
+/// single-spread copies (`[...nodes]`), and element-preserving array methods
+/// (`.filter`, `.slice`, `.sort`, `.reverse`, `.toSorted`, `.toReversed`).
+fn js_collection_receiver_name(mut node: Node, source: &str) -> Option<String> {
+    for _ in 0..6 {
+        match node.kind() {
+            "parenthesized_expression" | "non_null_expression" => {
+                node = node.named_child(0)?;
+            }
+            "array" if node.named_child_count() == 1 => {
+                let only = node.named_child(0)?;
+                if only.kind() == "spread_element" {
+                    node = only.named_child(0)?;
+                } else {
+                    return None;
+                }
+            }
+            "call_expression" => {
+                let func = node.child_by_field_name("function")?;
+                if func.kind() != "member_expression" {
+                    return None;
+                }
+                let prop = func.child_by_field_name("property")?;
+                let method = get_node_text(prop, source);
+                if matches!(
+                    method.as_str(),
+                    "filter" | "slice" | "sort" | "reverse" | "toSorted" | "toReversed"
+                ) {
+                    node = func.child_by_field_name("object")?;
+                } else {
+                    return None;
+                }
+            }
+            _ => break,
+        }
+    }
+    match node.kind() {
+        "identifier" => {
+            let name = get_node_text(node, source);
+            is_user_ident(&name).then_some(name)
+        }
+        "member_expression" => {
+            let obj = node.child_by_field_name("object")?;
+            let prop = node.child_by_field_name("property")?;
+            if obj.kind() == "this" && prop.kind() == "property_identifier" {
+                let field = get_node_text(prop, source);
+                is_user_ident(&field).then(|| format!("this.{field}"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether `pattern` (identifier or destructuring pattern) binds `name`.
+fn js_pattern_binds_name(pattern: Node, source: &str, name: &str) -> bool {
+    if pattern.kind() == "identifier" {
+        return get_node_text(pattern, source) == name;
+    }
+    js_pattern_bound_names(pattern, source)
+        .iter()
+        .any(|bound| bound == name)
+}
+
+/// Lazily cached index of direct `variable_declarator`s per JS/TS block node,
+/// keyed by `(block_id -> (bound_name -> [(decl_end_byte, declarator_node)]))`
+/// in source order so repeated lookups across thousands of sites stay linear.
+#[derive(Default)]
+struct JsBlockIndex<'tree> {
+    blocks: HashMap<usize, HashMap<String, Vec<(usize, Node<'tree>)>>>,
+}
+
+impl<'tree> JsBlockIndex<'tree> {
+    fn last_preceding_declarator(
+        &mut self,
+        block: Node<'tree>,
+        before_byte: usize,
+        source: &str,
+        name: &str,
+    ) -> Option<Node<'tree>> {
+        let entry = self.blocks.entry(block.id()).or_insert_with(|| {
+            let mut map: HashMap<String, Vec<(usize, Node<'tree>)>> = HashMap::new();
+            let mut cursor = block.walk();
+            for stmt in block.named_children(&mut cursor) {
+                let decl_node = if stmt.kind() == "export_statement" {
+                    stmt.child_by_field_name("declaration").unwrap_or(stmt)
+                } else {
+                    stmt
+                };
+                if !matches!(
+                    decl_node.kind(),
+                    "lexical_declaration" | "variable_declaration"
+                ) {
+                    continue;
+                }
+                let mut d_cur = decl_node.walk();
+                for child in decl_node.named_children(&mut d_cur) {
+                    if child.kind() != "variable_declarator" {
+                        continue;
+                    }
+                    let Some(target) = child.child_by_field_name("name") else {
+                        continue;
+                    };
+                    if target.kind() == "identifier" {
+                        map.entry(get_node_text(target, source))
+                            .or_default()
+                            .push((child.end_byte(), child));
+                    } else {
+                        for bound in js_pattern_bound_names(target, source) {
+                            map.entry(bound)
+                                .or_default()
+                                .push((child.end_byte(), child));
+                        }
+                    }
+                }
+            }
+            map
+        });
+        let list = entry.get(name)?;
+        let idx = list.partition_point(|(end_byte, _)| *end_byte <= before_byte);
+        idx.checked_sub(1).map(|i| list[i].1)
+    }
+}
+
+/// Inspect a JS/TS callable's parameters for `name`, returning
+/// `(param_index, has_type_annotation, is_simple_identifier, param_node)`.
+fn js_callable_param_info<'a>(
+    callable: Node<'a>,
+    source: &str,
+    name: &str,
+) -> Option<(usize, bool, bool, Node<'a>)> {
+    if let Some(single) = callable.child_by_field_name("parameter") {
+        if single.kind() == "identifier" && get_node_text(single, source) == name {
+            return Some((0, false, true, single));
+        }
+    }
+    let params = callable.child_by_field_name("parameters")?;
+    let mut cursor = params.walk();
+    let mut idx = 0usize;
+    for child in params.named_children(&mut cursor) {
+        match child.kind() {
+            "identifier" => {
+                if get_node_text(child, source) == name {
+                    return Some((idx, false, true, child));
+                }
+                idx += 1;
+            }
+            "required_parameter" | "optional_parameter" | "typed_parameter" => {
+                let pattern = child
+                    .child_by_field_name("pattern")
+                    .or_else(|| child.child_by_field_name("name"));
+                if let Some(pat) = pattern {
+                    if js_pattern_binds_name(pat, source, name) {
+                        let has_type = child.child_by_field_name("type").is_some();
+                        let is_simple = pat.kind() == "identifier";
+                        return Some((idx, has_type, is_simple, child));
+                    }
+                }
+                idx += 1;
+            }
+            "rest_pattern" | "assignment_pattern" | "object_pattern" | "array_pattern" => {
+                if js_pattern_binds_name(child, source, name) {
+                    return Some((idx, false, false, child));
+                }
+                idx += 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether `for_in_statement` is a `for..of` loop (not `for..in`).
+fn js_for_in_is_of(for_node: Node) -> bool {
+    for i in 0..for_node.child_count() {
+        if let Some(child) = for_node.child(u32::try_from(i).unwrap_or(u32::MAX)) {
+            if !child.is_named() {
+                if child.kind() == "of" {
+                    return true;
+                }
+                if child.kind() == "in" {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Verify that `coll` (a bare identifier referenced at `binder`) is not lexically
+/// shadowed by an untyped/non-collection local or parameter, nor declared only
+/// inside an anonymous callable whose bindings are not indexed in the outer scope.
+fn js_ts_collection_binding_valid_at<'tree>(
+    binder: Node<'tree>,
+    source: &str,
+    coll: &str,
+    js_blocks: &mut JsBlockIndex<'tree>,
+) -> bool {
+    if coll.starts_with("this.") {
+        return true;
+    }
+    let mut current = bounded_parent(binder);
+    for _ in 0..64 {
+        let Some(node) = current else {
+            break;
+        };
+        match node.kind() {
+            "for_in_statement" => {
+                if let (Some(left), Some(body)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("body"),
+                ) {
+                    if body.start_byte() <= binder.start_byte()
+                        && binder.end_byte() <= body.end_byte()
+                        && js_pattern_binds_name(left, source, coll)
+                    {
+                        return false;
+                    }
+                }
+            }
+            "statement_block" | "program" | "switch_case" | "switch_default" => {
+                if let Some(decl) =
+                    js_blocks.last_preceding_declarator(node, binder.start_byte(), source, coll)
+                {
+                    if js_node_in_anonymous_callable(decl, source) {
+                        return false;
+                    }
+                    let has_elem = decl
+                        .child_by_field_name("type")
+                        .and_then(|ty| ts_type_annotation_collection_element(ty, source))
+                        .is_some()
+                        || decl
+                            .child_by_field_name("value")
+                            .and_then(|val| ts_new_collection_element(val, source))
+                            .is_some();
+                    return has_elem;
+                }
+            }
+            "arrow_function"
+            | "function_expression"
+            | "function_declaration"
+            | "method_definition"
+            | "generator_function"
+            | "generator_function_declaration" => {
+                if let Some((_, _, is_simple, param_node)) =
+                    js_callable_param_info(node, source, coll)
+                {
+                    if !is_simple || callable_binding_name(node, source).is_none() {
+                        return false;
+                    }
+                    return param_node
+                        .child_by_field_name("type")
+                        .and_then(|ty| ts_type_annotation_collection_element(ty, source))
+                        .is_some();
+                }
+            }
+            _ => {}
+        }
+        current = bounded_parent(node);
+    }
+    true
+}
+
+/// If `callable` is an anonymous callback passed as the first argument to a
+/// standard array/set iteration call (`coll.map(...)`, `coll.filter(...)`,
+/// `coll.forEach(...)`, `coll.find(...)`, `coll.some(...)`, `coll.every(...)`,
+/// `coll.flatMap(...)`, or `coll.sort(...)`), return `(call_expr, coll_name)`
+/// when `param_idx` is an element parameter of that method.
+fn js_callback_collection_source<'a>(
+    callable: Node<'a>,
+    param_idx: usize,
+    source: &str,
+) -> Option<(Node<'a>, String)> {
+    let mut arg_node = callable;
+    for _ in 0..4 {
+        let parent = bounded_parent(arg_node)?;
+        if parent.kind() == "parenthesized_expression" {
+            arg_node = parent;
+        } else {
+            break;
+        }
+    }
+    let args = bounded_parent(arg_node)?;
+    if args.kind() != "arguments" {
+        return None;
+    }
+    if args.named_child(0)?.id() != arg_node.id() {
+        return None;
+    }
+    let call_expr = bounded_parent(args)?;
+    if call_expr.kind() != "call_expression" {
+        return None;
+    }
+    let func = call_expr.child_by_field_name("function")?;
+    if func.kind() != "member_expression" {
+        return None;
+    }
+    let prop = func.child_by_field_name("property")?;
+    let method = get_node_text(prop, source);
+    let admissible = match method.as_str() {
+        "map" | "filter" | "forEach" | "find" | "some" | "every" | "flatMap" => param_idx == 0,
+        "sort" => param_idx == 0 || param_idx == 1,
+        _ => false,
+    };
+    if !admissible {
+        return None;
+    }
+    let object = func.child_by_field_name("object")?;
+    let coll = js_collection_receiver_name(object, source)?;
+    Some((call_expr, coll))
+}
+
+/// Resolve the collection receiver name (`nodes` or `this.nodes`) whose element
+/// type flows into `name` at `use_node` in JS/TS/Svelte, respecting lexical
+/// shadowing across nested blocks and callables.
+fn js_ts_element_of_at<'tree>(
+    use_node: Node<'tree>,
+    stop_scope: Option<Node<'tree>>,
+    source: &str,
+    name: &str,
+    js_blocks: &mut JsBlockIndex<'tree>,
+) -> Option<String> {
+    let mut current = bounded_parent(use_node);
+    for _ in 0..64 {
+        let Some(node) = current else {
+            break;
+        };
+        match node.kind() {
+            "for_in_statement" => {
+                if let (Some(left), Some(body)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("body"),
+                ) {
+                    if body.start_byte() <= use_node.start_byte()
+                        && use_node.end_byte() <= body.end_byte()
+                        && js_pattern_binds_name(left, source, name)
+                    {
+                        if left.kind() != "identifier" || !js_for_in_is_of(node) {
+                            return None;
+                        }
+                        let right = node.child_by_field_name("right")?;
+                        let coll = js_collection_receiver_name(right, source)?;
+                        return js_ts_collection_binding_valid_at(node, source, &coll, js_blocks)
+                            .then_some(coll);
+                    }
+                }
+            }
+            "statement_block" | "program" | "switch_case" | "switch_default" => {
+                if let Some(decl) =
+                    js_blocks.last_preceding_declarator(node, use_node.start_byte(), source, name)
+                {
+                    let target = decl.child_by_field_name("name")?;
+                    if target.kind() != "identifier" || decl.child_by_field_name("type").is_some() {
+                        return None;
+                    }
+                    let mut val = decl.child_by_field_name("value")?;
+                    for _ in 0..4 {
+                        if matches!(
+                            val.kind(),
+                            "parenthesized_expression" | "non_null_expression"
+                        ) {
+                            val = val.named_child(0)?;
+                        } else {
+                            break;
+                        }
+                    }
+                    let coll = match val.kind() {
+                        "subscript_expression" => {
+                            let obj = val.child_by_field_name("object")?;
+                            js_collection_receiver_name(obj, source)?
+                        }
+                        "call_expression" => {
+                            let func = val.child_by_field_name("function")?;
+                            if func.kind() != "member_expression" {
+                                return None;
+                            }
+                            let prop = func.child_by_field_name("property")?;
+                            if get_node_text(prop, source) != "at" {
+                                return None;
+                            }
+                            let args = val.child_by_field_name("arguments")?;
+                            if args.named_child_count() != 1 {
+                                return None;
+                            }
+                            let obj = func.child_by_field_name("object")?;
+                            js_collection_receiver_name(obj, source)?
+                        }
+                        _ => return None,
+                    };
+                    return js_ts_collection_binding_valid_at(decl, source, &coll, js_blocks)
+                        .then_some(coll);
+                }
+            }
+            "arrow_function"
+            | "function_expression"
+            | "function_declaration"
+            | "method_definition"
+            | "generator_function"
+            | "generator_function_declaration" => {
+                if let Some((param_idx, has_type, is_simple, _)) =
+                    js_callable_param_info(node, source, name)
+                {
+                    if !is_simple || has_type {
+                        return None;
+                    }
+                    if matches!(node.kind(), "arrow_function" | "function_expression") {
+                        let (call_expr, coll) =
+                            js_callback_collection_source(node, param_idx, source)?;
+                        return js_ts_collection_binding_valid_at(
+                            call_expr, source, &coll, js_blocks,
+                        )
+                        .then_some(coll);
+                    }
+                    return None;
+                }
+                if stop_scope.is_some_and(|s| s.id() == node.id()) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        current = bounded_parent(node);
+    }
+    None
 }
 
 /// Whether a Python identifier sits in a type annotation (`x: T`, `-> T`).

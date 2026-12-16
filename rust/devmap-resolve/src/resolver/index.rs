@@ -1929,6 +1929,56 @@ impl Resolver {
                 let Some(raw_receiver) = &reference.assigned_to else {
                     continue;
                 };
+                if family == LangFamily::JsTs && reference.kind == ReferenceKind::Type {
+                    if let Some(stripped) =
+                        raw_receiver.strip_suffix(devmap_extract::model::JS_ELEMENT_SLOT)
+                    {
+                        if !reference.name.is_empty() {
+                            if stripped.starts_with("this.") {
+                                let scope = reference.enclosing_symbol.as_deref();
+                                let owner_scope = scope
+                                    .and_then(|s| {
+                                        self.jsts_enclosing_or_self_class(&ext.file_path, s)
+                                    })
+                                    .map(|owner| format!("{}::{}", ext.file_path, owner));
+                                if let Some(target_scope) = owner_scope.as_deref().or(scope) {
+                                    let key = format!(
+                                        "{}:{}:{}@elem",
+                                        ext.file_path, target_scope, stripped
+                                    );
+                                    Self::bind_receiver(
+                                        &mut self.declared_types,
+                                        &mut self.poisoned_receiver_keys,
+                                        key,
+                                        &reference.name,
+                                    );
+                                }
+                            } else {
+                                let scope = reference.enclosing_symbol.as_deref();
+                                if let Some(scope) = scope {
+                                    let key =
+                                        format!("{}:{}:{}@elem", ext.file_path, scope, stripped);
+                                    Self::bind_receiver(
+                                        &mut self.declared_types,
+                                        &mut self.poisoned_receiver_keys,
+                                        key,
+                                        &reference.name,
+                                    );
+                                }
+                                if scope.is_none() || scope == Some(ext.file_path.as_str()) {
+                                    let key = format!("{}:{}@elem", ext.file_path, stripped);
+                                    Self::bind_receiver(
+                                        &mut self.declared_types,
+                                        &mut self.poisoned_receiver_keys,
+                                        key,
+                                        &reference.name,
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let (receiver_str, is_js_builtin_slot, is_js_literal_slot) =
                     if family == LangFamily::JsTs && reference.kind == ReferenceKind::Type {
                         if let Some(stripped) =

@@ -139,7 +139,13 @@ use super::*;
 /// it, and JS/TS function-scoped declared types no longer write the file-wide
 /// `@type` fallback, so stored JS/TS edges and unresolved classes are stale.
 /// (Pull request #587 did not bump; the wave 12 merge takes 25.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "25";
+/// 26: `LocalBinding.element_of` resolution extends from `LangFamily::Swift`
+/// to `LangFamily::JsTs`, resolving JS/TS/Svelte `for..of`, array/set
+/// callback, and indexed collection element receivers against
+/// `JS_ELEMENT_SLOT` (`@elem`) facts from extraction v136 to unique visible
+/// nominal classes, interfaces, or structs, so stored JS/TS and Svelte edges
+/// and unresolved classes are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "26";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
