@@ -7,6 +7,16 @@ availability; it does not certify every platform, editor session or release.
 
 ## Current surfaces
 
+<!-- BEGIN GENERATED: project-status-surfaces -->
+| Surface | Live Registry Count / Version | Source of Truth |
+|---|---|---|
+| DevMap CLI subcommands | 63 subcommands | `rust/devmap-cli/src/cli.rs` (`Cli::command()`) |
+| DevMap MCP server | 34 tools (11 core) | `rust/devmap-serve/src/mcp.rs` (`TOOLS`, `CORE_TOOL_NAMES`) |
+| DevMap SQLite store | Schema 42 (reader floor 30), extraction schema 129 | `rust/devmap-store/src/schema.rs` (`CURRENT_SCHEMA_VERSION`) |
+| Go host CLI | 29 subcommands | `backend/go_orchestrator/cmd/devcouncil/main.go` (`commands`) |
+| Go host MCP server | 9 tools | `backend/go_orchestrator/dc/toolspecs.go` (`SharedToolSpecs()`) |
+<!-- END GENERATED: project-status-surfaces -->
+
 | Surface | Implementation | Practical boundary |
 |---|---|---|
 | Code intelligence | Rust `devc-map` (`dc-map` / `devmap`) pipeline, CLI, 34-tool MCP, watcher, `doc-drift`, `lean-tcb`, `cache` (relay pack/unpack/push/pull), `seed --stacked` (`stack_lease.json`), 11-tier resolution ladder (`rung`), Blake3 CAS AST store (`cas`), per-worktree delta overlay (`overlay`), and `devmap-store::csr` zero-copy `mmap` CSR storage | Static evidence (extraction schema 129; source identity folds byte length); store schema 42 (reader floor 30); resolution budgets; damaged store refusal; FIFO-safe matcher config read & Codex plugin preflight; queries can be capped |
@@ -38,7 +48,7 @@ Old Python 0.4.x release notes belong to a different runtime lineage.
 | Wiki / OKF / dashboard / corpus commands | Retired; managed guides and code navigation cover related needs, not full feature parity |
 | Provider routing, advisor setup, debate roles | Configure in the consuming harness |
 | DevCouncil lifecycle write/stop hooks | Retired no-op compatibility and cleanup controls |
-| Old MCP file-write, shell, scope-update and rollback tools | Absent from the eight-tool Go host |
+| Old MCP file-write, shell, scope-update and rollback tools | Absent from the nine-tool Go host |
 | Python SCA and GitHub Checks writers (`GAP-P7-SCA-LOST`, `GAP-P7-GITHUB-LOST`) | DevCouncil builds neither in Go. Waylode Insights Health (formerly GitPulse Insights, `src-tauri/src/analyzer/deps.rs`) runs local dependency audits on open, and Waylode (`src-tauri/src/workbench/verify_status.rs`, `src/lib/components/TaskVerification.svelte`) posts Manvi's task verdict as the `devcouncil/verify` commit status and optional PR comment via `gh api` (opt-in per repository, desktop action only; no Checks API run without a GitHub App) |
 
 ## Evidence and open work

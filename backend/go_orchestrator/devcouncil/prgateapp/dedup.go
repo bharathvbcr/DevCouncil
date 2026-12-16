@@ -437,19 +437,20 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 	}
 
 	summary := b.String()
-	if s.cfg.Scrubber != nil {
-		scrubbed, err := s.cfg.Scrubber.Scrub(ctx, summary)
-		if err != nil {
-			conclusion = "failure"
-			title = "DevCouncil PR Dedup: egress scrubbing failed (failing closed)"
-			summary = "Egress redaction failed while rendering the PR Dedup summary; failing closed."
-		} else {
-			summary = scrubbed
+	scrubbed, err := s.cfg.Scrubber.Scrub(ctx, summary)
+	if err != nil {
+		return CheckRunRequest{
+			Name:       DedupCheckRunName,
+			HeadSHA:    headSHA,
+			Status:     "completed",
+			Conclusion: "failure",
+			Output: CheckRunOutput{
+				Title:   "DevCouncil PR Dedup: egress scrubbing failed (failing closed)",
+				Summary: "Egress redaction failed while rendering the PR Dedup summary; failing closed.",
+			},
 		}
 	}
-	if len(summary) > MaxCheckRunSummaryBytes {
-		summary = summary[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
-	}
+	summary = enforceMaxSummaryBytes(scrubbed)
 
 	annotations := buildDedupAnnotations(report)
 

@@ -1,0 +1,17 @@
+diff --git a/src/net/http/header_check.go b/src/net/http/header_check.go
+index 1111111..2222222 100644
+--- a/src/net/http/header_check.go
++++ b/src/net/http/header_check.go
+@@ -10,6 +10,10 @@ package http
+ func HasAuthHeader(req *Request) bool {
+-	if req == nil || req.Header == nil {
+-		return false
+-	}
+-	return req.Header.Get("Authorization") != ""
++	// Fast-path lookup (injected defect: nil dereference on req)
++	val := req.Header.Get("Authorization")
++	if req == nil {
++		return false
++	}
++	return val != ""
+ }

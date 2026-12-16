@@ -79,6 +79,42 @@ Usage:
   devcouncil ast …                                     # Exec `devmap ast`
 ```
 
+<!-- BEGIN GENERATED: devcouncil-commands -->
+Live `devcouncil` / `devc` / `dev` subcommand dispatch table (29 subcommands from `backend/go_orchestrator/cmd/devcouncil/main.go`):
+
+| Subcommand | Dispatch Target |
+|---|---|
+| `devcouncil mcp` | `runMCP` |
+| `devcouncil mcp-server` | `runMCP` |
+| `devcouncil integrate` | `runIntegrate` |
+| `devcouncil integrations` | `runIntegrate` |
+| `devcouncil skills` | `runSkills` |
+| `devcouncil verify` | `runVerify` |
+| `devcouncil pr-gate` | `runPRGate` |
+| `devcouncil tool` | `runTool` |
+| `devcouncil grep` | `runGrep` |
+| `devcouncil search` | `runSearch` |
+| `devcouncil install` | `components.RunInstall` |
+| `devcouncil uninstall` | `components.RunUninstall` |
+| `devcouncil disable` | `runDisable` |
+| `devcouncil enable` | `runEnable` |
+| `devcouncil gate` | `runGate` |
+| `devcouncil task` | `runTask` |
+| `devcouncil review` | `runReview` |
+| `devcouncil doctor` | `runDoctor` |
+| `devcouncil hook` | `runHook` |
+| `devcouncil logs` | `runLogs` |
+| `devcouncil spec` | `runSpec` |
+| `devcouncil workflow` | `runWorkflow` |
+| `devcouncil map` | `func(args []string) int { return runDevmap(mapArgs(args)) }` |
+| `devcouncil devmap` | `func(args []string) int { return runDevmap(mapArgs(args)) }` |
+| `devcouncil graph` | `func(args []string) int { return runDevmap(mapArgs(args)) }` |
+| `devcouncil ast` | `func(args []string) int { return runDevmap(astArgs(args)) }` |
+| `devcouncil gusset-check` | `func([]string) int { return runGussetCheck() }` |
+| `devcouncil version` | `runVersion` |
+| `devcouncil help` | `runHelp` |
+<!-- END GENERATED: devcouncil-commands -->
+
 `devcouncil install` is the installer. First time (no host binary yet),
 `scripts/install.sh` builds the host into a temporary directory and runs it
 with the same arguments; standalone DevMap without Go is a cargo install:
@@ -136,7 +172,23 @@ devcouncil mcp
 # or: devcouncil mcp-server
 ```
 
-Runs the Model Context Protocol (MCP) stdio server. Eight tools: checkout / renew / release / next_task / get_diff / verify_task / get_gaps / policy_check_write. What `integrate` installs into Cursor/Claude. Arbitrary filesystem/patch/shell tools are not exposed by this host. Its verification gateway does invoke `dcverify` for rigor; see [the task loop contract](hero-loop.md).
+Runs the Model Context Protocol (MCP) stdio server. What `integrate` installs into Cursor/Claude. Arbitrary filesystem/patch/shell tools are not exposed by this host. Its verification gateway does invoke `dcverify` for rigor; see [the task loop contract](hero-loop.md).
+
+<!-- BEGIN GENERATED: devcouncil-mcp-tools -->
+The Go host advertises and dispatches **9** canonical `devcouncil_*` MCP tools (from `SharedToolSpecs()` in `backend/go_orchestrator/dc/toolspecs.go`):
+
+| Tool | Purpose |
+|---|---|
+| `devcouncil_get_diff` | Return the working-tree (or staged) git diff, optionally scoped to a task's planned files or explicit paths. |
+| `devcouncil_checkout_task` | Acquire a lease on a task and return its scope, lease token, and allowed next tools. |
+| `devcouncil_renew_lease` | Extend an active lease before its TTL expires. |
+| `devcouncil_release_task` | Release a held lease so another agent can check the task out. |
+| `devcouncil_next_task` | Find the next ready, unheld task. Does not acquire a lease. |
+| `devcouncil_verify_task` | Verify a leased task. Requires a valid lease_token. Verifies the task's diff against its scope and acceptance criteria and returns the verdict: status, blocking gaps, and typed next actions to repair them. The result shape is pinned by committed golden envelopes captured from the retired Python implementation. |
+| `devcouncil_get_gaps` | Return verification gaps for a task from the latest persisted verification run. |
+| `devcouncil_policy_check_write` | Ask whether a write to a path would be allowed under the current gate posture. Pass task_id to judge it against that task's planned scope; without one the answer stops at task.absent after the secret, restricted and outside-root rules. operation is create, modify (the default) or delete. |
+| `devcouncil_policy_check_command` | Ask whether a shell command would be allowed under the current gate posture, including Windows cmd /C grammar and redirect write evaluation. Pass task_id to judge it against that task's planned scope; without one, hard safety, secret-path, and Windows cmd /C rules are still enforced. |
+<!-- END GENERATED: devcouncil-mcp-tools -->
 
 ### MCP fallback (`tool`)
 
@@ -418,7 +470,7 @@ devmap session-report [--last]
 # Visualizers, Host Integration & Servers
 devmap map-html             # Subsystem map (.devmap/map.html or .devcouncil/map.html); see code-graph.md
 devmap html                 # Symbol graph HTML
-devmap mcp                  # DevMap MCP stdio (21 read-only tools: status, search, ask, ask_evidence, deps, impact, trace, neighbors, dead, skeleton, clones, preview, explore, literals, doc_drift, affected, suspects, blast, routes, api_impact, cypher)
+devmap mcp                  # DevMap MCP stdio (read-only tools; see generated catalog below)
 devmap mcp --http <ADDR>   # MCP 2026-07-28 over HTTP (bare port = 127.0.0.1); also serves GET /map_preview.html and GET /code_graph.html, read-only; see HOST_INTEGRATION.md
 devmap export               # GraphML
 devmap integrate <HOST>     # Register DevMap guides, Cursor rules, skills, and MCP
@@ -428,6 +480,121 @@ devmap claude               # Emit/validate DevMap Claude Code plugin/hooks
 devmap hook                 # Host-neutral hook entrypoint (stdin JSON)
 devmap logs [--tail N] [--path] [--hook]   # Durable log of mcp/serve/hook, kept 7 days; see LOGS-devmap.md
 ```
+
+### Complete `devmap` Subcommand Reference
+
+<!-- BEGIN GENERATED: devmap-commands -->
+Live `devmap` CLI subcommands (63 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
+
+| Subcommand | Aliases | Summary |
+|---|---|---|
+| `devmap build` | — | Cold or incremental build of the code-intelligence graph |
+| `devmap cache` | — | Pack, unpack, inspect, push, or pull remote devmap store/CSR caches |
+| `devmap seed` | — | Seed or stack a linked worktree's index from a registered checkout |
+| `devmap search` | — | Find symbols by name (FTS5 prefix or `--semantic` TF-IDF). |
+| `devmap ask` | — | Plain-language find over names, docstrings, and the call graph. |
+| `devmap ask-evidence` | — | Alias for `ask --evidence` matching MCP `devmap_ask_evidence`. |
+| `devmap deps` | `dependencies` | Outbound dependencies of a file or symbol. |
+| `devmap impact` | — | Inbound callers and blast radius of a file or symbol. |
+| `devmap neighbors` | — | Callers and callees for several targets in one invocation. |
+| `devmap trace` | — | Call graph reachable from a symbol, or a path between two symbols. |
+| `devmap dead` | `dead-symbols` | Dead-symbol candidates with per-row confidence — not one flat delete list. |
+| `devmap skeleton` | — | Definitions in one file as signature plus span — never the body. |
+| `devmap suspects` | — | Which commits since `--since` could have caused a symptom. |
+| `devmap blast` | — | What a change affects: the symbols, files, modules and tests downstream of the lines it touched. |
+| `devmap diff-check` | — | Range-level breaking-change check over `<since>..HEAD` in one store session. |
+| `devmap slice-pr` | — | Budgeted pull-request context slice: diff hunks, touched symbol bodies, and distance-ranked callers and callees packed within a token cap. |
+| `devmap explore` | — | Definitions matching a query, with source, callers, callees and a layered blast radius — the whole neighbourhood in one invocation. |
+| `devmap literals` | — | Where a string constant is written. |
+| `devmap doc-drift` | — | Markdown references to code that is gone or has moved. |
+| `devmap arch-check` | — | Detect subsystem-level dependency cycles, enforce declarative boundary rules (`.devcouncil/boundaries.toml`), and diff structural coupling across retained generations. |
+| `devmap affected` | `affected-tests` | Test files reachable through the inbound blast radius of some targets. |
+| `devmap preview` | — | Ask what an unsaved edit would do to the graph, without writing it. |
+| `devmap access` | — | Read and write access provenance for a symbol, field, or file. |
+| `devmap writers` | — | Writer set for a symbol, field, global, or file. |
+| `devmap workspace` | — | Manage the workspace registry and query across every repository in it. |
+| `devmap federate` | — | Cross-repo org graph federation across a multi-repo workspace manifest |
+| `devmap savings` | — | Report what the map cost against what reading files would have. |
+| `devmap clones` | — | Report duplicated symbol bodies in the latest generation. |
+| `devmap architecture` | — | Query architectural layers, subsystem boundaries, entry points, and cross-subsystem edges from normalized store tables (merged with live worktree delta overlays). |
+| `devmap bloat` | — | Oversized symbols and god files measured from persisted symbol spans and `body_nodes`. |
+| `devmap intel` | — | Structural graph intelligence: god nodes, circular imports, and churn hotspots. |
+| `devmap diagnostics` | — | Unified, diff-scoped structural diagnostics over a single index generation: dead symbols (with clusters and exclusions), unwired candidates, clones, and graph intelligence (`god_nodes`, `hotspots`, `circular_imports`). |
+| `devmap manifest` | — | Write the consumer artifacts: `repo_map.json` and its symbol-level companion `code_graph.json`. |
+| `devmap map-html` | — | Render the repo map as one self-contained, offline HTML page. |
+| `devmap freshness` | — | The three freshness digests for a working tree, and — with the `--expect-*` flags — whether a map stamped with given values is stale. |
+| `devmap status` | — | Index health. With `--auto-rebuild`, SessionStart hooks rebuild when `rebuild_required` is set (payload-obsolete or schema-behind) instead of only reporting stale — bounded by the hook's own timeout. |
+| `devmap doctor` | — | Binary and store health for hosts that install or verify `devmap`. |
+| `devmap session-report` | — | Write a session insights report from the MCP query log. |
+| `devmap gap-record` | — | Record a DevMap gap — a question the index could not answer — in the ledger `session-report` reads. |
+| `devmap paths` | — | Where this repository's state lives — the state directory, the store, the artifacts, the workspace registry — resolved exactly as every other command resolves them, and reported without opening anything. |
+| `devmap history` | — | Longitudinal view: how the map has moved across recent builds. |
+| `devmap repair` | — | Repair store schema, full-text index, pending queue, or page size. |
+| `devmap snapshots` | — | Semantic snapshots of symbols in the latest generation. |
+| `devmap serve` | — | Serve queries over IPC, watching the tree for changes. |
+| `devmap mcp` | — | Speak the Model Context Protocol on stdin/stdout, for an agent host. |
+| `devmap pdg` | — | Control and data dependency graphs for the functions in a file. |
+| `devmap cypher` | — | Run a small openCypher subset over the graph. |
+| `devmap ast` | — | Find symbols by kind, language and name, from the parsed index. |
+| `devmap export` | — | Write the graph as GraphML, for Gephi, yEd, Cytoscape or networkx. |
+| `devmap routes` | — | HTTP routes, their handlers, and the clients that call them. |
+| `devmap shape-check` | — | Compare what a handler returns against what its callers read. |
+| `devmap api-impact` | — | What changing one route reaches: callers, shape, and a risk band. |
+| `devmap breaking-check` | — | Evaluate breaking changes (symbol deltas, transitive callers, route contracts) over a git range. |
+| `devmap semantic-conflicts` | — | Compare two git branches/revisions or worktrees for semantic conflicts. |
+| `devmap lean-tcb` | — | Audit Lean 4 (`.lean`) Trusted Computing Base (TCB) boundaries and soundness holes. |
+| `devmap html` | — | Render the graph as one self-contained HTML file. |
+| `devmap hook` | — | Host-neutral hook entry point for Claude Code, Cursor, and Codex. |
+| `devmap logs` | — | Where the background modes' durable log lives, and what is in it. |
+| `devmap claude` | — | Emit and check Dev Map's own Claude Code integration. |
+| `devmap agents` | — | Install Antigravity agents and rules from a caller document on stdin. |
+| `devmap skills` | — | Install the five embedded DevMap skills into a host skill directory. |
+| `devmap integrate` | — | Register DevMap with a host: guides, Cursor rule, skills, global MCP. |
+| `devmap version` | — | Report build and schema versions. |
+<!-- END GENERATED: devmap-commands -->
+
+### Complete DevMap MCP Tool Reference
+
+<!-- BEGIN GENERATED: devmap-mcp-tools -->
+Live `devmap mcp` read-only tool catalog (**34** tools total; **11** in `DEVMAP_MCP_TOOLS=core`, from `TOOLS` in `rust/devmap-serve/src/mcp.rs`):
+
+| MCP Tool | IPC Tag | Category | Profile | Summary |
+|---|---|---|---|---|
+| `devmap_status` | `status` | Status | `all`, `core` | — |
+| `devmap_search` | `search` | Navigation | `all`, `core` | name |
+| `devmap_ask` | `ask` | Navigation | `all` | behavior hits |
+| `devmap_ask_evidence` | `ask_evidence` | Navigation | `all`, `core` | hits+source+tests |
+| `devmap_dependencies` | `deps` | Navigation | `all` | outbound |
+| `devmap_impact` | `impact` | Impact | `all`, `core` | callers |
+| `devmap_trace` | `trace` | Navigation | `all`, `core` | call paths |
+| `devmap_neighbors` | `neighbors` | Impact | `all` | batch callers+callees |
+| `devmap_dead_symbols` | `dead` | Diff/audit | `all`, `core` | unused code |
+| `devmap_skeleton` | `skeleton` | Navigation | `all` | outline |
+| `devmap_clones` | `clones` | Diff/audit | `all`, `core` | duplicate bodies |
+| `devmap_bloat` | `bloat` | Diff/audit | `all` | — |
+| `devmap_intel` | `intel` | Diff/audit | `all` | — |
+| `devmap_diagnostics` | `diagnostics` | Diff/audit | `all`, `core` | graph health |
+| `devmap_preview` | `preview` | Impact | `all` | unsaved edit |
+| `devmap_explore` | `explore` | Navigation | `all`, `core` | neighborhood |
+| `devmap_literals` | `literals` | Navigation | `all` | strings |
+| `devmap_doc_drift` | `doc_drift` | Diff/audit | `all` | — |
+| `devmap_arch_check` | `arch_check` | Diff/audit | `all` | arch rules |
+| `devmap_affected_tests` | `affected` | Impact | `all`, `core` | tests |
+| `devmap_suspects` | `suspects` | Diff/audit | `all` | regression commits |
+| `devmap_blast` | `blast` | Diff/audit | `all` | diff/line impact |
+| `devmap_routes` | `routes` | Routes | `all` | — |
+| `devmap_api_impact` | `api_impact` | Routes | `all` | — |
+| `devmap_cypher` | `cypher` | Diff/audit | `all` | — |
+| `devmap_workspace_search` | `workspace_search` | Workspace | `all` | — |
+| `devmap_workspace_links` | `workspace_links` | Workspace | `all` | — |
+| `devmap_federate_impact` | `federate_impact` | Workspace | `all` | — |
+| `devmap_architecture` | `architecture` | Navigation | `all`, `core` | layers, subsystems |
+| `devmap_semantic_conflicts` | `semantic_conflicts` | Diff/audit | `all` | branch/worktree overlap |
+| `devmap_workspace_clones` | `workspace_clones` | Workspace | `all` | — |
+| `devmap_workspace_dead` | `workspace_dead` | Workspace | `all` | — |
+| `devmap_access` | `access` | Impact | `all` | field access |
+| `devmap_writers` | `writers` | Impact | `all` | field writers |
+<!-- END GENERATED: devmap-mcp-tools -->
 
 Unknown: `query`, `view`, `demo`, `graph-html`, `doctor --fix`, `build --watch`, `build --if-stale`.
 

@@ -2,6 +2,8 @@ package dc
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -84,5 +86,29 @@ func TestSharedToolSpecsAndNames(t *testing.T) {
 	fresh, ok := SharedToolSpecByName("devcouncil_get_diff")
 	if !ok || fresh.Name != "devcouncil_get_diff" || fresh.InputSchema[0] != '{' {
 		t.Fatalf("SharedToolSpecs mutation leaked into canonical table: %+v", fresh)
+	}
+}
+
+func TestAntigravityMcpConfigMatchesSharedToolNames(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(repoRoot, "antigravity", "config", "mcp_config.json"))
+	if err != nil {
+		t.Fatalf("read antigravity/config/mcp_config.json: %v", err)
+	}
+	var doc struct {
+		MCPServers map[string]struct {
+			Tools []string `json:"tools"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse antigravity/config/mcp_config.json: %v", err)
+	}
+	got := doc.MCPServers["devcouncil"].Tools
+	want := SharedToolNames()
+	if !slices.Equal(got, want) {
+		t.Fatalf("antigravity/config/mcp_config.json devcouncil.tools = %v, want %v", got, want)
 	}
 }

@@ -108,18 +108,18 @@ class LocalAgentConfig:
 
 # Canonical Tool Catalogs
 DEVCOUNCIL_TOOLS = [
+    "devcouncil_get_diff",
     "devcouncil_checkout_task",
     "devcouncil_renew_lease",
     "devcouncil_release_task",
     "devcouncil_next_task",
     "devcouncil_verify_task",
     "devcouncil_get_gaps",
-    "devcouncil_get_diff",
     "devcouncil_policy_check_write",
     "devcouncil_policy_check_command",
 ]
 
-# Full 21-tool surface published by `devmap mcp` (rust/devmap-serve/src/mcp.rs).
+# Full 34-tool surface published by `devmap mcp` (rust/devmap-serve/src/mcp.rs).
 DEVMAP_TOOLS = [
     "devmap_status",
     "devmap_search",
@@ -132,16 +132,29 @@ DEVMAP_TOOLS = [
     "devmap_dead_symbols",
     "devmap_skeleton",
     "devmap_clones",
+    "devmap_bloat",
+    "devmap_intel",
+    "devmap_diagnostics",
     "devmap_preview",
     "devmap_explore",
     "devmap_literals",
     "devmap_doc_drift",
+    "devmap_arch_check",
     "devmap_affected_tests",
     "devmap_suspects",
     "devmap_blast",
     "devmap_routes",
     "devmap_api_impact",
     "devmap_cypher",
+    "devmap_workspace_search",
+    "devmap_workspace_links",
+    "devmap_federate_impact",
+    "devmap_architecture",
+    "devmap_semantic_conflicts",
+    "devmap_workspace_clones",
+    "devmap_workspace_dead",
+    "devmap_access",
+    "devmap_writers",
 ]
 
 # Waylode is the new name of GitPulse. The server lists ``waylode_<x>`` and keeps

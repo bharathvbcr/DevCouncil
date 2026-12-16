@@ -65,12 +65,10 @@ verification:
     measure: true
     min_ratio: 0.0
   rigor:
-    acceptance_samples_on_hard: 2
     coarse_acceptance_proof: hard
     effort_heuristics: hard
     enabled: true
     enforce_coverage_on_hard: true
-    extra_repair_attempts_on_hard: 1
     min_added_lines_per_planned_file: 5
     reviewer_required_on_hard: false
-    stub_detection: hard
+    stub_detection: always

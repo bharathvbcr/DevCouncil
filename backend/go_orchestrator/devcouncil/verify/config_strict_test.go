@@ -7,7 +7,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
 func TestVerificationSkippedFailsClosedOnUnknownModes(t *testing.T) {
@@ -119,6 +122,9 @@ func TestLoadVerificationConfigParsesAndValidatesSchema(t *testing.T) {
 	if cfg.DiffCoverage.Enforce || !cfg.DiffCoverage.ShouldMeasure() || cfg.DiffCoverage.MinRatio != 0.0 {
 		t.Fatalf("unexpected defaults: %+v", cfg.DiffCoverage)
 	}
+	if cfg.Rigor.StubDetection != "always" {
+		t.Fatalf("default StubDetection = %q, want always", cfg.Rigor.StubDetection)
+	}
 
 	// Valid config with foreign namespaces -> parses cleanly.
 	root := t.TempDir()
@@ -152,8 +158,6 @@ verification:
     stub_detection: always
     enforce_coverage_on_hard: true
     reviewer_required_on_hard: true
-    acceptance_samples_on_hard: 3
-    extra_repair_attempts_on_hard: 2
     min_added_lines_per_planned_file: 10
 `
 	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(valid), 0o644); err != nil {
@@ -166,9 +170,8 @@ verification:
 	if !cfg.DiffCoverage.Enforce || !cfg.DiffCoverage.ShouldMeasure() || cfg.DiffCoverage.MinRatio != 0.8 {
 		t.Errorf("DiffCoverage = %+v", cfg.DiffCoverage)
 	}
-	if !cfg.Rigor.IsEnabled() || cfg.Rigor.CoarseAcceptanceProof != "hard" || cfg.Rigor.StubDetection != "always" ||
-		!cfg.Rigor.EnforceCoverageOnHard || !cfg.Rigor.ReviewerRequiredOnHard ||
-		cfg.Rigor.AcceptanceSamplesOnHard != 3 || cfg.Rigor.ExtraRepairAttemptsOnHard != 2 ||
+	if !cfg.Rigor.IsEnabled() || cfg.Rigor.CoarseAcceptanceProof != "hard" || cfg.Rigor.EffortHeuristics != "hard" ||
+		cfg.Rigor.StubDetection != "always" || !cfg.Rigor.EnforceCoverageOnHard || !cfg.Rigor.ReviewerRequiredOnHard ||
 		cfg.Rigor.MinAddedLinesPerPlannedFile != 10 {
 		t.Errorf("Rigor = %+v", cfg.Rigor)
 	}
@@ -364,4 +367,207 @@ func TestModeOffBlocksOnInvalidEnvOrVerificationConfig(t *testing.T) {
 			t.Fatalf("missing blocking %s in %+v", VerificationConfigInvalid, mcp.BlockingGaps)
 		}
 	})
+}
+
+func TestRigorEnabledFalseSuppressesConfigurableChecksKeepsHardSafety(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, ".devcouncil")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgBody := `verification:
+  diff_coverage:
+    enforce: false
+    measure: true
+    min_ratio: 0.8
+  rigor:
+    enabled: false
+    enforce_coverage_on_hard: true
+`
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfgBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := LoadVerificationConfig(root)
+	if cfg.Err != "" {
+		t.Fatalf("unexpected config error: %s", cfg.Err)
+	}
+	if cfg.Rigor.IsEnabled() {
+		t.Fatal("expected cfg.Rigor.IsEnabled() == false")
+	}
+
+	profile := filepath.Join(t.TempDir(), "lcov.info")
+	lcov := "SF:src/handler.rs\nDA:1,1\nDA:2,0\nDA:3,0\nDA:4,1\nend_of_record\n"
+	if err := os.WriteFile(profile, []byte(lcov), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	const cleanUncoveredDiff = `diff --git a/src/handler.rs b/src/handler.rs
+--- a/src/handler.rs
++++ b/src/handler.rs
+@@ -1,0 +1,4 @@
++pub fn add(a: i32, b: i32) -> i32 {
++    let sum = a + b;
++    sum
++}
+`
+	in := Input{
+		Task: &store.Task{
+			ID:           "TASK-RIGOR-DISABLED",
+			Difficulty:   "hard",
+			PlannedFiles: []dc.PlannedFile{{Path: "src/handler.rs", AllowedChange: dc.ChangeModify}},
+		},
+		GateMode:           "enforce",
+		Difficulty:         "hard",
+		ChangedFiles:       []string{"src/handler.rs"},
+		DiffContent:        cleanUncoveredDiff,
+		WorkPresent:        true,
+		VerificationConfig: cfg,
+		CoveragePath:       profile,
+		Rigor:              dcverify.New(testsupport.DCVerify(t), t.TempDir()),
+		Commands:           []string{"go test ./..."},
+		RunCommand: func(string) CommandOutcome {
+			return CommandOutcome{ExitCode: 0, Stdout: "ok  \texample.com/p\t0.01s\n", OutputCaptured: true}
+		},
+	}
+
+	gaps, meta := Run(context.Background(), in)
+	res := ToMCP("TASK-RIGOR-DISABLED", gaps, meta)
+
+	// Coverage enforcement must not block when verification.rigor.enabled is false.
+	var sawCov bool
+	for _, g := range gaps {
+		if g.GapType == "diff_not_exercised" {
+			sawCov = true
+			if g.Blocking {
+				t.Fatalf("diff_not_exercised blocked despite verification.rigor.enabled=false: %+v", g)
+			}
+		}
+	}
+	if !sawCov {
+		t.Fatalf("expected non-blocking diff_not_exercised gap, got %+v", gaps)
+	}
+
+	// Hard-safety dcverify scans must still have executed.
+	for _, gate := range []string{dcverify.GateSecretScan, dcverify.GateStubDetection} {
+		found := false
+		for _, applied := range res.RigorApplied {
+			if applied == gate {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("hard-safety gate %q missing from RigorApplied=%v", gate, res.RigorApplied)
+		}
+	}
+
+	// Suppressing configurable rigor checks must record a degraded reason.
+	if res.Status != "degraded" || res.Passed {
+		t.Fatalf("expected degraded verdict when rigor.enabled=false, got status=%q passed=%v reasons=%v",
+			res.Status, res.Passed, res.DegradedReasons)
+	}
+	sawDisabledReason := false
+	for _, r := range res.DegradedReasons {
+		if strings.Contains(r, "verification.rigor.enabled: false") {
+			sawDisabledReason = true
+			break
+		}
+	}
+	if !sawDisabledReason {
+		t.Fatalf("expected degraded reason mentioning verification.rigor.enabled: false, got %v", res.DegradedReasons)
+	}
+
+	// Hard-safety stub detection must still block even with verification.rigor.enabled=false.
+	inWithStub := in
+	inWithStub.DiffContent = `diff --git a/src/handler.rs b/src/handler.rs
+--- a/src/handler.rs
++++ b/src/handler.rs
+@@ -1,0 +1,3 @@
++pub fn add(a: i32, b: i32) -> i32 {
++    todo!()
++}
+`
+	stubGaps, stubMeta := Run(context.Background(), inWithStub)
+	stubRes := ToMCP("TASK-RIGOR-DISABLED", stubGaps, stubMeta)
+	if stubRes.Status != "blocked" || stubRes.Passed {
+		t.Fatalf("stub_detection must still block when rigor.enabled=false, got status=%q passed=%v", stubRes.Status, stubRes.Passed)
+	}
+}
+
+func TestLoadVerificationConfigRejectsRetiredAndDisablingRigorKeys(t *testing.T) {
+	cases := []struct {
+		name     string
+		body     string
+		wantKey  string
+		wantLine string
+	}{
+		{
+			name:     "retired acceptance_samples_on_hard",
+			body:     "verification:\n  rigor:\n    acceptance_samples_on_hard: 2\n",
+			wantKey:  "verification.rigor.acceptance_samples_on_hard",
+			wantLine: "line 3",
+		},
+		{
+			name:     "retired extra_repair_attempts_on_hard",
+			body:     "verification:\n  rigor:\n    extra_repair_attempts_on_hard: 1\n",
+			wantKey:  "verification.rigor.extra_repair_attempts_on_hard",
+			wantLine: "line 3",
+		},
+		{
+			name:     "disabling stub_detection off",
+			body:     "verification:\n  rigor:\n    stub_detection: off\n",
+			wantKey:  "verification.rigor.stub_detection",
+			wantLine: ":3:",
+		},
+		{
+			name:     "disabling stub_detection never",
+			body:     "verification:\n  rigor:\n    stub_detection: never\n",
+			wantKey:  "verification.rigor.stub_detection",
+			wantLine: ":3:",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, ".devcouncil")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg := LoadVerificationConfig(root)
+			if cfg.Err == "" {
+				t.Fatalf("expected non-empty VerificationConfig.Err for %s", tc.name)
+			}
+			if !strings.Contains(cfg.Err, tc.wantKey) {
+				t.Errorf("Err %q does not name key %q", cfg.Err, tc.wantKey)
+			}
+			if !strings.Contains(cfg.Err, tc.wantLine) {
+				t.Errorf("Err %q does not name line %q", cfg.Err, tc.wantLine)
+			}
+
+			for _, mode := range []string{"enforce", "advisory"} {
+				gaps, meta := Run(context.Background(), Input{
+					GateMode:           mode,
+					VerificationConfig: cfg,
+				})
+				mcp := ToMCP("TASK-RIGOR-CFG", gaps, meta)
+				if mcp.Status != "blocked" || mcp.Passed {
+					t.Fatalf("mode %q: status=%q passed=%v, want blocked/false", mode, mcp.Status, mcp.Passed)
+				}
+				found := false
+				for _, g := range mcp.BlockingGaps {
+					if g.GapType == VerificationConfigInvalid && g.Blocking {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("mode %q: missing blocking %s in %+v", mode, VerificationConfigInvalid, mcp.BlockingGaps)
+				}
+			}
+		})
+	}
 }

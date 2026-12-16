@@ -25,6 +25,7 @@ pub struct DevmapProbe {
     pub extract: Option<i64>,
     pub lease: Option<i64>,
     pub code_graph: Option<i64>,
+    pub host_contract: Option<i64>,
     pub version_line: String,
     pub source: &'static str,
     pub reason: Option<String>,
@@ -81,11 +82,30 @@ pub fn parse_version_token(line: &str, label: &str) -> Option<i64> {
     }
 }
 
-/// Probes a `devmap` executable for `store`, `extract`, and `lease` schemas.
+/// Probes `devmap status --json --progress never` for `host_contract_version`.
+fn probe_status_host_contract(bin: &Path, cwd: Option<&Path>) -> Option<i64> {
+    let mut status_cmd = Command::new(bin);
+    status_cmd.args(["status", "--json", "--progress", "never"]);
+    if let Some(dir) = cwd
+        && dir.is_dir()
+    {
+        status_cmd.current_dir(dir);
+    }
+    let st_out = status_cmd.output().ok()?;
+    if !st_out.status.success() {
+        return None;
+    }
+    let parsed = serde_json::from_slice::<Value>(&st_out.stdout).ok()?;
+    parsed["host_contract_version"].as_i64()
+}
+
+/// Probes a `devmap` executable for `store`, `extract`, `lease`, and `host_contract` schemas.
 pub fn probe_devmap(bin: &Path, cwd: Option<&Path>) -> DevmapProbe {
     let mut doctor_cmd = Command::new(bin);
     doctor_cmd.args(["doctor", "--json"]);
-    if let Some(dir) = cwd {
+    if let Some(dir) = cwd
+        && dir.is_dir()
+    {
         doctor_cmd.current_dir(dir);
     }
     if let Ok(out) = doctor_cmd.output()
@@ -105,6 +125,9 @@ pub fn probe_devmap(bin: &Path, cwd: Option<&Path>) -> DevmapProbe {
             let extract = parse_version_token(&ver_text, "extract schema");
             let lease = parse_version_token(&ver_text, "stack lease format");
             let code_graph = parsed["code_graph_schema_version"].as_i64();
+            let host_contract = parsed["host_contract_version"]
+                .as_i64()
+                .or_else(|| probe_status_host_contract(bin, cwd));
             let version = parsed["version"].as_str().unwrap_or("?");
             return DevmapProbe {
                 available: true,
@@ -112,9 +135,13 @@ pub fn probe_devmap(bin: &Path, cwd: Option<&Path>) -> DevmapProbe {
                 extract,
                 lease,
                 code_graph,
+                host_contract,
                 version_line: format!(
-                    "doctor expected_schema_version {expected} (code_graph {}, version {version})",
+                    "doctor expected_schema_version {expected} (code_graph {}, host_contract {}, version {version})",
                     code_graph
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "?".to_string()),
+                    host_contract
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| "?".to_string())
                 ),
@@ -152,11 +179,14 @@ pub fn probe_devmap(bin: &Path, cwd: Option<&Path>) -> DevmapProbe {
     let extract = parse_version_token(&version_line, "extract schema");
     let lease = parse_version_token(&version_line, "stack lease format");
     let code_graph = parse_version_token(&version_line, "code graph schema");
+    let mut host_contract = parse_version_token(&version_line, "host contract");
 
-    // Fallback to `devmap status --json --progress never` for store schema if needed
+    // Fallback to `devmap status --json --progress never` for store schema and host_contract_version
     let mut status_cmd = Command::new(bin);
     status_cmd.args(["status", "--json", "--progress", "never"]);
-    if let Some(dir) = cwd {
+    if let Some(dir) = cwd
+        && dir.is_dir()
+    {
         status_cmd.current_dir(dir);
     }
     if let Ok(st_out) = status_cmd.output()
@@ -169,6 +199,9 @@ pub fn probe_devmap(bin: &Path, cwd: Option<&Path>) -> DevmapProbe {
             && let Some(v) = parsed["schema_version"].as_i64()
         {
             store = Some(v);
+        }
+        if let Some(v) = parsed["host_contract_version"].as_i64() {
+            host_contract = Some(v);
         }
     }
 
@@ -186,6 +219,7 @@ pub fn probe_devmap(bin: &Path, cwd: Option<&Path>) -> DevmapProbe {
         extract,
         lease,
         code_graph,
+        host_contract,
         version_line,
         source: "version",
         reason: None,
@@ -217,6 +251,7 @@ pub fn devmap_row(bin: Option<&Path>, cwd: Option<&Path>, owner: &OwnerSchemas) 
         ("devmap store", probe.store, owner.store),
         ("devmap-extract", probe.extract, owner.extract),
         ("stack lease", probe.lease, owner.lease),
+        ("host contract", probe.host_contract, owner.host_contract),
     ];
     judge_pairs(reader, &pairs, None)
 }

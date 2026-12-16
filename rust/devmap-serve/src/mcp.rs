@@ -1473,9 +1473,14 @@ pub fn tool_for_command(tag: &str) -> Option<&'static str> {
 ///
 /// Co-located in one struct without `Default` so adding a new MCP tool fails
 /// compilation unless its narrowing parameters are declared alongside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ToolDef {
     name: &'static str,
     cmd: &'static str,
+    /// Connect-time prompt grouping used by [`instructions_all`].
+    category: ToolCategory,
+    /// Compact connect-time prompt hint; empty when the name says enough.
+    blurb: &'static str,
     narrowing_params: &'static [&'static str],
     budget_note: Option<&'static str>,
 }
@@ -1514,60 +1519,100 @@ fn cli_command_for_tool(name: &str) -> Option<String> {
     manifest_tool(name).map(|entry| entry.cli.clone())
 }
 
-/// The declared tool surface: MCP tool name, IPC command tag, and wire-budget
-/// narrowing parameters.
+/// Logical grouping of a [`ToolDef`] in the connect-time prompt assembled by
+/// [`instructions_all`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolCategory {
+    /// Index readiness check referenced in the closing fallback instruction.
+    Status,
+    Navigation,
+    Impact,
+    DiffAudit,
+    Routes,
+    Workspace,
+}
+
+impl ToolCategory {
+    const PROMPT_ORDER: &'static [(Self, &'static str)] = &[
+        (Self::Navigation, "Navigation"),
+        (Self::Impact, "Impact"),
+        (Self::DiffAudit, "Diff/audit"),
+        (Self::Routes, "Routes"),
+        (Self::Workspace, "Workspace"),
+    ];
+}
+
+/// The declared tool surface, in published order.
 ///
-/// A single array so the lists cannot fall out of step: `tool_specs` builds
-/// its entries from it, `to_ipc_command` resolves through it, and
-/// `tool_budget_spec` derives wire-budget guidance from it. Ordered, not a
+/// A single array so the wire catalog, IPC dispatch, and connect-time prompt
+/// cannot fall out of step: `tool_specs` builds its entries from it,
+/// `to_ipc_command` resolves through it, `tool_budget_spec` derives wire-budget
+/// guidance from it, and `instructions_for` assembles `INSTRUCTIONS_ALL` /
+/// `INSTRUCTIONS_CORE` directly from it. Ordered, not a
 /// hash map — `tools/list` output is a wire artifact and R4 forbids hash
 /// iteration reaching one.
 const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "devmap_status",
         cmd: "status",
+        category: ToolCategory::Status,
+        blurb: "",
         narrowing_params: &["summary"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_search",
         cmd: "search",
+        category: ToolCategory::Navigation,
+        blurb: "name",
         narrowing_params: &["budget", "paths", "languages", "kinds"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_ask",
         cmd: "ask",
+        category: ToolCategory::Navigation,
+        blurb: "behavior hits",
         narrowing_params: &["budget", "paths", "languages", "min_confidence"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_ask_evidence",
         cmd: "ask_evidence",
+        category: ToolCategory::Navigation,
+        blurb: "hits+source+tests",
         narrowing_params: &["budget", "paths", "languages", "min_confidence"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_dependencies",
         cmd: "deps",
+        category: ToolCategory::Navigation,
+        blurb: "outbound",
         narrowing_params: &["budget", "min_confidence", "min_rung"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_impact",
         cmd: "impact",
+        category: ToolCategory::Impact,
+        blurb: "callers",
         narrowing_params: &["budget", "depth", "min_rung"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_trace",
         cmd: "trace",
+        category: ToolCategory::Navigation,
+        blurb: "call paths",
         narrowing_params: &["budget", "depth", "min_rung"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_neighbors",
         cmd: "neighbors",
+        category: ToolCategory::Impact,
+        blurb: "batch callers+callees",
         narrowing_params: &["budget", "targets", "depth", "min_confidence", "min_rung"],
         budget_note: Some(
             "devmap_neighbors spends its budget once per target and once per direction, so the \
@@ -1578,48 +1623,64 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "devmap_dead_symbols",
         cmd: "dead",
+        category: ToolCategory::DiffAudit,
+        blurb: "unused code",
         narrowing_params: &["budget", "paths", "languages", "kinds", "min_confidence"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_skeleton",
         cmd: "skeleton",
+        category: ToolCategory::Navigation,
+        blurb: "outline",
         narrowing_params: &["budget"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_clones",
         cmd: "clones",
+        category: ToolCategory::DiffAudit,
+        blurb: "duplicate bodies",
         narrowing_params: &["budget", "kind", "min_nodes", "path"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_bloat",
         cmd: "bloat",
+        category: ToolCategory::DiffAudit,
+        blurb: "",
         narrowing_params: &["budget", "min_nodes", "min_bytes", "path"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_intel",
         cmd: "intel",
+        category: ToolCategory::DiffAudit,
+        blurb: "",
         narrowing_params: &["budget", "kind", "path"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_diagnostics",
         cmd: "diagnostics",
+        category: ToolCategory::DiffAudit,
+        blurb: "graph health",
         narrowing_params: &["budget", "check", "kind", "min_nodes", "path"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_preview",
         cmd: "preview",
+        category: ToolCategory::Impact,
+        blurb: "unsaved edit",
         narrowing_params: &["budget", "min_confidence"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_explore",
         cmd: "explore",
+        category: ToolCategory::Navigation,
+        blurb: "neighborhood",
         narrowing_params: &[
             "budget",
             "limit",
@@ -1634,108 +1695,144 @@ const TOOLS: &[ToolDef] = &[
     ToolDef {
         name: "devmap_literals",
         cmd: "literals",
+        category: ToolCategory::Navigation,
+        blurb: "strings",
         narrowing_params: &["budget", "exact"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_doc_drift",
         cmd: "doc_drift",
+        category: ToolCategory::DiffAudit,
+        blurb: "",
         narrowing_params: &["budget", "paths", "exclude"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_arch_check",
         cmd: "arch_check",
+        category: ToolCategory::DiffAudit,
+        blurb: "arch rules",
         narrowing_params: &["limit", "min_confidence"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_affected_tests",
         cmd: "affected",
+        category: ToolCategory::Impact,
+        blurb: "tests",
         narrowing_params: &["budget", "targets", "depth", "min_confidence"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_suspects",
         cmd: "suspects",
+        category: ToolCategory::DiffAudit,
+        blurb: "regression commits",
         narrowing_params: &["depth"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_blast",
         cmd: "blast",
+        category: ToolCategory::DiffAudit,
+        blurb: "diff/line impact",
         narrowing_params: &["depth"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_routes",
         cmd: "routes",
+        category: ToolCategory::Routes,
+        blurb: "",
         narrowing_params: &["budget", "filter"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_api_impact",
         cmd: "api_impact",
+        category: ToolCategory::Routes,
+        blurb: "",
         narrowing_params: &["route"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_cypher",
         cmd: "cypher",
+        category: ToolCategory::DiffAudit,
+        blurb: "",
         narrowing_params: &["limit"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_workspace_search",
         cmd: "workspace_search",
+        category: ToolCategory::Workspace,
+        blurb: "",
         narrowing_params: &["budget"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_workspace_links",
         cmd: "workspace_links",
+        category: ToolCategory::Workspace,
+        blurb: "",
         narrowing_params: &["limit"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_federate_impact",
         cmd: "federate_impact",
+        category: ToolCategory::Workspace,
+        blurb: "",
         narrowing_params: &["limit", "source_repo"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_architecture",
         cmd: "architecture",
+        category: ToolCategory::Navigation,
+        blurb: "layers, subsystems",
         narrowing_params: &["budget", "subsystem", "layer", "depth"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_semantic_conflicts",
         cmd: "semantic_conflicts",
+        category: ToolCategory::DiffAudit,
+        blurb: "branch/worktree overlap",
         narrowing_params: &["limit"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_workspace_clones",
         cmd: "workspace_clones",
+        category: ToolCategory::Workspace,
+        blurb: "",
         narrowing_params: &["limit", "min_nodes", "kind", "cross_repo_only"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_workspace_dead",
         cmd: "workspace_dead",
+        category: ToolCategory::Workspace,
+        blurb: "",
         narrowing_params: &["limit", "source_repo"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_access",
         cmd: "access",
+        category: ToolCategory::Impact,
+        blurb: "field access",
         narrowing_params: &["budget", "depth", "limit"],
         budget_note: None,
     },
     ToolDef {
         name: "devmap_writers",
         cmd: "writers",
+        category: ToolCategory::Impact,
+        blurb: "field writers",
         narrowing_params: &["budget", "depth", "limit"],
         budget_note: None,
     },
@@ -4705,44 +4802,78 @@ fn discover_result(tool_set: ToolSet) -> Value {
     })
 }
 
-/// Guidance handed to the model on connect. One copy per [`ToolSet`], used by
-/// both eras (`initialize` and `server/discover`).
-///
-/// Kept compact (under 250 tokens for the full 24-tool set) because hosts
-/// inject `instructions` into every session prompt whether or not a tool is
-/// called.
-const INSTRUCTIONS_ALL: &str = "DevMap queries a local code index. Pass absolute repo_path on \
-every call and check repository.root (Cursor shares one process across tabs).\n\
-Tools:\n\
-- Navigation: devmap_search (name), devmap_literals (strings), devmap_skeleton (outline), \
-devmap_ask (behavior hits) vs devmap_ask_evidence (hits+source+tests), devmap_explore \
-(neighborhood), devmap_dependencies (outbound), devmap_trace (call paths), \
-devmap_architecture (layers, subsystems).\n\
-- Impact: devmap_impact (callers), devmap_neighbors (batch callers+callees), \
-devmap_affected_tests (tests), devmap_preview (unsaved edit).\n\
-- Diff/audit: devmap_blast (diff/line impact), devmap_suspects (regression commits), \
-devmap_dead_symbols, devmap_clones, devmap_diagnostics, devmap_bloat, devmap_intel, \
-devmap_semantic_conflicts (branch/worktree overlap), devmap_doc_drift, devmap_cypher.\n\
-- Routes: devmap_routes, devmap_api_impact.\n\
-- Workspace: devmap_workspace_search, devmap_workspace_links, devmap_federate_impact.\n\
-Check truncated and walk_incomplete before reading empty results as absence; if empty or \
-missing, inspect devmap_status and read source files directly.";
+fn format_prompt_tool(def: &ToolDef) -> String {
+    if def.blurb.is_empty() {
+        def.name.to_string()
+    } else {
+        format!("{} ({})", def.name, def.blurb)
+    }
+}
 
-/// Shorter connect-time guidance for `DEVMAP_MCP_TOOLS=core`.
-const INSTRUCTIONS_CORE: &str = "DevMap answers code-structure questions from a local index. Pass \
+/// Guidance handed to the model on connect. Assembled programmatically from
+/// [`TOOLS`] so every served tool appears automatically without manual lists,
+/// and bounded by a unit-tested token budget because hosts inject
+/// `instructions` into every session prompt whether or not a tool is called.
+fn instructions_all() -> &'static str {
+    static INSTRUCTIONS_ALL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTRUCTIONS_ALL
+        .get_or_init(|| {
+            let mut out = String::from(
+                "DevMap queries a local code index. Pass absolute repo_path on \
+every call and check repository.root (Cursor shares one process across tabs).\n\
+Tools:\n",
+            );
+            for (category, label) in ToolCategory::PROMPT_ORDER {
+                let items: Vec<String> = TOOLS
+                    .iter()
+                    .filter(|t| t.category == *category)
+                    .map(format_prompt_tool)
+                    .collect();
+                if !items.is_empty() {
+                    out.push_str("- ");
+                    out.push_str(label);
+                    out.push_str(": ");
+                    out.push_str(&items.join(", "));
+                    out.push_str(".\n");
+                }
+            }
+            out.push_str(
+                "Check truncated and walk_incomplete before reading empty results as absence; \
+if empty or missing, inspect devmap_status and read source files directly.",
+            );
+            out
+        })
+        .as_str()
+}
+
+/// Shorter connect-time guidance for `DEVMAP_MCP_TOOLS=core`, assembled
+/// programmatically from [`TOOLS`] filtered by [`CORE_TOOL_NAMES`].
+fn instructions_core() -> &'static str {
+    static INSTRUCTIONS_CORE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTRUCTIONS_CORE
+        .get_or_init(|| {
+            let items: Vec<String> = TOOLS
+                .iter()
+                .filter(|t| t.category != ToolCategory::Status && ToolSet::Core.serves(t.name))
+                .map(format_prompt_tool)
+                .collect();
+            format!(
+                "DevMap answers code-structure questions from a local index. Pass \
 absolute repo_path on every call and verify repository.root (Cursor shares one process across \
 tabs).\n\
-Core tools: devmap_search (name), devmap_ask_evidence (behavior+source+tests), devmap_explore \
-(symbol+neighborhood), devmap_impact (callers), devmap_trace (call paths), devmap_affected_tests \
-(tests), devmap_architecture (layers, subsystems), devmap_dead_symbols (unused code), \
-devmap_clones (duplicate bodies), devmap_diagnostics (dead code, clones, graph health).\n\
+Core tools: {}.\n\
 Check truncated and walk_incomplete before treating empty results as absence; if answers are \
-empty or missing, inspect devmap_status and read source files directly.";
+empty or missing, inspect devmap_status and read source files directly.",
+                items.join(", ")
+            )
+        })
+        .as_str()
+}
 
 fn instructions_for(tool_set: ToolSet) -> &'static str {
     match tool_set {
-        ToolSet::All => INSTRUCTIONS_ALL,
-        ToolSet::Core => INSTRUCTIONS_CORE,
+        ToolSet::All => instructions_all(),
+        ToolSet::Core => instructions_core(),
     }
 }
 
@@ -9676,6 +9807,60 @@ pub fn entry() -> i32 {
         assert!(ok.is_object(), "expected status JSON object: {ok}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instructions_cover_all_tools_and_respect_token_budget() {
+        let all = super::instructions_for(super::ToolSet::All);
+        let core = super::instructions_for(super::ToolSet::Core);
+
+        // Every served tool in TOOLS must appear in INSTRUCTIONS_ALL.
+        for name in super::TOOL_NAMES {
+            assert!(
+                all.contains(name),
+                "INSTRUCTIONS_ALL must include served tool '{name}':\n{all}"
+            );
+        }
+        for previously_omitted in [
+            "devmap_arch_check",
+            "devmap_workspace_clones",
+            "devmap_workspace_dead",
+        ] {
+            assert!(
+                all.contains(previously_omitted),
+                "INSTRUCTIONS_ALL must include '{previously_omitted}'"
+            );
+        }
+
+        // Every core tool in CORE_TOOL_NAMES must appear in INSTRUCTIONS_CORE.
+        for name in super::CORE_TOOL_NAMES {
+            assert!(
+                core.contains(name),
+                "INSTRUCTIONS_CORE must include core tool '{name}':\n{core}"
+            );
+        }
+
+        // Enforce a strict connect-time prompt budget so tool additions cannot
+        // silently bloat every session prompt.
+        const MAX_ALL_BYTES: usize = 1400;
+        const MAX_ALL_EST_TOKENS: usize = 350;
+        const MAX_CORE_BYTES: usize = 750;
+
+        let est_all_tokens = all.len().div_ceil(4);
+        assert!(
+            all.len() <= MAX_ALL_BYTES,
+            "INSTRUCTIONS_ALL exceeded byte budget: {} > {MAX_ALL_BYTES}\n{all}",
+            all.len()
+        );
+        assert!(
+            est_all_tokens <= MAX_ALL_EST_TOKENS,
+            "INSTRUCTIONS_ALL exceeded estimated token budget: {est_all_tokens} > {MAX_ALL_EST_TOKENS}\n{all}"
+        );
+        assert!(
+            core.len() <= MAX_CORE_BYTES,
+            "INSTRUCTIONS_CORE exceeded byte budget: {} > {MAX_CORE_BYTES}\n{core}",
+            core.len()
+        );
     }
 }
 
