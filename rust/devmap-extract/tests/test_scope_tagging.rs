@@ -154,10 +154,10 @@ fn test_files_and_inline_test_harnesses_are_tagged_across_languages() {
 #[test]
 fn extraction_cache_round_trips_is_test_scoped_at_schema_v129() {
     // #522 stamped this rung 124 on its branch; the wave 5 merge takes 129.
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "135");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "136");
     let (_, analyzer_version) = current_payload_identity("rust");
     assert!(
-        analyzer_version.contains("135"),
+        analyzer_version.contains("136"),
         "analyzer_version should include schema v135: {analyzer_version}"
     );
 

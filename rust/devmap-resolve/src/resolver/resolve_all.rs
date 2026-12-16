@@ -139,7 +139,13 @@ use super::*;
 /// it, and JS/TS function-scoped declared types no longer write the file-wide
 /// `@type` fallback, so stored JS/TS edges and unresolved classes are stale.
 /// (Pull request #587 did not bump; the wave 12 merge takes 25.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "25";
+/// 26: JS/TS/TSX/Svelte `LocalBinding.element_of` propagates nominal element
+/// types from same-file typed collections, cross-file interface/class field
+/// collections (`JS_ELEMENT_SLOT` via `field_type_through` /
+/// `jsts_field_type_elsewhere`), cross-file factory return types, and
+/// element-preserving array transforms (extraction v136), recovering
+/// `ReceiverType` edges that previously fell into `uninferred_receiver`.
+pub const RESOLUTION_REUSE_EPOCH: &str = "26";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

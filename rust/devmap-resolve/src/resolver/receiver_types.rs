@@ -284,6 +284,243 @@ impl Resolver {
         (declarations.len() == 1).then_some(nominal)
     }
 
+    /// Resolve a JS/TS/Svelte `LocalBinding.element_of` source expression to
+    /// its single nominal element type:
+    /// - plain identifier (`nodes`) -> `nodes.<js_elem>` in `declared_types`
+    /// - `this.<field>` -> class-scoped `this.<field>.<js_elem>` or `field_type_through`
+    /// - field access (`model.nodes`, `groups[].members`) -> resolve owner type
+    ///   (recursively for `[]` element chains, `()` factories, `this`, or
+    ///   dotted field chains) and read `field.<js_elem>` through `field_type_through`
+    /// - factory call (`loadItems()`, `svc.loadItems()`, `this.loadItems()`) ->
+    ///   read `return_types`, unwrap `T[]` / `readonly T[]` / `Array<T>` /
+    ///   `ReadonlyArray<T>` / `Set<T>` / `ReadonlySet<T>`, and validate cross-file
+    ///   uniqueness/visibility.
+    ///
+    /// Bounded by `MAX_DEPTH` to prevent cycles across recursive interfaces.
+    fn jsts_collection_element_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        source_shape: &str,
+        depth: usize,
+    ) -> Option<String> {
+        const MAX_DEPTH: usize = 6;
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        let shape = source_shape.trim();
+        if shape.is_empty() {
+            return None;
+        }
+        // Factory call: `loadItems()`, `svc.loadItems()`, `this.loadItems()`.
+        if let Some(callee) = shape.strip_suffix("()") {
+            return self.jsts_factory_collection_element_type(file, scope, callee);
+        }
+        // `this.<field>` direct field collection on the enclosing class.
+        if let Some(field) = shape.strip_prefix("this.") {
+            if Self::is_plain_ident(field) {
+                let elem_slot = format!("{field}{}", devmap_extract::model::JS_ELEMENT_SLOT);
+                if let Some(owner) = scope.and_then(|s| self.jsts_enclosing_or_self_class(file, s))
+                {
+                    let key = format!("{file}:{file}::{owner}:this.{elem_slot}@type");
+                    if let Some(ty) = self
+                        .declared_types
+                        .get(&key)
+                        .and_then(|t| Self::admissible_nominal_type_for(Some(LangFamily::JsTs), t))
+                    {
+                        return Some(ty);
+                    }
+                    if let Some(ty) = self.field_type_through(file, scope, &owner, &elem_slot) {
+                        return Some(ty);
+                    }
+                }
+                return None;
+            }
+        }
+        // Dotted field access: `model.nodes`, `this.model.nodes`, `groups[].members`.
+        if let Some((owner_expr, field)) = shape.rsplit_once('.') {
+            if !Self::is_plain_ident(field) {
+                return None;
+            }
+            let owner_type = self.jsts_collection_owner_type(file, scope, owner_expr, depth + 1)?;
+            let elem_slot = format!("{field}{}", devmap_extract::model::JS_ELEMENT_SLOT);
+            return self.field_type_through(file, scope, &owner_type, &elem_slot);
+        }
+        // Plain identifier: `nodes`. Check scoped `<js_elem>` first; only fall
+        // back to file-level `<js_elem>` if `scope` does not shadow `shape`
+        // with an untyped local binding.
+        if !Self::is_plain_ident(shape) {
+            return None;
+        }
+        let elem_slot = format!("{shape}{}", devmap_extract::model::JS_ELEMENT_SLOT);
+        if let Some(scope) = scope {
+            if let Some(ty) = self
+                .declared_types
+                .get(&format!("{file}:{scope}:{elem_slot}@type"))
+                .and_then(|t| Self::admissible_nominal_type_for(Some(LangFamily::JsTs), t))
+            {
+                return Some(ty);
+            }
+            if scope != file && self.scope_declares_local(file, scope, shape) {
+                return None;
+            }
+        }
+        self.declared_types
+            .get(&format!("{file}:{elem_slot}@type"))
+            .and_then(|t| Self::admissible_nominal_type_for(Some(LangFamily::JsTs), t))
+    }
+
+    /// Resolve the nominal type of the owner expression in a collection field
+    /// access (`owner_expr.field`), supporting `groups[]` nested element chains,
+    /// `getModel()` factory calls, `this`, dotted field chains, and plain
+    /// identifiers.
+    fn jsts_collection_owner_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        owner_expr: &str,
+        depth: usize,
+    ) -> Option<String> {
+        const MAX_DEPTH: usize = 6;
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        if let Some(inner_coll) = owner_expr.strip_suffix("[]") {
+            return self.jsts_collection_element_type(file, scope, inner_coll, depth + 1);
+        }
+        if let Some(callee) = owner_expr.strip_suffix("()") {
+            return self.factory_return_type(LangFamily::JsTs, file, scope, callee);
+        }
+        if owner_expr == "this" {
+            return scope.and_then(|s| self.jsts_enclosing_or_self_class(file, s));
+        }
+        if let Some((prefix, field)) = owner_expr.rsplit_once('.') {
+            if !Self::is_plain_ident(field) {
+                return None;
+            }
+            let prefix_type = self.jsts_collection_owner_type(file, scope, prefix, depth + 1)?;
+            return self.field_type_through(file, scope, &prefix_type, field);
+        }
+        if !Self::is_plain_ident(owner_expr) {
+            return None;
+        }
+        self.receiver_type_for(file, scope, owner_expr, None)
+            .or_else(|| self.lookup_declared_type_name(file, scope, owner_expr))
+    }
+
+    /// Resolve a JS/TS factory call (`loadItems()`, `svc.loadItems()`,
+    /// `this.loadItems()`) to the single nominal element type of its declared
+    /// collection return type, applying the same cross-file uniqueness and
+    /// visibility rules as [`Self::jsts_field_type_elsewhere`].
+    fn jsts_factory_collection_element_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        callee: &str,
+    ) -> Option<String> {
+        let (callee_file, callee_qname) = if let Some(method) = callee.strip_prefix("this.") {
+            if !Self::is_plain_ident(method) {
+                return None;
+            }
+            let owner = scope.and_then(|s| self.jsts_enclosing_or_self_class(file, s))?;
+            let hits = self
+                .type_methods
+                .get(&(LangFamily::JsTs, owner, method.to_string()))?;
+            let same_file: Vec<_> = hits.iter().filter(|(path, _)| path == file).collect();
+            match same_file.as_slice() {
+                [hit] => (*hit).clone(),
+                _ => match hits.as_slice() {
+                    [hit] => hit.clone(),
+                    _ => return None,
+                },
+            }
+        } else {
+            self.resolve_factory_callee(LangFamily::JsTs, file, scope, callee)?
+        };
+        let written = self
+            .return_types
+            .get(&(callee_file.clone(), callee_qname))?;
+        let elem = Self::jsts_parse_collection_element_type(written)?;
+        if callee_file == file
+            || self.unique_indexed_type(LangFamily::JsTs, &elem)
+            || self.unique_js_ts_interface(&elem)
+            || self.names_one_type_in_both(file, &callee_file, &elem)
+        {
+            Some(elem)
+        } else {
+            None
+        }
+    }
+
+    /// Parse a raw TypeScript return-type string (`T[]`, `readonly T[]`,
+    /// `Array<T>`, `ReadonlyArray<T>`, `Set<T>`, `ReadonlySet<T>`, optionally
+    /// nullable or wrapped in `Readonly<...>`) to its single nominal element
+    /// type `T`. Fails closed on `(A | B)[]`, `[A, B]`, `Promise<T[]>`, nested
+    /// arrays (`T[][]`), maps/records, and primitives.
+    fn jsts_parse_collection_element_type(raw: &str) -> Option<String> {
+        let mut s = raw.trim();
+        for _ in 0..16 {
+            let trimmed = s.trim();
+            if trimmed != s {
+                s = trimmed;
+                continue;
+            }
+            if let Some(inner) = Self::strip_balanced_parens(s) {
+                s = inner;
+                continue;
+            }
+            if let Some(single) = Self::unwrap_nullable_union(s)? {
+                s = single;
+                continue;
+            }
+            if let Some(rest) = s.strip_prefix("readonly ") {
+                s = rest.trim_start();
+                continue;
+            }
+            if let Some(inner) = Self::unwrap_single_generic(s, "Readonly") {
+                s = inner;
+                continue;
+            }
+            break;
+        }
+        let elem_raw = if let Some(prefix) = s.strip_suffix("[]") {
+            prefix.trim()
+        } else {
+            Self::unwrap_single_generic(s, "Array")
+                .or_else(|| Self::unwrap_single_generic(s, "ReadonlyArray"))
+                .or_else(|| Self::unwrap_single_generic(s, "Set"))
+                .or_else(|| Self::unwrap_single_generic(s, "ReadonlySet"))?
+                .trim()
+        };
+        let elem = Self::admissible_nominal_type_for(Some(LangFamily::JsTs), elem_raw)?;
+        if matches!(
+            elem.as_str(),
+            "Array"
+                | "ReadonlyArray"
+                | "Set"
+                | "ReadonlySet"
+                | "Map"
+                | "ReadonlyMap"
+                | "WeakMap"
+                | "WeakSet"
+                | "Promise"
+                | "Record"
+                | "string"
+                | "number"
+                | "boolean"
+                | "bigint"
+                | "symbol"
+                | "any"
+                | "unknown"
+                | "never"
+                | "void"
+                | "object"
+        ) {
+            return None;
+        }
+        Some(elem)
+    }
+
     /// Swift: whether a bare call `name()` written inside a type's body names a
     /// member of that type or of one of its supertypes rather than a free
     /// function. `None`: no member of the name is declared anywhere in the
@@ -559,14 +796,23 @@ impl Resolver {
                 return Some(from_factory);
             }
             if let Some(source_shape) = binding.element_of.as_deref() {
-                if self.family_of_file(file) == Some(LangFamily::Swift) {
-                    if let Some(elem) = self.swift_collection_element_type(
-                        file,
-                        binding.scope.as_deref().or(scope),
-                        source_shape,
-                    ) {
-                        return Some(elem);
+                let bscope = binding.scope.as_deref().or(scope);
+                match self.family_of_file(file) {
+                    Some(LangFamily::Swift) => {
+                        if let Some(elem) =
+                            self.swift_collection_element_type(file, bscope, source_shape)
+                        {
+                            return Some(elem);
+                        }
                     }
+                    Some(LangFamily::JsTs) => {
+                        if let Some(elem) =
+                            self.jsts_collection_element_type(file, bscope, source_shape, 0)
+                        {
+                            return Some(elem);
+                        }
+                    }
+                    _ => {}
                 }
             }
             if let Some((callee_shape, param_idx)) = binding.lambda_param_of.as_ref() {

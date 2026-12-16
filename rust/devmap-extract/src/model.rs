@@ -1459,11 +1459,22 @@ pub const JS_BUILTIN_SLOT: &str = ".<js_builtin>";
 /// skipped by [`is_receiver_slot`] and `binding_declared_types`.
 pub const JS_LITERAL_SLOT: &str = ".<js_literal>";
 
+/// The receiver-typing slot a JS/TS typed collection declaration (`T[]`,
+/// `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`, `Set<T>`, `ReadonlySet<T>`,
+/// optionally nullable like `T[] | null` or wrapped in `Readonly<...>`) files
+/// its single nominal element type `T` under: `xs.<js_elem>` or
+/// `nodes.<js_elem>`. `<` cannot appear in an identifier, so the slot cannot
+/// collide with any real binding or field name, [`is_receiver_slot`] skips it
+/// during reference resolution (preventing synthetic unresolved `Type` rows),
+/// and `binding_declared_types` keys it separately so `xs` itself stays typed
+/// as `Array` / `Set` rather than `T`.
+pub const JS_ELEMENT_SLOT: &str = ".<js_elem>";
+
 /// Whether a reference is one of the receiver-typing slots filed for
 /// receiver typing (`RUST_HELD_BY`, `RUST_UPGRADE_SLOT`, `JS_BUILTIN_SLOT`,
-/// `JS_LITERAL_SLOT`) rather than a use of a type. Such a reference is a fact
-/// the resolver indexes for typing receivers: a reader counting uses must skip
-/// the slot.
+/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`) rather than a use of a type. Such a
+/// reference is a fact the resolver indexes for typing receivers: a reader
+/// counting uses must skip the slot.
 pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
     reference.kind == ReferenceKind::Type
         && reference.assigned_to.as_deref().is_some_and(|slot| {
@@ -1471,6 +1482,7 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
                 || slot.ends_with(RUST_UPGRADE_SLOT)
                 || slot.ends_with(JS_BUILTIN_SLOT)
                 || slot.ends_with(JS_LITERAL_SLOT)
+                || slot.ends_with(JS_ELEMENT_SLOT)
         })
 }
 
@@ -3455,9 +3467,10 @@ pub struct LocalBinding {
     /// wrapper's own methods (`deref::RUST_WRAPPER_OWN_METHODS`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_by: Option<String>,
-    /// Swift: the collection initializer shape (`loadItems`) whose element this
-    /// closure binding (`$0` or single explicit parameter) iterates over when
-    /// the collection's type is not known in-file (`sw.O1c`).
+    /// Swift and JS/TS/Svelte: the collection source expression whose element
+    /// this binding iterates over or indexes (`loadItems`, `nodes`, `model.nodes`,
+    /// `loadItems()`, `groups[].members`), resolved to the element's nominal type
+    /// during receiver resolution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element_of: Option<String>,
     /// Kotlin: `(callee_shape, param_index)` when this local is a lambda

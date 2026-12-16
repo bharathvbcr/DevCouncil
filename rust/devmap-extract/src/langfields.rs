@@ -136,6 +136,30 @@ pub(crate) fn extract_field_type(
             None => return None,
         }
     };
+    // TypeScript/TSX collection fields (`T[]`, `readonly T[]`, `Array<T>`,
+    // `ReadonlyArray<T>`, `Set<T>`, `ReadonlySet<T>`, or `new Set<T>()` /
+    // `new Array<T>()`) record their single nominal element type in
+    // `JS_ELEMENT_SLOT` even when `field.type_name` is `None` (e.g. `T[]`).
+    if matches!(lang, "typescript" | "tsx") {
+        let elem_type = node
+            .child_by_field_name("type")
+            .and_then(|ty| ts_collection_element_type_name(ty, source))
+            .or_else(|| {
+                node.child_by_field_name("value")
+                    .and_then(|val| ts_new_collection_element_type_name(val, source))
+            });
+        if let Some(elem_type) = elem_type {
+            references.push(ExtractedReference {
+                name: elem_type,
+                kind: ReferenceKind::Type,
+                span: node_span(node),
+                enclosing_symbol: Some(enclosing.clone()),
+                assigned_to: Some(format!("{}{}", field.name, crate::model::JS_ELEMENT_SLOT)),
+                receiver_expr: None,
+                access_mode: None,
+            });
+        }
+    }
     // Both halves are gated on the type resolving, which is the original Go
     // arm's shape and not an accident of it: a package qualifier with no type
     // beside it says a field came from somewhere without saying what it is, and
@@ -903,6 +927,127 @@ fn ts_nominal_type_name(node: Node, source: &str, depth: usize) -> Option<String
         }
         _ => nominal_type_name(node, source, depth),
     }
+}
+
+fn ts_is_builtin_container_or_utility(name: &str) -> bool {
+    matches!(
+        name,
+        "Array"
+            | "ReadonlyArray"
+            | "Set"
+            | "ReadonlySet"
+            | "Map"
+            | "ReadonlyMap"
+            | "WeakMap"
+            | "WeakSet"
+            | "Promise"
+            | "Record"
+            | "Partial"
+            | "Required"
+            | "Pick"
+            | "Omit"
+            | "Exclude"
+            | "Extract"
+            | "NonNullable"
+            | "ReturnType"
+            | "Parameters"
+            | "Awaited"
+    )
+}
+
+/// Extract the single nominal element type `T` from a TypeScript collection
+/// type annotation (`T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`,
+/// `Set<T>`, `ReadonlySet<T>`, optionally wrapped in parentheses, `Readonly<...>`,
+/// or a single-non-nullish union like `T[] | null`).
+///
+/// Fails closed (`None`) on multi-type unions (`(A | B)[]`), tuples (`[A, B]`),
+/// `Promise<T[]>`, nested arrays (`T[][]`), maps/records, primitives, inline
+/// object types, and builtin container heads.
+pub(crate) fn ts_collection_element_type_name(node: Node, source: &str) -> Option<String> {
+    ts_collection_element_type_name_inner(node, source, 0)
+}
+
+fn ts_collection_element_type_name_inner(node: Node, source: &str, depth: usize) -> Option<String> {
+    if depth > 16 {
+        return None;
+    }
+    match node.kind() {
+        "type_annotation" | "parenthesized_type" | "readonly_type" => node
+            .named_children(&mut node.walk())
+            .find_map(|child| ts_collection_element_type_name_inner(child, source, depth + 1)),
+        "union_type" => {
+            let mut branches = Vec::new();
+            collect_ts_union_branches(node, &mut branches, depth);
+            let mut non_nullish = branches
+                .into_iter()
+                .filter(|branch| !ts_is_nullish_type(*branch, source));
+            let only = non_nullish.next()?;
+            if non_nullish.next().is_some() {
+                return None;
+            }
+            ts_collection_element_type_name_inner(only, source, depth + 1)
+        }
+        "array_type" => {
+            let elem = node
+                .child_by_field_name("element")
+                .or_else(|| node.named_child(0))?;
+            ts_nominal_type_name(elem, source, depth + 1)
+                .filter(|name| !ts_is_builtin_container_or_utility(name))
+        }
+        "generic_type" => {
+            let head = node
+                .child_by_field_name("name")
+                .or_else(|| node.named_child(0))?;
+            let head_name = get_node_text(head, source);
+            let args = node.child_by_field_name("type_arguments")?;
+            let mut cursor = args.walk();
+            let mut named = args.named_children(&mut cursor);
+            let only = named.next()?;
+            if named.next().is_some() {
+                return None;
+            }
+            if head_name == "Readonly" {
+                return ts_collection_element_type_name_inner(only, source, depth + 1);
+            }
+            if matches!(
+                head_name.as_str(),
+                "Array" | "ReadonlyArray" | "Set" | "ReadonlySet"
+            ) {
+                return ts_nominal_type_name(only, source, depth + 1)
+                    .filter(|name| !ts_is_builtin_container_or_utility(name));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Extract the single nominal element type `T` from a typed collection
+/// constructor expression (`new Set<T>(...)`, `new Array<T>(...)`).
+pub(crate) fn ts_new_collection_element_type_name(mut node: Node, source: &str) -> Option<String> {
+    for _ in 0..4 {
+        if node.kind() == "parenthesized_expression" {
+            node = node.named_child(0)?;
+        } else {
+            break;
+        }
+    }
+    if node.kind() != "new_expression" {
+        return None;
+    }
+    let ctor = node.child_by_field_name("constructor")?;
+    let ctor_name = get_node_text(ctor, source);
+    if !matches!(ctor_name.as_str(), "Set" | "Array") {
+        return None;
+    }
+    let args = node.child_by_field_name("type_arguments")?;
+    let mut cursor = args.walk();
+    let mut named = args.named_children(&mut cursor);
+    let only = named.next()?;
+    if named.next().is_some() {
+        return None;
+    }
+    ts_nominal_type_name(only, source, 0).filter(|name| !ts_is_builtin_container_or_utility(name))
 }
 
 fn collect_ts_union_branches<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>, depth: usize) {

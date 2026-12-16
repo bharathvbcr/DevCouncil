@@ -1946,6 +1946,9 @@ impl Resolver {
                         (raw_receiver.as_str(), false, false)
                     };
                 let receiver = receiver_str;
+                let is_js_element_slot = family == LangFamily::JsTs
+                    && reference.kind == ReferenceKind::Type
+                    && receiver.ends_with(devmap_extract::model::JS_ELEMENT_SLOT);
                 // `self.engine = Engine()`: the extractor spells a Python field
                 // target `self.<name>`, which is no local's name, so it never
                 // reaches the receiver maps below. It is the owning class's
@@ -1958,7 +1961,9 @@ impl Resolver {
                 }
                 if family == LangFamily::JsTs {
                     if let Some(field) = receiver.strip_prefix("this.") {
-                        self.record_jsts_field_initializer(ext, reference, field);
+                        if !is_js_element_slot {
+                            self.record_jsts_field_initializer(ext, reference, field);
+                        }
                         let scope = reference.enclosing_symbol.as_deref();
                         let owner_scope = scope
                             .and_then(|s| self.jsts_enclosing_or_self_class(&ext.file_path, s))
@@ -2189,7 +2194,7 @@ impl Resolver {
                         }
                     }
                 }
-                if is_js_builtin_slot || is_js_literal_slot {
+                if is_js_builtin_slot || is_js_literal_slot || is_js_element_slot {
                     continue;
                 }
                 let Some(candidates) = self.symbol_index.get(&reference.name) else {

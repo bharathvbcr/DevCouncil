@@ -867,6 +867,7 @@ pub(super) fn collect_site_bindings<'tree>(
         else {
             continue;
         };
+        let mut matched = false;
         let mut ancestor = bounded_parent(node);
         while let Some(scope) = ancestor {
             let swift_scope = lang == "swift" && crate::swiftscope::is_scope(scope);
@@ -1024,6 +1025,10 @@ pub(super) fn collect_site_bindings<'tree>(
                                 }
                                 held_by = binders.binder_wrapper(node, name, scope);
                             }
+                            let element_of = (matches!(lang, "javascript" | "typescript" | "tsx")
+                                && declared_type.is_none())
+                            .then(|| jsts_element_of(node, name, scope, source, 0))
+                            .flatten();
                             let lambda_param_of = (lang == "kotlin"
                                 && scope.kind() == "lambda_literal"
                                 && declared_type.is_none())
@@ -1036,15 +1041,35 @@ pub(super) fn collect_site_bindings<'tree>(
                                 declared_type,
                                 initializer,
                                 held_by,
-                                element_of: None,
+                                element_of,
                                 lambda_param_of,
                             });
                         }
+                        matched = true;
                         break;
                     }
                 }
             }
             ancestor = bounded_parent(scope);
+        }
+        if !matched && matches!(lang, "javascript" | "typescript" | "tsx") {
+            let root_name = name.split('.').next().unwrap_or(name);
+            if root_name != "this" && is_user_ident(root_name) {
+                if let Some((scope_name, elem_src)) =
+                    jsts_unmatched_element_of(node, root_name, root, source, file_symbol_name)
+                {
+                    sites.insert(LocalBinding {
+                        start_byte: span.start_byte,
+                        name: root_name.to_string(),
+                        scope: scope_name,
+                        declared_type: None,
+                        initializer: None,
+                        held_by: None,
+                        element_of: Some(elem_src),
+                        lambda_param_of: None,
+                    });
+                }
+            }
         }
     }
     if matches!(lang, "javascript" | "typescript" | "tsx") {
@@ -1080,6 +1105,559 @@ pub(super) fn collect_site_bindings<'tree>(
         }
     }
     sites.into_iter().collect()
+}
+
+/// For JS/TS/TSX sites that did not match a callable-scoped binding directly
+/// (top-level `for..of` / indexed accesses in module or Svelte `<script>`
+/// blocks, or dotted receivers like `a.id.localeCompare(...)` where `a` is an
+/// element binding), find the innermost binding scope and collection element
+/// source expression for `root_name`.
+fn jsts_unmatched_element_of(
+    use_node: Node,
+    root_name: &str,
+    root: Node,
+    source: &str,
+    file_symbol_name: &str,
+) -> Option<(Option<String>, String)> {
+    let mut ancestor = bounded_parent(use_node);
+    while let Some(scope) = ancestor {
+        if is_callable_node(scope) {
+            if let Some(elem_src) = jsts_element_of(use_node, root_name, scope, source, 0) {
+                let named_scope = callable_binding_name(scope, source).is_some();
+                let scope_name = named_scope
+                    .then(|| {
+                        scope.child(0).and_then(|child| {
+                            enclosing_callable_qualified(child, source, file_symbol_name)
+                        })
+                    })
+                    .flatten();
+                return Some((scope_name, elem_src));
+            }
+        }
+        ancestor = bounded_parent(scope);
+    }
+    let elem_src = jsts_element_of(use_node, root_name, root, source, 0)?;
+    Some((Some(file_symbol_name.to_string()), elem_src))
+}
+
+/// Extract a structured collection source expression for a JS/TS/TSX local
+/// binding `name` used at `use_node` within `scope`:
+/// - array callback parameter (`arr.forEach(x => ...)`, `arr.sort((a, b) => ...)`,
+///   `arr.reduce((acc, x) => ...)`)
+/// - `for..of` loop variable (`for (const x of arr)`)
+/// - indexed access variable (`const x = arr[i]`, `const x = arr.at(i)`)
+fn jsts_element_of(
+    use_node: Node,
+    name: &str,
+    scope: Node,
+    source: &str,
+    depth: usize,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    if matches!(scope.kind(), "arrow_function" | "function_expression") {
+        if let Some(elem_src) = jsts_callback_element_of(scope, name, source, depth) {
+            return Some(elem_src);
+        }
+    }
+    let mut current = bounded_parent(use_node);
+    while let Some(node) = current {
+        match node.kind() {
+            "for_in_statement" => {
+                if field_contains(node, "body", use_node) && jsts_for_of_binds(node, name, source) {
+                    let right = node.child_by_field_name("right")?;
+                    return jsts_collection_source_shape(right, node, source, depth + 1);
+                }
+            }
+            "statement_block" | "program" | "switch_case" | "switch_default" => {
+                if let Some(outcome) =
+                    jsts_block_indexed_element_of(node, use_node.start_byte(), name, source, depth)
+                {
+                    return outcome;
+                }
+            }
+            _ => {}
+        }
+        if node.id() == scope.id() {
+            break;
+        }
+        current = bounded_parent(node);
+    }
+    None
+}
+
+/// Whether `for_node` is a non-`await` `for (... of ...)` loop whose left-hand
+/// side binds the simple identifier `name`.
+fn jsts_for_of_binds(for_node: Node, name: &str, source: &str) -> bool {
+    let mut has_of = false;
+    let mut cursor = for_node.walk();
+    for child in for_node.children(&mut cursor) {
+        if !child.is_named() {
+            let text = get_node_text(child, source);
+            let trimmed = text.trim();
+            if trimmed == "await" || trimmed == "in" {
+                return false;
+            }
+            if trimmed == "of" {
+                has_of = true;
+            }
+        }
+    }
+    if !has_of {
+        return false;
+    }
+    let Some(left) = for_node.child_by_field_name("left") else {
+        return false;
+    };
+    if left.kind() == "identifier" {
+        return get_node_text(left, source) == name;
+    }
+    if matches!(left.kind(), "lexical_declaration" | "variable_declaration") {
+        let mut cur = left.walk();
+        for child in left.named_children(&mut cur) {
+            if child.kind() == "variable_declarator" {
+                if let Some(id) = child
+                    .child_by_field_name("name")
+                    .filter(|n| n.kind() == "identifier")
+                {
+                    if get_node_text(id, source) == name {
+                        return child.child_by_field_name("type").is_none();
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Inspect preceding declarations in `block` for `name`:
+/// - `None`: `name` is not declared before `before_byte` in this block.
+/// - `Some(Some(shape))`: `name` is bound to `coll[i]` or `coll.at(i)` with source `shape`.
+/// - `Some(None)`: `name` is shadowed by a non-indexed or explicitly typed declaration.
+fn jsts_block_indexed_element_of(
+    block: Node,
+    before_byte: usize,
+    name: &str,
+    source: &str,
+    depth: usize,
+) -> Option<Option<String>> {
+    let mut cursor = block.walk();
+    let children: Vec<Node> = block.named_children(&mut cursor).collect();
+    for stmt in children.into_iter().rev() {
+        if stmt.end_byte() > before_byte {
+            continue;
+        }
+        let decl_stmt = if stmt.kind() == "export_statement" {
+            match stmt.child_by_field_name("declaration") {
+                Some(inner) => inner,
+                None => continue,
+            }
+        } else {
+            stmt
+        };
+        if !matches!(
+            decl_stmt.kind(),
+            "lexical_declaration" | "variable_declaration"
+        ) {
+            continue;
+        }
+        let mut dcur = decl_stmt.walk();
+        let declarators: Vec<Node> = decl_stmt.named_children(&mut dcur).collect();
+        for decl in declarators.into_iter().rev() {
+            if decl.kind() != "variable_declarator" || decl.end_byte() > before_byte {
+                continue;
+            }
+            let Some(id) = decl
+                .child_by_field_name("name")
+                .filter(|n| n.kind() == "identifier")
+            else {
+                continue;
+            };
+            if get_node_text(id, source) != name {
+                continue;
+            }
+            if decl.child_by_field_name("type").is_some() {
+                return Some(None);
+            }
+            let Some(val) = decl.child_by_field_name("value") else {
+                return Some(None);
+            };
+            let coll = jsts_indexed_collection_node(val, source);
+            return Some(
+                coll.and_then(|c| jsts_collection_source_shape(c, decl, source, depth + 1)),
+            );
+        }
+    }
+    None
+}
+
+/// Extract the collection expression from `coll[idx]` (with non-string index)
+/// or `coll.at(idx)`.
+fn jsts_indexed_collection_node<'a>(mut val: Node<'a>, source: &str) -> Option<Node<'a>> {
+    for _ in 0..4 {
+        if matches!(
+            val.kind(),
+            "parenthesized_expression" | "non_null_expression"
+        ) {
+            val = val.named_child(0)?;
+        } else {
+            break;
+        }
+    }
+    match val.kind() {
+        "subscript_expression" => {
+            let index = val.child_by_field_name("index")?;
+            if matches!(index.kind(), "string" | "template_string") {
+                return None;
+            }
+            val.child_by_field_name("object")
+        }
+        "call_expression" => {
+            let func = val
+                .child_by_field_name("function")
+                .filter(|n| n.kind() == "member_expression")?;
+            let prop = func.child_by_field_name("property")?;
+            if get_node_text(prop, source) != "at" {
+                return None;
+            }
+            let args = val.child_by_field_name("arguments")?;
+            if args.named_child_count() != 1 {
+                return None;
+            }
+            func.child_by_field_name("object")
+        }
+        _ => None,
+    }
+}
+
+/// Extract the collection source expression when `callback` is an
+/// `arrow_function` or `function_expression` passed as the first argument to a
+/// standard array iteration/query method (`forEach`, `map`, `filter`, `find`,
+/// `findIndex`, `findLast`, `findLastIndex`, `some`, `every`, `flatMap`,
+/// `sort`, `toSorted`, `reduce`, `reduceRight`) and `name` is an untyped
+/// element parameter.
+fn jsts_callback_element_of(
+    callback: Node,
+    name: &str,
+    source: &str,
+    depth: usize,
+) -> Option<String> {
+    let param_idx = jsts_untyped_param_index(callback, name, source)?;
+    let mut arg_node = callback;
+    let mut parent = bounded_parent(arg_node)?;
+    while parent.kind() == "parenthesized_expression" {
+        arg_node = parent;
+        parent = bounded_parent(arg_node)?;
+    }
+    if parent.kind() != "arguments" {
+        return None;
+    }
+    if parent.named_child(0).map(|n| n.id()) != Some(arg_node.id()) {
+        return None;
+    }
+    let call = bounded_parent(parent).filter(|n| n.kind() == "call_expression")?;
+    let func = call
+        .child_by_field_name("function")
+        .filter(|n| n.kind() == "member_expression")?;
+    let method = get_node_text(func.child_by_field_name("property")?, source);
+    let is_elem_param = match param_idx {
+        0 => matches!(
+            method.as_str(),
+            "forEach"
+                | "map"
+                | "filter"
+                | "find"
+                | "findIndex"
+                | "findLast"
+                | "findLastIndex"
+                | "some"
+                | "every"
+                | "flatMap"
+                | "sort"
+                | "toSorted"
+        ),
+        1 => matches!(
+            method.as_str(),
+            "sort" | "toSorted" | "reduce" | "reduceRight"
+        ),
+        _ => false,
+    };
+    if !is_elem_param {
+        return None;
+    }
+    let obj = func.child_by_field_name("object")?;
+    jsts_collection_source_shape(obj, call, source, depth + 1)
+}
+
+fn jsts_untyped_param_index(callable: Node, name: &str, source: &str) -> Option<usize> {
+    if let Some(single) = callable.child_by_field_name("parameter") {
+        if single.kind() == "identifier" && get_node_text(single, source) == name {
+            return Some(0);
+        }
+    }
+    let params = callable.child_by_field_name("parameters")?;
+    let mut cursor = params.walk();
+    for (idx, param) in params.named_children(&mut cursor).enumerate() {
+        match param.kind() {
+            "identifier" if get_node_text(param, source) == name => return Some(idx),
+            "required_parameter" | "optional_parameter"
+                if ts_parameter_binding_name(param, source).as_deref() == Some(name) =>
+            {
+                return param.child_by_field_name("type").is_none().then_some(idx);
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Reduce a JS/TS collection expression to a structured `LocalBinding.element_of`
+/// source string (`nodes`, `this.nodes`, `model.nodes`, `loadItems()`,
+/// `svc.loadItems()`, `groups[].members`), unwrapping element-preserving array
+/// transforms (`.filter`, `.slice`, `.concat`, `.sort`, `.toSorted`,
+/// `.reverse`, `.toReversed`) and local alias bindings (`const members = g.members`),
+/// while failing closed on type-changing transforms (`.map`, `.reduce`, `.flatMap`).
+fn jsts_collection_source_shape(
+    mut expr: Node,
+    at_node: Node,
+    source: &str,
+    depth: usize,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    for _ in 0..4 {
+        if matches!(
+            expr.kind(),
+            "parenthesized_expression" | "non_null_expression"
+        ) {
+            expr = expr.named_child(0)?;
+        } else {
+            break;
+        }
+    }
+    match expr.kind() {
+        "array" => {
+            if expr.named_child_count() == 1 {
+                let child = expr.named_child(0)?;
+                if child.kind() == "spread_element" {
+                    return jsts_collection_source_shape(
+                        child.named_child(0)?,
+                        at_node,
+                        source,
+                        depth + 1,
+                    );
+                }
+            }
+            None
+        }
+        "call_expression" => {
+            let func = expr.child_by_field_name("function")?;
+            match func.kind() {
+                "member_expression" => {
+                    let prop = func.child_by_field_name("property")?;
+                    let prop_name = get_node_text(prop, source);
+                    let obj = func.child_by_field_name("object")?;
+                    if matches!(
+                        prop_name.as_str(),
+                        "filter"
+                            | "slice"
+                            | "concat"
+                            | "sort"
+                            | "toSorted"
+                            | "reverse"
+                            | "toReversed"
+                    ) {
+                        return jsts_collection_source_shape(obj, at_node, source, depth + 1);
+                    }
+                    if matches!(
+                        prop_name.as_str(),
+                        "map"
+                            | "reduce"
+                            | "reduceRight"
+                            | "flatMap"
+                            | "flat"
+                            | "join"
+                            | "keys"
+                            | "entries"
+                    ) {
+                        return None;
+                    }
+                    if !is_user_ident(&prop_name) {
+                        return None;
+                    }
+                    let owner = jsts_dotted_receiver_path(obj, at_node, source, depth + 1)?;
+                    Some(format!("{owner}.{prop_name}()"))
+                }
+                "identifier" => {
+                    let callee = get_node_text(func, source);
+                    is_user_ident(&callee).then(|| format!("{callee}()"))
+                }
+                _ => None,
+            }
+        }
+        "member_expression" => {
+            let prop = expr.child_by_field_name("property")?;
+            let prop_name = get_node_text(prop, source);
+            if !is_user_ident(&prop_name) {
+                return None;
+            }
+            let obj = expr.child_by_field_name("object")?;
+            let owner = jsts_dotted_receiver_path(obj, at_node, source, depth + 1)?;
+            Some(format!("{owner}.{prop_name}"))
+        }
+        "identifier" => {
+            let ident = get_node_text(expr, source);
+            if !is_user_ident(&ident) {
+                return None;
+            }
+            if let Some(aliased) = jsts_local_collection_alias(at_node, &ident, source, depth + 1) {
+                return Some(aliased);
+            }
+            Some(ident)
+        }
+        _ => None,
+    }
+}
+
+/// Follow a local untyped variable alias (e.g. `const visible = lines.filter(...)`
+/// or `const members = g.members`) to its underlying collection source shape.
+fn jsts_local_collection_alias(
+    at_node: Node,
+    ident: &str,
+    source: &str,
+    depth: usize,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    let before_byte = at_node.start_byte();
+    let mut current = bounded_parent(at_node);
+    while let Some(node) = current {
+        if matches!(
+            node.kind(),
+            "statement_block" | "program" | "switch_case" | "switch_default"
+        ) {
+            let mut cursor = node.walk();
+            let children: Vec<Node> = node.named_children(&mut cursor).collect();
+            for stmt in children.into_iter().rev() {
+                if stmt.end_byte() > before_byte {
+                    continue;
+                }
+                let decl_stmt = if stmt.kind() == "export_statement" {
+                    match stmt.child_by_field_name("declaration") {
+                        Some(inner) => inner,
+                        None => continue,
+                    }
+                } else {
+                    stmt
+                };
+                if !matches!(
+                    decl_stmt.kind(),
+                    "lexical_declaration" | "variable_declaration"
+                ) {
+                    continue;
+                }
+                let mut dcur = decl_stmt.walk();
+                let declarators: Vec<Node> = decl_stmt.named_children(&mut dcur).collect();
+                for decl in declarators.into_iter().rev() {
+                    if decl.kind() != "variable_declarator" || decl.end_byte() > before_byte {
+                        continue;
+                    }
+                    let Some(id) = decl
+                        .child_by_field_name("name")
+                        .filter(|n| n.kind() == "identifier")
+                    else {
+                        continue;
+                    };
+                    if get_node_text(id, source) != ident {
+                        continue;
+                    }
+                    if decl.child_by_field_name("type").is_some() {
+                        return None;
+                    }
+                    let val = decl.child_by_field_name("value")?;
+                    return jsts_collection_source_shape(val, decl, source, depth + 1);
+                }
+            }
+        }
+        if is_callable_node(node) {
+            break;
+        }
+        current = bounded_parent(node);
+    }
+    None
+}
+
+/// Encode the owner expression of a collection field access (`model.nodes`,
+/// `this.nodes`, `g.members` inside `for (const g of groups)` -> `groups[]`,
+/// or `getModel().nodes` -> `getModel()`).
+fn jsts_dotted_receiver_path(
+    mut expr: Node,
+    at_node: Node,
+    source: &str,
+    depth: usize,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    for _ in 0..4 {
+        if matches!(
+            expr.kind(),
+            "parenthesized_expression" | "non_null_expression"
+        ) {
+            expr = expr.named_child(0)?;
+        } else {
+            break;
+        }
+    }
+    match expr.kind() {
+        "this" => Some("this".to_string()),
+        "identifier" => {
+            let ident = get_node_text(expr, source);
+            if !is_user_ident(&ident) {
+                return None;
+            }
+            // If `ident` itself is an enclosing `for..of` / callback / indexed
+            // element binding, encode it as `<inner_coll>[]` so the resolver
+            // can step through nested collection iterations like `g.members`.
+            let mut ancestor = bounded_parent(at_node);
+            while let Some(scope) = ancestor {
+                if is_callable_node(scope) || scope.kind() == "program" {
+                    if let Some(inner_coll) =
+                        jsts_element_of(at_node, &ident, scope, source, depth + 1)
+                    {
+                        return Some(format!("{inner_coll}[]"));
+                    }
+                    if scope.kind() == "program" {
+                        break;
+                    }
+                }
+                ancestor = bounded_parent(scope);
+            }
+            Some(ident)
+        }
+        "member_expression" => {
+            let prop = expr.child_by_field_name("property")?;
+            let prop_name = get_node_text(prop, source);
+            if !is_user_ident(&prop_name) {
+                return None;
+            }
+            let obj = expr.child_by_field_name("object")?;
+            let prefix = jsts_dotted_receiver_path(obj, at_node, source, depth + 1)?;
+            Some(format!("{prefix}.{prop_name}"))
+        }
+        "call_expression" => {
+            let func = expr.child_by_field_name("function")?;
+            if func.kind() == "identifier" {
+                let callee = get_node_text(func, source);
+                return is_user_ident(&callee).then(|| format!("{callee}()"));
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// For a Kotlin `lambda_literal` passed to a call (`zqQuery { f -> ... }`),

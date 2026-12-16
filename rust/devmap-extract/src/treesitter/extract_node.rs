@@ -405,6 +405,26 @@ pub(super) fn extract_node(
                                     }
                                     references.push(reference);
                                 }
+                                if let Some(elem) =
+                                    crate::langfields::ts_collection_element_type_name(
+                                        type_ann, source,
+                                    )
+                                {
+                                    let mut reference = extracted_reference(
+                                        type_ann,
+                                        source,
+                                        file_symbol_name,
+                                        elem,
+                                        ReferenceKind::Type,
+                                        Some(format!("{binding}{}", crate::model::JS_ELEMENT_SLOT)),
+                                    );
+                                    if reference.enclosing_symbol.is_none() {
+                                        reference.enclosing_symbol =
+                                            enclosing_type_name(node, source)
+                                                .map(|ty| format!("{file_symbol_name}::{ty}"));
+                                    }
+                                    references.push(reference);
+                                }
                             } else if let Some(val) = node.child_by_field_name("value") {
                                 if let Some(builtin) = js_literal_initializer_type(val) {
                                     let mut reference = extracted_reference(
@@ -414,6 +434,26 @@ pub(super) fn extract_node(
                                         builtin.to_string(),
                                         ReferenceKind::Type,
                                         Some(format!("{binding}{}", crate::model::JS_LITERAL_SLOT)),
+                                    );
+                                    if reference.enclosing_symbol.is_none() {
+                                        reference.enclosing_symbol =
+                                            enclosing_type_name(node, source)
+                                                .map(|ty| format!("{file_symbol_name}::{ty}"));
+                                    }
+                                    references.push(reference);
+                                }
+                                if let Some(elem) =
+                                    crate::langfields::ts_new_collection_element_type_name(
+                                        val, source,
+                                    )
+                                {
+                                    let mut reference = extracted_reference(
+                                        val,
+                                        source,
+                                        file_symbol_name,
+                                        elem,
+                                        ReferenceKind::Type,
+                                        Some(format!("{binding}{}", crate::model::JS_ELEMENT_SLOT)),
                                     );
                                     if reference.enclosing_symbol.is_none() {
                                         reference.enclosing_symbol =
@@ -504,6 +544,23 @@ pub(super) fn extract_node(
                                         )),
                                     ));
                                 }
+                                if let Some(elem) =
+                                    crate::langfields::ts_collection_element_type_name(
+                                        type_ann, source,
+                                    )
+                                {
+                                    references.push(extracted_reference(
+                                        type_ann,
+                                        source,
+                                        file_symbol_name,
+                                        elem,
+                                        ReferenceKind::Type,
+                                        Some(format!(
+                                            "{var_name}{}",
+                                            crate::model::JS_ELEMENT_SLOT
+                                        )),
+                                    ));
+                                }
                             } else if let Some(val) = value {
                                 if let Some(builtin) = js_literal_initializer_type(val) {
                                     references.push(extracted_reference(
@@ -515,6 +572,23 @@ pub(super) fn extract_node(
                                         Some(format!(
                                             "{var_name}{}",
                                             crate::model::JS_LITERAL_SLOT
+                                        )),
+                                    ));
+                                }
+                                if let Some(elem) =
+                                    crate::langfields::ts_new_collection_element_type_name(
+                                        val, source,
+                                    )
+                                {
+                                    references.push(extracted_reference(
+                                        val,
+                                        source,
+                                        file_symbol_name,
+                                        elem,
+                                        ReferenceKind::Type,
+                                        Some(format!(
+                                            "{var_name}{}",
+                                            crate::model::JS_ELEMENT_SLOT
                                         )),
                                     ));
                                 }
@@ -601,6 +675,18 @@ pub(super) fn extract_node(
                                     builtin.to_string(),
                                     ReferenceKind::Type,
                                     Some(format!("{param_name}{}", crate::model::JS_BUILTIN_SLOT)),
+                                ));
+                            }
+                            if let Some(elem) =
+                                crate::langfields::ts_collection_element_type_name(type_ann, source)
+                            {
+                                references.push(extracted_reference(
+                                    type_ann,
+                                    source,
+                                    file_symbol_name,
+                                    elem,
+                                    ReferenceKind::Type,
+                                    Some(format!("{param_name}{}", crate::model::JS_ELEMENT_SLOT)),
                                 ));
                             }
                         } else if let Some(val) = node.child_by_field_name("value") {

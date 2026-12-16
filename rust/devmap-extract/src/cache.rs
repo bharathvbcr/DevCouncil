@@ -1168,7 +1168,17 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `string`, regex literals as `RegExp`). A v134 JS/TS payload omits those
 /// bindings, leaving builtin value receivers in `uninferred_receiver`.
 /// (Pull request #587 stamped 134 on its branch; the wave 12 merge takes 135.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "135";
+///
+/// v136 extends JavaScript, TypeScript, TSX, and Svelte `<script>` extraction
+/// to emit `JS_ELEMENT_SLOT` (`.<js_elem>`) nominal element-type facts on typed
+/// collection declarations and interface/class fields (`T[]`, `readonly T[]`,
+/// `Array<T>`, `ReadonlyArray<T>`, `Set<T>`, `ReadonlySet<T>`) and populates
+/// `LocalBinding.element_of` for `for..of` loops, array callbacks, indexed
+/// accesses (`arr[i]`, `arr.at(i)`), one-hop field collections (`owner.field`),
+/// factory calls (`callee()`), and element-preserving transforms (`.filter`,
+/// `.slice`, `.concat`). A v135 JS/TS/Svelte payload omits those slots and
+/// `element_of` facts.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "136";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

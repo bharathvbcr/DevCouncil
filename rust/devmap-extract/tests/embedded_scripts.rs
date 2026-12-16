@@ -1187,7 +1187,7 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v134 adds `Extraction::svelte_store_payloads` (Svelte store payload types; pull request #586).
         // v135 extends JS/TS extraction to bind array_type, container generics, predefined_type primitives, class field annotations/initializers, and literal initializers (pull request #587, stamped 134 on its branch).
         EXTRACTION_SCHEMA_VERSION,
-        "135",
+        "136",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );
