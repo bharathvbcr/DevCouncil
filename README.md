@@ -4,13 +4,22 @@
 
 # DevMap, by DevCouncil
 
-**Tell your coding agent what an edit will break before it makes it.**
+**Surface partial caller graphs and regression suspects for your coding agent locally.**
 
 DevMap is a local, symbol-level code graph for Claude Code, Cursor, Codex and
 other agents. It answers "who calls this?", "what does this change reach?",
-"which tests should I run?" and "what is dead?" in under a second, from the
-command line or over MCP. No model key, no account, no cloud: the index lives
+"which tests should I run?" and "what is dead?" locally from the command line
+or over MCP. No model key, no account, no cloud: the index lives
 in a `.devmap/` directory in your repository (add it to `.gitignore`).
+In our [multi-repo accuracy benchmark](benchmarks/results/accuracy/20261214-multirepo/REPORT.md)
+(113 breaking PRs and 55 `git bisect` regressions across `ripgrep`, `zap`, and
+`zod`), **blast-radius completeness is refuted** (`devmap impact` 32.7% micro
+recall with 87.6% `walk_incomplete`; `devmap blast` 45.4% recall with 100%
+`complete: false` vs `rg` 84.9% recall), so treat impact/blast output as a
+partial lower bound rather than a complete breakage check. **Regression suspects
+passed** against `git blame` recency (`78.2%` vs `40.0%` Hit@1; `85.5%` vs
+`81.8%` Hit@5; `0.816` vs `0.566` MRR; `0%` fatal refusal, `85.5%` partial-walk
+flags).
 
 [![Website](https://img.shields.io/badge/website-devcouncil.vbcr.dev-10B981?style=flat&logo=safari&logoColor=white)](https://devcouncil.vbcr.dev/)
 [![CI](https://github.com/bharathvbcr/DevCouncil/actions/workflows/ci.yml/badge.svg)](https://github.com/bharathvbcr/DevCouncil/actions/workflows/ci.yml)
@@ -85,7 +94,7 @@ devmap integrate claude             # or cursor, codex, antigravity, opencode, w
 | What would this unsaved edit break? | `devmap preview --file F --content -` | `devmap_preview` |
 | Which tests should I run? | `devmap affected NAME` | `devmap_affected_tests` |
 | What did my last commits reach? | `devmap blast --since REV` | `devmap_blast` |
-| Which commit could have caused this bug? | `devmap suspects SYMPTOM --since REV` | `devmap_suspects` |
+| Which commit could have caused this bug? *(passed vs `git blame` recency: 85.5% vs 81.8% Hit@5; [report](benchmarks/results/accuracy/20261214-multirepo/REPORT.md))* | `devmap suspects SYMPTOM --since REV` | `devmap_suspects` |
 | Where is the code for a behaviour I can't name? | `devmap ask "QUESTION"` | `devmap_ask_evidence` |
 | What can I safely delete? | `devmap dead` | `devmap_dead_symbols` |
 
@@ -110,12 +119,12 @@ tell". Treat dead-code rows as candidates to check, not a delete list.
 - **It answers before the edit.** `preview` diffs an unsaved buffer against the
   index and names the calls a removal would break. `affected` picks the tests
   to run.
-- **It is fast.** In our benchmark across four repositories (595 to 4,335
-  files), DevMap 0.2.2 had the fastest cold index and unchanged refresh of the five
-  standalone tools timed, and the lowest median on every symbol query.
-  CodeGraph re-indexed a single edited file faster on every corpus. Method,
-  raw output and every loss:
-  [DevMap vs GitNexus, CodeGraph, Graphify, Gortex and codebase-memory-mcp](docs/devmap/comparison.md).
+<!-- BEGIN GENERATED: benchmark-summary -->
+- **Measured performance (including losses).** Benchmarks live in separate dated sessions and are never mixed across corpora or builds:
+  - **2026-11-05 — DevMap 0.2.5 (schema 29) vs Orbit (`orbit 0.163.0-38-g3d379c2`), 5 repositories, min of 5 interleaved reps:** Orbit beat DevMap on **4/5 cold indexes** (1.7×–2.7× faster), **4/5 one-file edits** (1.3×–3.2× faster), **4/8 symbol queries** (median of 5), **5/5 store sizes** (3.4×–4.7× smaller), and **3/5 cold peak RSS** cells. DevMap led **4/5 unchanged refreshes** (Orbit led `scholarlm` at 0.17 s vs 0.34 s) and `scholarlm` cold index (7.39 s vs 10.70 s) and one-file edit (3.20 s vs 18.08 s). In the 2026-11-19 follow-up on 4 repos, DevMap `main` retired **2.3×–9.9×** Orbit's instructions on one-file edits. Raw data: [REPORT.md](benchmarks/results/competition/20261105-orbit/REPORT.md) · [summary.json](benchmarks/results/competition/20261105-orbit/summary.json) · [provenance.json](benchmarks/results/competition/20261105-orbit/provenance.json).
+  - **2026-09-14 — DevMap 0.2.2 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, 4 repositories (595–4,335 files), min of 3 interleaved reps:** Among the five standalone CLIs (Gortex is a resident daemon), DevMap 0.2.2 led cold indexing (0.76–4.61 s) and unchanged refresh (0.05–0.14 s) on all four corpora and had the lowest query medians; **CodeGraph beat DevMap on one-file edits on all four corpora** (DevMap 0.39–2.45 s), and Graphify/CodeGraph kept smaller stores. Raw data: [REPORT.md](benchmarks/results/competition/20260914-v0.2.2/REPORT.md) · [summary.json](benchmarks/results/competition/20260914-v0.2.2/summary.json) · [comparison.json](benchmarks/results/competition/20260914-v0.2.2/comparison.json).
+  - Full per-tool tables, min/median/max spreads, and methodology: [DevMap benchmark comparison](docs/devmap/comparison.md) · [Competition run index](benchmarks/results/competition/README.md).
+<!-- END GENERATED: benchmark-summary -->
 - **It stays local.** One native binary and a SQLite store per repository. No
   account, no API key, no model in the loop.
 
@@ -130,7 +139,7 @@ its own:
 | `devmap` | Code graph: callers, impact, affected tests, dead code, MCP server | Prebuilt (above) |
 | `devcouncil` (`dev`) | Go host: task MCP server, task leases, agent integration, specs and DAG workflows, `verify` orchestration, unified `search` | From source |
 | `dcstore` | SQLite task and workbench store: tasks, leases, evidence records, gaps | From source |
-| `dcverify` | Deterministic checks on an agent's diff: planned scope, stubs, test rigor, changed-line coverage | From source |
+| `dcverify` | Deterministic checks on an agent's diff: planned scope, stubs, test rigor, changed-line coverage ([120-PR A/B report](benchmarks/results/prgate/REPORT.md): 100% precision, 44% defect recall, 1.67% fail-closed degraded rate after bounded same-width parse repair, 4.34 ms median; subtle logic bugs remain outside static checks) | From source |
 | `dcgrep` | Ignore-aware text search with optional trigram index and BM25 ranking | From source |
 | `dcredact` | Credential redaction over a JSON-on-stdio contract, failing closed | From source |
 
@@ -145,7 +154,7 @@ collision radar.
 
 ## Philosophy
 
-DevCouncil is built around deterministic truth and modular engines before the edit: query impact first, keep uncertainty explicit (`truncated`, `walk_incomplete`, per-row `confidence`), never launder a degraded or overridden check into a clean pass, and keep every component usable on its own without a cloud key, turn loop, or GUI. Every local DevCouncil engine (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, `devcouncil pr-gate`, local `devmap federate`) and public OSS PR Gate is free and open source (`MIT OR Apache-2.0`) with zero sign-in (`Waylode Primary`); optional hosted infrastructure (`Waylode Labs` over `gitpulse-relay`) covers only private-repo hosted PR gates, remote R2 `devmap cache` storage, and cross-repo org federation. Read [DevCouncil's engineering philosophy](docs/PHILOSOPHY.md) and the cross-repo [stack boundaries](specs/003-stack-boundaries-and-non-overlap/spec.md).
+DevCouncil is built around deterministic truth and modular engines before the edit: query impact first, keep uncertainty explicit (`truncated`, `walk_incomplete`, per-row `confidence`), never launder a degraded or overridden check into a clean pass, and keep every component usable on its own without a cloud key, turn loop, or GUI. Every local DevCouncil engine (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, `devcouncil pr-gate`, local `devmap federate`) and public OSS PR Gate is free and open source (`MIT OR Apache-2.0`) with zero sign-in (`Waylode Primary`); optional hosted infrastructure (`Waylode Labs` over `gitpulse-relay`) covers only private-repo hosted PR gates, remote R2 `devmap cache` storage, and cross-repo org federation. PR Gate quality is measured and regression-gated in CI across 120 labeled pull requests in 3 repositories ([PR Gate A/B report](benchmarks/results/prgate/REPORT.md): `stub_ast_fallback` reduced from 20 to 2, degraded rate `15.00% -> 1.67%`, 0% false blocks, 44.00% deterministic defect recall). Read [DevCouncil's engineering philosophy](docs/PHILOSOPHY.md) and the cross-repo [stack boundaries](specs/003-stack-boundaries-and-non-overlap/spec.md).
 
 ## Documentation
 

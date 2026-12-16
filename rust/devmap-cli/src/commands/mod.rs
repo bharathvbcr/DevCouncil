@@ -19,6 +19,7 @@ pub(crate) mod build;
 pub(crate) mod cache;
 pub(crate) mod claude;
 pub(crate) mod clones;
+pub(crate) mod context_pack;
 pub(crate) mod cypher;
 pub(crate) mod dead;
 pub(crate) mod deps;
@@ -52,6 +53,7 @@ pub(crate) mod routes;
 pub(crate) mod savings;
 pub(crate) mod search;
 pub(crate) mod seed;
+pub(crate) mod semantic_conflicts;
 pub(crate) mod serve;
 pub(crate) mod session_report;
 pub(crate) mod shape_check;
@@ -113,6 +115,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Search(args) => search::run(cli, args),
         Commands::Ask(args) => ask::run(cli, args),
         Commands::AskEvidence(args) => ask::run_evidence(cli, args),
+        Commands::ContextPack(args) => context_pack::run(cli, args),
         Commands::Deps(args) => deps::run(cli, args),
         Commands::Impact(args) => impact::run(cli, args),
         Commands::Neighbors(args) => neighbors::run(cli, args),
@@ -161,6 +164,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::LeanTcb(args) => lean_tcb::run(cli, args),
         Commands::ApiImpact(args) => api_impact::run(cli, args),
         Commands::BreakingCheck(args) => breaking_check::run(cli, args),
+        Commands::SemanticConflicts(args) => semantic_conflicts::run(cli, args),
         Commands::Html(args) => html::run(cli, args),
         Commands::Hook(args) => hook::run(cli, args),
         Commands::Logs(args) => logs::run(cli, args),

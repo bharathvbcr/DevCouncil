@@ -3,8 +3,9 @@ use devmap_query::ResolutionAvailability;
 use crate::cli::Cli;
 use crate::daemon_client::{try_query, DaemonQueryOutcome};
 use crate::output::{
-    emit_blast_radius, emit_daemon_answer, emit_scope, emit_source_freshness, emit_truncation,
-    emit_unavailable, emit_walk_incomplete, open_for_read, WIDEN_LIMIT_OR_BUDGET,
+    emit_blast_radius, emit_daemon_answer, emit_scope, emit_text_footer, emit_truncation,
+    emit_unavailable, emit_walk_incomplete, open_for_read, ReadStore, TextFooter,
+    WIDEN_LIMIT_OR_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -66,7 +67,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 return Ok(());
             }
             if let Ok(report) = serde_json::from_value::<devmap_query::ExploreReport>(value) {
-                emit_explore(&report, cli.verbose);
+                emit_explore(&report, cli.verbose, None)?;
                 return Ok(());
             }
         }
@@ -85,8 +86,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
-        emit_explore(&report, cli.verbose);
-        store.warn_incomplete()?;
+        emit_explore(&report, cli.verbose, Some(&store))?;
     }
     Ok(())
 }
@@ -137,10 +137,17 @@ fn emit_edge_walk_incomplete(
     }
 }
 
-fn emit_explore(report: &devmap_query::ExploreReport, verbose: bool) {
+fn emit_explore(
+    report: &devmap_query::ExploreReport,
+    verbose: bool,
+    store: Option<&ReadStore>,
+) -> anyhow::Result<()> {
     if let ResolutionAvailability::Unavailable { reason } = &report.definitions.resolution {
         emit_unavailable(reason);
-        return;
+        if let Some(store) = store {
+            store.warn_incomplete()?;
+        }
+        return Ok(());
     }
     emit_scope(report.scope.as_ref());
     if report.definitions.items.is_empty() {
@@ -198,7 +205,6 @@ fn emit_explore(report: &devmap_query::ExploreReport, verbose: bool) {
     if let Some(reason) = &report.definitions.walk_incomplete {
         emit_walk_incomplete(reason, verbose);
     }
-    emit_source_freshness(&report.definitions.source_freshness);
     outln!(
         "budget: {} total = {} definitions + {} per edge direction + {} blast radius",
         report.budget.total,
@@ -207,6 +213,10 @@ fn emit_explore(report: &devmap_query::ExploreReport, verbose: bool) {
         report.budget.blast_radius
     );
     emit_blast_radius(&report.blast_radius, verbose);
+    emit_text_footer(
+        &TextFooter::freshness_and_lane(Some(&report.definitions.source_freshness), store),
+        verbose,
+    )
 }
 
 #[cfg(test)]
@@ -244,6 +254,7 @@ mod tests {
             scope: None,
             recovery: None,
             access_accounting: None,
+            delta_basis: None,
         }
     }
 

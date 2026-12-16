@@ -702,11 +702,20 @@ impl Resolver {
             }
         }
 
-        // Swift prelude / SDK methods on a typed value. SC25's import-handle
-        // lookup cannot see `s.count` where `s` is a `String` — String is a
-        // language type, not an imported binding. Prelude answers without an
-        // import; SDK types answer only when this file imported that module.
-        if family == LangFamily::Swift {
+        // Swift and Rust prelude (and Swift SDK) methods on a typed value.
+        // SC25's import-handle lookup cannot see `s.count` / `v.len()` where
+        // the receiver's declared type is a language prelude type rather than
+        // an imported binding. Prelude answers without an import; Swift SDK
+        // types answer only when this file imported that module.
+        //
+        // For Rust, require `receiver == root` so chained receivers (such as
+        // `matching_callers.iter.filter`) stay untouched: a method called on
+        // an intermediate expression does not inherit the root's prelude type.
+        // Also veto when `local_gap` names `declared_type` so an unindexed
+        // local import outranks the prelude table.
+        if matches!(family, LangFamily::Swift | LangFamily::Rust)
+            && (family == LangFamily::Swift || receiver == root)
+        {
             if let Some(declared_type) = self.declared_receiver_slot(
                 file_path,
                 enclosing_symbol,
@@ -714,12 +723,15 @@ impl Resolver {
                 receiver_binding,
                 "@type",
             ) {
-                if crate::builtins::is_prelude_type(family, declared_type)
+                let vetoed_by_local_gap = family == LangFamily::Rust
+                    && local_gap.is_some_and(|imports| imports.contains_key(declared_type));
+                if !vetoed_by_local_gap
+                    && crate::builtins::is_prelude_type(family, declared_type)
                     && !self.family_declares(family, declared_type)
                 {
                     return UnresolvedClass::Builtin;
                 }
-                if !self.family_declares(family, declared_type) {
+                if family == LangFamily::Swift && !self.family_declares(family, declared_type) {
                     let modules = self.imported_swift_modules(file_path);
                     if let Some(module) = crate::builtins::swift_sdk_module(
                         modules.iter().map(String::as_str),

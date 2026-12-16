@@ -194,6 +194,8 @@ func TestClosedGitSubcommandAllowlistRefusesUnmodelledAndAliases(t *testing.T) {
 		{"git reflog -p", "reflog"},
 		{"git stash show -p", "stash"},
 		{"git stash pop", "stash"},
+		{"git config --list", "config"},
+		{"git read-tree HEAD", "read-tree"},
 		{"git am p.patch", "am"},
 		{"git difftool HEAD", "difftool"},
 		{"git archive HEAD .env", "archive"},
@@ -276,6 +278,7 @@ func TestGitGlobalOptionsAndEnvCheckedAcrossAllAllowlistedSubcommands(t *testing
 		"GIT_EXTERNAL_DIFF=./evil.sh git commit -m x",
 		"GIT_EDITOR=./evil.sh git commit",
 		"GIT_EXEC_PATH=/tmp git add a.go",
+		"GIT_CONFIG_GLOBAL=/tmp/cfg git commit -m x",
 		"GIT_DIR=/etc git branch",
 		"env GIT_SSH_COMMAND='sh -c id' git push origin feat",
 	}

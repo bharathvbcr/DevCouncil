@@ -35,7 +35,7 @@ jobs:
           cache-dependency-path: backend/go_orchestrator/go.mod
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "20"
 
@@ -71,8 +71,20 @@ jobs:
       - name: Script tests
         run: npm run test:scripts
 
+      - name: Benchmark docs
+        run: npm run check:benchmark-docs
+      - name: Research ledger contract
+        run: npm run check:research-ledger
+
       - name: dcverify wire bindings
         run: npm run check:dcverify-wire
+
+      - name: Parity matrix
+        run: npm run check:parity-matrix
+      - name: Generated docs
+        run: npm run check:gen-docs
+      - name: Generated agent assets
+        run: npm run assets:check
 
       - name: Release identity
         run: |
@@ -135,7 +147,7 @@ jobs:
       - name: Set up Gusset
         uses: ./.github/actions/setup-gusset
 
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
@@ -154,7 +166,7 @@ jobs:
         run: |
           set -euo pipefail
           (cd backend/go_orchestrator && go build -o "${RUNNER_TEMP}/devcouncil" ./cmd/devcouncil)
-          (cd rust && cargo build --locked -p devmap-cli --bin devmap)
+          (cd rust && cargo build --release --locked -p devmap-cli --bin devmap)
           (cd tools/mcp-conformance && go build -o "${RUNNER_TEMP}/mcp-conformance" .)
 
       - name: Run stdio conformance against devcouncil mcp
@@ -171,4 +183,59 @@ jobs:
           set -euo pipefail
           "${RUNNER_TEMP}/mcp-conformance" \
             --transcript protocols/mcp/negotiation.v1.json \
-            -- rust/target/debug/devmap mcp
+            -- rust/target/release/devmap mcp
+
+      - name: Run persistent MCP latency gate against devmap mcp
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/mcp-latency-src" "${RUNNER_TEMP}/mcp-latency.sqlite"
+          mkdir -p "${RUNNER_TEMP}/mcp-latency-src"
+          cp -R rust/testdata/. "${RUNNER_TEMP}/mcp-latency-src/"
+          rust/target/release/devmap --db "${RUNNER_TEMP}/mcp-latency.sqlite" --progress never build "${RUNNER_TEMP}/mcp-latency-src" >/dev/null
+          "${RUNNER_TEMP}/mcp-conformance" \
+            --latency-transcript protocols/mcp/latency.v1.json \
+            -- rust/target/release/devmap --db "${RUNNER_TEMP}/mcp-latency.sqlite" mcp
+
+  prgate-regression-gate:
+    name: PR Gate Corpus Regression Gate
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: benchmarks/prgate-eval/go.mod
+          cache-dependency-path: benchmarks/prgate-eval/go.mod
+
+      - name: Set up Rust
+        uses: ./.github/actions/setup-rust
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+          workspaces: rust
+
+      - name: Build dcverify
+        working-directory: rust
+        run: cargo build --locked -p dc-verify --bin dcverify
+
+      - name: Replay deterministic PR Gate corpus (offline)
+        working-directory: benchmarks/prgate-eval
+        run: |
+          set -euo pipefail
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test ./... -count=1
+          go run . \
+            --mode ci-gate \
+            --corpus corpus/corpus.jsonl \
+            --dcverify ../../rust/target/debug/dcverify \
+            --max-false-block-degraded 0.10 \
+            --min-recall 0.30

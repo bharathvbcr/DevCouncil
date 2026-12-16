@@ -2283,3 +2283,277 @@ async fn stacked_worktree_mcp_blast_suspects_use_delta_and_routes_answer_from_la
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn stacked_worktree_subdirectory_mcp_call_without_repo_path_and_pinned_db_serve_delta_overlay(
+) {
+    let base = scratch("stacked-subdir-mcp");
+    let anchor = base.join("anchor");
+    let stacked_wt = base.join("wt-stacked");
+    let subdir = stacked_wt.join("src");
+    std::fs::create_dir_all(anchor.join("src")).unwrap();
+    std::fs::write(
+        anchor.join("src/lib.rs"),
+        "pub fn base_only() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&anchor, &["init", "-q", "-b", "main"]);
+    git(&anchor, &["add", "."]);
+    git(&anchor, &["commit", "-qm", "base"]);
+    git(
+        &anchor,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            stacked_wt.to_str().unwrap(),
+        ],
+    );
+    let head = git(&anchor, &["rev-parse", "HEAD"]);
+
+    let anchor_db = devmap_extract::paths::store_path(&anchor);
+    std::fs::create_dir_all(anchor_db.parent().unwrap()).unwrap();
+    {
+        let store = devmap_store::Store::open(&anchor_db).unwrap();
+        store
+            .bind_repo_root(&anchor.canonicalize().unwrap())
+            .unwrap();
+        let exts = vec![devmap_extract::extract_file(
+            "src/lib.rs",
+            "pub fn base_only() -> i32 { 1 }\n",
+        )];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &head,
+            )
+            .unwrap();
+    }
+
+    devmap_query::stacked::provision_stacked_worktree(&anchor, &stacked_wt).unwrap();
+    std::fs::write(
+        stacked_wt.join("src/lib.rs"),
+        "pub fn subdir_delta_symbol() -> i32 { 99 }\n",
+    )
+    .unwrap();
+    {
+        let mut s = devmap_query::stacked::StackedStore::open(&stacked_wt).unwrap();
+        s.sync_file_from_disk("src/lib.rs").unwrap();
+    }
+
+    let canon_wt = stacked_wt.canonicalize().unwrap();
+
+    // 1. Subdirectory cwd (<wt>/src) with no repo_path must report <wt> and return delta edits.
+    let subdir_slot = Arc::new(StoreSlot::resolving(None, subdir.clone(), None));
+    let status = call(&subdir_slot, "devmap_status", json!({})).await;
+    assert_eq!(status["result"]["isError"], json!(false), "{status}");
+    assert_eq!(
+        Path::new(
+            structured(&status)["repository"]["root"]
+                .as_str()
+                .unwrap_or_default()
+        ),
+        canon_wt.as_path(),
+        "subdirectory stacked call must report <wt>, not <wt>/.devmap: {status}"
+    );
+    assert_eq!(
+        structured(&status)["repository"]["resolved_from"],
+        json!("cwd"),
+        "{status}"
+    );
+    assert_eq!(structured(&status)["stacked"]["dirty_files"], json!(1));
+
+    let search = call(
+        &subdir_slot,
+        "devmap_search",
+        json!({"query": "subdir_delta_symbol"}),
+    )
+    .await;
+    assert_eq!(search["result"]["isError"], json!(false), "{search}");
+    assert_eq!(
+        structured(&search)["shown"],
+        json!(1),
+        "subdirectory stacked call must serve uncommitted delta edits: {search}"
+    );
+    assert_eq!(
+        Path::new(
+            structured(&search)["repository"]["root"]
+                .as_str()
+                .unwrap_or_default()
+        ),
+        canon_wt.as_path()
+    );
+
+    // 2. Pinned --db pointing to <wt>/.devmap/codeintel/stack/base.sqlite must infer <wt>
+    //    and open the stacked lane with merged delta results.
+    let base_sqlite = devmap_query::stacked::StackedStore::open(&stacked_wt)
+        .unwrap()
+        .lease()
+        .base_sqlite_path();
+    let pinned_slot = Arc::new(StoreSlot::new(&base_sqlite));
+    let pinned_search = call(
+        &pinned_slot,
+        "devmap_search",
+        json!({"query": "subdir_delta_symbol"}),
+    )
+    .await;
+    assert_eq!(
+        pinned_search["result"]["isError"],
+        json!(false),
+        "{pinned_search}"
+    );
+    assert_eq!(
+        Path::new(
+            structured(&pinned_search)["repository"]["root"]
+                .as_str()
+                .unwrap_or_default()
+        ),
+        canon_wt.as_path(),
+        "pinned stacked base.sqlite must infer <wt>, not <wt>/.devmap: {pinned_search}"
+    );
+    assert_eq!(
+        structured(&pinned_search)["repository"]["resolved_from"],
+        json!("db")
+    );
+    assert_eq!(
+        structured(&pinned_search)["shown"],
+        json!(1),
+        "pinned stacked base.sqlite must serve merged delta edits: {pinned_search}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn stacked_semantic_conflicts_scans_worktree_root_not_donor_root() {
+    let base = scratch("stacked-sem-conflicts");
+    let anchor = base.join("anchor");
+    let stacked_wt = base.join("wt-stacked");
+    std::fs::create_dir_all(anchor.join("src")).unwrap();
+    let callee_src = "pub fn helper() -> i32 {\n    1\n}\n";
+    let caller_src = "use crate::callee::helper;\npub fn entry() -> i32 {\n    helper() + 1\n}\n";
+    std::fs::write(anchor.join("src/callee.rs"), callee_src).unwrap();
+    std::fs::write(anchor.join("src/caller.rs"), caller_src).unwrap();
+
+    let git = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&anchor, &["init", "-q", "-b", "main"]);
+    git(&anchor, &["add", "."]);
+    git(&anchor, &["commit", "-qm", "base"]);
+    let head = git(&anchor, &["rev-parse", "HEAD"]);
+
+    let anchor_db = devmap_extract::paths::store_path(&anchor);
+    std::fs::create_dir_all(anchor_db.parent().unwrap()).unwrap();
+    {
+        let store = devmap_store::Store::open(&anchor_db).unwrap();
+        store
+            .bind_repo_root(&anchor.canonicalize().unwrap())
+            .unwrap();
+        let exts = vec![
+            devmap_extract::extract_file("src/callee.rs", callee_src),
+            devmap_extract::extract_file("src/caller.rs", caller_src),
+        ];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &head,
+            )
+            .unwrap();
+        let _ = store.write_latest_csr_sidecar().unwrap();
+    }
+
+    // Create branch-a modifying src/callee.rs, then return anchor to main (clean).
+    git(&anchor, &["checkout", "-qb", "branch-a"]);
+    std::fs::write(
+        anchor.join("src/callee.rs"),
+        callee_src.replace("1\n}", "10\n}"),
+    )
+    .unwrap();
+    git(&anchor, &["commit", "-qam", "edit helper on branch-a"]);
+    git(&anchor, &["checkout", "-q", "main"]);
+
+    // Create stacked worktree on its own branch modifying src/caller.rs.
+    // Anchor's HEAD stays on main (equal to base_ref), while stacked_wt's HEAD has the caller edit.
+    git(
+        &anchor,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-branch",
+            stacked_wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    devmap_query::stacked::provision_stacked_worktree(&anchor, &stacked_wt).unwrap();
+    std::fs::write(
+        stacked_wt.join("src/caller.rs"),
+        caller_src.replace("helper() + 1", "helper() + 2"),
+    )
+    .unwrap();
+    git(
+        &stacked_wt,
+        &["commit", "-qam", "edit entry in stacked worktree"],
+    );
+
+    let slot = Arc::new(StoreSlot::resolving(None, stacked_wt.clone(), None));
+    let reply = call(
+        &slot,
+        "devmap_semantic_conflicts",
+        json!({"target_a": "branch-a", "target_b": "HEAD"}),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], json!(false), "{reply}");
+    let value = structured(&reply);
+    assert_eq!(value["csr_graph_available"], json!(true), "{value}");
+    assert!(
+        value["caller_callee_linked_nodes"].as_u64().unwrap_or(0) >= 1,
+        "SemanticConflicts must scan stacked.worktree_root() where HEAD edits caller.rs, not donor root: {value}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -20,7 +20,7 @@ use crate::probes::{
     dcgrep_row, dcstore_row, dcverify_row, devmap_row, judge_pairs, mcp_server_row, probe_devmap,
     resolve_on_path,
 };
-use crate::rust_scan::extract_rust_constant;
+use crate::rust_scan::{extract_rust_constant, extract_rust_constant_with_visibility};
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_APP_PATH: &str = "/Applications/Waylode.app";
@@ -239,6 +239,7 @@ struct CrateConstSpec {
     label: &'static str,
     constant: &'static str,
     rel_path: &'static str,
+    allow_pub_crate: bool,
 }
 
 const VENDORED_SPECS: &[CrateConstSpec] = &[
@@ -246,46 +247,61 @@ const VENDORED_SPECS: &[CrateConstSpec] = &[
         label: "devmap store",
         constant: "CURRENT_SCHEMA_VERSION",
         rel_path: "devmap-store/src/schema.rs",
+        allow_pub_crate: false,
     },
     CrateConstSpec {
         label: "devmap min_reader",
         constant: "MIN_READER_SCHEMA_VERSION",
         rel_path: "devmap-store/src/schema.rs",
+        allow_pub_crate: false,
     },
     CrateConstSpec {
         label: "dc-store",
         constant: "SCHEMA_VERSION",
         rel_path: "dc-store/src/lib.rs",
+        allow_pub_crate: false,
     },
     CrateConstSpec {
         label: "workbench",
         constant: "WORKBENCH_SCHEMA",
         rel_path: "dc-store/src/workbench/mod.rs",
+        allow_pub_crate: false,
     },
     CrateConstSpec {
         label: "devmap-extract",
         constant: "EXTRACTION_SCHEMA_VERSION",
         rel_path: "devmap-extract/src/cache.rs",
+        allow_pub_crate: false,
     },
     CrateConstSpec {
         label: "code_graph",
         constant: "CODE_GRAPH_SCHEMA_VERSION",
         rel_path: "devmap-query/src/code_graph.rs",
+        allow_pub_crate: false,
     },
     CrateConstSpec {
         label: "resolution_reuse_epoch",
         constant: "RESOLUTION_REUSE_EPOCH",
         rel_path: "devmap-resolve/src/resolver/resolve_all.rs",
+        allow_pub_crate: false,
     },
     CrateConstSpec {
         label: "stack lease",
         constant: "STACK_FORMAT_VERSION",
         rel_path: "devmap-query/src/stacked.rs",
+        allow_pub_crate: false,
+    },
+    CrateConstSpec {
+        label: "host contract",
+        constant: "HOST_CONTRACT_VERSION",
+        rel_path: "devmap-query/src/contract.rs",
+        allow_pub_crate: false,
     },
     CrateConstSpec {
         label: "dc-evidence",
         constant: "SCHEMA_VERSION",
         rel_path: "dc-evidence/src/lib.rs",
+        allow_pub_crate: false,
     },
 ];
 
@@ -299,7 +315,13 @@ fn expected_for_label(owner: &OwnerSchemas, label: &str) -> i64 {
         "code_graph" => owner.code_graph,
         "resolution_reuse_epoch" => owner.resolution_reuse_epoch,
         "stack lease" => owner.lease,
+        "host contract" => owner.host_contract,
+        "dc-verify" => owner.dc_verify,
         "dc-evidence" => owner.dc_evidence,
+        "dc-grep" => owner.dc_grep,
+        "dc-grep cache" => owner.dc_grep_cache,
+        "dc-grep lexical_store" => owner.dc_grep_lexical_store,
+        "dc-grep lexical_encoded" => owner.dc_grep_lexical_encoded,
         _ => unreachable!("unknown schema label {label}"),
     }
 }
@@ -326,9 +348,9 @@ pub fn vendored_crates_row(waylode_root: Option<&Path>, owner: &OwnerSchemas) ->
     let mut pairs = Vec::with_capacity(VENDORED_SPECS.len());
     for spec in VENDORED_SPECS {
         let full = vendored_dir.join(spec.rel_path);
-        let actual = std::fs::read_to_string(&full)
-            .ok()
-            .and_then(|text| extract_rust_constant(&text, spec.constant));
+        let actual = std::fs::read_to_string(&full).ok().and_then(|text| {
+            extract_rust_constant_with_visibility(&text, spec.constant, spec.allow_pub_crate)
+        });
         pairs.push((spec.label, actual, expected_for_label(owner, spec.label)));
     }
     judge_pairs(reader, &pairs, None)
@@ -373,26 +395,91 @@ const PIN_SPECS: &[CrateConstSpec] = &[
         label: "devmap store",
         constant: "CURRENT_SCHEMA_VERSION",
         rel_path: "devmap-store/src/schema.rs",
+        allow_pub_crate: false,
     },
     CrateConstSpec {
-        label: "dc-store",
-        constant: "SCHEMA_VERSION",
-        rel_path: "dc-store/src/lib.rs",
-    },
-    CrateConstSpec {
-        label: "workbench",
-        constant: "WORKBENCH_SCHEMA",
-        rel_path: "dc-store/src/workbench/mod.rs",
+        label: "devmap min_reader",
+        constant: "MIN_READER_SCHEMA_VERSION",
+        rel_path: "devmap-store/src/schema.rs",
+        allow_pub_crate: false,
     },
     CrateConstSpec {
         label: "devmap-extract",
         constant: "EXTRACTION_SCHEMA_VERSION",
         rel_path: "devmap-extract/src/cache.rs",
+        allow_pub_crate: false,
+    },
+    CrateConstSpec {
+        label: "code_graph",
+        constant: "CODE_GRAPH_SCHEMA_VERSION",
+        rel_path: "devmap-query/src/code_graph.rs",
+        allow_pub_crate: false,
+    },
+    CrateConstSpec {
+        label: "resolution_reuse_epoch",
+        constant: "RESOLUTION_REUSE_EPOCH",
+        rel_path: "devmap-resolve/src/resolver/resolve_all.rs",
+        allow_pub_crate: false,
     },
     CrateConstSpec {
         label: "stack lease",
         constant: "STACK_FORMAT_VERSION",
         rel_path: "devmap-query/src/stacked.rs",
+        allow_pub_crate: false,
+    },
+    CrateConstSpec {
+        label: "host contract",
+        constant: "HOST_CONTRACT_VERSION",
+        rel_path: "devmap-query/src/contract.rs",
+        allow_pub_crate: false,
+    },
+    CrateConstSpec {
+        label: "dc-store",
+        constant: "SCHEMA_VERSION",
+        rel_path: "dc-store/src/lib.rs",
+        allow_pub_crate: false,
+    },
+    CrateConstSpec {
+        label: "workbench",
+        constant: "WORKBENCH_SCHEMA",
+        rel_path: "dc-store/src/workbench/mod.rs",
+        allow_pub_crate: false,
+    },
+    CrateConstSpec {
+        label: "dc-verify",
+        constant: "SCHEMA_VERSION",
+        rel_path: "dc-verify/src/wire_gen.rs",
+        allow_pub_crate: false,
+    },
+    CrateConstSpec {
+        label: "dc-evidence",
+        constant: "SCHEMA_VERSION",
+        rel_path: "dc-evidence/src/lib.rs",
+        allow_pub_crate: false,
+    },
+    CrateConstSpec {
+        label: "dc-grep",
+        constant: "SCHEMA_VERSION",
+        rel_path: "dc-grep/src/lib.rs",
+        allow_pub_crate: false,
+    },
+    CrateConstSpec {
+        label: "dc-grep cache",
+        constant: "CACHE_SCHEMA",
+        rel_path: "dc-grep/src/index.rs",
+        allow_pub_crate: false,
+    },
+    CrateConstSpec {
+        label: "dc-grep lexical_store",
+        constant: "SCHEMA",
+        rel_path: "dc-grep/src/lexical/store.rs",
+        allow_pub_crate: false,
+    },
+    CrateConstSpec {
+        label: "dc-grep lexical_encoded",
+        constant: "ENCODED_SCHEMA",
+        rel_path: "dc-grep/src/lexical/ingest.rs",
+        allow_pub_crate: true,
     },
 ];
 
@@ -468,7 +555,7 @@ fn pin_row(
             .filter(|o| o.status.success())
             .and_then(|o| {
                 let s = String::from_utf8_lossy(&o.stdout);
-                extract_rust_constant(&s, spec.constant)
+                extract_rust_constant_with_visibility(&s, spec.constant, spec.allow_pub_crate)
             });
         pairs.push((spec.label, actual, expected_for_label(owner, spec.label)));
     }

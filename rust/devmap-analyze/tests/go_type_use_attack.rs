@@ -567,9 +567,10 @@ fn sentence_names_as_eligible_only_languages_that_can_publish_a_confident_row() 
     assert!(!eligible.is_empty(), "{reason}");
     for lang in eligible {
         assert!(
-            confident_tier_eligible(lang),
-            "the sentence says {lang} remains eligible for the confident tier, but it is not in \
-             CONFIDENT_TIER_ELIGIBLE so every {lang} row is capped at 0.4 anyway: {reason}"
+            devmap_analyze::confident_tier_eligible_any(lang),
+            "the sentence says {lang} remains eligible for the confident tier, but it has no \
+             proven scopes in CONFIDENT_TIER_ELIGIBLE so every {lang} row is capped at 0.4 \
+             anyway: {reason}"
         );
     }
 }

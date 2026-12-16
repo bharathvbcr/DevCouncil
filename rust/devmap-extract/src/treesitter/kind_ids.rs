@@ -48,9 +48,23 @@ pub(crate) mod flag {
     pub(crate) const CLOSURE_PARAMETERS: u32 = 1 << 21;
     pub(crate) const PAIR: u32 = 1 << 22;
     pub(crate) const BINDING_WRAPPER: u32 = 1 << 23;
+    pub(crate) const PROTO_DECL_NAME: u32 = 1 << 24;
+    pub(crate) const MULTI_NAME_SPEC: u32 = 1 << 25;
 
     pub(crate) const NAME_REF_ANY: u32 = NAME_REF_TYPE | NAME_REF_NAME;
     pub(crate) const WALK_INTERESTING: u32 = EXTRACT_NODE | NAME_REF_ANY | HERITAGE;
+}
+
+/// Whether bare and augmented assignment targets implicitly declare local
+/// variables in `lang`.
+///
+/// Explicit-declaration languages (Go, Rust, TypeScript/JavaScript, Swift,
+/// Java, C/C++, C#, Kotlin, etc.) require a declaration keyword (`let`, `var`,
+/// `const`, `:=`, parameter, etc.) to bind a local; a bare assignment target
+/// mutates an existing variable and must emit a write/read-write reference
+/// instead of being suppressed as a local declaration.
+pub(crate) fn assignment_declares_local(lang: &str) -> bool {
+    matches!(lang, "python" | "ruby" | "php" | "shell" | "powershell")
 }
 
 pub(crate) struct KindTable {
@@ -220,6 +234,12 @@ impl KindTable {
             ) {
                 f |= flag::INVOCATION;
             }
+            if matches!(
+                kind,
+                "message_name" | "enum_name" | "service_name" | "rpc_name"
+            ) {
+                f |= flag::PROTO_DECL_NAME;
+            }
             if kind == "enum_entry" {
                 f |= flag::ENUM_ENTRY;
             }
@@ -244,14 +264,12 @@ impl KindTable {
             if matches!(kind, "assignment_pattern" | "object_assignment_pattern") {
                 f |= flag::ASSIGNMENT_PATTERN;
             }
-            if matches!(
+            if matches!(kind, "var_spec" | "const_spec") {
+                f |= flag::MULTI_NAME_SPEC;
+            }
+            let is_assignment_left = matches!(
                 kind,
-                "assignment"
-                    | "assignment_expression"
-                    | "assignment_statement"
-                    | "augmented_assignment"
-                    | "augmented_assignment_expression"
-                    | "short_var_declaration"
+                "short_var_declaration"
                     | "range_clause"
                     | "for_statement"
                     | "for_in_statement"
@@ -260,7 +278,16 @@ impl KindTable {
                     | "for_of_clause"
                     | "var_spec"
                     | "const_spec"
-            ) {
+            ) || (assignment_declares_local(lang)
+                && matches!(
+                    kind,
+                    "assignment"
+                        | "assignment_expression"
+                        | "assignment_statement"
+                        | "augmented_assignment"
+                        | "augmented_assignment_expression"
+                ));
+            if is_assignment_left {
                 f |= flag::ASSIGNMENT_LEFT;
             }
             if kind == "closure_parameters" {
@@ -607,7 +634,7 @@ fn f(opt: Option<Result<Wrap, u32>>, s: MyStruct) {
                 ) {
                     let text = &source[node.start_byte()..node.end_byte()];
                     let with_table = is_defining_name_with_table(node, table);
-                    let fallback = is_defining_name_fallback(node);
+                    let fallback = is_defining_name_fallback(node, Some("rust"));
                     assert_eq!(
                         with_table,
                         fallback,

@@ -116,6 +116,10 @@ type ReviewFinding struct {
 	Severity   FindingSeverity   `json:"severity"`
 	Summary    string            `json:"summary"`
 	Location   string            `json:"location,omitempty"`
+	Quote      string            `json:"quote,omitempty"`
+	Persona    string            `json:"persona,omitempty"`
+	Category   string            `json:"category,omitempty"`
+	Confidence string            `json:"confidence,omitempty"`
 	Resolution FindingResolution `json:"resolution"`
 	// Note is required when Resolution is contested: a finding set aside
 	// without a reason is one nobody can check the setting aside of.
@@ -298,7 +302,22 @@ func (r ReviewRecord) Validate() error {
 		if strings.TrimSpace(f.Summary) == "" {
 			return fmt.Errorf("review record finding %q has no summary", f.ID)
 		}
-		for name, text := range map[string]string{"summary": f.Summary, "location": f.Location, "note": f.Note} {
+		if f.Confidence != "" {
+			switch f.Confidence {
+			case "high", "medium", "low":
+			default:
+				return fmt.Errorf("review record finding %q has confidence %q (want high, medium or low)", f.ID, f.Confidence)
+			}
+		}
+		for name, text := range map[string]string{
+			"summary":    f.Summary,
+			"location":   f.Location,
+			"quote":      f.Quote,
+			"persona":    f.Persona,
+			"category":   f.Category,
+			"confidence": f.Confidence,
+			"note":       f.Note,
+		} {
 			if err := checkReviewText(fmt.Sprintf("findings[%d].%s", i, name), text); err != nil {
 				return err
 			}

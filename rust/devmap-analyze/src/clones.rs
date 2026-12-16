@@ -69,7 +69,7 @@ pub struct CloneGroupOptions<'a> {
     pub min_similarity: f32,
     pub include_near: bool,
     pub cross_file_only: bool,
-    pub under: Option<&'a str>,
+    pub under: &'a [&'a str],
 }
 
 impl Default for CloneGroupOptions<'_> {
@@ -78,18 +78,26 @@ impl Default for CloneGroupOptions<'_> {
             min_similarity: DEFAULT_NEAR_MIN_SIMILARITY,
             include_near: true,
             cross_file_only: false,
-            under: None,
+            under: &[],
         }
     }
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloneMember {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     pub file_path: String,
     pub symbol_name: String,
     pub qualified_name: String,
     pub span_start: usize,
     pub span_end: usize,
+    #[serde(skip)]
+    pub nodes: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_block: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +113,11 @@ pub struct CloneGroup {
     /// Smallest body in the group, in non-comment parse nodes. The weight
     /// behind the finding: 500 nodes shared is evidence, 32 is a coincidence.
     pub min_nodes: u32,
+    /// Distinct repository namespaces across all members (computed before
+    /// [`MAX_GROUP_MEMBERS`] truncation). Zero when candidates carry no
+    /// repository namespace (single-repo queries).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub repo_count: usize,
     pub members: Vec<CloneMember>,
     /// Members beyond [`MAX_GROUP_MEMBERS`], or 0 when the list is complete.
     #[serde(default)]
@@ -115,6 +128,10 @@ pub struct CloneGroup {
     /// Whether this group describes duplicated sub-function AST blocks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_block: bool,
+    /// Present only in baseline delta mode (`--delta`), classifying newly
+    /// created (`new`) or member-expanded (`expanded`) clone groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_status: Option<crate::model::DeltaStatus>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -153,6 +170,9 @@ pub struct CloneCoverage {
 /// pass and a SQL row set, and only one of them has anything to borrow from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloneCandidate {
+    /// Optional repository namespace for multi-repo federated grouping.
+    /// `None` for single-repository queries.
+    pub repo: Option<String>,
     pub file_path: String,
     pub symbol_name: String,
     pub qualified_name: String,
@@ -209,6 +229,7 @@ pub fn candidates_from_extractions(extractions: &[Extraction]) -> Vec<CloneCandi
                 continue;
             };
             candidates.push(CloneCandidate {
+                repo: None,
                 file_path: extraction.file_path.clone(),
                 symbol_name: symbol.name.clone(),
                 qualified_name: symbol.qualified_name.clone(),
@@ -233,6 +254,7 @@ pub fn block_candidates_from_extractions(extractions: &[Extraction]) -> Vec<Clon
     for extraction in extractions {
         for block in &extraction.clone_blocks {
             candidates.push(CloneCandidate {
+                repo: None,
                 file_path: extraction.file_path.clone(),
                 symbol_name: block.owner_name.clone(),
                 qualified_name: block.owner_qualified_name.clone(),
@@ -296,7 +318,10 @@ struct RawGroup {
 }
 
 fn spans_overlap(a: &CloneCandidate, b: &CloneCandidate) -> bool {
-    a.file_path == b.file_path && a.span_start < b.span_end && b.span_start < a.span_end
+    a.repo == b.repo
+        && a.file_path == b.file_path
+        && a.span_start < b.span_end
+        && b.span_start < a.span_end
 }
 
 fn kind_precedence(kind: CloneKind) -> u8 {
@@ -339,7 +364,7 @@ fn is_subsumed_by(child: &RawGroup, parent: &RawGroup, candidates: &[CloneCandid
         let cm = &candidates[ci];
         parent.member_indices.iter().any(|&pi| {
             let pm = &candidates[pi];
-            if pm.file_path != cm.file_path {
+            if pm.repo != cm.repo || pm.file_path != cm.file_path {
                 return false;
             }
             if !(pm.span_start <= cm.span_start && cm.span_end <= pm.span_end) {
@@ -577,20 +602,27 @@ pub fn group_clones_with_options(
             continue;
         }
         if options.cross_file_only {
-            let distinct_files: HashSet<&str> = raw
+            let distinct_files: HashSet<(Option<&str>, &str)> = raw
                 .member_indices
                 .iter()
-                .map(|&mi| candidates[mi].file_path.as_str())
+                .map(|&mi| {
+                    (
+                        candidates[mi].repo.as_deref(),
+                        candidates[mi].file_path.as_str(),
+                    )
+                })
                 .collect();
             if distinct_files.len() < 2 {
                 continue;
             }
         }
-        if let Some(under) = options.under {
-            let touches_under = raw
-                .member_indices
-                .iter()
-                .any(|&mi| path_is_under(&candidates[mi].file_path, under));
+        if !options.under.is_empty() {
+            let touches_under = raw.member_indices.iter().any(|&mi| {
+                options
+                    .under
+                    .iter()
+                    .any(|prefix| path_is_under(&candidates[mi].file_path, prefix))
+            });
             if !touches_under {
                 continue;
             }
@@ -685,16 +717,24 @@ fn build_group(
         .min()
         .unwrap_or(0);
 
+    let repo_count = member_indices
+        .iter()
+        .filter_map(|&index| candidates[index].repo.as_deref())
+        .collect::<HashSet<_>>()
+        .len();
+
     let mut members: Vec<CloneMember> = member_indices
         .iter()
         .map(|index| {
             let candidate = &candidates[*index];
             CloneMember {
+                repo: candidate.repo.clone(),
                 file_path: candidate.file_path.clone(),
                 symbol_name: candidate.symbol_name.clone(),
                 qualified_name: candidate.qualified_name.clone(),
                 span_start: candidate.span_start,
                 span_end: candidate.span_end,
+                nodes: candidate.nodes,
                 is_block: candidate.is_block,
                 block_kind: candidate.block_kind.clone(),
             }
@@ -703,7 +743,8 @@ fn build_group(
     // Sorted by location so the same duplication lists its members in the same
     // order on every build, whatever order the files were walked in.
     members.sort_by(|a, b| {
-        (&a.file_path, a.span_start, &a.symbol_name).cmp(&(
+        (&a.repo, &a.file_path, a.span_start, &a.symbol_name).cmp(&(
+            &b.repo,
             &b.file_path,
             b.span_start,
             &b.symbol_name,
@@ -716,10 +757,12 @@ fn build_group(
         kind,
         signature,
         min_nodes,
+        repo_count,
         members,
         members_omitted,
         similarity,
         is_block,
+        delta_status: None,
     }
 }
 
@@ -737,6 +780,7 @@ mod ranking_regressions {
             let signature = u64::try_from(group).expect("six fixture groups fit in u64");
             for member in 0..count {
                 candidates.push(CloneCandidate {
+                    repo: None,
                     file_path: format!("g{group}/m{member:04}.rs"),
                     symbol_name: "Record".into(),
                     qualified_name: "Record".into(),
@@ -778,6 +822,7 @@ mod ranking_regressions {
     fn structural_clone_groups_include_more_than_two_distinct_bodies() {
         let candidates: Vec<_> = (0..3)
             .map(|member| CloneCandidate {
+                repo: None,
                 file_path: format!("member{member}.py"),
                 symbol_name: "compute".into(),
                 qualified_name: "compute".into(),
@@ -797,6 +842,220 @@ mod ranking_regressions {
         assert_eq!(report.groups[0].kind, super::CloneKind::Structural);
         assert_eq!(report.groups[0].members.len(), 3);
         assert_eq!(report.groups[0].members_omitted, 0);
+    }
+
+    #[test]
+    fn repo_count_is_computed_before_max_group_members_truncation() {
+        let mut candidates = Vec::new();
+        for member in 0..(MAX_GROUP_MEMBERS + 2) {
+            candidates.push(CloneCandidate {
+                repo: Some("repo-a".into()),
+                file_path: format!("src/m{member:03}.rs"),
+                symbol_name: "dup".into(),
+                qualified_name: format!("m{member:03}::dup"),
+                span_start: 0,
+                span_end: 100,
+                kind: SymbolKind::Function,
+                exact: 42,
+                structural: 42,
+                nodes: 60,
+                sketch: None,
+                is_block: false,
+                block_kind: None,
+            });
+        }
+        // Sorts after all `repo-a` entries, so these two are truncated past MAX_GROUP_MEMBERS.
+        for member in 0..2 {
+            candidates.push(CloneCandidate {
+                repo: Some("repo-z".into()),
+                file_path: format!("src/z{member}.rs"),
+                symbol_name: "dup".into(),
+                qualified_name: format!("z{member}::dup"),
+                span_start: 0,
+                span_end: 100,
+                kind: SymbolKind::Function,
+                exact: 42,
+                structural: 42,
+                nodes: 60,
+                sketch: None,
+                is_block: false,
+                block_kind: None,
+            });
+        }
+        let report = group_clones(&candidates, 0);
+        assert_eq!(report.groups.len(), 1);
+        let group = &report.groups[0];
+        assert_eq!(group.members.len(), MAX_GROUP_MEMBERS);
+        assert_eq!(group.members_omitted, 4);
+        assert_eq!(
+            group.repo_count, 2,
+            "repo_count must count all repos before MAX_GROUP_MEMBERS truncation"
+        );
+        assert!(group
+            .members
+            .iter()
+            .all(|m| m.repo.as_deref() == Some("repo-a")));
+    }
+
+    #[test]
+    fn distinct_repos_sharing_identical_relative_paths_do_not_overlap_or_falsely_subsume() {
+        use devmap_extract::model::SHINGLE_SKETCH_LEN;
+
+        let sketch_a = [7u32; SHINGLE_SKETCH_LEN];
+        let mut sketch_b = [7u32; SHINGLE_SKETCH_LEN];
+        sketch_b[0] = 99; // 63/64 = 0.984375 >= 0.80
+
+        // Two near-clone functions in different repos at identical relative path and byte span.
+        let near_candidates = vec![
+            CloneCandidate {
+                repo: Some("repo-a".into()),
+                file_path: "src/lib.rs".into(),
+                symbol_name: "process".into(),
+                qualified_name: "process".into(),
+                span_start: 0,
+                span_end: 200,
+                kind: SymbolKind::Function,
+                exact: 1,
+                structural: 10,
+                nodes: 50,
+                sketch: Some(sketch_a),
+                is_block: false,
+                block_kind: None,
+            },
+            CloneCandidate {
+                repo: Some("repo-b".into()),
+                file_path: "src/lib.rs".into(),
+                symbol_name: "process".into(),
+                qualified_name: "process".into(),
+                span_start: 0,
+                span_end: 200,
+                kind: SymbolKind::Function,
+                exact: 2,
+                structural: 20,
+                nodes: 50,
+                sketch: Some(sketch_b),
+                is_block: false,
+                block_kind: None,
+            },
+        ];
+        let near_report = group_clones(&near_candidates, 0);
+        assert_eq!(
+            near_report.groups.len(),
+            1,
+            "identical relative paths in distinct repos must not be treated as overlapping spans: {:?}",
+            near_report.groups
+        );
+        assert_eq!(near_report.groups[0].kind, super::CloneKind::Near);
+        assert_eq!(near_report.groups[0].repo_count, 2);
+
+        // Whole-symbol exact clone in repo-a/src/lib.rs + repo-c/src/lib.rs must NOT subsume
+        // a block clone spanning repo-a/src/lib.rs + repo-b/src/lib.rs (repo-b has no enclosing match).
+        let subsumption_candidates = vec![
+            CloneCandidate {
+                repo: Some("repo-a".into()),
+                file_path: "src/lib.rs".into(),
+                symbol_name: "outer".into(),
+                qualified_name: "outer".into(),
+                span_start: 0,
+                span_end: 300,
+                kind: SymbolKind::Function,
+                exact: 100,
+                structural: 100,
+                nodes: 80,
+                sketch: None,
+                is_block: false,
+                block_kind: None,
+            },
+            CloneCandidate {
+                repo: Some("repo-c".into()),
+                file_path: "src/lib.rs".into(),
+                symbol_name: "outer".into(),
+                qualified_name: "outer".into(),
+                span_start: 0,
+                span_end: 300,
+                kind: SymbolKind::Function,
+                exact: 100,
+                structural: 100,
+                nodes: 80,
+                sketch: None,
+                is_block: false,
+                block_kind: None,
+            },
+            CloneCandidate {
+                repo: Some("repo-a".into()),
+                file_path: "src/lib.rs".into(),
+                symbol_name: "outer".into(),
+                qualified_name: "outer".into(),
+                span_start: 50,
+                span_end: 150,
+                kind: SymbolKind::Function,
+                exact: 200,
+                structural: 200,
+                nodes: 45,
+                sketch: None,
+                is_block: true,
+                block_kind: Some("for_statement".into()),
+            },
+            CloneCandidate {
+                repo: Some("repo-b".into()),
+                file_path: "src/lib.rs".into(),
+                symbol_name: "different_outer".into(),
+                qualified_name: "different_outer".into(),
+                span_start: 50,
+                span_end: 150,
+                kind: SymbolKind::Function,
+                exact: 200,
+                structural: 200,
+                nodes: 45,
+                sketch: None,
+                is_block: true,
+                block_kind: Some("for_statement".into()),
+            },
+        ];
+        let sub_report = group_clones(&subsumption_candidates, 0);
+        assert!(
+            sub_report
+                .groups
+                .iter()
+                .any(|g| g.is_block && g.repo_count == 2),
+            "block group in repo-a + repo-b must not be subsumed by whole-symbol group in repo-a + repo-c: {:?}",
+            sub_report.groups
+        );
+    }
+
+    #[test]
+    fn single_repo_json_omits_repo_and_repo_count() {
+        let candidates: Vec<_> = (0..2)
+            .map(|idx| CloneCandidate {
+                repo: None,
+                file_path: format!("f{idx}.rs"),
+                symbol_name: "dup".into(),
+                qualified_name: "dup".into(),
+                span_start: 0,
+                span_end: 80,
+                kind: SymbolKind::Function,
+                exact: 7,
+                structural: 7,
+                nodes: 40,
+                sketch: None,
+                is_block: false,
+                block_kind: None,
+            })
+            .collect();
+        let report = group_clones(&candidates, 0);
+        let value = serde_json::to_value(&report.groups[0]).unwrap();
+        assert!(
+            value.get("repo_count").is_none(),
+            "single-repo group must omit repo_count: {value}"
+        );
+        assert!(
+            value["members"][0].get("repo").is_none(),
+            "single-repo member must omit repo: {value}"
+        );
+        assert!(
+            value["members"][0].get("nodes").is_none(),
+            "single-repo member must omit nodes: {value}"
+        );
     }
 }
 
@@ -1090,5 +1349,47 @@ def process_invoices(orders, tax_rate, discount):
         );
         assert_eq!(dup_summary.groups.len(), 1);
         assert_eq!(dup_summary.groups[0].kind, CloneKind::Exact);
+    }
+
+    #[test]
+    fn group_clones_with_options_supports_multiple_path_prefixes() {
+        let mk = |file_path: &str, symbol_name: &str, exact: u64| CloneCandidate {
+            repo: None,
+            file_path: file_path.to_string(),
+            symbol_name: symbol_name.to_string(),
+            qualified_name: format!("{file_path}::{symbol_name}"),
+            kind: devmap_extract::SymbolKind::Function,
+            span_start: 1,
+            span_end: 50,
+            exact,
+            structural: exact,
+            nodes: 20,
+            sketch: None,
+            is_block: false,
+            block_kind: None,
+        };
+        let candidates = vec![
+            mk("src/a/one.py", "f1", 100),
+            mk("src/x/other.py", "f2", 100),
+            mk("src/b/one.py", "g1", 200),
+            mk("src/y/other.py", "g2", 200),
+            mk("src/c/one.py", "h1", 300),
+            mk("src/z/other.py", "h2", 300),
+        ];
+        let options = CloneGroupOptions {
+            under: &["src/a", "src/c/one.py"],
+            ..Default::default()
+        };
+        let summary = group_clones_with_options(&candidates, 0, options);
+        let sigs: Vec<u64> = summary.groups.iter().map(|g| g.signature).collect();
+        assert_eq!(
+            sigs.len(),
+            2,
+            "expected groups matching src/a or src/c/one.py: {:?}",
+            summary.groups
+        );
+        assert!(sigs.contains(&100));
+        assert!(sigs.contains(&300));
+        assert!(!sigs.contains(&200));
     }
 }

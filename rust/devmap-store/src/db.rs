@@ -412,6 +412,50 @@ pub fn current_git_head(root: &Path) -> anyhow::Result<String> {
     run_git_head_with_deadline("git", root)
 }
 
+/// Default base-branch refs retained as pinned baseline generations when
+/// pruning after a build.
+const DEFAULT_BASELINE_REFS: &[&str] = &["origin/main", "main", "origin/master", "master"];
+
+/// Resolve commit SHAs for common base branches (`origin/main`, `main`,
+/// `origin/master`, `master`) in `root`, deduplicated and bounded by
+/// [`crate::schema::MAX_PINNED_BASELINE_GENERATIONS`].
+///
+/// Best-effort: returns an empty list when `root` is not a git repository or
+/// none of the refs exist, so non-git fixtures and offline builds are never
+/// slowed down or failed.
+pub fn resolve_base_branch_head_shas(root: &Path) -> Vec<String> {
+    use devmap_extract::subprocess::{git, run_bounded, Bounds};
+
+    let mut shas = Vec::new();
+    for rev in DEFAULT_BASELINE_REFS {
+        if shas.len() >= crate::schema::MAX_PINNED_BASELINE_GENERATIONS {
+            break;
+        }
+        let Ok(mut command) = git(root, ["rev-parse", "--verify", "--quiet", rev]) else {
+            continue;
+        };
+        let bounds = Bounds {
+            deadline: GIT_HEAD_DEADLINE,
+            stdout_cap: 4096,
+            stderr_cap: 4096,
+        };
+        let Ok(captured) = run_bounded(&mut command, bounds) else {
+            continue;
+        };
+        if !captured.status.success() {
+            continue;
+        }
+        let sha = captured.stdout_lossy().trim().to_string();
+        if (7..=64).contains(&sha.len())
+            && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            && !shas.contains(&sha)
+        {
+            shas.push(sha);
+        }
+    }
+    shas
+}
+
 /// Whether a pending-queue entry is a control token rather than a path.
 ///
 /// The daemon's git-HEAD sentinel is `"\0devmap:git-head-changed"`. A leading
@@ -2211,6 +2255,20 @@ pub struct GenerationWriteOpts {
     /// Normalized package boundaries, member prefixes, and declared inter-package
     /// dependencies to persist for this generation.
     pub package_manifests: Option<devmap_extract::PackageManifestSet>,
+    /// Precomputed whole-tree architectural snapshot (layers, subsystems, file
+    /// membership, and cross-subsystem edges) derived from the full merged
+    /// extractions before acquiring the SQLite write transaction.
+    ///
+    /// Required on differential writes that carry forward untouched files
+    /// (`!full_rewrite && !carry.is_empty()`), because a differential caller may
+    /// pass only the freshly re-extracted slice to `save_generation_*`. When
+    /// `None`, the store derives architecture from the passed `extractions` only
+    /// on full rewrites or when `carry` is empty, and refuses differential writes
+    /// that would otherwise silently truncate the v36 architecture tables.
+    ///
+    /// Any `generation_id` set on the snapshot before the transaction is ignored;
+    /// the store always stamps the committed `gen_id`.
+    pub architecture: Option<crate::architecture::StoredArchitecture>,
 }
 
 /// What one generation write spent, charged to the relation that spent it.
@@ -3294,6 +3352,8 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "evidence_sites",
             "evidence_path",
             "evidence_byte",
+            "test_reachability",
+            "test_caller_count",
         ],
     ),
     (

@@ -2600,21 +2600,77 @@ pub(crate) fn opencode_plugin_source(executable: &Path) -> anyhow::Result<String
     Ok(format!(
         r#"// Written by `devmap integrate opencode`. Edits here are overwritten.
 //
-// Refreshes the DevMap index after a tool writes, so the next question is
+// Refreshes the DevMap index after a write tool runs, so the next question is
 // answered against the current tree rather than the tree as it was at session
 // start. `hook post-tool-use` returns immediately and detaches the rebuild.
 import {{ spawnSync }} from "node:child_process";
 
-const projectRoot = process.env.DEVMAP_PROJECT_ROOT || process.cwd();
+const WRITE_TOOLS = new Set([
+  "write",
+  "edit",
+  "multiedit",
+  "patch",
+  "apply_patch",
+  "notebookedit",
+  "bash",
+  "shell",
+  "create_file",
+  "write_to_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+]);
 
-export const DevMapOpenCodeHook = async () => ({{
-  "{event}": async () => {{
-    spawnSync({exe}, ["--root", projectRoot, "hook", "post-tool-use"], {{
-      input: JSON.stringify({{ cwd: projectRoot }}),
-      encoding: "utf-8",
-    }});
-  }},
-}});
+function resolveToolName(input) {{
+  const raw = input?.tool ?? input?.tool_name ?? input?.toolName ?? input?.name;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+}}
+
+function resolveToolInput(input, output) {{
+  const args = input?.args ?? input?.tool_input ?? {{}};
+  const filePath =
+    args?.filePath ??
+    args?.file_path ??
+    args?.path ??
+    input?.filePath ??
+    input?.file_path ??
+    output?.metadata?.filePath ??
+    output?.metadata?.file_path;
+  const command = args?.command ?? input?.command;
+  const toolInput = {{}};
+  if (typeof filePath === "string" && filePath) {{
+    toolInput.file_path = filePath;
+  }}
+  if (typeof command === "string" && command) {{
+    toolInput.command = command;
+  }}
+  return toolInput;
+}}
+
+export const DevMapOpenCodeHook = async (ctx = {{}}) => {{
+  const projectRoot =
+    ctx?.directory ||
+    ctx?.worktree ||
+    process.env.DEVMAP_PROJECT_ROOT ||
+    process.cwd();
+
+  return {{
+    "{event}": async (input, output) => {{
+      const toolName = resolveToolName(input);
+      if (!toolName || !WRITE_TOOLS.has(toolName.toLowerCase())) {{
+        return;
+      }}
+      const toolInput = resolveToolInput(input, output);
+      spawnSync({exe}, ["--root", projectRoot, "hook", "post-tool-use"], {{
+        input: JSON.stringify({{
+          cwd: projectRoot,
+          tool_name: toolName,
+          tool_input: toolInput,
+        }}),
+        encoding: "utf-8",
+      }});
+    }},
+  }};
+}};
 "#,
         event = OPENCODE_AFTER_TOOL,
         exe = exe,
@@ -4620,6 +4676,119 @@ mod tests {
         assert!(!source.contains("/old/devmap"), "{source}");
         // The reference does not change, so it must not be appended twice.
         assert_eq!(plugin_list(&root).len(), 1);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn opencode_plugin_filters_writes_and_forwards_context() {
+        let root = scratch("oc-filter");
+        let log_path = root.join("invocations.jsonl");
+        let stub_path = root.join("fake-devmap.mjs");
+        fs::write(
+            &stub_path,
+            format!(
+                "#!/usr/bin/env node\n\
+                 import fs from 'node:fs';\n\
+                 const stdin = fs.readFileSync(0, 'utf8');\n\
+                 fs.appendFileSync({}, JSON.stringify({{ argv: process.argv.slice(2), stdin: stdin ? JSON.parse(stdin) : null }}) + '\\n');\n",
+                serde_json::to_string(&log_path.to_string_lossy()).unwrap(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&stub_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&stub_path, perms).unwrap();
+        }
+
+        let source = opencode_plugin_source(&stub_path).unwrap();
+        // Static contract checks (cross-platform).
+        assert!(
+            source.contains("tool_name"),
+            "OpenCode plugin must forward tool_name:\n{source}"
+        );
+        assert!(
+            source.contains("file_path"),
+            "OpenCode plugin must forward tool_input.file_path:\n{source}"
+        );
+        assert!(
+            source.contains("directory"),
+            "OpenCode plugin must read OpenCode plugin directory context:\n{source}"
+        );
+
+        // Live Node execution check when node is available.
+        let plugin_file = root.join("opencode_devmap_plugin.mjs");
+        fs::write(&plugin_file, &source).unwrap();
+        let project_dir = root.join("target-repo");
+        fs::create_dir_all(&project_dir).unwrap();
+
+        let driver = format!(
+            "import {{ pathToFileURL }} from 'node:url';\n\
+             const mod = await import(pathToFileURL({plugin}).href);\n\
+             const hooks = await mod.DevMapOpenCodeHook({{ directory: {proj} }});\n\
+             const after = hooks['tool.execute.after'];\n\
+             await after({{ tool: 'read', args: {{ filePath: '/repo/src/lib.rs' }} }}, {{}});\n\
+             await after({{ tool: 'glob', args: {{ pattern: '**/*.rs' }} }}, {{}});\n\
+             await after({{ tool: 'grep', args: {{ pattern: 'foo' }} }}, {{}});\n\
+             await after({{ tool: 'devmap_search', args: {{ query: 'foo' }} }}, {{}});\n\
+             await after({{ tool: 'edit', args: {{ filePath: '/repo/src/lib.rs' }} }}, {{}});\n\
+             await after({{ tool: 'write', args: {{ file_path: '/repo/src/new.rs' }} }}, {{}});\n\
+             await after({{ tool: 'bash', args: {{ command: 'cargo fmt' }} }}, {{}});\n",
+            plugin = serde_json::to_string(&plugin_file.to_string_lossy()).unwrap(),
+            proj = serde_json::to_string(&project_dir.to_string_lossy()).unwrap(),
+        );
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let output = std::process::Command::new("node")
+                .args(["--input-type=module", "-e", &driver])
+                .current_dir(&root)
+                .env_remove("DEVMAP_PROJECT_ROOT")
+                .output()
+                .expect("run node OpenCode plugin harness");
+            assert!(
+                output.status.success(),
+                "node harness failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let raw = fs::read_to_string(&log_path).unwrap_or_default();
+            let calls: Vec<Value> = raw
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert_eq!(
+                calls.len(),
+                3,
+                "expected 3 write-tool invocations and 0 read-only invocations, got {}: {calls:#?}",
+                calls.len()
+            );
+            let proj_str = project_dir.to_string_lossy();
+            assert_eq!(
+                calls[0]["argv"],
+                json!(["--root", proj_str.as_ref(), "hook", "post-tool-use"])
+            );
+            assert_eq!(calls[0]["stdin"]["cwd"], json!(proj_str.as_ref()));
+            assert_eq!(calls[0]["stdin"]["tool_name"], json!("edit"));
+            assert_eq!(
+                calls[0]["stdin"]["tool_input"]["file_path"],
+                json!("/repo/src/lib.rs")
+            );
+            assert_eq!(calls[1]["stdin"]["tool_name"], json!("write"));
+            assert_eq!(
+                calls[1]["stdin"]["tool_input"]["file_path"],
+                json!("/repo/src/new.rs")
+            );
+            assert_eq!(calls[2]["stdin"]["tool_name"], json!("bash"));
+            assert_eq!(
+                calls[2]["stdin"]["tool_input"]["command"],
+                json!("cargo fmt")
+            );
+        }
         fs::remove_dir_all(&root).ok();
     }
 

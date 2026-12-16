@@ -85,6 +85,7 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::Blast(_) => ("Blast radius", "Following what this change reaches"),
         Commands::DiffCheck(_) => ("Diff check", "Checking commit range for breaking changes"),
         Commands::SlicePr(_) => ("PR slice", "Packing budgeted review context"),
+        Commands::ContextPack(_) => ("Context pack", "Packing graph-guided context"),
         Commands::Search(_) => ("Search", "Looking for the right thread"),
         Commands::Literals(_) => ("Literals", "Finding where a string is written"),
         Commands::DocDrift(_) => ("Doc drift", "Checking the docs against the code"),
@@ -136,6 +137,10 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::LeanTcb(_) => ("Lean TCB audit", "Auditing proof boundaries"),
         Commands::ApiImpact(_) => ("API impact", "Tracing the API ripples"),
         Commands::BreakingCheck(_) => ("Breaking check", "Checking symbol and route contracts"),
+        Commands::SemanticConflicts(_) => (
+            "Semantic conflicts",
+            "Comparing targets for symbol and call-graph conflicts",
+        ),
         Commands::Claude(_) => ("Claude integration", "Checking the connections"),
         Commands::Skills(_) => ("Skills", "Packing your toolkit"),
         Commands::Agents(_) => ("Agents", "Installing host agents"),

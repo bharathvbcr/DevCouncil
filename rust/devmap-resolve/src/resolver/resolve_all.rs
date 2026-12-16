@@ -85,7 +85,12 @@ use super::*;
 /// `EdgeKind::WiredTo` edges (`Resolution::UniqueNamespaced`) for process
 /// invocations, embedded asset bundles, and static HTTP client-to-route links.
 /// (Its branch stamped 10; the merge takes 17.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "17";
+/// 18: a direct Rust prelude value receiver whose declared type is a prelude
+/// type (`v: Vec<T>`, `s: String`, `opt: Option<T>`) classifies its
+/// unresolved method call as `Builtin` instead of `UninferredReceiver`, so a
+/// reused file's stored unresolved classes are stale. (Its branch did not
+/// bump; the merge takes 18.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "18";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
