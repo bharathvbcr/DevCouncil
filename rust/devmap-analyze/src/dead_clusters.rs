@@ -27,7 +27,7 @@
 use devmap_extract::model::{EdgeKind, Extraction};
 use devmap_resolve::model::{Resolution, ResolutionResult, ResolvedEdge};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 #[cfg(all(test, feature = "parse"))]
 mod handed_on_sets_tests;
@@ -85,6 +85,13 @@ pub struct DeadClusterReport {
     pub size: usize,
     pub confidence: f32,
     pub reason: String,
+    /// Whether test-scoped code reaches any member of this production-unreachable
+    /// cluster (`Unreferenced` or `TestedOnly`). `None` only for legacy payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_reachability: Option<crate::TestReachability>,
+    /// Exact count of distinct test-scoped entry callers reaching this cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_caller_count: Option<u32>,
 }
 
 /// The scan, with what it had to leave out.
@@ -231,10 +238,14 @@ fn is_reaching_edge(edge: &ResolvedEdge) -> bool {
 fn qualifying_symbols<'a>(
     resolution: &'a ResolutionResult,
     unresolved_names: &'a BTreeSet<String>,
+    test_scope: &crate::liveness::TestScopeIndex,
 ) -> BTreeSet<&'a str> {
     let mut named: BTreeSet<&'a str> = BTreeSet::new();
     for edge in &resolution.edges {
         if !is_symbol_edge(edge) {
+            continue;
+        }
+        if test_scope.is_test_source(&edge.source_file, &edge.source_symbol) {
             continue;
         }
         if edge.resolution.as_deref().is_some_and(|resolution| {
@@ -392,15 +403,21 @@ pub(crate) fn dead_clusters_with_peeled(
     unresolved_names: &BTreeSet<String>,
     peeled_dead: &BTreeSet<String>,
 ) -> DeadClusterScan {
-    // Node ids, assigned in first-seen order over a deterministically ordered
-    // edge list. `resolution.edges` is sorted by the resolver (R4), so the ids
-    // — and therefore the cluster ids below — are stable across runs.
+    let test_scope = crate::liveness::TestScopeIndex::from_extractions(extractions);
+
+    // Pass 1 (production reachability): node ids assigned in first-seen order
+    // over non-test reaching edges. `resolution.edges` is sorted by the
+    // resolver (R4), so the ids — and therefore the cluster ids below — are
+    // stable across runs.
     let mut id_of: HashMap<&str, u32> = HashMap::new();
     let mut names: Vec<&str> = Vec::new();
     let mut reaching: Vec<(u32, u32)> = Vec::new();
 
     for edge in &resolution.edges {
         if !is_reaching_edge(edge) {
+            continue;
+        }
+        if test_scope.is_test_source(&edge.source_file, &edge.source_symbol) {
             continue;
         }
         let source: &str = &edge.source_symbol;
@@ -481,7 +498,7 @@ pub(crate) fn dead_clusters_with_peeled(
     }
 
     let eligibility = crate::liveness::corpus_symbol_eligibility(extractions, resolution, exempt);
-    let qualifying = qualifying_symbols(resolution, unresolved_names);
+    let qualifying = qualifying_symbols(resolution, unresolved_names, &test_scope);
 
     struct PendingCluster {
         cluster_id: u32,
@@ -549,11 +566,44 @@ pub(crate) fn dead_clusters_with_peeled(
     }
 
     let mut clustered_symbols: BTreeSet<String> = BTreeSet::new();
-    let mut found: Vec<DeadClusterReport> = Vec::new();
-    for mut pending in pending_clusters {
+    for pending in &mut pending_clusters {
         pending.member_names.sort();
         pending.member_names.dedup();
         clustered_symbols.extend(pending.member_names.iter().cloned());
+    }
+
+    // Pass 2 (test reachability): compute test reachability and exact distinct
+    // test entry caller count for every production-unreachable cluster over
+    // test-scoped edges and dead production nodes (bounded by
+    // `DEAD_CLUSTER_MAX_NODES`).
+    let test_graph = if !pending_clusters.is_empty() {
+        let mut dead_prod_qualified: HashSet<&str> =
+            HashSet::with_capacity(clustered_symbols.len() + peeled_dead.len());
+        dead_prod_qualified.extend(clustered_symbols.iter().map(String::as_str));
+        dead_prod_qualified.extend(peeled_dead.iter().map(String::as_str));
+        let mut dead_prod_by_file_name: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+        for ext in extractions {
+            for sym in &ext.symbols {
+                if dead_prod_qualified.contains(sym.qualified_name.as_str()) {
+                    dead_prod_by_file_name
+                        .entry((ext.file_path.as_str(), sym.name.as_str()))
+                        .or_default()
+                        .push(sym.qualified_name.as_str());
+                }
+            }
+        }
+        Some(crate::liveness::TestReachabilityGraph::build(
+            resolution,
+            &test_scope,
+            &dead_prod_qualified,
+            &dead_prod_by_file_name,
+        ))
+    } else {
+        None
+    };
+
+    let mut found: Vec<DeadClusterReport> = Vec::new();
+    for pending in pending_clusters {
         let size = pending.member_names.len();
         let shown = size.min(DEAD_CLUSTER_MEMBER_CAP);
         let qualified = component_is_qualified(&pending.member_names, &qualifying);
@@ -574,12 +624,23 @@ pub(crate) fn dead_clusters_with_peeled(
         } else {
             (DEAD_CLUSTER_CONFIDENCE, cluster_reason(size, shown))
         };
+        let (test_reachability, test_caller_count) = match &test_graph {
+            Some(graph) => {
+                let member_refs: Vec<&str> =
+                    pending.member_names.iter().map(String::as_str).collect();
+                let (reach, count) = graph.classify_targets(&member_refs);
+                (Some(reach), Some(count))
+            }
+            None => (Some(crate::TestReachability::Unreferenced), Some(0)),
+        };
         found.push(DeadClusterReport {
             cluster_id: pending.cluster_id,
             members: pending.member_names.into_iter().take(shown).collect(),
             size,
             confidence,
             reason,
+            test_reachability,
+            test_caller_count,
         });
     }
 

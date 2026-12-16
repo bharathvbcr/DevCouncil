@@ -2313,6 +2313,22 @@ impl Store {
         self.dead_page_filtered(limit, None)
     }
 
+    /// Resolve the most recent persisted generation whose `head_sha` matches
+    /// `head_sha` exactly. Returns `Ok(None)` when no persisted generation
+    /// matches.
+    pub fn generation_id_for_head_sha(&self, head_sha: &str) -> Result<Option<u32>> {
+        if head_sha.is_empty() {
+            return Ok(None);
+        }
+        let conn = lock_conn(&self.conn)?;
+        conn.query_row(
+            "SELECT id FROM generations WHERE head_sha = ?1 ORDER BY id DESC LIMIT 1",
+            params![head_sha],
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
     /// [`Self::dead_page`] narrowed in SQL by optional `paths`, `languages`,
     /// `kinds`, and `min_confidence` filters. `paths` and `languages` also
     /// filter `dead_clusters.unreachable_files` and `unwired.paths` against
@@ -2330,16 +2346,46 @@ impl Store {
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
-        let analysis = Self::analysis_disclosure_in(&snapshot, generation)?;
-        let mut dead_clusters = Self::dead_clusters_in(&snapshot, generation)?;
-        let mut unwired = Self::unwired_in(&snapshot, generation)?;
+        Self::dead_page_in(&snapshot, generation, limit, active_filter).map(Some)
+    }
+
+    /// [`Self::dead_page_filtered`] pinned to a caller-selected `generation`.
+    ///
+    /// Returns `Ok(None)` when `generation` is not persisted in this store
+    /// (pruned or never written), rather than an empty page.
+    pub fn dead_page_filtered_for_generation(
+        &self,
+        generation: u32,
+        limit: usize,
+        filter: Option<&DeadFilter>,
+    ) -> Result<Option<DeadPage>> {
+        if let Some(f) = filter {
+            checked_min_confidence(f.min_confidence)?;
+        }
+        let active_filter = filter.filter(|f| !f.is_empty());
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        Self::dead_page_in(&snapshot, generation, limit, active_filter).map(Some)
+    }
+
+    fn dead_page_in(
+        snapshot: &Connection,
+        generation: u32,
+        limit: usize,
+        active_filter: Option<&DeadFilter>,
+    ) -> Result<DeadPage> {
+        let analysis = Self::analysis_disclosure_in(snapshot, generation)?;
+        let mut dead_clusters = Self::dead_clusters_in(snapshot, generation)?;
+        let mut unwired = Self::unwired_in(snapshot, generation)?;
         if let Some(f) = active_filter {
             if !f.paths.is_empty() || !f.languages.is_empty() {
                 let lang_paths = if f.languages.is_empty() {
                     None
                 } else {
                     Some(Self::file_paths_in_languages(
-                        &snapshot,
+                        snapshot,
                         generation,
                         &f.languages,
                     )?)
@@ -2360,15 +2406,15 @@ impl Store {
                 }
             }
         }
-        Ok(Some(DeadPage {
+        Ok(DeadPage {
             generation,
             analysis,
             dead_clusters,
             unwired,
-            rows: Self::dead_symbols_page_in(&snapshot, generation, limit, active_filter)?,
-            total_non_exempt: Self::count_dead_non_exempt_in(&snapshot, generation, active_filter)?,
-            excluded: Self::dead_excluded_in(&snapshot, generation, active_filter)?,
-        }))
+            rows: Self::dead_symbols_page_in(snapshot, generation, limit, active_filter)?,
+            total_non_exempt: Self::count_dead_non_exempt_in(snapshot, generation, active_filter)?,
+            excluded: Self::dead_excluded_in(snapshot, generation, active_filter)?,
+        })
     }
 
     fn file_paths_in_languages(
@@ -2415,7 +2461,8 @@ impl Store {
     ) -> Result<Vec<DeadSymbolReport>> {
         let mut sql = String::from(
             "SELECT d.symbol_name, d.file_path, d.confidence, d.is_exempt, d.exemption_reason,
-                    d.evidence_sites, d.evidence_path, d.evidence_byte
+                    d.evidence_sites, d.evidence_path, d.evidence_byte,
+                    d.test_reachability, d.test_caller_count
              FROM generation_dead_symbols d",
         );
         let mut params: Vec<Box<dyn ToSql>> = vec![Box::new(i64::from(gen))];
@@ -2424,6 +2471,8 @@ impl Store {
         params.push(Box::new(i64::try_from(limit).unwrap_or(i64::MAX)));
         let mut stmt = snapshot.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+            let reach: Option<String> = row.get(8)?;
+            let callers: Option<i64> = row.get(9)?;
             Ok(DeadSymbolReport {
                 symbol_name: row.get(0)?,
                 file_path: row.get(1)?,
@@ -2431,6 +2480,11 @@ impl Store {
                 is_exempt: row.get::<_, i64>(3)? != 0,
                 exemption_reason: row.get(4)?,
                 evidence: dead_evidence_from(row, 5)?,
+                delta_status: None,
+                test_reachability: reach
+                    .as_deref()
+                    .and_then(devmap_analyze::TestReachability::from_str_opt),
+                test_caller_count: callers.and_then(|c| u32::try_from(c).ok()),
             })
         })?;
         rows.collect()
@@ -2514,7 +2568,8 @@ impl Store {
         };
         let mut stmt = snapshot.prepare(
             "SELECT symbol_name, file_path, confidence, is_exempt, exemption_reason,
-                    evidence_sites, evidence_path, evidence_byte
+                    evidence_sites, evidence_path, evidence_byte,
+                    test_reachability, test_caller_count
              FROM generation_dead_symbols
              WHERE generation_id = ?1
                AND file_path = ?2
@@ -2523,6 +2578,8 @@ impl Store {
              LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![gen, path, limit as i64], |row| {
+            let reach: Option<String> = row.get(8)?;
+            let callers: Option<i64> = row.get(9)?;
             Ok(DeadSymbolReport {
                 symbol_name: row.get(0)?,
                 file_path: row.get(1)?,
@@ -2530,6 +2587,11 @@ impl Store {
                 is_exempt: row.get::<_, i64>(3)? != 0,
                 exemption_reason: row.get(4)?,
                 evidence: dead_evidence_from(row, 5)?,
+                delta_status: None,
+                test_reachability: reach
+                    .as_deref()
+                    .and_then(devmap_analyze::TestReachability::from_str_opt),
+                test_caller_count: callers.and_then(|c| u32::try_from(c).ok()),
             })
         })?;
         rows.collect()
@@ -2592,12 +2654,15 @@ impl Store {
     fn dead_symbols_in(snapshot: &Connection, gen: u32) -> Result<Vec<DeadSymbolReport>> {
         let mut stmt = snapshot.prepare(
             "SELECT symbol_name, file_path, confidence, is_exempt, exemption_reason,
-                    evidence_sites, evidence_path, evidence_byte
+                    evidence_sites, evidence_path, evidence_byte,
+                    test_reachability, test_caller_count
              FROM generation_dead_symbols
              WHERE generation_id = ?1
              ORDER BY is_exempt, confidence DESC, file_path, symbol_name, ordinal",
         )?;
         let rows = stmt.query_map(params![gen], |row| {
+            let reach: Option<String> = row.get(8)?;
+            let callers: Option<i64> = row.get(9)?;
             Ok(DeadSymbolReport {
                 symbol_name: row.get(0)?,
                 file_path: row.get(1)?,
@@ -2605,6 +2670,11 @@ impl Store {
                 is_exempt: row.get::<_, i64>(3)? != 0,
                 exemption_reason: row.get(4)?,
                 evidence: dead_evidence_from(row, 5)?,
+                delta_status: None,
+                test_reachability: reach
+                    .as_deref()
+                    .and_then(devmap_analyze::TestReachability::from_str_opt),
+                test_caller_count: callers.and_then(|c| u32::try_from(c).ok()),
             })
         })?;
         rows.collect()
@@ -2639,6 +2709,29 @@ impl Store {
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok((Vec::new(), 0));
         };
+        Self::clone_candidates_in(&snapshot, gen, excluded_paths)
+    }
+
+    /// Rebuild clone candidates from a caller-selected persisted `generation`.
+    ///
+    /// Returns `Ok(None)` when `generation` is not present in this store.
+    pub fn clone_candidates_for_generation(
+        &self,
+        generation: u32,
+    ) -> Result<Option<(Vec<CloneCandidate>, usize)>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        Self::clone_candidates_in(&snapshot, generation, &std::collections::HashSet::new())
+            .map(Some)
+    }
+
+    fn clone_candidates_in(
+        snapshot: &Connection,
+        gen: u32,
+        excluded_paths: &std::collections::HashSet<&str>,
+    ) -> Result<(Vec<CloneCandidate>, usize)> {
         let mut stmt = snapshot.prepare(
             "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
                     n.body_exact, n.body_structural, n.body_nodes, n.body_sketch
@@ -2687,6 +2780,7 @@ impl Store {
             };
             let (span_start, span_end) = checked_span(&path, &name, start, end)?;
             candidates.push(CloneCandidate {
+                repo: None,
                 file_path: path,
                 symbol_name: name,
                 qualified_name: qn,
@@ -2713,6 +2807,23 @@ impl Store {
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(Vec::new());
         };
+        Self::clone_block_candidates_in(&snapshot, gen)
+    }
+
+    /// Reads compound sub-function AST block signatures for a caller-selected
+    /// persisted `generation`. Returns `Ok(None)` when `generation` is absent.
+    pub fn clone_block_candidates_for_generation(
+        &self,
+        generation: u32,
+    ) -> Result<Option<Vec<CloneCandidate>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        Self::clone_block_candidates_in(&snapshot, generation).map(Some)
+    }
+
+    fn clone_block_candidates_in(snapshot: &Connection, gen: u32) -> Result<Vec<CloneCandidate>> {
         let mut stmt = snapshot.prepare(
             "SELECT p.path, b.owner_name, b.owner_qualified_name, b.block_kind,
                     b.span_start, b.span_end, b.body_exact, b.body_structural,
@@ -2756,6 +2867,7 @@ impl Store {
             ) = row?;
             let (span_start, span_end) = checked_span(&path, &owner_name, start, end)?;
             candidates.push(CloneCandidate {
+                repo: None,
                 file_path: path,
                 symbol_name: owner_name,
                 qualified_name: owner_qn,
@@ -2782,6 +2894,19 @@ impl Store {
     /// tuple element counts rows whose persisted `kind` this binary does not
     /// recognize so they are still accounted for in the unmeasured denominator.
     pub fn latest_symbol_sizes(&self) -> Result<(Vec<SymbolSizeRecord>, usize)> {
+        self.latest_symbol_sizes_excluding(&std::collections::HashSet::new())
+    }
+
+    /// Like [`Self::latest_symbol_sizes`], skipping every row whose `path` is
+    /// in `excluded_paths` before counting unrecognized symbol kinds.
+    ///
+    /// Used by `StackedStore::latest_symbol_sizes` to exclude tombstoned and
+    /// modified base files before adding delta symbols so deleted or edited
+    /// files do not inflate `unmeasured_symbols`.
+    pub fn latest_symbol_sizes_excluding(
+        &self,
+        excluded_paths: &std::collections::HashSet<&str>,
+    ) -> Result<(Vec<SymbolSizeRecord>, usize)> {
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok((Vec::new(), 0));
@@ -2795,6 +2920,7 @@ impl Store {
              JOIN payload_nodes n ON n.payload_id = r.payload_id
              JOIN paths p ON p.id = r.file_id
              WHERE g.id = ?1
+               AND n.kind != 'File'
              ORDER BY r.row_id, n.ord_in_file",
         )?;
         let rows = stmt.query_map(params![gen], |row| {
@@ -2814,10 +2940,16 @@ impl Store {
         let mut unrecognized = 0usize;
         for row in rows {
             let (path, name, qn, kind, start, end, is_exported, nodes) = row?;
+            if excluded_paths.contains(path.as_str()) {
+                continue;
+            }
             let Some(kind) = SymbolKind::from_persisted(&kind) else {
                 unrecognized += 1;
                 continue;
             };
+            if kind == SymbolKind::File {
+                continue;
+            }
             let (span_start, span_end) = checked_span(&path, &name, start, end)?;
             records.push(SymbolSizeRecord {
                 file_path: path,
@@ -3010,6 +3142,15 @@ impl Store {
             return Ok(None);
         };
         Ok(Some(Self::architecture_in(&snapshot, gen)?))
+    }
+
+    /// Read normalized architectural rows for a specific generation.
+    pub fn architecture_for_generation(
+        &self,
+        gen: u32,
+    ) -> Result<crate::architecture::StoredArchitecture> {
+        let conn = lock_conn(&self.conn)?;
+        Self::architecture_in(&conn, gen)
     }
 
     /// Read normalized architectural rows for one generation.

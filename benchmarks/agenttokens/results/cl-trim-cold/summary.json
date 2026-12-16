@@ -1,0 +1,82 @@
+{
+  "tag": "cl-trim-cold",
+  "provenance": {
+    "source": "benchmarks/agenttokens/PREREG.md#L1002-L1058",
+    "date": "2026-11-29",
+    "completed_utc": "2026-11-29T23:08:00Z",
+    "devmap_binary": "NB/bin/devmap-agent-trim",
+    "devmap_sha256": "6815f367ed6d156b0230affc25f09dccfa13613b78a9b0770a30a19bc267631d",
+    "guide_bytes": 1680,
+    "reps_per_task": 6,
+    "tasks_file": "benchmarks/agenttokens/tasks-callers.json",
+    "cold_cache_gates": {
+      "min_gap_required_s": 300,
+      "p10_gap_s": 612,
+      "median_gap_s": 703,
+      "gaps_under_300s": 0,
+      "total_gaps": 90,
+      "cache_write_range_v": [7929, 9540],
+      "cache_write_range_f": [9856, 11530],
+      "mean_cache_write_v": 8740,
+      "mean_cache_write_f": 10660,
+      "gates_passed": true
+    },
+    "note": "Committed summary reconstructed from the preregistered cl-trim-cold analyzer output documented in PREREG.md."
+  },
+  "arm_totals": {
+    "V": [54, 0, 0],
+    "F": [54, 0, 0]
+  },
+  "exercise": {
+    "F": [43, 54]
+  },
+  "estimates": {
+    "all F/V cost": {
+      "tasks": 9,
+      "ratio": 1.046,
+      "ci_bonferroni_lo": 0.948,
+      "ci_bonferroni_hi": 1.148,
+      "saving": -0.046
+    },
+    "all F/V tokens": {
+      "tasks": 9,
+      "ratio": 0.846,
+      "ci_bonferroni_lo": 0.686,
+      "ci_bonferroni_hi": 1.031,
+      "saving": 0.154
+    },
+    "callers F/V cost": {
+      "tasks": 8,
+      "ratio": 1.027,
+      "ci_bonferroni_lo": 0.927,
+      "ci_bonferroni_hi": 1.136,
+      "saving": -0.027
+    },
+    "callers F/V tokens": {
+      "tasks": 8,
+      "ratio": 0.808,
+      "ci_bonferroni_lo": 0.657,
+      "ci_bonferroni_hi": 0.990,
+      "saving": 0.192
+    },
+    "neutral F/V cost": {
+      "tasks": 1,
+      "ratio": 1.211,
+      "saving": -0.211
+    },
+    "all F/V uncached": {
+      "tasks": 9,
+      "ratio": 1.188,
+      "ci_bonferroni_lo": 1.105,
+      "ci_bonferroni_hi": 1.261,
+      "saving": -0.188
+    }
+  },
+  "pass_rate_delta": {
+    "all F/V": [0.0, 0.0, 0.0, 0.0, 0.0]
+  },
+  "verdicts": {
+    "all F/V": "no detectable difference at preregistered primary (tokens 0.846, Bonferroni CI 0.686–1.031; cost 1.046, Bonferroni CI 0.948–1.148). Every leave-one-repo-out CI crosses 1."
+  },
+  "spent_usd": 30.28
+}

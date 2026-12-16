@@ -1112,3 +1112,84 @@ fn incremental_generation_commit_keeps_wal_unchanged() {
     drop(store);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchanged() {
+    use devmap_analyze::{AnalysisSummary, DeadSymbolReport, TestReachability};
+
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 42);
+    assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
+
+    let store = Store::open_in_memory().expect("store");
+    let analysis = AnalysisSummary {
+        dead_symbols: vec![
+            DeadSymbolReport {
+                symbol_name: "tested_helper".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                confidence: 0.9,
+                is_exempt: false,
+                exemption_reason: None,
+                evidence: None,
+                delta_status: None,
+                test_reachability: Some(TestReachability::TestedOnly),
+                test_caller_count: Some(2),
+            },
+            DeadSymbolReport {
+                symbol_name: "orphan_helper".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                confidence: 0.9,
+                is_exempt: false,
+                exemption_reason: None,
+                evidence: None,
+                delta_status: None,
+                test_reachability: Some(TestReachability::Unreferenced),
+                test_caller_count: Some(0),
+            },
+            DeadSymbolReport {
+                symbol_name: "tests::builder".to_string(),
+                file_path: "src/lib.rs".to_string(),
+                confidence: 0.3,
+                is_exempt: true,
+                exemption_reason: Some(devmap_analyze::TEST_SCOPE_EXEMPT_REASON.to_string()),
+                evidence: None,
+                delta_status: None,
+                test_reachability: None,
+                test_caller_count: None,
+            },
+        ],
+        ..Default::default()
+    };
+    let resolution = devmap_resolve::ResolutionResult {
+        edges: Vec::new(),
+        unresolved: Vec::new(),
+        receiver_types: Default::default(),
+        reexport_chains: Default::default(),
+    };
+    let _gen_id = store
+        .save_generation(&[], &resolution, &analysis)
+        .expect("save generation");
+
+    let rows = store.latest_dead_symbols().expect("read back dead symbols");
+    assert_eq!(rows.len(), 3);
+    let tested = rows
+        .iter()
+        .find(|r| r.symbol_name == "tested_helper")
+        .expect("tested_helper");
+    assert_eq!(tested.test_reachability, Some(TestReachability::TestedOnly));
+    assert_eq!(tested.test_caller_count, Some(2));
+    let orphan = rows
+        .iter()
+        .find(|r| r.symbol_name == "orphan_helper")
+        .expect("orphan_helper");
+    assert_eq!(
+        orphan.test_reachability,
+        Some(TestReachability::Unreferenced)
+    );
+    assert_eq!(orphan.test_caller_count, Some(0));
+    let builder = rows
+        .iter()
+        .find(|r| r.symbol_name == "tests::builder")
+        .expect("tests::builder");
+    assert_eq!(builder.test_reachability, None);
+    assert_eq!(builder.test_caller_count, None);
+}
