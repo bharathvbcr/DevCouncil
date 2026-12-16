@@ -355,6 +355,10 @@ pub(super) enum TableId {
     CppTemplateFnFacts = 146,
     CppBindingTypeArgs = 147,
     CSharpNamespaceFiles = 148,
+    SvelteStoreBindings = 149,
+    SvelteStoreTypes = 150,
+    SvelteStoreTypesByName = 151,
+    SvelteStoreFactories = 152,
 }
 
 #[inline]

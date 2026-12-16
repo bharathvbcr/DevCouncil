@@ -195,6 +195,8 @@ mod stress_hardening;
 #[cfg(feature = "parse")]
 mod svelte_snippets_and_stores;
 #[cfg(feature = "parse")]
+mod svelte_store_payloads;
+#[cfg(feature = "parse")]
 mod svelte_template_scope;
 #[cfg(feature = "parse")]
 mod svelte_template_text;

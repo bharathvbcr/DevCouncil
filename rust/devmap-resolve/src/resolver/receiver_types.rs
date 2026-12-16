@@ -687,10 +687,300 @@ impl Resolver {
             // A Go package-level value is in scope in every file of its
             // package, with no import between them.
             .or_else(|| self.module_value_type(file, name))
+            // A Svelte auto-subscription (`$store` in a `.svelte` file): only
+            // after every literal-name lookup above returned `None` and only
+            // when neither the enclosing scope nor the file declares a literal
+            // `$store` variable.
+            .or_else(|| {
+                if !file.ends_with(".svelte") {
+                    return None;
+                }
+                if self.scope_declares_local(file, file, name) {
+                    return None;
+                }
+                let bare = Self::svelte_store_name(name)?;
+                self.svelte_store_payload_for(file, scope, bare, 0)
+            })
             // A Rust call's own value, used as a receiver: `make().run()`,
             // `open(p)?.read()`. Last, because a name this file binds is a
             // value and every rung above has already looked for it.
             .or_else(|| self.rust_call_value_type(file, scope, name))
+    }
+
+    pub(super) fn index_svelte_store_payloads(&mut self, ext: &Extraction) {
+        use devmap_extract::model::SvelteStorePayloadKind;
+
+        fn merge_payload<K: Ord>(map: &mut TrackedMap<K, Option<String>>, key: K, payload: &str) {
+            match map.entry(key) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(Some(payload.to_string()));
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if slot.get().as_deref() != Some(payload) {
+                        slot.insert(None);
+                    }
+                }
+            }
+        }
+
+        for fact in &ext.svelte_store_payloads {
+            match fact.kind {
+                SvelteStorePayloadKind::Binding => {
+                    merge_payload(
+                        &mut self.svelte_store_bindings,
+                        (ext.file_path.clone(), fact.scope.clone(), fact.name.clone()),
+                        &fact.payload_type,
+                    );
+                }
+                SvelteStorePayloadKind::StoreType => {
+                    merge_payload(
+                        &mut self.svelte_store_types,
+                        (ext.file_path.clone(), fact.name.clone()),
+                        &fact.payload_type,
+                    );
+                    merge_payload(
+                        &mut self.svelte_store_types_by_name,
+                        fact.name.clone(),
+                        &fact.payload_type,
+                    );
+                }
+                SvelteStorePayloadKind::Factory => {
+                    merge_payload(
+                        &mut self.svelte_store_factories,
+                        (ext.file_path.clone(), fact.name.clone()),
+                        &fact.payload_type,
+                    );
+                }
+            }
+        }
+    }
+
+    /// `store` for a Svelte store auto-subscription `$store`, excluding Svelte
+    /// 5 runes (`$state`, `$derived`, ...) and `$$` compiler variables.
+    pub(super) fn svelte_store_name(name: &str) -> Option<&str> {
+        let store = name.strip_prefix('$')?;
+        let mut chars = store.chars();
+        let first = chars.next()?;
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return None;
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        (!devmap_extract::languages::is_svelte_rune(store)).then_some(store)
+    }
+
+    /// Unwrap a Svelte store binding `store_name` visible in `(file, scope)` to
+    /// its nominal payload type `T`.
+    fn svelte_store_payload_for(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        store_name: &str,
+        depth: usize,
+    ) -> Option<String> {
+        if depth >= Self::REEXPORT_CHAIN_MAX_DEPTH {
+            return None;
+        }
+
+        // 1. Scoped binding in the current function/method.
+        if let Some(s) = scope {
+            if let Some(payload) = self
+                .svelte_store_bindings
+                .get(&(
+                    file.to_string(),
+                    Some(s.to_string()),
+                    store_name.to_string(),
+                ))
+                .and_then(Option::as_deref)
+            {
+                return Self::admissible_nominal_type_for(Some(LangFamily::JsTs), payload);
+            }
+            if let Some(declared) = self
+                .declared_types
+                .get(&format!("{file}:{s}:{store_name}@type"))
+            {
+                if let Some(payload) = self.svelte_store_type_payload(file, declared) {
+                    return Some(payload);
+                }
+            }
+            if self.scope_declares_local(file, s, store_name) {
+                return None;
+            }
+        }
+
+        // 2. Module-level binding in the current file (including local factories,
+        //    store-type annotations, and `const alias = onboardingStore.wizard`).
+        if let Some(payload) = self.svelte_store_payload_in_module(file, store_name, depth) {
+            return Some(payload);
+        }
+
+        // 3. Named import (following re-export chains).
+        if let Some((declaring_file, declared)) = self
+            .value_imports
+            .get(&(file.to_string(), store_name.to_string()))
+        {
+            if let Some(payload) =
+                self.svelte_store_payload_in_module(declaring_file, declared, depth + 1)
+            {
+                return Some(payload);
+            }
+            if let Some(terminal) = self
+                .reexport_chains
+                .get(&format!("{declaring_file}::{declared}"))
+            {
+                if let Some((orig_file, orig_name)) = terminal.rsplit_once("::") {
+                    return self.svelte_store_payload_in_module(orig_file, orig_name, depth + 1);
+                }
+            }
+        }
+
+        None
+    }
+
+    /// Resolve a module-scope store binding `name` declared in `file` to its
+    /// unwrapped nominal payload type `T`.
+    fn svelte_store_payload_in_module(
+        &self,
+        file: &str,
+        name: &str,
+        depth: usize,
+    ) -> Option<String> {
+        if depth >= Self::REEXPORT_CHAIN_MAX_DEPTH {
+            return None;
+        }
+
+        // Direct store binding (`Readable<T>`, `Writable<T>`, `writable<T>`,
+        // `readable<T>`, typed `derived`, or module-level `{ subscribe }` object).
+        if let Some(payload) = self
+            .svelte_store_bindings
+            .get(&(file.to_string(), None, name.to_string()))
+            .and_then(Option::as_deref)
+        {
+            return Self::admissible_nominal_type_for(Some(LangFamily::JsTs), payload);
+        }
+
+        // Explicit store type annotation (e.g., `export const featureStore: FeatureStore = ...`).
+        if let Some(declared) = self
+            .receiver_types
+            .get(&format!("{file}:{name}"))
+            .or_else(|| self.declared_types.get(&format!("{file}:{name}@type")))
+        {
+            if let Some(payload) = self.svelte_store_type_payload(file, declared) {
+                return Some(payload);
+            }
+        }
+
+        // Module-level factory initializer (e.g., `export const repoStore = createRepoStore()`).
+        if let Some((family, shape)) = self
+            .module_value_factories
+            .get(&(file.to_string(), name.to_string()))
+        {
+            if *family == LangFamily::JsTs {
+                if let Some((callee_file, callee_qn)) =
+                    self.resolve_factory_callee(LangFamily::JsTs, file, None, shape)
+                {
+                    let bare_callee = callee_qn.rsplit("::").next().unwrap_or(&callee_qn);
+                    if let Some(payload) = self
+                        .svelte_store_factories
+                        .get(&(callee_file.clone(), bare_callee.to_string()))
+                        .and_then(Option::as_deref)
+                    {
+                        return Self::admissible_nominal_type_for(Some(LangFamily::JsTs), payload);
+                    }
+                    if let Some(ret) = self.return_types.get(&(callee_file.clone(), callee_qn)) {
+                        if let Some(payload) = self.svelte_store_type_payload(&callee_file, ret) {
+                            return Some(payload);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Module-level alias (`const setupWizard = onboardingStore.wizard`,
+        // `const diagnosticHealth = diagnostics.health`, or `const alias = store`).
+        if let Some(alias) = self
+            .js_objects
+            .get(file)
+            .and_then(|objects| objects.alias_target(name))
+        {
+            if let Some((obj, prop)) = Self::one_hop_field(alias) {
+                if let jsobjects::ObjectMember::Bound(target_file, target_qn) =
+                    self.object_member_target(file, obj, prop, None)
+                {
+                    let target_name = target_qn.rsplit("::").next().unwrap_or(&target_qn);
+                    return self.svelte_store_payload_in_module(
+                        &target_file,
+                        target_name,
+                        depth + 1,
+                    );
+                }
+                // Typed object property whose interface declares `prop: Readable<T>`
+                // (e.g., `const diagnosticHealth = diagnostics.health`).
+                let owner_ty = self.receiver_type_for(file, None, obj, None).or_else(|| {
+                    let (decl_file, decl_name) = self
+                        .value_imports
+                        .get(&(file.to_string(), obj.to_string()))?;
+                    self.receiver_types
+                        .get(&format!("{decl_file}:{decl_name}"))
+                        .or_else(|| {
+                            self.declared_types
+                                .get(&format!("{decl_file}:{decl_name}@type"))
+                        })
+                        .cloned()
+                });
+                if let Some(owner_ty) = owner_ty {
+                    if let Some(owner_bare) =
+                        Self::admissible_nominal_type_for(Some(LangFamily::JsTs), &owner_ty)
+                    {
+                        if let Some(payload) = self
+                            .svelte_store_bindings
+                            .get(&(file.to_string(), Some(owner_bare.clone()), prop.to_string()))
+                            .and_then(Option::as_deref)
+                        {
+                            return Self::admissible_nominal_type_for(
+                                Some(LangFamily::JsTs),
+                                payload,
+                            );
+                        }
+                        if let Some((owner_file, owner_name)) =
+                            self.jsts_type_elsewhere(file, &owner_bare)
+                        {
+                            if let Some(payload) = self
+                                .svelte_store_bindings
+                                .get(&(owner_file, Some(owner_name), prop.to_string()))
+                                .and_then(Option::as_deref)
+                            {
+                                return Self::admissible_nominal_type_for(
+                                    Some(LangFamily::JsTs),
+                                    payload,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else if Self::is_plain_ident(alias) {
+                return self.svelte_store_payload_for(file, None, alias, depth + 1);
+            }
+        }
+
+        None
+    }
+
+    /// Unwrap a store interface/type-alias name (such as `FeatureStore extends Readable<FeatureState>`)
+    /// to its nominal payload type `T`.
+    fn svelte_store_type_payload(&self, file: &str, raw_type: &str) -> Option<String> {
+        let type_name = Self::admissible_nominal_type_for(Some(LangFamily::JsTs), raw_type)?;
+        let payload = self
+            .svelte_store_types
+            .get(&(file.to_string(), type_name.clone()))
+            .and_then(Option::as_deref)
+            .or_else(|| {
+                self.svelte_store_types_by_name
+                    .get(&type_name)
+                    .and_then(Option::as_deref)
+            })?;
+        Self::admissible_nominal_type_for(Some(LangFamily::JsTs), payload)
     }
 
     /// The method `method` of `class_type`, or — in Rust, when the type

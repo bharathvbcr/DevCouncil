@@ -2645,6 +2645,9 @@ fn absorb(extraction: &mut Extraction, inner: Extraction, offset: usize, source:
             fact
         }));
     extraction
+        .svelte_store_payloads
+        .extend(inner.svelte_store_payloads);
+    extraction
         .local_bindings
         .extend(inner.local_bindings.into_iter().map(|mut binding| {
             binding.start_byte = binding.start_byte.saturating_add(offset);
@@ -2743,6 +2746,8 @@ pub(crate) fn reorder_after_merge(extraction: &mut Extraction) {
     extraction
         .js_objects
         .sort_by_key(|fact| (fact.start_byte, !fact.declaration));
+    extraction.svelte_store_payloads.sort();
+    extraction.svelte_store_payloads.dedup();
     extraction.local_bindings.sort();
     extraction.local_bindings.dedup();
 }

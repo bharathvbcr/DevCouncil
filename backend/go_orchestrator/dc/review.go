@@ -161,6 +161,39 @@ const (
 // ReviewRecordSchema is the record layout this code reads and writes.
 const ReviewRecordSchema = 2
 
+// NewReviewRecord constructs an unsigned ReviewRecord at ReviewRecordSchema
+// with every mandatory field supplied explicitly. Callers must sign the
+// returned record with Sign and check it with Validate before persisting.
+// Using positional parameters ensures that future mandatory ReviewRecord
+// fields become compile-time errors at every call site rather than silent zero
+// values.
+func NewReviewRecord(
+	taskID string,
+	acceptanceCriterionID string,
+	subjectHash string,
+	criterionSHA256 string,
+	harness string,
+	rubric ReviewRubric,
+	isolation ReviewIsolation,
+	reviewers []ReviewerRun,
+	findings []ReviewFinding,
+	verdict ReviewVerdict,
+) ReviewRecord {
+	return ReviewRecord{
+		Schema:                ReviewRecordSchema,
+		TaskID:                taskID,
+		AcceptanceCriterionID: acceptanceCriterionID,
+		SubjectHash:           subjectHash,
+		CriterionSHA256:       criterionSHA256,
+		Harness:               harness,
+		Rubric:                rubric,
+		Isolation:             isolation,
+		Reviewers:             reviewers,
+		Findings:              findings,
+		Verdict:               verdict,
+	}
+}
+
 // MinIndependentReviewers is how many reviewers must complete for a review to
 // discharge a criterion. Two is the Elephant-Goldfish Model's A/B sampling:
 // one reviewer's blind spot is not the review's.
