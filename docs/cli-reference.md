@@ -484,7 +484,7 @@ devmap logs [--tail N] [--path] [--hook]   # Durable log of mcp/serve/hook, kept
 ### Complete `devmap` Subcommand Reference
 
 <!-- BEGIN GENERATED: devmap-commands -->
-Live `devmap` CLI subcommands (63 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
+Live `devmap` CLI subcommands (64 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
 
 | Subcommand | Aliases | Summary |
 |---|---|---|
@@ -494,6 +494,7 @@ Live `devmap` CLI subcommands (63 commands from `Cli::command()` in `rust/devmap
 | `devmap search` | — | Find symbols by name (FTS5 prefix or `--semantic` TF-IDF). |
 | `devmap ask` | — | Plain-language find over names, docstrings, and the call graph. |
 | `devmap ask-evidence` | — | Alias for `ask --evidence` matching MCP `devmap_ask_evidence`. |
+| `devmap context-pack` | — | Experimental graph-guided context packing (requires `DEVMAP_EXP_CONTEXT_PACK=1`). |
 | `devmap deps` | `dependencies` | Outbound dependencies of a file or symbol. |
 | `devmap impact` | — | Inbound callers and blast radius of a file or symbol. |
 | `devmap neighbors` | — | Callers and callees for several targets in one invocation. |
