@@ -2,7 +2,9 @@
 name = "dc-proc"
 version.workspace = true
 edition = "2024"
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "One bounded subprocess, shared by every place this workspace shells out"
 
 [dependencies]

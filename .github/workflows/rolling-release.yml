@@ -1,0 +1,116 @@
+name: Rolling Pre-Release
+
+# Cuts weekly or manually dispatched rolling pre-release tags so Go module
+# consumers (Manvi) and Cargo Git consumers (Waylode) can upgrade on versioned
+# tags without waiting for a full stable release cut.
+permissions:
+  contents: read
+
+on:
+  schedule:
+    # Weekly Monday 06:00 UTC rolling cut.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      suffix:
+        description: "Optional pre-release suffix (defaults to rolling.YYYYMMDD)"
+        required: false
+        type: string
+      dry_run:
+        description: "Generate release-compat.json without pushing tags or creating a GitHub pre-release"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rolling-release:
+    name: Cut rolling pre-release tag and compat manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "20"
+
+      - name: Verify release-compat generator
+        run: node --test scripts/generate-release-compat.test.mjs
+
+      - name: Compute rolling tag and generate release-compat.json
+        id: meta
+        env:
+          INPUT_SUFFIX: ${{ inputs.suffix }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          base_ver="$(node -e '
+            const fs = require("node:fs");
+            const text = fs.readFileSync("rust/Cargo.toml", "utf8");
+            const sec = /\[workspace\.package\]([\s\S]*?)(?:\n\[|$)/.exec(text)?.[1] ?? "";
+            const m = /version\s*=\s*"([^"]+)"/.exec(sec);
+            if (!m) process.exit(1);
+            process.stdout.write(m[1]);
+          ')"
+          suffix="${INPUT_SUFFIX:-rolling.$(date -u +%Y%m%d)}"
+          case "$suffix" in
+            *[!A-Za-z0-9.-]*|"")
+              printf 'ERROR: invalid pre-release suffix: %s\n' "$suffix" >&2
+              exit 1
+              ;;
+          esac
+          tag="v${base_ver}-${suffix}"
+          go_tag="backend/go_orchestrator/${tag}"
+          mkdir -p dist
+          node scripts/generate-release-compat.mjs \
+            --tag "$tag" \
+            --commit "$RELEASE_COMMIT" \
+            --out dist/release-compat.json
+          {
+            echo "tag=${tag}"
+            echo "go_tag=${go_tag}"
+            echo "commit=${RELEASE_COMMIT}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Push rolling tags and publish GitHub pre-release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          GO_MODULE_TAG: ${{ steps.meta.outputs.go_tag }}
+          RELEASE_COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git rev-parse "refs/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+            git tag -a "$RELEASE_TAG" "$RELEASE_COMMIT" -m "Rolling pre-release ${RELEASE_TAG}"
+            git -c "http.https://github.com/.extraheader=${auth_header}" push origin "refs/tags/${RELEASE_TAG}"
+          fi
+          if ! git rev-parse "refs/tags/${GO_MODULE_TAG}" >/dev/null 2>&1; then
+            git tag -a "$GO_MODULE_TAG" "$RELEASE_COMMIT" -m "Go module rolling pre-release ${GO_MODULE_TAG}"
+            git -c "http.https://github.com/.extraheader=${auth_header}" push origin "refs/tags/${GO_MODULE_TAG}"
+          fi
+          notes="Automated rolling pre-release \`${RELEASE_TAG}\` at \`${RELEASE_COMMIT}\`.\n\n- Go module tag: \`${GO_MODULE_TAG}\`\n- Cargo Git tag: \`${RELEASE_TAG}\`\n- Schema and crate compatibility manifest attached as \`release-compat.json\`."
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/release-compat.json --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              --target "$RELEASE_COMMIT" \
+              --title "DevCouncil ${RELEASE_TAG}" \
+              --notes "$(printf '%b' "$notes")" \
+              --prerelease \
+              dist/release-compat.json
+          fi

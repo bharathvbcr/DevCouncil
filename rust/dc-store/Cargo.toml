@@ -2,7 +2,9 @@
 name = "dc-store"
 version.workspace = true
 edition = "2024"
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "DevCouncil state store: tasks and the lease that makes concurrent building safe"
 
 [dependencies]
