@@ -1,6 +1,7 @@
 use crate::cli::Cli;
 use crate::output::{
-    emit_recovery, emit_truncation, emit_walk_incomplete, open_for_read, WIDEN_BUDGET,
+    emit_recovery, emit_text_footer, emit_truncation, emit_walk_incomplete, open_for_read,
+    TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -29,7 +30,10 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
         emit_literals(&report, cli.verbose);
-        store.warn_incomplete()?;
+        emit_text_footer(
+            &TextFooter::freshness_and_lane(None, Some(&store)),
+            cli.verbose,
+        )?;
     }
     Ok(())
 }

@@ -3700,3 +3700,98 @@ fn stateful_suite_c_virtualized_debounce_and_daemon_drain() {
         "poison_quarantined",
     ]);
 }
+
+#[tokio::test]
+async fn preview_unresolved_namesakes_ipc_and_mcp_parity_and_schema() {
+    let dir = TempDirGuard::new("preview_unresolved_parity");
+    let root = dir.path();
+
+    let ledger = "\
+class Ledger:
+    def settle_uniquely(self):
+        return 1
+
+    def keep(self):
+        return 2
+";
+    let untyped = "def untyped(book):\n    return book.settle_uniquely()\n";
+    write_repo_file(root, "ledger.py", ledger);
+    write_repo_file(root, "untyped.py", untyped);
+
+    let store = Arc::new(Store::open_in_memory().expect("open in-memory store"));
+    let _ = build_generation_from_disk(&store, root).expect("build generation");
+    let slot = Arc::new(StoreSlot::ready(root.join("index.db"), Arc::clone(&store)));
+
+    let edited = "class Ledger:\n    def keep(self):\n        return 2\n";
+    let budget = 4_000u32;
+    let min_conf = PREVIEW_CALLER_MIN_CONFIDENCE;
+
+    let engine_report = StoreQueryEngine::new(&store)
+        .preview("ledger.py", edited, budget, min_conf)
+        .expect("engine preview");
+    let engine_json = normalize_transport_json(
+        serde_json::to_value(&engine_report).expect("serialize engine preview"),
+    );
+
+    let ipc_raw = ipc_request(
+        "preview_unresolved_parity",
+        Arc::clone(&store),
+        json!({
+            "version": PROTOCOL_VERSION,
+            "cmd": "preview",
+            "file": "ledger.py",
+            "content": edited,
+            "budget": budget,
+            "min_confidence": min_conf,
+        }),
+    )
+    .await
+    .expect("IPC preview");
+    let ipc_json = normalize_transport_json(ipc_raw);
+
+    let mcp_raw = mcp_call_tool(
+        "preview_unresolved_parity",
+        &slot,
+        "devmap_preview",
+        json!({
+            "file": "ledger.py",
+            "content": edited,
+            "budget": budget,
+            "min_confidence": min_conf,
+        }),
+    )
+    .await
+    .expect("MCP devmap_preview");
+
+    let schema = devmap_query::contract::preview_output_schema(false);
+    let schema_err =
+        devmap_query::contract::validate_output_against_schema("devmap_preview", &schema, &mcp_raw);
+    assert!(
+        schema_err.is_none(),
+        "MCP devmap_preview output failed schema validation: {schema_err:?}\n{mcp_raw}"
+    );
+
+    let mcp_json = normalize_transport_json(mcp_raw);
+    assert_eq!(
+        engine_json, ipc_json,
+        "Engine::preview != IpcCommand::Preview"
+    );
+    assert_eq!(
+        engine_json, mcp_json,
+        "Engine::preview != MCP devmap_preview"
+    );
+    assert!(
+        engine_json["broken_callers"]["walk_incomplete"]
+            .as_str()
+            .is_some_and(|s| s.contains("settle_uniquely")),
+        "expected walk_incomplete in preview response: {engine_json}"
+    );
+    assert!(
+        engine_json["broken_callers"]["unresolved_namesakes"]["sites"]
+            .as_array()
+            .is_some_and(|sites| sites
+                .iter()
+                .any(|s| s["source_symbol"] == "untyped.py::untyped")),
+        "expected unresolved_namesakes in preview response: {engine_json}"
+    );
+}

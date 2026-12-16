@@ -2,7 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read, WIDEN_BUDGET,
+    emit_text_footer, emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read,
+    ReadStore, TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -81,16 +82,20 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
-        emit_diagnostics(&report, cli.verbose);
-        store.warn_incomplete()?;
+        emit_diagnostics(&report, cli.verbose, &store)?;
     }
     Ok(())
 }
 
-fn emit_diagnostics(report: &devmap_query::DiagnosticsReport, verbose: bool) {
+fn emit_diagnostics(
+    report: &devmap_query::DiagnosticsReport,
+    verbose: bool,
+    store: &ReadStore,
+) -> anyhow::Result<()> {
     if let ResolutionAvailability::Unavailable { reason } = &report.resolution {
         emit_unavailable(reason);
-        return;
+        store.warn_incomplete()?;
+        return Ok(());
     }
     if let Some(gen_id) = report.generation_id {
         outln!(
@@ -219,4 +224,8 @@ fn emit_diagnostics(report: &devmap_query::DiagnosticsReport, verbose: bool) {
     if let Some(reason) = gi.incomplete_reason.as_ref() {
         outln!("  graph intel incomplete: {reason}");
     }
+    emit_text_footer(
+        &TextFooter::freshness_and_lane(Some(&report.source_freshness), Some(store)),
+        verbose,
+    )
 }

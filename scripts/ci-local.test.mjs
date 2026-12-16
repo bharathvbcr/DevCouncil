@@ -657,11 +657,12 @@ describe("rust/verify.sh --continue", { skip: process.platform === "win32" }, ()
       ["N/A", "release worker panic recovery (executable, not test profile)", "not applicable: quick mode"],
       ["N/A", "4/8 determinism — two clean builds must produce identical graph digests", "not applicable: quick mode"],
       ["N/A", "5/8 self-build gates — DevCouncil repo, release", "not applicable: quick mode"],
+      ["N/A", "5/8 latency gates — edit, refresh, and query", "not applicable: quick mode"],
       ["N/A", "6/8 growth gate — repeated builds must plateau", "not applicable: quick mode"],
       ["N/A", "7/8 incremental-vs-cold equivalence — a rebuild must not drift", "not applicable: quick mode"],
       ["N/A", "8/8 mutation testing (optional)", "not applicable: quick mode"],
     ]);
-    assert.match(r.stdout, /^ {2}3 passed · 1 failed · 0 skipped · 6 not applicable of 10 steps$/m);
+    assert.match(r.stdout, /^ {2}3 passed · 1 failed · 0 skipped · 7 not applicable of 11 steps$/m);
   });
 
   it("prints the same block ci-local's summarize() prints for those rows", () => {
@@ -674,7 +675,7 @@ describe("rust/verify.sh --continue", { skip: process.platform === "win32" }, ()
       .map((l) => /^ {2}(PASS|FAIL|SKIP|N\/A) {1,2} (.+?) +(?:(\d+\.\d)s)?(?: {2}\((.*)\))?$/.exec(l))
       .filter(Boolean)
       .map((m) => ({ status: m[1], label: m[2], ms: m[3] ? Number(m[3]) * 1000 : 0, note: m[4] ?? "" }));
-    assert.equal(rows.length, 10);
+    assert.equal(rows.length, 11);
     assert.equal(block, `${summarize("rust/verify.sh", rows)}\n`);
   });
 
@@ -702,6 +703,7 @@ describe("rust/verify.sh --continue", { skip: process.platform === "win32" }, ()
       ["PASS", "release worker panic recovery (executable, not test profile)", ""],
       ["FAIL", "4/8 determinism — two clean builds must produce identical graph digests", "exit 1"],
       ["SKIP", "5/8 self-build gates — DevCouncil repo, release", "not run: needs 4/8 determinism — two clean builds must produce identical graph digests"],
+      ["SKIP", "5/8 latency gates — edit, refresh, and query", "not run: needs 4/8 determinism — two clean builds must produce identical graph digests"],
       ["SKIP", "6/8 growth gate — repeated builds must plateau", "not run: needs 4/8 determinism — two clean builds must produce identical graph digests"],
       ["SKIP", "7/8 incremental-vs-cold equivalence — a rebuild must not drift", "not run: needs 4/8 determinism — two clean builds must produce identical graph digests"],
       ["N/A", "8/8 mutation testing (optional)", "not applicable: pass --mutants to run it"],
@@ -735,7 +737,7 @@ describe("rust/verify.sh --continue", { skip: process.platform === "win32" }, ()
     const r = verify(["--quick", "--continue"], { DEVCOUNCIL_BIN: "host", FAKE_CARGO_FAIL: "fmt", LANG: "en_US.UTF-8" });
     assert.doesNotMatch(r.stderr, /unbound variable/, r.stderr);
     assert.equal(r.status, 1, r.stdout + r.stderr);
-    assert.match(r.stdout, /^ {2}3 passed · 1 failed · 0 skipped · 6 not applicable of 10 steps$/m);
+    assert.match(r.stdout, /^ {2}3 passed · 1 failed · 0 skipped · 7 not applicable of 11 steps$/m);
   });
 
   it("never reads a bare variable followed by a multibyte character (bash 3.2 takes its bytes as part of the name)", () => {
@@ -908,7 +910,7 @@ describe("rust/verify.sh across bash and locale", { skip: process.platform === "
           assert.match(r.stdout, /^ {2}── rust\/verify\.sh ─+$/m);
           // The real script's rows are exactly the steps it declares.
           const labels = expectedRowLabels(readFileSync(script, "utf8"));
-          assert.equal(labels.length, 10);
+          assert.equal(labels.length, 11);
           assert.doesNotMatch(nestedGateProblem(r.stdout, { nested: true, labels }), /row\(s\) but the script declares/);
         } finally {
           rmSync(dir, { recursive: true, force: true });
@@ -1129,7 +1131,7 @@ describe("ci:local believes the real rust/verify.sh when it is green", { skip: p
 
   it("the real script's own green nested output has no problem, with its declared labels", () => {
     const labels = expectedRowLabels(readFileSync(realScript, "utf8"));
-    assert.equal(labels.length, 10);
+    assert.equal(labels.length, 11);
     const dir = mkdtempSync(path.join(tmpdir(), "verify-green-out-"));
     try {
       const bin = path.join(dir, "bin");

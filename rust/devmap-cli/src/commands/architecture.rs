@@ -1,7 +1,10 @@
 use devmap_query::{ArchitectureQuery, ArchitectureReport, ResolutionAvailability};
 
 use crate::cli::Cli;
-use crate::output::{emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDGET};
+use crate::output::{
+    emit_text_footer, emit_truncation, emit_unavailable, open_for_read, ReadStore, TextFooter,
+    WIDEN_BUDGET,
+};
 
 #[derive(clap::Args)]
 #[group(id = "Architecture")]
@@ -31,16 +34,20 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
-        emit_architecture(&report);
-        store.warn_incomplete()?;
+        emit_architecture(&report, cli.verbose, &store)?;
     }
     Ok(())
 }
 
-fn emit_architecture(report: &ArchitectureReport) {
+fn emit_architecture(
+    report: &ArchitectureReport,
+    verbose: bool,
+    store: &ReadStore,
+) -> anyhow::Result<()> {
     if let ResolutionAvailability::Unavailable { reason } = &report.resolution {
         emit_unavailable(reason);
-        return;
+        store.warn_incomplete()?;
+        return Ok(());
     }
     if !report.layers.is_empty() {
         outln!("Layers ({}):", report.total_layers);
@@ -92,4 +99,8 @@ fn emit_architecture(report: &ArchitectureReport) {
         report.truncated,
         Some(WIDEN_BUDGET),
     );
+    emit_text_footer(
+        &TextFooter::freshness_and_lane(Some(&report.source_freshness), Some(store)),
+        verbose,
+    )
 }

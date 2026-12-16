@@ -1444,12 +1444,44 @@ pub fn store_for_repo_path(raw: &str) -> Result<RepositoryRef, devmap_store::Ind
     })
 }
 
+/// Whether `store_path` is a stacked worktree's private base snapshot
+/// (`…/codeintel/stack/base.sqlite`).
+pub fn is_stacked_base_store_path(store_path: &Path) -> bool {
+    let is_base_file = store_path.file_name().and_then(|name| name.to_str()) == Some("base.sqlite");
+    if !is_base_file {
+        return false;
+    }
+    let Some(stack_dir) = store_path.parent() else {
+        return false;
+    };
+    if stack_dir.file_name().and_then(|name| name.to_str()) != Some("stack") {
+        return false;
+    }
+    let Some(codeintel_dir) = stack_dir.parent() else {
+        return false;
+    };
+    codeintel_dir.file_name().and_then(|name| name.to_str()) == Some("codeintel")
+}
+
 /// Infer a repository root from a store file (`<root>/.devmap/codeintel/…`).
+///
+/// Stacked worktree base snapshots live one directory deeper at
+/// `<root>/.devmap/codeintel/stack/base.sqlite` and strip four parent segments
+/// instead of three.
 pub fn infer_root_from_store(store_path: &Path) -> PathBuf {
-    store_path
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
+    let inferred = if is_stacked_base_store_path(store_path) {
+        store_path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+    } else {
+        store_path
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+    };
+    inferred
         .map(canonicalize_path)
         .unwrap_or_else(|| canonicalize_path(store_path))
 }
@@ -2453,6 +2485,46 @@ mod tests {
                 .message
                 .contains(&inner.canonicalize().unwrap().display().to_string()),
             "{nested_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn infer_root_from_store_strips_four_segments_for_stacked_base_and_three_for_devmap_sqlite() {
+        let base = std::env::temp_dir().join(format!(
+            "devmap-infer-root-stacked-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let wt = base.join("wt");
+        let stacked_devmap = wt.join(".devmap/codeintel/stack/base.sqlite");
+        let stacked_legacy = wt.join(".devcouncil/codeintel/stack/base.sqlite");
+        let regular_store = wt.join(".devmap/codeintel/devmap.sqlite");
+        std::fs::create_dir_all(stacked_devmap.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(stacked_legacy.parent().unwrap()).unwrap();
+        std::fs::write(&stacked_devmap, b"base").unwrap();
+        std::fs::write(&stacked_legacy, b"base").unwrap();
+        std::fs::write(&regular_store, b"store").unwrap();
+
+        let canon_wt = wt.canonicalize().unwrap();
+        assert_eq!(
+            super::infer_root_from_store(&stacked_devmap),
+            canon_wt,
+            "stacked .devmap/codeintel/stack/base.sqlite must infer <wt>, not <wt>/.devmap"
+        );
+        assert_eq!(
+            super::infer_root_from_store(&stacked_legacy),
+            canon_wt,
+            "stacked .devcouncil/codeintel/stack/base.sqlite must infer <wt>"
+        );
+        assert_eq!(
+            super::infer_root_from_store(&regular_store),
+            canon_wt,
+            "regular .devmap/codeintel/devmap.sqlite must continue to infer <wt>"
         );
 
         let _ = std::fs::remove_dir_all(&base);

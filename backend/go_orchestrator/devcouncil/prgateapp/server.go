@@ -106,6 +106,15 @@ func NewServer(cfg ServerConfig) *Server {
 		jobTimeout = DefaultJobTimeout
 	}
 
+	if cfg.GitHub != nil {
+		if _, already := cfg.GitHub.(*ScrubbingGitHubClient); !already {
+			cfg.GitHub = &ScrubbingGitHubClient{
+				Inner:    cfg.GitHub,
+				Scrubber: cfg.Scrubber,
+			}
+		}
+	}
+
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:        cfg,
@@ -838,13 +847,9 @@ func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report
 	}
 
 	title := buildCheckTitle(scrubbed, conclusion, isDegraded)
-	summary := rendered.Markdown
-	if len(summary) > MaxCheckRunSummaryBytes {
-		summary = summary[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
-	}
+	summary := enforceMaxSummaryBytes(rendered.Markdown)
 
 	annotations := buildCheckAnnotations(scrubbed)
-
 	return CheckRunRequest{
 		Name:       CheckRunName,
 		HeadSHA:    headSHA,

@@ -41,18 +41,34 @@ type RigorConfig struct {
 	StubDetection               string
 	EnforceCoverageOnHard       bool
 	ReviewerRequiredOnHard      bool
-	AcceptanceSamplesOnHard     int
-	ExtraRepairAttemptsOnHard   int
 	MinAddedLinesPerPlannedFile int
 }
 
-// IsEnabled reports whether rigor checks are enabled.
+// IsEnabled reports whether configurable rigor checks are enabled.
 // Defaults to true when Enabled was not explicitly configured.
 func (c RigorConfig) IsEnabled() bool {
 	if !c.EnabledSet {
 		return true
 	}
 	return c.Enabled
+}
+
+// rigorModeActive reports whether a rigor mode ("off", "never", "hard",
+// "always") applies to the given task difficulty. An empty mode falls back to
+// defaultWhenEmpty so zero-valued structs preserve caller compatibility.
+func rigorModeActive(mode, difficulty string, defaultWhenEmpty bool) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "":
+		return defaultWhenEmpty
+	case "always":
+		return true
+	case "hard":
+		return strings.EqualFold(strings.TrimSpace(difficulty), "hard")
+	case "off", "never":
+		return false
+	default:
+		return false
+	}
 }
 
 // ExecutionConfig controls execution settings under `execution.*` in
@@ -95,11 +111,9 @@ func DefaultVerificationConfig() VerificationConfig {
 			EnabledSet:                  true,
 			CoarseAcceptanceProof:       "off",
 			EffortHeuristics:            "off",
-			StubDetection:               "hard",
+			StubDetection:               "always",
 			EnforceCoverageOnHard:       false,
 			ReviewerRequiredOnHard:      false,
-			AcceptanceSamplesOnHard:     2,
-			ExtraRepairAttemptsOnHard:   1,
 			MinAddedLinesPerPlannedFile: 5,
 		},
 		Execution: ExecutionConfig{
@@ -174,12 +188,6 @@ func LoadVerificationConfig(root string) VerificationConfig {
 	}
 	if parsed.RigorReviewerRequiredOnHardSet {
 		cfg.Rigor.ReviewerRequiredOnHard = parsed.RigorReviewerRequiredOnHard
-	}
-	if parsed.RigorAcceptanceSamplesOnHardSet {
-		cfg.Rigor.AcceptanceSamplesOnHard = parsed.RigorAcceptanceSamplesOnHard
-	}
-	if parsed.RigorExtraRepairAttemptsOnHardSet {
-		cfg.Rigor.ExtraRepairAttemptsOnHard = parsed.RigorExtraRepairAttemptsOnHard
 	}
 	if parsed.RigorMinAddedLinesPerPlannedFileSet {
 		cfg.Rigor.MinAddedLinesPerPlannedFile = parsed.RigorMinAddedLinesPerPlannedFile

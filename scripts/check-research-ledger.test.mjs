@@ -1,0 +1,184 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, it } from "node:test";
+import {
+  checkResearchLedger,
+  expectedStudyPathForFlag,
+  parseCargoFeatures,
+  validateStudyDocument,
+} from "./check-research-ledger.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const REAL_SCHEMA = readFileSync(path.join(REPO_ROOT, "protocols", "research-ledger", "v1.schema.json"), "utf8");
+
+function validStudyMarkdown(title = "Sample Study") {
+  return [
+    `# ${title}`,
+    "",
+    "## Pre-stated hypothesis",
+    "Prototype improves recall by 5%.",
+    "",
+    "## Refuting result",
+    "Precision drops below baseline.",
+    "",
+    "## Baseline comparison",
+    "Compared against default tree-sitter build.",
+    "",
+    "## Decision",
+    "Active evaluation.",
+    "",
+    "## Owning-loop handover spec",
+    "Owned by devmap-resolve.",
+    "",
+  ].join("\n");
+}
+
+function makeFixture(entries = []) {
+  const dir = mkdtempSync(path.join(tmpdir(), "dc-research-ledger-"));
+  mkdirSync(path.join(dir, "protocols", "research-ledger"), { recursive: true });
+  mkdirSync(path.join(dir, "docs", "research"), { recursive: true });
+  writeFileSync(path.join(dir, "protocols", "research-ledger", "v1.schema.json"), REAL_SCHEMA);
+  writeFileSync(
+    path.join(dir, "docs", "research", "ledger.json"),
+    JSON.stringify({ schema_version: 1, repository: "DevCouncil", entries }, null, 2),
+  );
+  return dir;
+}
+
+describe("DevCouncil check-research-ledger", () => {
+  it("passes on the real DevCouncil repository with registered legacy studies", () => {
+    const res = checkResearchLedger(REPO_ROOT);
+    assert.deepEqual(res.errors, []);
+    assert.ok(res.entries >= 2, `expected at least 2 legacy entries, got ${res.entries}`);
+  });
+
+  it("fails with the missing docs/research/<topic>.md path when an unregistered DEVMAP_EXP_* env var is added to Go or Rust", () => {
+    const dir = makeFixture([]);
+    try {
+      mkdirSync(path.join(dir, "backend", "go_orchestrator", "pkg"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "backend", "go_orchestrator", "pkg", "exp.go"),
+        'package pkg\nimport "os"\nfunc f() bool { return os.Getenv("DEVMAP_EXP_GRAPH_PRUNE") == "1" }\n',
+      );
+      mkdirSync(path.join(dir, "rust", "devmap-cli", "src"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "rust", "devmap-cli", "src", "exp.rs"),
+        'pub fn g() -> bool { std::env::var("DEVMAP_EXP_FAST_INDEX").is_ok() }\n',
+      );
+
+      const res = checkResearchLedger(dir);
+      const joined = res.errors.join("\n");
+      assert.match(joined, /DEVMAP_EXP_GRAPH_PRUNE/);
+      assert.match(joined, /docs\/research\/graph-prune\.md/);
+      assert.match(joined, /DEVMAP_EXP_FAST_INDEX/);
+      assert.match(joined, /docs\/research\/fast-index\.md/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails with the missing docs/research/<topic>.md path when an unregistered Cargo exp-* feature is declared", () => {
+    const dir = makeFixture([]);
+    try {
+      mkdirSync(path.join(dir, "rust", "devmap-cli"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "rust", "devmap-cli", "Cargo.toml"),
+        '[package]\nname = "devmap-cli"\n\n[features]\ndefault = []\nexp-call-rank = []\n',
+      );
+      const res = checkResearchLedger(dir);
+      const joined = res.errors.join("\n");
+      assert.match(joined, /exp-call-rank/);
+      assert.match(joined, /docs\/research\/call-rank\.md/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects enabling any exp-* feature in Cargo default features", () => {
+    const parsed = parseCargoFeatures(
+      '[features]\ndefault = [\n  "exp-call-rank",\n]\nexp-call-rank = []\n',
+    );
+    assert.deepEqual(parsed.expFeatures, ["exp-call-rank"]);
+    assert.deepEqual(parsed.defaultExpFeatures, ["exp-call-rank"]);
+
+    const dir = makeFixture([
+      {
+        study_id: "call-rank",
+        repository: "DevCouncil",
+        flag_name: "exp-call-rank",
+        flag_kind: "cargo_feature",
+        status: "active",
+        hypothesis_summary: "Rank callers.",
+        owning_loop: "devmap-query",
+        study_path: "docs/research/call-rank.md",
+      },
+    ]);
+    try {
+      writeFileSync(path.join(dir, "docs", "research", "call-rank.md"), validStudyMarkdown());
+      mkdirSync(path.join(dir, "rust", "devmap-cli"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "rust", "devmap-cli", "Cargo.toml"),
+        '[package]\nname = "devmap-cli"\n\n[features]\ndefault = ["exp-call-rank"]\nexp-call-rank = []\n',
+      );
+      const res = checkResearchLedger(dir);
+      assert.ok(res.errors.some((e) => e.includes("default features must not enable") && e.includes("exp-call-rank")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("passes when an active exp-* Cargo feature and DEVMAP_EXP_* env var have valid studies, and fails if dangling after drop", () => {
+    const entries = [
+      {
+        study_id: "call-rank",
+        repository: "DevCouncil",
+        flag_name: "exp-call-rank",
+        flag_kind: "cargo_feature",
+        status: "active",
+        hypothesis_summary: "Rank callers.",
+        owning_loop: "devmap-query",
+        study_path: "docs/research/call-rank.md",
+      },
+    ];
+    const dir = makeFixture(entries);
+    try {
+      writeFileSync(path.join(dir, "docs", "research", "call-rank.md"), validStudyMarkdown());
+      mkdirSync(path.join(dir, "rust", "devmap-cli"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "rust", "devmap-cli", "Cargo.toml"),
+        '[package]\nname = "devmap-cli"\n\n[features]\ndefault = []\nexp-call-rank = []\n',
+      );
+      assert.deepEqual(checkResearchLedger(dir).errors, []);
+
+      // Transition to drop while leaving flag in Cargo.toml -> dangling flag error.
+      entries[0].status = "drop";
+      writeFileSync(
+        path.join(dir, "docs", "research", "ledger.json"),
+        JSON.stringify({ schema_version: 1, repository: "DevCouncil", entries }, null, 2),
+      );
+      const dropped = checkResearchLedger(dir);
+      assert.ok(dropped.errors.some((e) => e.includes("dangling experimental") && e.includes("exp-call-rank")));
+
+      // Remove flag from Cargo.toml -> passes cleanly.
+      writeFileSync(
+        path.join(dir, "rust", "devmap-cli", "Cargo.toml"),
+        '[package]\nname = "devmap-cli"\n\n[features]\ndefault = []\n',
+      );
+      assert.deepEqual(checkResearchLedger(dir).errors, []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects study documents missing required sections", () => {
+    const errs = validateStudyDocument("# Incomplete\n\n## Pre-stated hypothesis\nOnly one section.\n", "docs/research/x.md");
+    assert.ok(errs.some((e) => e.includes("Refuting result")));
+    assert.ok(errs.some((e) => e.includes("Baseline comparison")));
+    assert.ok(errs.some((e) => e.includes("Decision")));
+    assert.ok(errs.some((e) => e.includes("Owning-loop handover spec")));
+    assert.equal(expectedStudyPathForFlag("DEVMAP_EXP_MY_TOPIC"), "docs/research/my-topic.md");
+  });
+});

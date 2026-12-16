@@ -170,7 +170,7 @@ fn trace_between_identifies_missing_endpoint_and_uses_max_depth_on_exhaustion() 
         recovery.suggestions
     );
 
-    // Depth exhaustion must mention `max_depth` instead of `--depth`.
+    // Depth exhaustion must mention `depth` instead of `max_depth` or `--depth`.
     let exhausted = engine
         .trace_between(Request {
             query: ("handle_request".into(), "verify_sig".into()),
@@ -183,11 +183,16 @@ fn trace_between_identifies_missing_endpoint_and_uses_max_depth_on_exhaustion() 
         panic!("expected Unavailable, got {:?}", exhausted.resolution);
     };
     assert!(
-        reason.contains("max_depth") && !reason.contains("--depth"),
-        "exhaustion must be transport-neutral: {reason}"
+        reason.contains("depth") && !reason.contains("max_depth") && !reason.contains("--depth"),
+        "exhaustion must name `depth` rather than `max_depth` or `--depth`: {reason}"
     );
     let recovery = exhausted.recovery.as_ref().expect("recovery hint");
     assert_eq!(recovery.kind, RecoveryKind::PathExhausted);
+    assert!(
+        recovery.message.contains("depth") && !recovery.message.contains("max_depth"),
+        "recovery.message must name `depth` rather than `max_depth`: {}",
+        recovery.message
+    );
 }
 
 #[test]

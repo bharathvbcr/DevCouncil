@@ -1,0 +1,18 @@
+diff --git a/spring-web/src/main/java/org/springframework/web/MediaHeader.java b/spring-web/src/main/java/org/springframework/web/MediaHeader.java
+index 1111111..2222222 100644
+--- a/spring-web/src/main/java/org/springframework/web/MediaHeader.java
++++ b/spring-web/src/main/java/org/springframework/web/MediaHeader.java
+@@ -8,8 +8,10 @@ public final class MediaHeader {
+   public static boolean isJson(String contentType) {
+-    if (contentType == null) {
+-      return false;
+-    }
+-    return contentType.toLowerCase(Locale.ROOT).startsWith("application/json");
++    // Historical regression: null dereference before null check
++    String lower = contentType.toLowerCase(Locale.ROOT);
++    if (contentType == null) {
++      return false;
++    }
++    return lower.startsWith("application/json");
+   }
+ }

@@ -484,6 +484,9 @@ fn cuttable_lists(root: &Value, min_len: usize, floor: usize) -> (Vec<String>, b
                     .filter(|member| matches!(member, Value::Array(items) if has_row_ids(items)))
                     .count();
                 for (key, item) in members {
+                    if pointer.is_empty() && key == TRUNCATION_KEY {
+                        continue;
+                    }
                     if let (Value::Array(items), Some(cursor)) = (item, cursor) {
                         if items.len() >= state.min_len
                             && !(state.floor >= 1
