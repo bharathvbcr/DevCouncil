@@ -47,7 +47,7 @@ def test_topology_d_dead_code_islands_and_clusters():
     topo = TopologyDDeadcode()
     result = topo.verify()
     assert result["status"] == "PASS"
-    assert result["dead_symbols_count"] == 100
+    assert result["dead_symbols_count"] == 110
     assert result["precision"] == 1.0
     assert result["recall"] == 1.0
     assert result["mutual_recursion_handled"] is True

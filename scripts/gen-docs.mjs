@@ -36,9 +36,10 @@ function readUtf8(filePath) {
   return fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
 }
 
-function escapeTableCell(text) {
+export function escapeTableCell(text) {
   return String(text ?? "")
     .replace(/\r?\n/g, " ")
+    .replace(/\\/g, "\\\\")
     .replace(/\|/g, "\\|")
     .replace(/\s+/g, " ")
     .trim();

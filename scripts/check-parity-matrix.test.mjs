@@ -11,6 +11,7 @@ import {
   REQUIRED_COMPETITORS,
   REQUIRED_DIMENSIONS,
   REQUIRED_INTERNAL_TOOLS,
+  escapeCell,
   isValidIsoDate,
   renderParityMatrixMarkdown,
   runParityMatrix,
@@ -217,4 +218,9 @@ test("CLI --check exits 0 on checked-in files", () => {
     encoding: "utf8",
   });
   assert.ok(out.includes("up to date"));
+});
+
+test("escapeCell escapes a backslash before the pipe it would otherwise cancel", () => {
+  assert.equal(escapeCell("a\\|b"), "a\\\\\\|b");
+  assert.equal(escapeCell(" x\ny "), "x y");
 });

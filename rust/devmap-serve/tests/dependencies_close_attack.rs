@@ -53,6 +53,14 @@ async fn p1_note_appears_only_on_dependencies_and_never_as_null() {
             .unwrap_or_default()
         {
             let key = req.as_str().unwrap();
+            // Since #212 every tool schema lists `repo_path` as required. It
+            // selects a store on disk, and a call that names one that is not
+            // an absolute directory holding a store is refused. This probe's
+            // corpus is the in-memory slot, which answers a call that names no
+            // repository, so the key is left out rather than filled with a word.
+            if key == "repo_path" {
+                continue;
+            }
             let value = match props[key]["type"].as_str() {
                 Some("array") => json!(["worker"]),
                 Some("integer") => json!(1),

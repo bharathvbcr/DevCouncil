@@ -6,6 +6,7 @@ import test from "node:test";
 
 import {
   REPO_ROOT,
+  escapeTableCell,
   loadRegistry,
   renderDocsForRoot,
   replaceMarkedSection,
@@ -127,4 +128,11 @@ test("adding a dummy subcommand to Cli surfaces in generator diff", () => {
 
 test("replaceMarkedSection throws when marker is absent", () => {
   assert.throws(() => replaceMarkedSection("# no markers\n", "missing", "body"), /Missing marker/);
+});
+
+test("escapeTableCell escapes a backslash before the pipe it would otherwise cancel", () => {
+  // Input `a\|b`: escaping only the pipe yields `a\\|b`, an escaped
+  // backslash followed by a bare pipe that splits the cell.
+  assert.equal(escapeTableCell("a\\|b"), "a\\\\\\|b");
+  assert.equal(escapeTableCell("C:\\path"), "C:\\\\path");
 });

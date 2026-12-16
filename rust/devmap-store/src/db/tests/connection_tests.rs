@@ -1113,6 +1113,7 @@ fn incremental_generation_commit_keeps_wal_unchanged() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "parse")]
 #[test]
 fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchanged() {
     use devmap_analyze::{AnalysisSummary, DeadSymbolReport, TestReachability};

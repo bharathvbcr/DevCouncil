@@ -248,6 +248,8 @@ def main():
             ["slice-pr", "--since", "HEAD"],
             ["semantic-conflicts", "HEAD", "HEAD"],
             ["literals", "needle"], ["doc-drift"], ["arch-check"], ["version"], ["logs"],
+            ["architecture"], ["bloat"], ["intel"],
+            ["diff-check", "--since", "HEAD"], ["breaking-check", "--base", "HEAD"],
             # Offline forms only: `cache push`/`pull` need a relay and a token.
             ["cache", "status"],
             ["federate", "status", "--workspace", str(federate_manifest)],
