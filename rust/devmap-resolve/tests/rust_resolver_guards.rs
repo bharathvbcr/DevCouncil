@@ -279,3 +279,108 @@ fn real_devcouncil_files_emit_zero_fabricated_display_or_receiver_edges() {
         "watcher.rs must emit zero References edges to jvm_tables.rs::Receiver: {receiver_edges:?}"
     );
 }
+
+#[test]
+fn rust_qualified_calls_and_types_emit_zero_spurious_prefix_unresolved_rows() {
+    let result = resolve(&[
+        ("src/lib.rs", "pub mod handlers;\npub mod runner;\n"),
+        (
+            "src/handlers.rs",
+            "pub mod alpha { pub fn cmd_alpha() -> u32 { 1 } }\n",
+        ),
+        (
+            "src/runner.rs",
+            "pub fn run(rx: &std::sync::mpsc::Receiver<()>) -> u32 {\n\
+                 let _ = rx;\n\
+                 crate::handlers::alpha::cmd_alpha()\n\
+             }\n",
+        ),
+    ]);
+
+    let spurious_prefixes: Vec<_> = result
+        .unresolved
+        .iter()
+        .filter(|u| {
+            u.source_file == "src/runner.rs"
+                && matches!(
+                    u.callee_name.as_str(),
+                    "handlers" | "alpha" | "sync" | "mpsc"
+                )
+        })
+        .collect();
+    assert!(
+        spurious_prefixes.is_empty(),
+        "intermediate Rust module prefixes must not appear in unresolved ledger: {spurious_prefixes:?}"
+    );
+}
+
+#[test]
+fn pre_upgrade_rust_payload_prefix_guard_skips_prefixes_but_keeps_call_arguments() {
+    use devmap_extract::model::ReferenceKind;
+    use devmap_resolve::model::UnresolvedClass;
+
+    let mut ext = extract_file(
+        "src/runner.rs",
+        "pub fn run() {\n\
+             crate::handlers::alpha::cmd_alpha(crate::other::MISSING_ARG);\n\
+             let _ = crate::handlers::alpha::MISSING_CONST;\n\
+         }\n",
+    );
+    // Simulate a pre-upgrade cached extraction where intermediate Rust module
+    // segments (`handlers`, `alpha`, `other`) were stored as `ReferenceKind::Name`.
+    for reference in &mut ext.references {
+        if reference.kind == ReferenceKind::TypeQualifier
+            && matches!(reference.name.as_str(), "handlers" | "alpha" | "other")
+        {
+            reference.kind = ReferenceKind::Name;
+        }
+    }
+
+    let extractions = vec![
+        extract_file("src/lib.rs", "pub mod handlers;\npub mod runner;\n"),
+        extract_file(
+            "src/handlers.rs",
+            "pub mod alpha { pub fn cmd_alpha(_x: u32) {} }\n",
+        ),
+        ext,
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let result = resolver.resolve_all(&extractions).unwrap();
+
+    let spurious_prefixes: Vec<_> = result
+        .unresolved
+        .iter()
+        .filter(|u| {
+            u.source_file == "src/runner.rs"
+                && matches!(u.callee_name.as_str(), "handlers" | "alpha" | "other")
+        })
+        .collect();
+    assert!(
+        spurious_prefixes.is_empty(),
+        "pre-upgrade prefix guard must suppress intermediate Name prefixes: {spurious_prefixes:?}"
+    );
+
+    // Argument expression `crate::other::MISSING_ARG` inside a call span must
+    // NOT be suppressed by the wider call span.
+    assert!(
+        result.unresolved.iter().any(|u| {
+            u.source_file == "src/runner.rs"
+                && u.callee_name == "MISSING_ARG"
+                && u.class == UnresolvedClass::ModulePath
+        }),
+        "argument expression `crate::other::MISSING_ARG` inside call span must remain in unresolved ledger: {:?}",
+        result.unresolved
+    );
+
+    // Terminal `Name` miss `crate::handlers::alpha::MISSING_CONST` must remain.
+    assert!(
+        result.unresolved.iter().any(|u| {
+            u.source_file == "src/runner.rs"
+                && u.callee_name == "MISSING_CONST"
+                && u.class == UnresolvedClass::ModulePath
+        }),
+        "terminal Name miss `MISSING_CONST` must remain in unresolved ledger: {:?}",
+        result.unresolved
+    );
+}

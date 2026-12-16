@@ -1,0 +1,1075 @@
+#!/usr/bin/env node
+/**
+ * Generate marker-delimited benchmark documentation blocks in DevCouncil from
+ * committed competition run artifacts (summary.json, provenance.json,
+ * comparison.json, semantics-audit.json).
+ *
+ * Modes:
+ *   node scripts/gen-benchmark-docs.mjs          # regenerate all managed blocks
+ *   node scripts/gen-benchmark-docs.mjs --check  # exit 1 with diff if any block drifted
+ *
+ * Zero third-party dependencies (Node.js built-ins only).
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+export const REPO_ROOT = path.resolve(__dirname, "..");
+export const COMPETITION_DIR = path.join(REPO_ROOT, "benchmarks", "results", "competition");
+
+const VALID_UNITS = new Set(["s", "ms", "B_instr"]);
+const VALID_PRIMARY_STATS = new Set(["min", "median"]);
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Validate a canonical v1 benchmark summary manifest.
+ * Throws an Error with a clear message if any required field is missing or invalid.
+ *
+ * @param {unknown} manifest
+ * @param {string} [sourceLabel]
+ */
+export function validateManifest(manifest, sourceLabel = "manifest") {
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    throw new Error(`${sourceLabel}: manifest must be a JSON object`);
+  }
+  const m = /** @type {Record<string, any>} */ (manifest);
+  if (m.schema_version !== 1) {
+    throw new Error(`${sourceLabel}: schema_version must be 1 (got ${JSON.stringify(m.schema_version)})`);
+  }
+  for (const field of ["run_id", "session_id", "title", "report_path"]) {
+    if (typeof m[field] !== "string" || m[field].trim().length === 0) {
+      throw new Error(`${sourceLabel}: missing or empty required string field "${field}"`);
+    }
+  }
+  if (typeof m.run_date !== "string" || !DATE_RE.test(m.run_date)) {
+    throw new Error(`${sourceLabel}: run_date must match YYYY-MM-DD (got ${JSON.stringify(m.run_date)})`);
+  }
+  if (!Array.isArray(m.raw_paths) || m.raw_paths.length === 0) {
+    throw new Error(`${sourceLabel}: raw_paths must be a non-empty array`);
+  }
+  if (!Number.isInteger(m.repeat_count) || m.repeat_count < 1) {
+    throw new Error(`${sourceLabel}: repeat_count must be an integer >= 1`);
+  }
+  if (typeof m.interleaved !== "boolean") {
+    throw new Error(`${sourceLabel}: interleaved must be a boolean`);
+  }
+  if (!VALID_PRIMARY_STATS.has(m.primary_statistic)) {
+    throw new Error(`${sourceLabel}: primary_statistic must be "min" or "median"`);
+  }
+  if (!m.tools || typeof m.tools !== "object" || Array.isArray(m.tools) || Object.keys(m.tools).length === 0) {
+    throw new Error(`${sourceLabel}: tools must be a non-empty object`);
+  }
+  for (const [toolId, info] of Object.entries(m.tools)) {
+    if (!info || typeof info !== "object" || typeof info.label !== "string" || typeof info.version !== "string") {
+      throw new Error(`${sourceLabel}: tools.${toolId} must declare string label and version`);
+    }
+  }
+  if (!Array.isArray(m.corpora) || m.corpora.length === 0) {
+    throw new Error(`${sourceLabel}: corpora must be a non-empty array`);
+  }
+  for (const c of m.corpora) {
+    if (!c || typeof c !== "object" || typeof c.name !== "string" || c.name.trim().length === 0) {
+      throw new Error(`${sourceLabel}: every corpus entry must have a non-empty name`);
+    }
+  }
+  if (!Array.isArray(m.metrics) || m.metrics.length === 0) {
+    throw new Error(`${sourceLabel}: metrics must be a non-empty array`);
+  }
+  for (const [idx, row] of m.metrics.entries()) {
+    if (!row || typeof row !== "object") {
+      throw new Error(`${sourceLabel}: metrics[${idx}] must be an object`);
+    }
+    for (const f of ["corpus", "stage", "tool"]) {
+      if (typeof row[f] !== "string" || row[f].length === 0) {
+        throw new Error(`${sourceLabel}: metrics[${idx}].${f} must be a non-empty string`);
+      }
+    }
+    if (!VALID_UNITS.has(row.unit)) {
+      throw new Error(`${sourceLabel}: metrics[${idx}].unit "${row.unit}" is not supported`);
+    }
+    if (!Number.isInteger(row.n) || row.n < 1) {
+      throw new Error(`${sourceLabel}: metrics[${idx}].n must be an integer >= 1`);
+    }
+    for (const numField of ["min", "median", "max"]) {
+      if (typeof row[numField] !== "number" || !Number.isFinite(row[numField]) || row[numField] < 0) {
+        throw new Error(`${sourceLabel}: metrics[${idx}].${numField} must be a non-negative finite number`);
+      }
+    }
+    if (row.min > row.median + 1e-9 || row.median > row.max + 1e-9) {
+      throw new Error(
+        `${sourceLabel}: metrics[${idx}] violates min <= median <= max (${row.min}, ${row.median}, ${row.max})`
+      );
+    }
+  }
+  return m;
+}
+
+/**
+ * Guard against mixing metrics from separate benchmark sessions or mismatched
+ * corpora into one comparison table.
+ *
+ * @param {Array<{ session_id: string, corpora?: Array<{ name: string }> }>} items
+ */
+export function assertSameSession(items) {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new Error("assertSameSession requires at least one run or metric item");
+  }
+  const sessions = new Set(items.map((item) => item.session_id));
+  if (sessions.size > 1) {
+    throw new Error(
+      `Cannot mix metrics from separate benchmark sessions (${[...sessions].join(", ")}) into a single comparison table`
+    );
+  }
+  const corpusSignatures = new Set(
+    items
+      .filter((item) => Array.isArray(item.corpora))
+      .map((item) =>
+        item.corpora
+          .map((c) => c.name)
+          .slice()
+          .sort()
+          .join(",")
+      )
+  );
+  if (corpusSignatures.size > 1) {
+    throw new Error("Cannot mix metrics from different corpus sets into a single comparison table");
+  }
+}
+
+/**
+ * Format a numeric metric value with fixed precision.
+ * @param {number} value
+ * @param {string} unit
+ * @param {number} [decimals]
+ */
+export function formatValue(value, unit, decimals) {
+  const d = decimals ?? (unit === "ms" ? 1 : 2);
+  if (unit === "B_instr") return `${value.toFixed(d)} B`;
+  return `${value.toFixed(d)} ${unit}`;
+}
+
+/**
+ * Format a metric's spread as `min / med / max <unit>`.
+ * @param {{ min: number, median: number, max: number, unit: string }} metric
+ * @param {number} [decimals]
+ */
+export function formatSpread(metric, decimals) {
+  const d = decimals ?? (metric.unit === "ms" ? 1 : 2);
+  const suffix = metric.unit === "B_instr" ? " B" : ` ${metric.unit}`;
+  return `${metric.min.toFixed(d)} / ${metric.median.toFixed(d)} / ${metric.max.toFixed(d)}${suffix}`;
+}
+
+/**
+ * Format a metric highlighting the primary statistic plus spread in parentheses.
+ * @param {{ min: number, median: number, max: number, unit: string }} metric
+ * @param {number} [decimals]
+ * @param {boolean} [boldPrimary]
+ * @param {"min" | "median"} [primary]
+ */
+export function formatPrimaryWithSpread(metric, decimals, boldPrimary = false, primary = "min") {
+  const d = decimals ?? (metric.unit === "ms" ? 1 : 2);
+  const unitSuffix = metric.unit === "B_instr" ? " B" : ` ${metric.unit}`;
+  const mainVal = `${metric[primary].toFixed(d)}${unitSuffix}`;
+  const lead = boldPrimary ? `**${mainVal}**` : mainVal;
+  const spread =
+    primary === "min"
+      ? `med ${metric.median.toFixed(d)}, max ${metric.max.toFixed(d)}`
+      : `min ${metric.min.toFixed(d)}, max ${metric.max.toFixed(d)}`;
+  return `${lead} (${spread})`;
+}
+
+function readJson(filePath) {
+  return JSON.parse(fs.readFileSync(filePath, "utf8"));
+}
+
+/**
+ * Normalize the legacy 20260914-v0.2.2 summary.json + comparison.json +
+ * semantics-audit.json into the canonical v1 manifest structure.
+ *
+ * @param {string} runDir
+ */
+function loadLegacyV022Run(runDir) {
+  const runId = path.basename(runDir);
+  const summaryRaw = readJson(path.join(runDir, "summary.json"));
+  const compPath = path.join(runDir, "comparison.json");
+  const comp = fs.existsSync(compPath) ? readJson(compPath) : null;
+  const semPath = path.join(runDir, "semantics-audit.json");
+  const sem = fs.existsSync(semPath) ? readJson(semPath) : null;
+
+  const utc = comp?.generated_utc ?? "20260914T000000Z";
+  const runDate = `${utc.slice(0, 4)}-${utc.slice(4, 6)}-${utc.slice(6, 8)}`;
+
+  const corpusOrder = ["DevPrism", "DevCouncil", "GitPulse", "scholarlm"].filter(
+    (name) => summaryRaw.summary && summaryRaw.summary[name]
+  );
+  const corpora = corpusOrder.map((name) => ({
+    name,
+    commit: (summaryRaw.corpus_commits?.[name] ?? "").slice(0, 8),
+    files: comp?.devmap_graph?.[name]?.devmap_files_indexed ?? 0,
+  }));
+
+  const tools = {
+    devmap: {
+      label: "DevMap",
+      version: comp?.devmap_version ?? "0.2.2",
+      sha256: summaryRaw.tool_identities?.devmap?.sha256 ?? "",
+      interface: "CLI",
+    },
+    codegraph: {
+      label: "CodeGraph",
+      version: "1.6.0",
+      sha256: summaryRaw.tool_identities?.codegraph?.sha256 ?? "",
+      interface: "CLI",
+    },
+    cbm: {
+      label: "codebase-memory-mcp",
+      version: "0.10.8",
+      sha256: summaryRaw.tool_identities?.cbm?.sha256 ?? "",
+      interface: "CLI (--persistence false)",
+    },
+    graphify: {
+      label: "Graphify",
+      version: "0.9.59",
+      sha256: summaryRaw.tool_identities?.graphify?.sha256 ?? "",
+      interface: "CLI (AST-only)",
+    },
+    gitnexus: {
+      label: "GitNexus",
+      version: "1.6.9",
+      sha256: summaryRaw.tool_identities?.gitnexus?.sha256 ?? "",
+      interface: "CLI",
+    },
+    gortex: {
+      label: "Gortex",
+      version: "0.64.3",
+      sha256: summaryRaw.tool_identities?.gortex?.sha256 ?? "",
+      interface: "resident daemon (log gate, n=1)",
+    },
+  };
+
+  const stageMap = { cold: "cold", warm: "refresh", touch: "edit" };
+  const toolOrder = ["devmap", "codegraph", "cbm", "graphify", "gitnexus"];
+  const metrics = [];
+
+  for (const corpus of corpusOrder) {
+    const corpusData = summaryRaw.summary[corpus];
+    for (const [rawStage, stage] of Object.entries(stageMap)) {
+      for (const tool of toolOrder) {
+        const cell = corpusData?.[tool]?.[rawStage];
+        if (!cell) continue;
+        const indexBytes = comp?.index_bytes?.[corpus]?.[tool];
+        metrics.push({
+          corpus,
+          stage,
+          tool,
+          unit: "s",
+          n: cell.n,
+          min: cell.min,
+          median: cell.median,
+          max: cell.max,
+          peak_rss_mib:
+            typeof cell.peak_rss_bytes === "number" ? Math.round(cell.peak_rss_bytes / (1024 * 1024)) : null,
+          store_mib: stage === "cold" && typeof indexBytes === "number" ? Math.round(indexBytes / (1024 * 1024)) : null,
+        });
+      }
+    }
+  }
+
+  const manifest = validateManifest(
+    {
+      schema_version: 1,
+      run_id: runId,
+      run_date: runDate,
+      session_id: runId,
+      title: comp?.benchmark ?? "DevMap v0.2.2 vs five code-graph tools, four repositories",
+      report_path: "REPORT.md",
+      raw_paths: ["summary.json", "comparison.json", "measurements.jsonl", "semantics-audit.json"],
+      host: comp?.method?.host ?? "Mac17,8",
+      repeat_count: comp?.method?.repeats ?? 3,
+      interleaved: Boolean(comp?.method?.interleaving),
+      primary_statistic: "min",
+      tools,
+      corpora,
+      metrics,
+      notes: [
+        "Gortex runs a resident daemon measured at its own query-ready log gate (n=1) and is not CLI-comparable on cold/refresh/edit.",
+        "codebase-memory-mcp ran with --persistence false and standalone CLI invocations; persistent MCP latency was not measured.",
+      ],
+    },
+    path.join(runId, "summary.json")
+  );
+
+  return {
+    ...manifest,
+    _extras: {
+      gortex_gates: comp?.gortex_gates ?? [],
+      index_bytes: comp?.index_bytes ?? {},
+      semantics_audit: sem,
+    },
+  };
+}
+
+/**
+ * Load a single competition run directory into a validated canonical v1 manifest.
+ * @param {string} runDir
+ */
+export function loadRunManifest(runDir) {
+  const summaryPath = path.join(runDir, "summary.json");
+  if (!fs.existsSync(summaryPath)) {
+    throw new Error(`Missing summary.json in ${runDir}`);
+  }
+  const raw = readJson(summaryPath);
+  if (raw && raw.schema_version === 1) {
+    return validateManifest(raw, summaryPath);
+  }
+  if (raw && typeof raw.summary === "object") {
+    return loadLegacyV022Run(runDir);
+  }
+  throw new Error(`Unrecognized summary.json format in ${summaryPath}`);
+}
+
+/**
+ * Discover all structured competition runs under competitionDir that carry
+ * either a canonical v1 summary.json manifest (`schema_version === 1`) or the
+ * legacy multi-repo summary.json + comparison.json format (e.g. 20260914-v0.2.2),
+ * sorted newest-first by run_date then run_id.
+ * @param {string} [competitionDir]
+ */
+export function discoverRuns(competitionDir = COMPETITION_DIR) {
+  if (!fs.existsSync(competitionDir)) return [];
+  const entries = fs.readdirSync(competitionDir, { withFileTypes: true });
+  const runs = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(competitionDir, entry.name);
+    const summaryPath = path.join(dir, "summary.json");
+    if (!fs.existsSync(summaryPath)) continue;
+    const raw = readJson(summaryPath);
+    const isV1 = raw && raw.schema_version === 1;
+    const isLegacyMultiRepo =
+      raw && typeof raw.summary === "object" && fs.existsSync(path.join(dir, "comparison.json"));
+    if (!isV1 && !isLegacyMultiRepo) continue;
+    runs.push(loadRunManifest(dir));
+  }
+  runs.sort((a, b) => {
+    if (a.run_date !== b.run_date) return b.run_date.localeCompare(a.run_date);
+    return b.run_id.localeCompare(a.run_id);
+  });
+  return runs;
+}
+
+function getMetric(run, corpus, stage, tool) {
+  const found = run.metrics.find((m) => m.corpus === corpus && m.stage === stage && m.tool === tool);
+  if (!found) {
+    throw new Error(`Missing metric (${corpus}, ${stage}, ${tool}) in run ${run.run_id}`);
+  }
+  return found;
+}
+
+function ratioLabel(a, b) {
+  if (a <= 0 || b <= 0) return "—";
+  const r = a >= b ? a / b : b / a;
+  return `${r.toFixed(r >= 10 ? 0 : 1)}×`;
+}
+
+function formatRatio(numerator, denominator) {
+  if (denominator <= 0) return "—";
+  const r = numerator / denominator;
+  return r >= 10 ? `${r.toFixed(1)}×` : `${r.toFixed(2)}×`;
+}
+
+function joinLink(base, runId, relFile) {
+  if (base === ".") return `${runId}/${relFile}`;
+  return `${base}/${runId}/${relFile}`;
+}
+
+function rawLinksMarkdown(base, run) {
+  const report = `[REPORT.md](${joinLink(base, run.run_id, run.report_path)})`;
+  const summary = `[summary.json](${joinLink(base, run.run_id, "summary.json")})`;
+  const provFile = run.raw_paths.includes("provenance.json")
+    ? `[provenance.json](${joinLink(base, run.run_id, "provenance.json")})`
+    : `[comparison.json](${joinLink(base, run.run_id, "comparison.json")})`;
+  return `${report} · ${summary} · ${provFile}`;
+}
+
+function countWins(run, stage, toolA, toolB) {
+  assertSameSession([run]);
+  let aWins = 0;
+  let bWins = 0;
+  const factorsA = [];
+  const factorsB = [];
+  for (const corpus of run.corpora) {
+    const mA = getMetric(run, corpus.name, stage, toolA);
+    const mB = getMetric(run, corpus.name, stage, toolB);
+    if (mA.min < mB.min) {
+      aWins += 1;
+      factorsA.push(mB.min / mA.min);
+    } else if (mB.min < mA.min) {
+      bWins += 1;
+      factorsB.push(mA.min / mB.min);
+    }
+  }
+  return {
+    total: run.corpora.length,
+    aWins,
+    bWins,
+    aFactorRange: factorsA.length ? [Math.min(...factorsA), Math.max(...factorsA)] : null,
+    bFactorRange: factorsB.length ? [Math.min(...factorsB), Math.max(...factorsB)] : null,
+  };
+}
+
+function summarizeOrbitQueries(orbitRun) {
+  assertSameSession([orbitRun]);
+  const symbols = [...new Set((orbitRun.queries ?? []).map((q) => q.symbol))];
+  let devmapWins = 0;
+  let orbitWins = 0;
+  for (const sym of symbols) {
+    const dm = orbitRun.queries.find((q) => q.symbol === sym && q.tool === "devmap");
+    const ob = orbitRun.queries.find((q) => q.symbol === sym && q.tool === "orbit");
+    if (!dm || !ob) continue;
+    if (dm.median < ob.median) devmapWins += 1;
+    else if (ob.median < dm.median) orbitWins += 1;
+  }
+  return { total: symbols.length, devmapWins, orbitWins };
+}
+
+function summarizeOrbitFootprint(orbitRun) {
+  assertSameSession([orbitRun]);
+  const storeFactors = [];
+  let orbitSmallerStore = 0;
+  let orbitLowerRss = 0;
+  for (const c of orbitRun.corpora) {
+    const dm = getMetric(orbitRun, c.name, "cold", "devmap");
+    const ob = getMetric(orbitRun, c.name, "cold", "orbit");
+    if (dm.store_mib && ob.store_mib) {
+      storeFactors.push(dm.store_mib / ob.store_mib);
+      if (ob.store_mib < dm.store_mib) orbitSmallerStore += 1;
+    }
+    if (dm.peak_rss_mib && ob.peak_rss_mib && ob.peak_rss_mib < dm.peak_rss_mib) {
+      orbitLowerRss += 1;
+    }
+  }
+  return {
+    total: orbitRun.corpora.length,
+    orbitSmallerStore,
+    storeFactorMin: Math.min(...storeFactors),
+    storeFactorMax: Math.max(...storeFactors),
+    orbitLowerRss,
+  };
+}
+
+function summarize1119InstructionRatios(run1119) {
+  assertSameSession([run1119]);
+  const ratios = [];
+  for (const c of run1119.corpora) {
+    const mainM = getMetric(run1119, c.name, "edit_instructions", "main");
+    const orbitM = getMetric(run1119, c.name, "edit_instructions", "orbit");
+    ratios.push(mainM.min / orbitM.min);
+  }
+  return {
+    minRatio: Math.min(...ratios),
+    maxRatio: Math.max(...ratios),
+    corpusCount: run1119.corpora.length,
+  };
+}
+
+/**
+ * Render the concise README.md benchmark summary block.
+ */
+export function renderReadmeSummaryBlock(runs, relCompBase = "benchmarks/results/competition") {
+  const orbit1105 = runs.find((r) => r.run_id === "20261105-orbit");
+  const orbit1119 = runs.find((r) => r.run_id === "20261119-orbit");
+  const v022 = runs.find((r) => r.run_id === "20260914-v0.2.2");
+  if (!orbit1105 || !v022) {
+    throw new Error("Required runs 20261105-orbit and 20260914-v0.2.2 must be present");
+  }
+
+  const coldW = countWins(orbit1105, "cold", "devmap", "orbit");
+  const refW = countWins(orbit1105, "refresh", "devmap", "orbit");
+  const editW = countWins(orbit1105, "edit", "devmap", "orbit");
+  const qSum = summarizeOrbitQueries(orbit1105);
+  const fpSum = summarizeOrbitFootprint(orbit1105);
+  const instr1119 = orbit1119 ? summarize1119InstructionRatios(orbit1119) : null;
+
+  const schColdDm = getMetric(orbit1105, "scholarlm", "cold", "devmap");
+  const schColdOrb = getMetric(orbit1105, "scholarlm", "cold", "orbit");
+  const schRefDm = getMetric(orbit1105, "scholarlm", "refresh", "devmap");
+  const schRefOrb = getMetric(orbit1105, "scholarlm", "refresh", "orbit");
+  const schEditDm = getMetric(orbit1105, "scholarlm", "edit", "devmap");
+  const schEditOrb = getMetric(orbit1105, "scholarlm", "edit", "orbit");
+
+  const dmColdMin = Math.min(...v022.corpora.map((c) => getMetric(v022, c.name, "cold", "devmap").min));
+  const dmColdMax = Math.max(...v022.corpora.map((c) => getMetric(v022, c.name, "cold", "devmap").min));
+  const dmRefMin = Math.min(...v022.corpora.map((c) => getMetric(v022, c.name, "refresh", "devmap").min));
+  const dmRefMax = Math.max(...v022.corpora.map((c) => getMetric(v022, c.name, "refresh", "devmap").min));
+  const dmEditMin = Math.min(...v022.corpora.map((c) => getMetric(v022, c.name, "edit", "devmap").min));
+  const dmEditMax = Math.max(...v022.corpora.map((c) => getMetric(v022, c.name, "edit", "devmap").min));
+
+  const lines = [
+    "- **Measured performance (including losses).** Benchmarks live in separate dated sessions and are never mixed across corpora or builds:",
+    `  - **${orbit1105.run_date} — DevMap 0.2.5 (schema 29) vs Orbit (\`${orbit1105.tools.orbit.version}\`), ${orbit1105.corpora.length} repositories, min of ${orbit1105.repeat_count} interleaved reps:** Orbit beat DevMap on **${coldW.bWins}/${coldW.total} cold indexes** (${coldW.bFactorRange[0].toFixed(1)}×–${coldW.bFactorRange[1].toFixed(1)}× faster), **${editW.bWins}/${editW.total} one-file edits** (${editW.bFactorRange[0].toFixed(1)}×–${editW.bFactorRange[1].toFixed(1)}× faster), **${qSum.orbitWins}/${qSum.total} symbol queries** (median of 5), **${fpSum.orbitSmallerStore}/${fpSum.total} store sizes** (${fpSum.storeFactorMin.toFixed(1)}×–${fpSum.storeFactorMax.toFixed(1)}× smaller), and **${fpSum.orbitLowerRss}/${fpSum.total} cold peak RSS** cells. DevMap led **${refW.aWins}/${refW.total} unchanged refreshes** (Orbit led \`scholarlm\` at ${schRefOrb.min.toFixed(2)} s vs ${schRefDm.min.toFixed(2)} s) and \`scholarlm\` cold index (${schColdDm.min.toFixed(2)} s vs ${schColdOrb.min.toFixed(2)} s) and one-file edit (${schEditDm.min.toFixed(2)} s vs ${schEditOrb.min.toFixed(2)} s).${
+      instr1119
+        ? ` In the ${orbit1119.run_date} follow-up on ${instr1119.corpusCount} repos, DevMap \`main\` retired **${instr1119.minRatio.toFixed(1)}×–${instr1119.maxRatio.toFixed(1)}×** Orbit's instructions on one-file edits.`
+        : ""
+    } Raw data: ${rawLinksMarkdown(relCompBase, orbit1105)}.`,
+    `  - **${v022.run_date} — DevMap 0.2.2 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, ${v022.corpora.length} repositories (595–4,335 files), min of ${v022.repeat_count} interleaved reps:** Among the five standalone CLIs (Gortex is a resident daemon), DevMap 0.2.2 led cold indexing (${dmColdMin.toFixed(2)}–${dmColdMax.toFixed(2)} s) and unchanged refresh (${dmRefMin.toFixed(2)}–${dmRefMax.toFixed(2)} s) on all four corpora and had the lowest query medians; **CodeGraph beat DevMap on one-file edits on all four corpora** (DevMap ${dmEditMin.toFixed(2)}–${dmEditMax.toFixed(2)} s), and Graphify/CodeGraph kept smaller stores. Raw data: ${rawLinksMarkdown(relCompBase, v022)}.`,
+    "  - Full per-tool tables, min/median/max spreads, and methodology: [DevMap benchmark comparison](docs/devmap/comparison.md) · [Competition run index](benchmarks/results/competition/README.md).",
+  ];
+  return lines.join("\n");
+}
+
+/**
+ * Render the Short Answer block for docs/devmap/comparison.md.
+ */
+export function renderComparisonSummaryBlock(runs, relCompBase = "../../benchmarks/results/competition") {
+  const orbit1105 = runs.find((r) => r.run_id === "20261105-orbit");
+  const orbit1119 = runs.find((r) => r.run_id === "20261119-orbit");
+  const v022 = runs.find((r) => r.run_id === "20260914-v0.2.2");
+  const coldW = countWins(orbit1105, "cold", "devmap", "orbit");
+  const refW = countWins(orbit1105, "refresh", "devmap", "orbit");
+  const editW = countWins(orbit1105, "edit", "devmap", "orbit");
+  const qSum = summarizeOrbitQueries(orbit1105);
+  const fpSum = summarizeOrbitFootprint(orbit1105);
+  const instr1119 = orbit1119 ? summarize1119InstructionRatios(orbit1119) : null;
+
+  return [
+    `**Short answer (two separate sessions — do not mix numbers across sessions or corpora):**`,
+    "",
+    `- **Latest Orbit session (${orbit1105.run_date}, DevMap 0.2.5 schema 29 vs \`${orbit1105.tools.orbit.version}\`, ${orbit1105.corpora.length} repositories, min of ${orbit1105.repeat_count} interleaved reps):** Orbit beat DevMap 0.2.5 on **${coldW.bWins}/${coldW.total} cold indexes** (${coldW.bFactorRange[0].toFixed(1)}×–${coldW.bFactorRange[1].toFixed(1)}× faster), **${editW.bWins}/${editW.total} one-file edits** (${editW.bFactorRange[0].toFixed(1)}×–${editW.bFactorRange[1].toFixed(1)}× faster), **${qSum.orbitWins}/${qSum.total} symbol queries** (median of 5), **${fpSum.orbitSmallerStore}/${fpSum.total} store sizes** (${fpSum.storeFactorMin.toFixed(1)}×–${fpSum.storeFactorMax.toFixed(1)}× smaller), and **${fpSum.orbitLowerRss}/${fpSum.total} cold peak RSS** cells. DevMap 0.2.5 led **${refW.aWins}/${refW.total} unchanged refreshes** (Orbit led \`scholarlm\` 0.17 s vs 0.34 s) and \`scholarlm\` cold index (7.39 s vs 10.70 s) and one-file edit (3.20 s vs 18.08 s).${
+      instr1119
+        ? ` In the ${orbit1119.run_date} follow-up (${instr1119.corpusCount} repos), DevMap \`main\` retired **${instr1119.minRatio.toFixed(1)}×–${instr1119.maxRatio.toFixed(1)}×** Orbit's instructions on one-file edits.`
+        : ""
+    } Sources: ${rawLinksMarkdown(relCompBase, orbit1105)}.`,
+    `- **Six-tool session (${v022.run_date}, DevMap 0.2.2 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, ${v022.corpora.length} repositories, min of ${v022.repeat_count} interleaved reps):** Among the five standalone CLIs (Gortex is a resident daemon measured at its own log gates), DevMap 0.2.2 led cold indexing and unchanged refresh on all four repositories, had the lowest median in all six symbol-query cells, and found 5/5 inspected caller pairs (matched by codebase-memory-mcp). **CodeGraph beat DevMap on one-file edits on every corpus**, Graphify and CodeGraph shipped smaller stores, and Graphify used less cold peak RSS on the largest repository. Sources: ${rawLinksMarkdown(relCompBase, v022)}.`,
+  ].join("\n");
+}
+
+/**
+ * Render the 2026-09-14 v0.2.2 4-repository indexing summary table.
+ */
+export function renderV022IndexingBlock(v022Run, relCompBase = "../../benchmarks/results/competition") {
+  assertSameSession([v022Run]);
+  const stages = [
+    { key: "cold", label: "Cold index" },
+    { key: "refresh", label: "Unchanged refresh" },
+    { key: "edit", label: "One file changed" },
+  ];
+  const competitors = ["codegraph", "cbm", "gitnexus", "graphify"];
+
+  const rows = [];
+  for (const st of stages) {
+    const dmMetrics = v022Run.corpora.map((c) => getMetric(v022Run, c.name, st.key, "devmap"));
+    const minLow = Math.min(...dmMetrics.map((m) => m.min));
+    const minHigh = Math.max(...dmMetrics.map((m) => m.min));
+    const maxHigh = Math.max(...dmMetrics.map((m) => m.max));
+
+    const ratios = [];
+    let devmapWinsAll = true;
+    let codegraphWinsAll = true;
+    for (const c of v022Run.corpora) {
+      const dm = getMetric(v022Run, c.name, st.key, "devmap");
+      const cg = getMetric(v022Run, c.name, st.key, "codegraph");
+      if (cg.min >= dm.min) codegraphWinsAll = false;
+      for (const comp of competitors) {
+        const cm = getMetric(v022Run, c.name, st.key, comp);
+        if (cm.min < dm.min) devmapWinsAll = false;
+        ratios.push(cm.min / dm.min);
+      }
+    }
+    const minRatio = Math.min(...ratios);
+    const maxRatio = Math.max(...ratios);
+
+    const outcome = devmapWinsAll
+      ? `**Fastest on all ${v022Run.corpora.length}**, by ${minRatio.toFixed(1)}× to ${Math.round(maxRatio)}×`
+      : codegraphWinsAll
+        ? `**Not fastest** — CodeGraph wins all ${v022Run.corpora.length}`
+        : "Mixed across corpora";
+
+    rows.push(
+      `| ${st.label} | ${minLow.toFixed(3)} s – ${minHigh.toFixed(3)} s | up to ${maxHigh.toFixed(3)} s | ${outcome} |`
+    );
+  }
+
+  return [
+    `Session: \`${v022Run.session_id}\` (${v022Run.run_date}, \`${v022Run.tools.devmap.version}\`, min of ${v022Run.repeat_count} interleaved repeats across ${v022Run.corpora.map((c) => `${c.name} (${c.files.toLocaleString("en-US")} files)`).join(", ")}). Raw data: ${rawLinksMarkdown(relCompBase, v022Run)}.`,
+    "",
+    "| Stage | DevMap 0.2.2 min across corpora | Max rep observed | Standalone-CLI result |",
+    "|---|---:|---:|---|",
+    ...rows,
+  ].join("\n");
+}
+
+/**
+ * Render the 2026-09-14 v0.2.2 head-to-head table on DevCouncil with min/med/max spread.
+ */
+export function renderV022DevCouncilMatrixBlock(v022Run, relCompBase = "../../benchmarks/results/competition") {
+  assertSameSession([v022Run]);
+  const corpus = "DevCouncil";
+  const toolOrder = ["devmap", "codegraph", "cbm", "graphify", "gitnexus"];
+
+  const callerPairs = {
+    devmap: "**5/5**",
+    codegraph: "3/5",
+    cbm: "**5/5**",
+    graphify: "3/5",
+    gitnexus: "3/5",
+    gortex: "4/5",
+  };
+
+  // Determine per-stage winner among standalone CLIs
+  const bestMin = {};
+  for (const stage of ["cold", "refresh", "edit"]) {
+    bestMin[stage] = Math.min(...toolOrder.map((t) => getMetric(v022Run, corpus, stage, t).min));
+  }
+  const bestStore = Math.min(
+    ...toolOrder
+      .map((t) => getMetric(v022Run, corpus, "cold", t).store_mib)
+      .filter((v) => typeof v === "number")
+  );
+  const bestRss = Math.min(
+    ...["devmap", "codegraph", "graphify", "gitnexus"]
+      .map((t) => getMetric(v022Run, corpus, "cold", t).peak_rss_mib)
+      .filter((v) => typeof v === "number")
+  );
+
+  const rows = [];
+  for (const toolId of toolOrder) {
+    const info = v022Run.tools[toolId];
+    const cold = getMetric(v022Run, corpus, "cold", toolId);
+    const ref = getMetric(v022Run, corpus, "refresh", toolId);
+    const edit = getMetric(v022Run, corpus, "edit", toolId);
+    const label = toolId === "devmap" ? `**${info.label}**` : info.label;
+    const version = toolId === "devmap" ? "0.2.2" : info.version;
+    const rssCell =
+      toolId === "cbm"
+        ? "—"
+        : cold.peak_rss_mib === bestRss
+          ? `**${cold.peak_rss_mib} MiB**`
+          : `${cold.peak_rss_mib} MiB`;
+    const storeCell =
+      typeof cold.store_mib !== "number"
+        ? "—"
+        : cold.store_mib === bestStore
+          ? `**${cold.store_mib} MiB**`
+          : `${cold.store_mib} MiB`;
+
+    rows.push(
+      `| ${label} | ${version} | ${formatPrimaryWithSpread(cold, 3, cold.min === bestMin.cold)} | ${formatPrimaryWithSpread(ref, 3, ref.min === bestMin.refresh)} | ${formatPrimaryWithSpread(edit, 3, edit.min === bestMin.edit)} | ${rssCell} | ${storeCell} | ${callerPairs[toolId]} |`
+    );
+  }
+
+  const gortexGate = (v022Run._extras?.gortex_gates ?? []).find((g) => g.repo === corpus);
+  const gortexStoreMib = gortexGate ? Math.round(gortexGate.database_bytes / (1024 * 1024)) : null;
+  if (gortexGate) {
+    rows.push(
+      `| Gortex | ${v022Run.tools.gortex.version} | ${gortexGate.query_ready_seconds.toFixed(1)} s to query-ready (daemon, n=1) | — | — | — | ${gortexStoreMib} MiB | ${callerPairs.gortex} |`
+    );
+  }
+
+  return [
+    `Session: \`${v022Run.session_id}\` (${v022Run.run_date}, ${corpus} corpus, min of ${v022Run.repeat_count} interleaved repeats; spread shows median and max). Raw data: ${rawLinksMarkdown(relCompBase, v022Run)}.`,
+    "",
+    "| Tool | Version | Cold index (min; spread) | Unchanged refresh (min; spread) | Single-file edit (min; spread) | Peak RSS | Index size | Caller pairs |",
+    "|---|---|---:|---:|---:|---:|---:|---:|",
+    ...rows,
+  ].join("\n");
+}
+
+/**
+ * Render the 2026-11-05 Orbit session tables (indexing, footprint, and queries).
+ */
+export function renderOrbit20261105Block(orbitRun, relCompBase = "../../benchmarks/results/competition") {
+  assertSameSession([orbitRun]);
+  const coldW = countWins(orbitRun, "cold", "devmap", "orbit");
+  const refW = countWins(orbitRun, "refresh", "devmap", "orbit");
+  const editW = countWins(orbitRun, "edit", "devmap", "orbit");
+  const qSum = summarizeOrbitQueries(orbitRun);
+  const fpSum = summarizeOrbitFootprint(orbitRun);
+
+  const indexRows = [];
+  for (const c of orbitRun.corpora) {
+    for (const stage of ["cold", "refresh", "edit"]) {
+      const s29 = getMetric(orbitRun, c.name, stage, "devmap");
+      const s27 = getMetric(orbitRun, c.name, stage, "devmap_old");
+      const orb = getMetric(orbitRun, c.name, stage, "orbit");
+      const s29Wins = s29.min < orb.min;
+      const orbWins = orb.min < s29.min;
+      const winner = orbWins
+        ? `Orbit (${ratioLabel(s29.min, orb.min)})`
+        : s29Wins
+          ? `DevMap s29 (${ratioLabel(orb.min, s29.min)})`
+          : "Tie";
+      indexRows.push(
+        `| ${c.name} | ${stage} | ${formatPrimaryWithSpread(s29, 2, s29Wins)} | ${formatPrimaryWithSpread(s27, 2, false)} | ${formatPrimaryWithSpread(orb, 2, orbWins)} | ${winner} |`
+      );
+    }
+  }
+
+  const footprintRows = [];
+  for (const c of orbitRun.corpora) {
+    const s29 = getMetric(orbitRun, c.name, "cold", "devmap");
+    const s27 = getMetric(orbitRun, c.name, "cold", "devmap_old");
+    const orb = getMetric(orbitRun, c.name, "cold", "orbit");
+    const s29Rss = s29.peak_rss_mib;
+    const orbRss = orb.peak_rss_mib;
+    footprintRows.push(
+      `| ${c.name} | ${s29.store_mib} MiB | ${s27.store_mib} MiB | **${orb.store_mib} MiB** (${formatRatio(s29.store_mib, orb.store_mib)} smaller) | ${s29Rss < orbRss ? `**${s29Rss} MiB**` : `${s29Rss} MiB`} | ${orbRss < s29Rss ? `**${orbRss} MiB**` : `${orbRss} MiB`} |`
+    );
+  }
+
+  const symbols = [...new Set((orbitRun.queries ?? []).map((q) => q.symbol))];
+  const queryRows = [];
+  for (const sym of symbols) {
+    const s29 = orbitRun.queries.find((q) => q.symbol === sym && q.tool === "devmap");
+    const s27 = orbitRun.queries.find((q) => q.symbol === sym && q.tool === "devmap_old");
+    const orb = orbitRun.queries.find((q) => q.symbol === sym && q.tool === "orbit");
+    if (!s29 || !s27 || !orb) continue;
+    const s29Wins = s29.median < orb.median;
+    const orbWins = orb.median < s29.median;
+    const winner = orbWins ? "Orbit" : s29Wins ? "DevMap s29" : "Tie";
+    queryRows.push(
+      `| \`${sym}\` (${s29.corpus}) | ${formatPrimaryWithSpread(s29, 1, s29Wins, "median")} | ${formatPrimaryWithSpread(s27, 1, false, "median")} | ${formatPrimaryWithSpread(orb, 1, orbWins, "median")} | ${winner} |`
+    );
+  }
+
+  return [
+    `Session: \`${orbitRun.session_id}\` (${orbitRun.run_date}, ${orbitRun.host}). **Separate session and corpora from \`20260914-v0.2.2\` — do not compare cells across sessions.**`,
+    "",
+    `- **Arms:** DevMap schema 29 (\`${orbitRun.tools.devmap.version}\`), DevMap schema 27 (\`${orbitRun.tools.devmap_old.version}\`), Orbit (\`${orbitRun.tools.orbit.version}\`).`,
+    `- **Statistic:** minimum of ${orbitRun.repeat_count} interleaved repeats for indexing (median and max shown in spread); median of 5 cold CLI invocations for queries.`,
+    `- **Outcome summary:** Orbit beat DevMap schema 29 on **${coldW.bWins}/${coldW.total} cold indexes** (${coldW.bFactorRange[0].toFixed(1)}×–${coldW.bFactorRange[1].toFixed(1)}× faster), **${editW.bWins}/${editW.total} one-file edits** (${editW.bFactorRange[0].toFixed(1)}×–${editW.bFactorRange[1].toFixed(1)}× faster), **${qSum.orbitWins}/${qSum.total} symbol queries**, **${fpSum.orbitSmallerStore}/${fpSum.total} store sizes** (${fpSum.storeFactorMin.toFixed(1)}×–${fpSum.storeFactorMax.toFixed(1)}× smaller), and **${fpSum.orbitLowerRss}/${fpSum.total} cold peak RSS** cells. DevMap schema 29 led **${refW.aWins}/${refW.total} unchanged refreshes** and \`scholarlm\` cold index and one-file edit.`,
+    `- **Raw data:** ${rawLinksMarkdown(relCompBase, orbitRun)}.`,
+    "",
+    "### Indexing: DevMap 0.2.5 vs Orbit (min of 5 interleaved reps; med, max spread)",
+    "",
+    "| Repo | Stage | DevMap schema 29 | DevMap schema 27 | Orbit | Winner (s29 vs Orbit) |",
+    "|---|---|---:|---:|---:|---|",
+    ...indexRows,
+    "",
+    "### Store size and cold peak RSS",
+    "",
+    "| Repo | Schema 29 store | Schema 27 store | Orbit store | Cold RSS (s29) | Cold RSS (Orbit) |",
+    "|---|---:|---:|---:|---:|---:|",
+    ...footprintRows,
+    "",
+    "### Cold CLI symbol queries (median of 5; min, max spread)",
+    "",
+    "| Symbol (Repo) | DevMap schema 29 | DevMap schema 27 | Orbit | Winner (s29 vs Orbit) |",
+    "|---|---:|---:|---:|---|",
+    ...queryRows,
+  ].join("\n");
+}
+
+/**
+ * Render the 2026-11-19 Orbit one-file edit instruction-retirement block.
+ */
+export function renderOrbit20261119Block(run1119, relCompBase = "../../benchmarks/results/competition") {
+  assertSameSession([run1119]);
+  const rows = [];
+  for (const c of run1119.corpora) {
+    const mainM = getMetric(run1119, c.name, "edit_instructions", "main");
+    const s29M = getMetric(run1119, c.name, "edit_instructions", "s29");
+    const orbM = getMetric(run1119, c.name, "edit_instructions", "orbit");
+    const mainOverOrbit = (mainM.min / orbM.min).toFixed(1);
+    const s29OverOrbit = (s29M.min / orbM.min).toFixed(1);
+    rows.push(
+      `| ${c.name} | ${formatSpread(mainM, 2)} | ${formatSpread(s29M, 2)} | ${formatSpread(orbM, 2)} | **${mainOverOrbit}×** | ${s29OverOrbit}× |`
+    );
+  }
+
+  const ratioSummary = summarize1119InstructionRatios(run1119);
+  return [
+    `Session: \`${run1119.session_id}\` (${run1119.run_date}, ${run1119.host}). Wall times in this session were load-skewed (load1 20–81) and are not comparable to \`20261105-orbit\`; retired instruction counts are load-independent. DevMap \`main\` retired **${ratioSummary.minRatio.toFixed(1)}×–${ratioSummary.maxRatio.toFixed(1)}×** Orbit's instructions on one-file edits across the ${ratioSummary.corpusCount} tested repos. Raw data: ${rawLinksMarkdown(relCompBase, run1119)}.`,
+    "",
+    "| Repo | DevMap `main` (min / med / max) | DevMap schema 29 (min / med / max) | Orbit (min / med / max) | `main` / Orbit | s29 / Orbit |",
+    "|---|---:|---:|---:|---:|---:|",
+    ...rows,
+  ].join("\n");
+}
+
+/**
+ * Render the docs/devmap/README.md benchmark comparison block.
+ */
+export function renderDevmapReadmeBlock(runs, relCompBase = "../../benchmarks/results/competition") {
+  const orbit1105 = runs.find((r) => r.run_id === "20261105-orbit");
+  const orbit1119 = runs.find((r) => r.run_id === "20261119-orbit");
+  const v022 = runs.find((r) => r.run_id === "20260914-v0.2.2");
+
+  const parts = [
+    renderComparisonSummaryBlock(runs, relCompBase),
+    "",
+    "### Latest session: DevMap 0.2.5 vs Orbit (2026-11-05)",
+    "",
+    renderOrbit20261105Block(orbit1105, relCompBase),
+  ];
+  if (orbit1119) {
+    parts.push(
+      "",
+      "### One-file edit instruction retirement (2026-11-19)",
+      "",
+      renderOrbit20261119Block(orbit1119, relCompBase)
+    );
+  }
+  parts.push(
+    "",
+    "### Six-tool session: DevMap 0.2.2 on DevCouncil corpus (2026-09-14)",
+    "",
+    renderV022DevCouncilMatrixBlock(v022, relCompBase)
+  );
+  return parts.join("\n");
+}
+
+/**
+ * Render the benchmarks/results/competition/README.md index block.
+ */
+export function renderCompetitionIndexBlock(runs, relCompBase = ".") {
+  const orbit1105 = runs.find((r) => r.run_id === "20261105-orbit");
+  const orbit1119 = runs.find((r) => r.run_id === "20261119-orbit");
+  const v022 = runs.find((r) => r.run_id === "20260914-v0.2.2");
+
+  const tableRows = runs.map((run) => {
+    const toolNames = Object.values(run.tools)
+      .map((t) => t.label)
+      .join(", ");
+    const statDesc = `${run.primary_statistic}-of-${run.repeat_count}${run.interleaved ? " interleaved" : ""}`;
+    return `| \`${run.run_id}\` | ${run.run_date} | ${run.corpora.length} | ${statDesc} | ${toolNames} | ${rawLinksMarkdown(relCompBase, run)} |`;
+  });
+
+  const coldW = orbit1105 ? countWins(orbit1105, "cold", "devmap", "orbit") : null;
+  const editW = orbit1105 ? countWins(orbit1105, "edit", "devmap", "orbit") : null;
+  const refW = orbit1105 ? countWins(orbit1105, "refresh", "devmap", "orbit") : null;
+  const instr = orbit1119 ? summarize1119InstructionRatios(orbit1119) : null;
+
+  return [
+    "### Structured competition runs (auto-indexed from `summary.json`)",
+    "",
+    "Each row is a separate benchmark session. **Do not compare cells across sessions or across different corpus sets.**",
+    "",
+    "| Run | Date | Corpora | Statistic | Tools | Artifacts |",
+    "|---|---|---:|---|---|---|",
+    ...tableRows,
+    "",
+    "### Latest session headlines",
+    "",
+    orbit1105
+      ? `- **${orbit1105.run_date} (\`20261105-orbit\`, DevMap 0.2.5 vs Orbit):** Orbit beat DevMap schema 29 on **${coldW.bWins}/${coldW.total} cold indexes** (${coldW.bFactorRange[0].toFixed(1)}×–${coldW.bFactorRange[1].toFixed(1)}× faster) and **${editW.bWins}/${editW.total} one-file edits** (${editW.bFactorRange[0].toFixed(1)}×–${editW.bFactorRange[1].toFixed(1)}× faster); DevMap led **${refW.aWins}/${refW.total} unchanged refreshes** and \`scholarlm\` cold/edit.`
+      : null,
+    orbit1119
+      ? `- **${orbit1119.run_date} (\`20261119-orbit\`, edit instruction follow-up):** DevMap \`main\` retired **${instr.minRatio.toFixed(1)}×–${instr.maxRatio.toFixed(1)}×** Orbit's instructions on one-file edits across ${instr.corpusCount} repos (load-independent metric).`
+      : null,
+    v022
+      ? `- **${v022.run_date} (\`20260914-v0.2.2\`, six-tool matrix):** DevMap 0.2.2 led cold index and unchanged refresh across 4 corpora against the 4 other standalone CLIs, and lost one-file edit to CodeGraph on all 4 corpora.`
+      : null,
+  ]
+    .filter((line) => line !== null)
+    .join("\n");
+}
+
+/**
+ * Replace the contents inside `<!-- BEGIN GENERATED: <blockId> -->` and
+ * `<!-- END GENERATED: <blockId> -->` while preserving leading indentation.
+ *
+ * @param {string} content
+ * @param {string} blockId
+ * @param {string} renderedBody
+ */
+export function replaceGeneratedBlock(content, blockId, renderedBody) {
+  const beginMarker = `<!-- BEGIN GENERATED: ${blockId} -->`;
+  const endMarker = `<!-- END GENERATED: ${blockId} -->`;
+
+  const beginIdx = content.indexOf(beginMarker);
+  if (beginIdx === -1) {
+    throw new Error(`Missing start marker "${beginMarker}"`);
+  }
+  if (content.indexOf(beginMarker, beginIdx + beginMarker.length) !== -1) {
+    throw new Error(`Duplicate start marker "${beginMarker}"`);
+  }
+  const endIdx = content.indexOf(endMarker);
+  if (endIdx === -1) {
+    throw new Error(`Missing end marker "${endMarker}"`);
+  }
+  if (content.indexOf(endMarker, endIdx + endMarker.length) !== -1) {
+    throw new Error(`Duplicate end marker "${endMarker}"`);
+  }
+  if (endIdx < beginIdx) {
+    throw new Error(`End marker appears before start marker for "${blockId}"`);
+  }
+
+  const lineStart = content.lastIndexOf("\n", beginIdx) + 1;
+  const indent = content.slice(lineStart, beginIdx);
+  const endLineStart = content.lastIndexOf("\n", endIdx) + 1;
+  const endIndent = content.slice(endLineStart, endIdx);
+
+  const indentedBody = renderedBody
+    .split("\n")
+    .map((line) => (line.length > 0 ? `${indent}${line}` : ""))
+    .join("\n");
+
+  const before = content.slice(0, beginIdx + beginMarker.length);
+  const after = content.slice(endLineStart);
+  return `${before}\n${indentedBody}\n${endIndent}${after.slice(endIndent.length)}`;
+}
+
+/**
+ * Compute all target files and their expected contents for a given repo root.
+ * @param {string} [repoRoot]
+ */
+export function renderAllTargets(repoRoot = REPO_ROOT) {
+  const compDir = path.join(repoRoot, "benchmarks", "results", "competition");
+  const runs = discoverRuns(compDir);
+  const orbit1105 = runs.find((r) => r.run_id === "20261105-orbit");
+  const orbit1119 = runs.find((r) => r.run_id === "20261119-orbit");
+  const v022 = runs.find((r) => r.run_id === "20260914-v0.2.2");
+
+  const targets = [
+    {
+      relPath: "README.md",
+      blocks: [
+        {
+          id: "benchmark-summary",
+          body: renderReadmeSummaryBlock(runs, "benchmarks/results/competition"),
+        },
+      ],
+    },
+    {
+      relPath: "docs/devmap/comparison.md",
+      blocks: [
+        {
+          id: "devmap-comparison-summary",
+          body: renderComparisonSummaryBlock(runs, "../../benchmarks/results/competition"),
+        },
+        {
+          id: "devmap-v022-indexing",
+          body: renderV022IndexingBlock(v022, "../../benchmarks/results/competition"),
+        },
+        {
+          id: "devmap-v022-devcouncil-matrix",
+          body: renderV022DevCouncilMatrixBlock(v022, "../../benchmarks/results/competition"),
+        },
+        {
+          id: "devmap-orbit-20261105",
+          body: renderOrbit20261105Block(orbit1105, "../../benchmarks/results/competition"),
+        },
+        ...(orbit1119
+          ? [
+              {
+                id: "devmap-orbit-20261119",
+                body: renderOrbit20261119Block(orbit1119, "../../benchmarks/results/competition"),
+              },
+            ]
+          : []),
+      ],
+    },
+    {
+      relPath: "docs/devmap/README.md",
+      blocks: [
+        {
+          id: "devmap-readme-benchmarks",
+          body: renderDevmapReadmeBlock(runs, "../../benchmarks/results/competition"),
+        },
+      ],
+    },
+    {
+      relPath: "benchmarks/results/competition/README.md",
+      blocks: [
+        {
+          id: "competition-index",
+          body: renderCompetitionIndexBlock(runs, "."),
+        },
+      ],
+    },
+  ];
+
+  return targets.map((t) => {
+    const absPath = path.join(repoRoot, t.relPath);
+    const original = fs.readFileSync(absPath, "utf8");
+    let updated = original;
+    for (const block of t.blocks) {
+      updated = replaceGeneratedBlock(updated, block.id, block.body);
+    }
+    return {
+      relPath: t.relPath,
+      absPath,
+      original,
+      updated,
+      changed: original !== updated,
+    };
+  });
+}
+
+function formatLineDiff(relPath, before, after) {
+  const oldLines = before.split("\n");
+  const newLines = after.split("\n");
+  const maxLen = Math.max(oldLines.length, newLines.length);
+  const diffLines = [`--- a/${relPath}`, `+++ b/${relPath}`];
+  let shown = 0;
+  for (let i = 0; i < maxLen; i += 1) {
+    if (oldLines[i] === newLines[i]) continue;
+    diffLines.push(`@@ line ${i + 1} @@`);
+    if (oldLines[i] !== undefined) diffLines.push(`- ${oldLines[i]}`);
+    if (newLines[i] !== undefined) diffLines.push(`+ ${newLines[i]}`);
+    shown += 1;
+    if (shown >= 30) {
+      diffLines.push("... (diff truncated)");
+      break;
+    }
+  }
+  return diffLines.join("\n");
+}
+
+/**
+ * Run generator or drift check.
+ * @param {{ check?: boolean, repoRoot?: string }} [options]
+ */
+export function run({ check = false, repoRoot = REPO_ROOT } = {}) {
+  const results = renderAllTargets(repoRoot);
+  const drifted = results.filter((r) => r.changed);
+
+  if (check) {
+    if (drifted.length > 0) {
+      const details = drifted.map((r) => formatLineDiff(r.relPath, r.original, r.updated)).join("\n\n");
+      return {
+        ok: false,
+        drifted: drifted.map((r) => r.relPath),
+        message:
+          `Benchmark documentation drifted in ${drifted.length} file(s): ${drifted.map((r) => r.relPath).join(", ")}\n` +
+          `Run \`npm run gen:benchmark-docs\` to regenerate.\n\n${details}`,
+      };
+    }
+    return {
+      ok: true,
+      drifted: [],
+      message: `All ${results.length} benchmark documentation files match committed artifacts.`,
+    };
+  }
+
+  for (const r of drifted) {
+    fs.writeFileSync(r.absPath, r.updated, "utf8");
+  }
+  return {
+    ok: true,
+    drifted: drifted.map((r) => r.relPath),
+    message:
+      drifted.length > 0
+        ? `Updated ${drifted.length} benchmark documentation file(s): ${drifted.map((r) => r.relPath).join(", ")}`
+        : `All ${results.length} benchmark documentation files are already up to date.`,
+  };
+}
+
+function main() {
+  const args = process.argv.slice(2);
+  const check = args.includes("--check");
+  const res = run({ check });
+  if (!res.ok) {
+    console.error(res.message);
+    process.exit(1);
+  }
+  console.log(res.message);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main();
+}

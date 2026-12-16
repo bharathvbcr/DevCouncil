@@ -1,7 +1,10 @@
 use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
-use crate::output::{emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDGET};
+use crate::output::{
+    emit_text_footer, emit_truncation, emit_unavailable, open_for_read, ReadStore, TextFooter,
+    WIDEN_BUDGET,
+};
 
 #[derive(clap::Args)]
 #[group(id = "Intel")]
@@ -28,16 +31,20 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
-        emit_intel(&report);
-        store.warn_incomplete()?;
+        emit_intel(&report, cli.verbose, &store)?;
     }
     Ok(())
 }
 
-fn emit_intel(report: &devmap_query::GraphIntelReport) {
+fn emit_intel(
+    report: &devmap_query::GraphIntelReport,
+    verbose: bool,
+    store: &ReadStore,
+) -> anyhow::Result<()> {
     if let ResolutionAvailability::Unavailable { reason } = &report.god_nodes.resolution {
         emit_unavailable(reason);
-        return;
+        store.warn_incomplete()?;
+        return Ok(());
     }
     if !report.god_nodes.items.is_empty() {
         outln!("god nodes:");
@@ -101,4 +108,8 @@ fn emit_intel(report: &devmap_query::GraphIntelReport) {
             report.hotspots_unavailable_reason
         );
     }
+    emit_text_footer(
+        &TextFooter::freshness_and_lane(Some(&report.god_nodes.source_freshness), Some(store)),
+        verbose,
+    )
 }

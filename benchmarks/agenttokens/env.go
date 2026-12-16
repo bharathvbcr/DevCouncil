@@ -153,6 +153,9 @@ func (c *config) armEnv(arm, home, tmp string) ([]string, error) {
 		"CARGO_BUILD_JOBS=2",
 		"RUST_TEST_THREADS=2",
 	}
+	if contextPackEnabled(arm) {
+		env = append(env, "DEVMAP_EXP_CONTEXT_PACK=1")
+	}
 	return env, nil
 }
 

@@ -134,7 +134,7 @@ fn k3_status_reports_an_outdated_schema_instead_of_migrating_it() {
         conn.execute("PRAGMA user_version = 11", []).unwrap();
     }
 
-    let output = run(&root, &["status"]);
+    let output = run(&root, &["--json", "status"]);
     assert!(
         output.status.success(),
         "status must answer rather than fail: {}",
@@ -433,7 +433,7 @@ fn k1_build_reconciles_the_pending_queue_and_restores_freshness() {
     assert_eq!(status.degraded_reason, None);
 
     let payload: serde_json::Value =
-        serde_json::from_str(stdout_of(&run(&root, &["status"])).trim()).unwrap();
+        serde_json::from_str(stdout_of(&run(&root, &["--json", "status"])).trim()).unwrap();
     assert_eq!(
         payload["is_fresh"],
         serde_json::json!(true),

@@ -92,23 +92,22 @@ and says whether the served tools match this binary.
 
 ## MCP tools (by role)
 
-This host serves exactly eight tools; `tools/list` is generated from
-`devcouncil/registry.go`'s `toolSpecs()`, so it can report no others.
+This host serves exactly nine (9) tools; `tools/list` is generated from
+`dc/toolspecs.go` (via `devcouncil/registry.go`'s `toolSpecs()`), so it can report no others.
 Every tool accepts an optional `repo_path` (alias `root`) argument naming the
 absolute repository path so a single global `devcouncil mcp` server can serve
 multiple repositories.
 
-**Task loop:** `devcouncil_next_task`, `devcouncil_checkout_task`,
-`devcouncil_renew_lease`, `devcouncil_release_task`
+**Task loop:** `devcouncil_next_task`, `devcouncil_checkout_task`, `devcouncil_renew_lease`, `devcouncil_release_task`
 
 **Inspection:** `devcouncil_get_diff`, `devcouncil_get_gaps`
 
-**Policy:** `devcouncil_policy_check_write` — a preflight that answers whether a
-write would be allowed; it does not perform the write
+**Policy:** `devcouncil_policy_check_write`, `devcouncil_policy_check_command` — preflight checks that answer whether a
+write or shell command would be allowed; they do not perform the write or run the command
 
-Pass `task_id` (and `operation`: `create`, `modify` or `delete`) to have the path
-judged against that task's planned scope. Without `task_id` the answer stops at
-`task.absent` after the secret, restricted and outside-root rules.
+Pass `task_id` (and `operation`: `create`, `modify` or `delete` for writes) to have the path
+or command judged against that task's planned scope. Without `task_id` the answer stops at
+`task.absent` after the secret, restricted, outside-root, and hard-safety rules.
 
 **Verification:** `devcouncil_verify_task` (a lease is required in `enforce` mode)
 

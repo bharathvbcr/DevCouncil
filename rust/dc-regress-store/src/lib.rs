@@ -1525,6 +1525,26 @@ mod tests {
                     .any(|s| s.qualified_name == "src/lane_caller.rs::lane_caller"),
                 "blast at worktree HEAD should seed lane_caller: {blast_report:?}"
             );
+            assert!(
+                blast_report
+                    .impacted
+                    .iter()
+                    .any(|s| s.qualified_name == "src/base_caller.rs::base_caller"),
+                "blast at worktree HEAD should include base_caller: {:?}",
+                blast_report.impacted
+            );
+
+            // For `c1..c2` (which only edits `target_fn`), `lane_caller` is not a seed
+            // and must appear in `impacted` via the stacked delta edge.
+            let base_change_blast = dc_regress::blast(&lane, &graph, &c1, &c2, 3);
+            assert!(
+                base_change_blast
+                    .impacted
+                    .iter()
+                    .any(|s| s.qualified_name == "src/lane_caller.rs::lane_caller"),
+                "blast of c1..c2 against stacked graph should impact lane_caller: {:?}",
+                base_change_blast.impacted
+            );
 
             drop(graph);
             drop(stacked);

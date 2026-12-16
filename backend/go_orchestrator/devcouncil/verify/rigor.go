@@ -299,6 +299,11 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 	if gap, ok := gapFromSubstance(taskID, result.Substance); ok {
 		out.gaps = append(out.gaps, gap)
 	}
+	plannedForEdits := planned
+	if in.Task != nil {
+		plannedForEdits = plannedExpectingEdits(in.Task.PlannedFiles)
+	}
+	out.gaps = append(out.gaps, gapsFromEffortHeuristics(taskID, result.Substance, plannedForEdits, in.VerificationConfig.Rigor, difficulty)...)
 	return out
 }
 
@@ -486,6 +491,71 @@ func gapFromSubstance(taskID string, s dcverify.Substance) (Gap, bool) {
 	}, true
 }
 
+func plannedExpectingEdits(files []dc.PlannedFile) []string {
+	out := make([]string, 0, len(files))
+	for _, pf := range files {
+		if pf.AllowedChange != dc.ChangeReadOnly && pf.AllowedChange != dc.ChangeDelete {
+			out = append(out, pf.Path)
+		}
+	}
+	return out
+}
+
+// gapsFromEffortHeuristics compares dcverify's per-file substance counts
+// against planned files expecting edits when verification.rigor.effort_heuristics
+// is active for the task difficulty and min_added_lines_per_planned_file > 0.
+func gapsFromEffortHeuristics(taskID string, s dcverify.Substance, planned []string, rigor RigorConfig, difficulty string) []Gap {
+	if !rigor.IsEnabled() || !rigorModeActive(rigor.EffortHeuristics, difficulty, false) || rigor.MinAddedLinesPerPlannedFile <= 0 {
+		return nil
+	}
+	if len(planned) == 0 || len(s.Files) == 0 {
+		return nil
+	}
+	byPath := make(map[string]dcverify.FileSubstance, len(s.Files))
+	for _, f := range s.Files {
+		norm := dc.NormalizePlanPath(f.Path)
+		if norm == "" {
+			continue
+		}
+		byPath[norm] = f
+	}
+	seen := make(map[string]struct{}, len(planned))
+	var gaps []Gap
+	for _, raw := range planned {
+		norm := dc.NormalizePlanPath(raw)
+		if norm == "" {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		fs, ok := byPath[norm]
+		if !ok {
+			continue
+		}
+		if fs.AddedLines < rigor.MinAddedLinesPerPlannedFile {
+			gaps = append(gaps, Gap{
+				ID:       StableGapID(taskID, "SUBSTANCE", "min-added:"+norm),
+				Severity: "low",
+				GapType:  "low_substance",
+				TaskID:   taskID,
+				Description: fmt.Sprintf("%s: %d added line(s) is below verification.rigor.min_added_lines_per_planned_file (%d).",
+					norm, fs.AddedLines, rigor.MinAddedLinesPerPlannedFile),
+				Evidence: []string{
+					fmt.Sprintf("file %s: added_lines=%d, substantive_lines=%d, min_added_lines_per_planned_file=%d",
+						norm, fs.AddedLines, fs.SubstantiveLines, rigor.MinAddedLinesPerPlannedFile),
+				},
+				RecommendedFix: "Verify that " + norm + " contains the full planned implementation rather than a minimal stub or partial edit.",
+				Blocking:       false,
+				File:           filePtr(norm),
+			})
+		}
+	}
+	sort.SliceStable(gaps, func(i, j int) bool { return *gaps[i].File < *gaps[j].File })
+	return gaps
+}
+
 func resolveStubWaiverContext(in Input) (dc.StubWaiverSet, error, dc.ReviewSigners, error) {
 	waivers, waiversErr := in.StubWaivers, in.StubWaiversErr
 	signers, signersErr := in.StubSigners, in.StubSignersErr
@@ -629,7 +699,7 @@ func gapsFromFindingsWithWaivers(
 // gaps at all, and emitting nothing from that would be reporting a fully
 // exercised diff for a run that measured nothing.
 func isCoverageEnforced(cfg DiffCoverageConfig, rigor RigorConfig, difficulty string) bool {
-	return cfg.Enforce || (rigor.EnforceCoverageOnHard && strings.EqualFold(strings.TrimSpace(difficulty), "hard"))
+	return cfg.Enforce || (rigor.IsEnabled() && rigor.EnforceCoverageOnHard && strings.EqualFold(strings.TrimSpace(difficulty), "hard"))
 }
 
 func gapsFromCoverage(taskID string, coverage dcverify.Coverage, cfg DiffCoverageConfig, rigor RigorConfig, difficulty string) []Gap {

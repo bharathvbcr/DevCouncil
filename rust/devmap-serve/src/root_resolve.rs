@@ -19,6 +19,8 @@ use std::path::{Path, PathBuf};
 
 use devmap_extract::paths;
 
+use crate::repo_scope::{infer_root_from_store, RepositoryRef};
+
 /// One resolution attempt, for the error that names every one that failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolveAttempt {
@@ -45,14 +47,16 @@ pub struct RootResolveInput {
 }
 
 impl RootResolveInput {
-    /// Resolve a store path, or an error that names every attempt.
-    pub fn resolve(&self) -> Result<PathBuf, String> {
-        let with_stores = self.discovery_roots_with_stores();
+    /// Resolve a store path and its repository attribution, or an error that
+    /// names every attempt.
+    pub fn resolve(&self) -> Result<RepositoryRef, String> {
+        let with_stores = self.discovery_candidates();
         if with_stores.len() > 1 {
-            return Err(ambiguous_roots_error(&with_stores));
+            let roots: Vec<PathBuf> = with_stores.into_iter().map(|(root, _)| root).collect();
+            return Err(ambiguous_roots_error(&roots));
         }
         if with_stores.len() == 1 {
-            let resolved = &with_stores[0];
+            let (resolved, resolved_from) = &with_stores[0];
             let resolved_ws = workspace_identity(resolved);
             let cwd_canon = self
                 .client_cwd
@@ -73,7 +77,12 @@ impl RootResolveInput {
             }
             let resolved_store =
                 effective_store_for_root(resolved)?.unwrap_or_else(|| store_for_root(resolved));
-            return canonical_store_path(resolved_store);
+            let store = canonical_store_path(resolved_store)?;
+            return Ok(RepositoryRef {
+                root: resolved.clone(),
+                store,
+                resolved_from,
+            });
         }
 
         let mut attempts = Vec::new();
@@ -153,7 +162,14 @@ impl RootResolveInput {
                 source: "--db",
                 detail: "not set (global registration does not pass --db)".into(),
             }),
-            Some(db) if db.is_file() => return canonical_store_path(db.clone()),
+            Some(db) if db.is_file() => {
+                let store = canonical_store_path(db.clone())?;
+                return Ok(RepositoryRef {
+                    root: infer_root_from_store(&store),
+                    store,
+                    resolved_from: "db",
+                });
+            }
             Some(db) => attempts.push(ResolveAttempt {
                 source: "--db",
                 detail: format!("no store at {}", db.display()),
@@ -166,10 +182,15 @@ impl RootResolveInput {
     /// Force `--db` when the caller asked for a pinned store and discovery
     /// should not run. Used by the CLI when `--db` is the only intended source
     /// (legacy per-project MCP configs).
-    pub fn resolve_with_db_override(&self) -> Result<PathBuf, String> {
+    pub fn resolve_with_db_override(&self) -> Result<RepositoryRef, String> {
         if let Some(db) = &self.explicit_db {
             if db.is_file() {
-                return canonical_store_path(db.clone());
+                let store = canonical_store_path(db.clone())?;
+                return Ok(RepositoryRef {
+                    root: infer_root_from_store(&store),
+                    store,
+                    resolved_from: "db",
+                });
             }
             // Fall through so the error still names roots and cwd: a bad --db
             // with a working root is recoverable by dropping the flag.
@@ -181,21 +202,29 @@ impl RootResolveInput {
     /// canonical path. Union of MCP `roots/list` and cwd/`--root`. Used by
     /// `devmap_status` to report `candidate_roots`.
     pub fn candidate_roots(&self) -> Vec<PathBuf> {
-        self.discovery_roots_with_stores()
+        self.discovery_candidates()
+            .into_iter()
+            .map(|(root, _)| root)
+            .collect()
     }
 
-    /// MCP-root stores plus the cwd store, de-duplicated. `--db` is not a
-    /// discovery candidate: it is an override used only when this set is empty.
-    fn discovery_roots_with_stores(&self) -> Vec<PathBuf> {
-        let mut out = match &self.mcp_roots {
-            Some(roots) => roots_with_stores(roots.iter().take(MAX_ROOTS)),
+    /// MCP-root stores plus the cwd store, de-duplicated with their winning
+    /// discovery source (`"mcp_roots"` precedes `"cwd"` when both name the same
+    /// canonical repository). `--db` is not a discovery candidate: it is an
+    /// override used only when this set is empty.
+    fn discovery_candidates(&self) -> Vec<(PathBuf, &'static str)> {
+        let mut out: Vec<(PathBuf, &'static str)> = match &self.mcp_roots {
+            Some(roots) => roots_with_stores(roots.iter().take(MAX_ROOTS))
+                .into_iter()
+                .map(|root| (root, "mcp_roots"))
+                .collect(),
             None => Vec::new(),
         };
         let cwd = resolve_worktree_root_for_store(&self.client_cwd);
         if matches!(effective_store_for_root(&cwd), Ok(Some(_)))
-            && !out.iter().any(|root| root == &cwd)
+            && !out.iter().any(|(root, _)| root == &cwd)
         {
-            out.push(cwd);
+            out.push((cwd, "cwd"));
         }
         out
     }
@@ -708,16 +737,18 @@ mod tests {
         let db = plant_store(&via_db);
 
         let resolved = RootResolveInput {
-            mcp_roots: Some(vec![via_root]),
+            mcp_roots: Some(vec![via_root.clone()]),
             client_cwd: empty_cwd,
             explicit_db: Some(db),
         }
         .resolve()
         .expect("a unique MCP-root store wins when cwd has none");
         assert_eq!(
-            resolved.canonicalize().unwrap_or(resolved),
+            resolved.store.canonicalize().unwrap_or(resolved.store),
             want.canonicalize().unwrap_or(want)
         );
+        assert_eq!(resolved.root, via_root.canonicalize().unwrap_or(via_root));
+        assert_eq!(resolved.resolved_from, "mcp_roots");
     }
 
     #[test]
@@ -726,15 +757,17 @@ mod tests {
         let want = plant_store(&root);
         let resolved = RootResolveInput {
             mcp_roots: Some(vec![root.clone()]),
-            client_cwd: root,
+            client_cwd: root.clone(),
             explicit_db: None,
         }
         .resolve()
         .expect("the same repository named twice is one store");
         assert_eq!(
-            resolved.canonicalize().unwrap_or(resolved),
+            resolved.store.canonicalize().unwrap_or(resolved.store),
             want.canonicalize().unwrap_or(want)
         );
+        assert_eq!(resolved.root, root.canonicalize().unwrap_or(root));
+        assert_eq!(resolved.resolved_from, "mcp_roots");
     }
 
     #[test]
@@ -743,15 +776,17 @@ mod tests {
         let want = plant_store(&via_cwd);
         let resolved = RootResolveInput {
             mcp_roots: None,
-            client_cwd: via_cwd,
+            client_cwd: via_cwd.clone(),
             explicit_db: None,
         }
         .resolve()
         .expect("cwd should resolve");
         assert_eq!(
-            resolved.canonicalize().unwrap_or(resolved),
+            resolved.store.canonicalize().unwrap_or(resolved.store),
             want.canonicalize().unwrap_or(want)
         );
+        assert_eq!(resolved.root, via_cwd.canonicalize().unwrap_or(via_cwd));
+        assert_eq!(resolved.resolved_from, "cwd");
     }
 
     #[test]
@@ -767,9 +802,11 @@ mod tests {
         .resolve()
         .expect("--db should be the last attempt");
         assert_eq!(
-            resolved.canonicalize().unwrap_or(resolved),
+            resolved.store.canonicalize().unwrap_or(resolved.store),
             want.canonicalize().unwrap_or(want)
         );
+        assert_eq!(resolved.root, via_db.canonicalize().unwrap_or(via_db));
+        assert_eq!(resolved.resolved_from, "db");
     }
 
     #[test]
@@ -846,9 +883,11 @@ mod tests {
         .resolve_with_db_override()
         .expect("override");
         assert_eq!(
-            resolved.canonicalize().unwrap_or(resolved),
+            resolved.store.canonicalize().unwrap_or(resolved.store),
             want.canonicalize().unwrap_or(want)
         );
+        assert_eq!(resolved.root, via_db.canonicalize().unwrap_or(via_db));
+        assert_eq!(resolved.resolved_from, "db");
     }
 
     #[test]
@@ -1145,7 +1184,10 @@ mod tests {
             explicit_db: None,
         };
         assert_eq!(from_cwd.candidate_roots(), vec![canon_repo.clone()]);
-        assert_eq!(from_cwd.resolve().unwrap(), store.canonicalize().unwrap());
+        let cwd_ref = from_cwd.resolve().unwrap();
+        assert_eq!(cwd_ref.store, store.canonicalize().unwrap());
+        assert_eq!(cwd_ref.root, canon_repo);
+        assert_eq!(cwd_ref.resolved_from, "cwd");
 
         // Via mcp_roots inside subdirectory
         let from_mcp = RootResolveInput {
@@ -1153,8 +1195,11 @@ mod tests {
             client_cwd: base.clone(),
             explicit_db: None,
         };
-        assert_eq!(from_mcp.candidate_roots(), vec![canon_repo]);
-        assert_eq!(from_mcp.resolve().unwrap(), store.canonicalize().unwrap());
+        assert_eq!(from_mcp.candidate_roots(), vec![canon_repo.clone()]);
+        let mcp_ref = from_mcp.resolve().unwrap();
+        assert_eq!(mcp_ref.store, store.canonicalize().unwrap());
+        assert_eq!(mcp_ref.root, canon_repo);
+        assert_eq!(mcp_ref.resolved_from, "mcp_roots");
 
         let _ = fs::remove_dir_all(&base);
     }

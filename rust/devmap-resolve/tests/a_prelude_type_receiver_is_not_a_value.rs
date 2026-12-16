@@ -210,3 +210,237 @@ fn the_prelude_table_is_keyed_by_language() {
         }
     }
 }
+
+/// Direct typed Rust prelude value receivers (`v: Vec<i32>`, `opt: Option<i32>`,
+/// `s: String`) calling methods with corpus namesakes classify as `Builtin`.
+#[test]
+fn a_typed_rust_prelude_value_receiver_is_a_builtin() {
+    let resolution = resolve(&[
+        (
+            "namesakes.rs",
+            r#"
+pub struct Alpha;
+impl Alpha {
+    pub fn len(&self) -> usize { 0 }
+    pub fn is_none(&self) -> bool { false }
+    pub fn is_empty(&self) -> bool { true }
+}
+pub struct Beta;
+impl Beta {
+    pub fn len(&self) -> usize { 0 }
+    pub fn is_none(&self) -> bool { false }
+    pub fn is_empty(&self) -> bool { true }
+}
+"#,
+        ),
+        (
+            "a.rs",
+            r#"
+fn drive(v: Vec<i32>, opt: Option<i32>, s: String) {
+    let _ = v.len();
+    let _ = opt.is_none();
+    let _ = s.is_empty();
+}
+"#,
+        ),
+    ]);
+    for (callee, receiver) in [("len", "v"), ("is_none", "opt"), ("is_empty", "s")] {
+        let classes = classes_for(&resolution, callee, receiver);
+        assert!(
+            !classes.is_empty(),
+            "{receiver}.{callee} produced no unresolved row — the fixture \
+             stopped exercising the classification"
+        );
+        for class in classes {
+            assert!(
+                matches!(class, UnresolvedClass::Builtin),
+                "{receiver}.{callee} classified {class:?}, not Builtin"
+            );
+        }
+    }
+}
+
+/// A corpus that declares `Vec` or `Result` vetoes `Builtin` for value
+/// receivers of that type.
+#[test]
+fn a_corpus_declared_type_vetoes_prelude_value_receivers() {
+    let vec_resolution = resolve(&[
+        ("mine.rs", "pub struct Vec;\n"),
+        (
+            "namesakes.rs",
+            r#"
+pub struct Alpha;
+impl Alpha { pub fn len(&self) -> usize { 0 } }
+pub struct Beta;
+impl Beta { pub fn len(&self) -> usize { 0 } }
+"#,
+        ),
+        ("a.rs", "fn drive(v: Vec) { let _ = v.len(); }\n"),
+    ]);
+    let vec_classes = classes_for(&vec_resolution, "len", "v");
+    assert!(
+        !vec_classes.is_empty(),
+        "v.len produced no unresolved row for corpus-shadowed Vec"
+    );
+    for class in vec_classes {
+        assert!(
+            !matches!(class, UnresolvedClass::Builtin),
+            "corpus-declared `Vec` must veto Builtin for value receiver; got {class:?}"
+        );
+    }
+
+    let result_resolution = resolve(&[
+        (
+            "mine.rs",
+            "pub type Result<T> = std::result::Result<T, ()>;\n",
+        ),
+        (
+            "namesakes.rs",
+            r#"
+pub struct Alpha;
+impl Alpha { pub fn is_ok(&self) -> bool { true } }
+pub struct Beta;
+impl Beta { pub fn is_ok(&self) -> bool { true } }
+"#,
+        ),
+        ("a.rs", "fn drive(r: Result<i32>) { let _ = r.is_ok(); }\n"),
+    ]);
+    let result_classes = classes_for(&result_resolution, "is_ok", "r");
+    assert!(
+        !result_classes.is_empty(),
+        "r.is_ok produced no unresolved row for corpus-shadowed Result"
+    );
+    for class in result_classes {
+        assert!(
+            !matches!(class, UnresolvedClass::Builtin),
+            "corpus-declared `Result` must veto Builtin for value receiver; got {class:?}"
+        );
+    }
+}
+
+/// An external import of a prelude spelling outranks the prelude table for
+/// value receivers as well.
+#[test]
+fn an_external_import_outranks_the_prelude_for_value_receivers() {
+    let resolution = resolve(&[
+        (
+            "namesakes.rs",
+            r#"
+pub struct Alpha;
+impl Alpha { pub fn len(&self) -> usize { 0 } }
+pub struct Beta;
+impl Beta { pub fn len(&self) -> usize { 0 } }
+"#,
+        ),
+        (
+            "a.rs",
+            "use other_crate::Vec;\nfn f(v: Vec) { let _ = v.len(); }\n",
+        ),
+    ]);
+    let classes = classes_for(&resolution, "len", "v");
+    assert!(
+        !classes.is_empty(),
+        "no unresolved row for v.len — the fixture asserts over nothing"
+    );
+    for class in classes {
+        assert!(
+            matches!(class, UnresolvedClass::External { .. }),
+            "`use other_crate::Vec` must classify v.len() as External; got {class:?}"
+        );
+    }
+}
+
+/// Chained calls rooted at a prelude value (`v.iter().filter(...)`,
+/// `v.first().custom()`) must not inherit the root's prelude type.
+#[test]
+fn a_chained_receiver_on_a_prelude_value_is_not_classified_as_builtin() {
+    let resolution = resolve(&[
+        (
+            "namesakes.rs",
+            r#"
+pub struct Alpha;
+impl Alpha {
+    pub fn filter(&self) {}
+    pub fn custom(&self) {}
+}
+pub struct Beta;
+impl Beta {
+    pub fn filter(&self) {}
+    pub fn custom(&self) {}
+}
+"#,
+        ),
+        (
+            "a.rs",
+            r#"
+fn drive(v: Vec<i32>) {
+    let _ = v.iter().filter(|x| **x > 0);
+    let _ = v.first().custom();
+}
+"#,
+        ),
+    ]);
+    for callee in ["filter", "custom"] {
+        let rows: Vec<_> = resolution
+            .unresolved
+            .iter()
+            .filter(|row| row.callee_name == callee)
+            .collect();
+        assert!(
+            !rows.is_empty(),
+            "no unresolved row for chained call `.{callee}()` — fixture stopped exercising it"
+        );
+        for row in rows {
+            assert!(
+                !matches!(row.class, UnresolvedClass::Builtin),
+                "chained call `.{callee}()` on receiver {:?} must not classify as Builtin; got {:?}",
+                row.receiver,
+                row.class
+            );
+        }
+    }
+}
+
+/// `RUST_PRELUDE_TYPES` must not classify typed value receivers in non-Rust files.
+#[test]
+fn rust_prelude_value_receivers_do_not_classify_non_rust_files() {
+    let resolution = resolve(&[
+        (
+            "namesakes.py",
+            r#"
+class Alpha:
+    def len(self):
+        return 0
+    def is_empty(self):
+        return True
+
+class Beta:
+    def len(self):
+        return 0
+    def is_empty(self):
+        return True
+"#,
+        ),
+        (
+            "a.py",
+            r#"
+def drive(v: Vec, s: String):
+    v.len()
+    s.is_empty()
+"#,
+        ),
+    ]);
+    for (callee, receiver) in [("len", "v"), ("is_empty", "s")] {
+        let classes = classes_for(&resolution, callee, receiver);
+        assert!(
+            !classes.is_empty(),
+            "no unresolved row for Python {receiver}.{callee} — fixture asserts over nothing"
+        );
+        for class in classes {
+            assert!(
+                !matches!(class, UnresolvedClass::Builtin),
+                "Python value receiver {receiver}.{callee} must not use RUST_PRELUDE_TYPES; got {class:?}"
+            );
+        }
+    }
+}
