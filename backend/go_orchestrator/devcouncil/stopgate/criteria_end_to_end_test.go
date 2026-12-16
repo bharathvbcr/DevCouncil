@@ -60,6 +60,21 @@ func linkCriterionProvedBy(t *testing.T, db, taskID, method, expectedTest string
 	}
 }
 
+// enableCoarseAcceptanceProof writes the operator config that turns the
+// coarse-acceptance-proof rigor check on. It lives in `.devcouncil/`, which
+// the subject excludes.
+func enableCoarseAcceptanceProof(t *testing.T, root string) {
+	t.Helper()
+	dir := filepath.Join(root, ".devcouncil")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	config := "verification:\n  rigor:\n    enabled: true\n    coarse_acceptance_proof: always\n"
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTheShippedHostDispatchesOnVerificationMethod(t *testing.T) {
 	useBuiltDCVerify(t)
 	cases := []struct {
@@ -74,7 +89,8 @@ func TestTheShippedHostDispatchesOnVerificationMethod(t *testing.T) {
 		// unit_test criterion.
 		{"unit_test", "unit_test", false, "blocked", "acceptance_criteria_unproven"},
 		// An attested runner that reports a passing package discharges it,
-		// and enforce mode names the proof as coarse rather than verifying.
+		// and enforce mode, with the coarse-proof rigor key on, names the
+		// proof as coarse rather than verifying.
 		{"unit_test_attested_runner", "unit_test", true, "degraded", "coarse_acceptance_proof"},
 		// A passing expected test is not a review: with none recorded, an
 		// llm_review criterion blocks.
@@ -93,6 +109,9 @@ func TestTheShippedHostDispatchesOnVerificationMethod(t *testing.T) {
 				commitFile(t, root, "src/app_test.go",
 					"package app\n\nimport \"testing\"\n\nfunc TestApp(t *testing.T) {}\n")
 				linkCriterionProvedBy(t, client.DB, "TASK-AC", tc.method, "go test ./...")
+				// verification.rigor.coarse_acceptance_proof defaults to off
+				// since #532; the shipped host must read the operator's key.
+				enableCoarseAcceptanceProof(t, root)
 			} else {
 				linkCriterion(t, client.DB, "TASK-AC", tc.method)
 			}
