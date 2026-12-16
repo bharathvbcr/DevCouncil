@@ -4442,3 +4442,61 @@ fn the_walk_deadline_is_armed_again_after_a_kotlin_recovery() {
         "the deadline must be armed when the outer file finishes"
     );
 }
+
+#[test]
+fn rust_pattern_constructors_are_not_local_bindings() {
+    let src = r#"
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+fn match_patterns(
+    opt: Option<i32>,
+    res: Result<i32, i32>,
+    heap: &mut BinaryHeap<Reverse<i32>>,
+) -> Result<Option<i32>, i32> {
+    if let Some(x) = opt {
+        let _ = (x.abs(), Some(1));
+    }
+    while let Some(&Reverse(y)) = heap.pop().as_ref() {
+        let _ = (y.abs(), Some(Reverse(1)));
+    }
+    match res {
+        Ok(v) => Ok(Some(v.abs())),
+        Err(e) => Err(e.abs()),
+    }
+}
+
+fn genuine_local_shadow() {
+    let drop = make();
+    drop();
+}
+"#;
+    let ext = crate::extract_file("patterns.rs", src);
+    let bound_in = |scope: &str| -> std::collections::HashSet<&str> {
+        ext.local_bindings
+            .iter()
+            .filter(|b| b.scope.as_deref() == Some(scope))
+            .map(|b| b.name.as_str())
+            .collect()
+    };
+
+    let pattern_locals = bound_in("patterns.rs::match_patterns");
+    for expected in ["x", "y", "v", "e"] {
+        assert!(
+            pattern_locals.contains(expected),
+            "inner pattern variable `{expected}` must still bind in local_bindings: {pattern_locals:?}"
+        );
+    }
+    for ctor in ["Some", "Ok", "Err", "Reverse"] {
+        assert!(
+            !pattern_locals.contains(ctor),
+            "pattern constructor `{ctor}` must not bind in local_bindings: {pattern_locals:?}"
+        );
+    }
+
+    let shadow_locals = bound_in("patterns.rs::genuine_local_shadow");
+    assert!(
+        shadow_locals.contains("drop"),
+        "genuine local variable shadowing a prelude name must still bind: {shadow_locals:?}"
+    );
+}

@@ -969,6 +969,9 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
         {
             return false;
         }
+        if (next_flags & flag::BINDING_WRAPPER) != 0 && field_contains(parent, "type", current) {
+            return false;
+        }
         if field_contains(parent, "name", node)
             || field_contains(parent, "alias", node)
             || field_contains(parent, "parameter", node)
@@ -1157,6 +1160,12 @@ fn is_defining_name_fallback(node: Node) -> bool {
             .child_by_field_name("right")
             .is_some_and(|right| right.id() == current.id())
         {
+            return false;
+        }
+        // A pattern constructor or type annotation on a binding wrapper's
+        // `type` field (such as Rust `tuple_struct_pattern` `Some(x)`,
+        // `Ok(v)`, `Err(e)`, `Reverse(x)`) is a use, not a local binding.
+        if is_binding_wrapper(parent.kind()) && field_contains(parent, "type", current) {
             return false;
         }
         if field_contains(parent, "name", node)

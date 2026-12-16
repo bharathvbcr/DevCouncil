@@ -14,6 +14,8 @@ struct Resolved {
     unresolved: Vec<(String, String)>,
     /// `(source, callee, class label)` for every ledger row.
     classes: Vec<(String, String, &'static str)>,
+    /// `(source, callee, unresolved reason)` for every ledger row.
+    reasons: Vec<(String, String, Option<String>)>,
 }
 
 fn resolve(files: &[(&str, &str)]) -> Resolved {
@@ -45,6 +47,19 @@ fn resolve(files: &[(&str, &str)]) -> Resolved {
                     row.callee_name.clone(),
                     row.class.label(),
                 )
+            })
+            .collect(),
+        reasons: result
+            .unresolved
+            .iter()
+            .map(|row| {
+                let reason = match row.resolution.as_ref() {
+                    devmap_resolve::model::Resolution::Unresolved { reason } => {
+                        Some(reason.clone())
+                    }
+                    _ => None,
+                };
+                (row.source_symbol.clone(), row.callee_name.clone(), reason)
             })
             .collect(),
         edges: result
@@ -568,4 +583,100 @@ pub fn via_path() {\n\
         "self::helper must resolve to module function: {:?}",
         r.edges
     );
+}
+
+#[test]
+fn rust_prelude_pattern_constructors_classify_as_builtin_not_local_binding() {
+    let src = r#"
+pub fn handle_option_and_result(
+    opt: Option<i32>,
+    res: Result<i32, i32>,
+) -> Result<Option<i32>, i32> {
+    if let Some(x) = opt {
+        let _ = Some(x);
+    }
+    let mapped = opt.map(|v| Some(v));
+    match res {
+        Ok(v) => Ok(mapped.or_else(|| Some(v))),
+        Err(e) => Err(e),
+    }
+}
+"#;
+    let r = resolve(&[("a.rs", src)]);
+    for ctor in ["Some", "Ok", "Err"] {
+        let classes = r.class_of("a.rs::handle_option_and_result", ctor);
+        assert!(
+            !classes.is_empty(),
+            "expected unresolved builtin rows for `{ctor}`, got {:?}",
+            r.classes
+        );
+        assert!(
+            classes.iter().all(|class| *class == "builtin"),
+            "`{ctor}` must classify as `builtin`, not `local_binding`: {classes:?}"
+        );
+    }
+
+    // Including closure-scoped calls (e.g. `opt.map(|v| Some(v))` and
+    // `.or_else(|| Some(v))`), no prelude constructor may carry a
+    // local-binding class or reason.
+    for (source, callee, class) in &r.classes {
+        if matches!(callee.as_str(), "Some" | "Ok" | "Err") {
+            assert_ne!(
+                *class, "local_binding",
+                "{source} calling `{callee}` was misclassified as local_binding"
+            );
+        }
+    }
+    for (source, callee, reason) in &r.reasons {
+        if matches!(callee.as_str(), "Some" | "Ok" | "Err") {
+            assert!(
+                !reason
+                    .as_deref()
+                    .is_some_and(|text| text.contains("local binding")),
+                "{source} calling `{callee}` carried bogus local-binding reason: {reason:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rust_user_tuple_struct_and_enum_variant_patterns_do_not_block_constructor_calls() {
+    let types_src = r#"
+pub struct Wrapper(pub i32);
+
+pub enum Event {
+    NewEvents(i32),
+}
+"#;
+    let consumer_src = r#"
+use crate::types::Event::NewEvents;
+use crate::types::Wrapper;
+
+pub fn roundtrip(w: Wrapper, ev: crate::types::Event) -> (Wrapper, crate::types::Event) {
+    let Wrapper(n) = w;
+    let next_w = Wrapper(n + 1);
+    let next_ev = match ev {
+        NewEvents(code) => NewEvents(code + 1),
+    };
+    (next_w, next_ev)
+}
+"#;
+    let r = resolve(&[("types.rs", types_src), ("consumer.rs", consumer_src)]);
+    for ctor in ["Wrapper", "NewEvents"] {
+        let classes = r.class_of("consumer.rs::roundtrip", ctor);
+        assert!(
+            !classes.contains(&"local_binding"),
+            "`{ctor}` must not be classified as local_binding: {classes:?}"
+        );
+        for (source, callee, reason) in &r.reasons {
+            if source == "consumer.rs::roundtrip" && callee == ctor {
+                assert!(
+                    !reason
+                        .as_deref()
+                        .is_some_and(|text| text.contains("local binding")),
+                    "`{ctor}` was aborted by local_binding_at: {reason:?}"
+                );
+            }
+        }
+    }
 }
