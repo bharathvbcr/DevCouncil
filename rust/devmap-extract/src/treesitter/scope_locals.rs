@@ -1790,7 +1790,15 @@ pub(super) fn binding_declared_type_for(
     })
 }
 
-pub(super) fn name_is_shadowed_by_local(node: Node, source: &str, name: &str) -> bool {
+pub(super) fn name_is_shadowed_by_local(
+    node: Node,
+    source: &str,
+    name: &str,
+    receiver_expr: Option<&str>,
+) -> bool {
+    if receiver_expr.is_some() {
+        return false;
+    }
     let scope = enclosing_scope_node(node);
     with_scope_locals(scope, source, |locals| locals.contains(name))
 }

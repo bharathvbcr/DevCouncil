@@ -176,6 +176,8 @@ mod python_path_loads;
 mod python_path_loads_under_stress;
 mod python_source_roots_collect;
 #[cfg(feature = "parse")]
+mod receiver_aware_shadowing;
+#[cfg(feature = "parse")]
 mod receiver_is_an_identity;
 mod reliability_source_reads;
 #[cfg(feature = "parse")]

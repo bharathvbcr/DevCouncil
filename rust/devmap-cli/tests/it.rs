@@ -127,6 +127,7 @@ mod phase1_status_doctor_mcp;
 // nothing but unused helpers.
 #[cfg(target_os = "linux")]
 mod process_inspection_hardening;
+mod receiver_aware_shadowing_cli;
 mod record_names_no_private_identity;
 mod redirected_stdout_has_no_terminal_control_bytes;
 mod refusal_freshness_parity_attack;

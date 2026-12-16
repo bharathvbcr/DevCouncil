@@ -129,7 +129,9 @@ pub(super) fn member_access_fields(kind: &str) -> Option<(&'static str, &'static
         "attribute" => Some(("object", "attribute")),
         "member_expression" => Some(("object", "property")),
         "selector_expression" => Some(("operand", "field")),
+        "field_access" => Some(("object", "field")),
         "field_expression" => Some(("value", "field")),
+        "member_access_expression" => Some(("expression", "name")),
         _ => None,
     }
 }

@@ -243,7 +243,9 @@ impl KindTable {
             if kind == "enum_entry" {
                 f |= flag::ENUM_ENTRY;
             }
-            if matches!(kind, "variable_declaration" | "parameter") {
+            if matches!(kind, "variable_declaration" | "parameter")
+                || (lang == "python" && kind == "typed_parameter")
+            {
                 f |= flag::VAR_DECL_OR_PARAM;
             }
             if kind == "constructor_signature" {
@@ -321,7 +323,8 @@ impl KindTable {
 
         let has_enum_entry = ts_lang.id_for_node_kind("enum_entry", true) != 0;
         let has_var_decl_or_param = ts_lang.id_for_node_kind("variable_declaration", true) != 0
-            || ts_lang.id_for_node_kind("parameter", true) != 0;
+            || ts_lang.id_for_node_kind("parameter", true) != 0
+            || (lang == "python" && ts_lang.id_for_node_kind("typed_parameter", true) != 0);
         let has_constructor_signature =
             ts_lang.id_for_node_kind("constructor_signature", true) != 0;
 
