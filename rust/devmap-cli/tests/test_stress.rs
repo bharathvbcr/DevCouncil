@@ -169,8 +169,11 @@ fn test_large_repo_stress() -> anyhow::Result<()> {
         .filter(|report| !report.is_exempt)
         .map(|report| report.symbol_name.as_str())
         .collect();
+    // `fn_i_b` has no caller, and `fn_i_a`'s only caller is `fn_i_b`: since
+    // #300's iterative dead peeling, a symbol whose every caller is dead is
+    // listed too.
     let expected: std::collections::BTreeSet<_> = (0..NUM_FILES)
-        .map(|index| format!("fn_{index}_b"))
+        .flat_map(|index| [format!("fn_{index}_a"), format!("fn_{index}_b")])
         .collect();
     assert_eq!(dead, expected.iter().map(String::as_str).collect());
 
