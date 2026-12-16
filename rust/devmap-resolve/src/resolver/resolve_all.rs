@@ -131,7 +131,15 @@ use super::*;
 /// instead of `uninferred_receiver` / `no_namesake`, so stored JS/TS and
 /// Svelte edges and unresolved classes are stale. (Pull request #586 did not
 /// bump; the wave 11 merge takes 24.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "24";
+/// 25: a JS/TS member call on a builtin value receiver (a binding declared or
+/// initialized as `T[]`, a container generic, a primitive, a `new` builtin
+/// constructor, a `this.<field>` class field, or a `[]` / string / regex
+/// literal; extraction v135) classifies `Builtin` instead of
+/// `uninferred_receiver` unless a corpus declaration of that type name vetoes
+/// it, and JS/TS function-scoped declared types no longer write the file-wide
+/// `@type` fallback, so stored JS/TS edges and unresolved classes are stale.
+/// (Pull request #587 did not bump; the wave 12 merge takes 25.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "25";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

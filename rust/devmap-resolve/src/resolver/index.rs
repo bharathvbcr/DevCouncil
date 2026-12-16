@@ -1922,10 +1922,30 @@ impl Resolver {
             // symbol: 44% of the profiler samples under `index_extractions` in a
             // build of this repository.
             let declared_types = DeclaredTypes::of(ext);
+            let mut explicit_jsts_annotations: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut jsts_call_assigned_keys: Vec<String> = Vec::new();
             for reference in &ext.references {
-                let Some(receiver) = &reference.assigned_to else {
+                let Some(raw_receiver) = &reference.assigned_to else {
                     continue;
                 };
+                let (receiver_str, is_js_builtin_slot, is_js_literal_slot) =
+                    if family == LangFamily::JsTs && reference.kind == ReferenceKind::Type {
+                        if let Some(stripped) =
+                            raw_receiver.strip_suffix(devmap_extract::model::JS_BUILTIN_SLOT)
+                        {
+                            (stripped, true, false)
+                        } else if let Some(stripped) =
+                            raw_receiver.strip_suffix(devmap_extract::model::JS_LITERAL_SLOT)
+                        {
+                            (stripped, false, true)
+                        } else {
+                            (raw_receiver.as_str(), false, false)
+                        }
+                    } else {
+                        (raw_receiver.as_str(), false, false)
+                    };
+                let receiver = receiver_str;
                 // `self.engine = Engine()`: the extractor spells a Python field
                 // target `self.<name>`, which is no local's name, so it never
                 // reaches the receiver maps below. It is the owning class's
@@ -1939,7 +1959,55 @@ impl Resolver {
                 if family == LangFamily::JsTs {
                     if let Some(field) = receiver.strip_prefix("this.") {
                         self.record_jsts_field_initializer(ext, reference, field);
+                        let scope = reference.enclosing_symbol.as_deref();
+                        let owner_scope = scope
+                            .and_then(|s| self.jsts_enclosing_or_self_class(&ext.file_path, s))
+                            .map(|owner| format!("{}::{}", ext.file_path, owner));
+                        let target_scope = owner_scope.as_deref().or(scope);
+                        if reference.kind == ReferenceKind::Call {
+                            if let Some(target_scope) = target_scope {
+                                jsts_call_assigned_keys.push(format!(
+                                    "{}:{}:{}@type",
+                                    ext.file_path, target_scope, receiver
+                                ));
+                            }
+                        } else if (reference.kind == ReferenceKind::Type
+                            || (reference.kind == ReferenceKind::Constructor
+                                && reference.receiver_expr.is_none()))
+                            && !reference.name.is_empty()
+                        {
+                            if let Some(target_scope) = target_scope {
+                                let key =
+                                    format!("{}:{}:{}@type", ext.file_path, target_scope, receiver);
+                                if reference.kind == ReferenceKind::Type && !is_js_literal_slot {
+                                    explicit_jsts_annotations.insert(key.clone());
+                                }
+                                let compatible =
+                                    self.declared_types.get(&key).is_some_and(|prev| {
+                                        Self::jsts_compatible_declared_type(prev, &reference.name)
+                                    });
+                                if !compatible {
+                                    Self::bind_receiver(
+                                        &mut self.declared_types,
+                                        &mut self.poisoned_receiver_keys,
+                                        key,
+                                        &reference.name,
+                                    );
+                                }
+                            }
+                        }
                         continue;
+                    }
+                    if reference.kind == ReferenceKind::Call {
+                        let scope = reference.enclosing_symbol.as_deref();
+                        if let Some(scope) = scope {
+                            jsts_call_assigned_keys
+                                .push(format!("{}:{}:{}@type", ext.file_path, scope, receiver));
+                        }
+                        if scope.is_none() || scope == Some(ext.file_path.as_str()) {
+                            jsts_call_assigned_keys
+                                .push(format!("{}:{}@type", ext.file_path, receiver));
+                        }
                     }
                 }
                 // `@engine = Engine.new` in a Ruby class method: record the
@@ -2002,7 +2070,11 @@ impl Resolver {
                                 })
                         }) {
                             self.kotlin_binding_type_args
-                                .entry((ext.file_path.clone(), scope.to_string(), receiver.clone()))
+                                .entry((
+                                    ext.file_path.clone(),
+                                    scope.to_string(),
+                                    receiver.to_string(),
+                                ))
                                 .or_insert_with(|| cta.clone());
                         }
                     }
@@ -2020,7 +2092,11 @@ impl Resolver {
                                     && reference.span.end_byte <= call.span.end_byte
                             })
                     }) {
-                        let key = (ext.file_path.clone(), scope.to_string(), receiver.clone());
+                        let key = (
+                            ext.file_path.clone(),
+                            scope.to_string(),
+                            receiver.to_string(),
+                        );
                         match self.cpp_binding_type_args.get(&key) {
                             None => {
                                 self.cpp_binding_type_args.insert(key, Some(cta.clone()));
@@ -2047,14 +2123,16 @@ impl Resolver {
                 // corpus will never contain, which is exactly what makes it
                 // recognisable as external — the dispatch map below drops it
                 // for the same reason it is useful here.
-                if matches!(
+                if (matches!(
                     reference.kind,
                     ReferenceKind::Type | ReferenceKind::TypeQualifier
-                ) && !reference.name.is_empty()
+                ) || (reference.kind == ReferenceKind::Constructor
+                    && (family != LangFamily::JsTs || reference.receiver_expr.is_none())))
+                    && !reference.name.is_empty()
                 {
                     if receiver.starts_with(|c: char| c.is_ascii_uppercase()) {
                         self.uppercase_local_names
-                            .insert((ext.file_path.clone(), receiver.clone()));
+                            .insert((ext.file_path.clone(), receiver.to_string()));
                     }
                     // Qualifiers are namespaced apart from bare type names so a
                     // package called `Foo` and a type called `Foo` cannot
@@ -2064,23 +2142,55 @@ impl Resolver {
                     } else {
                         "@type"
                     };
+                    let is_explicit_jsts = family == LangFamily::JsTs
+                        && reference.kind == ReferenceKind::Type
+                        && !is_js_literal_slot;
                     let scope = reference.enclosing_symbol.as_deref();
                     if let Some(scope) = scope {
-                        Self::bind_receiver(
-                            &mut self.declared_types,
-                            &mut self.poisoned_receiver_keys,
-                            format!("{}:{}:{}{}", ext.file_path, scope, receiver, slot),
-                            &reference.name,
-                        );
+                        let key = format!("{}:{}:{}{}", ext.file_path, scope, receiver, slot);
+                        if is_explicit_jsts {
+                            explicit_jsts_annotations.insert(key.clone());
+                        }
+                        let compatible = family == LangFamily::JsTs
+                            && slot == "@type"
+                            && self.declared_types.get(&key).is_some_and(|prev| {
+                                Self::jsts_compatible_declared_type(prev, &reference.name)
+                            });
+                        if !compatible {
+                            Self::bind_receiver(
+                                &mut self.declared_types,
+                                &mut self.poisoned_receiver_keys,
+                                key,
+                                &reference.name,
+                            );
+                        }
                     }
-                    if !is_type_scope {
-                        Self::bind_receiver(
-                            &mut self.declared_types,
-                            &mut self.poisoned_receiver_keys,
-                            format!("{}:{}{}", ext.file_path, receiver, slot),
-                            &reference.name,
-                        );
+                    let write_file_fallback = !is_type_scope
+                        && (family != LangFamily::JsTs
+                            || scope.is_none()
+                            || scope == Some(ext.file_path.as_str()));
+                    if write_file_fallback {
+                        let key = format!("{}:{}{}", ext.file_path, receiver, slot);
+                        if is_explicit_jsts {
+                            explicit_jsts_annotations.insert(key.clone());
+                        }
+                        let compatible = family == LangFamily::JsTs
+                            && slot == "@type"
+                            && self.declared_types.get(&key).is_some_and(|prev| {
+                                Self::jsts_compatible_declared_type(prev, &reference.name)
+                            });
+                        if !compatible {
+                            Self::bind_receiver(
+                                &mut self.declared_types,
+                                &mut self.poisoned_receiver_keys,
+                                key,
+                                &reference.name,
+                            );
+                        }
                     }
+                }
+                if is_js_builtin_slot || is_js_literal_slot {
+                    continue;
                 }
                 let Some(candidates) = self.symbol_index.get(&reference.name) else {
                     continue;
@@ -2184,6 +2294,12 @@ impl Resolver {
                             &reference.name,
                         );
                     }
+                }
+            }
+            for key in jsts_call_assigned_keys {
+                if !explicit_jsts_annotations.contains(&key) {
+                    self.declared_types.remove(&key);
+                    self.poisoned_receiver_keys.insert(key);
                 }
             }
             self.index_module_value_types(ext, family);
