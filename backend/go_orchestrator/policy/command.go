@@ -978,6 +978,20 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 	if dq := shellDequote(normalized); dq != normalized {
 		add(dq)
 	}
+	// Each variant is also read with its redirections removed, and that
+	// reading dequoted: a redirection may stand between git and its
+	// subcommand (`git 2>&1 push`, `'git' >/dev/null push`), and the rules
+	// below match the two by adjacency. Dequoting after the redirections are
+	// gone also reads a command string handed to a shell
+	// (`sh -c 'git 2>&1 push origin feat'`). Extra readings only add refusals.
+	for _, v := range append([]string(nil), variants...) {
+		if stripped := withoutRedirections(v); stripped != v {
+			add(stripped)
+			if dq := shellDequote(stripped); dq != stripped {
+				add(dq)
+			}
+		}
+	}
 	// Each variant is also read with git's global options removed. The rules
 	// below are written against `git <subcommand> …` and matched by adjacency,
 	// so anything git accepts between the two hides the subcommand from them:
@@ -996,10 +1010,20 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 	// line as written: a dequoted reading would hand `"-n"` the exemption the
 	// written line does not earn.
 	pushIsDryRun := everyGitPushIsDryRun(normalized)
+	// A refusal from any reading outranks a warning from an earlier one.
+	var warned *Decision
 	for _, variant := range variants {
 		if d, fired := gitSafetyVariant(strings.ToLower(variant), taskID, pushIsDryRun); fired {
-			return d, true
+			if d.Action == Deny {
+				return d, true
+			}
+			if warned == nil {
+				warned = &d
+			}
 		}
+	}
+	if warned != nil {
+		return *warned, true
 	}
 	if gitCommitShortNoVerify(normalized) {
 		return deny(RuleCommandBypassFlag, "Skipping verification hooks (`git commit -n`) is not allowed.", normalized, taskID), true
