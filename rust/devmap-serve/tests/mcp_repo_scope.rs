@@ -2560,3 +2560,225 @@ async fn stacked_semantic_conflicts_scans_worktree_root_not_donor_root() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn stacked_worktree_mcp_access_and_writers_handle_clean_writes_and_dirty_incompleteness() {
+    let base = scratch("stacked-access-writers");
+    let anchor = base.join("anchor");
+    let stacked_wt = base.join("wt-stacked");
+    std::fs::create_dir_all(&anchor).unwrap();
+
+    // Anchor defines `class Counter` and a read-only `inspect_counter` in `state.py`.
+    // Python emits `EdgeKind::References` for `Counter`, and `inspect_counter`
+    // has no mutator prefix, so write classification MUST inspect the source file.
+    let state_py = "class Counter:\n    pass\n\ndef inspect_counter(c: Counter):\n    if Counter == 1:\n        return c\n    return None\n";
+    std::fs::write(anchor.join("state.py"), state_py).unwrap();
+
+    let git = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgSign=false", "-c", "core.hooksPath="])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&anchor, &["init", "-q", "-b", "main"]);
+    git(&anchor, &["add", "."]);
+    git(&anchor, &["commit", "-qm", "anchor"]);
+    let head = git(&anchor, &["rev-parse", "HEAD"]);
+
+    let anchor_db = devmap_extract::paths::store_path(&anchor);
+    std::fs::create_dir_all(anchor_db.parent().unwrap()).unwrap();
+    {
+        let store = devmap_store::Store::open(&anchor_db).unwrap();
+        store
+            .bind_repo_root(&anchor.canonicalize().unwrap())
+            .unwrap();
+        let exts = vec![devmap_extract::extract_file("state.py", state_py)];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &head,
+            )
+            .unwrap();
+        let _ = store.write_latest_csr_sidecar().unwrap();
+    }
+
+    git(
+        &anchor,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-access",
+            stacked_wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    devmap_query::stacked::provision_stacked_worktree(&anchor, &stacked_wt).unwrap();
+
+    // 0) Plain anchor store: walk_incomplete is null and `state.py` is read-only.
+    let anchor_slot = Arc::new(StoreSlot::resolving(None, anchor.clone(), None));
+    let anchor_repo = anchor.display().to_string();
+    for tool in ["devmap_access", "devmap_writers"] {
+        let reply = call(
+            &anchor_slot,
+            tool,
+            json!({"repo_path": anchor_repo, "target": "Counter"}),
+        )
+        .await;
+        assert_eq!(
+            reply["result"]["isError"],
+            json!(false),
+            "{tool} plain: {reply}"
+        );
+        let body = structured(&reply);
+        assert!(
+            devmap_serve::mcp::structured_content_violation(tool, body).is_none(),
+            "{tool} plain violated its own schema: {body}"
+        );
+        assert!(
+            body.get("items").is_none(),
+            "{tool} must omit items: {body}"
+        );
+        assert!(
+            body["walk_incomplete"].is_null(),
+            "{tool} on clean plain store must emit null walk_incomplete: {body}"
+        );
+        assert_eq!(
+            body["writer_count"],
+            json!(0),
+            "{tool} must classify anchor state.py as read-only: {body}"
+        );
+    }
+
+    let slot = Arc::new(StoreSlot::resolving(
+        None,
+        stacked_wt.clone(),
+        Some(anchor.clone()),
+    ));
+    let repo = stacked_wt.display().to_string();
+
+    // 1) Stacked worktree before any delta edits: `state.py` is read-only and
+    //    `walk_incomplete` is a valid string (no delta.sqlite yet) passing schema validation.
+    for tool in ["devmap_access", "devmap_writers"] {
+        let reply = call(&slot, tool, json!({"repo_path": repo, "target": "Counter"})).await;
+        assert_eq!(
+            reply["result"]["isError"],
+            json!(false),
+            "{tool} clean: {reply}"
+        );
+        let body = structured(&reply);
+        assert!(
+            devmap_serve::mcp::structured_content_violation(tool, body).is_none(),
+            "{tool} clean violated its own schema: {body}"
+        );
+        assert!(
+            body.get("items").is_none(),
+            "{tool} must omit items: {body}"
+        );
+        assert!(
+            body["walk_incomplete"].is_string() || body["walk_incomplete"].is_null(),
+            "{tool} walk_incomplete must be string or null: {body}"
+        );
+        assert_eq!(
+            body["writer_count"],
+            json!(0),
+            "{tool} must classify anchor state.py as read-only: {body}"
+        );
+    }
+
+    // 2) Stacked worktree edits synced into the delta: edit `state.py` to mutate
+    //    `Counter` without a mutator function prefix, then sync it into the delta.
+    //    Base checkout still has the read-only `state.py`, so reading from the base
+    //    root would misclassify this as a read.
+    let edited_state_py = "class Counter:\n    pass\n\ndef inspect_counter(c: Counter):\n    Counter = 2\n    return c\n";
+    std::fs::write(stacked_wt.join("state.py"), edited_state_py).unwrap();
+    {
+        let mut s = devmap_query::stacked::StackedStore::open(&stacked_wt).unwrap();
+        s.sync_file_from_disk("state.py").unwrap();
+    }
+
+    for tool in ["devmap_access", "devmap_writers"] {
+        let reply = call(&slot, tool, json!({"repo_path": repo, "target": "Counter"})).await;
+        assert_eq!(
+            reply["result"]["isError"],
+            json!(false),
+            "{tool} synced: {reply}"
+        );
+        let body = structured(&reply);
+        assert!(
+            devmap_serve::mcp::structured_content_violation(tool, body).is_none(),
+            "{tool} synced violated its own schema: {body}"
+        );
+        assert!(
+            body.get("items").is_none(),
+            "{tool} must omit items: {body}"
+        );
+        assert!(
+            body["walk_incomplete"].is_string(),
+            "{tool} on delta-modified stacked worktree must emit string walk_incomplete: {body}"
+        );
+        let writer_files: Vec<&str> = body["writers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w["file_path"].as_str())
+            .collect();
+        assert!(
+            writer_files.contains(&"state.py"),
+            "{tool} must classify stacked worktree edit as a write (got {writer_files:?}): {body}"
+        );
+    }
+
+    // 3) Dirty stacked worktree: add an unsynced file on disk so `StackedStore::attach_incompleteness`
+    //    writes a string naming `unsynced.py` to `walk_incomplete` without duplicating it.
+    std::fs::write(
+        stacked_wt.join("unsynced.py"),
+        "from state import Counter\n\ndef late_touch(c: Counter):\n    return c\n",
+    )
+    .unwrap();
+
+    for tool in ["devmap_access", "devmap_writers"] {
+        let reply = call(&slot, tool, json!({"repo_path": repo, "target": "Counter"})).await;
+        assert_eq!(
+            reply["result"]["isError"],
+            json!(false),
+            "{tool} dirty: {reply}"
+        );
+        let body = structured(&reply);
+        assert!(
+            devmap_serve::mcp::structured_content_violation(tool, body).is_none(),
+            "{tool} dirty violated its own schema: {body}"
+        );
+        let walk = body["walk_incomplete"]
+            .as_str()
+            .expect("dirty stacked worktree must emit string walk_incomplete");
+        assert!(
+            walk.contains("unsynced.py"),
+            "{tool} walk_incomplete must name unsynced.py: {walk}"
+        );
+        assert_eq!(
+            walk.matches("unsynced.py").count(),
+            1,
+            "{tool} walk_incomplete must not duplicate stacked reason: {walk}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
