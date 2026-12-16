@@ -34,6 +34,16 @@ python3 benchmarks/accuracy/run_accuracy.py \
   --cases-dir benchmarks/results/accuracy/20261214-multirepo \
   --out /tmp/accuracy-repro
 
+# 3b. Run with paired `devmap build --lsp` arm (cold parent + warm incremental commit)
+python3 benchmarks/accuracy/run_accuracy.py \
+  --corpus benchmarks/accuracy/corpus.json \
+  --repos-dir /tmp/accuracy-corpus \
+  --devmap rust/target/release/devmap \
+  --cases-dir benchmarks/results/accuracy/20261216-multirepo-lsp \
+  --out /tmp/accuracy-repro-lsp \
+  --include-lsp-build
+# Optional pass-through flags: --lsp-build-timeout SECS --lsp-memory-mb MB --lsp-max-files N
+
 # 4. Run unit tests
 python3 -m unittest benchmarks/accuracy/test_accuracy.py -v
 ```
