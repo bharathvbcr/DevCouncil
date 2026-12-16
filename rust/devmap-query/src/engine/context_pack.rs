@@ -427,7 +427,10 @@ fn count_query_stems_fast(
                     stem_len -= 2;
                 } else if stem_len >= 6 && &buf[stem_len - 3..stem_len] == b"ing" {
                     stem_len -= 3;
-                } else if stem_len >= 5 && matches!(&buf[stem_len - 2..stem_len], b"ed" | b"es") {
+                } else if stem_len >= 5
+                    && (&buf[stem_len - 2..stem_len] == b"ed"
+                        || &buf[stem_len - 2..stem_len] == b"es")
+                {
                     stem_len -= 2;
                 } else if buf[stem_len - 1] == b's' {
                     stem_len -= 1;

@@ -88,3 +88,11 @@ go.R2.unlock	R2	app/svc/probes4.go::lockCaller	sync::Mutex.Unlock	external	must	
 go.R3	R3	app/svc/probes4.go::typeOnlyCaller	app/store/store.go::Tagged	edge	must		var t store.Tagged: the declared type is referenced
 go.C14c.route	C14c	app/web/web.go::ANY /wrapped	app/web/web.go::handleWrapped14	route	must		mux.Handle(p, http.HandlerFunc(fn)): fn handles the route
 go.C14d.route	C14d	app/web/web.go::ANY /inline	app/web/web.go::Routes	route	must		an inline func-literal handler is the enclosing function's code (as C11/C14d fold its calls): Routes handles the route
+go.S1	S1	app/svc/probes5.go::rangeFieldCaller	app/store/store.go::Tagged.Tag	edge	must		field access through range variable
+go.S2	S2	app/svc/probes5.go::typeSwitchFieldCaller	app/store/store.go::Tagged.Tag	edge	must		field access through type-switch local
+go.S3	S3	app/svc/probes5.go::methodReturnFieldCaller	app/svc/probes5.go::fieldLeaf.Label	edge	must		field access through method return value
+go.S4	S4	app/svc/probes5.go::embeddedFieldCaller	app/svc/probes5.go::embedBase.PromotedVal	edge	must		promoted field access on embedded struct resolves to declaring embedded struct
+go.S5	S5	app/svc/probes5.go::qualifiedParamFieldCaller	app/store/store.go::Tagged.Tag	edge	must		field access through qualified pointer parameter
+go.S6.forbid	S6	app/svc/probes5.go::execCommandEnvProbe	app/svc/probes5.go::Command.Env	forbid_any_tier	must		os/exec.Command.Env must not bind to in-repo Command.Env namesake
+go.S6.ext	S6	app/svc/probes5.go::execCommandEnvProbe	os/exec::Command.Env	external	must	Env	os/exec.Command.Env classifies as External os/exec
+go.S7	S7	app/svc/probes5.go::errorMethodProbe	error::error.Error	external	must	Error	err.Error() on error parameter classifies as External error

@@ -1141,17 +1141,25 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// constructor calls in the same function. (Pull request #575 did not bump; the
 /// wave 7 merge takes 132.)
 ///
-/// v133 adds `module_docstring`: the first plain-text sentence of a file's
+/// v133 adds `GoFacts::member_sites` (`Vec<GoMemberSite>`) recording non-call
+/// Go `selector_expression` sites (field accesses and method values) with their
+/// structured receiver expression and `field` identifier byte span, capped by
+/// `MAX_MEMBER_SITES`. A v132 Go row lacks `member_sites`, so Go field
+/// references would bypass `GoModel` and fall back to bare-name receiver
+/// matching.
+///
+/// v134 adds `module_docstring`: the first plain-text sentence of a file's
 /// module-level doc comment or docstring (`//!`/`/*!` in Rust, module
 /// docstring in Python, package comment in Go, leading JSDoc in TS/JS). A
-/// v132 payload omits the field, which `serde(default)` reads back as `None`,
+/// v133 payload omits the field, which `serde(default)` reads back as `None`,
 /// so reusing cached rows would mix partial docstring coverage across
 /// subsystems. (Its branch stamped 110; PR #381 stamped it 119, then 127 over
-/// main's v126 and 130 over main's v127-v129; merged after main's v130-v132 it
-/// takes 133.) The same bump re-extracts rows cached before the PR #381 review
-/// fixes that stop a Protobuf declaration name from counting as a use of
-/// itself and withhold secret-bearing HTTP client call URLs like literals.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "133";
+/// main's v126, 130 over main's v127-v129 and 133 over main's v130-v132;
+/// merged after main's v133 it takes 134.) The same bump re-extracts rows
+/// cached before the PR #381 review fixes that stop a Protobuf declaration
+/// name from counting as a use of itself and withhold secret-bearing HTTP
+/// client call URLs like literals.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "134";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

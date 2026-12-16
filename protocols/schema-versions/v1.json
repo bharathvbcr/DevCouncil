@@ -5,9 +5,9 @@
     "min_reader_schema_version": 30
   },
   "devmap_formats": {
-    "extraction_schema_version": "133",
+    "extraction_schema_version": "134",
     "code_graph_schema_version": 2,
-    "resolution_reuse_epoch": "22",
+    "resolution_reuse_epoch": "23",
     "stack_lease_format": 2,
     "host_contract_version": 2
   },

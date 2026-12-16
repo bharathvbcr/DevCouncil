@@ -138,7 +138,9 @@ transitively_dead	lib/pkg/util.py::work	only caller flows.closures (flows.py:47)
 transitively_dead	micro/fieldinit/engines.py::FiEngine.run	only callers are the dead holders.py *.go probes
 transitively_dead	micro/fieldinit/engines.py::FiOther.run	only callers are the dead holders.py *.go probes
 transitively_dead	micro/fieldleak/engines.py::FlEngine.run	only caller FlHolderA.go (holders.py:8), a dead probe
-transitively_dead	micro/zqpkg/base.py::ZqTable	used only by anchors.anchor and the base.py factories, all dead
+# micro/zqpkg/base.py::ZqTable is constructed by make_table (unresolved_namesake due to
+# shadowed make_table([1]) in calls.py::use_shadowed_factory), so it no longer peels once
+# uncertain 0.4-tier candidates do not re-enter the peeling worklist.
 transitively_dead	micro/zqpkg/base.py::ZqTable.cache_clear	only callers anchors.anchor and calls.py probes, all dead
 transitively_dead	micro/zqpkg/base.py::ZqTable.digest_of	only callers anchors.anchor and calls.py probes, all dead
 transitively_dead	micro/zqpkg/base.py::make_table	only callers are the dead calls.py probes

@@ -32,10 +32,11 @@ struct ExtractionV30Reader {
 /// extraction schema number; the pin tracks the number the other extractor
 /// changes in this tree set (v121 #332, v122 #355, v123 #370, v124 #422,
 /// v125 #425, v126 #424, v127 #476, v128 #512, v129 #522, v130 #571, v131
-/// #572 Rust path qualifiers, v132 #575, v133 #299 `module_docstring`).
+/// #572 Rust path qualifiers, v132 #575, v133 #582 Go member sites, v134
+/// #299 `module_docstring`).
 #[test]
 fn extraction_schema_version_is_not_moved_by_access_mode() {
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "133");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "134");
 }
 
 #[test]
