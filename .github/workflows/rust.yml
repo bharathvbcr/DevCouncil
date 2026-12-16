@@ -316,10 +316,18 @@ jobs:
       - name: Set up Gusset
         uses: ./.github/actions/setup-gusset
 
-      # Determinism, the measured memory ceiling, growth plateau, and the
-      # incremental-vs-cold equivalence check that caught SC16.
+      # Determinism, the measured memory ceiling, latency gates, growth plateau,
+      # and the incremental-vs-cold equivalence check that caught SC16.
       - name: Full gate suite
+        env:
+          VERIFY_LATENCY_REPORT: latency-report.json
         run: bash ./verify.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ always() }}
+        with:
+          name: verify-latency
+          path: rust/latency-report.json
+          if-no-files-found: warn
 
   # A release that links the engine statically is only as good as its panic
   # firewall. On a glibc runner musl-gcc needs Rust's own libunwind.a and

@@ -17,7 +17,12 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 )
 
 const (
@@ -53,6 +58,7 @@ type CheckRunAnnotation struct {
 type CheckRunOutput struct {
 	Title       string               `json:"title"`
 	Summary     string               `json:"summary"`
+	Text        string               `json:"text,omitempty"`
 	Annotations []CheckRunAnnotation `json:"annotations,omitempty"`
 }
 
@@ -820,4 +826,255 @@ func (c *HTTPGitHubClient) QuerySiblingPRs(ctx context.Context, token, owner, re
 		}
 	}
 	return snap, nil
+}
+
+// ScrubbingGitHubClient wraps a GitHubClient at the Check Run publish boundary
+// so every CreateCheckRun and UpdateCheckRun payload is scrubbed fail-closed
+// before leaving the process. Non-egress read methods delegate unchanged.
+type ScrubbingGitHubClient struct {
+	Inner    GitHubClient
+	Scrubber *redact.Scrubber
+}
+
+// CreateInstallationToken delegates directly to Inner without alteration.
+func (c *ScrubbingGitHubClient) CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error) {
+	if c == nil || c.Inner == nil {
+		return "", errors.New("github client is nil")
+	}
+	return c.Inner.CreateInstallationToken(ctx, installationID, repoName)
+}
+
+// CreateWriteInstallationToken delegates directly to Inner without alteration.
+func (c *ScrubbingGitHubClient) CreateWriteInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error) {
+	if c == nil || c.Inner == nil {
+		return "", errors.New("github client is nil")
+	}
+	return c.Inner.CreateWriteInstallationToken(ctx, installationID, repoName)
+}
+
+// CreateReviewInstallationToken delegates directly to Inner without alteration.
+func (c *ScrubbingGitHubClient) CreateReviewInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error) {
+	if c == nil || c.Inner == nil {
+		return "", errors.New("github client is nil")
+	}
+	return c.Inner.CreateReviewInstallationToken(ctx, installationID, repoName)
+}
+
+// CreatePullRequestReview scrubs the review body and every inline comment
+// fail-closed before publishing via Inner. A comment whose path scrubbing
+// alters, or that is not a clean repository path, is dropped. If any scrub
+// fails, or no comment survives, nothing is posted and an error is returned.
+func (c *ScrubbingGitHubClient) CreatePullRequestReview(ctx context.Context, token, owner, repo string, pullNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	if c == nil || c.Inner == nil {
+		return nil, errors.New("github client is nil")
+	}
+	scrubbed, err := c.scrubPullRequestReview(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return c.Inner.CreatePullRequestReview(ctx, token, owner, repo, pullNumber, scrubbed)
+}
+
+func (c *ScrubbingGitHubClient) scrubPullRequestReview(ctx context.Context, req PullRequestReviewRequest) (PullRequestReviewRequest, error) {
+	body, err := c.Scrubber.Scrub(ctx, req.Body)
+	if err != nil {
+		return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review body: %w", err)
+	}
+	var comments []PullRequestReviewComment
+	for _, cm := range req.Comments {
+		scrubbedPath, err := c.Scrubber.Scrub(ctx, cm.Path)
+		if err != nil {
+			return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review comment path: %w", err)
+		}
+		if scrubbedPath == "" || scrubbedPath != cm.Path || containsRedactionMarker(scrubbedPath) || gitrev.CheckRepoPath(scrubbedPath) != nil {
+			continue
+		}
+		scrubbedBody, err := c.Scrubber.Scrub(ctx, cm.Body)
+		if err != nil {
+			return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review comment body: %w", err)
+		}
+		cm.Body = scrubbedBody
+		comments = append(comments, cm)
+	}
+	if len(req.Comments) > 0 && len(comments) == 0 {
+		return PullRequestReviewRequest{}, errors.New("no pull request review comment survived egress scrubbing")
+	}
+	req.Body = body
+	req.Comments = comments
+	return req, nil
+}
+
+// ListOpenPullRequests delegates directly to Inner without alteration.
+func (c *ScrubbingGitHubClient) ListOpenPullRequests(ctx context.Context, token, owner, repo, baseBranch string, limit int) ([]OpenPullRequest, error) {
+	if c == nil || c.Inner == nil {
+		return nil, errors.New("github client is nil")
+	}
+	return c.Inner.ListOpenPullRequests(ctx, token, owner, repo, baseBranch, limit)
+}
+
+// QuerySiblingPRs delegates directly to Inner without alteration: it reads
+// sibling pull requests and egresses nothing, so there is no text to scrub.
+func (c *ScrubbingGitHubClient) QuerySiblingPRs(ctx context.Context, token, owner, repo, baseBranch string, maxPRs, maxFiles int) (SiblingDiscoverySnapshot, error) {
+	if c == nil || c.Inner == nil {
+		return SiblingDiscoverySnapshot{}, errors.New("github client is nil")
+	}
+	return c.Inner.QuerySiblingPRs(ctx, token, owner, repo, baseBranch, maxPRs, maxFiles)
+}
+
+// ListPullRequestFiles delegates directly to Inner without alteration.
+func (c *ScrubbingGitHubClient) ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, error) {
+	if c == nil || c.Inner == nil {
+		return nil, errors.New("github client is nil")
+	}
+	return c.Inner.ListPullRequestFiles(ctx, token, owner, repo, pullNumber, limit)
+}
+
+// CreateCheckRun scrubs all Check Run egress text fields fail-closed before
+// publishing via Inner. If scrubbing fails, a fixed redacted failure Check Run
+// with Conclusion="failure" and Annotations=nil is published instead.
+func (c *ScrubbingGitHubClient) CreateCheckRun(ctx context.Context, token, owner, repo string, req CheckRunRequest) (*CheckRunResponse, error) {
+	if c == nil || c.Inner == nil {
+		return nil, errors.New("github client is nil")
+	}
+	scrubbed, err := c.scrubCheckRunRequest(ctx, req)
+	if err != nil {
+		scrubbed = failClosedCheckRun(req)
+		markEgressScrubFailedClosed(ctx)
+	}
+	return c.Inner.CreateCheckRun(ctx, token, owner, repo, scrubbed)
+}
+
+// UpdateCheckRun scrubs all Check Run egress text fields fail-closed before
+// publishing via Inner. If scrubbing fails, a fixed redacted failure Check Run
+// with Conclusion="failure" and Annotations=nil is published instead.
+func (c *ScrubbingGitHubClient) UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error) {
+	if c == nil || c.Inner == nil {
+		return nil, errors.New("github client is nil")
+	}
+	scrubbed, err := c.scrubCheckRunRequest(ctx, req)
+	if err != nil {
+		scrubbed = failClosedCheckRun(req)
+		markEgressScrubFailedClosed(ctx)
+	}
+	return c.Inner.UpdateCheckRun(ctx, token, owner, repo, checkRunID, scrubbed)
+}
+
+func (c *ScrubbingGitHubClient) scrubCheckRunRequest(ctx context.Context, req CheckRunRequest) (CheckRunRequest, error) {
+	title, err := c.Scrubber.Scrub(ctx, req.Output.Title)
+	if err != nil {
+		return CheckRunRequest{}, fmt.Errorf("scrub check run title: %w", err)
+	}
+	summary, err := c.Scrubber.Scrub(ctx, req.Output.Summary)
+	if err != nil {
+		return CheckRunRequest{}, fmt.Errorf("scrub check run summary: %w", err)
+	}
+	summary = enforceMaxSummaryBytes(summary)
+
+	text := req.Output.Text
+	if text != "" {
+		text, err = c.Scrubber.Scrub(ctx, text)
+		if err != nil {
+			return CheckRunRequest{}, fmt.Errorf("scrub check run text: %w", err)
+		}
+	}
+
+	var annotations []CheckRunAnnotation
+	if len(req.Output.Annotations) > 0 {
+		annotations = make([]CheckRunAnnotation, 0, min(len(req.Output.Annotations), MaxCheckRunAnnotations))
+		for _, ann := range req.Output.Annotations {
+			if len(annotations) >= MaxCheckRunAnnotations {
+				break
+			}
+			scrubbedPath, err := c.Scrubber.Scrub(ctx, ann.Path)
+			if err != nil {
+				return CheckRunRequest{}, fmt.Errorf("scrub check run annotation path: %w", err)
+			}
+			if scrubbedPath == "" || scrubbedPath != ann.Path || containsRedactionMarker(scrubbedPath) || gitrev.CheckRepoPath(scrubbedPath) != nil {
+				continue
+			}
+			scrubbedTitle, err := c.Scrubber.Scrub(ctx, ann.Title)
+			if err != nil {
+				return CheckRunRequest{}, fmt.Errorf("scrub check run annotation title: %w", err)
+			}
+			scrubbedMsg, err := c.Scrubber.Scrub(ctx, ann.Message)
+			if err != nil {
+				return CheckRunRequest{}, fmt.Errorf("scrub check run annotation message: %w", err)
+			}
+			ann.Path = scrubbedPath
+			ann.Title = scrubbedTitle
+			ann.Message = scrubbedMsg
+			annotations = append(annotations, ann)
+		}
+		if len(annotations) == 0 {
+			annotations = nil
+		}
+	}
+
+	req.Output = CheckRunOutput{
+		Title:       title,
+		Summary:     summary,
+		Text:        text,
+		Annotations: annotations,
+	}
+	return req, nil
+}
+
+func failClosedCheckRun(orig CheckRunRequest) CheckRunRequest {
+	name := orig.Name
+	if name == "" {
+		name = CheckRunName
+	}
+	return CheckRunRequest{
+		Name:       name,
+		HeadSHA:    orig.HeadSHA,
+		Status:     "completed",
+		Conclusion: "failure",
+		Output: CheckRunOutput{
+			Title:       "DevCouncil: egress scrubbing failed (failing closed)",
+			Summary:     "Egress redaction failed before publishing Check Run output; failing closed to prevent secret disclosure.",
+			Annotations: nil,
+		},
+	}
+}
+
+func containsRedactionMarker(s string) bool {
+	return strings.Contains(s, "[REDACTED") ||
+		strings.Contains(s, "[withheld-secret-path]") ||
+		strings.Contains(s, "… (")
+}
+
+func enforceMaxSummaryBytes(summary string) string {
+	const truncMarker = "\n\n_(truncated)_"
+	if len(summary) <= MaxCheckRunSummaryBytes {
+		return summary
+	}
+	cut := MaxCheckRunSummaryBytes - len(truncMarker)
+	if cut <= 0 {
+		return summary[:MaxCheckRunSummaryBytes]
+	}
+	for cut > 0 && !utf8.RuneStart(summary[cut]) {
+		cut--
+	}
+	return summary[:cut] + truncMarker
+}
+
+type egressScrubOutcomeKey struct{}
+
+// egressScrubOutcome reports to the caller of one publish call whether the
+// publish boundary replaced its Check Run with the fail-closed one.
+type egressScrubOutcome struct{ failed atomic.Bool }
+
+func (o *egressScrubOutcome) failedClosed() bool { return o != nil && o.failed.Load() }
+
+// withEgressScrubOutcome returns a context that records, for the publish call
+// made with it, whether boundary scrubbing failed closed.
+func withEgressScrubOutcome(ctx context.Context) (context.Context, *egressScrubOutcome) {
+	o := &egressScrubOutcome{}
+	return context.WithValue(ctx, egressScrubOutcomeKey{}, o), o
+}
+
+func markEgressScrubFailedClosed(ctx context.Context) {
+	if o, ok := ctx.Value(egressScrubOutcomeKey{}).(*egressScrubOutcome); ok && o != nil {
+		o.failed.Store(true)
+	}
 }

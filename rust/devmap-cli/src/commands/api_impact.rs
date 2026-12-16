@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::cli::{default_root_hint, root_parser, Cli};
 use crate::commands::routes::{repo_root_for, report_scan, scan_budget};
-use crate::output::{emit_recovery_json, open_for_read, ReadStore};
+use crate::output::{emit_recovery_json, emit_text_footer, open_for_read, ReadStore, TextFooter};
 
 #[derive(clap::Args)]
 #[group(id = "ApiImpact")]
@@ -43,7 +43,10 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         read_store.emit_answer(cli, impact)?;
     } else {
         report_api_impact(&impact);
-        read_store.warn_incomplete()?;
+        emit_text_footer(
+            &TextFooter::freshness_and_lane(None, Some(&read_store)),
+            cli.verbose,
+        )?;
     }
     Ok(())
 }

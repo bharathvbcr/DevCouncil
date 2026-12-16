@@ -2,7 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_recovery, emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDGET,
+    emit_recovery, emit_text_footer, emit_truncation, emit_unavailable, open_for_read, ReadStore,
+    TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -21,28 +22,38 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&payload)?)?;
     } else {
-        emit_skeleton(&payload);
-        store.warn_incomplete()?;
+        emit_skeleton(&payload, cli.verbose, &store)?;
     }
     Ok(())
 }
 
 /// File signatures without bodies.
-fn emit_skeleton(report: &devmap_query::SkeletonReport) {
+fn emit_skeleton(
+    report: &devmap_query::SkeletonReport,
+    verbose: bool,
+    store: &ReadStore,
+) -> anyhow::Result<()> {
     use devmap_query::SkeletonPresence;
     if let ResolutionAvailability::Unavailable { reason } = &report.resolution {
         emit_unavailable(reason);
-        return;
+        store.warn_incomplete()?;
+        return Ok(());
     }
     match report.presence {
         SkeletonPresence::NotInIndex => {
             outln!("{}: not in the index", report.file);
             emit_recovery(report.recovery.as_ref(), None);
-            return;
+            return emit_text_footer(
+                &TextFooter::freshness_and_lane(Some(&report.source_freshness), Some(store)),
+                verbose,
+            );
         }
         SkeletonPresence::Empty => {
             outln!("{}: indexed, no definitions", report.file);
-            return;
+            return emit_text_footer(
+                &TextFooter::freshness_and_lane(Some(&report.source_freshness), Some(store)),
+                verbose,
+            );
         }
         SkeletonPresence::Indexed => {
             outln!("{}: {} definition(s)", report.file, report.total);
@@ -76,4 +87,8 @@ fn emit_skeleton(report: &devmap_query::SkeletonReport) {
         report.truncated,
         Some(WIDEN_BUDGET),
     );
+    emit_text_footer(
+        &TextFooter::freshness_and_lane(Some(&report.source_freshness), Some(store)),
+        verbose,
+    )
 }

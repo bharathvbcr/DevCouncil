@@ -1,6 +1,6 @@
 """Topology-E: Clone Matrix (backed by the real Rust `devmap` engine).
 
-Generates a synthetic multi-file corpus on disk, indexes it with `devmap build --full`,
+Generates a synthetic multi-file corpus on disk, indexes it with `devmap build`,
 and queries `devmap clones --json` to verify:
 - 20 Type-1 exact duplicate function pairs (renamed functions, identical bodies): 100% recall.
 - 20 Type-2 structural duplicate function pairs (renamed variables, identical AST shape): 100% recall.
@@ -19,44 +19,13 @@ and queries `devmap clones --json` to verify:
 
 from __future__ import annotations
 
-import json
-import os
-import shutil
-import subprocess
-import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+import tempfile
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from devmap_runner import build_index, resolve_devmap_bin, run_devmap
 
 MIN_SIGNATURE_NODES = 32
-
-
-def _find_or_build_devmap_bin() -> Path:
-    env_bin = os.environ.get("DEVMAP_BIN")
-    if env_bin and Path(env_bin).is_file():
-        return Path(env_bin)
-
-    repo_root = Path(__file__).resolve().parents[2]
-    rust_dir = repo_root / "rust"
-    for profile in ("debug", "release"):
-        candidate = rust_dir / "target" / profile / "devmap"
-        if candidate.is_file():
-            return candidate
-
-    which_bin = shutil.which("devmap")
-    if which_bin:
-        return Path(which_bin)
-
-    subprocess.run(
-        ["cargo", "build", "-p", "devmap-cli", "--bin", "devmap"],
-        cwd=rust_dir,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    built = rust_dir / "target" / "debug" / "devmap"
-    if not built.is_file():
-        raise FileNotFoundError(f"Expected devmap binary at {built}")
-    return built
 
 
 def _pair_key(a: str, b: str) -> Tuple[str, str]:
@@ -99,7 +68,8 @@ def _t3_edit_bodies(cluster_id: int) -> Tuple[str, str]:
 
 
 class TopologyEClones:
-    def __init__(self) -> None:
+    def __init__(self, devmap_bin: Optional[str] = None) -> None:
+        self.devmap_bin = resolve_devmap_bin(devmap_bin)
         self.ground_truth_t1: Set[Tuple[str, str]] = set()
         self.ground_truth_t2: Set[Tuple[str, str]] = set()
         self.ground_truth_t1_decl_edits: Set[Tuple[str, str]] = set()
@@ -371,55 +341,44 @@ class TopologyEClones:
         (src / "trivial.py").write_text("".join(trivial_lines), encoding="utf-8")
 
     def _run_devmap_clones(
-        self, devmap_bin: Path, db_path: Path, granularity: str
+        self, repo_dir: Path, db_path: Path, granularity: str
     ) -> Dict[str, Any]:
-        proc = subprocess.run(
+        resp = run_devmap(
             [
-                str(devmap_bin),
                 "clones",
+                "--root",
+                str(repo_dir),
                 "--db",
                 str(db_path),
                 "--json",
-                "--progress",
-                "never",
                 "--no-freshness-walk",
                 "--budget",
                 "100000",
+                "--max-json-bytes",
+                "1048576",
                 "--granularity",
                 granularity,
             ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        return json.loads(proc.stdout)
+            cwd=repo_dir,
+            devmap_bin=self.devmap_bin,
+        ).payload
+        assert resp is not None
+        groups_block = resp.get("groups")
+        assert isinstance(groups_block, dict), f"Unexpected clones payload: {resp}"
+        assert groups_block.get("truncated") is False, f"devmap clones output truncated: {resp}"
+        return resp
 
     def verify(self) -> Dict[str, Any]:
-        devmap_bin = _find_or_build_devmap_bin()
         with tempfile.TemporaryDirectory(prefix="devmap_topology_e_") as tmp:
-            root = Path(tmp)
+            root = Path(tmp) / "repo"
+            root.mkdir()
             self._write_corpus(root)
-            db_path = root / ".devmap" / "devmap.sqlite"
-            db_path.parent.mkdir(parents=True, exist_ok=True)
+            db_path = Path(tmp) / "devmap.sqlite"
 
-            subprocess.run(
-                [
-                    str(devmap_bin),
-                    "build",
-                    "--full",
-                    "--db",
-                    str(db_path),
-                    "--progress",
-                    "never",
-                    str(root),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            build_index(root, db_path, devmap_bin=self.devmap_bin)
 
-            symbol_report = self._run_devmap_clones(devmap_bin, db_path, "symbols")
-            block_report = self._run_devmap_clones(devmap_bin, db_path, "blocks")
+            symbol_report = self._run_devmap_clones(root, db_path, "symbols")
+            block_report = self._run_devmap_clones(root, db_path, "blocks")
 
         symbol_groups = symbol_report["groups"]["items"]
         block_groups = block_report["groups"]["items"]

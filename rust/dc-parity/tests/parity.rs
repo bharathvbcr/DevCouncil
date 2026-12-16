@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use dc_parity::owner::{OwnerSchemas, verify_manifest};
-use dc_parity::probes::parse_version_token;
-use dc_parity::{Options, Verdict, run_parity, run_vendor_check, summarize};
+use dc_parity::probes::{devmap_row, parse_version_token};
+use dc_parity::{Options, Verdict, run_parity, run_vendor_check, summarize, vendored_crates_row};
 
 fn devcouncil_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -28,7 +28,7 @@ fn compiled_owner_matches_protocols_manifest() {
         "manifest must match compiled crate constants: {}",
         row.detail
     );
-    assert!(row.detail.contains("all 14 constants match"));
+    assert!(row.detail.contains("all 15 constants match"));
 }
 
 #[test]
@@ -133,8 +133,13 @@ fn live_probes_with_fake_binaries_and_vendor_check_mismatches() {
     let fake_devmap = make_script(
         "devmap",
         &format!(
-            "if [ \"$1\" = \"doctor\" ]; then\n  echo '{{\"expected_schema_version\":{},\"code_graph_schema_version\":{},\"version\":\"0.2.5\"}}'\n  exit 0\nfi\nif [ \"$1\" = \"--version\" ]; then\n  echo 'devmap 0.2.5 (store schema {}, extract schema {}, stack lease format {})'\n  exit 0\nfi\nexit 1",
-            owner.store, owner.code_graph, owner.store, owner.extract, owner.lease
+            "if [ \"$1\" = \"doctor\" ]; then\n  echo '{{\"expected_schema_version\":{},\"code_graph_schema_version\":{},\"host_contract_version\":{},\"version\":\"0.2.5\"}}'\n  exit 0\nfi\nif [ \"$1\" = \"--version\" ]; then\n  echo 'devmap 0.2.5 (store schema {}, extract schema {}, stack lease format {})'\n  exit 0\nfi\nexit 1",
+            owner.store,
+            owner.code_graph,
+            owner.host_contract,
+            owner.store,
+            owner.extract,
+            owner.lease
         ),
     );
     let fake_dcstore = make_script(
@@ -290,6 +295,431 @@ fn live_probes_with_fake_binaries_and_vendor_check_mismatches() {
 }
 
 #[test]
+fn manifest_rejects_missing_or_mismatched_host_contract_version() {
+    let owner = OwnerSchemas::compiled();
+    let tmp = std::env::temp_dir().join(format!(
+        "dc-parity-manifest-host-contract-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let manifest_dir = tmp.join("protocols").join("schema-versions");
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+    let manifest_path = manifest_dir.join("v1.json");
+
+    let real_text = std::fs::read_to_string(
+        devcouncil_root()
+            .join("protocols")
+            .join("schema-versions")
+            .join("v1.json"),
+    )
+    .unwrap();
+    let mut doc: serde_json::Value = serde_json::from_str(&real_text).unwrap();
+
+    // Missing host_contract_version -> Unverifiable
+    doc["devmap_formats"]
+        .as_object_mut()
+        .unwrap()
+        .remove("host_contract_version");
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    let missing_row = verify_manifest(Some(&tmp), &owner);
+    assert_eq!(
+        missing_row.verdict,
+        Verdict::Unverifiable,
+        "missing host_contract_version must be unverifiable: {}",
+        missing_row.detail
+    );
+    assert!(
+        missing_row
+            .detail
+            .contains("devmap_formats.host_contract_version"),
+        "detail must name missing key: {}",
+        missing_row.detail
+    );
+
+    // Mismatched host_contract_version -> Stale
+    doc["devmap_formats"]["host_contract_version"] = serde_json::json!(owner.host_contract + 1);
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    let stale_row = verify_manifest(Some(&tmp), &owner);
+    assert_eq!(
+        stale_row.verdict,
+        Verdict::Stale,
+        "mismatched host_contract_version must be stale: {}",
+        stale_row.detail
+    );
+    assert!(
+        stale_row
+            .detail
+            .contains("devmap_formats.host_contract_version"),
+        "detail must name mismatched key: {}",
+        stale_row.detail
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn devmap_probe_rejects_missing_or_mismatched_host_contract_version() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let owner = OwnerSchemas::compiled();
+    let tmp = std::env::temp_dir().join(format!(
+        "dc-parity-devmap-host-contract-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let make_script = |name: &str, body: &str| -> PathBuf {
+        let p = tmp.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+
+    // 1. doctor --json reports wrong host_contract_version -> Stale
+    let stale_doctor = make_script(
+        "devmap-stale-doctor",
+        &format!(
+            "if [ \"$1\" = \"doctor\" ]; then\n  echo '{{\"expected_schema_version\":{},\"code_graph_schema_version\":{},\"host_contract_version\":{},\"version\":\"0.2.5\"}}'\n  exit 0\nfi\nif [ \"$1\" = \"--version\" ]; then\n  echo 'devmap 0.2.5 (store schema {}, extract schema {}, stack lease format {})'\n  exit 0\nfi\nexit 1",
+            owner.store,
+            owner.code_graph,
+            owner.host_contract + 1,
+            owner.store,
+            owner.extract,
+            owner.lease
+        ),
+    );
+    let row = devmap_row(Some(&stale_doctor), None, &owner);
+    assert_eq!(row.verdict, Verdict::Stale, "{}", row.detail);
+    assert!(row.detail.contains("host contract"), "{}", row.detail);
+
+    // 2. doctor --json omits host_contract_version and status fails -> Unverifiable
+    let missing_hc = make_script(
+        "devmap-missing-hc",
+        &format!(
+            "if [ \"$1\" = \"doctor\" ]; then\n  echo '{{\"expected_schema_version\":{},\"code_graph_schema_version\":{},\"version\":\"0.2.5\"}}'\n  exit 0\nfi\nif [ \"$1\" = \"--version\" ]; then\n  echo 'devmap 0.2.5 (store schema {}, extract schema {}, stack lease format {})'\n  exit 0\nfi\nexit 1",
+            owner.store, owner.code_graph, owner.store, owner.extract, owner.lease
+        ),
+    );
+    let row = devmap_row(Some(&missing_hc), None, &owner);
+    assert_eq!(row.verdict, Verdict::Unverifiable, "{}", row.detail);
+    assert!(row.detail.contains("host contract"), "{}", row.detail);
+
+    // 3. doctor fails; status --json fallback reports wrong host_contract_version -> Stale
+    let stale_status = make_script(
+        "devmap-stale-status",
+        &format!(
+            "if [ \"$1\" = \"--version\" ]; then\n  echo 'devmap 0.2.5 (store schema {}, extract schema {}, stack lease format {})'\n  exit 0\nfi\nif [ \"$1\" = \"status\" ]; then\n  echo '{{\"expected_schema_version\":{},\"host_contract_version\":{}}}'\n  exit 0\nfi\nexit 1",
+            owner.store,
+            owner.extract,
+            owner.lease,
+            owner.store,
+            owner.host_contract + 1
+        ),
+    );
+    let row = devmap_row(Some(&stale_status), None, &owner);
+    assert_eq!(row.verdict, Verdict::Stale, "{}", row.detail);
+    assert!(row.detail.contains("host contract"), "{}", row.detail);
+
+    // 4. doctor fails; status --json fallback reports matching host_contract_version -> Match
+    let ok_status = make_script(
+        "devmap-ok-status",
+        &format!(
+            "if [ \"$1\" = \"--version\" ]; then\n  echo 'devmap 0.2.5 (store schema {}, extract schema {}, stack lease format {})'\n  exit 0\nfi\nif [ \"$1\" = \"status\" ]; then\n  echo '{{\"expected_schema_version\":{},\"host_contract_version\":{}}}'\n  exit 0\nfi\nexit 1",
+            owner.store, owner.extract, owner.lease, owner.store, owner.host_contract
+        ),
+    );
+    let row = devmap_row(Some(&ok_status), None, &owner);
+    assert_eq!(row.verdict, Verdict::Match, "{}", row.detail);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn pin_checks_detect_drift_across_all_newly_added_constants_and_vendored_host_contract() {
+    let owner = OwnerSchemas::compiled();
+    let tmp = std::env::temp_dir().join(format!("dc-parity-pin-drift-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let fake_dc = tmp.join("DevCouncil");
+    let fake_manvi = tmp.join("Manvi");
+    std::fs::create_dir_all(fake_dc.join("protocols/schema-versions")).unwrap();
+    std::fs::create_dir_all(fake_manvi.join("scripts")).unwrap();
+
+    // Copy real v1.json so manifest row matches.
+    std::fs::copy(
+        devcouncil_root().join("protocols/schema-versions/v1.json"),
+        fake_dc.join("protocols/schema-versions/v1.json"),
+    )
+    .unwrap();
+
+    let write_all_constants = |overrides: &[(&str, i64)]| {
+        let val = |label: &str, default: i64| -> i64 {
+            overrides
+                .iter()
+                .find(|(k, _)| *k == label)
+                .map(|(_, v)| *v)
+                .unwrap_or(default)
+        };
+        let files: Vec<(&str, String)> = vec![
+            (
+                "rust/devmap-store/src/schema.rs",
+                format!(
+                    "pub const CURRENT_SCHEMA_VERSION: i32 = {};\npub const MIN_READER_SCHEMA_VERSION: i32 = {};\n",
+                    val("devmap store", owner.store),
+                    val("devmap min_reader", owner.min_reader_store),
+                ),
+            ),
+            (
+                "rust/devmap-extract/src/cache.rs",
+                format!(
+                    "pub const EXTRACTION_SCHEMA_VERSION: &str = \"{}\";\n",
+                    val("devmap-extract", owner.extract),
+                ),
+            ),
+            (
+                "rust/devmap-query/src/code_graph.rs",
+                format!(
+                    "pub const CODE_GRAPH_SCHEMA_VERSION: u32 = {};\n",
+                    val("code_graph", owner.code_graph),
+                ),
+            ),
+            (
+                "rust/devmap-resolve/src/resolver/resolve_all.rs",
+                format!(
+                    "pub const RESOLUTION_REUSE_EPOCH: &str = \"{}\";\n",
+                    val("resolution_reuse_epoch", owner.resolution_reuse_epoch),
+                ),
+            ),
+            (
+                "rust/devmap-query/src/stacked.rs",
+                format!(
+                    "pub const STACK_FORMAT_VERSION: u32 = {};\n",
+                    val("stack lease", owner.lease),
+                ),
+            ),
+            (
+                "rust/devmap-query/src/contract.rs",
+                format!(
+                    "pub const HOST_CONTRACT_VERSION: u32 = {};\n",
+                    val("host contract", owner.host_contract),
+                ),
+            ),
+            (
+                "rust/dc-store/src/lib.rs",
+                format!(
+                    "pub const SCHEMA_VERSION: u32 = {};\n",
+                    val("dc-store", owner.dc_store),
+                ),
+            ),
+            (
+                "rust/dc-store/src/workbench/mod.rs",
+                format!(
+                    "pub const WORKBENCH_SCHEMA: i64 = {};\n",
+                    val("workbench", owner.workbench),
+                ),
+            ),
+            (
+                "rust/dc-verify/src/wire_gen.rs",
+                format!(
+                    "pub const SCHEMA_VERSION: u32 = {};\n",
+                    val("dc-verify", owner.dc_verify),
+                ),
+            ),
+            (
+                "rust/dc-evidence/src/lib.rs",
+                format!(
+                    "pub const SCHEMA_VERSION: u32 = {};\n",
+                    val("dc-evidence", owner.dc_evidence),
+                ),
+            ),
+            (
+                "rust/dc-grep/src/lib.rs",
+                format!(
+                    "pub const SCHEMA_VERSION: u32 = {};\n",
+                    val("dc-grep", owner.dc_grep),
+                ),
+            ),
+            (
+                "rust/dc-grep/src/index.rs",
+                format!(
+                    "pub const CACHE_SCHEMA: u32 = {};\n",
+                    val("dc-grep cache", owner.dc_grep_cache),
+                ),
+            ),
+            (
+                "rust/dc-grep/src/lexical/store.rs",
+                format!(
+                    "pub const SCHEMA: u32 = {};\n",
+                    val("dc-grep lexical_store", owner.dc_grep_lexical_store),
+                ),
+            ),
+            (
+                "rust/dc-grep/src/lexical/ingest.rs",
+                format!(
+                    "pub(crate) const ENCODED_SCHEMA: u32 = {};\n",
+                    val("dc-grep lexical_encoded", owner.dc_grep_lexical_encoded),
+                ),
+            ),
+        ];
+        for (rel, content) in files {
+            let full = fake_dc.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, content).unwrap();
+        }
+    };
+
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&fake_dc)
+            .env("GIT_AUTHOR_NAME", "dc-parity-test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "dc-parity-test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git must run");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    git(&["init", "-q"]);
+    write_all_constants(&[]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "baseline matching all 15 constants"]);
+    let rev_ok = git(&["rev-parse", "HEAD"]);
+
+    let run_for_rev = |rev: &str| {
+        std::fs::write(
+            fake_manvi.join("scripts/module-pins.txt"),
+            format!("DevCouncil\thttps://example.invalid/DevCouncil.git\t{rev}\n"),
+        )
+        .unwrap();
+        let report = run_parity(&Options {
+            devcouncil: Some(fake_dc.clone()),
+            waylode: Some(tmp.join("absent-waylode")),
+            manvi: Some(fake_manvi.clone()),
+            jarvis: Some(tmp.join("absent-jarvis")),
+            app: tmp.join("absent.app"),
+            devmap_bin: None,
+            dcstore_bin: None,
+            dcverify_bin: None,
+            dcgrep_bin: None,
+            waylode_mcp_bin: None,
+            ..Default::default()
+        });
+        report
+            .rows
+            .into_iter()
+            .find(|r| r.reader == "Manvi pin (scripts/module-pins.txt)")
+            .expect("Manvi pin row must exist")
+    };
+
+    // Baseline commit matches all 15 constants
+    let baseline_row = run_for_rev(&rev_ok);
+    assert_eq!(
+        baseline_row.verdict,
+        Verdict::Match,
+        "baseline pin must match: {}",
+        baseline_row.detail
+    );
+
+    // Every newly added PIN_SPECS constant (host_contract + 9 previously unchecked constants)
+    // must cause a Stale verdict when it drifts.
+    let newly_added = [
+        ("host contract", owner.host_contract + 1),
+        ("devmap min_reader", owner.min_reader_store + 1),
+        ("code_graph", owner.code_graph + 1),
+        ("resolution_reuse_epoch", owner.resolution_reuse_epoch + 1),
+        ("dc-verify", owner.dc_verify + 1),
+        ("dc-evidence", owner.dc_evidence + 1),
+        ("dc-grep", owner.dc_grep + 1),
+        ("dc-grep cache", owner.dc_grep_cache + 1),
+        ("dc-grep lexical_store", owner.dc_grep_lexical_store + 1),
+        ("dc-grep lexical_encoded", owner.dc_grep_lexical_encoded + 1),
+    ];
+
+    for (label, drifted_val) in newly_added {
+        write_all_constants(&[(label, drifted_val)]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", &format!("drift {label}")]);
+        let rev_drifted = git(&["rev-parse", "HEAD"]);
+        let row = run_for_rev(&rev_drifted);
+        assert_eq!(
+            row.verdict,
+            Verdict::Stale,
+            "pin drift on {label} must be Stale, got {:?}: {}",
+            row.verdict,
+            row.detail
+        );
+        assert!(
+            row.detail.contains(label),
+            "pin drift detail for {label} must name it: {}",
+            row.detail
+        );
+    }
+
+    // Waylode vendored crates must also detect HOST_CONTRACT_VERSION drift.
+    let fake_waylode = tmp.join("Waylode");
+    let vendored = fake_waylode.join("src-tauri").join("vendored");
+    let copy_vendored = |rel: &str| {
+        let src = fake_dc.join("rust").join(rel);
+        let dst = vendored.join(rel);
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::copy(src, dst).unwrap();
+    };
+    write_all_constants(&[]);
+    for rel in [
+        "devmap-store/src/schema.rs",
+        "dc-store/src/lib.rs",
+        "dc-store/src/workbench/mod.rs",
+        "devmap-extract/src/cache.rs",
+        "devmap-query/src/code_graph.rs",
+        "devmap-resolve/src/resolver/resolve_all.rs",
+        "devmap-query/src/stacked.rs",
+        "devmap-query/src/contract.rs",
+        "dc-evidence/src/lib.rs",
+    ] {
+        copy_vendored(rel);
+    }
+    let ok_vendored = vendored_crates_row(Some(&fake_waylode), &owner);
+    assert_eq!(
+        ok_vendored.verdict,
+        Verdict::Match,
+        "{}",
+        ok_vendored.detail
+    );
+
+    std::fs::write(
+        vendored.join("devmap-query/src/contract.rs"),
+        format!(
+            "pub const HOST_CONTRACT_VERSION: u32 = {};\n",
+            owner.host_contract + 1
+        ),
+    )
+    .unwrap();
+    let stale_vendored = vendored_crates_row(Some(&fake_waylode), &owner);
+    assert_eq!(
+        stale_vendored.verdict,
+        Verdict::Stale,
+        "{}",
+        stale_vendored.detail
+    );
+    assert!(
+        stale_vendored.detail.contains("host contract"),
+        "{}",
+        stale_vendored.detail
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn manvi_pin_checks_dc_verify_schema_and_flags_stale_pin() {
     let tmp = std::env::temp_dir().join(format!("dc-parity-pin-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -325,7 +755,54 @@ fn manvi_pin_checks_dc_verify_schema_and_flags_stale_pin() {
         let files = [
             (
                 "rust/devmap-store/src/schema.rs",
-                format!("pub const CURRENT_SCHEMA_VERSION: i32 = {};\n", owner.store),
+                format!(
+                    "pub const CURRENT_SCHEMA_VERSION: i32 = {};\npub const MIN_READER_SCHEMA_VERSION: i32 = {};\n",
+                    owner.store, owner.min_reader_store
+                ),
+            ),
+            (
+                "rust/devmap-query/src/code_graph.rs",
+                format!(
+                    "pub const CODE_GRAPH_SCHEMA_VERSION: u32 = {};\n",
+                    owner.code_graph
+                ),
+            ),
+            (
+                "rust/devmap-resolve/src/resolver/resolve_all.rs",
+                format!(
+                    "pub const RESOLUTION_REUSE_EPOCH: &str = \"{}\";\n",
+                    owner.resolution_reuse_epoch
+                ),
+            ),
+            (
+                "rust/devmap-query/src/contract.rs",
+                format!(
+                    "pub const HOST_CONTRACT_VERSION: u32 = {};\n",
+                    owner.host_contract
+                ),
+            ),
+            (
+                "rust/dc-evidence/src/lib.rs",
+                format!("pub const SCHEMA_VERSION: u32 = {};\n", owner.dc_evidence),
+            ),
+            (
+                "rust/dc-grep/src/lib.rs",
+                format!("pub const SCHEMA_VERSION: u32 = {};\n", owner.dc_grep),
+            ),
+            (
+                "rust/dc-grep/src/index.rs",
+                format!("pub const CACHE_SCHEMA: u32 = {};\n", owner.dc_grep_cache),
+            ),
+            (
+                "rust/dc-grep/src/lexical/store.rs",
+                format!("pub const SCHEMA: u32 = {};\n", owner.dc_grep_lexical_store),
+            ),
+            (
+                "rust/dc-grep/src/lexical/ingest.rs",
+                format!(
+                    "pub(crate) const ENCODED_SCHEMA: u32 = {};\n",
+                    owner.dc_grep_lexical_encoded
+                ),
             ),
             (
                 "rust/dc-store/src/lib.rs",

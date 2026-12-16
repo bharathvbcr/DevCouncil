@@ -385,3 +385,212 @@ func slicesContains(haystack []string, needle string) bool {
 	}
 	return false
 }
+
+func TestReviewerRequiredOnHardRequiresSignedReviewWithoutLLMCriterion(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "docs/rubric.md"), []byte(rubricBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSigners(t, root, testKeyID, testPriv)
+	signers, err := dc.LoadReviewSigners(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := verify.DefaultVerificationConfig()
+	cfg.Rigor.ReviewerRequiredOnHard = true
+
+	baseInput := func(difficulty string, reviews verify.ReviewEvidence) verify.Input {
+		return verify.Input{
+			Task: &store.Task{
+				ID:            "TASK-HARD-REVIEW",
+				Difficulty:    difficulty,
+				PlannedFiles:  []dc.PlannedFile{{Path: "src/app.go", AllowedChange: dc.ChangeModify}},
+				ExpectedTests: []string{"go test ./..."},
+			},
+			Root:               root,
+			GateMode:           "enforce",
+			Difficulty:         difficulty,
+			AllowNoRigor:       true,
+			ChangedFiles:       []string{"src/app.go"},
+			DiffContent:        "diff --git a/src/app.go b/src/app.go\n",
+			WorkPresent:        true,
+			VerificationConfig: cfg,
+			Reviews:            reviews,
+			RunCommand: func(string) verify.CommandOutcome {
+				return verify.CommandOutcome{ExitCode: 0, Stdout: "ok  \texample.com/p\t0.01s\n", OutputCaptured: true}
+			},
+		}
+	}
+
+	// Hard task with no signed review -> blocking llm_review_unproven in enforce and advisory modes.
+	noReview := verify.ReviewEvidence{
+		Subject: reviewedSubject,
+		Root:    root,
+		Signers: signers,
+	}
+	gaps, meta := verify.Run(context.Background(), baseInput("hard", noReview))
+	res := verify.ToMCP("TASK-HARD-REVIEW", gaps, meta)
+	if res.Status != "blocked" || res.Passed {
+		t.Fatalf("hard task without signed review: status=%q passed=%v, want blocked/false", res.Status, res.Passed)
+	}
+	reviewGaps := gapsByType(gaps)["llm_review_unproven"]
+	if len(reviewGaps) != 1 || !reviewGaps[0].Blocking {
+		t.Fatalf("want 1 blocking llm_review_unproven gap, got %+v", reviewGaps)
+	}
+	if advStatus, advPassed := verify.StatusFromGaps(gaps, "advisory"); advStatus != "blocked" || advPassed {
+		t.Fatalf("advisory mode must not demote llm_review_unproven: status=%q passed=%v", advStatus, advPassed)
+	}
+
+	// Hard task with valid signed review matching current working-tree subject -> clean pass.
+	rec := goodReview()
+	rec.TaskID = "TASK-HARD-REVIEW"
+	rec.AcceptanceCriterionID = "HARD-REVIEW"
+	withValidReview := verify.ReviewEvidence{
+		Subject:     reviewedSubject,
+		TaskReviews: []store.StoredReview{stored(10, rec)},
+		Root:        root,
+		Signers:     signers,
+	}
+	passGaps, passMeta := verify.Run(context.Background(), baseInput("hard", withValidReview))
+	passRes := verify.ToMCP("TASK-HARD-REVIEW", passGaps, passMeta)
+	if passRes.Status != "verified" || !passRes.Passed {
+		t.Fatalf("hard task with valid signed review: status=%q passed=%v gaps=%+v reasons=%v",
+			passRes.Status, passRes.Passed, passGaps, passRes.DegradedReasons)
+	}
+	if got := gapsByType(passGaps)["llm_review_unproven"]; len(got) != 0 {
+		t.Fatalf("unexpected llm_review_unproven gaps: %+v", got)
+	}
+
+	// Easy task with reviewer_required_on_hard=true and no review -> passes cleanly.
+	easyGaps, easyMeta := verify.Run(context.Background(), baseInput("easy", noReview))
+	easyRes := verify.ToMCP("TASK-HARD-REVIEW", easyGaps, easyMeta)
+	if easyRes.Status != "verified" || !easyRes.Passed {
+		t.Fatalf("easy task should not require hard review: status=%q passed=%v gaps=%+v", easyRes.Status, easyRes.Passed, easyGaps)
+	}
+}
+
+func TestCoarseAcceptanceProofModeControlsVerdictDegradation(t *testing.T) {
+	makeInput := func(mode, difficulty string) verify.Input {
+		cfg := verify.DefaultVerificationConfig()
+		cfg.Rigor.CoarseAcceptanceProof = mode
+		return verify.Input{
+			Task: &store.Task{
+				ID:                     "TASK-COARSE-MODE",
+				Difficulty:             difficulty,
+				RequirementIDs:         []string{"REQ-1"},
+				AcceptanceCriterionIDs: []string{"AC-1"},
+				PlannedFiles:           []dc.PlannedFile{{Path: "src/a.go", AllowedChange: dc.ChangeModify}},
+				ExpectedTests:          []string{"go test ./..."},
+			},
+			GateMode:           "enforce",
+			Difficulty:         difficulty,
+			AllowNoRigor:       true,
+			ChangedFiles:       []string{"src/a.go"},
+			DiffContent:        "diff --git a/src/a.go b/src/a.go\n",
+			WorkPresent:        true,
+			VerificationConfig: cfg,
+			RunCommand: func(string) verify.CommandOutcome {
+				return verify.CommandOutcome{ExitCode: 0, Stdout: "ok  \texample.com/p\t0.01s\n", OutputCaptured: true}
+			},
+			Requirements: store.LinkedRequirements{Requirements: []dc.Requirement{{
+				ID: "REQ-1", Priority: dc.PriorityHigh, Source: dc.SourceUser,
+				AcceptanceCriteria: []dc.AcceptanceCriterion{
+					{ID: "AC-1", Description: "unit tested", Method: dc.VerifyUnitTest, Required: true},
+				},
+			}}},
+		}
+	}
+
+	// Enforce mode refuses a coarse, task-level pass for a criterion with no
+	// mapped test_targets (#286): the criterion blocks and no coarse pass is
+	// recorded. verification.rigor.coarse_acceptance_proof only decides whether
+	// a recorded coarse pass degrades the verdict, so no value of it, on any
+	// difficulty, may turn that refusal into a pass.
+	cases := []struct {
+		mode       string
+		difficulty string
+	}{
+		{mode: "off", difficulty: "easy"},
+		{mode: "off", difficulty: "hard"},
+		{mode: "never", difficulty: "hard"},
+		{mode: "hard", difficulty: "easy"},
+		{mode: "hard", difficulty: "hard"},
+		{mode: "always", difficulty: "easy"},
+		{mode: "always", difficulty: "hard"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.mode+"_"+tc.difficulty, func(t *testing.T) {
+			gaps, meta := verify.Run(context.Background(), makeInput(tc.mode, tc.difficulty))
+			res := verify.ToMCP("TASK-COARSE-MODE", gaps, meta)
+			if coarse := gapsByType(gaps)["coarse_acceptance_proof"]; len(coarse) != 0 {
+				t.Fatalf("mode=%q difficulty=%q: enforce mode must not record a coarse pass, got %+v",
+					tc.mode, tc.difficulty, coarse)
+			}
+			unproven := gapsByType(gaps)["acceptance_criteria_unproven"]
+			if len(unproven) != 1 || !unproven[0].Blocking {
+				t.Fatalf("mode=%q difficulty=%q: want 1 blocking acceptance_criteria_unproven gap, got %+v",
+					tc.mode, tc.difficulty, unproven)
+			}
+			if res.Status != "blocked" || res.Passed {
+				t.Fatalf("mode=%q difficulty=%q: got status=%q passed=%v, want blocked/false",
+					tc.mode, tc.difficulty, res.Status, res.Passed)
+			}
+		})
+	}
+}
+
+func TestEffortHeuristicsMinAddedLinesPerPlannedFile(t *testing.T) {
+	const twoLineDiff = `diff --git a/src/small.rs b/src/small.rs
+--- a/src/small.rs
++++ b/src/small.rs
+@@ -1,0 +1,2 @@
++pub fn answer() -> i32 { 42 }
++pub fn double(x: i32) -> i32 { x * 2 }
+`
+	makeInput := func(difficulty string) verify.Input {
+		cfg := verify.DefaultVerificationConfig()
+		cfg.Rigor.EffortHeuristics = "hard"
+		cfg.Rigor.MinAddedLinesPerPlannedFile = 5
+		return verify.Input{
+			Task: &store.Task{
+				ID:            "TASK-EFFORT",
+				Difficulty:    difficulty,
+				PlannedFiles:  []dc.PlannedFile{{Path: "src/small.rs", AllowedChange: dc.ChangeModify}},
+				ExpectedTests: []string{"go test ./..."},
+			},
+			GateMode:           "enforce",
+			Difficulty:         difficulty,
+			ChangedFiles:       []string{"src/small.rs"},
+			DiffContent:        twoLineDiff,
+			WorkPresent:        true,
+			VerificationConfig: cfg,
+			Rigor:              dcverify.New(testsupport.DCVerify(t), t.TempDir()),
+			RunCommand: func(string) verify.CommandOutcome {
+				return verify.CommandOutcome{ExitCode: 0, Stdout: "ok  \texample.com/p\t0.01s\n", OutputCaptured: true}
+			},
+		}
+	}
+
+	hardGaps, _ := verify.Run(context.Background(), makeInput("hard"))
+	hardLow := gapsByType(hardGaps)["low_substance"]
+	if len(hardLow) != 1 {
+		t.Fatalf("hard task below min_added_lines_per_planned_file: got %d low_substance gaps (all=%+v), want 1",
+			len(hardLow), hardGaps)
+	}
+	if hardLow[0].File == nil || *hardLow[0].File != "src/small.rs" {
+		t.Errorf("low_substance gap file = %v, want src/small.rs", hardLow[0].File)
+	}
+	if !strings.Contains(hardLow[0].Description, "min_added_lines_per_planned_file") {
+		t.Errorf("low_substance description = %q, want mention of min_added_lines_per_planned_file", hardLow[0].Description)
+	}
+
+	easyGaps, _ := verify.Run(context.Background(), makeInput("easy"))
+	if easyLow := gapsByType(easyGaps)["low_substance"]; len(easyLow) != 0 {
+		t.Fatalf("easy task with effort_heuristics=hard should emit no threshold gap, got %+v", easyLow)
+	}
+}

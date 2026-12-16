@@ -176,6 +176,15 @@ func NewServer(cfg ServerConfig) *Server {
 		stateStore = NewMemoryPRStateStore()
 	}
 
+	if cfg.GitHub != nil {
+		if _, already := cfg.GitHub.(*ScrubbingGitHubClient); !already {
+			cfg.GitHub = &ScrubbingGitHubClient{
+				Inner:    cfg.GitHub,
+				Scrubber: cfg.Scrubber,
+			}
+		}
+	}
+
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:          cfg,
@@ -591,13 +600,21 @@ func (s *Server) processJob(job prGateJob) {
 		return
 	}
 
+	// finalEgressFailedClosed records whether the publish boundary replaced the
+	// final PR Gate verdict with its fail-closed Check Run because scrubbing
+	// failed there. Such a run is degraded: it never advances the baseline.
+	finalEgressFailedClosed := false
 	publishPRGateFinal := func(req CheckRunRequest) (int64, error) {
 		var resp *CheckRunResponse
 		var postErr error
+		publishCtx, egress := withEgressScrubOutcome(ctx)
 		if checkRunID > 0 {
-			resp, postErr = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, job.owner, job.repoName, checkRunID, req)
+			resp, postErr = s.cfg.GitHub.UpdateCheckRun(publishCtx, installToken, job.owner, job.repoName, checkRunID, req)
 		} else {
-			resp, postErr = s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, req)
+			resp, postErr = s.cfg.GitHub.CreateCheckRun(publishCtx, installToken, job.owner, job.repoName, req)
+		}
+		if egress.failedClosed() {
+			finalEgressFailedClosed = true
 		}
 		if postErr != nil {
 			// Clear delivery ID on upstream GitHub failure so redelivery can retry (C4).
@@ -708,7 +725,7 @@ func (s *Server) processJob(job prGateJob) {
 	// Advance the incremental baseline only on an accepted (success) verdict.
 	// A blocking but non-degraded failure must stay inside the next run's
 	// range, or its unresolved findings would drop out of enforcement.
-	if postErr == nil && stage1.nonDegraded && prGateReq.Conclusion == "success" && !job.isSuperseded() && s.stateStore != nil && job.prKey.valid() {
+	if postErr == nil && stage1.nonDegraded && !finalEgressFailedClosed && prGateReq.Conclusion == "success" && !job.isSuperseded() && s.stateStore != nil && job.prKey.valid() {
 		mergeBase := report.MergeBaseSHA
 		if !gitrev.IsSHA40(mergeBase) {
 			mergeBase = ""
@@ -943,9 +960,17 @@ func (s *Server) runStage2MeteredReview(ctx context.Context, job prGateJob, ent 
 	// NEVER merges the pull request.
 	if ent.AutoFixAllowed && !isFork && s.cfg.AutoFixPusher != nil &&
 		out.AutoFix != nil && out.AutoFix.Verified && out.AutoFix.RigorPassed && out.AutoFix.DevMapPassed {
+		// The commit message is the only free text this push publishes: scrub
+		// it at this boundary too, and push nothing if scrubbing fails.
+		patch := out.AutoFix.Patch
+		scrubbedMsg, scrubErr := s.cfg.Scrubber.Scrub(ctx, patch.CommitMessage)
+		if scrubErr != nil {
+			return
+		}
+		patch.CommitMessage = scrubbedMsg
 		writeToken, tokenErr := s.cfg.GitHub.CreateWriteInstallationToken(ctx, job.installation.ID, job.repoName)
 		if tokenErr == nil && writeToken != "" {
-			_ = s.cfg.AutoFixPusher.PushAutoFix(ctx, writeToken, job.owner, job.repoName, job.headRef, out.AutoFix.Patch)
+			_ = s.cfg.AutoFixPusher.PushAutoFix(ctx, writeToken, job.owner, job.repoName, job.headRef, patch)
 		}
 	}
 }
@@ -1260,13 +1285,9 @@ func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report
 	}
 
 	title := buildCheckTitle(scrubbed, conclusion, isDegraded)
-	summary := rendered.Markdown
-	if len(summary) > MaxCheckRunSummaryBytes {
-		summary = summary[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
-	}
+	summary := enforceMaxSummaryBytes(rendered.Markdown)
 
 	annotations := buildCheckAnnotations(scrubbed)
-
 	return CheckRunRequest{
 		Name:       CheckRunName,
 		HeadSHA:    headSHA,

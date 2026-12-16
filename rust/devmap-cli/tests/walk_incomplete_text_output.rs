@@ -27,6 +27,9 @@ fn run_text(root: &Path, args: &[&str]) -> String {
     let out = Command::new(devmap())
         .args(args)
         .current_dir(root)
+        // Text mode prints a freshness-unverified footer when the lazy walk's
+        // 30 ms default cancels on a loaded host; give it room to finish.
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
         .output()
         .unwrap_or_else(|error| panic!("devmap {args:?}: {error}"));
     assert!(

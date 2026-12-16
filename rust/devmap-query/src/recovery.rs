@@ -875,12 +875,12 @@ pub fn path_exhausted_hint(
     let reason = format!(
         "search from {from:?} to {to:?} stopped at {limits} after visiting \
          {visited} nodes without reaching the target; whether a path exists \
-         is unknown — retry with a larger max_depth"
+         is unknown — retry with a larger depth"
     );
     let hint = RecoveryHint {
         kind: RecoveryKind::PathExhausted,
         message: format!(
-            "Traversal stopped at {limits} after visiting {visited} nodes. Increase max_depth to search deeper."
+            "Traversal stopped at {limits} after visiting {visited} nodes. Increase depth to search deeper."
         ),
         suggestions: Vec::new(),
         next_tool: Some("devmap_trace".to_string()),

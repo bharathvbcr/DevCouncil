@@ -2,7 +2,7 @@ use devmap_store::Store;
 
 use crate::cli::Cli;
 use crate::daemon_client::{try_query, DaemonQueryOutcome};
-use crate::output::emit_json;
+use crate::output::{emit_json, sanitize_terminal_text};
 use crate::{on_command_stack, write_stdout_raw};
 
 #[derive(clap::Args)]
@@ -84,7 +84,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 false,
             ));
             attach_session_log_warning(&mut payload, &db);
-            emit_json(cli, &serde_json::Value::Object(payload))?;
+            emit_status(cli, &serde_json::Value::Object(payload))?;
             return Ok(());
         }
     }
@@ -137,7 +137,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                         false,
                     ));
                     attach_session_log_warning(&mut payload, &cli.db());
-                    emit_json(cli, &serde_json::Value::Object(payload))?;
+                    emit_status(cli, &serde_json::Value::Object(payload))?;
                     return Ok(());
                 }
                 Err(err) => {
@@ -172,7 +172,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                         attach_session_log_warning(obj, &cli.db());
                     }
                     extend_host_contract(&mut payload, None, None);
-                    emit_json(cli, &payload)?;
+                    emit_status(cli, &payload)?;
                     return Ok(());
                 }
             }
@@ -215,7 +215,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             attach_session_log_warning(obj, &cli.db());
         }
         extend_host_contract(&mut payload, None, None);
-        emit_json(cli, &payload)?;
+        emit_status(cli, &payload)?;
         return Ok(());
     };
     if stored_schema != devmap_store::CURRENT_SCHEMA_VERSION {
@@ -299,11 +299,12 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     // falling through is awkward; re-exec status.
                     let exe = std::env::current_exe()?;
                     let mut cmd = std::process::Command::new(exe);
-                    cmd.arg("--json")
-                        .arg("--max-json-bytes")
-                        .arg(cli.max_json_bytes.to_string())
-                        .arg("--db")
-                        .arg(cli.db());
+                    if cli.json {
+                        cmd.arg("--json")
+                            .arg("--max-json-bytes")
+                            .arg(cli.max_json_bytes.to_string());
+                    }
+                    cmd.arg("--db").arg(cli.db());
                     if no_freshness_walk {
                         cmd.arg("--no-freshness-walk");
                     }
@@ -323,7 +324,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             }
         }
         extend_host_contract(&mut payload, Some(version), None);
-        emit_json(cli, &payload)?;
+        emit_status(cli, &payload)?;
         return Ok(());
     }
     // A store whose only fault is its full-text index may be unopenable by the
@@ -394,7 +395,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                                 true,
                             ));
                         }
-                        emit_json(cli, &payload)?;
+                        emit_status(cli, &payload)?;
                         return Ok(());
                     }
                 }
@@ -402,7 +403,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 if let Some(obj) = payload.as_object_mut() {
                     obj.extend(host_contract_fields(Some(stored_schema), None, false, true));
                 }
-                emit_json(cli, &payload)?;
+                emit_status(cli, &payload)?;
                 return Ok(());
             }
         }
@@ -474,8 +475,184 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         false,
     ));
     attach_session_log_warning(&mut payload, &cli.db());
-    emit_json(cli, &serde_json::Value::Object(payload))?;
+    emit_status(cli, &serde_json::Value::Object(payload))?;
     Ok(())
+}
+
+fn emit_status(cli: &Cli, payload: &serde_json::Value) -> anyhow::Result<()> {
+    if cli.json {
+        emit_json(cli, payload)
+    } else {
+        for line in render_status_text(payload).lines() {
+            outln!("{line}");
+        }
+        Ok(())
+    }
+}
+
+fn capped_sanitized(text: &str, max_chars: usize) -> String {
+    let clean = sanitize_terminal_text(text.trim());
+    let mut chars = clean.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}… (full detail: --json)", head.trim_end())
+    } else {
+        head
+    }
+}
+
+/// Render a compact, bounded (< 2 KiB), terminal-sanitized text summary of
+/// `devmap status` for human and agent interactive use.
+fn render_status_text(payload: &serde_json::Value) -> String {
+    let query_ready = payload["query_ready"].as_bool().unwrap_or(false);
+    let reader_ready = payload["reader_ready"].as_bool().unwrap_or(false);
+    let schema_relation =
+        sanitize_terminal_text(payload["schema_relation"].as_str().unwrap_or("unknown"));
+    let schema_ver = match payload["schema_version"].as_i64() {
+        Some(v) => format!("v{v}"),
+        None => "none".to_string(),
+    };
+    let expected_ver = payload["expected_schema_version"]
+        .as_i64()
+        .map(|v| format!("v{v}"))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "status: {} (reader_ready={reader_ready}, schema={schema_ver} {schema_relation}, expected={expected_ver})",
+        if query_ready { "ready" } else { "not ready" }
+    ));
+
+    let generation = payload["generation_id"]
+        .as_u64()
+        .map(|g| g.to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let nodes = payload["node_count"].as_u64().unwrap_or(0);
+    let edges = payload["edge_count"].as_u64().unwrap_or(0);
+    let pending = payload["pending_count"].as_u64().unwrap_or(0);
+    lines.push(format!(
+        "generation: {generation}  nodes: {nodes}  edges: {edges}  pending: {pending}"
+    ));
+
+    if let Some(db_path) = payload["db_path"].as_str() {
+        let stacked = if payload
+            .get("stacked")
+            .is_some_and(serde_json::Value::is_object)
+        {
+            " (stacked)"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "store: {}{stacked}",
+            capped_sanitized(db_path, 200)
+        ));
+    }
+
+    let is_fresh = payload["is_fresh"].as_bool().unwrap_or(false);
+    let sf = &payload["source_freshness"];
+    let sf_state = match sf.get("fresh").and_then(serde_json::Value::as_bool) {
+        Some(true) => "fresh",
+        Some(false) => "stale",
+        None => "unverified",
+    };
+    let sf_reason = sf
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|r| format!(" — {}", capped_sanitized(r, 200)))
+        .unwrap_or_default();
+    lines.push(format!(
+        "freshness: {sf_state} (is_fresh={is_fresh}){sf_reason}"
+    ));
+
+    let rebuild_required = payload["rebuild_required"].as_bool().unwrap_or(false);
+    let rebuild_reason = payload["rebuild_reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|r| format!(" ({})", capped_sanitized(r, 180)))
+        .unwrap_or_default();
+    let auto_rebuilt = if payload["auto_rebuilt"].as_bool().unwrap_or(false) {
+        " [auto_rebuilt]"
+    } else {
+        ""
+    };
+    let auto_rebuild_err = payload["auto_rebuild_error"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|e| format!("; auto_rebuild_error: {}", capped_sanitized(e, 160)))
+        .unwrap_or_default();
+    lines.push(format!(
+        "rebuild: {}{rebuild_reason}{auto_rebuilt}{auto_rebuild_err}",
+        if rebuild_required {
+            "required"
+        } else {
+            "not required"
+        }
+    ));
+
+    if let Some(gaps) = payload
+        .get("coverage_gaps")
+        .and_then(serde_json::Value::as_object)
+    {
+        let bucket_total = |key: &str| -> u64 {
+            gaps.get(key)
+                .and_then(|b| b.get("total"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+        };
+        let parse_failed = bucket_total("parse_failed");
+        let pattern_recovered = bucket_total("pattern_recovered");
+        let discovery_refused = bucket_total("discovery_refused");
+        let budget_refused = payload
+            .get("budget_refused")
+            .and_then(|b| b.get("total"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        if parse_failed == 0
+            && pattern_recovered == 0
+            && discovery_refused == 0
+            && budget_refused == 0
+        {
+            lines.push("coverage_gaps: none".to_string());
+        } else {
+            lines.push(format!(
+                "coverage_gaps: parse_failed={parse_failed}, pattern_recovered={pattern_recovered}, discovery_refused={discovery_refused}, budget_refused={budget_refused} (details: devmap status --json)"
+            ));
+        }
+    } else {
+        lines.push("coverage_gaps: unmeasured".to_string());
+    }
+
+    let quarantined = payload["quarantined_count"].as_u64().unwrap_or(0);
+    if quarantined > 0 {
+        lines.push(format!("quarantined: {quarantined} path(s)"));
+    }
+
+    if payload["search_index_damaged"].as_bool().unwrap_or(false) {
+        lines.push("search_index: damaged".to_string());
+    }
+
+    if let Some(reason) = payload["degraded_reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("degraded: {}", capped_sanitized(reason, 240)));
+    }
+
+    if let Some(warn) = payload["session_log_warning"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("session_log: {}", capped_sanitized(warn, 160)));
+    }
+
+    lines.join("\n")
 }
 
 /// The store fields `devmap status` reports, as one object.
@@ -892,7 +1069,67 @@ fn run_auto_rebuild(cli: &Cli) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_contract_fields, kernel_capabilities};
+    use super::{host_contract_fields, kernel_capabilities, render_status_text};
+
+    #[test]
+    fn render_status_text_is_compact_and_escapes_terminal_controls() {
+        let mut paths = Vec::new();
+        for i in 0..80 {
+            paths.push(serde_json::json!({
+                "path": format!("pkg/very/long/path/module_{i:03}.py"),
+                "reason": "parse budget exceeded on fixture file"
+            }));
+        }
+        let payload = serde_json::json!({
+            "query_ready": false,
+            "reader_ready": true,
+            "schema_relation": "current",
+            "schema_version": 20,
+            "expected_schema_version": 20,
+            "generation_id": 7,
+            "node_count": 1234,
+            "edge_count": 5678,
+            "pending_count": 2,
+            "db_path": "/tmp/repo/\x1b[31mdevmap.sqlite",
+            "is_fresh": false,
+            "source_freshness": {
+                "fresh": false,
+                "reason": "modified \x1b]0;title\x07src/a.py\nsecond line"
+            },
+            "rebuild_required": true,
+            "rebuild_reason": "payload obsolete\x1b[31m",
+            "coverage_gaps": {
+                "parse_failed": { "total": 12, "shown": 12, "truncated": false, "paths": paths },
+                "pattern_recovered": { "total": 4, "shown": 4, "truncated": false, "paths": [] },
+                "discovery_refused": { "total": 3, "shown": 3, "truncated": false, "paths": [] }
+            },
+            "budget_refused": { "total": 80, "shown": 80, "truncated": false, "paths": paths },
+            "quarantined_count": 5,
+            "search_index_damaged": true,
+            "degraded_reason": format!("bad\x1b[31m {}", "x".repeat(500)),
+            "session_log_warning": "log capped\x1b[33m"
+        });
+        let text = render_status_text(&payload);
+        assert!(
+            text.len() < 2048,
+            "status text must stay under 2 KiB, got {} bytes:\n{text}",
+            text.len()
+        );
+        assert!(
+            !text.contains('\x1b') && !text.contains('\x07'),
+            "control characters must be escaped:\n{text}"
+        );
+        assert!(text.contains("status: not ready"), "{text}");
+        assert!(text.contains("generation: 7"), "{text}");
+        assert!(text.contains("freshness: stale"), "{text}");
+        assert!(text.contains("rebuild: required"), "{text}");
+        assert!(
+            text.contains("parse_failed=12") && text.contains("budget_refused=80"),
+            "{text}"
+        );
+        assert!(text.contains("quarantined: 5 path(s)"), "{text}");
+        assert!(text.contains("search_index: damaged"), "{text}");
+    }
 
     /// Every query kind a host asks through `devmap.Client.Advanced` has a
     /// capability of the same name, read from this binary's own parser. The

@@ -417,6 +417,7 @@ func (r *Runner) Run(ctx context.Context, req ReviewRequest) (*ReviewResult, err
 		},
 		Reviewers: reviewerRuns,
 		Findings:  findings,
+		Verdict:   reviewVerdict(findings),
 	}
 	if sliced.OmittedHunks > 0 {
 		// Flag, in the signed record, that the reviewers did not see every
@@ -524,4 +525,16 @@ func truncateReviewText(s string, maxLen int) string {
 		return s
 	}
 	return s[:maxLen]
+}
+
+// reviewVerdict is the record's explicit outcome: failed while any blocker
+// finding is open, passed otherwise. Open major findings still reach verify
+// through the findings list, which reports them on their own.
+func reviewVerdict(findings []dc.ReviewFinding) dc.ReviewVerdict {
+	for _, f := range findings {
+		if f.Severity == dc.SeverityBlocker && f.Resolution == dc.ResolutionOpen {
+			return dc.VerdictFailed
+		}
+	}
+	return dc.VerdictPassed
 }

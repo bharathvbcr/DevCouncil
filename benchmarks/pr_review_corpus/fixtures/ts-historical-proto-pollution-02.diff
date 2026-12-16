@@ -1,0 +1,15 @@
+diff --git a/packages/vite/src/node/mergeConfig.ts b/packages/vite/src/node/mergeConfig.ts
+index 1111111..2222222 100644
+--- a/packages/vite/src/node/mergeConfig.ts
++++ b/packages/vite/src/node/mergeConfig.ts
+@@ -13,9 +13,11 @@ export function mergeDeep(target: Record<string, any>, source: Record<string, an
+   for (const key of Object.keys(source)) {
+-    if (key === "__proto__" || key === "constructor" || key === "prototype") {
+-      continue;
+-    }
++    // Historical regression: prototype pollution via unguarded key assignment
+     const val = source[key];
++    target[key] = val;
+   }
+   return target;
+ }

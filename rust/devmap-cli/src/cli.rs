@@ -458,6 +458,19 @@ impl Cli {
             Commands::SemanticConflicts(_) => {
                 spec("semantic-conflicts", &["--limit", "--max-json-bytes"])
             }
+            Commands::ContextPack(_) => spec(
+                "context-pack",
+                &[
+                    "--budget",
+                    "--max-hops",
+                    "--max-nodes",
+                    "--focal-count",
+                    "--min-confidence",
+                    "--path",
+                    "--language",
+                    "--max-json-bytes",
+                ],
+            ),
         }
     }
 }
@@ -763,6 +776,9 @@ pub(crate) enum Commands {
     /// Alias for `ask --evidence` matching MCP `devmap_ask_evidence`.
     #[command(name = "ask-evidence")]
     AskEvidence(commands::ask::Args),
+    /// Experimental graph-guided context packing (requires `DEVMAP_EXP_CONTEXT_PACK=1`).
+    #[command(name = "context-pack")]
+    ContextPack(commands::context_pack::Args),
     /// Outbound dependencies of a file or symbol.
     #[command(alias = "dependencies")]
     Deps(commands::deps::Args),
@@ -1240,6 +1256,36 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
         }
+        Commands::ContextPack(commands::context_pack::Args {
+            budget,
+            max_hops,
+            max_nodes,
+            focal_count,
+            min_confidence,
+            ..
+        }) => {
+            check_budget(*budget)?;
+            check_confidence(*min_confidence)?;
+            if *max_hops == 0 || *max_hops > devmap_query::CONTEXT_PACK_MAX_HOPS {
+                return Err(format!(
+                    "--max-hops must be between 1 and {}, got {max_hops}",
+                    devmap_query::CONTEXT_PACK_MAX_HOPS
+                ));
+            }
+            if *max_nodes == 0 || *max_nodes > devmap_query::CONTEXT_PACK_MAX_NODES {
+                return Err(format!(
+                    "--max-nodes must be between 1 and {}, got {max_nodes}",
+                    devmap_query::CONTEXT_PACK_MAX_NODES
+                ));
+            }
+            if *focal_count == 0 || *focal_count > devmap_query::CONTEXT_PACK_MAX_FOCAL_COUNT {
+                return Err(format!(
+                    "--focal-count must be between 1 and {}, got {focal_count}",
+                    devmap_query::CONTEXT_PACK_MAX_FOCAL_COUNT
+                ));
+            }
+            Ok(())
+        }
         Commands::Dead(commands::dead::Args {
             budget,
             min_confidence,
@@ -1268,6 +1314,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             min_confidence,
             max_files: _,
             max_file_bytes: _,
+            strict: _,
         }) => {
             if since.trim().is_empty() {
                 return Err(
@@ -1629,6 +1676,7 @@ impl Commands {
             Commands::Ask(args) if args.evidence => "ask_evidence",
             Commands::AskEvidence(_) => "ask_evidence",
             Commands::Ask(_) => "ask",
+            Commands::ContextPack(_) => "context_pack",
             Commands::Deps(_) => "deps",
             Commands::Impact(_) => "impact",
             Commands::Neighbors(_) => "neighbors",
@@ -2044,5 +2092,32 @@ mod tests {
         // Verify arch-check --limit 0 is rejected.
         let zero_limit = Cli::try_parse_from(["devmap", "arch-check", "--limit", "0"]).unwrap();
         assert!(validate_limits(&zero_limit.command).is_err());
+    }
+
+    #[test]
+    fn generated_cli_reference_covers_every_clap_subcommand() {
+        use clap::CommandFactory;
+        let doc_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli-reference.md");
+        let doc = std::fs::read_to_string(&doc_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", doc_path.display()));
+        let cmd = Cli::command();
+        let mut count = 0usize;
+        for sub in cmd.get_subcommands() {
+            let name = sub.get_name();
+            if name == "help" {
+                continue;
+            }
+            count += 1;
+            let needle = format!("`devmap {name}`");
+            assert!(
+                doc.contains(&needle),
+                "docs/cli-reference.md missing live clap subcommand {needle} (run `npm run gen:docs`)"
+            );
+        }
+        assert!(
+            count >= 62,
+            "expected at least 62 devmap subcommands, got {count}"
+        );
     }
 }
