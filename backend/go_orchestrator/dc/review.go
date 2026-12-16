@@ -51,7 +51,7 @@ type ReviewRecord struct {
 	// Verdict is the review's explicit overall outcome ("passed" or "failed").
 	// A review with zero structured findings still fails closed unless the
 	// harness explicitly records VerdictPassed.
-	Verdict ReviewVerdict `json:"verdict" contract:"optional"`
+	Verdict ReviewVerdict `json:"verdict"`
 	// KeyID names the signing key, and Signature is its ed25519 signature
 	// over the rest of the record. They are what makes a record the harness's
 	// word rather than anyone's: verify discharges only a record whose
