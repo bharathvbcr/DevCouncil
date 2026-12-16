@@ -530,7 +530,9 @@ pub(crate) fn kind_table_for_node(node: Node<'_>) -> Option<&'static KindTable> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::treesitter::{is_defining_name_with_table, BudgetGuard, PARENT_STEPS};
+    use crate::treesitter::{
+        is_defining_name_fallback, is_defining_name_with_table, BudgetGuard, PARENT_STEPS,
+    };
 
     #[test]
     fn every_grammar_language_key_has_a_kind_table() {
@@ -599,5 +601,93 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn table_and_fallback_agree_on_rust_pattern_identifiers() {
+        let source = r#"
+fn f(opt: Option<Result<Wrap, u32>>, s: MyStruct) {
+    if let Some(Ok(Wrap(inner))) = opt {
+        let _ = inner;
+    }
+    match opt {
+        Some(Err(err_val)) => { let _ = err_val; }
+        _ => {}
+    }
+    let MyStruct { field, other: renamed } = s;
+    let _ = (field, renamed);
+}
+"#;
+        let (_, ts_lang) = grammar_for("rust").expect("rust grammar");
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&ts_lang).unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let table = kind_table_for("rust").expect("rust kind table");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+
+        crate::parent_index::with_index(&tree, deadline, || {
+            let _budget_guard = BudgetGuard::arm(deadline);
+            let mut stack = vec![tree.root_node()];
+            let mut checked_constructors = Vec::new();
+            let mut checked_bindings = Vec::new();
+            while let Some(node) = stack.pop() {
+                if matches!(
+                    node.kind(),
+                    "identifier" | "type_identifier" | "shorthand_field_identifier"
+                ) {
+                    let text = &source[node.start_byte()..node.end_byte()];
+                    let with_table = is_defining_name_with_table(node, table);
+                    let fallback = is_defining_name_fallback(node, Some("rust"));
+                    assert_eq!(
+                        with_table,
+                        fallback,
+                        "table vs fallback mismatch on {text:?} (kind={:?}, parent={:?})",
+                        node.kind(),
+                        node.parent().map(|p| p.kind())
+                    );
+                    if node.parent().is_some_and(|p| {
+                        matches!(p.kind(), "tuple_struct_pattern" | "struct_pattern")
+                    }) {
+                        if matches!(text, "Some" | "Ok" | "Err" | "Wrap" | "MyStruct") {
+                            assert!(
+                                !with_table,
+                                "pattern constructor {text:?} must not be a defining name"
+                            );
+                            checked_constructors.push(text.to_string());
+                        } else if matches!(text, "inner" | "err_val" | "field") {
+                            assert!(
+                                with_table,
+                                "pattern binding {text:?} must be a defining name"
+                            );
+                            checked_bindings.push(text.to_string());
+                        }
+                    } else if matches!(text, "field" | "renamed")
+                        && node.parent().is_some_and(|p| p.kind() == "field_pattern")
+                    {
+                        assert!(
+                            with_table,
+                            "struct field pattern binding {text:?} must be a defining name"
+                        );
+                        checked_bindings.push(text.to_string());
+                    }
+                }
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(child);
+                }
+            }
+            for expected in ["Some", "Ok", "Err", "Wrap", "MyStruct"] {
+                assert!(
+                    checked_constructors.iter().any(|c| c == expected),
+                    "did not visit constructor {expected:?}: {checked_constructors:?}"
+                );
+            }
+            for expected in ["inner", "err_val", "field", "renamed"] {
+                assert!(
+                    checked_bindings.iter().any(|b| b == expected),
+                    "did not visit binding {expected:?}: {checked_bindings:?}"
+                );
+            }
+        });
     }
 }

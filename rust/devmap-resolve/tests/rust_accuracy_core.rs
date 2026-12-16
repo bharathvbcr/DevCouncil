@@ -14,6 +14,8 @@ struct Resolved {
     unresolved: Vec<(String, String)>,
     /// `(source, callee, class label)` for every ledger row.
     classes: Vec<(String, String, &'static str)>,
+    /// `(source, callee, class label, reason)` for every ledger row.
+    reasons: Vec<(String, String, &'static str, String)>,
 }
 
 fn resolve(files: &[(&str, &str)]) -> Resolved {
@@ -44,6 +46,22 @@ fn resolve(files: &[(&str, &str)]) -> Resolved {
                     row.source_symbol.clone(),
                     row.callee_name.clone(),
                     row.class.label(),
+                )
+            })
+            .collect(),
+        reasons: result
+            .unresolved
+            .iter()
+            .map(|row| {
+                let reason = match row.resolution.as_ref() {
+                    devmap_resolve::model::Resolution::Unresolved { reason } => reason.clone(),
+                    other => format!("{other:?}"),
+                };
+                (
+                    row.source_symbol.clone(),
+                    row.callee_name.clone(),
+                    row.class.label(),
+                    reason,
                 )
             })
             .collect(),
@@ -87,6 +105,14 @@ impl Resolved {
             .iter()
             .filter(|(from, name, _)| from == source && name == callee)
             .map(|(_, _, class)| *class)
+            .collect()
+    }
+
+    fn rows_of(&self, source: &str, callee: &str) -> Vec<(&'static str, &str)> {
+        self.reasons
+            .iter()
+            .filter(|(from, name, _, _)| from == source && name == callee)
+            .map(|(_, _, class, reason)| (*class, reason.as_str()))
             .collect()
     }
 }
@@ -568,4 +594,152 @@ pub fn via_path() {\n\
         "self::helper must resolve to module function: {:?}",
         r.edges
     );
+}
+
+#[test]
+fn matching_and_constructing_prelude_std_and_user_variants_does_not_classify_as_local_binding() {
+    let src = "\
+use std::cmp::Reverse;
+
+pub enum Ev {
+    Ping(u32),
+    Pong,
+}
+
+pub struct Boxed(pub u32);
+
+pub fn prelude_and_closure(opt: Option<u32>, res: Result<u32, u32>) -> (Option<u32>, Result<u32, u32>) {
+    let a = if let Some(v) = opt {
+        let f = || Some(v + 1);
+        f()
+    } else {
+        None
+    };
+    let b = match res {
+        Ok(v) => {
+            let f = || Ok(v);
+            f()
+        }
+        Err(e) => Err(e),
+    };
+    (a, b)
+}
+
+pub fn reverse_match_and_build(r: Reverse<u32>) -> Reverse<u32> {
+    let Reverse(v) = r;
+    Reverse(v + 1)
+}
+
+pub fn user_variant_and_tuple_struct(ev: Ev, b: Boxed) -> (Ev, Boxed) {
+    use Ev::Ping;
+    let next_ev = match ev {
+        Ping(n) => Ping(n + 1),
+        Ev::Pong => Ev::Pong,
+    };
+    let Boxed(x) = b;
+    (next_ev, Boxed(x + 1))
+}
+";
+    let r = resolve(&[("a.rs", src)]);
+
+    for callee in ["Some", "Ok", "Err"] {
+        let rows: Vec<_> = r
+            .reasons
+            .iter()
+            .filter(|(from, name, _, _)| {
+                from.starts_with("a.rs::prelude_and_closure") && name == callee
+            })
+            .collect();
+        assert!(
+            !rows.is_empty(),
+            "expected unresolved builtin rows for {callee}: {:?}",
+            r.reasons
+        );
+        for (_, _, class, reason) in rows {
+            assert_eq!(
+                *class, "builtin",
+                "{callee} must classify as builtin, not {class} ({reason})"
+            );
+            assert!(
+                !reason.contains("local binding"),
+                "{callee} must not carry a local-binding reason: {reason}"
+            );
+        }
+    }
+
+    let rev_rows = r.rows_of("a.rs::reverse_match_and_build", "Reverse");
+    assert!(
+        !rev_rows.is_empty(),
+        "expected unresolved external row for Reverse: {:?}",
+        r.reasons
+    );
+    for (class, reason) in rev_rows {
+        assert_ne!(
+            class, "local_binding",
+            "Reverse must not classify as local_binding ({reason})"
+        );
+        assert!(
+            !reason.contains("local binding"),
+            "Reverse must not carry a local-binding reason: {reason}"
+        );
+    }
+
+    let ping_rows = r.rows_of("a.rs::user_variant_and_tuple_struct", "Ping");
+    for (class, reason) in &ping_rows {
+        assert_ne!(
+            *class, "local_binding",
+            "user enum variant Ping must not classify as local_binding ({reason})"
+        );
+    }
+    assert!(
+        r.has("a.rs::user_variant_and_tuple_struct", "a.rs::Boxed"),
+        "tuple struct Boxed constructor should resolve to a.rs::Boxed, got edges {:?} unresolved {:?}",
+        r.edges,
+        r.reasons
+    );
+}
+
+#[test]
+fn closure_captured_local_shadowing_builtin_classifies_consistently_as_local_binding() {
+    let src = "\
+pub fn shadow_in_closure(items: &[u32]) {
+    let Some = |x: u32| x + 1;
+    let call_it = || Some(41);
+    let _ = call_it();
+    let _: Vec<_> = items
+        .iter()
+        .map(|&v| {
+            let Ok = |x: u32| x + 1;
+            Ok(v)
+        })
+        .collect();
+    let f = |Err: fn(u32) -> u32| Err(1);
+    let _ = f(|x| x);
+}
+";
+    let r = resolve(&[("a.rs", src)]);
+    for callee in ["Some", "Ok", "Err"] {
+        let rows: Vec<_> = r
+            .reasons
+            .iter()
+            .filter(|(from, name, _, _)| {
+                from.starts_with("a.rs::shadow_in_closure") && name == callee
+            })
+            .collect();
+        assert!(
+            !rows.is_empty(),
+            "expected unresolved row for closure-scoped local `{callee}`: {:?}",
+            r.reasons
+        );
+        for (_, _, class, reason) in rows {
+            assert_eq!(
+                *class, "local_binding",
+                "closure-scoped local `{callee}` must classify as local_binding, not {class} ({reason})"
+            );
+            assert!(
+                reason.contains("local binding"),
+                "expected local-binding reason for `{callee}`, got: {reason}"
+            );
+        }
+    }
 }

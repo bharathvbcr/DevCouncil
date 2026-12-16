@@ -298,3 +298,176 @@ export function Page() {
         built.ledger
     );
 }
+
+#[test]
+fn destructured_bare_nominal_factory_resolves_member_and_respects_shadowing() {
+    let cp = "\
+export interface ControlPlaneContextValue {
+  dispatch(): void;
+  status: string;
+}
+export function useControlPlane(): ControlPlaneContextValue {
+  return { dispatch() {}, status: 'ok' };
+}
+";
+    let page = "\
+import { useControlPlane } from './cp';
+export function Page() {
+  const { dispatch, status } = useControlPlane();
+  dispatch();
+  return status;
+}
+export function ShadowedParam(useControlPlane: () => { dispatch(): void }) {
+  const { dispatch } = useControlPlane();
+  dispatch();
+}
+export function ShadowedLocal() {
+  const useControlPlane = () => ({ dispatch() {} });
+  const { dispatch } = useControlPlane();
+  dispatch();
+}
+";
+    let built = build(&[("src/cp.ts", cp), ("src/Page.tsx", page)]);
+    assert!(
+        built.has(
+            "Calls",
+            "src/Page.tsx::Page",
+            "src/cp.ts::ControlPlaneContextValue.dispatch"
+        ),
+        "expected bare nominal factory call edge: {:?}",
+        built.edges
+    );
+    assert!(
+        built.has(
+            "References",
+            "src/Page.tsx::Page",
+            "src/cp.ts::ControlPlaneContextValue.status"
+        ),
+        "expected bare nominal factory field reference edge: {:?}",
+        built.edges
+    );
+    assert!(
+        !built.any_edge(
+            "src/Page.tsx::ShadowedParam",
+            "src/cp.ts::ControlPlaneContextValue.dispatch"
+        ),
+        "parameter must shadow imported factory: {:?}",
+        built.edges
+    );
+    assert!(
+        !built.any_edge(
+            "src/Page.tsx::ShadowedLocal",
+            "src/cp.ts::ControlPlaneContextValue.dispatch"
+        ),
+        "local variable must shadow imported factory: {:?}",
+        built.edges
+    );
+}
+
+#[test]
+fn destructured_dotted_method_call_resolves_nominal_return_type() {
+    let renderer = "\
+export interface GraphRenderConfig {
+  rowHeight: number;
+  reset(): void;
+}
+export class GraphRenderer {
+  getConfig(): GraphRenderConfig {
+    return { rowHeight: 24, reset() {} };
+  }
+}
+export interface WrongConfig {
+  value: number;
+}
+export interface RightConfig {
+  value: number;
+}
+export class DualMember {
+  item: WrongConfig;
+  item(): RightConfig {
+    return { value: 1 };
+  }
+}
+";
+    let composite = "\
+import { DualMember, GraphRenderer } from './renderer';
+export function renderGraph(renderer: GraphRenderer) {
+  const { rowHeight, reset } = renderer.getConfig();
+  reset();
+  return rowHeight;
+}
+export function readDual(dual: DualMember) {
+  const { value } = dual.item();
+  return value;
+}
+";
+    let built = build(&[
+        ("src/renderer.ts", renderer),
+        ("src/graphComposite.ts", composite),
+    ]);
+    assert!(
+        built.has(
+            "Calls",
+            "src/graphComposite.ts::renderGraph",
+            "src/renderer.ts::GraphRenderConfig.reset"
+        ),
+        "expected dotted method call destructured method edge: {:?}",
+        built.edges
+    );
+    assert!(
+        built.has(
+            "References",
+            "src/graphComposite.ts::renderGraph",
+            "src/renderer.ts::GraphRenderConfig.rowHeight"
+        ),
+        "expected dotted method call destructured field edge: {:?}",
+        built.edges
+    );
+    assert!(
+        built.has(
+            "References",
+            "src/graphComposite.ts::readDual",
+            "src/renderer.ts::RightConfig.value"
+        ),
+        "expected ()-suffixed member to resolve via method return type, not field: {:?}",
+        built.edges
+    );
+    assert!(
+        !built.any_edge(
+            "src/graphComposite.ts::readDual",
+            "src/renderer.ts::WrongConfig.value"
+        ),
+        "field must not shadow method return type when () is present: {:?}",
+        built.edges
+    );
+}
+
+#[test]
+fn destructured_external_npm_call_is_classified_as_external() {
+    let store = "\
+import { writable } from 'svelte/store';
+export function makeStore() {
+  const { subscribe } = writable(0);
+  subscribe(() => {});
+}
+export function shadowedWritable(writable: (n: number) => { subscribe(fn: () => void): void }) {
+  const { subscribe } = writable(0);
+  subscribe(() => {});
+}
+";
+    let built = build(&[("src/previewStore.ts", store)]);
+    assert!(
+        built.ledger.iter().any(|(s, n, c)| {
+            s == "src/previewStore.ts::makeStore" && n == "subscribe" && c == "external"
+        }),
+        "expected writable() destructured call to be classified as external: {:?}",
+        built.ledger
+    );
+    assert!(
+        !built.ledger.iter().any(|(s, n, c)| {
+            s == "src/previewStore.ts::shadowedWritable" && n == "subscribe" && c == "external"
+        }),
+        "shadowed local writable() must not be classified as external: {:?}",
+        built.ledger
+    );
+}

@@ -2205,7 +2205,10 @@ async fn stacked_worktree_mcp_blast_suspects_use_delta_and_routes_answer_from_la
     ));
     let repo = lane.display().to_string();
 
-    // MCP devmap_blast uses StoreGraph::from_stacked and sees delta_symptom.
+    // MCP devmap_blast uses StoreGraph::from_stacked and places delta_symptom.
+    // Its commit is inside `--since c1` and its synced delta bytes match the
+    // blob at the lane's HEAD, so it is a seed; seeds are reported in `seeds`
+    // and left out of `impacted` (see 23f89b4ce).
     let blast = call(
         &slot,
         "devmap_blast",

@@ -1116,17 +1116,42 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// test helpers and test-scoped symbols.
 /// (Its branch stamped 124; the merge takes 129.)
 ///
-/// v130 adds `module_docstring`: the first plain-text sentence of a file's
+/// v130 normalizes a Rust postfix `try_expression` receiver in
+/// `receiver_identity` to its inner expression plus a `?` marker
+/// (`open_for_read(cli)?.require_plain()` has receiver `open_for_read?`,
+/// multi-step chains `a?.b?`), leaving Swift prefix `try` alone. A v129 Rust
+/// row carries the raw `try_expression` text as the receiver, which the
+/// resolver's call-result and `?` peeling rungs cannot read. (Pull request
+/// #571 did not bump; the wave 7 merge takes 130.)
+///
+/// v131 records the intermediate lowercase module segments of a Rust
+/// `scoped_identifier` / `scoped_type_identifier` path (`handlers` and
+/// `alpha` of `crate::handlers::alpha::cmd()`, `sync` and `mpsc` of
+/// `std::sync::mpsc::Receiver`) as `TypeQualifier` with `assigned_to: None`
+/// instead of `Name`, keeping bare path heads and `UpperCamelCase` type
+/// segments as `Name`. A v130 Rust row still emits those segments as `Name`
+/// rows that land in `module_path` / `external`. (Pull request #572 stamped
+/// 127 on its branch; the wave 7 merge takes 131.)
+///
+/// v132 stops a Rust pattern constructor on a binding wrapper's `type` field
+/// (`Some(x)`, `Ok(v)`, `Err(e)`, `Reverse(n)`, user tuple-struct and
+/// struct patterns) from being a defining name, so it is no longer recorded in
+/// `local_bindings` / `scope_locals`; the pattern's inner bindings still are.
+/// A v131 Rust row records those constructors as locals, which block later
+/// constructor calls in the same function. (Pull request #575 did not bump; the
+/// wave 7 merge takes 132.)
+///
+/// v133 adds `module_docstring`: the first plain-text sentence of a file's
 /// module-level doc comment or docstring (`//!`/`/*!` in Rust, module
 /// docstring in Python, package comment in Go, leading JSDoc in TS/JS). A
-/// v129 payload omits the field, which `serde(default)` reads back as `None`,
+/// v132 payload omits the field, which `serde(default)` reads back as `None`,
 /// so reusing cached rows would mix partial docstring coverage across
 /// subsystems. (Its branch stamped 110; PR #381 stamped it 119, then 127 over
-/// main's v126; merged after main's v127-v129 it takes 130.) The same bump
-/// re-extracts rows cached before the PR #381 review fixes that stop a
-/// Protobuf declaration name from counting as a use of itself and withhold
-/// secret-bearing HTTP client call URLs like literals.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "130";
+/// main's v126 and 130 over main's v127-v129; merged after main's v130-v132 it
+/// takes 133.) The same bump re-extracts rows cached before the PR #381 review
+/// fixes that stop a Protobuf declaration name from counting as a use of
+/// itself and withhold secret-bearing HTTP client call URLs like literals.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "133";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

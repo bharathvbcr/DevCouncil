@@ -90,7 +90,34 @@ use super::*;
 /// unresolved method call as `Builtin` instead of `UninferredReceiver`, so a
 /// reused file's stored unresolved classes are stale. (Its branch did not
 /// bump; the merge takes 18.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "18";
+/// 19: a bare JS/TS destructured call receiver (`useControlPlane()`) types
+/// through the factory's nominal return type unless a local binding, parameter
+/// or nested declaration shadows the callee; a `()`-suffixed dotted member
+/// (`renderer.getConfig()`) types through the method's return type rather than
+/// a same-named field; and `path_root` drops a trailing `()` so a destructured
+/// external helper (`writable()`) classifies `External` unless a local shadows
+/// it. Stored JS/TS edges and unresolved classes are stale. (Pull request #569
+/// did not bump; the wave 7 merge takes 19.)
+/// 20: Rust call-result receivers type through the callee's written return
+/// type, peeling one `Result`/`Option` layer for `.unwrap()`, `.expect()`,
+/// `.unwrap_or*()` and `?` (extraction v130's `?` markers), and an unresolved
+/// call on a repo-local call result or chain whose inferred outer type is a
+/// Rust prelude type classifies `Builtin` unless a repo type shadows it, so
+/// stored Rust edges and unresolved classes are stale. (Pull request #571 did
+/// not bump; the wave 7 merge takes 20.)
+/// 21: Rust `Name` references on an intermediate path segment inside a wider
+/// `Call`, `Type`, `HeritageInterface` or `Name` site's `::`-delimited
+/// path prefix are skipped instead of logged as `module_path` / `external`
+/// misses (the pre-v131 guard beside extraction v131's `TypeQualifier`
+/// segments), so stored Rust unresolved rows are stale. (Pull request #572 did
+/// not bump; the wave 7 merge takes 21.)
+/// 22: a bare call that `local_binding_at` aborts on classifies
+/// `LocalBinding` even when `scope_declares_local` misses an outer-function or
+/// closure-local binding, so it no longer pairs a `builtin` / `no_namesake`
+/// class with the local-binding reason; stored unresolved classes in every
+/// family are stale. (Pull request #575 did not bump; the wave 7 merge takes
+/// 22.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "22";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -632,6 +659,11 @@ impl Resolver {
                             }
                         }
                     }
+                    // Set when `local_binding_at` aborts a bare call so the
+                    // unresolved emission block below classifies it as
+                    // `LocalBinding` even when `scope_declares_local` misses an
+                    // outer-function or closure-local binding.
+                    let mut local_binding_miss = false;
                     if call.receiver_expr.is_none() && resolution.is_none() {
                         if let Some(target_symbol) = self.local_extracted_callee(
                             &ext.file_path,
@@ -679,6 +711,7 @@ impl Resolver {
                             let typed_non_invokable = family == LangFamily::Java
                                 || (family == LangFamily::Kotlin && binding.declared_type.is_some());
                             if !typed_non_invokable {
+                                local_binding_miss = true;
                                 resolution = Some(Arc::new(Resolution::Unresolved {
                                     reason: "the callee is a local binding whose value is not known".to_string(),
                                 }));
@@ -2715,6 +2748,8 @@ impl Resolver {
                             }
                         } else if typed_member_absent {
                             UnresolvedClass::UnresolvedMember
+                        } else if local_binding_miss {
+                            UnresolvedClass::LocalBinding
                         } else {
                             cpp_class
                                 .or(csharp_class)
@@ -2850,6 +2885,83 @@ impl Resolver {
                     }
                 }
 
+                // Pre-upgrade cached Rust extractions and hand-built fixtures
+                // may still emit `ReferenceKind::Name` for intermediate segments
+                // of a `scoped_identifier` or `scoped_type_identifier`. Collect
+                // the path-prefix byte ranges and `receiver_expr` strings of
+                // wider Rust `Call`, `Type`, `HeritageInterface`, and `Name`
+                // sites in this file so those intermediate prefix misses are
+                // suppressed without ever suppressing call arguments such as
+                // `foo(bar::baz)`.
+                struct RustPathPrefixTarget<'a> {
+                    prefix_start: usize,
+                    prefix_end: usize,
+                    leaf_span: (usize, usize),
+                    receiver: &'a str,
+                    enclosing_symbol: Option<&'a str>,
+                }
+                let mut rust_path_prefix_targets: Vec<RustPathPrefixTarget<'_>> = Vec::new();
+                if family == LangFamily::Rust {
+                    for call in &ext.calls {
+                        let Some(recv) = call.receiver_expr.as_deref() else {
+                            continue;
+                        };
+                        if recv.is_empty() {
+                            continue;
+                        }
+                        // Tighten the call's prefix end to the callee's own
+                        // `ReferenceKind::Call` span when present so argument
+                        // expressions inside `(...)` (e.g. `a::b::foo(a::b)`)
+                        // stay outside the prefix span.
+                        let call_fn_end = ext
+                            .references
+                            .iter()
+                            .find(|r| {
+                                r.kind == ReferenceKind::Call
+                                    && r.name == call.callee_name
+                                    && r.span.start_byte == call.span.start_byte
+                                    && r.span.end_byte <= call.span.end_byte
+                            })
+                            .map_or(call.span.end_byte, |r| r.span.end_byte);
+                        rust_path_prefix_targets.push(RustPathPrefixTarget {
+                            prefix_start: call.span.start_byte,
+                            prefix_end: call_fn_end,
+                            leaf_span: (call.span.start_byte, call_fn_end),
+                            receiver: recv,
+                            enclosing_symbol: call.caller_symbol.as_deref(),
+                        });
+                    }
+                    for r in &ext.references {
+                        if !matches!(
+                            r.kind,
+                            ReferenceKind::Type
+                                | ReferenceKind::HeritageInterface
+                                | ReferenceKind::Name
+                        ) {
+                            continue;
+                        }
+                        let Some(recv) = r.receiver_expr.as_deref() else {
+                            continue;
+                        };
+                        if recv.is_empty() {
+                            continue;
+                        }
+                        let recv_clean = recv.trim_end_matches("::");
+                        // Leaf `Type`/`Name` references span only the terminal
+                        // identifier, so their path prefix sits immediately
+                        // before `r.span.start_byte`; `HeritageInterface` (and
+                        // full-path fixtures) span the whole path.
+                        let prefix_start = r.span.start_byte.saturating_sub(recv_clean.len() + 4);
+                        rust_path_prefix_targets.push(RustPathPrefixTarget {
+                            prefix_start,
+                            prefix_end: r.span.end_byte,
+                            leaf_span: (r.span.start_byte, r.span.end_byte),
+                            receiver: recv,
+                            enclosing_symbol: r.enclosing_symbol.as_deref(),
+                        });
+                    }
+                }
+
                 for reference in &ext.references {
                     // A Rust field's wrapper slot (`model::RUST_HELD_BY`) or
                     // `Weak` upgrade slot (`model::RUST_UPGRADE_SLOT`) is a fact
@@ -2954,6 +3066,48 @@ impl Resolver {
                     if family == LangFamily::Rust && reference.kind == ReferenceKind::TypeQualifier
                     {
                         continue;
+                    }
+                    // Defensive pre-upgrade guard: if a cached pre-v131 Rust
+                    // extraction or hand-built fixture emitted `ReferenceKind::Name`
+                    // on an intermediate path segment (`handlers` / `alpha` in
+                    // `crate::handlers::alpha::cmd()`), skip it when its span
+                    // falls strictly inside the path-prefix range of a wider
+                    // Rust `Call`, `Type`, `HeritageInterface`, or `Name` site
+                    // in the same file AND `receiver::name` is a `::`-delimited
+                    // prefix of that wider site's `receiver_expr`.
+                    if family == LangFamily::Rust && reference.kind == ReferenceKind::Name {
+                        if let Some(recv) = reference.receiver_expr.as_deref() {
+                            let recv_clean = recv.trim_end_matches("::");
+                            let full_prefix = format!("{recv_clean}::{}", reference.name);
+                            let ref_span = (reference.span.start_byte, reference.span.end_byte);
+                            let is_contained_prefix =
+                                rust_path_prefix_targets.iter().any(|target| {
+                                    if ref_span == target.leaf_span {
+                                        return false;
+                                    }
+                                    if target.enclosing_symbol.is_some()
+                                        && reference.enclosing_symbol.is_some()
+                                        && target.enclosing_symbol
+                                            != reference.enclosing_symbol.as_deref()
+                                    {
+                                        return false;
+                                    }
+                                    let within_prefix_span = reference.span.start_byte
+                                        >= target.prefix_start
+                                        && reference.span.end_byte < target.prefix_end;
+                                    if !within_prefix_span {
+                                        return false;
+                                    }
+                                    let wider = target.receiver.trim_end_matches("::");
+                                    wider == full_prefix
+                                        || wider
+                                            .strip_prefix(full_prefix.as_str())
+                                            .is_some_and(|rest| rest.starts_with("::"))
+                                });
+                            if is_contained_prefix {
+                                continue;
+                            }
+                        }
                     }
                     // A Java declaration-level `assigned_to` `Type` reference (`langfields`)
                     // duplicates the leaf `type_identifier` reference inside its span; let

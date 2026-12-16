@@ -63,3 +63,4 @@ c46_caller	make_outcome_c46,try_outcome_c46,sub.nested_outcome_c46,Outcome.read_
 libnamed main	run_c44,Thing.make_c44,Thing.value_c44,only_from_bin_c44	C44 [lib] name	
 it_c44	Thing.make_c44,Thing.value_c44,only_from_bin_c44	C44	
 c48_caller	shadow_a_c48,shadow_b_c48,shadow_c_c48	C48 let-pattern shadowing its own initializer's callee	all three private fns must stay live
+c58_caller	WrapC58,transform_c58	C58 pattern matching + construction of Some/Ok/Err/Reverse/WrapC58/PingC58	constructors must not become local bindings
