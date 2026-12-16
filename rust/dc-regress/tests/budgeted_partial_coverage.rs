@@ -181,6 +181,7 @@ fn oversized_diff_prioritizes_source_and_reports_partial_coverage() {
             qualified_name: "crate::caller".to_string(),
             file_path: "src/caller.rs".to_string(),
             distance: 1,
+            confidence: 1.0,
         }],
         tests: vec![AffectedTestFile {
             path: "tests/core_test.rs".to_string(),
