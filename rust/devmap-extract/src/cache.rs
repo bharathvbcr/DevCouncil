@@ -1140,7 +1140,17 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A v131 Rust row records those constructors as locals, which block later
 /// constructor calls in the same function. (Pull request #575 did not bump; the
 /// wave 7 merge takes 132.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "132";
+///
+/// v133 extends JavaScript and TypeScript extraction to emit `assigned_to`
+/// bindings for `array_type` (`T[]`, `readonly T[]` as `Array`), container
+/// generics (`Array<T>`, `ReadonlyArray<T>`, `Map<K, V>`, `ReadonlyMap<K, V>`,
+/// `Set<T>`, `ReadonlySet<T>`, `Record<K, V>`, `WeakMap<K, V>`, `WeakSet<T>`),
+/// `predefined_type` primitives (`string`, `number`, `boolean`, `bigint`,
+/// `symbol`), class field type annotations and initializers (`this.<field>`),
+/// and JS/TS literal initializers (`[]` as `Array`, string literals as
+/// `string`, regex literals as `RegExp`). A v132 JS/TS payload omits those
+/// bindings, leaving builtin value receivers in `uninferred_receiver`.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "133";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

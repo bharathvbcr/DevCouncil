@@ -2621,6 +2621,22 @@ pub(super) fn assignment_binding(mut node: Node, source: &str) -> Option<String>
                 return Some(field);
             }
         }
+        if matches!(node.kind(), "public_field_definition" | "field_definition")
+            && node
+                .child_by_field_name("value")
+                .is_some_and(|value| value.id() == came_from.id())
+            && !js_field_is_static(node, source)
+        {
+            if let Some(name_node) = node
+                .child_by_field_name("name")
+                .filter(|n| n.kind() == "property_identifier")
+            {
+                let field_name = get_node_text(name_node, source);
+                if is_user_ident(&field_name) {
+                    return Some(format!("this.{field_name}"));
+                }
+            }
+        }
         let binding = match node.kind() {
             "assignment"
             | "assignment_expression"
@@ -2931,36 +2947,61 @@ fn js_is_dotted_name(node: Node) -> bool {
     }
 }
 
-/// The local variable a TypeScript `variable_declarator` type annotation types:
-/// `const x: Service = ...`, `let x: Service | null = null`, `const x: Readonly<Service> = ...`.
+pub(super) fn js_field_is_static(node: Node, source: &str) -> bool {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if !child.is_named() && get_node_text(child, source).trim() == "static" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `union_node` is a single non-nullish type union (`T | null`,
+/// `T | undefined`, `T | null | undefined`), returning that single non-nullish
+/// child when true. Refuses multi-type unions (`A | B`).
+fn ts_single_non_nullish_union_member<'a>(union_node: Node<'a>, source: &str) -> Option<Node<'a>> {
+    let mut cursor = union_node.walk();
+    let mut single: Option<Node<'a>> = None;
+    for child in union_node.named_children(&mut cursor) {
+        let text = get_node_text(child, source);
+        let trimmed = text.trim();
+        if trimmed == "null" || trimmed == "undefined" {
+            continue;
+        }
+        if single.is_some() {
+            return None;
+        }
+        single = Some(child);
+    }
+    single
+}
+
+/// Climb from a TypeScript type identifier (e.g. `Service`, `Map`, `ReadonlySet`)
+/// up through admissible outer type wrappers (`parenthesized_type`,
+/// `type_annotation`, `readonly_type`, nullable single-type `union_type`,
+/// `Readonly<T>`, or the head of a `generic_type`) to the owning declaration
+/// node (`variable_declarator`, parameter, or class field) and the `type` child
+/// it entered through.
 ///
-/// Only binds when `node` is the single admissible nominal type of the
-/// annotation: refuses container generics (`Array<T>`, `Map<K, V>`),
-/// multi-type unions (`A | B`), arrays, tuples, function types, and types
-/// appearing on the `value` side of the declarator.
-pub(super) fn ts_var_bound_from_type(node: Node, source: &str) -> Option<String> {
+/// Refuses type arguments of non-`Readonly` generics (`Map<K, V>` does not bind
+/// `K` or `V`), `array_type` element types (`T[]` does not bind `T`), multi-type
+/// unions (`A | B`), tuples, and function types.
+fn ts_climb_type_annotation<'a>(node: Node<'a>, source: &str) -> Option<(Node<'a>, Node<'a>)> {
     let mut current = node;
     for _ in 0..10 {
         let parent = bounded_parent(current)?;
         match parent.kind() {
-            "parenthesized_type" | "type_annotation" => current = parent,
+            "parenthesized_type" | "type_annotation" | "readonly_type" => current = parent,
             "union_type" => {
-                // Only single-nominal nullable unions (`T | null`, `T | undefined`)
-                // are admissible; multi-type unions (`A | B`) must not bind.
-                let mut cursor = parent.walk();
-                let mut non_nullish = 0usize;
-                for child in parent.named_children(&mut cursor) {
-                    let text = get_node_text(child, source);
-                    let trimmed = text.trim();
-                    if trimmed == "null" || trimmed == "undefined" {
-                        continue;
-                    }
-                    non_nullish += 1;
-                    if non_nullish > 1 {
-                        return None;
-                    }
-                }
-                if non_nullish != 1 {
+                ts_single_non_nullish_union_member(parent, source)?;
+                current = parent;
+            }
+            "generic_type" => {
+                let head = parent
+                    .child_by_field_name("name")
+                    .or_else(|| parent.named_child(0))?;
+                if head.id() != current.id() || get_node_text(head, source) == "Readonly" {
                     return None;
                 }
                 current = parent;
@@ -2975,18 +3016,158 @@ pub(super) fn ts_var_bound_from_type(node: Node, source: &str) -> Option<String>
                 }
                 current = generic;
             }
-            "variable_declarator" => {
-                if !parent
-                    .child_by_field_name("type")
-                    .is_some_and(|ty| ty.id() == current.id())
-                {
-                    return None;
-                }
-                let name_node = parent
-                    .child_by_field_name("name")
-                    .filter(|n| n.kind() == "identifier")?;
-                let name = get_node_text(name_node, source);
-                return is_user_ident(&name).then_some(name);
+            "variable_declarator"
+            | "required_parameter"
+            | "optional_parameter"
+            | "typed_parameter"
+            | "public_field_definition"
+            | "field_definition" => return Some((parent, current)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The local variable a TypeScript `variable_declarator` type annotation types:
+/// `const x: Service = ...`, `let x: Service | null = null`,
+/// `const x: Readonly<Service> = ...`, `const m: Map<K, V> = ...`.
+pub(super) fn ts_var_bound_from_type(node: Node, source: &str) -> Option<String> {
+    let (parent, type_child) = ts_climb_type_annotation(node, source)?;
+    if parent.kind() != "variable_declarator" {
+        return None;
+    }
+    if !parent
+        .child_by_field_name("type")
+        .is_some_and(|ty| ty.id() == type_child.id())
+    {
+        return None;
+    }
+    let name_node = parent
+        .child_by_field_name("name")
+        .filter(|n| n.kind() == "identifier")?;
+    let name = get_node_text(name_node, source);
+    is_user_ident(&name).then_some(name)
+}
+
+/// Whether a parameter node belongs to an anonymous `arrow_function` or
+/// `function_expression` that has no graph symbol of its own (e.g. a callback
+/// passed to `items.map((x: number) => ...)`). Emitting `assigned_to` for such
+/// a parameter would attribute its type to the enclosing outer function and
+/// collide with outer locals of the same name.
+pub(super) fn ts_param_is_in_anonymous_callable(param: Node) -> bool {
+    let Some(params) = bounded_parent(param) else {
+        return false;
+    };
+    let callable = if params.kind() == "formal_parameters" {
+        match bounded_parent(params) {
+            Some(c) => c,
+            None => return false,
+        }
+    } else {
+        params
+    };
+    if !matches!(
+        callable.kind(),
+        "arrow_function" | "function_expression" | "generator_function"
+    ) {
+        return false;
+    }
+    !bounded_parent(callable).is_some_and(|p| {
+        matches!(
+            p.kind(),
+            "variable_declarator" | "public_field_definition" | "field_definition" | "pair"
+        )
+    })
+}
+
+/// The parameter a TypeScript/JavaScript type annotation types.
+pub(super) fn ts_parameter_bound_from_type(node: Node, source: &str) -> Option<String> {
+    let (parent, type_child) = ts_climb_type_annotation(node, source)?;
+    if !matches!(
+        parent.kind(),
+        "required_parameter" | "optional_parameter" | "typed_parameter"
+    ) || ts_param_is_in_anonymous_callable(parent)
+    {
+        return None;
+    }
+    if let Some(ty) = parent.child_by_field_name("type") {
+        if ty.id() != type_child.id() {
+            return None;
+        }
+    }
+    ts_parameter_binding_name(parent, source)
+}
+
+/// Extract the simple identifier name of a TypeScript parameter node
+/// (`required_parameter`, `optional_parameter`, `typed_parameter`), unwrapping
+/// `rest_pattern` (`...args: string[]`).
+pub(super) fn ts_parameter_binding_name(param: Node, source: &str) -> Option<String> {
+    let pattern = param
+        .child_by_field_name("pattern")
+        .or_else(|| param.child_by_field_name("name"))?;
+    let pattern = if pattern.kind() == "rest_pattern" {
+        pattern.named_child(0)?
+    } else {
+        pattern
+    };
+    if pattern.kind() == "identifier" {
+        let name = get_node_text(pattern, source);
+        is_user_ident(&name).then_some(name)
+    } else {
+        simple_binding_name(pattern, source)
+    }
+}
+
+/// The class field (`this.<field>`) a TypeScript `public_field_definition` or
+/// `field_definition` type annotation types (e.g. `private openApprovals: ReadonlyMap<...>`).
+pub(super) fn ts_field_bound_from_type(node: Node, source: &str) -> Option<String> {
+    let (parent, type_child) = ts_climb_type_annotation(node, source)?;
+    if !matches!(
+        parent.kind(),
+        "public_field_definition" | "field_definition"
+    ) || js_field_is_static(parent, source)
+    {
+        return None;
+    }
+    if !parent
+        .child_by_field_name("type")
+        .is_some_and(|ty| ty.id() == type_child.id())
+    {
+        return None;
+    }
+    let name_node = parent
+        .child_by_field_name("name")
+        .filter(|n| n.kind() == "property_identifier")?;
+    let field_name = get_node_text(name_node, source);
+    is_user_ident(&field_name).then(|| format!("this.{field_name}"))
+}
+
+/// Builtin type name (`Array`, `string`, `number`, `boolean`, `bigint`, `symbol`)
+/// for a TypeScript `type_annotation` whose outermost admissible type is an
+/// `array_type` (`T[]`, `readonly T[]`) or `predefined_type` (including nullable
+/// single-type unions `string | null`, `T[] | undefined`).
+pub(super) fn ts_type_annotation_builtin_name(
+    mut node: Node,
+    source: &str,
+) -> Option<&'static str> {
+    for _ in 0..8 {
+        match node.kind() {
+            "type_annotation" | "parenthesized_type" | "readonly_type" => {
+                node = node.named_child(0)?;
+            }
+            "union_type" => {
+                node = ts_single_non_nullish_union_member(node, source)?;
+            }
+            "array_type" => return Some("Array"),
+            "predefined_type" => {
+                return match get_node_text(node, source).trim() {
+                    "string" => Some("string"),
+                    "number" => Some("number"),
+                    "boolean" => Some("boolean"),
+                    "bigint" => Some("bigint"),
+                    "symbol" => Some("symbol"),
+                    _ => None,
+                };
             }
             _ => return None,
         }
@@ -2994,42 +3175,22 @@ pub(super) fn ts_var_bound_from_type(node: Node, source: &str) -> Option<String>
     None
 }
 
-/// The parameter a TypeScript/JavaScript type annotation types.
-pub(super) fn ts_parameter_bound_from_type(node: Node, source: &str) -> Option<String> {
-    let mut current = node;
-    for _ in 0..8 {
-        let parent = bounded_parent(current)?;
-        if matches!(
-            parent.kind(),
-            "required_parameter" | "optional_parameter" | "typed_parameter"
-        ) {
-            return parent
-                .child_by_field_name("pattern")
-                .or_else(|| parent.child_by_field_name("name"))
-                .and_then(|pattern| {
-                    if pattern.kind() == "identifier" {
-                        let name = get_node_text(pattern, source);
-                        is_user_ident(&name).then_some(name)
-                    } else {
-                        simple_binding_name(pattern, source)
-                    }
-                });
+/// Builtin type name for a JS/TS literal initializer expression:
+/// `[]` -> `"Array"`, string / template literal -> `"string"`, `/.../` -> `"RegExp"`.
+pub(super) fn js_literal_initializer_type(mut node: Node) -> Option<&'static str> {
+    for _ in 0..4 {
+        if node.kind() == "parenthesized_expression" {
+            node = node.named_child(0)?;
+        } else {
+            break;
         }
-        if matches!(
-            parent.kind(),
-            "function_declaration"
-                | "function_expression"
-                | "arrow_function"
-                | "method_definition"
-                | "generator_function_declaration"
-                | "statement_block"
-                | "program"
-        ) {
-            return None;
-        }
-        current = parent;
     }
-    None
+    match node.kind() {
+        "array" => Some("Array"),
+        "string" | "template_string" => Some("string"),
+        "regex" => Some("RegExp"),
+        _ => None,
+    }
 }
 
 /// Whether a Python identifier sits in a type annotation (`x: T`, `-> T`).

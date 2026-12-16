@@ -1935,6 +1935,33 @@ impl Resolver {
                 if family == LangFamily::JsTs {
                     if let Some(field) = receiver.strip_prefix("this.") {
                         self.record_jsts_field_initializer(ext, reference, field);
+                        if matches!(
+                            reference.kind,
+                            ReferenceKind::Type | ReferenceKind::Constructor
+                        ) && !reference.name.is_empty()
+                        {
+                            let scope = reference.enclosing_symbol.as_deref();
+                            let owner_scope = scope
+                                .and_then(|s| self.jsts_enclosing_or_self_class(&ext.file_path, s))
+                                .map(|owner| format!("{}::{}", ext.file_path, owner));
+                            let target_scope = owner_scope.as_deref().or(scope);
+                            if let Some(target_scope) = target_scope {
+                                let key =
+                                    format!("{}:{}:{}@type", ext.file_path, target_scope, receiver);
+                                let compatible =
+                                    self.declared_types.get(&key).is_some_and(|prev| {
+                                        Self::jsts_compatible_declared_type(prev, &reference.name)
+                                    });
+                                if !compatible {
+                                    Self::bind_receiver(
+                                        &mut self.declared_types,
+                                        &mut self.poisoned_receiver_keys,
+                                        key,
+                                        &reference.name,
+                                    );
+                                }
+                            }
+                        }
                         continue;
                     }
                 }
@@ -2045,7 +2072,7 @@ impl Resolver {
                 // for the same reason it is useful here.
                 if matches!(
                     reference.kind,
-                    ReferenceKind::Type | ReferenceKind::TypeQualifier
+                    ReferenceKind::Type | ReferenceKind::TypeQualifier | ReferenceKind::Constructor
                 ) && !reference.name.is_empty()
                 {
                     if receiver.starts_with(|c: char| c.is_ascii_uppercase()) {
@@ -2062,20 +2089,40 @@ impl Resolver {
                     };
                     let scope = reference.enclosing_symbol.as_deref();
                     if let Some(scope) = scope {
-                        Self::bind_receiver(
-                            &mut self.declared_types,
-                            &mut self.poisoned_receiver_keys,
-                            format!("{}:{}:{}{}", ext.file_path, scope, receiver, slot),
-                            &reference.name,
-                        );
+                        let key = format!("{}:{}:{}{}", ext.file_path, scope, receiver, slot);
+                        let compatible = family == LangFamily::JsTs
+                            && slot == "@type"
+                            && self.declared_types.get(&key).is_some_and(|prev| {
+                                Self::jsts_compatible_declared_type(prev, &reference.name)
+                            });
+                        if !compatible {
+                            Self::bind_receiver(
+                                &mut self.declared_types,
+                                &mut self.poisoned_receiver_keys,
+                                key,
+                                &reference.name,
+                            );
+                        }
                     }
-                    if !is_type_scope {
-                        Self::bind_receiver(
-                            &mut self.declared_types,
-                            &mut self.poisoned_receiver_keys,
-                            format!("{}:{}{}", ext.file_path, receiver, slot),
-                            &reference.name,
-                        );
+                    let write_file_fallback = !is_type_scope
+                        && (family != LangFamily::JsTs
+                            || scope.is_none()
+                            || scope == Some(ext.file_path.as_str()));
+                    if write_file_fallback {
+                        let key = format!("{}:{}{}", ext.file_path, receiver, slot);
+                        let compatible = family == LangFamily::JsTs
+                            && slot == "@type"
+                            && self.declared_types.get(&key).is_some_and(|prev| {
+                                Self::jsts_compatible_declared_type(prev, &reference.name)
+                            });
+                        if !compatible {
+                            Self::bind_receiver(
+                                &mut self.declared_types,
+                                &mut self.poisoned_receiver_keys,
+                                key,
+                                &reference.name,
+                            );
+                        }
                     }
                 }
                 let Some(candidates) = self.symbol_index.get(&reference.name) else {

@@ -2623,6 +2623,29 @@ impl Resolver {
         }
     }
 
+    /// Whether two JS/TS declared type names represent compatible readonly and
+    /// mutable views of the same standard collection (`ReadonlyMap`/`Map`,
+    /// `ReadonlySet`/`Set`, `ReadonlyArray`/`Array`), so pairing an annotation
+    /// like `ReadonlyMap<K, V>` with `new Map()` does not self-poison.
+    pub(super) fn jsts_compatible_declared_type(existing: &str, incoming: &str) -> bool {
+        matches!(
+            (existing, incoming),
+            ("ReadonlyArray", "Array")
+                | ("Array", "ReadonlyArray")
+                | ("ReadonlyMap", "Map")
+                | ("Map", "ReadonlyMap")
+                | ("ReadonlySet", "Set")
+                | ("Set", "ReadonlySet")
+        )
+    }
+
+    /// The JS/TS class a symbol is written inside, or the class itself when
+    /// `symbol` is the class declaration (e.g. a class field definition).
+    pub(super) fn jsts_enclosing_or_self_class(&self, file: &str, symbol: &str) -> Option<String> {
+        self.jsts_class_scope(file, symbol)
+            .or_else(|| self.jsts_owning_class(file, symbol))
+    }
+
     /// The JS/TS class a symbol is written inside, walking out through
     /// enclosing callables (`constructor`, methods, nested arrow functions).
     fn jsts_owning_class(&self, file: &str, symbol: &str) -> Option<String> {

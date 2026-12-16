@@ -727,7 +727,7 @@ function f(raw: any) {
     assert_eq!(local_type("nullable").as_deref(), Some("Service"));
     assert_eq!(local_type("ro").as_deref(), Some("Service"));
     assert_eq!(local_type("union"), None);
-    assert_eq!(local_type("arr"), None);
+    assert_eq!(local_type("arr").as_deref(), Some("Array"));
 
     let js = "\
 class App {

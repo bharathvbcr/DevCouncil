@@ -98,6 +98,8 @@ mod ignore_rule_tolerance;
 #[cfg(feature = "parse")]
 mod js_object_facts;
 #[cfg(feature = "parse")]
+mod js_ts_builtin_bindings;
+#[cfg(feature = "parse")]
 mod kotlin_followups;
 #[cfg(feature = "parse")]
 mod kotlin_node_recall;
