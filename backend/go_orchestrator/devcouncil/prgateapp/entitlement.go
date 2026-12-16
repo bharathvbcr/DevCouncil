@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
 
 const (
@@ -116,15 +118,10 @@ func (c *RelayEntitlementClient) endpoint() (string, string, error) {
 	return base + p, p, nil
 }
 
+// isLoopbackHTTP applies the shared parse-first loopback check: the parsed
+// hostname must be loopback and the URL must carry no userinfo.
 func isLoopbackHTTP(raw string) bool {
-	rest, ok := strings.CutPrefix(raw, "http://")
-	if !ok {
-		return false
-	}
-	host := strings.SplitN(rest, "/", 2)[0]
-	return host == "127.0.0.1" || strings.HasPrefix(host, "127.0.0.1:") ||
-		host == "localhost" || strings.HasPrefix(host, "localhost:") ||
-		host == "[::1]" || strings.HasPrefix(host, "[::1]:")
+	return prgate.IsLoopbackHTTPURL(raw)
 }
 
 // CheckPrivateRepo posts the HMAC-signed entitlement check to `gitpulse-relay`

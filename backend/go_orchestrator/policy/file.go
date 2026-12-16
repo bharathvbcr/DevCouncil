@@ -193,6 +193,9 @@ type FileGate struct {
 	AllowSameDir bool
 	// HardRules mirrors flags.PolicyHardRules. False is reported, never silent.
 	HardRules bool
+	// OrgForbiddenChanges lists enterprise/org-level forbidden path patterns
+	// enforced as Hard rules before any task scope (including when task == nil).
+	OrgForbiddenChanges []string
 	// Matcher answers the ladder's pattern questions. Nil is GoMatcher. A
 	// matcher that fails turns the decision into a denial under
 	// RulePathEngineUnavailable.
@@ -225,6 +228,18 @@ func (g FileGate) EvaluateFileChange(path string, task *dc.Task, op dc.Operation
 
 	if d, done := g.preTaskDecision(mt, path, normalized, outside, internal, diskOnce, taskID); done {
 		return d
+	}
+
+	if len(g.OrgForbiddenChanges) > 0 {
+		orgForbidden := forbiddenEntries(g.OrgForbiddenChanges)
+		if mt.anyFold(orgForbidden, normalized) {
+			return g.noteHardRules(deny(RuleOrgForbiddenChange, "Path is listed in enterprise policy forbidden_changes.", normalized, taskID))
+		}
+		if entry, aliased := forbiddenAlias(g.Root, normalized, orgForbidden); aliased {
+			return g.noteHardRules(deny(RuleOrgForbiddenChange,
+				"Path is another name for `"+entry+"`, which is listed in enterprise policy forbidden_changes.",
+				normalized, taskID))
+		}
 	}
 
 	if task == nil {

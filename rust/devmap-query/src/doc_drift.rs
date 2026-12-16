@@ -148,7 +148,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use devmap_store::{Store, StoredSymbol};
+use devmap_store::{IndexState, RecoveryAction, Store, StoredSymbol};
 use serde::{Deserialize, Serialize};
 
 use crate::cancel::{Cancel, QueryCancelled};
@@ -1609,6 +1609,13 @@ pub struct DocDriftFinding {
 /// only clean answer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DocDriftReport {
+    /// Machine-readable health state of the index backing this report.
+    #[serde(default)]
+    pub index_state: IndexState,
+    /// Structured recovery action when `index_state` is not `Ready`; omitted
+    /// from JSON on healthy `Ready` answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     /// False when no generation is persisted: nothing was checked.
     pub available: bool,
     pub docs_scanned: u32,
@@ -3282,7 +3289,9 @@ pub fn doc_drift_report_with_stacked(
     } else {
         Vec::new()
     };
-    let unavailable = |reason: &str| DocDriftReport {
+    let unavailable = |index_state: IndexState, reason: &str| DocDriftReport {
+        index_state,
+        recovery_action: Some(RecoveryAction::build_index()),
         scope_note: None,
         default_excludes: Vec::new(),
         docs_excluded_by_default: 0,
@@ -3306,13 +3315,19 @@ pub fn doc_drift_report_with_stacked(
         // One base snapshot for the rows and the files: two "latest generation"
         // reads let a commit between them pair rows with another generation's files.
         let Some((page, (_, _, files))) = stacked.merged_corpus()? else {
-            return Ok(unavailable("no persisted generation is available"));
+            return Ok(unavailable(
+                IndexState::Unbuilt,
+                "no persisted generation is available",
+            ));
         };
         (Some(page.rows), page.generation, page.repo_root, files)
     } else {
         let Some((generation, mut repo_root, files)) = store.latest_generation_files_and_root()?
         else {
-            return Ok(unavailable("no persisted generation is available"));
+            return Ok(unavailable(
+                IndexState::Unbuilt,
+                "no persisted generation is available",
+            ));
         };
         if let Some(stacked) = stacked {
             repo_root = Some(stacked.worktree_root().to_string_lossy().into_owned());
@@ -3326,10 +3341,13 @@ pub fn doc_drift_report_with_stacked(
     let root = match root.canonicalize() {
         Ok(root) => root,
         Err(error) => {
-            return Ok(unavailable(&format!(
-                "the repository root {} cannot be read: {error}",
-                root.display()
-            )))
+            return Ok(unavailable(
+                IndexState::Degraded,
+                &format!(
+                    "the repository root {} cannot be read: {error}",
+                    root.display()
+                ),
+            ))
         }
     };
 
@@ -3726,6 +3744,8 @@ pub fn doc_drift_report_with_stacked(
         )
     });
     Ok(DocDriftReport {
+        index_state: IndexState::Ready,
+        recovery_action: None,
         scope_note,
         default_excludes: if excluded_by_default > 0 {
             defaults.iter().map(|p| (*p).to_string()).collect()
@@ -3747,4 +3767,31 @@ pub fn doc_drift_report_with_stacked(
         tokens_used,
         walk_incomplete: (!reasons.is_empty()).then(|| reasons.join("; ")),
     })
+}
+
+#[cfg(test)]
+mod unbuilt_index_state_tests {
+    use super::*;
+
+    #[test]
+    fn doc_drift_report_on_empty_store_is_unbuilt_with_recovery_action() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-query-doc-drift-unbuilt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("index.sqlite")).unwrap();
+        let report = doc_drift_report(&store, &Cancel::default(), &[], &[], 2000).unwrap();
+        assert!(!report.available);
+        assert_eq!(report.index_state, IndexState::Unbuilt);
+        assert!(report.recovery_action.is_some());
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["index_state"], serde_json::json!("unbuilt"));
+        assert!(json["recovery_action"]["command"].is_string());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

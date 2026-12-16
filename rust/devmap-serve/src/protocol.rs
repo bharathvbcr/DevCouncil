@@ -2979,15 +2979,16 @@ pub(crate) fn dispatch_with_stacked(
                 min_confidence: 0.0,
                 max_depth: depth,
             })?;
-            let repo_root = store.latest_repo_root()?;
-            let stacked_incompleteness = match stacked {
-                Some(s) => s.incompleteness_reason()?,
-                None => None,
+            let repo_root: Option<std::path::PathBuf> = match stacked {
+                Some(s) => Some(s.worktree_root().to_path_buf()),
+                None => store.latest_repo_root()?.map(std::path::PathBuf::from),
             };
+            // Stacked lane incompleteness is attached once by `lane_answer` via
+            // `StackedStore::attach_incompleteness`, matching every other lane tool.
             let report = devmap_query::access_report::build_access_report(
                 &resp,
-                repo_root.as_deref().map(std::path::Path::new),
-                stacked_incompleteness,
+                repo_root.as_deref(),
+                None,
                 &target,
                 limit,
             );
@@ -3005,19 +3006,17 @@ pub(crate) fn dispatch_with_stacked(
                 min_confidence: 0.0,
                 max_depth: depth,
             })?;
-            let repo_root = store.latest_repo_root()?;
-            let stacked_incompleteness = match stacked {
-                Some(s) => s.incompleteness_reason()?,
-                None => None,
+            let repo_root: Option<std::path::PathBuf> = match stacked {
+                Some(s) => Some(s.worktree_root().to_path_buf()),
+                None => store.latest_repo_root()?.map(std::path::PathBuf::from),
             };
-            let access = devmap_query::access_report::build_access_report(
+            let report = devmap_query::access_report::build_writers_report(
                 &resp,
-                repo_root.as_deref().map(std::path::Path::new),
-                stacked_incompleteness,
+                repo_root.as_deref(),
+                None,
                 &target,
                 limit,
             );
-            let report = devmap_query::access_report::build_writers_report(access);
             Ok(report.to_json())
         }
         IpcCommand::Trace {
@@ -3303,7 +3302,12 @@ pub(crate) fn dispatch_with_stacked(
             )
         }
         IpcCommand::Cypher { query, limit } => {
-            let result = devmap_query::cypher::run_from_store(store, &query, limit, cancel)?;
+            let result = match stacked {
+                Some(stacked) => {
+                    devmap_query::cypher::run_from_stacked(stacked, &query, limit, cancel)?
+                }
+                None => devmap_query::cypher::run_from_store(store, &query, limit, cancel)?,
+            };
             cancel.check()?;
             // A refusal is an error, exactly as the CLI exits non-zero on one:
             // "your query was not run" must not arrive looking like "your query
@@ -3475,7 +3479,7 @@ pub(crate) fn dispatch_with_stacked(
                 }
                 Ok(payload)
             }
-            "graph_health" => load_graph_health_from_store(store),
+            "graph_health" => load_graph_health_from_store(store, stacked, budget),
             other => anyhow::bail!(
                 "diagnostics check must be 'dead_symbols', 'clones', or 'graph_health', got '{other}'"
             ),
@@ -3501,15 +3505,28 @@ pub(crate) fn dispatch_with_stacked(
     }
 }
 
-fn unavailable_graph_health(reason: impl Into<String>, path: Option<String>) -> Value {
+fn unavailable_graph_health(
+    index_state: devmap_store::IndexState,
+    reason: impl Into<String>,
+    path: Option<String>,
+    budget: u32,
+    stale: bool,
+    stale_reason: Option<String>,
+) -> Value {
     let reason_str = reason.into();
     json!({
         "check": "graph_health",
+        "index_state": index_state,
+        "recovery_action": devmap_store::RecoveryAction::build_index(),
         "available": false,
         "reason": reason_str,
         "path": path,
         "generation_id": null,
         "analysis_status": null,
+        "stale": stale,
+        "stale_reason": stale_reason,
+        "budget": budget,
+        "tokens_used": 0,
         "god_nodes": [],
         "god_nodes_computed": false,
         "god_nodes_shown": 0,
@@ -3531,27 +3548,72 @@ fn unavailable_graph_health(reason: impl Into<String>, path: Option<String>) -> 
     })
 }
 
-fn load_graph_health_from_store(store: &Store) -> anyhow::Result<Value> {
-    let Some(repo_root) = store.latest_repo_root()? else {
-        return Ok(unavailable_graph_health(
-            "no indexed repository root recorded in store; run `devmap build --manifest` first",
-            None,
-        ));
+fn estimate_graph_health_item_tokens(item: &Value) -> u32 {
+    let bytes = serde_json::to_string(item).map(|s| s.len()).unwrap_or(0);
+    let bpt = devmap_query::engine::BYTES_PER_TOKEN as usize;
+    u32::try_from(bytes.saturating_add(bpt - 1) / bpt)
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
+
+fn load_graph_health_from_store(
+    store: &Store,
+    stacked: Option<&devmap_query::stacked::StackedStore>,
+    budget: u32,
+) -> anyhow::Result<Value> {
+    let (stale, stale_reason) = match stacked {
+        Some(stacked) if stacked.has_delta_changes() => {
+            let overlay = stacked.overlay();
+            (
+                true,
+                Some(format!(
+                    "code_graph.json reflects the base generation; stacked worktree has {} dirty and {} deleted file(s) — run `devmap build --manifest` to refresh graph_health",
+                    overlay.modified_files.len(),
+                    overlay.tombstoned_files.len()
+                )),
+            )
+        }
+        _ => (false, None),
+    };
+
+    let repo_root: std::path::PathBuf = match stacked {
+        Some(stacked) => stacked.worktree_root().to_path_buf(),
+        None => match store.latest_repo_root()? {
+            Some(root) => std::path::PathBuf::from(root),
+            None => {
+                return Ok(unavailable_graph_health(
+                    devmap_store::IndexState::Unbuilt,
+                    "no indexed repository root recorded in store; run `devmap build --manifest` first",
+                    None,
+                    budget,
+                    stale,
+                    stale_reason,
+                ));
+            }
+        },
     };
     let path = devmap_query::paths::code_graph_path(&repo_root);
     let path_str = path.to_string_lossy().into_owned();
     if !path.is_file() {
         return Ok(unavailable_graph_health(
+            devmap_store::IndexState::Unbuilt,
             format!("no code_graph.json at {path_str}; run `devmap build --manifest` first"),
             Some(path_str),
+            budget,
+            stale,
+            stale_reason,
         ));
     }
     let raw = match std::fs::read_to_string(&path) {
         Ok(raw) => raw,
         Err(err) => {
             return Ok(unavailable_graph_health(
+                devmap_store::IndexState::Degraded,
                 format!("failed to read code_graph.json at {path_str}: {err}"),
                 Some(path_str),
+                budget,
+                stale,
+                stale_reason,
             ));
         }
     };
@@ -3559,15 +3621,23 @@ fn load_graph_health_from_store(store: &Store) -> anyhow::Result<Value> {
         Ok(doc) => doc,
         Err(err) => {
             return Ok(unavailable_graph_health(
+                devmap_store::IndexState::Degraded,
                 format!("failed to parse code_graph.json at {path_str}: {err}"),
                 Some(path_str),
+                budget,
+                stale,
+                stale_reason,
             ));
         }
     };
     let Some(meta) = doc.get("meta").and_then(Value::as_object) else {
         return Ok(unavailable_graph_health(
+            devmap_store::IndexState::Degraded,
             format!("code_graph.json at {path_str} is missing a `meta` object"),
             Some(path_str),
+            budget,
+            stale,
+            stale_reason,
         ));
     };
     let rust_meta = meta.get("devmap_rust").and_then(Value::as_object);
@@ -3609,12 +3679,60 @@ fn load_graph_health_from_store(store: &Store) -> anyhow::Result<Value> {
             .to_string()
     };
 
-    let god_nodes_shown = usize_field("god_nodes_shown", god_nodes.len());
-    let god_nodes_total = usize_field("god_nodes_total", god_nodes_shown);
-    let circular_imports_shown = usize_field("circular_imports_shown", circular_imports.len());
-    let circular_imports_total = usize_field("circular_imports_total", circular_imports_shown);
-    let hotspots_shown = usize_field("hotspots_shown", hotspots.len());
-    let hotspots_total = usize_field("hotspots_total", hotspots_shown);
+    // Pack the three variable-length panels under the hard token budget with
+    // fair-share allocation across non-empty panels and unused-budget rollover.
+    let mut remaining = budget;
+    let non_empty_after_god =
+        usize::from(!circular_imports.is_empty()) + usize::from(!hotspots.is_empty());
+    let god_budget = if god_nodes.is_empty() {
+        0
+    } else {
+        remaining / (1 + non_empty_after_god as u32)
+    };
+    let god_packed =
+        devmap_query::engine::budget_take(god_nodes, god_budget, estimate_graph_health_item_tokens);
+    remaining = remaining.saturating_sub(god_packed.tokens_used);
+
+    let non_empty_after_circ = usize::from(!hotspots.is_empty());
+    let circ_budget = if circular_imports.is_empty() {
+        0
+    } else {
+        remaining / (1 + non_empty_after_circ as u32)
+    };
+    let circ_packed = devmap_query::engine::budget_take(
+        circular_imports,
+        circ_budget,
+        estimate_graph_health_item_tokens,
+    );
+    remaining = remaining.saturating_sub(circ_packed.tokens_used);
+
+    let hot_packed =
+        devmap_query::engine::budget_take(hotspots, remaining, estimate_graph_health_item_tokens);
+    let tokens_used = god_packed
+        .tokens_used
+        .saturating_add(circ_packed.tokens_used)
+        .saturating_add(hot_packed.tokens_used);
+
+    let god_nodes_total =
+        usize_field("god_nodes_total", god_packed.total as usize).max(god_packed.total as usize);
+    let god_nodes_shown = god_packed.shown as usize;
+    let god_nodes_truncated = bool_field("god_nodes_truncated")
+        || god_packed.truncated
+        || god_nodes_shown < god_nodes_total;
+
+    let circular_imports_total = usize_field("circular_imports_total", circ_packed.total as usize)
+        .max(circ_packed.total as usize);
+    let circular_imports_shown = circ_packed.shown as usize;
+    let circular_imports_truncated = bool_field("circular_imports_truncated")
+        || circ_packed.truncated
+        || circular_imports_shown < circular_imports_total;
+
+    let hotspots_total =
+        usize_field("hotspots_total", hot_packed.total as usize).max(hot_packed.total as usize);
+    let hotspots_shown = hot_packed.shown as usize;
+    let hotspots_truncated =
+        bool_field("hotspots_truncated") || hot_packed.truncated || hotspots_shown < hotspots_total;
+
     let hotspots_computed = bool_field("hotspots_computed");
     let mut hotspots_unavailable_reason = str_field("hotspots_unavailable_reason");
     if !hotspots_computed && hotspots_unavailable_reason.is_empty() {
@@ -3637,27 +3755,32 @@ fn load_graph_health_from_store(store: &Store) -> anyhow::Result<Value> {
 
     Ok(json!({
         "check": "graph_health",
+        "index_state": devmap_store::IndexState::Ready,
         "available": true,
         "reason": null,
         "path": path_str,
         "generation_id": generation_id,
         "analysis_status": analysis_status,
-        "god_nodes": god_nodes,
+        "stale": stale,
+        "stale_reason": stale_reason,
+        "budget": budget,
+        "tokens_used": tokens_used,
+        "god_nodes": god_packed.items,
         "god_nodes_computed": bool_field("god_nodes_computed"),
         "god_nodes_shown": god_nodes_shown,
         "god_nodes_total": god_nodes_total,
-        "god_nodes_truncated": bool_field("god_nodes_truncated"),
-        "circular_imports": circular_imports,
+        "god_nodes_truncated": god_nodes_truncated,
+        "circular_imports": circ_packed.items,
         "circular_imports_computed": bool_field("circular_imports_computed"),
         "circular_imports_shown": circular_imports_shown,
         "circular_imports_total": circular_imports_total,
-        "circular_imports_truncated": bool_field("circular_imports_truncated"),
-        "hotspots": hotspots,
+        "circular_imports_truncated": circular_imports_truncated,
+        "hotspots": hot_packed.items,
         "hotspots_computed": hotspots_computed,
         "hotspots_unavailable_reason": hotspots_unavailable_reason,
         "hotspots_shown": hotspots_shown,
         "hotspots_total": hotspots_total,
-        "hotspots_truncated": bool_field("hotspots_truncated"),
+        "hotspots_truncated": hotspots_truncated,
         "hotspots_churn_truncated": bool_field("hotspots_churn_truncated"),
         "unavailable": unavailable,
     }))
@@ -7751,6 +7874,302 @@ mod workspace_socket_tests {
         assert_eq!(full["source_freshness"]["fresh"], json!(false));
 
         drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stacked_cypher_and_budgeted_graph_health_reflect_worktree_overlay_and_budget() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "devmap-ipc-stacked-cypher-health-{}-{nanos}",
+            std::process::id()
+        ));
+        let anchor = root.join("anchor");
+        let lane = root.join("lane");
+        std::fs::create_dir_all(&anchor).unwrap();
+        let anchor = anchor.canonicalize().unwrap();
+
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("git command");
+            assert!(status.success(), "git {args:?} failed in {}", dir.display());
+        };
+
+        git(&anchor, &["init", "-q"]);
+        std::fs::write(anchor.join("base.py"), "def base_only():\n    return 1\n").unwrap();
+        std::fs::write(anchor.join("gone.py"), "def deleted_sym():\n    return 2\n").unwrap();
+        git(&anchor, &["add", "."]);
+        git(&anchor, &["commit", "-q", "-m", "init"]);
+        git(
+            &anchor,
+            &["worktree", "add", "-q", "--detach", lane.to_str().unwrap()],
+        );
+        let lane = lane.canonicalize().unwrap();
+
+        let head_sha = String::from_utf8(
+            std::process::Command::new("git")
+                .current_dir(&anchor)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        // Build the donor base store at `anchor`.
+        let anchor_db = devmap_query::paths::store_path(&anchor);
+        std::fs::create_dir_all(anchor_db.parent().unwrap()).unwrap();
+        let anchor_store = Store::open(&anchor_db).unwrap();
+        anchor_store.bind_repo_root(&anchor).unwrap();
+        let extractions = devmap_extract::extract_tree(&anchor).unwrap();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        anchor_store
+            .save_generation_with_metadata(
+                &extractions,
+                &resolution,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &head_sha,
+            )
+            .unwrap();
+        drop(anchor_store);
+
+        // Provision the stacked lane.
+        devmap_query::stacked::provision_stacked_worktree(&anchor, &lane)
+            .expect("provision stacked worktree");
+
+        // Write distinct code_graph.json files to anchor vs lane so we can prove
+        // `load_graph_health_from_store` reads from `stacked.worktree_root()`.
+        let make_manifest = |tag: &str, count: usize| {
+            let god_nodes: Vec<Value> = (0..count)
+                .map(|i| {
+                    json!({
+                        "id": format!("{tag}/god_{i}.py::god_{i}"),
+                        "name": format!("god_{i}"),
+                        "path": format!("{tag}/god_{i}.py"),
+                        "degree": 100 - i
+                    })
+                })
+                .collect();
+            let circular_imports: Vec<Value> = (0..count)
+                .map(|i| json!([format!("{tag}/cyc_a_{i}.py"), format!("{tag}/cyc_b_{i}.py")]))
+                .collect();
+            let hotspots: Vec<Value> = (0..count)
+                .map(|i| {
+                    json!({
+                        "path": format!("{tag}/hot_{i}.py"),
+                        "churn": 50 - i,
+                        "complexity": 20 + i
+                    })
+                })
+                .collect();
+            json!({
+                "meta": {
+                    "god_nodes": god_nodes,
+                    "circular_imports": circular_imports,
+                    "hotspots": hotspots,
+                    "devmap_rust": {
+                        "generation_id": 1,
+                        "analysis_status": "ok",
+                        "god_nodes_computed": true,
+                        "god_nodes_shown": count,
+                        "god_nodes_total": count,
+                        "god_nodes_truncated": false,
+                        "circular_imports_computed": true,
+                        "circular_imports_shown": count,
+                        "circular_imports_total": count,
+                        "circular_imports_truncated": false,
+                        "hotspots_computed": true,
+                        "hotspots_shown": count,
+                        "hotspots_total": count,
+                        "hotspots_truncated": false,
+                        "hotspots_churn_truncated": false,
+                        "unavailable": []
+                    }
+                }
+            })
+        };
+        let anchor_cg = devmap_query::paths::code_graph_path(&anchor);
+        std::fs::create_dir_all(anchor_cg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &anchor_cg,
+            serde_json::to_string(&make_manifest("anchor_base", 2)).unwrap(),
+        )
+        .unwrap();
+        let lane_cg = devmap_query::paths::code_graph_path(&lane);
+        std::fs::create_dir_all(lane_cg.parent().unwrap()).unwrap();
+        std::fs::write(
+            &lane_cg,
+            serde_json::to_string(&make_manifest("stacked_lane", 12)).unwrap(),
+        )
+        .unwrap();
+
+        // Apply delta edits in `lane`: modify base.py, add new_mod.py, delete gone.py.
+        std::fs::write(
+            lane.join("base.py"),
+            "from new_mod import added_fn\n\ndef base_only():\n    return added_fn()\n",
+        )
+        .unwrap();
+        std::fs::write(lane.join("new_mod.py"), "def added_fn():\n    return 9\n").unwrap();
+        std::fs::remove_file(lane.join("gone.py")).unwrap();
+
+        let mut stacked = devmap_query::StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+
+        // 1. IpcCommand::Cypher via dispatch_with_stacked must see delta nodes & exclude deleted nodes.
+        let cypher_out = dispatch_with_stacked(
+            stacked.base_store(),
+            Some(&stacked),
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::Cypher {
+                    query: "MATCH (a) RETURN a LIMIT 100".to_string(),
+                    limit: 100,
+                },
+            },
+            &devmap_query::Cancel::new(),
+            &UnappliedEdits::default(),
+        )
+        .expect("stacked cypher dispatch");
+        let names: Vec<&str> = cypher_out["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["a_name"].as_str())
+            .collect();
+        assert!(
+            names.contains(&"added_fn"),
+            "delta symbol missing: {names:?}"
+        );
+        assert!(
+            !names.contains(&"deleted_sym"),
+            "deleted symbol must be omitted: {names:?}"
+        );
+
+        // 2. IpcCommand::Diagnostics(graph_health) with a small budget must read
+        //    the stacked worktree's code_graph.json, enforce tokens_used <= budget,
+        //    update *_shown / *_truncated, and report delta staleness.
+        let small_budget = 120u32;
+        let health = dispatch_with_stacked(
+            stacked.base_store(),
+            Some(&stacked),
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::Diagnostics {
+                    check: "graph_health".to_string(),
+                    budget: small_budget,
+                    kind: None,
+                    min_nodes: 0,
+                    path: None,
+                    paths: Vec::new(),
+                    languages: Vec::new(),
+                    kinds: Vec::new(),
+                    min_confidence: 0.0,
+                    include_tests: false,
+                    cross_file_only: false,
+                    min_similarity: None,
+                    granularity: None,
+                    since: None,
+                    delta: false,
+                },
+            },
+            &devmap_query::Cancel::new(),
+            &UnappliedEdits::default(),
+        )
+        .expect("stacked graph_health dispatch");
+
+        assert_eq!(health["check"], json!("graph_health"), "{health}");
+        assert_eq!(health["available"], json!(true), "{health}");
+        assert_eq!(
+            health["path"],
+            json!(lane_cg.to_string_lossy()),
+            "must read stacked worktree code_graph.json, not anchor base: {health}"
+        );
+        assert_eq!(
+            health["stale"],
+            json!(true),
+            "delta staleness must be flagged: {health}"
+        );
+        assert!(
+            health["stale_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("dirty") && r.contains("deleted")),
+            "stale_reason should explain delta edits: {health}"
+        );
+        let tokens_used = health["tokens_used"].as_u64().expect("tokens_used");
+        assert!(
+            tokens_used <= u64::from(small_budget),
+            "tokens_used ({tokens_used}) exceeded budget ({small_budget}): {health}"
+        );
+        assert!(
+            tokens_used > 0,
+            "expected at least one item packed: {health}"
+        );
+        let god_shown = health["god_nodes_shown"].as_u64().unwrap() as usize;
+        let circ_shown = health["circular_imports_shown"].as_u64().unwrap() as usize;
+        let hot_shown = health["hotspots_shown"].as_u64().unwrap() as usize;
+        assert_eq!(god_shown, health["god_nodes"].as_array().unwrap().len());
+        assert_eq!(
+            circ_shown,
+            health["circular_imports"].as_array().unwrap().len()
+        );
+        assert_eq!(hot_shown, health["hotspots"].as_array().unwrap().len());
+        assert_eq!(health["god_nodes_total"], json!(12));
+        assert_eq!(health["circular_imports_total"], json!(12));
+        assert_eq!(health["hotspots_total"], json!(12));
+        assert!(
+            god_shown < 12 && health["god_nodes_truncated"] == json!(true),
+            "expected god_nodes truncation under small budget: {health}"
+        );
+        assert!(
+            circ_shown < 12 && health["circular_imports_truncated"] == json!(true),
+            "expected circular_imports truncation under small budget: {health}"
+        );
+        assert!(
+            hot_shown < 12 && health["hotspots_truncated"] == json!(true),
+            "expected hotspots truncation under small budget: {health}"
+        );
+        // Verify items came from the stacked lane's manifest, not anchor_base.
+        if let Some(first_god) = health["god_nodes"].as_array().unwrap().first() {
+            assert!(
+                first_god["path"]
+                    .as_str()
+                    .is_some_and(|p| p.starts_with("stacked_lane/")),
+                "expected stacked_lane manifest item: {first_god}"
+            );
+        }
+        let mut mcp_health = health.clone();
+        mcp_health.as_object_mut().unwrap().insert(
+            "repository".to_string(),
+            json!({
+                "root": lane.to_string_lossy(),
+                "store": devmap_query::paths::store_path(&anchor).to_string_lossy(),
+                "resolved_from": "explicit"
+            }),
+        );
+        let violation = crate::mcp::structured_content_violation("devmap_diagnostics", &mcp_health);
+        assert!(
+            violation.is_none(),
+            "graph_health must satisfy MCP diagnostics schema ({violation:?}): {mcp_health}"
+        );
+
+        drop(stacked);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

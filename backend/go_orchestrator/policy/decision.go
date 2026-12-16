@@ -44,17 +44,18 @@ const (
 type RuleID string
 
 const (
-	RuleNone            RuleID = ""
-	RuleMalformedPath   RuleID = "path.malformed"
-	RuleOutsideRoot     RuleID = "path.outside_root"
-	RuleSecretPath      RuleID = "path.secret"
-	RuleRestrictedPath  RuleID = "path.restricted"
-	RuleNoTask          RuleID = "task.absent"
-	RuleForbiddenChange RuleID = "task.forbidden_change"
-	RuleUnplannedScope  RuleID = "scope.unplanned"
-	RuleReadOnly        RuleID = "scope.read_only"
-	RuleOperation       RuleID = "scope.operation"
-	RuleProtectedWrite  RuleID = "path.protected_write"
+	RuleNone               RuleID = ""
+	RuleMalformedPath      RuleID = "path.malformed"
+	RuleOutsideRoot        RuleID = "path.outside_root"
+	RuleSecretPath         RuleID = "path.secret"
+	RuleRestrictedPath     RuleID = "path.restricted"
+	RuleNoTask             RuleID = "task.absent"
+	RuleForbiddenChange    RuleID = "task.forbidden_change"
+	RuleOrgForbiddenChange RuleID = "org.forbidden_change"
+	RuleUnplannedScope     RuleID = "scope.unplanned"
+	RuleReadOnly           RuleID = "scope.read_only"
+	RuleOperation          RuleID = "scope.operation"
+	RuleProtectedWrite     RuleID = "path.protected_write"
 
 	// Command rules.
 	RuleCommandEmpty          RuleID = "command.empty"
@@ -201,16 +202,17 @@ const (
 // is treated as Hard: a new rule is un-overridable until someone decides
 // otherwise, which is the fail-closed direction.
 var severities = map[RuleID]Severity{
-	RuleMalformedPath:   Hard,
-	RuleOutsideRoot:     Hard,
-	RuleSecretPath:      Hard,
-	RuleRestrictedPath:  Hard,
-	RuleNoTask:          Soft,
-	RuleForbiddenChange: Soft,
-	RuleUnplannedScope:  Soft,
-	RuleReadOnly:        Soft,
-	RuleOperation:       Soft,
-	RuleProtectedWrite:  WarnSeverity,
+	RuleMalformedPath:      Hard,
+	RuleOutsideRoot:        Hard,
+	RuleSecretPath:         Hard,
+	RuleRestrictedPath:     Hard,
+	RuleNoTask:             Soft,
+	RuleForbiddenChange:    Soft,
+	RuleOrgForbiddenChange: Hard,
+	RuleUnplannedScope:     Soft,
+	RuleReadOnly:           Soft,
+	RuleOperation:          Soft,
+	RuleProtectedWrite:     WarnSeverity,
 
 	// An empty command has nothing to grant, so it is closed rather than
 	// negotiable. The three git-safety rules protect the verification gates
@@ -275,16 +277,17 @@ const (
 // subjects classifies every rule that severities classifies. The two maps are
 // pinned to the same key set by test, so the pairing cannot drift.
 var subjects = map[RuleID]Subject{
-	RuleMalformedPath:   SubjectPath,
-	RuleOutsideRoot:     SubjectPath,
-	RuleSecretPath:      SubjectPath,
-	RuleRestrictedPath:  SubjectPath,
-	RuleNoTask:          SubjectPath,
-	RuleForbiddenChange: SubjectPath,
-	RuleUnplannedScope:  SubjectPath,
-	RuleReadOnly:        SubjectPath,
-	RuleOperation:       SubjectPath,
-	RuleProtectedWrite:  SubjectPath,
+	RuleMalformedPath:      SubjectPath,
+	RuleOutsideRoot:        SubjectPath,
+	RuleSecretPath:         SubjectPath,
+	RuleRestrictedPath:     SubjectPath,
+	RuleNoTask:             SubjectPath,
+	RuleForbiddenChange:    SubjectPath,
+	RuleOrgForbiddenChange: SubjectPath,
+	RuleUnplannedScope:     SubjectPath,
+	RuleReadOnly:           SubjectPath,
+	RuleOperation:          SubjectPath,
+	RuleProtectedWrite:     SubjectPath,
 
 	RuleCommandEmpty:               SubjectCommand,
 	RuleCommandNoLease:             SubjectCommand,
