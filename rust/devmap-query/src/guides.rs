@@ -1447,11 +1447,46 @@ pub fn agent_guides(
     hand_written: HandWrittenGuides,
     pass: GuidePass,
 ) -> std::io::Result<Vec<GuideOutcome>> {
+    let mut outcomes = Vec::with_capacity(GUIDE_FILENAMES.len() + 2);
+    apply_agent_guides_with_extras(
+        repo_root,
+        map,
+        map_rel,
+        graph_rel,
+        store_rel,
+        hand_written,
+        pass,
+        &[],
+        &mut outcomes,
+    )?;
+    Ok(outcomes)
+}
+
+/// Like [`agent_guides`], but also prepares and applies `extra_owned` path-owned
+/// rule files (such as `.cursor/rules/devmap-workflow.mdc` and
+/// `.cursor/rules/devcouncil-tasks.mdc`) in the same pre-write inspection pass.
+///
+/// Every destination in the batch is inspected before any file is created or
+/// modified, and each completed [`GuideOutcome`] is pushed into `outcomes`
+/// immediately so a write failure partway through retains the record of
+/// already-written files.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_agent_guides_with_extras(
+    repo_root: &Path,
+    map: &Value,
+    map_rel: &str,
+    graph_rel: &str,
+    store_rel: &str,
+    hand_written: HandWrittenGuides,
+    pass: GuidePass,
+    extra_owned: &[(PathBuf, String)],
+    outcomes: &mut Vec<GuideOutcome>,
+) -> std::io::Result<()> {
     let body = agent_guide_body(map, map_rel, graph_rel, store_rel);
     let whole = format!("{AGENT_GUIDE_MARKER}\n\n{body}\n");
     let rule_text = cursor_rule_text(map_rel);
     let reference_text = agent_reference_text(map, map_rel, graph_rel, store_rel);
-    let mut prepared = Vec::with_capacity(GUIDE_FILENAMES.len() + 2);
+    let mut prepared = Vec::with_capacity(GUIDE_FILENAMES.len() + 2 + extra_owned.len());
     // Inspect the entire set before creating or modifying any destination.
     // A readable guide that needs no write needs neither write access nor
     // ownership.
@@ -1484,7 +1519,18 @@ pub fn agent_guides(
         &reference_text,
         |existing| Decision::compare(existing, reference_text.clone(), false),
     )?);
-    prepared.into_iter().map(|plan| plan.apply(pass)).collect()
+    for (path, content) in extra_owned {
+        prepared.push(prepare_destination(
+            path.clone(),
+            pass,
+            content,
+            |existing| Decision::compare(existing, content.clone(), false),
+        )?);
+    }
+    for plan in prepared {
+        outcomes.push(plan.apply(pass)?);
+    }
+    Ok(())
 }
 
 /// Whether any guide or agent reference file already exists on disk under
@@ -1537,8 +1583,13 @@ pub fn refresh_existing_agent_guides(
         })?);
     }
 
+    let reference_path = repo_root.join(agent_reference_rel(map_rel));
+    let workflow_path = repo_root.join(CURSOR_WORKFLOW_RULE_REL);
+    let has_workflow_or_reference = std::fs::symlink_metadata(&reference_path).is_ok()
+        || std::fs::symlink_metadata(&workflow_path).is_ok();
+
     let cursor_path = repo_root.join(CURSOR_RULE_REL);
-    if std::fs::symlink_metadata(&cursor_path).is_ok() {
+    if std::fs::symlink_metadata(&cursor_path).is_ok() && has_workflow_or_reference {
         prepared.push(prepare_destination(
             cursor_path,
             pass,
@@ -1547,7 +1598,6 @@ pub fn refresh_existing_agent_guides(
         )?);
     }
 
-    let reference_path = repo_root.join(agent_reference_rel(map_rel));
     if std::fs::symlink_metadata(&reference_path).is_ok() {
         prepared.push(prepare_destination(
             reference_path,
@@ -3239,5 +3289,60 @@ mod tests {
                 "agent reference missing waylode profile tool `{tool}`:\n{reference}"
             );
         }
+    }
+
+    #[test]
+    fn refresh_existing_agent_guides_preserves_cursor_rule_until_workflow_or_reference_exists() {
+        let dir = scratch("existing-only-cursor-rule-guard");
+        let cursor_path = dir.join(CURSOR_RULE_REL);
+        std::fs::create_dir_all(cursor_path.parent().unwrap()).unwrap();
+        let legacy_full_rule =
+            "---\ndescription: Legacy full rule\nalwaysApply: true\n---\n\n# Old Full Rule\n";
+        std::fs::write(&cursor_path, legacy_full_rule).unwrap();
+
+        // Without agent_reference.md or devmap-workflow.mdc, existing-only refresh
+        // must not replace the old devmap.mdc with a compact link.
+        let outcomes = refresh_existing_agent_guides(
+            &dir,
+            &computed_map(),
+            ".devmap/repo_map.json",
+            ".devmap/code_graph.json",
+            ".devmap/devmap.sqlite",
+            GuidePass::Write,
+        )
+        .unwrap();
+        assert!(
+            outcomes.iter().all(|o| o.path != cursor_path),
+            "expected devmap.mdc to be skipped without workflow/reference: {outcomes:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cursor_path).unwrap(),
+            legacy_full_rule
+        );
+        assert!(!dir.join(CURSOR_WORKFLOW_RULE_REL).exists());
+        assert!(!dir.join(".devmap/agent_reference.md").exists());
+
+        // Once the companion workflow rule exists, existing-only refresh updates devmap.mdc.
+        let workflow_path = dir.join(CURSOR_WORKFLOW_RULE_REL);
+        std::fs::write(&workflow_path, cursor_workflow_rule_text()).unwrap();
+        let outcomes = refresh_existing_agent_guides(
+            &dir,
+            &computed_map(),
+            ".devmap/repo_map.json",
+            ".devmap/code_graph.json",
+            ".devmap/devmap.sqlite",
+            GuidePass::Write,
+        )
+        .unwrap();
+        let cursor_outcome = outcomes
+            .iter()
+            .find(|o| o.path == cursor_path)
+            .expect("expected devmap.mdc outcome once workflow rule exists");
+        assert_eq!(cursor_outcome.disposition, GuideDisposition::Updated);
+        let refreshed = std::fs::read_to_string(&cursor_path).unwrap();
+        assert!(refreshed.len() < 2_000, "got {} bytes", refreshed.len());
+        assert!(refreshed.contains("alwaysApply: true"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

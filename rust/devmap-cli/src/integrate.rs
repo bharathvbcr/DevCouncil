@@ -286,7 +286,7 @@ pub fn integrate_with_scope(
     }
     let writes = !dry_run && !check;
     if writes {
-        integrate_with_scope(
+        let plan = integrate_with_scope(
             host,
             scope,
             project_root,
@@ -303,6 +303,20 @@ pub fn integrate_with_scope(
             retire_duplicates,
         )
         .context("nothing was written: the plan was refused")?;
+        if let Some(refused) = plan.guides.iter().find(|g| {
+            matches!(
+                g.disposition,
+                devmap_query::guides::GuideDisposition::Refused(_)
+            )
+        }) {
+            if let devmap_query::guides::GuideDisposition::Refused(reason) = &refused.disposition {
+                anyhow::bail!(
+                    "nothing was written: the plan was refused: {}: {}",
+                    refused.path.display(),
+                    reason
+                );
+            }
+        }
     }
     let mut report = IntegrateReport::default();
     match integrate_into(
@@ -508,7 +522,20 @@ fn integrate_into(
     } else {
         devmap_query::guides::GuidePass::Write
     };
-    let mut guides = devmap_query::guides::agent_guides(
+    let mut extra_owned = Vec::new();
+    if host == Host::Cursor {
+        extra_owned.push((
+            root.join(devmap_query::guides::CURSOR_WORKFLOW_RULE_REL),
+            devmap_query::guides::cursor_workflow_rule_text(),
+        ));
+        if servers.iter().any(|spec| spec.name == "devcouncil") {
+            extra_owned.push((
+                root.join(devmap_query::guides::CURSOR_DEVCOUNCIL_TASKS_RULE_REL),
+                devmap_query::guides::cursor_devcouncil_tasks_rule_text(),
+            ));
+        }
+    }
+    devmap_query::guides::apply_agent_guides_with_extras(
         &root,
         map,
         map_rel,
@@ -516,25 +543,12 @@ fn integrate_into(
         store_rel,
         hand_written,
         pass,
+        &extra_owned,
+        &mut report.guides,
     )?;
-    if host == Host::Cursor {
-        guides.push(devmap_query::guides::sync_owned_guide(
-            root.join(devmap_query::guides::CURSOR_WORKFLOW_RULE_REL),
-            &devmap_query::guides::cursor_workflow_rule_text(),
-            pass,
-        )?);
-        if servers.iter().any(|spec| spec.name == "devcouncil") {
-            guides.push(devmap_query::guides::sync_owned_guide(
-                root.join(devmap_query::guides::CURSOR_DEVCOUNCIL_TASKS_RULE_REL),
-                &devmap_query::guides::cursor_devcouncil_tasks_rule_text(),
-                pass,
-            )?);
-        }
-    }
     if pass == devmap_query::guides::GuidePass::Plan {
-        guides.retain(|g| g.changed() || g.needs_attention());
+        report.guides.retain(|g| g.changed() || g.needs_attention());
     }
-    report.guides = guides;
 
     // A host with no documented project skill directory installs no skills.
     // That is a state, not a malformed request: the installer's 1-16
@@ -6686,6 +6700,58 @@ command = \"/opt/theirs\"\n";
         assert!(!claude_repo
             .join(devmap_query::guides::CURSOR_DEVCOUNCIL_TASKS_RULE_REL)
             .exists());
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn cursor_integrate_refuses_bad_companion_rule_before_writing_any_guide() {
+        let base = std::env::temp_dir().join(format!(
+            "devmap-cursor-refused-companion-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join(".cursor/rules")).unwrap();
+        let exe = base.join("bin").join("devmap");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"").unwrap();
+        let map = json!({"files": []});
+
+        // Oversized companion workflow rule triggers Refused on Plan and must abort
+        // apply before AGENTS.md, CLAUDE.md, or devmap.mdc are created.
+        let oversized = vec![b'x'; (devmap_extract::MAX_SOURCE_BYTES + 16) as usize];
+        fs::write(
+            repo.join(devmap_query::guides::CURSOR_WORKFLOW_RULE_REL),
+            &oversized,
+        )
+        .unwrap();
+
+        let err = integrate_with_scope(
+            Host::Cursor,
+            IntegrateScope::Project,
+            &repo,
+            &exe,
+            &map,
+            ".devmap/repo_map.json",
+            ".devmap/code_graph.json",
+            ".devmap/devmap.sqlite",
+            &[],
+            false,
+            false,
+            devmap_query::guides::HandWrittenGuides::Preserve,
+            false,
+            false,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("nothing was written"),
+            "expected pre-write refusal, got: {msg}"
+        );
+        assert!(!repo.join("AGENTS.md").exists());
+        assert!(!repo.join("CLAUDE.md").exists());
+        assert!(!repo.join(devmap_query::guides::CURSOR_RULE_REL).exists());
 
         fs::remove_dir_all(&base).ok();
     }

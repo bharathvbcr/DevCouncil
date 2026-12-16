@@ -229,7 +229,11 @@ func Run(opts Options) (*Receipt, error) {
 	}
 	defer func() { _ = repo.Close() }()
 	if host == "cursor" {
-		if err := retireLegacyCursorRule(repo, mode, receipt); err != nil {
+		if cursorScopedReplacementsReady(repo, receipt) {
+			if err := retireLegacyCursorRule(repo, mode, receipt); err != nil {
+				return receipt, err
+			}
+		} else if err := retainLegacyCursorRulePendingUpgrade(repo, receipt); err != nil {
 			return receipt, err
 		}
 	}
@@ -495,7 +499,53 @@ func checkHost(host string) error {
 	return nil
 }
 
-const cursorRuleRel = ".cursor/rules/devcouncil.mdc"
+const (
+	cursorRuleRel              = ".cursor/rules/devcouncil.mdc"
+	cursorWorkflowRuleRel      = ".cursor/rules/devmap-workflow.mdc"
+	cursorDevcouncilTasksRel   = ".cursor/rules/devcouncil-tasks.mdc"
+)
+
+// cursorScopedReplacementsReady reports whether devmap installed or already
+// keeps current both scoped Cursor replacement rules (`devmap-workflow.mdc` and
+// `devcouncil-tasks.mdc`). An older devmap binary accepts `--servers-stdin`
+// without emitting those rules; retiring `.cursor/rules/devcouncil.mdc` before
+// they exist would leave Cursor without DevCouncil task guidance.
+func cursorScopedReplacementsReady(repo *os.Root, receipt *Receipt) bool {
+	for _, rel := range []string{cursorWorkflowRuleRel, cursorDevcouncilTasksRel} {
+		switch receipt.Files[rel] {
+		case "wrote", "unchanged", "would_write", "drift":
+			continue
+		}
+		info, err := repo.Lstat(rel)
+		if err != nil || !info.Mode().IsRegular() {
+			return false
+		}
+	}
+	return true
+}
+
+// retainLegacyCursorRulePendingUpgrade leaves an owned legacy
+// `.cursor/rules/devcouncil.mdc` in place when the invoked `devmap` binary did
+// not generate its scoped replacement rules, reporting that `devmap` needs an
+// upgrade instead of deleting the only task-loop rule.
+func retainLegacyCursorRulePendingUpgrade(repo *os.Root, receipt *Receipt) error {
+	existing, _, err := readHookFile(repo, cursorRuleRel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", cursorRuleRel, err)
+	}
+	if !isDevCouncilCursorRule(existing) {
+		receipt.Files[cursorRuleRel] = "not_ours"
+		receipt.Notes = append(receipt.Notes, cursorRuleRel+": not a rule this command wrote; left in place")
+		return nil
+	}
+	receipt.Files[cursorRuleRel] = "needs_attention"
+	receipt.Notes = append(receipt.Notes, cursorRuleRel+": retained because devmap did not generate "+
+		cursorWorkflowRuleRel+" and "+cursorDevcouncilTasksRel+"; upgrade devmap to retire the legacy rule")
+	return nil
+}
 
 // retireLegacyCursorRule safely removes an owned `.cursor/rules/devcouncil.mdc`
 // left behind by earlier releases now that `devmap integrate cursor` owns the
