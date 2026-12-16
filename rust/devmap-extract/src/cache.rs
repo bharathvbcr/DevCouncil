@@ -1140,7 +1140,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A v131 Rust row records those constructors as locals, which block later
 /// constructor calls in the same function. (Pull request #575 did not bump; the
 /// wave 7 merge takes 132.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "132";
+///
+/// v133 adds `GoFacts::member_sites` (`Vec<GoMemberSite>`) recording non-call
+/// Go `selector_expression` sites (field accesses and method values) with their
+/// structured receiver expression and `field` identifier byte span, capped by
+/// `MAX_MEMBER_SITES`. A v132 Go row lacks `member_sites`, so Go field
+/// references would bypass `GoModel` and fall back to bare-name receiver
+/// matching.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "133";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
