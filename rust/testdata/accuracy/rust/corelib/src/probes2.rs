@@ -77,3 +77,46 @@ pub fn c48_caller(opt: Option<u8>) -> u8 {
     let (m, shadow_c_c48) = (2, shadow_c_c48()); // tuple pattern, no closure
     shadow_a_c48 + n + m + shadow_b_c48.unwrap_or(0) + shadow_c_c48
 }
+
+// C58: matching and constructing prelude (`Some`/`Ok`/`Err`), `std::cmp::Reverse`,
+// and user tuple-struct / enum-variant constructors in the same function (and closure).
+pub struct WrapC58(pub u8);
+
+pub enum EvC58 {
+    PingC58(u8),
+    PongC58,
+}
+
+fn transform_c58(v: u8) -> u8 {
+    v + 1
+}
+
+pub fn c58_caller(
+    opt: Option<u8>,
+    res: Result<u8, u8>,
+    rev: std::cmp::Reverse<u8>,
+    wrap: WrapC58,
+    ev: EvC58,
+) -> (Option<u8>, Result<u8, u8>, std::cmp::Reverse<u8>, WrapC58, EvC58) {
+    use std::cmp::Reverse;
+    use EvC58::PingC58;
+    let next_opt = if let Some(v) = opt {
+        let f = || Some(transform_c58(v));
+        f()
+    } else {
+        None
+    };
+    let next_res = match res {
+        Ok(v) => Ok(transform_c58(v)),
+        Err(e) => Err(e),
+    };
+    let Reverse(r) = rev;
+    let next_rev = Reverse(r);
+    let WrapC58(w) = wrap;
+    let next_wrap = WrapC58(transform_c58(w));
+    let next_ev = match ev {
+        PingC58(n) => PingC58(transform_c58(n)),
+        EvC58::PongC58 => EvC58::PongC58,
+    };
+    (next_opt, next_res, next_rev, next_wrap, next_ev)
+}

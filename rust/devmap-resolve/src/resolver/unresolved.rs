@@ -313,7 +313,7 @@ impl Resolver {
     /// the caller does not know which language wrote the string.
     pub(super) fn path_root(path: &str) -> &str {
         let trimmed = path.strip_prefix("::").unwrap_or(path);
-        trimmed
+        let root = trimmed
             .split("::")
             .next()
             .unwrap_or(trimmed)
@@ -328,7 +328,10 @@ impl Resolver {
             .unwrap_or(trimmed)
             .split('/')
             .next()
-            .unwrap_or(trimmed)
+            .unwrap_or(trimmed);
+        root.strip_suffix("()")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(root)
     }
 
     /// Whether any indexed file this family may resolve into declares `name`.
@@ -344,6 +347,35 @@ impl Resolver {
             hits.iter()
                 .any(|(_, _, candidate_family, _)| family.admits(*candidate_family))
         })
+    }
+
+    /// Whether the Rust corpus declares its own symbol shadowing a prelude
+    /// type name. Preserves the `family_declares` veto while allowing idiomatic
+    /// `type Result<T> = std::result::Result<T, E>` aliases (`SymbolKind::Interface`
+    /// with no declared `Result` methods) to remain stdlib `Result`.
+    fn rust_prelude_type_is_shadowed(&self, name: &str) -> bool {
+        let Some(hits) = self.symbol_index.get(name) else {
+            return false;
+        };
+        let rust_hits: Vec<_> = hits
+            .iter()
+            .filter(|(_, _, candidate_family, _)| LangFamily::Rust.admits(*candidate_family))
+            .collect();
+        if rust_hits.is_empty() {
+            return false;
+        }
+        if name == "Result"
+            && rust_hits
+                .iter()
+                .all(|(_, kind, _, _)| *kind == SymbolKind::Interface)
+            && !self
+                .type_methods
+                .keys()
+                .any(|(fam, ty, _)| *fam == LangFamily::Rust && ty == "Result")
+        {
+            return false;
+        }
+        true
     }
 
     /// Whether any Java, Kotlin, Scala or Groovy file of the corpus declares a
@@ -651,8 +683,10 @@ impl Resolver {
         if let Some(imports) = external {
             // `strings.TrimSpace()` / `assert.Equal()`: the receiver is the
             // local handle for a module that resolved to no indexed file.
-            // A captured value bearing that name is a different binding.
-            if receiver_binding.is_none() {
+            // A captured value or local binding bearing that name is a different binding.
+            if receiver_binding.is_none()
+                && !self.scope_declares_local(file_path, enclosing_symbol, root)
+            {
                 if let Some(module) = imports.get(root) {
                     return UnresolvedClass::External {
                         module: module.clone(),
@@ -887,6 +921,24 @@ impl Resolver {
                     return UnresolvedClass::HostGlobal {
                         environment: environment.to_string(),
                     };
+                }
+            }
+        }
+
+        // Rust call-result and chained receivers returning `Result`, `Option`,
+        // or another `RUST_PRELUDE_TYPES` member from a resolved repo-local
+        // declaration (e.g. `Store::open(&p).unwrap()`, `resolver.resolve_all(&e).unwrap()`,
+        // `git_text()?.trim()`). Strictly excludes direct typed value bindings
+        // (`receiver == root && root_is_a_value_here`, handled separately) and
+        // never classifies unverified `std::`/`core::`/`alloc::` chains.
+        if family == LangFamily::Rust && !(receiver == root && root_is_a_value_here) {
+            let scope = (!enclosing_symbol.is_empty() && enclosing_symbol != file_path)
+                .then_some(enclosing_symbol);
+            if let Some(prelude_ty) =
+                self.rust_call_or_chain_prelude_type(file_path, scope, receiver, receiver_binding)
+            {
+                if !self.rust_prelude_type_is_shadowed(&prelude_ty) {
+                    return UnresolvedClass::Builtin;
                 }
             }
         }

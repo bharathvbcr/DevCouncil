@@ -88,6 +88,20 @@ fn maybe_push_name_reference_inner(
     if ref_kind == ReferenceKind::Type && lang == "java" && java_type_segment_is_qualifier(node) {
         ref_kind = ReferenceKind::TypeQualifier;
     }
+    // Intermediate module segments of a Rust `scoped_identifier` or
+    // `scoped_type_identifier` (`handlers` and `alpha` of
+    // `crate::handlers::alpha::cmd()`, `sync` and `mpsc` of
+    // `std::sync::mpsc::Receiver`) qualify the path and name no value
+    // declaration of their own. Reclassify them as `TypeQualifier` (with
+    // `assigned_to: None`) while preserving bare path heads (`Zzrecv::zzpp()`)
+    // and `UpperCamelCase` intermediate type segments (`Kind` in
+    // `crate::model::Kind::Variant`).
+    if ref_kind == ReferenceKind::Name
+        && lang == "rust"
+        && rust_scoped_path_segment_is_qualifier(node, source)
+    {
+        ref_kind = ReferenceKind::TypeQualifier;
+    }
     // Python annotations and `isinstance`/`issubclass` type arguments are
     // ordinary `identifier` nodes. Promote them to Type so resolve can see the
     // class the same way it sees a Rust/Go type annotation.
@@ -229,24 +243,28 @@ fn maybe_push_name_reference_inner(
         kind: ref_kind,
         span: node_span(node),
         enclosing_symbol: enclosing_emitted_symbol_for(node, source, lang, file_symbol_name),
-        assigned_to: rust_let_bound_from_field_use(node, source)
-            .or_else(|| rust_let_bound_from_type_annotation(node, source))
-            .or_else(|| {
-                (lang == "swift" && ref_kind == ReferenceKind::Name && receiver_expr.is_some())
-                    .then(|| crate::langcalls::swift::swift_assignment_binding(node, source))
-                    .flatten()
-            })
-            .or_else(|| {
-                (ref_kind == ReferenceKind::Type)
-                    .then(|| {
-                        swift_parameter_bound_from_type(node, source)
-                            .or_else(|| ts_parameter_bound_from_type(node, source))
-                            .or_else(|| ts_var_bound_from_type(node, source))
-                            .or_else(|| go_var_bound_from_type(node, source))
-                            .or_else(|| python_parameter_bound_from_type(node, source))
-                    })
-                    .flatten()
-            }),
+        assigned_to: if ref_kind == ReferenceKind::TypeQualifier {
+            None
+        } else {
+            rust_let_bound_from_field_use(node, source)
+                .or_else(|| rust_let_bound_from_type_annotation(node, source))
+                .or_else(|| {
+                    (lang == "swift" && ref_kind == ReferenceKind::Name && receiver_expr.is_some())
+                        .then(|| crate::langcalls::swift::swift_assignment_binding(node, source))
+                        .flatten()
+                })
+                .or_else(|| {
+                    (ref_kind == ReferenceKind::Type)
+                        .then(|| {
+                            swift_parameter_bound_from_type(node, source)
+                                .or_else(|| ts_parameter_bound_from_type(node, source))
+                                .or_else(|| ts_var_bound_from_type(node, source))
+                                .or_else(|| go_var_bound_from_type(node, source))
+                                .or_else(|| python_parameter_bound_from_type(node, source))
+                        })
+                        .flatten()
+                })
+        },
         // The object half of a member access, so the resolver can tell
         // `cfg.enabled` from a bare local named `enabled`.
         receiver_expr,
@@ -1087,6 +1105,9 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
             }
         }
         if (next_flags & flag::BINDING_WRAPPER) != 0 {
+            if field_contains(parent, "type", current) {
+                return false;
+            }
             current = parent;
             next_parent = bounded_parent(current);
             next_flags = next_parent.map_or(0, |p| table.flags(p.kind_id()));
@@ -1096,7 +1117,7 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
     }
 }
 
-fn is_defining_name_fallback(node: Node, lang: Option<&str>) -> bool {
+pub(super) fn is_defining_name_fallback(node: Node, lang: Option<&str>) -> bool {
     if is_argument_label(node) || name_field_holds_a_use(node) {
         return false;
     }
@@ -1311,6 +1332,9 @@ fn is_defining_name_fallback(node: Node, lang: Option<&str>) -> bool {
             }
         }
         if is_binding_wrapper(parent.kind()) {
+            if field_contains(parent, "type", current) {
+                return false;
+            }
             current = parent;
             continue;
         }
@@ -1389,4 +1413,48 @@ fn java_type_segment_is_qualifier(node: Node) -> bool {
         }
     }
     false
+}
+
+/// Whether a Rust `identifier` is an intermediate module-path segment inside a
+/// `scoped_identifier` or `scoped_type_identifier` (e.g. `handlers` and `alpha`
+/// in `crate::handlers::alpha::cmd()`, or `sync` and `mpsc` in
+/// `std::sync::mpsc::Receiver`).
+///
+/// Bare path heads (such as `Zzrecv` in `Zzrecv::zzpp()`) sit in the `path`
+/// field rather than `name`, so they return `false` and stay `Name`.
+/// `UpperCamelCase` intermediate type segments (such as `Kind` in
+/// `crate::model::Kind::Variant`) also return `false` so type/enum liveness
+/// references remain resolvable.
+fn rust_scoped_path_segment_is_qualifier(node: Node, source: &str) -> bool {
+    let Some(parent) = bounded_parent(node) else {
+        return false;
+    };
+    if !matches!(
+        parent.kind(),
+        "scoped_identifier" | "scoped_type_identifier"
+    ) {
+        return false;
+    }
+    if !parent
+        .child_by_field_name("name")
+        .is_some_and(|name| name.id() == node.id())
+    {
+        return false;
+    }
+    let Some(grandparent) = bounded_parent(parent) else {
+        return false;
+    };
+    if !matches!(
+        grandparent.kind(),
+        "scoped_identifier" | "scoped_type_identifier"
+    ) || !grandparent
+        .child_by_field_name("path")
+        .is_some_and(|path| path.id() == parent.id())
+    {
+        return false;
+    }
+    !get_node_text(node, source)
+        .chars()
+        .next()
+        .is_some_and(char::is_uppercase)
 }
