@@ -465,6 +465,88 @@ func TestReviewerRequiredOnHardRequiresSignedReviewWithoutLLMCriterion(t *testin
 		t.Fatalf("unexpected llm_review_unproven gaps: %+v", got)
 	}
 
+	// Hard task with signed VerdictFailed review and zero findings -> blocks in enforce and advisory modes.
+	failedNoFindings := goodReview()
+	failedNoFindings.TaskID = "TASK-HARD-REVIEW"
+	failedNoFindings.AcceptanceCriterionID = "HARD-REVIEW"
+	failedNoFindings.Verdict = dc.VerdictFailed
+	failedNoFindings.Findings = nil
+	withFailedNoFindings := verify.ReviewEvidence{
+		Subject:     reviewedSubject,
+		TaskReviews: []store.StoredReview{stored(11, failedNoFindings)},
+		Root:        root,
+		Signers:     signers,
+	}
+	failedGaps, failedMeta := verify.Run(context.Background(), baseInput("hard", withFailedNoFindings))
+	failedRes := verify.ToMCP("TASK-HARD-REVIEW", failedGaps, failedMeta)
+	if failedRes.Status != "blocked" || failedRes.Passed {
+		t.Fatalf("hard task with failed verdict and zero findings: status=%q passed=%v, want blocked/false",
+			failedRes.Status, failedRes.Passed)
+	}
+	failedReviewGaps := gapsByType(failedGaps)["llm_review_unproven"]
+	if len(failedReviewGaps) != 1 || !failedReviewGaps[0].Blocking {
+		t.Fatalf("want 1 blocking llm_review_unproven gap for failed verdict, got %+v", failedReviewGaps)
+	}
+	if evidence := strings.Join(failedReviewGaps[0].Evidence, " | "); !strings.Contains(evidence, `recorded verdict "failed"`) {
+		t.Fatalf("expected failed verdict reason in evidence, got %q", evidence)
+	}
+	if advStatus, advPassed := verify.StatusFromGaps(failedGaps, "advisory"); advStatus != "blocked" || advPassed {
+		t.Fatalf("advisory mode must not demote llm_review_unproven on failed verdict: status=%q passed=%v", advStatus, advPassed)
+	}
+
+	// Hard task with signed VerdictFailed review and an open blocker -> blocks and reports both verdict and blocker.
+	failedWithBlocker := goodReview()
+	failedWithBlocker.TaskID = "TASK-HARD-REVIEW"
+	failedWithBlocker.AcceptanceCriterionID = "HARD-REVIEW"
+	failedWithBlocker.Verdict = dc.VerdictFailed
+	failedWithBlocker.Findings = []dc.ReviewFinding{
+		{ID: "F1", Severity: dc.SeverityBlocker, Summary: "missing rollback", Resolution: dc.ResolutionOpen},
+	}
+	withFailedBlocker := verify.ReviewEvidence{
+		Subject:     reviewedSubject,
+		TaskReviews: []store.StoredReview{stored(12, failedWithBlocker)},
+		Root:        root,
+		Signers:     signers,
+	}
+	blockerGaps, blockerMeta := verify.Run(context.Background(), baseInput("hard", withFailedBlocker))
+	blockerRes := verify.ToMCP("TASK-HARD-REVIEW", blockerGaps, blockerMeta)
+	if blockerRes.Status != "blocked" || blockerRes.Passed {
+		t.Fatalf("hard task with failed verdict and open blocker: status=%q passed=%v, want blocked/false",
+			blockerRes.Status, blockerRes.Passed)
+	}
+	blockerReviewGaps := gapsByType(blockerGaps)["llm_review_unproven"]
+	if len(blockerReviewGaps) != 1 || !blockerReviewGaps[0].Blocking {
+		t.Fatalf("want 1 blocking llm_review_unproven gap for failed verdict with blocker, got %+v", blockerReviewGaps)
+	}
+	blockerEvidence := strings.Join(blockerReviewGaps[0].Evidence, " | ")
+	if !strings.Contains(blockerEvidence, `recorded verdict "failed"`) {
+		t.Fatalf("expected failed verdict reason in evidence, got %q", blockerEvidence)
+	}
+	if !strings.Contains(blockerEvidence, "F1 (missing rollback)") {
+		t.Fatalf("expected open blocker reason in evidence alongside verdict, got %q", blockerEvidence)
+	}
+	if advStatus, advPassed := verify.StatusFromGaps(blockerGaps, "advisory"); advStatus != "blocked" || advPassed {
+		t.Fatalf("advisory mode must not demote llm_review_unproven on failed verdict with blocker: status=%q passed=%v", advStatus, advPassed)
+	}
+
+	// Newer signed VerdictFailed review (zero findings) blocks even when an older VerdictPassed review exists.
+	withNewerFailed := verify.ReviewEvidence{
+		Subject:     reviewedSubject,
+		TaskReviews: []store.StoredReview{stored(13, failedNoFindings), stored(10, rec)},
+		Root:        root,
+		Signers:     signers,
+	}
+	newerFailedGaps, newerFailedMeta := verify.Run(context.Background(), baseInput("hard", withNewerFailed))
+	newerFailedRes := verify.ToMCP("TASK-HARD-REVIEW", newerFailedGaps, newerFailedMeta)
+	if newerFailedRes.Status != "blocked" || newerFailedRes.Passed {
+		t.Fatalf("newer failed verdict must block despite older passed review: status=%q passed=%v, want blocked/false",
+			newerFailedRes.Status, newerFailedRes.Passed)
+	}
+	newerReviewGaps := gapsByType(newerFailedGaps)["llm_review_unproven"]
+	if len(newerReviewGaps) != 1 || !strings.Contains(strings.Join(newerReviewGaps[0].Evidence, " | "), `review 13 recorded verdict "failed"`) {
+		t.Fatalf("expected review 13 failed verdict reason, got %+v", newerReviewGaps)
+	}
+
 	// Easy task with reviewer_required_on_hard=true and no review -> passes cleanly.
 	easyGaps, easyMeta := verify.Run(context.Background(), baseInput("easy", noReview))
 	easyRes := verify.ToMCP("TASK-HARD-REVIEW", easyGaps, easyMeta)
