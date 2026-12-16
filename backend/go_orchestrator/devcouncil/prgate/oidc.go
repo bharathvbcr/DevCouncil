@@ -83,10 +83,19 @@ func AuthorizeOIDC(ctx context.Context, cfg OIDCAuthConfig) (OIDCAuthResult, err
 	}
 	oidcEndpoint := reqURLRaw + sep + "audience=" + url.QueryEscape(audience)
 
-	client := cfg.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+	var noRedirect http.Client
+	if cfg.HTTPClient != nil {
+		noRedirect = *cfg.HTTPClient
+	} else {
+		noRedirect = http.Client{Timeout: 15 * time.Second}
 	}
+	// Both requests carry credentials (the Actions request token, then the
+	// OIDC token in the relay body); never replay them to a redirect target.
+	// A 3xx then fails closed through the non-2xx paths below.
+	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	client := &noRedirect
 
 	oidcReq, err := http.NewRequestWithContext(ctx, http.MethodGet, oidcEndpoint, nil)
 	if err != nil {
