@@ -82,12 +82,19 @@ func loadOrRunErgonomics(c *config) (*ErgonomicsReport, error) {
 	if c.ergonomicsCLI == "" {
 		return nil, nil
 	}
+	if (c.ergonomicsBaselineArm != "") != (c.ergonomicsCandidateArm != "") {
+		return nil, fmt.Errorf("both -ergonomics-baseline-arm and -ergonomics-candidate-arm must be set together")
+	}
 	rawDir := filepath.Join(c.results(), "raw")
 	if _, err := os.Stat(rawDir); err != nil {
 		return nil, fmt.Errorf("ergonomics raw transcript dir %s: %w", rawDir, err)
 	}
 	outPath := filepath.Join(c.results(), "ergonomics.json")
-	if err := run("", nil, c.ergonomicsCLI, "analyze", "--input", rawDir, "--format", "claude", "--json-out", outPath); err != nil {
+	args := []string{"analyze", "--input", rawDir, "--format", "claude", "--json-out", outPath}
+	if c.ergonomicsBaselineArm != "" && c.ergonomicsCandidateArm != "" {
+		args = append(args, "--baseline-arm", c.ergonomicsBaselineArm, "--candidate-arm", c.ergonomicsCandidateArm)
+	}
+	if err := run("", nil, c.ergonomicsCLI, args...); err != nil {
 		return nil, fmt.Errorf("run ergonomics cli: %w", err)
 	}
 	return loadErgonomicsJSON(outPath)
@@ -118,5 +125,23 @@ func renderErgonomicsMarkdown(e *ErgonomicsReport) string {
 				arm, g.NRuns, g.CallsToFirstUseful.Mean, g.WrongToolRate.Mean, g.GrepFallbackRate.Mean, g.ToolOutputTokens.Mean)
 		}
 	}
+	if e.Comparison != nil {
+		c := e.Comparison
+		mode := "paired"
+		if !c.Paired {
+			mode = "unpaired"
+		}
+		fmt.Fprintf(&b, "\n### Comparison: %s minus %s (%s, n=%d)\n\n", c.CandidateLabel, c.BaselineLabel, mode, c.NPairs)
+		b.WriteString("| metric | delta mean | delta median | 95% CI | crosses zero | verdict |\n|---|---:|---:|---|---|---|\n")
+		writeErgonomicsDeltaRow(&b, "calls_to_first_useful_answer", c.CallsToFirstUseful, "%.2f")
+		writeErgonomicsDeltaRow(&b, "wrong_tool_rate", c.WrongToolRate, "%.4f")
+		writeErgonomicsDeltaRow(&b, "grep_fallback_rate", c.GrepFallbackRate, "%.4f")
+		writeErgonomicsDeltaRow(&b, "tool_output_tokens", c.ToolOutputTokens, "%.1f")
+	}
 	return b.String()
+}
+
+func writeErgonomicsDeltaRow(b *strings.Builder, name string, d ErgonomicsDelta, numFmt string) {
+	fmt.Fprintf(b, "| %s | "+numFmt+" | "+numFmt+" | ["+numFmt+", "+numFmt+"] | %t | %s |\n",
+		name, d.Mean, d.Median, d.CI95[0], d.CI95[1], d.CrossesZero, d.Direction)
 }

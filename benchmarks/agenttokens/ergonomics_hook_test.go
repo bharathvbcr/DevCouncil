@@ -89,3 +89,92 @@ func TestErgonomicsHookInvokesUnifiedCLIAndRendersMarkdown(t *testing.T) {
 		t.Fatalf("report markdown missing ergonomics section:\n%s", md)
 	}
 }
+
+func TestErgonomicsHookPairedArmComparisonAndMarkdown(t *testing.T) {
+	tmp := t.TempDir()
+	cliBin := filepath.Join(tmp, "ergonomics")
+	build := exec.Command("go", "build", "-o", cliBin, ".")
+	build.Dir = filepath.Join("..", "ergonomics")
+	build.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build ergonomics cli: %v\n%s", err, string(out))
+	}
+
+	c := &config{
+		bench:                  tmp,
+		tag:                    "study-ab",
+		ergonomicsCLI:          cliBin,
+		ergonomicsBaselineArm:  ArmV,
+		ergonomicsCandidateArm: ArmF,
+	}
+	rawDir := filepath.Join(c.results(), "raw")
+	if err := os.MkdirAll(rawDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	vFixture := strings.Join([]string{
+		`{"type":"system","subtype":"init","model":"claude-sonnet-5-5"}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"1","name":"Grep","input":{"pattern":"Foo"}}]}}`,
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"1","is_error":false,"content":"` + strings.Repeat("v", 160) + `"}]}}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"2","name":"Read","input":{"file_path":"a.go"}}]}}`,
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"2","is_error":true,"content":"missing"}]}}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"3","name":"Grep","input":{"pattern":"Bar"}}]}}`,
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"3","is_error":false,"content":"` + strings.Repeat("v", 120) + `"}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"result":"done"}`,
+	}, "\n")
+	fFixture := strings.Join([]string{
+		`{"type":"system","subtype":"init","model":"claude-sonnet-5-5"}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"1","name":"mcp__devmap__devmap_impact","input":{"symbol":"Foo"}}]}}`,
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"1","is_error":false,"content":"caller.go:12"}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"result":"done"}`,
+	}, "\n")
+
+	for _, rep := range []string{"0", "1", "2"} {
+		if err := os.WriteFile(filepath.Join(rawDir, "task1."+rep+".V.jsonl"), []byte(vFixture), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rawDir, "task1."+rep+".F.jsonl"), []byte(fFixture), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	erg, err := loadOrRunErgonomics(c)
+	if err != nil {
+		t.Fatalf("loadOrRunErgonomics paired: %v", err)
+	}
+	if erg == nil || erg.Comparison == nil {
+		t.Fatalf("expected non-nil ergonomics comparison, got %+v", erg)
+	}
+	if !erg.Comparison.Paired || erg.Comparison.NPairs != 3 {
+		t.Fatalf("expected paired n=3 comparison, got %+v", erg.Comparison)
+	}
+	if erg.Comparison.BaselineLabel != ArmV || erg.Comparison.CandidateLabel != ArmF {
+		t.Fatalf("unexpected comparison labels: %+v", erg.Comparison)
+	}
+
+	md := renderErgonomicsMarkdown(erg)
+	for _, want := range []string{
+		"Comparison: F minus V (paired, n=3)",
+		"delta mean",
+		"delta median",
+		"crosses zero",
+		"verdict",
+		"calls_to_first_useful_answer",
+		"decrease",
+	} {
+		if !strings.Contains(strings.ToLower(md), strings.ToLower(want)) {
+			t.Fatalf("ergonomics markdown missing %q:\n%s", want, md)
+		}
+	}
+
+	// Incomplete arm pair must fail with an error.
+	badCfg := &config{
+		bench:                 tmp,
+		tag:                   "study-ab",
+		ergonomicsCLI:         cliBin,
+		ergonomicsBaselineArm: ArmV,
+	}
+	if _, err := loadOrRunErgonomics(badCfg); err == nil {
+		t.Fatalf("expected error when only -ergonomics-baseline-arm is set")
+	}
+}

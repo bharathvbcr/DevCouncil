@@ -125,8 +125,10 @@ type config struct {
 	wall           time.Duration
 	testWall       time.Duration
 	only           []string
-	ergonomicsCLI  string // optional path to unified ergonomics CLI binary
-	ergonomicsJSON string // optional pre-computed ergonomics JSON report to merge
+	ergonomicsCLI          string // optional path to unified ergonomics CLI binary
+	ergonomicsJSON         string // optional pre-computed ergonomics JSON report to merge
+	ergonomicsBaselineArm  string // optional baseline arm label for paired ergonomics comparison
+	ergonomicsCandidateArm string // optional candidate arm label for paired ergonomics comparison
 }
 
 func defaultConfig() *config {
@@ -189,6 +191,8 @@ func (c *config) bind(fs *flag.FlagSet) {
 	fs.DurationVar(&c.testWall, "test-wall", c.testWall, "wall-clock bound per hidden-test run")
 	fs.StringVar(&c.ergonomicsCLI, "ergonomics-cli", "", "optional path to unified ergonomics CLI binary to score raw transcripts")
 	fs.StringVar(&c.ergonomicsJSON, "ergonomics-json", "", "optional path to pre-computed ergonomics JSON report to merge into summary")
+	fs.StringVar(&c.ergonomicsBaselineArm, "ergonomics-baseline-arm", "", "optional baseline arm label for paired ergonomics comparison")
+	fs.StringVar(&c.ergonomicsCandidateArm, "ergonomics-candidate-arm", "", "optional candidate arm label for paired ergonomics comparison")
 }
 
 func (c *config) loadTasks() ([]Task, error) {

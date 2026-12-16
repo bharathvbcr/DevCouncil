@@ -527,3 +527,155 @@ func TestCompletionAwareCallsToFirstUsefulAggregation(t *testing.T) {
 		t.Fatalf("cmpUnpaired.CallsToFirstUseful = %+v, want N=1 Mean=-4.0", cmpUnpaired.CallsToFirstUseful)
 	}
 }
+
+func TestManviBenchArmInferenceAndPairedAnalysis(t *testing.T) {
+	taskID, rep, arm := ParseTranscriptFilename("off/transcripts/binsearch.rep0.ndjson")
+	if taskID != "binsearch" || rep != 0 || arm != "off" {
+		t.Fatalf("ParseTranscriptFilename nested = (%q, %d, %q), want (binsearch, 0, off)", taskID, rep, arm)
+	}
+	taskID, rep, arm = ParseTranscriptFilename("/tmp/study/on/transcripts/ttlcache.rep2.ndjson")
+	if taskID != "ttlcache" || rep != 2 || arm != "on" {
+		t.Fatalf("ParseTranscriptFilename abs nested = (%q, %d, %q), want (ttlcache, 2, on)", taskID, rep, arm)
+	}
+	// Flat files preserve empty-arm fallback.
+	for _, flat := range []string{"binsearch.rep0.ndjson", "transcripts/binsearch.rep0.ndjson", "/tmp/raw/binsearch.rep1.ndjson"} {
+		_, _, gotArm := ParseTranscriptFilename(flat)
+		if gotArm != "" {
+			t.Fatalf("ParseTranscriptFilename(%q) arm = %q, want empty", flat, gotArm)
+		}
+	}
+
+	tmp := t.TempDir()
+	offDir := filepath.Join(tmp, "off", "transcripts")
+	onDir := filepath.Join(tmp, "on", "transcripts")
+	if err := os.MkdirAll(offDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(onDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	makeManvi := func(calls int, padBytes int) string {
+		lines := []string{`{"kind":"session.start","model":"replay-ci-model"}`}
+		pad := strings.Repeat("a", padBytes)
+		for i := 0; i < calls; i++ {
+			lines = append(lines,
+				`{"kind":"tool.start","tool":"devcouncil_grep","arguments":{"pattern":"x"}}`,
+				`{"kind":"tool.result","tool":"devcouncil_grep","is_error":false,"text":"`+pad+`"}`,
+			)
+		}
+		lines = append(lines, `{"kind":"assistant.text","text":"done"}`)
+		return strings.Join(lines, "\n") + "\n"
+	}
+
+	for repIdx := 0; repIdx < 3; repIdx++ {
+		offPath := filepath.Join(offDir, "binsearch.rep"+string(rune('0'+repIdx))+".ndjson")
+		onPath := filepath.Join(onDir, "binsearch.rep"+string(rune('0'+repIdx))+".ndjson")
+		if err := os.WriteFile(offPath, []byte(makeManvi(4, 120+repIdx*16)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(onPath, []byte(makeManvi(2, 40+repIdx*8)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := BootstrapConfig{Samples: 1000, Alpha: 0.05, Seed: 20261215}
+	repObj, err := AnalyzePath(tmp, FormatManvi, "off", "on", cfg)
+	if err != nil {
+		t.Fatalf("AnalyzePath: %v", err)
+	}
+	if repObj.Comparison == nil {
+		t.Fatalf("expected non-nil Comparison")
+	}
+	if !repObj.Comparison.Paired || repObj.Comparison.NPairs != 3 {
+		t.Fatalf("expected paired n=3, got paired=%v n_pairs=%d", repObj.Comparison.Paired, repObj.Comparison.NPairs)
+	}
+	if repObj.Comparison.BaselineLabel != "off" || repObj.Comparison.CandidateLabel != "on" {
+		t.Fatalf("unexpected labels: %q vs %q", repObj.Comparison.BaselineLabel, repObj.Comparison.CandidateLabel)
+	}
+	if repObj.Comparison.CallsToFirstUseful.CrossesZero || repObj.Comparison.CallsToFirstUseful.Direction != "decrease" {
+		t.Fatalf("expected calls decrease, got %+v", repObj.Comparison.CallsToFirstUseful)
+	}
+
+	// Verify repeated-run determinism with identical seed produces byte-identical JSON.
+	out1 := filepath.Join(tmp, "det1.json")
+	out2 := filepath.Join(tmp, "det2.json")
+	var stdout, stderr bytes.Buffer
+	argsBase := []string{"analyze", "--input", tmp, "--format", "manvi", "--baseline-arm", "off", "--candidate-arm", "on", "--seed", "20261215"}
+	if err := runCLI(append(append([]string{}, argsBase...), "--json-out", out1), &stdout, &stderr); err != nil {
+		t.Fatalf("runCLI 1: %v", err)
+	}
+	if err := runCLI(append(append([]string{}, argsBase...), "--json-out", out2), &stdout, &stderr); err != nil {
+		t.Fatalf("runCLI 2: %v", err)
+	}
+	b1, err := os.ReadFile(out1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := os.ReadFile(out2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(b1, b2) {
+		t.Fatalf("repeated runs with same seed were not byte-identical")
+	}
+}
+
+func TestCommittedBaselineReportAndManifest(t *testing.T) {
+	manifestBytes, err := os.ReadFile(filepath.Join("baselines", "manifest.json"))
+	if err != nil {
+		t.Fatalf("read baselines/manifest.json: %v", err)
+	}
+	var manifest struct {
+		SchemaVersion string   `json:"schema_version"`
+		ReportFile    string   `json:"report_file"`
+		CommitSHA     string   `json:"commit_sha"`
+		ModelID       string   `json:"model_id"`
+		Tasks         []string `json:"tasks"`
+		RepeatCount   int      `json:"repeat_count"`
+		NRuns         int      `json:"n_runs"`
+	}
+	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	if manifest.SchemaVersion != SchemaVersion || manifest.CommitSHA == "" || manifest.ModelID == "" || len(manifest.Tasks) == 0 || manifest.RepeatCount < 3 {
+		t.Fatalf("incomplete manifest metadata: %+v", manifest)
+	}
+
+	reportBytes, err := os.ReadFile(filepath.Join("baselines", manifest.ReportFile))
+	if err != nil {
+		t.Fatalf("read baseline report %s: %v", manifest.ReportFile, err)
+	}
+	if strings.Contains(string(reportBytes), "/Users/") || strings.Contains(string(reportBytes), "/home/") || strings.Contains(string(reportBytes), "/tmp/") {
+		t.Fatalf("baseline report must not contain personal or temp paths")
+	}
+	var rep Report
+	if err := json.Unmarshal(reportBytes, &rep); err != nil {
+		t.Fatalf("unmarshal baseline report: %v", err)
+	}
+	if rep.SchemaVersion != SchemaVersion {
+		t.Fatalf("baseline schema_version = %q, want %q", rep.SchemaVersion, SchemaVersion)
+	}
+	if rep.Summary.NRuns == 0 || rep.Summary.NRuns != manifest.NRuns {
+		t.Fatalf("baseline summary.n_runs = %d, want %d", rep.Summary.NRuns, manifest.NRuns)
+	}
+	for _, m := range []MetricSummary{
+		rep.Summary.CallsToFirstUseful,
+		rep.Summary.WrongToolRate,
+		rep.Summary.GrepFallbackRate,
+		rep.Summary.ToolOutputTokens,
+	} {
+		if m.N != rep.Summary.NRuns || math.IsNaN(m.Mean) || math.IsInf(m.Mean, 0) || math.IsNaN(m.CI95[0]) || math.IsNaN(m.CI95[1]) {
+			t.Fatalf("invalid metric summary in baseline: %+v", m)
+		}
+	}
+	seenTasks := map[string]bool{}
+	for _, r := range rep.Runs {
+		seenTasks[r.TaskID] = true
+	}
+	for _, taskID := range manifest.Tasks {
+		if !seenTasks[taskID] {
+			t.Fatalf("baseline missing expected real task ID %q", taskID)
+		}
+	}
+}
