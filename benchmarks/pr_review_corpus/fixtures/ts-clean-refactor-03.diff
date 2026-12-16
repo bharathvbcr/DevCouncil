@@ -1,9 +1,0 @@
-diff --git a/src/compiler/pathUtil.ts b/src/compiler/pathUtil.ts
-index 1111111..2222222 100644
---- a/src/compiler/pathUtil.ts
-+++ b/src/compiler/pathUtil.ts
-@@ -1,4 +1,8 @@
-+/** Normalize Windows backslashes to POSIX forward slashes. */
-+export function normalizeSlashes(path: string): string {
-+  return path.replace(/\\/g, "/");
-+}

@@ -1,0 +1,632 @@
+{
+  "schema_version": 2,
+  "generated_at": "2026-12-16T23:11:18.713060+00:00",
+  "corpus_version": "2.0.0",
+  "corpus_cases": 15,
+  "languages": [
+    "go",
+    "python",
+    "rust",
+    "swift",
+    "typescript"
+  ],
+  "repeats": 3,
+  "seed": 20261216,
+  "n_boot": 2000,
+  "execution_mode": "live",
+  "arms": {
+    "manvi_full": {
+      "arm": "manvi_full",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_llm_credentials"
+        ]
+      },
+      "provenance": [],
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "manvi_no_devmap": {
+      "arm": "manvi_no_devmap",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_llm_credentials"
+        ]
+      },
+      "provenance": [],
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "manvi_no_devcouncil": {
+      "arm": "manvi_no_devcouncil",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_llm_credentials"
+        ]
+      },
+      "provenance": [],
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "manvi_no_devmap_no_devcouncil": {
+      "arm": "manvi_no_devmap_no_devcouncil",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_llm_credentials"
+        ]
+      },
+      "provenance": [],
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "devcouncil_prgate": {
+      "arm": "devcouncil_prgate",
+      "status": "verified",
+      "execution_modes": [
+        "live"
+      ],
+      "requested_repeats": 3,
+      "completed_repeats": 3,
+      "total_records": 45,
+      "usable_runs": 18,
+      "rejected_findings_total": 0,
+      "infra_failures": {
+        "count": 27,
+        "timeouts": 0,
+        "serving_errors": 27,
+        "cases": [
+          {
+            "case_id": "go-injected-nil-deref-01",
+            "rep": 0,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "go-clean-refactor-03",
+            "rep": 0,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 0,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "rust-clean-refactor-03",
+            "rep": 0,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "ts-injected-auth-bypass-01",
+            "rep": 0,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "ts-historical-proto-pollution-02",
+            "rep": 0,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "ts-clean-refactor-03",
+            "rep": 0,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "swift-clean-refactor-03",
+            "rep": 0,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "python-clean-refactor-03",
+            "rep": 0,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "go-injected-nil-deref-01",
+            "rep": 1,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "go-clean-refactor-03",
+            "rep": 1,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 1,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "rust-clean-refactor-03",
+            "rep": 1,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "ts-injected-auth-bypass-01",
+            "rep": 1,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "ts-historical-proto-pollution-02",
+            "rep": 1,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "ts-clean-refactor-03",
+            "rep": 1,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "swift-clean-refactor-03",
+            "rep": 1,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "python-clean-refactor-03",
+            "rep": 1,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "go-injected-nil-deref-01",
+            "rep": 2,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "go-clean-refactor-03",
+            "rep": 2,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "rust-injected-unchecked-unwrap-01",
+            "rep": 2,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "rust-clean-refactor-03",
+            "rep": 2,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "ts-injected-auth-bypass-01",
+            "rep": 2,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "ts-historical-proto-pollution-02",
+            "rep": 2,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "ts-clean-refactor-03",
+            "rep": 2,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "swift-clean-refactor-03",
+            "rep": 2,
+            "stop_reason": "error:PRGate_degraded"
+          },
+          {
+            "case_id": "python-clean-refactor-03",
+            "rep": 2,
+            "stop_reason": "error:PRGate_degraded"
+          }
+        ]
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "provenance": [],
+      "latency_p50_s": 3.424939,
+      "latency_p95_s": 6.03041,
+      "latency_iqr_s": 2.113665,
+      "metrics": {
+        "precision": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "recall": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "fp_per_pr": {
+          "median": 17.5,
+          "iqr": 0.0,
+          "mean": 17.5,
+          "ci_95_low": 17.5,
+          "ci_95_high": 17.5,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 17.5): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "severity_accuracy": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "wall_clock_latency_s": {
+          "median": 3.780333,
+          "iqr": 0.026459,
+          "mean": 3.789152,
+          "ci_95_low": 3.767103,
+          "ci_95_high": 3.82002,
+          "n_repeats": 3,
+          "degeneracy_warning": null
+        },
+        "cost_usd_per_review": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        }
+      },
+      "per_repeat": {
+        "0": {
+          "usable_prs": 6,
+          "tp": 0,
+          "fp": 105,
+          "fn": 6,
+          "rejected_findings": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 17.5,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 3.780333,
+          "cost_usd_per_review": 0.0
+        },
+        "1": {
+          "usable_prs": 6,
+          "tp": 0,
+          "fp": 105,
+          "fn": 6,
+          "rejected_findings": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 17.5,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 3.82002,
+          "cost_usd_per_review": 0.0
+        },
+        "2": {
+          "usable_prs": 6,
+          "tp": 0,
+          "fp": 105,
+          "fn": 6,
+          "rejected_findings": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 17.5,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 3.767103,
+          "cost_usd_per_review": 0.0
+        }
+      }
+    },
+    "devcouncil_dcverify": {
+      "arm": "devcouncil_dcverify",
+      "status": "verified",
+      "execution_modes": [
+        "live"
+      ],
+      "requested_repeats": 3,
+      "completed_repeats": 3,
+      "total_records": 45,
+      "usable_runs": 45,
+      "rejected_findings_total": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "provenance": [],
+      "latency_p50_s": 0.006209,
+      "latency_p95_s": 0.070188,
+      "latency_iqr_s": 0.011905,
+      "metrics": {
+        "precision": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "recall": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "fp_per_pr": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "severity_accuracy": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "wall_clock_latency_s": {
+          "median": 0.014108,
+          "iqr": 0.000126,
+          "mean": 0.014057,
+          "ci_95_low": 0.013906,
+          "ci_95_high": 0.014157,
+          "n_repeats": 3,
+          "degeneracy_warning": null
+        },
+        "cost_usd_per_review": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        }
+      },
+      "per_repeat": {
+        "0": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 0.013906,
+          "cost_usd_per_review": 0.0
+        },
+        "1": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 0.014157,
+          "cost_usd_per_review": 0.0
+        },
+        "2": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 0.014108,
+          "cost_usd_per_review": 0.0
+        }
+      }
+    },
+    "coderabbit": {
+      "arm": "coderabbit",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_credentials_or_fork_replay"
+        ]
+      },
+      "provenance": [],
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "greptile": {
+      "arm": "greptile",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_credentials_or_fork_replay"
+        ]
+      },
+      "provenance": [],
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "cursor_bugbot": {
+      "arm": "cursor_bugbot",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_credentials_or_fork_replay"
+        ]
+      },
+      "provenance": [],
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "github_copilot": {
+      "arm": "github_copilot",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_credentials_or_fork_replay"
+        ]
+      },
+      "provenance": [],
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "graphite_reviewer": {
+      "arm": "graphite_reviewer",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_credentials_or_fork_replay"
+        ]
+      },
+      "provenance": [],
+      "metrics": null,
+      "per_repeat": {}
+    }
+  },
+  "ablation_lift": {
+    "devmap_lift": {
+      "full_arm": "manvi_full",
+      "ablation_arm": "manvi_no_devmap",
+      "status": "unverified",
+      "metrics": null
+    },
+    "devcouncil_lift": {
+      "full_arm": "manvi_full",
+      "ablation_arm": "manvi_no_devcouncil",
+      "status": "unverified",
+      "metrics": null
+    },
+    "combined_lift": {
+      "full_arm": "manvi_full",
+      "ablation_arm": "manvi_no_devmap_no_devcouncil",
+      "status": "unverified",
+      "metrics": null
+    },
+    "devmap_only_lift": {
+      "full_arm": "manvi_no_devcouncil",
+      "ablation_arm": "manvi_no_devmap_no_devcouncil",
+      "status": "unverified",
+      "metrics": null
+    },
+    "devcouncil_only_lift": {
+      "full_arm": "manvi_no_devmap",
+      "ablation_arm": "manvi_no_devmap_no_devcouncil",
+      "status": "unverified",
+      "metrics": null
+    }
+  },
+  "paired_deltas_vs_baseline": {}
+}

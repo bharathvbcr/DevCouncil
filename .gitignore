@@ -523,9 +523,10 @@ blob-report/
 .devmap-preview.json
 *.devmap-preview.json
 
-# Git bundles (archive and wave backups; preserve tracked web assets)
+# Git bundles (archive and wave backups; preserve tracked web assets and PR review corpus bundles)
 *.bundle
 !rust/devmap-query/assets/*.bundle
+!benchmarks/pr_review_corpus/bundles/*.bundle
 *.gitbundle
 
 # Launch plans and adoption-gap audits are local-only: untracked 2026-11-28;
