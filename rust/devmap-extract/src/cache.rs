@@ -1168,7 +1168,17 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `string`, regex literals as `RegExp`). A v134 JS/TS payload omits those
 /// bindings, leaving builtin value receivers in `uninferred_receiver`.
 /// (Pull request #587 stamped 134 on its branch; the wave 12 merge takes 135.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "135";
+/// v136 makes `name_is_shadowed_by_local` receiver-aware so qualified member
+/// accesses (`obj.field`, `this.count`, `this->count`, `self.count`, `vm.state`)
+/// are not dropped when a same-named local or parameter is in scope, extends
+/// `member_access_receiver` and write classification (`lift_member_access_expr`)
+/// to Java `field_access`, C/C++ `field_expression` (`argument`/`field`), and
+/// C# `member_access_expression` (gated on a non-empty receiver so bare member
+/// `Name` references are never emitted), and tracks Python `typed_parameter`
+/// bindings in `is_defining_name` / `scope_locals`. A v135 payload drops
+/// shadowed member references, omits receiver expressions on Java/C/C++/C#
+/// field accesses, and emits stray bare `Name` refs for Python typed parameters.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "136";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
