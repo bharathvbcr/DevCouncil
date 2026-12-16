@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cancel::Cancel;
 use crate::engine::resolved_edge_from_stored;
+use crate::model::{IndexState, RecoveryAction};
 use crate::query_view::QueryView;
 
 /// Default repo-relative path for declarative boundary rules.
@@ -62,6 +63,13 @@ pub struct ArchDiffReport {
 /// `devmap_arch_check`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArchCheckReport {
+    /// Machine-readable health state of the index backing this report.
+    #[serde(default)]
+    pub index_state: IndexState,
+    /// Structured recovery action when `index_state` is not `Ready`; omitted
+    /// from JSON on healthy `Ready` answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_id: Option<u32>,
@@ -116,6 +124,8 @@ pub(crate) fn arch_check_report_on_view(
             .min_confidence
             .unwrap_or(DEFAULT_SUBSYSTEM_MIN_CONFIDENCE);
         return Ok(ArchCheckReport {
+            index_state: IndexState::Unbuilt,
+            recovery_action: Some(RecoveryAction::build_index()),
             available: false,
             generation_id: None,
             granularity: opts.granularity.unwrap_or_default(),
@@ -130,7 +140,7 @@ pub(crate) fn arch_check_report_on_view(
             boundary_violations_total: 0,
             max_cycles: None,
             budget_exceeded: false,
-            passed: true,
+            passed: false,
             diff: None,
             note: Some("no generation is persisted — run `devmap build` first".to_string()),
         });
@@ -233,6 +243,8 @@ pub(crate) fn arch_check_report_on_view(
 
     let passed = analysis.passed();
     Ok(ArchCheckReport {
+        index_state: IndexState::Ready,
+        recovery_action: None,
         available: true,
         generation_id: Some(gen_id),
         granularity,
@@ -498,6 +510,21 @@ mod tests {
         assert_eq!(layer_report.subsystem_cycles_total, 0);
         assert_eq!(layer_report.boundary_violations_total, 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arch_check_report_on_empty_store_is_unbuilt_and_failed() {
+        let (dir, store) = temp_store("empty-unbuilt");
+        let report = arch_check_report(&store, &ArchCheckOptions::default()).unwrap();
+        assert!(!report.available);
+        assert!(!report.passed);
+        assert_eq!(report.index_state, IndexState::Unbuilt);
+        assert!(report.recovery_action.is_some());
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["index_state"], serde_json::json!("unbuilt"));
+        assert!(json["recovery_action"]["command"].is_string());
+        assert_eq!(json["passed"], serde_json::json!(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
