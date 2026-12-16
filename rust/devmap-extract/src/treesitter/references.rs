@@ -1105,6 +1105,9 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
             }
         }
         if (next_flags & flag::BINDING_WRAPPER) != 0 {
+            if field_contains(parent, "type", current) {
+                return false;
+            }
             current = parent;
             next_parent = bounded_parent(current);
             next_flags = next_parent.map_or(0, |p| table.flags(p.kind_id()));
@@ -1114,7 +1117,7 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
     }
 }
 
-fn is_defining_name_fallback(node: Node, lang: Option<&str>) -> bool {
+pub(super) fn is_defining_name_fallback(node: Node, lang: Option<&str>) -> bool {
     if is_argument_label(node) || name_field_holds_a_use(node) {
         return false;
     }
@@ -1329,6 +1332,9 @@ fn is_defining_name_fallback(node: Node, lang: Option<&str>) -> bool {
             }
         }
         if is_binding_wrapper(parent.kind()) {
+            if field_contains(parent, "type", current) {
+                return false;
+            }
             current = parent;
             continue;
         }

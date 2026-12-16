@@ -111,7 +111,13 @@ use super::*;
 /// misses (the pre-v131 guard beside extraction v131's `TypeQualifier`
 /// segments), so stored Rust unresolved rows are stale. (Pull request #572 did
 /// not bump; the wave 7 merge takes 21.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "21";
+/// 22: a bare call that `local_binding_at` aborts on classifies
+/// `LocalBinding` even when `scope_declares_local` misses an outer-function or
+/// closure-local binding, so it no longer pairs a `builtin` / `no_namesake`
+/// class with the local-binding reason; stored unresolved classes in every
+/// family are stale. (Pull request #575 did not bump; the wave 7 merge takes
+/// 22.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "22";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -653,6 +659,11 @@ impl Resolver {
                             }
                         }
                     }
+                    // Set when `local_binding_at` aborts a bare call so the
+                    // unresolved emission block below classifies it as
+                    // `LocalBinding` even when `scope_declares_local` misses an
+                    // outer-function or closure-local binding.
+                    let mut local_binding_miss = false;
                     if call.receiver_expr.is_none() && resolution.is_none() {
                         if let Some(target_symbol) = self.local_extracted_callee(
                             &ext.file_path,
@@ -700,6 +711,7 @@ impl Resolver {
                             let typed_non_invokable = family == LangFamily::Java
                                 || (family == LangFamily::Kotlin && binding.declared_type.is_some());
                             if !typed_non_invokable {
+                                local_binding_miss = true;
                                 resolution = Some(Arc::new(Resolution::Unresolved {
                                     reason: "the callee is a local binding whose value is not known".to_string(),
                                 }));
@@ -2736,6 +2748,8 @@ impl Resolver {
                             }
                         } else if typed_member_absent {
                             UnresolvedClass::UnresolvedMember
+                        } else if local_binding_miss {
+                            UnresolvedClass::LocalBinding
                         } else {
                             cpp_class
                                 .or(csharp_class)

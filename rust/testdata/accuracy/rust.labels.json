@@ -577,6 +577,13 @@
     {
       "language": "rust",
       "construct": "free_self",
+      "caller": "corelib/src/probes2.rs::c58_caller",
+      "name": "transform_c58",
+      "truth": "corelib/src/probes2.rs::transform_c58"
+    },
+    {
+      "language": "rust",
+      "construct": "free_self",
       "caller": "corelib/src/shapes/mod.rs::shapes_entry_c19",
       "name": "area_c19",
       "truth": "corelib/src/shapes/circle.rs::area_c19"
@@ -820,6 +827,7 @@
         "corelib/src/probes2.rs::SpawnExt.spawn_ext_c43",
         "corelib/src/probes2.rs::c46_caller",
         "corelib/src/probes2.rs::c48_caller",
+        "corelib/src/probes2.rs::c58_caller",
         "corelib/src/probes2.rs::level_c45",
         "corelib/src/probes2.rs::make_outcome_c46",
         "corelib/src/probes2.rs::nested_outcome_c46",
@@ -827,6 +835,7 @@
         "corelib/src/probes2.rs::shadow_b_c48",
         "corelib/src/probes2.rs::shadow_c_c48",
         "corelib/src/probes2.rs::spawn",
+        "corelib/src/probes2.rs::transform_c58",
         "corelib/src/probes2.rs::try_outcome_c46",
         "corelib/src/shapes/circle.rs",
         "corelib/src/shapes/circle.rs::Circle.new_c17",
@@ -1186,6 +1195,11 @@
         {
           "caller": "corelib/src/probes2.rs::c48_caller",
           "callee": "corelib/src/probes2.rs::shadow_c_c48",
+          "impls": []
+        },
+        {
+          "caller": "corelib/src/probes2.rs::c58_caller",
+          "callee": "corelib/src/probes2.rs::transform_c58",
           "impls": []
         },
         {

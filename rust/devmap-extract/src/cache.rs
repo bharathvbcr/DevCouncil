@@ -1132,7 +1132,15 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// segments as `Name`. A v130 Rust row still emits those segments as `Name`
 /// rows that land in `module_path` / `external`. (Pull request #572 stamped
 /// 127 on its branch; the wave 7 merge takes 131.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "131";
+///
+/// v132 stops a Rust pattern constructor on a binding wrapper's `type` field
+/// (`Some(x)`, `Ok(v)`, `Err(e)`, `Reverse(n)`, user tuple-struct and
+/// struct patterns) from being a defining name, so it is no longer recorded in
+/// `local_bindings` / `scope_locals`; the pattern's inner bindings still are.
+/// A v131 Rust row records those constructors as locals, which block later
+/// constructor calls in the same function. (Pull request #575 did not bump; the
+/// wave 7 merge takes 132.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "132";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
