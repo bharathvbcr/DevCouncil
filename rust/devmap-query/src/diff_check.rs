@@ -878,6 +878,11 @@ fn run_route_shape_checks(
                 files.push(p.to_string());
             }
         }
+        // The declaring file: a registration change can rebind the route to
+        // another handler without touching the handler or the client.
+        if let Some(p) = route["file"].as_str() {
+            files.push(p.to_string());
+        }
         route_files.insert(route_id.to_string(), files);
     }
 
@@ -895,8 +900,8 @@ fn run_route_shape_checks(
             continue;
         }
         let files = route_files.get(route_id);
-        // Only a route whose handler or consumer the range changed is
-        // attributable to it.
+        // Only a route whose declaration, handler or consumer the range
+        // changed is attributable to it.
         let touches_diff = files.is_some_and(|fs| fs.iter().any(|p| changed_paths.contains(p)));
         if !touches_diff {
             continue;
@@ -1138,6 +1143,43 @@ mod tests {
             "a README-only range must not report route mismatches: {:?}",
             report.findings
         );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// Rebinding a route to another handler in its registration file is a
+    /// change to that route even when the handler and client are untouched.
+    #[test]
+    fn a_registration_only_change_reports_the_route_mismatch_it_introduced() {
+        let (repo, _) = init_repo();
+        let base_sha = write_and_commit(
+            &repo,
+            &[
+                ("server.ts", &route_server("meFull")),
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", ROUTE_CLIENT),
+            ],
+            "base",
+        );
+        let server_head = route_server("meShort");
+        let head_sha = write_and_commit(&repo, &[("server.ts", &server_head)], "rebind");
+        let store = build_store(
+            &repo,
+            &[
+                ("server.ts", &server_head),
+                ("handlers.ts", ROUTE_HANDLERS),
+                ("web/app.ts", ROUTE_CLIENT),
+            ],
+            &head_sha,
+        );
+
+        let report =
+            diff_check_store(&store, &repo, &base_sha, &DiffCheckOptions::default()).unwrap();
+        let shape = api_shape_findings(&report);
+        assert_eq!(shape.len(), 1, "findings: {:?}", report.findings);
+        assert_eq!(shape[0].path, "server.ts");
+        assert_eq!(shape[0].missing_in_handler, vec!["nickname".to_string()]);
+        assert!(report.complete, "degraded: {:?}", report.degraded);
 
         let _ = fs::remove_dir_all(&repo);
     }
