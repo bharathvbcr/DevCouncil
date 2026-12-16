@@ -220,7 +220,7 @@ fn explore_emits_definition_caller_callee_and_unavailable_warnings() {
     assert!(
         blind_json["definitions"]["items"][0]["callers"]["resolution"]["Unavailable"]["reason"]
             .is_string(),
-        "call-blind resource should have unavailable callers: {blind_json}"
+        "call-blind file should have unavailable callers: {blind_json}"
     );
     let blind_text = run_text(&blind, &["explore", "data_bucket"]);
     let edge_line = blind_text
