@@ -2621,20 +2621,9 @@ pub(super) fn assignment_binding(mut node: Node, source: &str) -> Option<String>
                 return Some(field);
             }
         }
-        if matches!(node.kind(), "public_field_definition" | "field_definition")
-            && node
-                .child_by_field_name("value")
-                .is_some_and(|value| value.id() == came_from.id())
-            && !js_field_is_static(node, source)
-        {
-            if let Some(name_node) = node
-                .child_by_field_name("name")
-                .filter(|n| n.kind() == "property_identifier")
-            {
-                let field_name = get_node_text(name_node, source);
-                if is_user_ident(&field_name) {
-                    return Some(format!("this.{field_name}"));
-                }
+        if matches!(node.kind(), "public_field_definition" | "field_definition") {
+            if let Some(field) = js_field_initializer_binding(node, origin, source) {
+                return Some(field);
             }
         }
         let binding = match node.kind() {
@@ -2947,6 +2936,47 @@ fn js_is_dotted_name(node: Node) -> bool {
     }
 }
 
+/// The `this.<field>` target of a non-static JS/TS class field initializer
+/// (`field = new Map()`, `field = (new Map())`) when `origin` is the
+/// initializer expression itself (after transparent wrappers), never a
+/// descendant nested inside an array/object/call argument (`values = [new Map()]`).
+fn js_field_initializer_binding(field_def: Node, origin: Node, source: &str) -> Option<String> {
+    if js_field_is_static(field_def, source) {
+        return None;
+    }
+    let name_node = field_def
+        .child_by_field_name("name")
+        .filter(|n| n.kind() == "property_identifier")?;
+    let mut right = field_def.child_by_field_name("value")?;
+    for _ in 0..4 {
+        match right.kind() {
+            "parenthesized_expression"
+            | "await_expression"
+            | "non_null_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "type_assertion" => {
+                right = right.named_child(0)?;
+            }
+            _ => break,
+        }
+    }
+    let direct_match = origin.id() == right.id()
+        || (right.kind() == "new_expression"
+            && right
+                .child_by_field_name("constructor")
+                .is_some_and(|ctor| ctor.id() == origin.id()))
+        || (right.kind() == "call_expression"
+            && right
+                .child_by_field_name("function")
+                .is_some_and(|func| func.id() == origin.id()));
+    if !direct_match {
+        return None;
+    }
+    let field_name = get_node_text(name_node, source);
+    is_user_ident(&field_name).then(|| format!("this.{field_name}"))
+}
+
 pub(super) fn js_field_is_static(node: Node, source: &str) -> bool {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -3033,7 +3063,7 @@ fn ts_climb_type_annotation<'a>(node: Node<'a>, source: &str) -> Option<(Node<'a
 /// `const x: Readonly<Service> = ...`, `const m: Map<K, V> = ...`.
 pub(super) fn ts_var_bound_from_type(node: Node, source: &str) -> Option<String> {
     let (parent, type_child) = ts_climb_type_annotation(node, source)?;
-    if parent.kind() != "variable_declarator" {
+    if parent.kind() != "variable_declarator" || js_node_in_anonymous_callable(parent, source) {
         return None;
     }
     if !parent
@@ -3049,35 +3079,31 @@ pub(super) fn ts_var_bound_from_type(node: Node, source: &str) -> Option<String>
     is_user_ident(&name).then_some(name)
 }
 
-/// Whether a parameter node belongs to an anonymous `arrow_function` or
-/// `function_expression` that has no graph symbol of its own (e.g. a callback
-/// passed to `items.map((x: number) => ...)`). Emitting `assigned_to` for such
-/// a parameter would attribute its type to the enclosing outer function and
-/// collide with outer locals of the same name.
-pub(super) fn ts_param_is_in_anonymous_callable(param: Node) -> bool {
-    let Some(params) = bounded_parent(param) else {
-        return false;
-    };
-    let callable = if params.kind() == "formal_parameters" {
-        match bounded_parent(params) {
-            Some(c) => c,
-            None => return false,
+/// Whether `node` sits directly inside an anonymous JS/TS callable
+/// (`arrow_function`, `function_expression`, `generator_function`) that has no
+/// emitted callable symbol of its own (`callable_binding_name` is `None`).
+/// Emitting a lexical binding for such a node would attribute it to the outer
+/// enclosing named function and collide with outer parameters or locals.
+pub(super) fn js_node_in_anonymous_callable(node: Node, source: &str) -> bool {
+    let mut current = node;
+    for _ in 0..64 {
+        let Some(parent) = bounded_parent(current) else {
+            return false;
+        };
+        if matches!(
+            parent.kind(),
+            "arrow_function"
+                | "function_expression"
+                | "generator_function"
+                | "function_declaration"
+                | "method_definition"
+                | "generator_function_declaration"
+        ) {
+            return callable_binding_name(parent, source).is_none();
         }
-    } else {
-        params
-    };
-    if !matches!(
-        callable.kind(),
-        "arrow_function" | "function_expression" | "generator_function"
-    ) {
-        return false;
+        current = parent;
     }
-    !bounded_parent(callable).is_some_and(|p| {
-        matches!(
-            p.kind(),
-            "variable_declarator" | "public_field_definition" | "field_definition" | "pair"
-        )
-    })
+    false
 }
 
 /// The parameter a TypeScript/JavaScript type annotation types.
@@ -3086,7 +3112,7 @@ pub(super) fn ts_parameter_bound_from_type(node: Node, source: &str) -> Option<S
     if !matches!(
         parent.kind(),
         "required_parameter" | "optional_parameter" | "typed_parameter"
-    ) || ts_param_is_in_anonymous_callable(parent)
+    ) || js_node_in_anonymous_callable(parent, source)
     {
         return None;
     }

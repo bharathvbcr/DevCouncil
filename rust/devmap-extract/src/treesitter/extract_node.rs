@@ -396,7 +396,7 @@ pub(super) fn extract_node(
                                         file_symbol_name,
                                         builtin.to_string(),
                                         ReferenceKind::Type,
-                                        Some(binding),
+                                        Some(format!("{binding}{}", crate::model::JS_BUILTIN_SLOT)),
                                     );
                                     if reference.enclosing_symbol.is_none() {
                                         reference.enclosing_symbol =
@@ -413,7 +413,7 @@ pub(super) fn extract_node(
                                         file_symbol_name,
                                         builtin.to_string(),
                                         ReferenceKind::Type,
-                                        Some(binding),
+                                        Some(format!("{binding}{}", crate::model::JS_LITERAL_SLOT)),
                                     );
                                     if reference.enclosing_symbol.is_none() {
                                         reference.enclosing_symbol =
@@ -481,34 +481,43 @@ pub(super) fn extract_node(
             }
             "variable_declarator" => {
                 let value = node.child_by_field_name("value");
-                if let Some(target) = node
-                    .child_by_field_name("name")
-                    .filter(|n| n.kind() == "identifier")
-                {
-                    let var_name = get_node_text(target, source);
-                    if is_user_ident(&var_name) {
-                        if let Some(type_ann) = node.child_by_field_name("type") {
-                            if let Some(builtin) = ts_type_annotation_builtin_name(type_ann, source)
-                            {
-                                references.push(extracted_reference(
-                                    type_ann,
-                                    source,
-                                    file_symbol_name,
-                                    builtin.to_string(),
-                                    ReferenceKind::Type,
-                                    Some(var_name),
-                                ));
-                            }
-                        } else if let Some(val) = value {
-                            if let Some(builtin) = js_literal_initializer_type(val) {
-                                references.push(extracted_reference(
-                                    val,
-                                    source,
-                                    file_symbol_name,
-                                    builtin.to_string(),
-                                    ReferenceKind::Type,
-                                    Some(var_name),
-                                ));
+                if !js_node_in_anonymous_callable(node, source) {
+                    if let Some(target) = node
+                        .child_by_field_name("name")
+                        .filter(|n| n.kind() == "identifier")
+                    {
+                        let var_name = get_node_text(target, source);
+                        if is_user_ident(&var_name) {
+                            if let Some(type_ann) = node.child_by_field_name("type") {
+                                if let Some(builtin) =
+                                    ts_type_annotation_builtin_name(type_ann, source)
+                                {
+                                    references.push(extracted_reference(
+                                        type_ann,
+                                        source,
+                                        file_symbol_name,
+                                        builtin.to_string(),
+                                        ReferenceKind::Type,
+                                        Some(format!(
+                                            "{var_name}{}",
+                                            crate::model::JS_BUILTIN_SLOT
+                                        )),
+                                    ));
+                                }
+                            } else if let Some(val) = value {
+                                if let Some(builtin) = js_literal_initializer_type(val) {
+                                    references.push(extracted_reference(
+                                        val,
+                                        source,
+                                        file_symbol_name,
+                                        builtin.to_string(),
+                                        ReferenceKind::Type,
+                                        Some(format!(
+                                            "{var_name}{}",
+                                            crate::model::JS_LITERAL_SLOT
+                                        )),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -580,7 +589,7 @@ pub(super) fn extract_node(
                 }
             }
             "required_parameter" | "optional_parameter" => {
-                if !ts_param_is_in_anonymous_callable(node) {
+                if !js_node_in_anonymous_callable(node, source) {
                     if let Some(param_name) = ts_parameter_binding_name(node, source) {
                         if let Some(type_ann) = node.child_by_field_name("type") {
                             if let Some(builtin) = ts_type_annotation_builtin_name(type_ann, source)
@@ -591,7 +600,7 @@ pub(super) fn extract_node(
                                     file_symbol_name,
                                     builtin.to_string(),
                                     ReferenceKind::Type,
-                                    Some(param_name),
+                                    Some(format!("{param_name}{}", crate::model::JS_BUILTIN_SLOT)),
                                 ));
                             }
                         } else if let Some(val) = node.child_by_field_name("value") {
@@ -602,7 +611,7 @@ pub(super) fn extract_node(
                                     file_symbol_name,
                                     builtin.to_string(),
                                     ReferenceKind::Type,
-                                    Some(param_name),
+                                    Some(format!("{param_name}{}", crate::model::JS_LITERAL_SLOT)),
                                 ));
                             }
                         }
@@ -611,7 +620,7 @@ pub(super) fn extract_node(
             }
             "assignment_pattern" => {
                 if bounded_parent(node).is_some_and(|p| p.kind() == "formal_parameters")
-                    && !ts_param_is_in_anonymous_callable(node)
+                    && !js_node_in_anonymous_callable(node, source)
                 {
                     if let Some(left) = node
                         .child_by_field_name("left")
@@ -627,7 +636,10 @@ pub(super) fn extract_node(
                                         file_symbol_name,
                                         builtin.to_string(),
                                         ReferenceKind::Type,
-                                        Some(param_name),
+                                        Some(format!(
+                                            "{param_name}{}",
+                                            crate::model::JS_LITERAL_SLOT
+                                        )),
                                     ));
                                 }
                             }
@@ -866,8 +878,12 @@ pub(super) fn extract_node(
                         if let Some(builtin) = js_literal_initializer_type(right) {
                             let binding = match left.kind() {
                                 "identifier" => {
-                                    let name = get_node_text(left, source);
-                                    is_user_ident(&name).then_some(name)
+                                    if js_node_in_anonymous_callable(node, source) {
+                                        None
+                                    } else {
+                                        let name = get_node_text(left, source);
+                                        is_user_ident(&name).then_some(name)
+                                    }
                                 }
                                 "member_expression" => {
                                     let obj = left.child_by_field_name("object");
@@ -892,7 +908,7 @@ pub(super) fn extract_node(
                                     file_symbol_name,
                                     builtin.to_string(),
                                     ReferenceKind::Type,
-                                    Some(binding),
+                                    Some(format!("{binding}{}", crate::model::JS_LITERAL_SLOT)),
                                 ));
                             }
                         }
@@ -1123,6 +1139,9 @@ pub(super) fn extract_node(
                             ReferenceKind::Constructor,
                             assigned_to,
                         );
+                        if reference.receiver_expr.is_none() {
+                            reference.receiver_expr = receiver_expr.clone();
+                        }
                         if reference.enclosing_symbol.is_none()
                             && reference
                                 .assigned_to

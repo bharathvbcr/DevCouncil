@@ -55,10 +55,9 @@ fn primitive_capture_uses_existing_binding_facts_for_calls_and_references() {
         .local_binding_at(call.span.start_byte, "Math")
         .expect("the existing extractor knows the captured binding");
     assert_eq!(binding.scope.as_deref(), Some("src/capture.ts::outer"));
-    assert_eq!(
-        binding.declared_type.as_deref(),
-        Some("number"),
-        "primitive number annotation is now recorded as a builtin value type"
+    assert!(
+        binding.declared_type.is_none(),
+        "primitive annotation is not a named type fact"
     );
     let reference = extraction
         .references

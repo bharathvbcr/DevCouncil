@@ -1443,17 +1443,35 @@ pub const RUST_HELD_BY: &str = ".<held_by>";
 /// [`RUST_WEAK_UPGRADE`] is the call's own spelling in an initializer shape.
 pub const RUST_UPGRADE_SLOT: &str = ".<upgrade>";
 
-/// Whether a reference is one of the receiver-typing slots a field files
-/// beside its own type (`RUST_HELD_BY`, `RUST_UPGRADE_SLOT`) rather than a
-/// use of a type. Such a reference is a fact the resolver indexes for typing
-/// receivers: the field's own reference is the use, and a reader counting
-/// uses must skip the slot.
+/// The receiver-typing slot a JS/TS explicit primitive or array annotation
+/// (`string`, `number`, `boolean`, `bigint`, `symbol`, `T[]`, `readonly T[]`)
+/// files its builtin type under: `xs.<js_builtin>`. `<` cannot appear in a
+/// receiver name, so the slot cannot collide with any real identifier,
+/// [`is_receiver_slot`] skips it during reference resolution (preventing
+/// synthetic unresolved `Type` rows), and `binding_declared_types` does not
+/// stamp it as a user-type `LocalBinding.declared_type`.
+pub const JS_BUILTIN_SLOT: &str = ".<js_builtin>";
+
+/// The receiver-typing slot a JS/TS literal initializer (`[]`, `""`, `/re/`)
+/// files its inferred builtin type under: `xs.<js_literal>`. Kept distinct
+/// from [`JS_BUILTIN_SLOT`] so conflicting call assignments can invalidate
+/// initializer-derived types without wiping explicit type annotations, and
+/// skipped by [`is_receiver_slot`] and `binding_declared_types`.
+pub const JS_LITERAL_SLOT: &str = ".<js_literal>";
+
+/// Whether a reference is one of the receiver-typing slots filed for
+/// receiver typing (`RUST_HELD_BY`, `RUST_UPGRADE_SLOT`, `JS_BUILTIN_SLOT`,
+/// `JS_LITERAL_SLOT`) rather than a use of a type. Such a reference is a fact
+/// the resolver indexes for typing receivers: a reader counting uses must skip
+/// the slot.
 pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
     reference.kind == ReferenceKind::Type
-        && reference
-            .assigned_to
-            .as_deref()
-            .is_some_and(|slot| slot.ends_with(RUST_HELD_BY) || slot.ends_with(RUST_UPGRADE_SLOT))
+        && reference.assigned_to.as_deref().is_some_and(|slot| {
+            slot.ends_with(RUST_HELD_BY)
+                || slot.ends_with(RUST_UPGRADE_SLOT)
+                || slot.ends_with(JS_BUILTIN_SLOT)
+                || slot.ends_with(JS_LITERAL_SLOT)
+        })
 }
 
 /// The binder hint for a Rust local bound to a clone of a plain path:

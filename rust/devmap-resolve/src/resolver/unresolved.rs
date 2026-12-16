@@ -760,18 +760,16 @@ impl Resolver {
                 let owner_scope = self
                     .jsts_enclosing_or_self_class(file_path, enclosing_symbol)
                     .map(|owner| format!("{file_path}::{owner}"));
-                let field_scope = owner_scope.as_deref().unwrap_or(enclosing_symbol);
-                self.declared_receiver_slot(file_path, field_scope, receiver, None, "@type")
-                    .or_else(|| {
-                        let bare_field = receiver.strip_prefix("this.")?;
-                        self.declared_receiver_slot(
-                            file_path,
-                            field_scope,
-                            bare_field,
-                            None,
-                            "@type",
-                        )
-                    })
+                owner_scope.as_deref().and_then(|field_scope| {
+                    let bare_field = receiver.strip_prefix("this.")?;
+                    self.declared_types
+                        .get(&format!("{file_path}:{field_scope}:{receiver}@type"))
+                        .or_else(|| {
+                            self.declared_types
+                                .get(&format!("{file_path}:{field_scope}:{bare_field}@type"))
+                        })
+                        .map(String::as_str)
+                })
             } else {
                 self.declared_receiver_slot(
                     file_path,
@@ -784,7 +782,12 @@ impl Resolver {
             if let Some(declared_type) = declared_type {
                 let vetoed_by_local_gap = matches!(family, LangFamily::Rust | LangFamily::JsTs)
                     && local_gap.is_some_and(|imports| imports.contains_key(declared_type));
+                let vetoed_by_external = family == LangFamily::JsTs
+                    && external.is_some_and(|imports| imports.contains_key(declared_type));
+                let open_index_record = family == LangFamily::JsTs && declared_type == "Record";
                 if !vetoed_by_local_gap
+                    && !vetoed_by_external
+                    && !open_index_record
                     && crate::builtins::is_prelude_type(family, declared_type)
                     && !self.family_declares(family, declared_type)
                 {

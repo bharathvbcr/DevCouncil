@@ -2589,7 +2589,7 @@ impl Resolver {
         ) else {
             return;
         };
-        let Some(owner) = self.jsts_owning_class(file, scope) else {
+        let Some(owner) = self.jsts_enclosing_or_self_class(file, scope) else {
             self.poisoned_receiver_keys
                 .insert(format!("field-initializer-unowned:{file}:{field}"));
             return;

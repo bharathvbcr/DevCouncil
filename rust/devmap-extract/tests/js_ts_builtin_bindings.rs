@@ -1,5 +1,5 @@
 use devmap_extract::extract_file;
-use devmap_extract::model::ReferenceKind;
+use devmap_extract::model::{ReferenceKind, JS_BUILTIN_SLOT, JS_LITERAL_SLOT};
 
 fn type_bindings(source: &str, path: &str) -> Vec<(String, String)> {
     let ext = extract_file(path, source);
@@ -46,13 +46,19 @@ export function run(
         "sample.ts",
     );
 
+    let rows_slot = format!("rows{JS_BUILTIN_SLOT}");
+    let label_slot = format!("label{JS_BUILTIN_SLOT}");
+    let count_slot = format!("count{JS_BUILTIN_SLOT}");
+    let items_slot = format!("items{JS_BUILTIN_SLOT}");
+    let nullable_slot = format!("nullable{JS_BUILTIN_SLOT}");
+
     for (target, expected_type) in [
-        ("rows", "Array"),
+        (rows_slot.as_str(), "Array"),
         ("collapsed", "ReadonlySet"),
         ("lookup", "Map"),
-        ("label", "string"),
-        ("count", "number"),
-        ("items", "Array"),
+        (label_slot.as_str(), "string"),
+        (count_slot.as_str(), "number"),
+        (items_slot.as_str(), "Array"),
         ("seen", "Set"),
         ("table", "ReadonlyMap"),
         ("mapping", "Record"),
@@ -60,7 +66,7 @@ export function run(
         ("weakSet", "WeakSet"),
         ("arr", "Array"),
         ("roArr", "ReadonlyArray"),
-        ("nullable", "Array"),
+        (nullable_slot.as_str(), "Array"),
     ] {
         assert!(
             bindings
@@ -82,11 +88,11 @@ export function run(
 
     // Multi-type unions must not bind.
     assert!(
-        !bindings.iter().any(|(t, _)| t == "ambiguous"),
+        !bindings.iter().any(|(t, _)| t.starts_with("ambiguous")),
         "multi-type union parameter must not bind: {bindings:?}"
     );
     assert!(
-        !bindings.iter().any(|(t, _)| t == "union"),
+        !bindings.iter().any(|(t, _)| t.starts_with("union")),
         "multi-type union variable must not bind: {bindings:?}"
     );
 }
@@ -107,9 +113,10 @@ export class Tracker {
     let types = type_bindings(source, "tracker.ts");
     let ctors = constructor_bindings(source, "tracker.ts");
 
+    let items_slot = format!("this.items{JS_BUILTIN_SLOT}");
     for (target, expected_type) in [
         ("this.openApprovals", "ReadonlyMap"),
-        ("this.items", "Array"),
+        (items_slot.as_str(), "Array"),
         ("this.cache", "Map"),
     ] {
         assert!(
@@ -151,11 +158,73 @@ function parse(raw, prefix = "") {
         ("templ", "string"),
         ("prefix", "string"),
     ] {
+        let slot = format!("{target}{JS_LITERAL_SLOT}");
         assert!(
             bindings
                 .iter()
-                .any(|(t, ty)| t == target && ty == expected_type),
-            "expected literal binding ({target}, {expected_type}) in {bindings:?}"
+                .any(|(t, ty)| t == &slot && ty == expected_type),
+            "expected literal binding ({slot}, {expected_type}) in {bindings:?}"
         );
     }
+}
+
+#[test]
+fn class_field_nested_constructor_in_array_does_not_bind_field() {
+    let source = r#"
+export class App {
+    values = [new Map()];
+    direct = (new Set());
+}
+"#;
+    let ctors = constructor_bindings(source, "app.ts");
+    assert!(
+        !ctors
+            .iter()
+            .any(|(t, ty)| t == "this.values" && ty == "Map"),
+        "inner new Map() inside array must not bind this.values: {ctors:?}"
+    );
+    assert!(
+        ctors
+            .iter()
+            .any(|(t, ty)| t == "this.direct" && ty == "Set"),
+        "parenthesized direct constructor should still bind this.direct: {ctors:?}"
+    );
+}
+
+#[test]
+fn anonymous_callback_bindings_do_not_leak_to_outer_function() {
+    let source = r#"
+export function outer(xs) {
+    items.forEach(() => {
+        const xs = [];
+        xs.push(1);
+    });
+    return xs.run();
+}
+"#;
+    let bindings = type_bindings(source, "cb.ts");
+    assert!(
+        !bindings.iter().any(|(t, _)| t.starts_with("xs")),
+        "callback-local xs must not emit binding attributed to outer: {bindings:?}"
+    );
+}
+
+#[test]
+fn qualified_constructor_preserves_receiver_expr() {
+    let ext = extract_file(
+        "ns.ts",
+        r#"
+import * as custom from 'outside';
+export function make() {
+    const s = new custom.Set();
+    return s;
+}
+"#,
+    );
+    let ctor = ext
+        .references
+        .iter()
+        .find(|r| r.kind == ReferenceKind::Constructor && r.name == "Set")
+        .expect("expected Constructor reference for Set");
+    assert_eq!(ctor.receiver_expr.as_deref(), Some("custom"));
 }
