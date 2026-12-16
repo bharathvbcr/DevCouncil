@@ -1185,9 +1185,9 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v132 stops Rust pattern constructors (`Some(x)`, `Ok(v)`, tuple-struct and struct patterns) on a binding wrapper's `type` field being recorded as local bindings (pull request #575).
         // v133 adds `GoFacts::member_sites` for non-call Go `selector_expression` sites.
         // v134 adds `Extraction::svelte_store_payloads` (Svelte store payload types; pull request #586).
-        // v134 extends JS/TS extraction to bind array_type, container generics, predefined_type primitives, class field annotations/initializers, and literal initializers.
+        // v135 extends JS/TS extraction to bind array_type, container generics, predefined_type primitives, class field annotations/initializers, and literal initializers (pull request #587, stamped 134 on its branch).
         EXTRACTION_SCHEMA_VERSION,
-        "134",
+        "135",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );
