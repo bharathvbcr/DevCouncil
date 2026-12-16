@@ -458,6 +458,19 @@ impl Cli {
             Commands::SemanticConflicts(_) => {
                 spec("semantic-conflicts", &["--limit", "--max-json-bytes"])
             }
+            Commands::ContextPack(_) => spec(
+                "context-pack",
+                &[
+                    "--budget",
+                    "--max-hops",
+                    "--max-nodes",
+                    "--focal-count",
+                    "--min-confidence",
+                    "--path",
+                    "--language",
+                    "--max-json-bytes",
+                ],
+            ),
         }
     }
 }
@@ -763,6 +776,9 @@ pub(crate) enum Commands {
     /// Alias for `ask --evidence` matching MCP `devmap_ask_evidence`.
     #[command(name = "ask-evidence")]
     AskEvidence(commands::ask::Args),
+    /// Experimental graph-guided context packing (requires `DEVMAP_EXP_CONTEXT_PACK=1`).
+    #[command(name = "context-pack")]
+    ContextPack(commands::context_pack::Args),
     /// Outbound dependencies of a file or symbol.
     #[command(alias = "dependencies")]
     Deps(commands::deps::Args),
@@ -1240,6 +1256,36 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
         }
+        Commands::ContextPack(commands::context_pack::Args {
+            budget,
+            max_hops,
+            max_nodes,
+            focal_count,
+            min_confidence,
+            ..
+        }) => {
+            check_budget(*budget)?;
+            check_confidence(*min_confidence)?;
+            if *max_hops == 0 || *max_hops > devmap_query::CONTEXT_PACK_MAX_HOPS {
+                return Err(format!(
+                    "--max-hops must be between 1 and {}, got {max_hops}",
+                    devmap_query::CONTEXT_PACK_MAX_HOPS
+                ));
+            }
+            if *max_nodes == 0 || *max_nodes > devmap_query::CONTEXT_PACK_MAX_NODES {
+                return Err(format!(
+                    "--max-nodes must be between 1 and {}, got {max_nodes}",
+                    devmap_query::CONTEXT_PACK_MAX_NODES
+                ));
+            }
+            if *focal_count == 0 || *focal_count > devmap_query::CONTEXT_PACK_MAX_FOCAL_COUNT {
+                return Err(format!(
+                    "--focal-count must be between 1 and {}, got {focal_count}",
+                    devmap_query::CONTEXT_PACK_MAX_FOCAL_COUNT
+                ));
+            }
+            Ok(())
+        }
         Commands::Dead(commands::dead::Args {
             budget,
             min_confidence,
@@ -1268,6 +1314,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             min_confidence,
             max_files: _,
             max_file_bytes: _,
+            strict: _,
         }) => {
             if since.trim().is_empty() {
                 return Err(
@@ -1629,6 +1676,7 @@ impl Commands {
             Commands::Ask(args) if args.evidence => "ask_evidence",
             Commands::AskEvidence(_) => "ask_evidence",
             Commands::Ask(_) => "ask",
+            Commands::ContextPack(_) => "context_pack",
             Commands::Deps(_) => "deps",
             Commands::Impact(_) => "impact",
             Commands::Neighbors(_) => "neighbors",

@@ -3,7 +3,7 @@ use devmap_query::ResolutionAvailability;
 use crate::cli::Cli;
 use crate::output::{
     emit_honesty_summary, emit_honesty_summary_prefixed, emit_recovery, emit_scope, emit_search,
-    emit_truncation, emit_unavailable, open_for_read, WIDEN_BUDGET,
+    emit_text_footer, emit_truncation, emit_unavailable, open_for_read, TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -61,8 +61,15 @@ fn run_with_evidence(cli: &Cli, args: &Args, evidence: bool) -> anyhow::Result<(
         if cli.json {
             store.emit_answer(cli, serde_json::to_value(&pack)?)?;
         } else {
-            emit_evidence_pack(&pack, cli.verbose);
-            store.warn_incomplete()?;
+            let available = emit_evidence_pack(&pack, cli.verbose);
+            if available {
+                emit_text_footer(
+                    &TextFooter::freshness_and_lane(Some(&pack.source_freshness), Some(&store)),
+                    cli.verbose,
+                )?;
+            } else {
+                store.warn_incomplete()?;
+            }
         }
     } else {
         let scope = devmap_query::SymbolScope::new(paths, languages)?;
@@ -72,8 +79,7 @@ fn run_with_evidence(cli: &Cli, args: &Args, evidence: bool) -> anyhow::Result<(
         if cli.json {
             store.emit_answer(cli, serde_json::to_value(&resp)?)?;
         } else {
-            emit_search(&resp, cli.verbose);
-            store.warn_incomplete()?;
+            emit_search(&resp, cli.verbose, Some(&store))?;
         }
     }
     Ok(())
@@ -84,10 +90,10 @@ fn run_with_evidence(cli: &Cli, args: &Args, evidence: bool) -> anyhow::Result<(
 /// The file list is short enough to decide what to read; the source blocks
 /// below it mean the obvious reads are already done. A folded unit points at
 /// the block that shows it instead of printing its lines twice.
-fn emit_evidence_pack(pack: &devmap_query::EvidencePack, verbose: bool) {
+fn emit_evidence_pack(pack: &devmap_query::EvidencePack, verbose: bool) -> bool {
     if let ResolutionAvailability::Unavailable { reason } = &pack.resolution {
         emit_unavailable(reason);
-        return;
+        return false;
     }
     emit_scope(pack.scope.as_ref());
     let symbols: usize = pack.files.iter().map(|file| file.units.len()).sum();
@@ -257,4 +263,5 @@ fn emit_evidence_pack(pack: &devmap_query::EvidencePack, verbose: bool) {
         outln!("note: call-graph coverage: {gap}");
     }
     emit_recovery(pack.recovery.as_ref(), None);
+    true
 }

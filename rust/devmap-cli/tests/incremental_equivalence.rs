@@ -1268,7 +1268,7 @@ fn an_odd_path_is_cached_under_its_sha256_name() {
 }
 
 #[test]
-fn full_and_lsp_builds_do_not_reuse() {
+fn full_builds_do_not_reuse_and_lsp_builds_reuse_unchanged_files() {
     let root = scratch("full-lsp");
     write_independent_tree(&root);
     build_text(&root);
@@ -1285,14 +1285,210 @@ fn full_and_lsp_builds_do_not_reuse() {
     .unwrap();
     let lsp = build_with(&root, &["--lsp"]);
     assert!(
-        lsp.contains("Resolved 21 of 21 files"),
-        "--lsp resolves every file; output was:\n{lsp}"
-    );
-    assert!(
-        !lsp.contains("Resolved 1 of 21 files"),
-        "--lsp must not reuse; output was:\n{lsp}"
+        lsp.contains("Resolved 1 of 21 files"),
+        "incremental --lsp must reuse unchanged files without eligible unresolved sites; output was:\n{lsp}"
     );
     assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn incremental_lsp_build_reuses_cached_lsp_edges_and_matches_cold() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch_dir = scratch("lsp-reuse-equiv");
+    let root = scratch_dir.join("repo");
+    let bin = scratch_dir.join("bin");
+    let log = scratch_dir.join("queries.log");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+
+    // Target defines Engine.run; two callers invoke untyped `e.run()`.
+    std::fs::write(
+        root.join("src/engine.py"),
+        "class Engine:\n    def run(self):\n        return 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/caller_a.py"),
+        "def invoke_a(e):\n    return e.run()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/caller_b.py"),
+        "def invoke_b(e):\n    return e.run()\n",
+    )
+    .unwrap();
+
+    // Fake pyright binary outside the repo that logs every textDocument/definition
+    // URI it is asked about and points it to `src/engine.py` line 1, col 8 (`run`).
+    let engine_uri = format!(
+        "file://{}",
+        root.canonicalize().unwrap().join("src/engine.py").display()
+    );
+    let script = format!(
+        r#"#!/bin/sh
+LOG="{log}"
+TARGET="{engine_uri}"
+while IFS= read -r line; do
+  line=$(printf '%s' "$line" | tr -d '\r')
+  case "$line" in
+    Content-Length:*) len=$(printf '%s' "$line" | sed 's/Content-Length:[[:space:]]*//') ;;
+    "") break ;;
+  esac
+done
+while true; do
+  [ -z "$len" ] && exit 0
+  body=$(dd bs=1 count="$len" 2>/dev/null)
+  case "$body" in
+    *'"method":"exit"'*) exit 0 ;;
+  esac
+  id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    case "$body" in
+      *'"method":"initialize"'*)
+        resp='{{"jsonrpc":"2.0","id":'"$id"',"result":{{"capabilities":{{}},"serverInfo":{{"name":"fake-pyright","version":"1.0.0"}}}}}}' ;;
+      *'"method":"textDocument/definition"'*)
+        printf '%s\n' "$body" >> "$LOG"
+        resp='{{"jsonrpc":"2.0","id":'"$id"',"result":[{{"uri":"'"$TARGET"'","range":{{"start":{{"line":1,"character":8}},"end":{{"line":1,"character":11}}}}}}]}}' ;;
+      *)
+        resp='{{"jsonrpc":"2.0","id":'"$id"',"result":null}}' ;;
+    esac
+    printf 'Content-Length: %s\r\n\r\n%s' "$(printf '%s' "$resp" | wc -c | tr -d ' ')" "$resp"
+  fi
+  len=""
+  while IFS= read -r line; do
+    line=$(printf '%s' "$line" | tr -d '\r')
+    case "$line" in
+      Content-Length:*) len=$(printf '%s' "$line" | sed 's/Content-Length:[[:space:]]*//') ;;
+      "") break ;;
+    esac
+  done
+done
+"#,
+        log = log.display(),
+        engine_uri = engine_uri,
+    );
+    let pyright = bin.join("pyright");
+    std::fs::write(&pyright, script).unwrap();
+    std::fs::set_permissions(&pyright, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!("{}:/usr/bin:/bin", bin.display());
+    let run_lsp_build = |dir: &std::path::Path, extra: &[&str]| -> String {
+        let mut cmd = Command::new(devmap());
+        cmd.args(["build", ".", "--lsp"])
+            .args(extra)
+            .current_dir(dir)
+            .env("PATH", &path_env);
+        let out = cmd.output().expect("devmap build --lsp");
+        assert!(
+            out.status.success(),
+            "devmap build --lsp failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+
+    // 1. Cold `--lsp` build queries both caller_a.py and caller_b.py.
+    let cold_first = run_lsp_build(&root, &[]);
+    assert!(
+        cold_first.contains("Resolved 3 of 3 files"),
+        "cold --lsp build resolves all files; output:\n{cold_first}"
+    );
+    let first_log = std::fs::read_to_string(&log).unwrap();
+    assert!(first_log.contains("caller_a.py"), "log:\n{first_log}");
+    assert!(first_log.contains("caller_b.py"), "log:\n{first_log}");
+
+    // 2. Clear query log, edit only caller_b.py, and run incremental `--lsp`.
+    std::fs::write(&log, "").unwrap();
+    std::fs::write(
+        root.join("src/caller_b.py"),
+        "def invoke_b(e):\n    # edited\n    return e.run()\n",
+    )
+    .unwrap();
+    let incr = run_lsp_build(&root, &[]);
+    assert!(
+        incr.contains("Resolved 1 of 3 files"),
+        "incremental --lsp must reuse unchanged engine.py and caller_a.py; output:\n{incr}"
+    );
+    let second_log = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        !second_log.contains("caller_a.py"),
+        "unchanged caller_a.py must be served from LSP reuse cache, not re-queried:\n{second_log}"
+    );
+    assert!(
+        second_log.contains("caller_b.py"),
+        "edited caller_b.py must be queried against the language server:\n{second_log}"
+    );
+
+    let incr_edges = graph(&root);
+    let incr_analysis = analysis(&root);
+    let stored_lsp_edges = devmap_store::Store::open(db_path(&root))
+        .unwrap()
+        .latest_edges(0.0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.resolution.as_deref() == Some("LanguageServer"))
+        .count();
+    assert_eq!(
+        stored_lsp_edges, 2,
+        "both caller_a and caller_b must carry LanguageServer edges: {incr_edges:#?}"
+    );
+
+    // 3. Cold `--full --lsp` build on the identical tree must match edges & analysis.
+    let _ = run_lsp_build(&root, &["--full"]);
+    let cold_edges = graph(&root);
+    let cold_analysis = analysis(&root);
+    assert_eq!(
+        incr_edges, cold_edges,
+        "incremental --lsp edges must match cold --lsp edges"
+    );
+    assert_eq!(
+        incr_analysis, cold_analysis,
+        "incremental --lsp analysis must match cold --lsp analysis"
+    );
+
+    let _ = std::fs::remove_dir_all(&scratch_dir);
+}
+
+#[test]
+fn lsp_build_json_reports_skipped_languages_for_uncovered_files() {
+    let root = scratch("lsp-skipped-json");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/app.php"),
+        "<?php\nfunction run($svc) {\n    return $svc->execute();\n}\n",
+    )
+    .unwrap();
+
+    let out = Command::new(devmap())
+        .args(["build", ".", "--lsp", "--json"])
+        .current_dir(&root)
+        .output()
+        .expect("devmap build --lsp --json");
+    assert!(
+        out.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid build JSON");
+    let skipped = parsed["lsp"]["skipped_languages"]
+        .as_array()
+        .expect("lsp.skipped_languages array");
+    assert!(
+        skipped
+            .iter()
+            .any(|row| row["language"].as_str() == Some("php")
+                && row["files"].as_u64() == Some(1)
+                && row["sites"].as_u64().unwrap_or(0) >= 1),
+        "expected php in lsp.skipped_languages, got: {skipped:?}"
+    );
+
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -3,9 +3,10 @@
 
 use std::path::PathBuf;
 
+use anyhow::bail;
 use dc_breaking_check::{
-    check_range, BreakingCheckOptions, BreakingCheckReport, DEFAULT_MIN_CONFIDENCE,
-    DEFAULT_TRANSITIVE_DEPTH,
+    check_range, BreakingCheckOptions, BreakingCheckReport, BreakingVerdict,
+    DEFAULT_MIN_CONFIDENCE, DEFAULT_TRANSITIVE_DEPTH,
 };
 
 use crate::cli::{default_root_hint, root_parser, Cli};
@@ -39,6 +40,9 @@ pub(crate) struct Args {
     /// Emit cache hit/miss telemetry to stderr (or stdout in human mode).
     #[arg(long, default_value_t = false)]
     pub(crate) debug_cache: bool,
+    /// Exit non-zero if any blocking breaking change is found or the run is degraded.
+    #[arg(long, default_value_t = false)]
+    pub(crate) strict: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -80,6 +84,26 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     } else {
         report_human(&report);
     }
+
+    if args.strict && report.verdict != BreakingVerdict::Pass {
+        let msg = format!(
+            "breaking-check failed: verdict={}, {} blocking finding(s), {} degraded",
+            report.verdict.as_str(),
+            report.blocking_count,
+            report.degraded.len(),
+        );
+        if cli.json {
+            // `emit_json` already wrote the structured `BreakingCheckReport`
+            // to stdout; write the gate failure synchronously to stderr and
+            // exit 1 directly so `main` does not append a second JSON object
+            // to stdout (and the async progress worker cannot be cut off by
+            // `process::exit`).
+            eprintln!("Error: {msg}");
+            std::process::exit(1);
+        }
+        bail!("{msg}");
+    }
+
     Ok(())
 }
 

@@ -759,3 +759,43 @@ fn access_modes_filter_accounts_unrecorded_separately_and_preserves_back_compat(
             .is_some_and(|w| w.contains("unrecorded")));
     }
 }
+
+#[test]
+fn trace_between_refuses_whitespace_only_endpoints() {
+    let resolution = devmap_resolve::ResolutionResult {
+        edges: vec![path_edge("a.py::alpha", "a.py::beta", 1.0)],
+        receiver_types: BTreeMap::new(),
+        reexport_chains: BTreeMap::new(),
+        unresolved: Vec::new(),
+    };
+    let analysis = devmap_analyze::analyze(&[], &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store.save_generation(&[], &resolution, &analysis).unwrap();
+
+    let engine = StoreQueryEngine::new(&store);
+    for (from, to) in [
+        ("   ", "a.py::beta"),
+        ("a.py::alpha", " \t\n "),
+        ("  ", "  "),
+    ] {
+        let resp = engine
+            .trace_between(Request {
+                query: (from.to_string(), to.to_string()),
+                token_budget: 2_000,
+                min_confidence: 0.0,
+                max_depth: 3,
+            })
+            .unwrap();
+        match resp.resolution {
+            ResolutionAvailability::Unavailable { reason } => {
+                assert!(
+                    reason.contains("scoped trace endpoints must not be empty"),
+                    "unexpected reason for ({from:?}, {to:?}): {reason}"
+                );
+            }
+            other => panic!(
+                "expected Unavailable for whitespace endpoints ({from:?}, {to:?}), got {other:?}"
+            ),
+        }
+    }
+}

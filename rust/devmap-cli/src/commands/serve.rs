@@ -23,6 +23,19 @@ pub(crate) struct Args {
     /// invisible from either side.
     #[arg(long)]
     pub(crate) print_socket_path: bool,
+    /// Opt-in language-server enrichment on daemon drains. Off by default so
+    /// syntax-only watcher latency and memory footprint stay unchanged.
+    #[arg(long)]
+    pub(crate) lsp: bool,
+    /// Wall-clock timeout in seconds for each daemon drain's `--lsp` pass (default: 90).
+    #[arg(long, value_name = "SECS", requires = "lsp")]
+    pub(crate) lsp_timeout: Option<u64>,
+    /// Resident memory cap in MiB for each `--lsp` server process (default: 2048; 0 disables).
+    #[arg(long, value_name = "MB", requires = "lsp")]
+    pub(crate) lsp_memory_mb: Option<u64>,
+    /// Maximum unresolved files opened per `--lsp` server during a drain (default: 256).
+    #[arg(long, value_name = "N", requires = "lsp")]
+    pub(crate) lsp_max_files: Option<usize>,
 }
 
 /// How often a start that is waiting on a seed's writer lock says so.
@@ -125,6 +138,10 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         path,
         socket,
         print_socket_path,
+        lsp,
+        lsp_timeout,
+        lsp_memory_mb,
+        lsp_max_files,
     } = args;
     // Canonicalize once, here: the daemon's watcher, reconcile sweep
     // and path-containment guards each canonicalized independently
@@ -176,6 +193,23 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     // pending then, and tokio does not replay one to a later subscriber.
     let mut signals = ShutdownSignals::install()?;
     let store = open_store(cli, &mut signals).await?;
+    let lsp_config = if *lsp {
+        let mut config = devmap_resolve::lsp::LspEnrichmentConfig::default();
+        if let Some(secs) = lsp_timeout {
+            let budget = std::time::Duration::from_secs(*secs);
+            config.pass_budget = budget;
+            config.load_budget = config.load_budget.min(budget);
+        }
+        if let Some(mb) = lsp_memory_mb {
+            config.memory_cap_bytes = (*mb > 0).then(|| mb.saturating_mul(1024 * 1024));
+        }
+        if let Some(max_files) = lsp_max_files {
+            config.file_budget = *max_files;
+        }
+        Some(config)
+    } else {
+        None
+    };
     let daemon = Daemon::new(store, root)
         .with_shutdown_signals(signals)
         .with_build_id(env!("DEVMAP_BUILD_ID"))
@@ -183,7 +217,8 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         // replaced at the same path and exit, instead of serving a
         // removed inode until its idle bound expires half an hour later.
         .with_store_path(cli.db())
-        .with_ipc_path(ipc_path);
+        .with_ipc_path(ipc_path)
+        .with_lsp_config(lsp_config);
     daemon.run_loop().await?;
     Ok(())
 }

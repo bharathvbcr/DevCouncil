@@ -1,7 +1,7 @@
 use devmap_query::Request;
 
 use crate::cli::Cli;
-use crate::daemon_client::{try_query, DaemonQueryOutcome};
+use crate::daemon_client::{daemon_answer_honored_access_modes, try_query, DaemonQueryOutcome};
 use crate::output::{emit_daemon_answer, emit_edges, open_for_read};
 
 #[derive(clap::Args)]
@@ -40,21 +40,26 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         min_rung,
         access_modes,
     } = args;
-    // An older daemon ignores fields it does not know and would answer an
-    // access-mode request unfiltered, so a filtered request reads the store.
-    if access_modes.is_empty() {
-        match try_query(
-            cli,
-            serde_json::json!({
-                "version": devmap_serve::PROTOCOL_VERSION,
-                "cmd": "deps",
-                "target": file,
-                "budget": *budget,
-                "min_confidence": *min_confidence,
-                "min_rung": min_rung,
-            }),
-        ) {
-            DaemonQueryOutcome::Answered(value) => {
+    let parsed_modes = if access_modes.is_empty() {
+        None
+    } else {
+        Some(devmap_query::parse_access_modes(access_modes).map_err(anyhow::Error::msg)?)
+    };
+    let access_modes_param = (!access_modes.is_empty()).then_some(access_modes.as_slice());
+    match try_query(
+        cli,
+        serde_json::json!({
+            "version": devmap_serve::PROTOCOL_VERSION,
+            "cmd": "deps",
+            "target": file,
+            "budget": *budget,
+            "min_confidence": *min_confidence,
+            "min_rung": min_rung,
+            "access_modes": access_modes_param,
+        }),
+    ) {
+        DaemonQueryOutcome::Answered(value) => {
+            if daemon_answer_honored_access_modes(&value, !access_modes.is_empty()) {
                 if cli.json {
                     emit_daemon_answer(cli, &cli.db(), value)?;
                     return Ok(());
@@ -63,19 +68,14 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     devmap_query::Response<devmap_resolve::ResolvedEdge>,
                 >(value)
                 {
-                    emit_edges(&resp, cli.verbose);
+                    emit_edges(&resp, cli.verbose, None)?;
                     return Ok(());
                 }
             }
-            DaemonQueryOutcome::Rejected(err) => return Err(err),
-            DaemonQueryOutcome::Fallback => {}
         }
+        DaemonQueryOutcome::Rejected(err) => return Err(err),
+        DaemonQueryOutcome::Fallback => {}
     }
-    let parsed_modes = if access_modes.is_empty() {
-        None
-    } else {
-        Some(devmap_query::parse_access_modes(access_modes).map_err(anyhow::Error::msg)?)
-    };
     let store = open_for_read(cli)?;
     let engine = store.engine();
     // Both floors apply, at different places: `min_confidence` goes to
@@ -95,8 +95,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&resp)?)?;
     } else {
-        emit_edges(&resp, cli.verbose);
-        store.warn_incomplete()?;
+        emit_edges(&resp, cli.verbose, Some(&store))?;
     }
     Ok(())
 }
