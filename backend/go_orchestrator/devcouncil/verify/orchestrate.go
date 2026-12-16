@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
@@ -294,9 +295,11 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		structEval := EvaluateStructuralDiagnostics(taskID, in.DevMapDiagnostics, in.DevMapDiagnosticsErr, scopePaths, meta.GateMode)
 		gaps = append(gaps, structEval.Gaps...)
 		meta.DegradedReasons = append(meta.DegradedReasons, structEval.DegradedReasons...)
-	}
-
-	if in.DevMap != nil {
+		if !verificationSkippedWithOrigin(meta.GateMode, meta.GateOrigin) {
+			report := structEval.Report
+			meta.Structural = &report
+		}
+	} else if in.DevMap != nil {
 		scopedFiles := in.ChangedFiles
 		if len(scopedFiles) == 0 {
 			scopedFiles = plannedExpectingChange(planned)
@@ -1346,39 +1349,58 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 			readOnlyOracles = append(readOnlyOracles, pf.Path)
 		}
 	}
-	var devMapCone *DevMapConeEvidence
+	var (
+		devMapCone    *DevMapConeEvidence
+		devMapDiag    *devmap.Diagnostics
+		devMapDiagErr error
+	)
 	if HasDevMapIndex(root) || devMapEnvOverride().Path != "" {
 		dm := DevMapClient(root)
 		if dm != nil {
 			defer dm.Close()
 		}
 		devMapCone = CollectDevMapCone(ctx, dm, root, state.Changed, task.PlannedFiles, "")
+		if !verificationSkippedWithOrigin(gate.Mode, gate.Origin) {
+			if dm == nil {
+				devMapDiagErr = errors.New("devmap binary unavailable for structural diagnostics")
+			} else {
+				diagPaths := state.Changed
+				if len(diagPaths) == 0 {
+					diagPaths = plannedExpectingChange(task.PlannedFiles)
+				}
+				devMapDiag, devMapDiagErr = dm.Diagnostics(ctx, devmap.DiagnosticsOptions{
+					Paths: diagPaths,
+				})
+			}
+		}
 	}
 	in := Input{
-		Requirements:       linked,
-		RequirementsErr:    linkedErr,
-		Reviews:            reviews,
-		SubjectHash:        subjectHash,
-		SubjectRecheck:     subjectRecheck,
-		HeadSHA:            headSHA,
-		Root:               root,
-		Task:               task,
-		Sandbox:            resolvedSandbox,
-		OraclePaths:        readOnlyOracles,
-		DevMapCone:         devMapCone,
-		GateMode:           gate.Mode,
-		GateOrigin:         gate.Origin,
-		GateConfigPath:     gate.ConfigPath,
-		GateConfigError:    gate.Error,
-		EnvPolicy:          envPolicy,
-		VerificationConfig: verifyCfg,
-		Difficulty:         task.Difficulty,
-		GitErr:             gitErr,
-		AllowNoRigor:       allowNoRigor(),
-		RunCommand:         runCmd,
-		Rigor:              RigorClient(root),
-		CoveragePath:       coveragePath,
-		Lappi:              LappiAsker(),
+		Requirements:         linked,
+		RequirementsErr:      linkedErr,
+		Reviews:              reviews,
+		SubjectHash:          subjectHash,
+		SubjectRecheck:       subjectRecheck,
+		HeadSHA:              headSHA,
+		Root:                 root,
+		Task:                 task,
+		Sandbox:              resolvedSandbox,
+		OraclePaths:          readOnlyOracles,
+		DevMapCone:           devMapCone,
+		DevMapDiagnostics:    devMapDiag,
+		DevMapDiagnosticsErr: devMapDiagErr,
+		GateMode:             gate.Mode,
+		GateOrigin:           gate.Origin,
+		GateConfigPath:       gate.ConfigPath,
+		GateConfigError:      gate.Error,
+		EnvPolicy:            envPolicy,
+		VerificationConfig:   verifyCfg,
+		Difficulty:           task.Difficulty,
+		GitErr:               gitErr,
+		AllowNoRigor:         allowNoRigor(),
+		RunCommand:           runCmd,
+		Rigor:                RigorClient(root),
+		CoveragePath:         coveragePath,
+		Lappi:                LappiAsker(),
 	}
 	in.WithGitState(state)
 	began := time.Now().UTC()

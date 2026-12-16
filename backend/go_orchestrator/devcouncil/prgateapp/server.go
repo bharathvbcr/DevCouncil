@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -103,8 +104,8 @@ type prGateJob struct {
 	installation InstallationRef
 	owner        string
 	repoName     string
-	// headRef and crossRepository describe the pull request head branch for
-	// auto-fix intents; both are zero for merge_group jobs.
+	// headRef carries the pull request head branch for auto-fix intents, or
+	// MergeGroup.HeadRef as a fallback PR-number hint for merge_group jobs.
 	headRef         string
 	crossRepository bool
 	// prKey, seq, ctx and entry track supersession of in-flight jobs for the
@@ -350,6 +351,7 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		baseRef = normalizeBranchRef(ev.MergeGroup.BaseRef)
 		baseSHA = ev.MergeGroup.BaseSHA
 		headSHA = ev.MergeGroup.HeadSHA
+		headRef = strings.TrimSpace(ev.MergeGroup.HeadRef)
 		repository = ev.Repository
 		installation = ev.Installation
 
@@ -967,27 +969,67 @@ func (s *Server) checkEntitlementRaw(ctx context.Context, job prGateJob) (Entitl
 }
 
 func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGateJob) ([]SiblingPR, int, []string) {
-	openPRs, err := s.cfg.GitHub.ListOpenPullRequests(ctx, token, job.owner, job.repoName, job.baseRef, MaxSiblingPRs)
+	snapshot, err := s.cfg.GitHub.QuerySiblingPRs(ctx, token, job.owner, job.repoName, job.baseRef, MaxSiblingPRs, MaxPRFilesPerPR)
 	if err != nil {
 		return nil, 0, []string{"list_open_prs_failed"}
 	}
 
-	// Exclude self (by PR number or identical head SHA).
-	var candidates []OpenPullRequest
-	for _, pr := range openPRs {
-		if job.pullNumber > 0 && pr.Number == job.pullNumber {
-			continue
-		}
-		if pr.Head.SHA == "" || pr.Head.SHA == job.headSHA {
-			continue
-		}
-		candidates = append(candidates, pr)
-		if len(candidates) >= MaxSiblingPRs {
-			break
+	var degraded []string
+	if snapshot.OpenPRsHasNextPage {
+		degraded = append(degraded, "open_prs_truncated")
+	}
+	if snapshot.MergeQueueHasNextPage {
+		degraded = append(degraded, "merge_queue_entries_truncated")
+	}
+
+	// Exclude self ONLY by PR number (for pull_request) or active merge-queue
+	// membership (for merge_group, with MergeGroup.HeadRef parsing fallback
+	// when mergeQueue is null or unsupported). Never skip distinct PRs that
+	// happen to share job.headSHA.
+	excludedPRs := make(map[int]struct{})
+	if job.pullNumber > 0 {
+		excludedPRs[job.pullNumber] = struct{}{}
+	}
+	if job.eventType == "merge_group" || job.pullNumber <= 0 {
+		if snapshot.MergeQueueAvailable && len(snapshot.MergeQueuePRNumbers) > 0 {
+			for _, num := range snapshot.MergeQueuePRNumbers {
+				if num > 0 {
+					excludedPRs[num] = struct{}{}
+				}
+			}
+		} else if num, ok := parseMergeGroupHeadRefPRNumber(job.headRef); ok {
+			excludedPRs[num] = struct{}{}
 		}
 	}
+
+	var (
+		targetPR   *GraphQLPullRequest
+		candidates []GraphQLPullRequest
+	)
+	for i := range snapshot.OpenPRs {
+		pr := snapshot.OpenPRs[i]
+		if job.pullNumber > 0 && pr.Number == job.pullNumber {
+			prCopy := pr
+			targetPR = &prCopy
+			if pr.FilesHasNextPage {
+				degraded = append(degraded, "target_pr_files_truncated")
+			}
+			continue
+		}
+		if _, excluded := excludedPRs[pr.Number]; excluded {
+			continue
+		}
+		if pr.HeadSHA == "" {
+			continue
+		}
+		if len(candidates) >= MaxSiblingPRs {
+			degraded = append(degraded, "open_prs_truncated")
+			break
+		}
+		candidates = append(candidates, pr)
+	}
 	if len(candidates) == 0 {
-		return nil, 0, nil
+		return nil, 0, dedupAndSortStrings(degraded)
 	}
 
 	// Deterministic ordering by PR number ascending.
@@ -996,69 +1038,138 @@ func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGat
 	})
 
 	// For merge_group events (pullNumber == 0), select up to MaxSiblingFetches
-	// open sibling PRs on the same base branch so CLIRunner can diff target
-	// files locally and run patch-id + merge-tree checks.
+	// non-queued open sibling PRs on the same base branch so CLIRunner can diff
+	// target files locally and run patch-id + merge-tree checks.
 	if job.pullNumber <= 0 {
+		for _, pr := range candidates {
+			if pr.FilesHasNextPage {
+				degraded = append(degraded, fmt.Sprintf("sibling_files_truncated_pr_%d", pr.Number))
+			}
+		}
 		limit := len(candidates)
 		if limit > MaxSiblingFetches {
 			limit = MaxSiblingFetches
+			degraded = append(degraded, "sibling_fetches_truncated")
 		}
 		out := make([]SiblingPR, 0, limit)
 		for _, pr := range candidates[:limit] {
 			out = append(out, SiblingPR{
 				Number:  pr.Number,
-				HeadSHA: pr.Head.SHA,
-				BaseSHA: pr.Base.SHA,
+				HeadSHA: pr.HeadSHA,
+				BaseSHA: pr.BaseSHA,
 			})
 		}
-		return out, len(candidates), nil
+		return out, len(candidates), dedupAndSortStrings(degraded)
 	}
 
-	targetFiles, err := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, job.pullNumber, MaxPRFilesPerPR)
-	if err != nil {
-		return nil, len(candidates), []string{"list_target_pr_files_failed"}
-	}
-	targetSet := make(map[string]struct{}, len(targetFiles))
-	for _, f := range targetFiles {
-		if f.Filename != "" && gitrev.CheckRepoPath(f.Filename) == nil {
-			targetSet[f.Filename] = struct{}{}
+	targetSet := make(map[string]struct{})
+	if targetPR != nil {
+		for _, path := range targetPR.Files {
+			if path != "" && gitrev.CheckRepoPath(path) == nil {
+				targetSet[path] = struct{}{}
+			}
+		}
+	} else {
+		targetFiles, fileErr := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, job.pullNumber, MaxPRFilesPerPR)
+		if fileErr != nil {
+			degraded = append(degraded, "list_target_pr_files_failed")
+			return nil, len(candidates), dedupAndSortStrings(degraded)
+		}
+		for _, f := range targetFiles {
+			if f.Filename != "" && gitrev.CheckRepoPath(f.Filename) == nil {
+				targetSet[f.Filename] = struct{}{}
+			}
 		}
 	}
 	if len(targetSet) == 0 {
-		return nil, len(candidates), nil
+		return nil, len(candidates), dedupAndSortStrings(degraded)
 	}
 
-	var (
-		overlapping []SiblingPR
-		degraded    []string
-	)
+	var overlapping []SiblingPR
 	for _, pr := range candidates {
-		sibFiles, fileErr := s.cfg.GitHub.ListPullRequestFiles(ctx, token, job.owner, job.repoName, pr.Number, MaxPRFilesPerPR)
-		if fileErr != nil {
-			degraded = append(degraded, fmt.Sprintf("list_sibling_files_failed_pr_%d", pr.Number))
-			continue
+		if pr.FilesHasNextPage {
+			degraded = append(degraded, fmt.Sprintf("sibling_files_truncated_pr_%d", pr.Number))
 		}
 		var shared []string
-		for _, f := range sibFiles {
-			if _, ok := targetSet[f.Filename]; ok {
-				shared = append(shared, f.Filename)
+		seenPath := make(map[string]struct{})
+		for _, path := range pr.Files {
+			if _, ok := targetSet[path]; ok {
+				if _, dup := seenPath[path]; !dup {
+					seenPath[path] = struct{}{}
+					shared = append(shared, path)
+				}
 			}
 		}
 		if len(shared) == 0 {
 			continue
 		}
+		if len(overlapping) >= MaxSiblingFetches {
+			degraded = append(degraded, "sibling_fetches_truncated")
+			break
+		}
 		sort.Strings(shared)
 		overlapping = append(overlapping, SiblingPR{
 			Number:           pr.Number,
-			HeadSHA:          pr.Head.SHA,
-			BaseSHA:          pr.Base.SHA,
+			HeadSHA:          pr.HeadSHA,
+			BaseSHA:          pr.BaseSHA,
 			OverlappingPaths: shared,
 		})
-		if len(overlapping) >= MaxSiblingFetches {
-			break
+	}
+	return overlapping, len(candidates), dedupAndSortStrings(degraded)
+}
+
+// parseMergeGroupHeadRefPRNumber extracts the pull request number from a GitHub
+// Merge Queue branch ref such as `refs/heads/gh-readonly-queue/main/pr-42-abc123`
+// or `refs/heads/gh-readonly-queue/main/pr-42`. Used only as a fallback when
+// GraphQL `repository.mergeQueue` is unavailable or returns null.
+func parseMergeGroupHeadRefPRNumber(headRef string) (int, bool) {
+	trimmed := strings.TrimSpace(headRef)
+	if trimmed == "" {
+		return 0, false
+	}
+	idx := strings.LastIndex(trimmed, "/pr-")
+	var rest string
+	if idx >= 0 {
+		rest = trimmed[idx+len("/pr-"):]
+	} else if strings.HasPrefix(trimmed, "pr-") {
+		rest = trimmed[len("pr-"):]
+	} else {
+		return 0, false
+	}
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0, false
+	}
+	num, err := strconv.Atoi(rest[:end])
+	if err != nil || num <= 0 {
+		return 0, false
+	}
+	return num, true
+}
+
+func dedupAndSortStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, s := range items {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
 		}
 	}
-	return overlapping, len(candidates), degraded
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
 }
 
 func (s *Server) checkPrivateEntitlement(ctx context.Context, job prGateJob) (EntitlementResult, *CheckRunRequest) {

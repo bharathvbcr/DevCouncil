@@ -2083,6 +2083,9 @@ mod tests {
             is_exempt: false,
             exemption_reason: None,
             evidence: None,
+            delta_status: None,
+            test_reachability: None,
+            test_caller_count: None,
         }];
         let value = graph(
             &[extract_file("k.py", "def a(): pass\n")],
@@ -2235,6 +2238,9 @@ mod tests {
                 is_exempt: false,
                 exemption_reason: None,
                 evidence: None,
+                delta_status: None,
+                test_reachability: None,
+                test_caller_count: None,
             },
             DeadSymbolReport {
                 symbol_name: "a1".to_string(),
@@ -2243,6 +2249,9 @@ mod tests {
                 is_exempt: false,
                 exemption_reason: None,
                 evidence: None,
+                delta_status: None,
+                test_reachability: None,
+                test_caller_count: None,
             },
         ];
         let edges = vec![
@@ -2460,6 +2469,9 @@ mod tests {
                 is_exempt: true,
                 exemption_reason: Some("Go init function".to_string()),
                 evidence: None,
+                delta_status: None,
+                test_reachability: None,
+                test_caller_count: None,
             },
             DeadSymbolReport {
                 symbol_name: "gone".to_string(),
@@ -2468,6 +2480,9 @@ mod tests {
                 is_exempt: false,
                 exemption_reason: None,
                 evidence: None,
+                delta_status: None,
+                test_reachability: None,
+                test_caller_count: None,
             },
         ];
         let value = graph(
@@ -2510,6 +2525,9 @@ mod tests {
                 is_exempt: false,
                 exemption_reason: None,
                 evidence: None,
+                delta_status: None,
+                test_reachability: None,
+                test_caller_count: None,
             },
             DeadSymbolReport {
                 symbol_name: "ghost".to_string(),
@@ -2518,6 +2536,9 @@ mod tests {
                 is_exempt: false,
                 exemption_reason: None,
                 evidence: None,
+                delta_status: None,
+                test_reachability: None,
+                test_caller_count: None,
             },
         ];
         let source = "def a(): pass\ndef gone(): pass\n";

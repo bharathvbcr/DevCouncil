@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 )
 
 func TestPRGateStructuralDiagnosticsPrivacyAndFailClosed(t *testing.T) {
@@ -84,6 +85,12 @@ func TestPRGateStructuralDiagnosticsPrivacyAndFailClosed(t *testing.T) {
 	if !foundGate {
 		t.Fatalf("expected structural_diagnostics in GatesRun, got %+v", ev.GatesRun)
 	}
+	if ev.Structural == nil || !ev.Structural.Available || ev.Structural.Degraded ||
+		ev.Structural.GenerationID != 9 || ev.Structural.UnwiredFiles != 1 ||
+		ev.Structural.DeadSymbols != 1 || ev.Structural.StrandedClusters != 1 ||
+		ev.Structural.DuplicateGroups != 1 || ev.Structural.StructuralBloat != 1 {
+		t.Fatalf("expected Report.Structural populated from structEval, got %+v", ev.Structural)
+	}
 
 	// Render Markdown, SARIF, and Annotations and ensure ZERO raw symbol names,
 	// raw reasons, or secret paths leak into any rendered surface.
@@ -144,8 +151,65 @@ func TestPRGateStructuralDiagnosticsPrivacyAndFailClosed(t *testing.T) {
 	if degradedEv.Outcome != OutcomeError || degradedEv.ExitCode != ExitError || degradedEv.ErrorCode != "degraded" {
 		t.Fatalf("expected OutcomeError/ExitError/degraded on diagnostics error, got outcome=%s exit=%d error_code=%s", degradedEv.Outcome, degradedEv.ExitCode, degradedEv.ErrorCode)
 	}
+	if degradedEv.Structural == nil || degradedEv.Structural.Available || !degradedEv.Structural.Degraded ||
+		len(degradedEv.Structural.DegradedCodes) != 1 || degradedEv.Structural.DegradedCodes[0] != verify.DegradedDiagnosticsUnavailable {
+		t.Fatalf("expected degraded Report.Structural on diagnostics error, got %+v", degradedEv.Structural)
+	}
 	degradedMD := RenderMarkdown(degradedEv)
 	if strings.Contains(degradedMD, "SECRET_STDERR_PATH") {
 		t.Fatalf("degraded markdown leaked raw error text:\n%s", degradedMD)
+	}
+}
+
+func TestPRGateDiagnosticsSkipsLegacyStructuralGapsNoDuplicates(t *testing.T) {
+	gen := 11
+	diag := &devmap.Diagnostics{
+		SchemaVersion: 1,
+		Resolution:    []byte(`"Resolved"`),
+		GenerationID:  &gen,
+		ScopedPaths:   []string{"pkg/a.go"},
+		Unwired: devmap.DiagnosticsUnwired{
+			Paths: []string{"pkg/a.go"},
+			Total: 1,
+		},
+		GraphIntel: devmap.DiagnosticsGraphIntel{
+			HotspotsComputed: true,
+		},
+	}
+	path := "pkg/a.go"
+	ev := Evaluate(EvalInput{
+		Range:       cleanRange(),
+		Blast:       cleanBlast(),
+		Diagnostics: diag,
+		StructuralGaps: []verify.Gap{
+			{
+				ID:       "LEGACY-UNWIRED-DUP",
+				GapType:  "unwired_file",
+				Severity: "medium",
+				File:     &path,
+			},
+		},
+		Structural: &verify.StructuralReport{
+			Available:    true,
+			GenerationID: 999,
+			UnwiredFiles: 99,
+		},
+		HeadSHA: testHead,
+		Mode:    "enforce",
+	})
+	unwiredCount := 0
+	for _, f := range ev.Findings {
+		if f.GapType == "unwired_file" {
+			unwiredCount++
+		}
+		if f.ID == "LEGACY-UNWIRED-DUP" {
+			t.Fatalf("legacy StructuralGaps must be skipped when Diagnostics is set, got %+v", ev.Findings)
+		}
+	}
+	if unwiredCount != 1 {
+		t.Fatalf("expected exactly 1 unwired_file finding, got %d (%+v)", unwiredCount, ev.Findings)
+	}
+	if ev.Structural == nil || ev.Structural.GenerationID != 11 || ev.Structural.UnwiredFiles != 1 {
+		t.Fatalf("expected Report.Structural derived from structEval (gen=11, unwired=1), got %+v", ev.Structural)
 	}
 }

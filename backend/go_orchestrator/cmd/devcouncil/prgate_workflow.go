@@ -211,9 +211,9 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	}
 
 	// Run DevMap build (if requested) + blast + diff-check on diffBase..headSHA,
-	// breaking-check and structural diagnostics on mergeBase..headSHA, plus
-	// advisory multi-query structural diagnostics scoped to changed files, then
-	// optional bounded graph enrichment over a single warm devmap session.
+	// breaking-check and DevMap diagnostics on mergeBase..headSHA, plus preview
+	// and shape-check, then optional bounded graph enrichment over a single warm
+	// devmap session.
 	//
 	// breaking-check and diagnostics always cover the whole PR. An incremental
 	// range (the last reviewed head..headSHA) can hide what they look for: a
@@ -228,21 +228,19 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	// api_shape_mismatch break; prgate.Evaluate reports such a break once (the
 	// diff-check finding wins) and keeps any break only one producer saw.
 	var (
-		blast            *devmap.Blast
-		blastErr         error
-		diffCheck        *devmap.DiffCheck
-		diffCheckErr     error
-		previews         []prgate.PreviewCheckResult
-		shapeCheck       *devmap.ShapeCheckReport
-		shapeCheckErr    error
-		breaking         *devmap.BreakingCheckReport
-		breakingErr      error
-		structuralGaps   []verify.Gap
-		structuralReport *verify.StructuralReport
-		diag             *devmap.Diagnostics
-		diagErr          error
-		accessSummary    *prgate.AccessProvenanceSummary
-		enrichment       *prgate.GraphEnrichment
+		blast         *devmap.Blast
+		blastErr      error
+		diffCheck     *devmap.DiffCheck
+		diffCheckErr  error
+		previews      []prgate.PreviewCheckResult
+		shapeCheck    *devmap.ShapeCheckReport
+		shapeCheckErr error
+		breaking      *devmap.BreakingCheckReport
+		breakingErr   error
+		diag          *devmap.Diagnostics
+		diagErr       error
+		accessSummary *prgate.AccessProvenanceSummary
+		enrichment    *prgate.GraphEnrichment
 	)
 	// diagScope is the path scope of the diagnostics query and of its
 	// evaluation: the merge-base changed paths. It equals state.Changed unless
@@ -297,13 +295,6 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 			if blastErr == nil {
 				previews = runPRGatePreviews(gateCtx, git, dm, diffBaseSHA, rangeRes.ChangedFiles, blast)
 				shapeCheck, shapeCheckErr = dm.ShapeCheck(gateCtx, "")
-			}
-			if blastErr == nil && len(rangeRes.ChangedFiles) > 0 {
-				gaps, srep := verify.EvaluateStructural(ctx, dm, "", rangeRes.ChangedFiles, verify.StructuralOptions{
-					Advisory: true,
-				})
-				structuralGaps = gaps
-				structuralReport = &srep
 			}
 			if blastErr == nil && blast != nil && opts.AccessProvenance {
 				accessTimeout := prgate.DefaultAccessTimeout
@@ -379,8 +370,6 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		Breaking:             breaking,
 		BreakingErr:          breakingErr,
 		RepoMap:              repoMap,
-		StructuralGaps:       structuralGaps,
-		Structural:           structuralReport,
 		AccessProvenance:     accessSummary,
 		AllowIncompleteBlast: opts.AllowIncompleteBlast,
 		BlastDetail:          opts.BlastDetail,

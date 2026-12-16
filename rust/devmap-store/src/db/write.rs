@@ -1473,6 +1473,21 @@ impl Store {
                 unreplaceable[0]
             )));
         }
+        // A differential write that carries forward untouched files may pass only
+        // the freshly re-extracted slice (or an empty slice on delete-only drains).
+        // Deriving v36 architecture tables from that partial slice would silently
+        // wipe untouched layers, subsystems, and cross-subsystem edges. Require
+        // callers to supply the precomputed whole-tree architecture snapshot via
+        // `GenerationWriteOpts::architecture` whenever `!full_rewrite && !carry.is_empty()`.
+        if !full_rewrite && !carry.is_empty() && opts.architecture.is_none() {
+            return Err(refusal(format!(
+                "differential write carries forward {} untouched file(s) without a precomputed \
+                 whole-tree architecture snapshot (GenerationWriteOpts::architecture is None); \
+                 compute architecture with derive_generation_architecture over the full merged \
+                 extractions before calling save_generation",
+                carry.len()
+            )));
+        }
 
         // Membership is a validity range, so carrying a file forward is writing
         // nothing: its open row in `file_rows` already says it is a member of
@@ -2420,8 +2435,9 @@ impl Store {
             tx.execute(
                 "INSERT INTO generation_dead_symbols
                  (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
-                  exemption_reason, evidence_sites, evidence_path, evidence_byte)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                  exemption_reason, evidence_sites, evidence_path, evidence_byte,
+                  test_reachability, test_caller_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     gen_id,
                     ordinal,
@@ -2433,6 +2449,8 @@ impl Store {
                     evidence.map(|evidence| evidence.sites),
                     evidence.and_then(|evidence| evidence.first_path.as_deref()),
                     evidence.and_then(|evidence| evidence.first_byte),
+                    dead.test_reachability.map(|r| r.as_str()),
+                    dead.test_caller_count,
                 ],
             )?;
         }
@@ -2440,13 +2458,27 @@ impl Store {
 
         // v36: normalized architectural layers, subsystems, file membership,
         // and cross-subsystem edges so live queries never read `analysis_json`.
-        {
-            let arch = crate::architecture::derive_generation_architecture(
-                gen_id,
-                extractions,
-                resolution,
-                analysis,
-            );
+        let (arch_layer_ranks, arch_subsystem_layers) = {
+            let mut arch = match opts.architecture {
+                Some(arch) => arch,
+                None => crate::architecture::derive_generation_architecture(
+                    gen_id,
+                    extractions,
+                    resolution,
+                    analysis,
+                ),
+            };
+            arch.generation_id = gen_id;
+            let layer_ranks: std::collections::BTreeMap<String, i32> = arch
+                .layers
+                .iter()
+                .map(|l| (l.layer_name.clone(), l.rank))
+                .collect();
+            let subsystem_layers: std::collections::BTreeMap<String, String> = arch
+                .subsystems
+                .iter()
+                .map(|s| (s.subsystem_id.clone(), s.layer_name.clone()))
+                .collect();
             let mut insert_layer = tx.prepare(
                 "INSERT INTO generation_layers
                  (generation_id, layer_name, rank, subsystem_count, file_count)
@@ -2523,7 +2555,8 @@ impl Store {
                     sample_edges_json,
                 ])?;
             }
-        }
+            (layer_ranks, subsystem_layers)
+        };
 
         // D17: the unresolved-call ledger. Written inside the same transaction
         // as everything else, so a generation can never be observable while
@@ -3312,11 +3345,37 @@ impl Store {
             .as_ref()
             .and_then(|cfg| cfg.defaults.min_confidence)
             .unwrap_or(devmap_analyze::DEFAULT_SUBSYSTEM_MIN_CONFIDENCE);
-        let arch_summary = devmap_analyze::analyze_architecture(
+        let package_roots: Vec<String> = opts
+            .package_manifests
+            .as_ref()
+            .map(|manifests| {
+                manifests
+                    .non_root_packages()
+                    .into_iter()
+                    .map(|pkg| pkg.root_dir.clone())
+                    .filter(|dir| !dir.is_empty() && dir != ".")
+                    .collect()
+            })
+            .unwrap_or_default();
+        let arch_ctx = devmap_analyze::ArchContext {
+            granularity: boundary_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.defaults.granularity)
+                .unwrap_or_default(),
+            package_roots,
+            subsystem_layers: arch_subsystem_layers,
+            layer_ranks: arch_layer_ranks,
+            default_layer_checks: boundary_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.defaults.default_layer_checks)
+                .unwrap_or(true),
+        };
+        let arch_summary = devmap_analyze::analyze_architecture_with_context(
             &resolution.edges,
             boundary_cfg.as_ref(),
             arch_min_conf,
             usize::MAX,
+            &arch_ctx,
         );
 
         tx.execute(

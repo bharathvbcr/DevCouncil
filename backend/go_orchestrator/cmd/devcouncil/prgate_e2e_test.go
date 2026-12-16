@@ -237,6 +237,150 @@ func TestPRGateE2EPassAndOutputs(t *testing.T) {
 	}
 }
 
+func TestPRGateE2ESingleDiagnosticsNoDuplicateStructuralFindings(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 2 }\nfunc DeadHelper() {}\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	// Run with the graph enrichment pass off (only diagnostics may read the
+	// structural graph) and on (its default).
+	for _, graphEnrich := range []bool{false, true} {
+		t.Run("graph_enrich="+strconv.FormatBool(graphEnrich), func(t *testing.T) {
+			logFile := filepath.Join(t.TempDir(), "devmap_calls.log")
+			binDir := t.TempDir()
+			devmapBin := filepath.Join(binDir, "devmap")
+			blastJSON := `{"change":"` + base + `..` + head + `","complete":true,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[{"file_path":"app.go","qualified_name":"app.go::Run","start_line":1,"end_line":3}],"impacted":[],"tests":[{"distance":1,"path":"app_test.go"}],"unattributed":[],"unavailable":[]}`
+			diffCheckJSON := `{"change":"` + base + `..` + head + `","base_sha":"` + base + `","head_sha":"` + head + `","complete":true,"cancelled":false,"files_total":1,"files_checked":1,"files_skipped_non_source":0,"findings":[],"degraded":[]}`
+			diagnosticsJSON := `{"schema_version":1,"generation_id":7,"resolution":"Resolved","dead":{"items":[{"name":"DeadHelper","file_path":"app.go","confidence":0.95}],"shown":1,"hidden":0,"total":1,"truncated":false,"tokens_used":12,"resolution":"Resolved","dead_clusters":[]},"unwired":{"paths":["app.go"],"total":1},"clones":{"groups":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Resolved"},"signed_symbols":0,"unsigned_symbols":0},"graph_intel":{"god_nodes":[],"god_nodes_total":0,"god_nodes_truncated":false,"circular_imports":[],"circular_imports_total":0,"circular_imports_truncated":false,"hotspots":[],"hotspots_total":0,"hotspots_truncated":false,"hotspots_computed":true,"hotspots_churn_truncated":false}}`
+			script := `#!/bin/sh
+if [ "$1" = "--json" ]; then
+  shift
+fi
+echo "$1 $2" >> "` + logFile + `"
+case "$1" in
+  manifest)
+    if [ "$2" = "--help" ]; then
+      echo "Usage: devmap manifest --graph-output PATH"
+      exit 0
+    fi
+    echo "redundant EvaluateStructural manifest invoked: $*" >&2
+    exit 99
+    ;;
+  build)
+    echo '{"nodes":2,"edges":1}'
+    exit 0
+    ;;
+  status)
+    echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":7,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"reader_ready":true,"query_ready":true}'
+    exit 0
+    ;;
+  blast)
+    printf '%s\n' '` + blastJSON + `'
+    exit 0
+    ;;
+` + prGateFakeDevmapAnalysisCases(base, head) + `  diff-check)
+    printf '%s\n' '` + diffCheckJSON + `'
+    exit 0
+    ;;
+  diagnostics)
+    printf '%s\n' '` + diagnosticsJSON + `'
+    exit 0
+    ;;
+  dead|clones)
+    echo "redundant EvaluateStructural subcommand invoked: $1" >&2
+    exit 99
+    ;;
+  *)
+    echo "unexpected devmap args: $*" >&2
+    exit 1
+    ;;
+esac
+`
+			if err := os.WriteFile(devmapBin, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+
+			stdout, restoreOut := swapStdout(t)
+			stderr, restoreErr := swapStderr(t)
+			code := dispatch([]string{
+				"pr-gate",
+				"--repo", repo,
+				"--base", base,
+				"--head", head,
+				"--mode", "enforce",
+				"--devmap", devmapBin,
+				"--dcverify", dcverifyBin,
+				"--format", "json",
+				"--graph-enrich=" + strconv.FormatBool(graphEnrich),
+			})
+			restoreErr()
+			restoreOut()
+
+			if code != prgate.ExitFail {
+				t.Fatalf("exit=%d want %d (blocking unwired_file + dead_symbol)\nstderr=%s\nstdout=%s", code, prgate.ExitFail, stderr.String(), stdout.String())
+			}
+
+			var rep prgate.Report
+			if err := json.Unmarshal(stdout.Bytes(), &rep); err != nil {
+				t.Fatalf("stdout json: %v\n%s", err, stdout.String())
+			}
+			if rep.Structural == nil || !rep.Structural.Available || rep.Structural.Degraded ||
+				rep.Structural.GenerationID != 7 || rep.Structural.UnwiredFiles != 1 || rep.Structural.DeadSymbols != 1 {
+				t.Fatalf("unexpected rep.Structural: %+v", rep.Structural)
+			}
+			counts := map[string]int{}
+			for _, f := range rep.Findings {
+				counts[f.GapType]++
+			}
+			if counts["unwired_file"] != 1 || counts["dead_symbol"] != 1 || len(rep.Findings) != 2 {
+				t.Fatalf("expected exactly 1 unwired_file and 1 dead_symbol (no duplicates), got counts=%+v findings=%+v", counts, rep.Findings)
+			}
+
+			callsBytes, err := os.ReadFile(logFile)
+			if err != nil {
+				t.Fatalf("read devmap call log: %v", err)
+			}
+			diagCalls := 0
+			deadCalls := 0
+			for _, line := range strings.Split(strings.TrimSpace(string(callsBytes)), "\n") {
+				fields := strings.Fields(line)
+				if len(fields) == 0 {
+					continue
+				}
+				if fields[0] == "diagnostics" {
+					diagCalls++
+				}
+				if fields[0] == "dead" {
+					deadCalls++
+				}
+				if (fields[0] == "dead" && !graphEnrich) || fields[0] == "clones" || (fields[0] == "manifest" && (len(fields) < 2 || fields[1] != "--help")) {
+					t.Fatalf("legacy EvaluateStructural subcommand %q was called; calls:\n%s", line, string(callsBytes))
+				}
+			}
+			// The bounded graph enrichment pass (on by default) reads `dead` once as
+			// advisory context; it adds no findings (checked above). Any further
+			// `dead` call would be the legacy EvaluateStructural pass.
+			if graphEnrich && deadCalls > 1 {
+				t.Fatalf("expected at most one enrichment dead call, got %d; calls:\n%s", deadCalls, string(callsBytes))
+			}
+			if diagCalls != 1 {
+				t.Fatalf("expected diagnostics to be called exactly once, got %d; calls:\n%s", diagCalls, string(callsBytes))
+			}
+		})
+	}
+}
+
 func TestPRGateE2EBlockingSecretAndStubFail(t *testing.T) {
 	repo, git := setupPRGateRepo(t)
 	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")

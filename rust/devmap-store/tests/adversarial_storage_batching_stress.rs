@@ -453,6 +453,12 @@ fn test_unresolved_call_reconciliation_across_batches() {
                 over_limit: None,
 
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0,
+                    std::slice::from_ref(&extraction2),
+                    &res2,
+                    &ana2,
+                )),
                 verify_every_row: false,
             },
         )
@@ -627,6 +633,9 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 over_limit: None,
 
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0, &all_e, &res, &ana,
+                )),
                 verify_every_row: false,
             },
         )
@@ -657,6 +666,9 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 over_limit: None,
 
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0, &all_e, &res, &ana,
+                )),
                 verify_every_row: false,
             },
         )
@@ -686,6 +698,9 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 over_limit: None,
 
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0, &all_e, &res, &ana,
+                )),
                 verify_every_row: false,
             },
         )
@@ -715,6 +730,9 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 over_limit: None,
 
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0, &all_e, &res, &ana,
+                )),
                 verify_every_row: false,
             },
         )
@@ -745,6 +763,9 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 over_limit: None,
 
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0, &all_e, &res, &ana,
+                )),
                 verify_every_row: false,
             },
         )
@@ -775,6 +796,9 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 over_limit: None,
 
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0, &all_e, &res, &ana,
+                )),
                 verify_every_row: false,
             },
         )
@@ -810,6 +834,9 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 over_limit: None,
 
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0, &all_e, &res, &ana,
+                )),
                 verify_every_row: false,
             },
         )
@@ -857,6 +884,9 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 over_limit: None,
 
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0, &all_e, &res, &ana,
+                )),
                 verify_every_row: false,
             },
         )
@@ -905,6 +935,9 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                 over_limit: None,
 
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0, &all_e, &res, &ana,
+                )),
                 verify_every_row: false,
             },
         )
@@ -1019,6 +1052,9 @@ fn test_fts5_multifile_carry_forward_and_deletion() {
                 over_limit: None,
 
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0, &all_ext2, &res2, &ana2,
+                )),
                 verify_every_row: false,
             },
         )
@@ -1122,6 +1158,12 @@ fn test_unresolved_statement_cache_churn_across_sizes() {
                         over_limit: None,
 
                         package_manifests: None,
+                        architecture: Some(devmap_store::derive_generation_architecture(
+                            0,
+                            std::slice::from_ref(&ext),
+                            &res,
+                            &ana,
+                        )),
                         verify_every_row: false,
                     },
                 )
@@ -1207,6 +1249,9 @@ fn test_parse_failure_fallback_when_prev_history_missing() {
                 over_limit: None,
 
                 package_manifests: None,
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0, &all_ext, &res2, &ana2,
+                )),
                 verify_every_row: false,
             },
         )
@@ -1354,6 +1399,9 @@ fn test_parse_failure_30_generation_fuzz_oracle() {
                     over_limit: None,
 
                     package_manifests: None,
+                    architecture: Some(devmap_store::derive_generation_architecture(
+                        0, &all_ext, &res, &ana,
+                    )),
                     verify_every_row: false,
                 },
             )

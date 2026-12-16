@@ -247,6 +247,7 @@ def main():
             ["diff-check", "--since", "HEAD"],
             ["diagnostics"],
             ["slice-pr", "--since", "HEAD"],
+            ["semantic-conflicts", "HEAD", "HEAD"],
             ["literals", "needle"], ["doc-drift"], ["arch-check"], ["version"], ["logs"],
             ["architecture"],
             ["breaking-check", "--base", "HEAD", str(root)],

@@ -1171,10 +1171,19 @@ fn the_cache_identity_covers_the_embedded_grammars() {
     // PHP and Ruby (stamped 119 on its branch).
     // v126 extracts Java method references and `super` calls (unbumped on
     // its branch).
-    // v127 adds `module_docstring` (stamped 110 on its branch, 119 and then
-    // 124 in PR #381).
+    // v127 filters test paths, comments, strings and Rust `#[cfg(test)]` /
+    // `#[test]` items from route extraction and adds `hyper` routes (stamped
+    // 124 on its branch).
+    // v128 makes bare assignment targets language-aware (write, read-write and
+    // read references for mutated module globals) and fixes Swift `target`
+    // writes and Go/C-family compound operators (stamped 124 on its branch).
     assert_eq!(
-        EXTRACTION_SCHEMA_VERSION, "127",
+        // v129 adds AST-level `is_test_scoped` tagging for test files, Rust
+        // `#[cfg(test)]` items and test-harness entry points (stamped 124 on its branch).
+        // v130 adds `module_docstring` (stamped 110 on its branch, 119, 124
+        // and then 127 in PR #381).
+        EXTRACTION_SCHEMA_VERSION,
+        "130",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

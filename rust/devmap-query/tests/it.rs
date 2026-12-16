@@ -68,6 +68,8 @@ mod attack2_exit_close;
 #[cfg(feature = "parse")]
 mod attack3_verdict_pin;
 #[cfg(feature = "parse")]
+mod baseline_delta_engine;
+#[cfg(feature = "parse")]
 mod bloat_and_graph_intel;
 mod common;
 #[cfg(feature = "parse")]
@@ -136,6 +138,8 @@ mod preview_unreadable_file;
 mod qualified_symbol_queries;
 #[cfg(feature = "parse")]
 mod query_cancellation;
+#[cfg(feature = "parse")]
+mod query_view_stacked_diagnostics;
 #[cfg(feature = "parse")]
 mod recovery_hints;
 #[cfg(feature = "parse")]

@@ -275,15 +275,9 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 		}
 	}
 
-	// Check change_unattributed consistency against the unattributed list.
-	hasChangeUnattrib := false
-	for _, u := range blast.Unavailable {
-		if u.Kind == "change_unattributed" {
-			hasChangeUnattrib = true
-			break
-		}
-	}
-	if hasChangeUnattrib != (len(blast.Unattributed) > 0) {
+	// Classify blast completeness signals using the shared fail-closed policy.
+	cls := blast.ClassifyCompleteness()
+	if cls.UnattributedMismatch {
 		q.Error = true
 		q.ErrorCode = BlastErrUnattributedMismatch
 		return q
@@ -508,37 +502,34 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 		}
 	}
 
-	for _, u := range blast.Unavailable {
-		switch u.Kind {
-		case "impact_incomplete":
+	// Signals come from the shared fail-closed classification (cls above);
+	// this qualifier decides, per signal, between Degraded, an audited
+	// full-suite fallback Notice, and the AllowIncompleteBlast waiver.
+	unexplainedIncomplete := false
+	for _, sig := range cls.Signals {
+		redactedPath := redactSecretPath(sig.Path)
+		switch sig.Kind {
+		case devmap.BlastSignalKindImpactIncomplete:
 			reach := "Impact walk stopped at depth limit"
-			if u.Depth != nil && u.Reached != nil {
-				reach = fmt.Sprintf("Impact walk stopped at depth %d (%d symbols reached)", *u.Depth, *u.Reached)
+			if sig.Depth != nil && sig.Reached != nil {
+				reach = fmt.Sprintf("Impact walk stopped at depth %d (%d symbols reached)", *sig.Depth, *sig.Reached)
 			}
 			addCompletenessGap(BlastDegImpactIncomplete, "",
 				reach+"; full-suite verification is required.",
 				reach+"; impact counts are a lower bound.",
 				reach+"; resolved by full-suite fallback verification.")
-		case "affected_tests_incomplete":
+		case devmap.BlastSignalKindTestsIncomplete:
 			addCompletenessGap(BlastDegTestsIncomplete, "",
 				"Affected-test walk stopped at limit; full-suite verification is required.",
 				"Affected-test walk stopped at limit; test list is a lower bound.",
 				"Affected-test walk stopped at limit; resolved by full-suite fallback verification.")
-		case "owners_unavailable":
+		case devmap.BlastSignalKindOwnersUnavailable:
 			notice(BlastNoticeOwnersUnavailable, "", "Code ownership data unavailable; not required for PR gate.")
-		case "change_unattributed":
-			// Resolved per-entry via blast.Unattributed below.
-		case "partial_coverage":
+		case devmap.BlastSignalKindPartialCoverage:
 			degrade(BlastDegPartialCoverage, "", "DevMap blast analyzed a prioritized subset of changed files; impact is a lower bound.")
-		default:
+		case devmap.BlastSignalKindUnknownUnavailable:
 			degrade(BlastDegUnknownUnavailable, "", "DevMap blast reported an unrecognized completeness limitation.")
-		}
-	}
-
-	for _, u := range blast.Unattributed {
-		redactedPath := redactSecretPath(u.Path)
-		switch u.Reason {
-		case "outside_every_symbol":
+		case devmap.BlastSignalKindOutsideEverySymbol:
 			completenessGap = true
 			switch {
 			case opts.StrictUnattributed:
@@ -557,56 +548,32 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 			default:
 				degrade(BlastDegOutsideEverySymbol, redactedPath, "Changed lines lie outside any indexed symbol; impact is a lower bound.")
 			}
-		case "no_post_image_lines":
-			switch u.Status {
-			case "deleted":
-				degrade(BlastDegFileDeleted, redactedPath, "Deleted file has no post-image lines; pre-image importers cannot be fully verified.")
-			case "binary":
-				// Binary files carry no symbols; a missing post-image is expected
-				// and is not a blast completeness gap.
-				notice(BlastNoticeNoPostImageLines, redactedPath, "Changed binary file has no post-image lines to map to a symbol.")
-			default:
-				addCompletenessGap(BlastDegNoPostImageLines, redactedPath,
-					"Changed hunk has no post-image lines to map to a symbol; full-suite verification is required.",
-					"Changed hunk has no post-image lines to map to a symbol.",
-					"Changed hunk has no post-image lines to map to a symbol; resolved by full-suite fallback verification.")
-			}
-		case "file_renamed":
-			q.Degraded = append(q.Degraded, DegradedItem{
-				Code:    BlastDegFileRenamed,
-				Path:    redactedPath,
-				Message: "File was renamed without content edits; pre-image importers cannot be verified.",
-			})
-		case "file_not_indexed":
-			q.Degraded = append(q.Degraded, DegradedItem{
-				Code:    BlastDegFileNotIndexed,
-				Path:    redactedPath,
-				Message: "Changed file is not indexed by DevMap.",
-			})
-		case "basis_mismatch":
-			q.Degraded = append(q.Degraded, DegradedItem{
-				Code:    BlastDegBasisMismatch,
-				Path:    redactedPath,
-				Message: "DevMap index basis does not match file revision.",
-			})
-		case "content_unavailable":
-			q.Degraded = append(q.Degraded, DegradedItem{
-				Code:    BlastDegContentUnavailable,
-				Path:    redactedPath,
-				Message: "DevMap could not read file content for blast analysis.",
-			})
-		case "beyond_end_of_file":
-			q.Degraded = append(q.Degraded, DegradedItem{
-				Code:    BlastDegBeyondEndOfFile,
-				Path:    redactedPath,
-				Message: "Changed range falls beyond indexed file length.",
-			})
+		case devmap.BlastSignalKindFileDeleted:
+			degrade(BlastDegFileDeleted, redactedPath, "Deleted file has no post-image lines; pre-image importers cannot be fully verified.")
+		case devmap.BlastSignalKindNoPostImageBinary:
+			// Binary files carry no symbols; a missing post-image is expected
+			// and is not a blast completeness gap.
+			notice(BlastNoticeNoPostImageLines, redactedPath, "Changed binary file has no post-image lines to map to a symbol.")
+		case devmap.BlastSignalKindNoPostImageLines:
+			addCompletenessGap(BlastDegNoPostImageLines, redactedPath,
+				"Changed hunk has no post-image lines to map to a symbol; full-suite verification is required.",
+				"Changed hunk has no post-image lines to map to a symbol.",
+				"Changed hunk has no post-image lines to map to a symbol; resolved by full-suite fallback verification.")
+		case devmap.BlastSignalKindFileRenamed:
+			degrade(BlastDegFileRenamed, redactedPath, "File was renamed without content edits; pre-image importers cannot be verified.")
+		case devmap.BlastSignalKindFileNotIndexed:
+			degrade(BlastDegFileNotIndexed, redactedPath, "Changed file is not indexed by DevMap.")
+		case devmap.BlastSignalKindBasisMismatch:
+			degrade(BlastDegBasisMismatch, redactedPath, "DevMap index basis does not match file revision.")
+		case devmap.BlastSignalKindContentUnavailable:
+			degrade(BlastDegContentUnavailable, redactedPath, "DevMap could not read file content for blast analysis.")
+		case devmap.BlastSignalKindBeyondEndOfFile:
+			degrade(BlastDegBeyondEndOfFile, redactedPath, "Changed range falls beyond indexed file length.")
+		case devmap.BlastSignalKindIncompleteUnexplained:
+			// Recorded after the truncation check below.
+			unexplainedIncomplete = true
 		default:
-			q.Degraded = append(q.Degraded, DegradedItem{
-				Code:    BlastDegUnknownUnattrib,
-				Path:    redactedPath,
-				Message: "Changed range has an unrecognized DevMap unattributed reason.",
-			})
+			degrade(BlastDegUnknownUnattrib, redactedPath, "Changed range has an unrecognized DevMap unattributed reason.")
 		}
 	}
 
@@ -623,7 +590,7 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 
 	// Fail closed if DevMap reported Complete=false without any explained
 	// cause. Neither the waiver nor the full-suite fallback resolves it.
-	if !blast.Complete && len(blast.Unavailable) == 0 && len(blast.Unattributed) == 0 {
+	if unexplainedIncomplete {
 		degrade(BlastDegIncompleteUnexplained, "", "DevMap blast reported incomplete without an explained cause.")
 	}
 
@@ -636,7 +603,6 @@ func QualifyBlastWithMapOptions(blast *devmap.Blast, blastErr error, headSHA str
 	if !q.Complete && len(blast.Unavailable) > 0 && !completenessGap && len(q.Degraded) == 0 {
 		q.Complete = true
 	}
-
 	if q.FallbackResolved > 0 {
 		q.FullSuiteFallback = FullSuiteFallbackApplied
 	}

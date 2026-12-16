@@ -104,10 +104,30 @@ fn maybe_push_name_reference_inner(
     {
         return;
     }
-    let defining = match table {
+    if lang == "python"
+        && bounded_parent(node).is_some_and(|parent| {
+            matches!(parent.kind(), "global_statement" | "nonlocal_statement")
+        })
+    {
+        return;
+    }
+    let mut defining = match table {
         Some(t) => is_defining_name_with_table(node, t),
-        None => is_defining_name(node),
+        None => is_defining_name_fallback(node, Some(lang)),
     };
+    if defining
+        && lang == "python"
+        && ref_kind == ReferenceKind::Name
+        && python_is_assignment_target(node)
+    {
+        let scope = enclosing_scope_node(node);
+        if is_callable_node(scope) {
+            let target_name = get_node_text(node, source);
+            if python_scope_declares_outer(scope, source, &target_name) {
+                defining = false;
+            }
+        }
+    }
     let arg_or_use = match table {
         Some(t) => {
             is_argument_label_with_table(node, t) || name_field_holds_a_use_with_table(node, t)
@@ -230,14 +250,73 @@ fn maybe_push_name_reference_inner(
         // The object half of a member access, so the resolver can tell
         // `cfg.enabled` from a bare local named `enabled`.
         receiver_expr,
-        access_mode: classify_access_mode(node, ref_kind),
+        access_mode: classify_access_mode(node, ref_kind, source),
     });
+}
+
+/// Whether `node` sits on the `left` field of a Python `assignment` or
+/// `augmented_assignment` (optionally wrapped in binding/destructuring nodes).
+fn python_is_assignment_target(node: Node) -> bool {
+    let mut current = node;
+    while let Some(parent) = bounded_parent(current) {
+        if matches!(parent.kind(), "assignment" | "augmented_assignment")
+            && field_contains(parent, "left", node)
+        {
+            return true;
+        }
+        if is_binding_wrapper(parent.kind()) {
+            current = parent;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+/// Classify whether an assignment node (`assignment`, `assignment_expression`,
+/// or `assignment_statement`) is a plain write (`=`) or a compound read-write
+/// (`+=`, `-=`, `*=`, etc.).
+fn assignment_access_mode(parent: Node, source: &str) -> AccessMode {
+    if let Some(op) = parent.child_by_field_name("operator") {
+        return if get_node_text(op, source).trim() == "=" {
+            AccessMode::Write
+        } else {
+            AccessMode::ReadWrite
+        };
+    }
+    let lhs_id = parent
+        .child_by_field_name("left")
+        .or_else(|| parent.child_by_field_name("target"))
+        .map(|n| n.id());
+    let rhs_id = parent
+        .child_by_field_name("right")
+        .or_else(|| parent.child_by_field_name("result"))
+        .map(|n| n.id());
+    let mut cursor = parent.walk();
+    for child in parent.children(&mut cursor) {
+        if Some(child.id()) == lhs_id || Some(child.id()) == rhs_id {
+            continue;
+        }
+        let text = get_node_text(child, source);
+        let trimmed = text.trim();
+        if trimmed == "=" {
+            return AccessMode::Write;
+        }
+        if trimmed.ends_with('=') && !matches!(trimmed, "==" | "!=" | "<=" | ">=" | ":=") {
+            return AccessMode::ReadWrite;
+        }
+    }
+    AccessMode::Write
 }
 
 /// Classify whether a value-position `ReferenceKind::Name` occurrence is a
 /// read, a write, or a read-write access. Non-value references (types,
 /// heritage, qualifiers) return `None` (unrecorded).
-pub(super) fn classify_access_mode(node: Node, kind: ReferenceKind) -> Option<AccessMode> {
+pub(super) fn classify_access_mode(
+    node: Node,
+    kind: ReferenceKind,
+    source: &str,
+) -> Option<AccessMode> {
     if kind != ReferenceKind::Name {
         return None;
     }
@@ -246,7 +325,13 @@ pub(super) fn classify_access_mode(node: Node, kind: ReferenceKind) -> Option<Ac
         let Some(parent) = bounded_parent(expr) else {
             break;
         };
-        if parent.kind() == "parenthesized_expression" {
+        if matches!(
+            parent.kind(),
+            "parenthesized_expression"
+                | "directly_assignable_expression"
+                | "expression_list"
+                | "pattern_list"
+        ) {
             expr = parent;
             continue;
         }
@@ -266,15 +351,10 @@ pub(super) fn classify_access_mode(node: Node, kind: ReferenceKind) -> Option<Ac
         if matches!(
             parent.kind(),
             "assignment" | "assignment_expression" | "assignment_statement"
-        ) && field_contains(parent, "left", expr)
+        ) && (field_contains(parent, "left", expr)
+            || (parent.kind() == "assignment" && field_contains(parent, "target", expr)))
         {
-            return Some(AccessMode::Write);
-        }
-        // Go `a.x, b.y = 1, 2` wraps the LHS targets in an `expression_list`
-        // under `assignment_statement`'s `left` field.
-        if parent.kind() == "expression_list" {
-            expr = parent;
-            continue;
+            return Some(assignment_access_mode(parent, source));
         }
         break;
     }
@@ -545,6 +625,17 @@ pub(super) fn field_contains(parent: Node, field: &str, needle: Node) -> bool {
     parent
         .child_by_field_name(field)
         .is_some_and(|haystack| node_contains(haystack, needle))
+}
+
+/// Like [`field_contains`], but checks every child matching `field`.
+/// Only call on small declaration nodes (e.g. Go `var_spec` / `const_spec`
+/// with `var a, b int`) — never on large container nodes like `module`/`block`.
+fn field_contains_any(parent: Node, field: &str, needle: Node) -> bool {
+    let mut cursor = parent.walk();
+    let found = parent
+        .children_by_field_name(field, &mut cursor)
+        .any(|haystack| node_contains(haystack, needle));
+    found
 }
 
 /// Whether `needle` is `haystack` or one of its descendants.
@@ -870,7 +961,7 @@ pub(super) fn is_defining_name(node: Node) -> bool {
     if let Some(table) = kind_table_for_node(node) {
         return is_defining_name_with_table(node, table);
     }
-    is_defining_name_fallback(node)
+    is_defining_name_fallback(node, None)
 }
 
 pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool {
@@ -927,7 +1018,7 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
     // The table form of the Protobuf declaration-name rule in
     // `is_defining_name_fallback`: without it `message zzuniq {}` records its
     // own name as a use once the grammar has a kind table.
-    if (direct_parent_flags & flag::DECLARED_NAME) != 0 {
+    if (direct_parent_flags & flag::PROTO_DECL_NAME) != 0 {
         return true;
     }
     if table.has_enum_entry && (direct_parent_flags & flag::ENUM_ENTRY) != 0 {
@@ -983,6 +1074,9 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
         {
             return true;
         }
+        if (next_flags & flag::MULTI_NAME_SPEC) != 0 && field_contains_any(parent, "name", node) {
+            return true;
+        }
         if (next_flags & flag::ASSIGNMENT_LEFT) != 0 && field_contains(parent, "left", node) {
             return true;
         }
@@ -1006,7 +1100,7 @@ pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool
     }
 }
 
-fn is_defining_name_fallback(node: Node) -> bool {
+fn is_defining_name_fallback(node: Node, lang: Option<&str>) -> bool {
     if is_argument_label(node) || name_field_holds_a_use(node) {
         return false;
     }
@@ -1173,14 +1267,14 @@ fn is_defining_name_fallback(node: Node) -> bool {
         {
             return true;
         }
-        if matches!(
+        if matches!(parent.kind(), "var_spec" | "const_spec")
+            && field_contains_any(parent, "name", node)
+        {
+            return true;
+        }
+        let is_assignment_left = matches!(
             parent.kind(),
-            "assignment"
-                | "assignment_expression"
-                | "assignment_statement"
-                | "augmented_assignment"
-                | "augmented_assignment_expression"
-                | "short_var_declaration"
+            "short_var_declaration"
                 | "range_clause"
                 | "for_statement"
                 | "for_in_statement"
@@ -1189,8 +1283,16 @@ fn is_defining_name_fallback(node: Node) -> bool {
                 | "for_of_clause"
                 | "var_spec"
                 | "const_spec"
-        ) && field_contains(parent, "left", node)
-        {
+        ) || (lang.is_some_and(assignment_declares_local)
+            && matches!(
+                parent.kind(),
+                "assignment"
+                    | "assignment_expression"
+                    | "assignment_statement"
+                    | "augmented_assignment"
+                    | "augmented_assignment_expression"
+            ));
+        if is_assignment_left && field_contains(parent, "left", node) {
             return true;
         }
         // A Rust closure parameter is a binding site. `closure_parameters`

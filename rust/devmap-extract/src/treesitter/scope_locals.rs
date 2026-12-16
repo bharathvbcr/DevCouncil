@@ -231,11 +231,13 @@ fn collect_python_import_locals(node: Node, source: &str, out: &mut HashMap<Stri
     }
 }
 
-pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<String> {
+pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> ScopeLocals {
     let mut locals = HashSet::new();
+    let mut py_outer_decls = HashSet::new();
     let is_python = is_python_tree(scope);
     let mut py_imported: HashMap<String, usize> = HashMap::new();
     let mut py_globals: HashMap<String, usize> = HashMap::new();
+    let mut py_nonlocals: HashSet<String> = HashSet::new();
     // Names a module-level `Variable` binds. Filtered out at the end rather
     // than per occurrence: `lines = [...]` binds the symbol and a later
     // `lines += [...]` is not itself a symbol binding, but both name the one
@@ -305,6 +307,19 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
                     }
                     continue;
                 }
+                "nonlocal_statement" => {
+                    let mut child_cursor = node.walk();
+                    for child in node
+                        .named_children(&mut child_cursor)
+                        .filter(|child| child.kind() == "identifier")
+                    {
+                        let name = get_node_text(child, source);
+                        if is_user_ident(&name) {
+                            py_nonlocals.insert(name);
+                        }
+                    }
+                    continue;
+                }
                 "delete_statement" => {
                     if let Some(target) = node.named_child(0) {
                         for name in python_bound_names(target, source) {
@@ -363,17 +378,27 @@ pub(super) fn collect_non_symbol_locals(scope: Node, source: &str) -> HashSet<St
         push_children_reversed(node, &mut cursor, &mut worklist);
     }
     if is_python {
+        for name in py_nonlocals {
+            locals.remove(&name);
+            py_outer_decls.insert(name);
+        }
         for (name, global_at) in py_globals {
             if py_imported
                 .get(&name)
                 .is_some_and(|import_at| global_at > *import_at)
             {
                 locals.insert(name);
+            } else {
+                locals.remove(&name);
+                py_outer_decls.insert(name);
             }
         }
     }
     locals.retain(|name| !module_bindings.contains(name));
-    locals
+    ScopeLocals {
+        locals,
+        py_outer_decls,
+    }
 }
 
 /// Whether `name` is written in an export specifier: `f` and `g` in
@@ -448,35 +473,48 @@ pub(super) fn js_names_a_loaded_module(name: Node, source: &str) -> bool {
         })
 }
 
+fn with_scope_entry<R>(scope: Node, source: &str, visit: impl FnOnce(&ScopeLocals) -> R) -> R {
+    let id = scope.id();
+    let known = SCOPE_LOCALS.with(|cache| cache.borrow().contains_key(&id));
+    if !known {
+        let entry = collect_non_symbol_locals(scope, source);
+        if walk_overran() {
+            // A set the deadline cut short is not this scope's local-name set.
+            // The file is refused either way, but caching it would serve the
+            // wrong answer to every later lookup of the same scope in the
+            // meantime, so it is used once and not kept.
+            return visit(&entry);
+        }
+        SCOPE_LOCALS.with(|cache| cache.borrow_mut().insert(id, entry));
+    }
+    SCOPE_LOCALS.with(|cache| {
+        let borrowed = cache.borrow();
+        match borrowed.get(&id) {
+            Some(entry) => visit(entry),
+            // Unreachable: inserted just above when absent, and nothing removes
+            // an entry within a file. Answering "no locals" rather than
+            // panicking keeps a cache defect from failing extraction.
+            None => visit(&ScopeLocals {
+                locals: HashSet::new(),
+                py_outer_decls: HashSet::new(),
+            }),
+        }
+    })
+}
+
 /// Run `visit` over one scope's local-name set, computing it once per scope.
 pub(super) fn with_scope_locals<R>(
     scope: Node,
     source: &str,
     visit: impl FnOnce(&HashSet<String>) -> R,
 ) -> R {
-    let id = scope.id();
-    let known = SCOPE_LOCALS.with(|cache| cache.borrow().contains_key(&id));
-    if !known {
-        let locals = collect_non_symbol_locals(scope, source);
-        if walk_overran() {
-            // A set the deadline cut short is not this scope's local-name set.
-            // The file is refused either way, but caching it would serve the
-            // wrong answer to every later lookup of the same scope in the
-            // meantime, so it is used once and not kept.
-            return visit(&locals);
-        }
-        SCOPE_LOCALS.with(|cache| cache.borrow_mut().insert(id, locals));
-    }
-    SCOPE_LOCALS.with(|cache| {
-        let borrowed = cache.borrow();
-        match borrowed.get(&id) {
-            Some(locals) => visit(locals),
-            // Unreachable: inserted just above when absent, and nothing removes
-            // an entry within a file. Answering "no locals" rather than
-            // panicking keeps a cache defect from failing extraction.
-            None => visit(&HashSet::new()),
-        }
-    })
+    with_scope_entry(scope, source, |entry| visit(&entry.locals))
+}
+
+/// Whether `name` is declared `global` or `nonlocal` in `scope` (excluding
+/// names rebound by an earlier local import followed by `global`).
+pub(super) fn python_scope_declares_outer(scope: Node, source: &str, name: &str) -> bool {
+    with_scope_entry(scope, source, |entry| entry.py_outer_decls.contains(name))
 }
 
 /// The member and receiver a JS/TS name stands for when it is a `const`

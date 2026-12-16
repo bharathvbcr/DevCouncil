@@ -134,6 +134,7 @@ mod repo_scope_hardening;
 mod resolution_rate_attack;
 mod schema_versions_manifest;
 mod secret_paths_stay_out_of_answers_and_artifacts;
+mod semantic_conflicts_cli;
 mod shipped_skills_name_only_real_devmap_surface;
 mod small_native_stack;
 mod standalone_namespace;

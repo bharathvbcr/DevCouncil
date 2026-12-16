@@ -2,7 +2,7 @@
   "schema_version": 1,
   "description": "Canonical manifest of every devmap_* MCP tool, its IPC command tag, its CLI fallback command, its server profile tags (all, core, waylode), and its key input parameters. Owned by DevCouncil; vendored byte-for-byte into GitPulse (protocols/devmap/tools.v1.json) and validated by DevCouncil Rust tests and GitPulse scripts/check-schema-parity.mjs.",
   "profiles": {
-    "all": "Standalone `devmap mcp` server (default `DEVMAP_MCP_TOOLS=all`). Serves all 32 `devmap_*` tools.",
+    "all": "Standalone `devmap mcp` server (default `DEVMAP_MCP_TOOLS=all`). Serves all 34 `devmap_*` tools.",
     "core": "DevMap Claude/Agent plugin (`DEVMAP_MCP_TOOLS=core`). Serves the 11 core tools (7 navigation tools plus `devmap_architecture`, `devmap_dead_symbols`, `devmap_clones` and `devmap_diagnostics`); the `devmap` CLI answers the rest.",
     "waylode": "Embedded `waylode-mcp` server in Waylode/GitPulse. Serves the in-process codeintel parity subset; the `devmap` CLI or standalone `devmap mcp` answers the rest."
   },
@@ -225,7 +225,7 @@
     {
       "name": "devmap_semantic_conflicts",
       "ipc_cmd": "semantic_conflicts",
-      "cli": "devmap mcp --tools all",
+      "cli": "devmap semantic-conflicts",
       "profiles": ["all"],
       "key_params": ["target_a", "target_b", "base_ref", "limit"]
     },
@@ -242,6 +242,20 @@
       "cli": "devmap federate dead",
       "profiles": ["all"],
       "key_params": ["source_repo", "limit"]
+    },
+    {
+      "name": "devmap_access",
+      "ipc_cmd": "access",
+      "cli": "devmap access <target>",
+      "profiles": ["all"],
+      "key_params": ["target", "depth", "budget", "limit"]
+    },
+    {
+      "name": "devmap_writers",
+      "ipc_cmd": "writers",
+      "cli": "devmap writers <target>",
+      "profiles": ["all"],
+      "key_params": ["target", "depth", "budget", "limit"]
     }
   ]
 }

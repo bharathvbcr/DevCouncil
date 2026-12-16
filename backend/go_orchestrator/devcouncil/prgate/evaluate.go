@@ -247,29 +247,31 @@ func Evaluate(in EvalInput) Report {
 		}
 	}
 
-	for _, g := range in.StructuralGaps {
-		path := ""
-		if g.File != nil {
-			path = *g.File
+	if !hasStructuralDiagnostics {
+		for _, g := range in.StructuralGaps {
+			path := ""
+			if g.File != nil {
+				path = *g.File
+			}
+			line := 0
+			if g.Line != nil {
+				line = *g.Line
+			}
+			// Structural findings default to advisory mode in PR gate and always
+			// use privacy-safe FixedGapMessage text and redacted paths.
+			item := FindingItem{
+				ID:         g.ID,
+				GapType:    g.GapType,
+				Severity:   g.Severity,
+				Blocking:   false,
+				HardSafety: false,
+				Path:       redactSecretPath(path),
+				Line:       line,
+				Message:    FixedGapMessage(g.GapType),
+			}
+			findings = append(findings, item)
+			advisoryCount++
 		}
-		line := 0
-		if g.Line != nil {
-			line = *g.Line
-		}
-		// Structural findings default to advisory mode in PR gate and always
-		// use privacy-safe FixedGapMessage text and redacted paths.
-		item := FindingItem{
-			ID:         g.ID,
-			GapType:    g.GapType,
-			Severity:   g.Severity,
-			Blocking:   false,
-			HardSafety: false,
-			Path:       redactSecretPath(path),
-			Line:       line,
-			Message:    FixedGapMessage(g.GapType),
-		}
-		findings = append(findings, item)
-		advisoryCount++
 	}
 
 	if in.Collisions != nil {
@@ -608,7 +610,30 @@ func Evaluate(in EvalInput) Report {
 		})
 	}
 	var structuralSummary *StructuralSummary
-	if in.Structural != nil {
+	if hasStructuralDiagnostics {
+		var degradedCodes []string
+		seenCode := make(map[string]struct{}, len(structEval.Degraded))
+		for _, d := range structEval.Degraded {
+			code := safeWord(d.Code)
+			if _, ok := seenCode[code]; ok {
+				continue
+			}
+			seenCode[code] = struct{}{}
+			degradedCodes = append(degradedCodes, code)
+		}
+		sort.Strings(degradedCodes)
+		structuralSummary = &StructuralSummary{
+			Available:        structEval.Report.Available,
+			Degraded:         structEval.Report.Degraded,
+			GenerationID:     structEval.Report.GenerationID,
+			UnwiredFiles:     structEval.Report.UnwiredFiles,
+			DeadSymbols:      structEval.Report.DeadSymbols,
+			StrandedClusters: structEval.Report.StrandedClusters,
+			DuplicateGroups:  structEval.Report.DuplicateGroups,
+			StructuralBloat:  structEval.Report.StructuralBloat,
+			DegradedCodes:    degradedCodes,
+		}
+	} else if in.Structural != nil {
 		var degradedCodes []string
 		if in.Structural.GenerationDrift {
 			degradedCodes = append(degradedCodes, "structural_generation_drift")

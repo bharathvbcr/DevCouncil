@@ -24,11 +24,13 @@ pub mod unwired;
 pub use scoping::*;
 
 pub use arch::{
-    analyze_architecture, diff_architecture, infer_subsystem, is_architectural_edge_kind,
-    is_excluded_cycle_path, is_module_barrel, normalize_go_package_target, ArchAnalysis, ArchDiff,
-    BoundaryConfig, BoundaryDefaults, BoundaryRule, BoundaryViolation, RuleAction, SubsystemCycle,
-    SubsystemDef, SubsystemEdge, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE, SUBSYSTEM_CYCLE_CAP,
-    SUBSYSTEM_CYCLE_EDGE_CAP,
+    analyze_architecture, analyze_architecture_with_context, diff_architecture,
+    diff_architecture_with_context, infer_layer, infer_subsystem, is_architectural_edge_kind,
+    is_excluded_cycle_path, is_module_barrel, layer_rank, normalize_go_package_target,
+    resolve_subsystem_with_context, ArchAnalysis, ArchContext, ArchDiff, BoundaryConfig,
+    BoundaryDefaults, BoundaryRule, BoundaryViolation, RuleAction, SubsystemCycle, SubsystemDef,
+    SubsystemEdge, SubsystemGranularity, DEFAULT_LAYER_DIRECTION_ACTION,
+    DEFAULT_SUBSYSTEM_MIN_CONFIDENCE, SUBSYSTEM_CYCLE_CAP, SUBSYSTEM_CYCLE_EDGE_CAP,
 };
 // PR #299's layering summary (`architecture`) and main's subsystem cycle and
 // boundary analysis (`arch`, PR #373) both named their entry point
@@ -42,10 +44,10 @@ pub use architecture::{
     SUBSYSTEM_AREA_CAP,
 };
 pub use bloat::{
-    analyze_bloat, symbol_sizes_from_extractions, BloatSummary, BloatThresholds, GodFile,
-    OversizedSymbol, SymbolSizeRecord, DEFAULT_MIN_BODY_NODES, DEFAULT_MIN_EXPORTED_SYMBOLS,
-    DEFAULT_MIN_FILE_BODY_NODES, DEFAULT_MIN_FILE_BYTES, DEFAULT_MIN_FILE_SYMBOLS,
-    DEFAULT_MIN_SYMBOL_BYTES,
+    analyze_bloat, analyze_bloat_with_context, symbol_sizes_from_extractions, BloatOptions,
+    BloatSummary, BloatThresholds, GodFile, OversizedSymbol, SymbolSizeRecord,
+    DEFAULT_MIN_BODY_NODES, DEFAULT_MIN_EXPORTED_SYMBOLS, DEFAULT_MIN_FILE_BODY_NODES,
+    DEFAULT_MIN_FILE_BYTES, DEFAULT_MIN_FILE_SYMBOLS, DEFAULT_MIN_SYMBOL_BYTES,
 };
 pub use clones::{
     block_candidates_from_extractions, candidates_from_extractions, clone_coverage,
@@ -64,17 +66,18 @@ pub use graph_intel::{
     GraphIntelCaps, Hotspot, ImportCycle, GOD_NODE_CAP, HOTSPOT_CAP, IMPORT_CYCLE_CAP,
 };
 pub use liveness::{
-    analyze_liveness, analyze_liveness_with_coverage, confident_tier_eligible,
+    analyze_liveness, analyze_liveness_with_coverage, classify_confident_scope,
+    confident_tier_eligible, confident_tier_eligible_any, confident_tier_scopes,
     confident_tier_unproven_reason, earned_confident_tier, exempt_symbol_names, exemption_token,
     extraction_coverage, extraction_gaps, language_can_reference, partial_parse_severity,
-    DiscoveryCoverage, ExtractionCoverage, ExtractionGap, ExtractionGapEntry, LivenessOutcome,
-    CALL_BLIND_REASON, CONFIDENT_TIER_ELIGIBLE, CONFIDENT_TIER_UNPROVEN,
+    ConfidentScope, DiscoveryCoverage, ExtractionCoverage, ExtractionGap, ExtractionGapEntry,
+    LivenessOutcome, CALL_BLIND_REASON, CONFIDENT_TIER_ELIGIBLE, CONFIDENT_TIER_UNPROVEN,
     COVERAGE_LOSS_CONFIDENCE_CAP, COVERAGE_LOSS_REASON, EXPORTED_NOT_EXAMINED_REASON,
     EXPORTED_UNREFERENCED, EXTERNAL_SUPERTYPE, FILE_EXEMPT_REASON, GO_BUILD_VARIANT_REASON,
     GO_STD_INTERFACE_REASON, GO_TYPE_MENTION_REASON, GO_VALUE_MENTION_REASON,
     HIGHEST_DEGRADED_CONFIDENCE, NAMESPACE_READ_UNEXTRACTED, OBJECT_LITERAL_MEMBER,
-    ONLY_DEAD_CALLERS_REASON, TRANSITIVE_DEAD_CONFIDENCE, UNPROVEN_TIER_CONFIDENCE,
-    UNRESOLVED_NAMESAKE_REASON, VISIBILITY_TOKENS,
+    ONLY_DEAD_CALLERS_REASON, TEST_SCOPE_EXEMPT_REASON, TRANSITIVE_DEAD_CONFIDENCE,
+    UNPROVEN_TIER_CONFIDENCE, UNRESOLVED_NAMESAKE_REASON, VISIBILITY_TOKENS,
 };
 pub use model::*;
 pub use pdg::*;

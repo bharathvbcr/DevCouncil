@@ -132,12 +132,13 @@ fn b6_every_prune_delete_is_an_index_search_not_a_table_scan() {
 
 /// The deletes `prune_generations_except_latest` really issues, read from its
 /// source, so the plan checks above cannot drift from the code they claim to
-/// describe.
+/// describe. Since #504 the deletes live in `prune_generations_keeping`, which
+/// `prune_generations_except_latest` calls with no pinned baselines.
 #[test]
 fn b6_the_checked_deletes_are_the_ones_prune_issues() {
     let source = include_str!("../src/db/maintenance.rs");
     let start = source
-        .find("pub fn prune_generations_except_latest")
+        .find("pub fn prune_generations_keeping")
         .expect("prune is defined in maintenance.rs");
     let body = &source[start..];
     let body = &body[..body[1..]

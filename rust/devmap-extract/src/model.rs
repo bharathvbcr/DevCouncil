@@ -951,6 +951,13 @@ pub struct ExtractedSymbol {
     /// or `None` for non-PHP symbols and global-namespace PHP symbols.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub php_namespace: Option<String>,
+    /// Whether this symbol lives inside a test scope: a test file
+    /// (`WiringKind::TestFile`), a Rust `#[cfg(test)]` (or `#[cfg(all(test, ...))]`)
+    /// module or item, or a test-harness entry point (`is_test_harness_reason`).
+    ///
+    /// Symbols inside `#[cfg(not(test))]` blocks are explicitly NOT test-scoped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_test_scoped: bool,
 }
 
 /// Later `#[cfg]` copy of `base`, spelled `base@<start_byte>`.
@@ -3368,11 +3375,19 @@ pub enum JsObjectPart {
     Unknown,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// One string literal and the symbol whose span contains it.
 ///
 /// `enclosing_qualified_name` is empty when the literal sits outside every
 /// symbol (a module-level private const has no graph symbol of its own).
 /// `line` is 1-based. `value` is the decoded text, never the quoted source.
+/// `in_cfg_test` is true when a Rust literal sits inside a `#[cfg(test)]`
+/// item or module; `devmap literals` still surfaces it, while contract edge
+/// resolution skips it so test-only fixtures do not emit production contract
+/// dependencies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtractedLiteral {
     pub value: String,
@@ -3380,6 +3395,8 @@ pub struct ExtractedLiteral {
     pub line: u32,
     pub enclosing_qualified_name: String,
     pub enclosing_name: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub in_cfg_test: bool,
 }
 
 /// A lexical binding at a specific use site. `scope` is absent for an
@@ -4109,6 +4126,7 @@ mod go_interface_exemption_tests {
             declaration_hash: None,
             return_type: None,
             php_namespace: None,
+            is_test_scoped: false,
         }
     }
 
