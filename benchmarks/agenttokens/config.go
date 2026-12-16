@@ -111,20 +111,20 @@ type config struct {
 	// the run (labelled diagnostics only; recorded per row). A path segment
 	// @REPO@ is replaced by the task's repository; a file named X.@delete
 	// removes X.
-	overlay        string
-	acctBin        string
-	model          string
-	tag            string
-	reps           int
-	capUSD         float64
-	runCapUSD      float64
-	jobs           int
-	times          int
-	force          bool
-	arms           string
-	wall           time.Duration
-	testWall       time.Duration
-	only           []string
+	overlay                string
+	acctBin                string
+	model                  string
+	tag                    string
+	reps                   int
+	capUSD                 float64
+	runCapUSD              float64
+	jobs                   int
+	times                  int
+	force                  bool
+	arms                   string
+	wall                   time.Duration
+	testWall               time.Duration
+	only                   []string
 	ergonomicsCLI          string // optional path to unified ergonomics CLI binary
 	ergonomicsJSON         string // optional pre-computed ergonomics JSON report to merge
 	ergonomicsBaselineArm  string // optional baseline arm label for paired ergonomics comparison
