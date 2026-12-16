@@ -3425,6 +3425,10 @@ Candidate list to verify, not a delete list.",
             "properties": {
                 "check": {"type": "string",
                     "description": "Which diagnostic check ran: `dead_symbols`, `clones`, or `graph_health`."},
+                "index_state": {"type": "string",
+                    "description": "Machine-readable index health state: `ready`, `missing_store`, `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+                "recovery_action": {"type": "object",
+                    "description": "Structured recovery command (`command`, `summary`) when `index_state` is not `ready`; omitted on healthy `ready` answers."},
                 "items": {"type": "array",
                     "description": "Dead-symbol rows when `check` is `dead_symbols`."},
                 "dead_clusters": {"type": "array",
@@ -3839,6 +3843,10 @@ Candidate list to verify, not a delete list.",
         "access" => json!({
             "type": "object",
             "properties": {
+                "index_state": {"type": "string",
+                    "description": "Machine-readable index health state: `ready`, `missing_store`, `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+                "recovery_action": {"type": "object",
+                    "description": "Structured recovery command (`command`, `summary`) when `index_state` is not `ready`; omitted on healthy `ready` answers."},
                 "target": {"type": "string"},
                 "resolution": {"type": "string"},
                 "items": {"type": "array",
@@ -3859,7 +3867,7 @@ Candidate list to verify, not a delete list.",
                 "tokens_used": {"type": "integer"}
             },
             "required": [
-                "target", "resolution", "items", "reads", "writes", "writers",
+                "index_state", "target", "resolution", "items", "reads", "writes", "writers",
                 "read_count", "write_count", "writer_count", "shown", "total",
                 "hidden", "truncated", "walk_incomplete", "unrecorded_sites",
                 "tokens_used"
@@ -3869,6 +3877,10 @@ Candidate list to verify, not a delete list.",
         "writers" => json!({
             "type": "object",
             "properties": {
+                "index_state": {"type": "string",
+                    "description": "Machine-readable index health state: `ready`, `missing_store`, `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+                "recovery_action": {"type": "object",
+                    "description": "Structured recovery command (`command`, `summary`) when `index_state` is not `ready`; omitted on healthy `ready` answers."},
                 "target": {"type": "string"},
                 "resolution": {"type": "string"},
                 "items": {"type": "array",
@@ -3885,7 +3897,7 @@ Candidate list to verify, not a delete list.",
                 "tokens_used": {"type": "integer"}
             },
             "required": [
-                "target", "resolution", "items", "writers", "writer_count",
+                "index_state", "target", "resolution", "items", "writers", "writer_count",
                 "shown", "total", "hidden", "truncated", "walk_incomplete",
                 "unrecorded_sites", "tokens_used"
             ],
@@ -4056,6 +4068,10 @@ Candidate list to verify, not a delete list.",
         "doc_drift" => json!({
             "type": "object",
             "properties": {
+                "index_state": {"type": "string",
+                    "description": "Machine-readable index health state: `ready`, `missing_store`, `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+                "recovery_action": {"type": "object",
+                    "description": "Structured recovery command (`command`, `summary`) when `index_state` is not `ready`; omitted on healthy `ready` answers."},
                 "available": {"type": "boolean",
                     "description": "False when no generation is persisted: nothing was checked."},
                 "docs_scanned": {"type": "integer"},
@@ -4084,13 +4100,17 @@ Candidate list to verify, not a delete list.",
         deliberate skips: a cap, an unreadable document or target, a line too long to scan, or no \
         generation. An empty findings list is clean only when this is absent."}
             },
-            "required": ["available", "docs_scanned", "docs_total", "references", "checked",
+            "required": ["index_state", "available", "docs_scanned", "docs_total", "references", "checked",
                 "skipped", "findings", "shown", "hidden", "total", "truncated", "tokens_used"],
             "additionalProperties": true
         }),
         "arch_check" => json!({
             "type": "object",
             "properties": {
+                "index_state": {"type": "string",
+                    "description": "Machine-readable index health state: `ready`, `missing_store`, `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+                "recovery_action": {"type": "object",
+                    "description": "Structured recovery command (`command`, `summary`) when `index_state` is not `ready`; omitted on healthy `ready` answers."},
                 "available": {"type": "boolean",
                     "description": "False when no generation is persisted: nothing was checked."},
                 "generation_id": {"type": "integer"},
@@ -4115,7 +4135,7 @@ Candidate list to verify, not a delete list.",
                     "description": "Present when `since` was passed: new/resolved cycles, violations, and added/removed cross-subsystem edges."},
                 "note": {"type": "string"}
             },
-            "required": ["available", "granularity", "min_confidence", "subsystems_analyzed",
+            "required": ["index_state", "available", "granularity", "min_confidence", "subsystems_analyzed",
                 "cross_subsystem_edges_total", "cross_subsystem_pairs",
                 "subsystem_cycles", "subsystem_cycles_total",
                 "boundary_violations", "boundary_violations_total",
@@ -5899,41 +5919,38 @@ argument — the call itself was well-formed."
     result
 }
 
-/// Whether `value` (or one of its primary nested query envelopes) carries an
+/// Whether `value` (or any nested query envelope up to depth 4) carries an
 /// `index_state` that requires MCP `isError: true` (`missing_store`, `unbuilt`,
 /// or `schema_mismatch`).
 fn value_has_error_index_state(value: &Value) -> bool {
-    let is_err_state = |v: &Value| {
-        v.get("index_state")
-            .and_then(Value::as_str)
-            .is_some_and(|s| matches!(s, "missing_store" | "unbuilt" | "schema_mismatch"))
-    };
-    if is_err_state(value) {
-        return true;
-    }
-    for key in [
-        "definitions",
-        "tests",
-        "groups",
-        "broken_callers",
-        "related_tests",
-        "edges",
-    ] {
-        if let Some(nested) = value.get(key) {
-            if is_err_state(nested) {
-                return true;
+    const MAX_DEPTH: usize = 4;
+
+    fn walk(value: &Value, depth: usize) -> bool {
+        match value {
+            Value::Object(map) => {
+                if map
+                    .get("index_state")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| matches!(s, "missing_store" | "unbuilt" | "schema_mismatch"))
+                {
+                    return true;
+                }
+                if depth >= MAX_DEPTH {
+                    return false;
+                }
+                map.values().any(|child| walk(child, depth + 1))
             }
+            Value::Array(items) => {
+                if depth >= MAX_DEPTH {
+                    return false;
+                }
+                items.iter().any(|child| walk(child, depth + 1))
+            }
+            _ => false,
         }
     }
-    if let Some(neighbors) = value.get("neighbors").and_then(Value::as_array) {
-        if neighbors.iter().any(|entry| {
-            entry.get("callers").is_some_and(is_err_state)
-                || entry.get("callees").is_some_and(is_err_state)
-        }) {
-            return true;
-        }
-    }
-    false
+
+    walk(value, 0)
 }
 
 /// Why this result is too large to send, if it is.
@@ -8217,7 +8234,16 @@ mod cache_open_stat_and_poison_tests {
 
     #[test]
     fn output_schemas_publish_index_state_and_recovery_action() {
-        for tool in ["deps", "skeleton", "literals"] {
+        for tool in [
+            "deps",
+            "skeleton",
+            "literals",
+            "diagnostics",
+            "access",
+            "writers",
+            "doc_drift",
+            "arch_check",
+        ] {
             let schema = super::describe_output(tool);
             let props = schema["properties"]
                 .as_object()
@@ -8231,6 +8257,142 @@ mod cache_open_stat_and_poison_tests {
                 "{tool} outputSchema must include recovery_action"
             );
         }
+    }
+
+    #[test]
+    fn value_has_error_index_state_walks_bloat_and_intel_nested_envelopes() {
+        let states = [
+            ("missing_store", true),
+            ("unbuilt", true),
+            ("schema_mismatch", true),
+            ("ready", false),
+            ("stale", false),
+            ("degraded", false),
+        ];
+
+        for (state, expect_error) in states {
+            let bloat_oversized = json!({
+                "oversized_symbols": { "index_state": state, "items": [] },
+                "god_files": { "index_state": "ready", "items": [] },
+            });
+            assert_eq!(
+                super::value_has_error_index_state(&bloat_oversized),
+                expect_error,
+                "BloatReport.oversized_symbols index_state={state}"
+            );
+
+            let bloat_god_files = json!({
+                "oversized_symbols": { "index_state": "ready", "items": [] },
+                "god_files": { "index_state": state, "items": [] },
+            });
+            assert_eq!(
+                super::value_has_error_index_state(&bloat_god_files),
+                expect_error,
+                "BloatReport.god_files index_state={state}"
+            );
+
+            for key in ["god_nodes", "circular_imports", "hotspots"] {
+                let mut intel = json!({
+                    "god_nodes": { "index_state": "ready", "items": [] },
+                    "circular_imports": { "index_state": "ready", "items": [] },
+                    "hotspots": { "index_state": "ready", "items": [] },
+                });
+                intel[key]["index_state"] = json!(state);
+                assert_eq!(
+                    super::value_has_error_index_state(&intel),
+                    expect_error,
+                    "GraphIntelReport.{key} index_state={state}"
+                );
+            }
+        }
+
+        // Depth bound: depth 4 is checked, depth 5 is ignored.
+        let at_depth_4 = json!({ "a": { "b": { "c": { "d": { "index_state": "unbuilt" } } } } });
+        let at_depth_5 =
+            json!({ "a": { "b": { "c": { "d": { "e": { "index_state": "unbuilt" } } } } } });
+        assert!(super::value_has_error_index_state(&at_depth_4));
+        assert!(!super::value_has_error_index_state(&at_depth_5));
+    }
+
+    #[tokio::test]
+    async fn unbuilt_store_all_seven_index_backed_tools_fail_closed() {
+        let scratch_dir = scratch("unbuilt-seven-tools");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = root.join(".devmap").join("devmap.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        // Open an empty store with 0 persisted generations (unbuilt).
+        let _store = devmap_store::Store::open(&db).unwrap();
+        let slot = Arc::new(StoreSlot::new(&db));
+
+        // Status intentionally reports store health without failing closed.
+        let status_reply = call_status(&slot).await.expect("status reply");
+        assert_eq!(
+            status_reply["result"]["isError"],
+            json!(false),
+            "devmap_status must stay isError: false on unbuilt store: {status_reply}"
+        );
+
+        let cases: [(&str, Value); 7] = [
+            ("devmap_bloat", json!({})),
+            ("devmap_intel", json!({})),
+            ("devmap_arch_check", json!({})),
+            ("devmap_doc_drift", json!({})),
+            ("devmap_access", json!({"target": "Foo"})),
+            ("devmap_writers", json!({"target": "Foo"})),
+            ("devmap_diagnostics", json!({"check": "graph_health"})),
+        ];
+
+        let mut failures = Vec::new();
+        for (tool, args) in cases {
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": args}
+            })
+            .to_string();
+            let reply = handle_line(&slot, &frame)
+                .await
+                .unwrap_or_else(|| panic!("{tool} returned no frame"));
+            let result = &reply["result"];
+            if result["isError"] != json!(true) {
+                failures.push(format!(
+                    "{tool}: expected isError == true, got {:?}",
+                    result["isError"]
+                ));
+            }
+            let sc = &result["structuredContent"];
+            if !sc.is_object() {
+                failures.push(format!(
+                    "{tool}: missing structuredContent object: {result}"
+                ));
+                continue;
+            }
+            if let Some(violation) = super::structured_content_violation(tool, sc) {
+                failures.push(format!("{tool}: outputSchema violation: {violation}"));
+            }
+            if tool == "devmap_arch_check" {
+                if sc["passed"] != json!(false) {
+                    failures.push(format!(
+                        "{tool}: expected structuredContent.passed == false, got {:?}",
+                        sc["passed"]
+                    ));
+                }
+                if sc["available"] != json!(false) {
+                    failures.push(format!(
+                        "{tool}: expected structuredContent.available == false, got {:?}",
+                        sc["available"]
+                    ));
+                }
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "unbuilt-store contract failures ({}):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
     }
 
     #[test]

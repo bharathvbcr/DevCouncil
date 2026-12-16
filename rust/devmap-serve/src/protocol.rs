@@ -3501,10 +3501,16 @@ pub(crate) fn dispatch_with_stacked(
     }
 }
 
-fn unavailable_graph_health(reason: impl Into<String>, path: Option<String>) -> Value {
+fn unavailable_graph_health(
+    index_state: devmap_store::IndexState,
+    reason: impl Into<String>,
+    path: Option<String>,
+) -> Value {
     let reason_str = reason.into();
     json!({
         "check": "graph_health",
+        "index_state": index_state,
+        "recovery_action": devmap_store::RecoveryAction::build_index(),
         "available": false,
         "reason": reason_str,
         "path": path,
@@ -3534,6 +3540,7 @@ fn unavailable_graph_health(reason: impl Into<String>, path: Option<String>) -> 
 fn load_graph_health_from_store(store: &Store) -> anyhow::Result<Value> {
     let Some(repo_root) = store.latest_repo_root()? else {
         return Ok(unavailable_graph_health(
+            devmap_store::IndexState::Unbuilt,
             "no indexed repository root recorded in store; run `devmap build --manifest` first",
             None,
         ));
@@ -3542,6 +3549,7 @@ fn load_graph_health_from_store(store: &Store) -> anyhow::Result<Value> {
     let path_str = path.to_string_lossy().into_owned();
     if !path.is_file() {
         return Ok(unavailable_graph_health(
+            devmap_store::IndexState::Unbuilt,
             format!("no code_graph.json at {path_str}; run `devmap build --manifest` first"),
             Some(path_str),
         ));
@@ -3550,6 +3558,7 @@ fn load_graph_health_from_store(store: &Store) -> anyhow::Result<Value> {
         Ok(raw) => raw,
         Err(err) => {
             return Ok(unavailable_graph_health(
+                devmap_store::IndexState::Degraded,
                 format!("failed to read code_graph.json at {path_str}: {err}"),
                 Some(path_str),
             ));
@@ -3559,6 +3568,7 @@ fn load_graph_health_from_store(store: &Store) -> anyhow::Result<Value> {
         Ok(doc) => doc,
         Err(err) => {
             return Ok(unavailable_graph_health(
+                devmap_store::IndexState::Degraded,
                 format!("failed to parse code_graph.json at {path_str}: {err}"),
                 Some(path_str),
             ));
@@ -3566,6 +3576,7 @@ fn load_graph_health_from_store(store: &Store) -> anyhow::Result<Value> {
     };
     let Some(meta) = doc.get("meta").and_then(Value::as_object) else {
         return Ok(unavailable_graph_health(
+            devmap_store::IndexState::Degraded,
             format!("code_graph.json at {path_str} is missing a `meta` object"),
             Some(path_str),
         ));
@@ -3637,6 +3648,7 @@ fn load_graph_health_from_store(store: &Store) -> anyhow::Result<Value> {
 
     Ok(json!({
         "check": "graph_health",
+        "index_state": devmap_store::IndexState::Ready,
         "available": true,
         "reason": null,
         "path": path_str,
