@@ -1462,7 +1462,7 @@ pub fn sync_workspace_index(workspace: &OpenedWorkspace) -> Result<WorkspaceSync
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "parse"))]
 mod tests {
     use super::*;
     use crate::engine::link_candidates;

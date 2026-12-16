@@ -35,6 +35,10 @@ const EXEMPT: &[(&str, &str)] = &[
         "claude",
         "driven as `claude events` and `claude hooks` in the terminal runs",
     ),
+    (
+        "context-pack",
+        "experimental: refuses unless DEVMAP_EXP_CONTEXT_PACK=1, which the stress harness does not set",
+    ),
     ("help", "clap's own help"),
 ];
 

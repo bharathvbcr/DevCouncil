@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 )
@@ -68,6 +69,10 @@ type BlastImpact struct {
 	Distance      int    `json:"distance"`
 	FilePath      string `json:"file_path"`
 	QualifiedName string `json:"qualified_name"`
+	// Confidence is the resolution confidence of the inbound path reaching this
+	// symbol, in [0, 1]. Legacy host-contract-v2 producers that omit the field
+	// decode as 1.0.
+	Confidence float64 `json:"confidence"`
 }
 
 // BlastTest is one test-bearing file the walk reached.
@@ -132,9 +137,14 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 				Kind string `json:"kind"`
 			} `json:"status"`
 		} `json:"changed_files"`
-		Seeds        *[]BlastSeed   `json:"seeds"`
-		Impacted     *[]BlastImpact `json:"impacted"`
-		Tests        *[]BlastTest   `json:"tests"`
+		Seeds    *[]BlastSeed `json:"seeds"`
+		Impacted *[]struct {
+			Distance      int             `json:"distance"`
+			FilePath      string          `json:"file_path"`
+			QualifiedName string          `json:"qualified_name"`
+			Confidence    json.RawMessage `json:"confidence"`
+		} `json:"impacted"`
+		Tests        *[]BlastTest `json:"tests"`
 		Unattributed *[]struct {
 			Path   string `json:"path"`
 			Reason *struct {
@@ -167,7 +177,39 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		return nil, fmt.Errorf("devmap blast lacks required field(s) %s; its completeness cannot be qualified", strings.Join(missing, ", "))
 	}
 
-	b := &Blast{Change: *w.Change, Complete: *w.Complete, Seeds: *w.Seeds, Impacted: *w.Impacted, Tests: *w.Tests}
+	b := &Blast{
+		Change:   *w.Change,
+		Complete: *w.Complete,
+		Seeds:    *w.Seeds,
+		Impacted: make([]BlastImpact, 0, len(*w.Impacted)),
+		Tests:    *w.Tests,
+	}
+	for i, imp := range *w.Impacted {
+		if err := checkRepoPath(imp.FilePath); err != nil || imp.QualifiedName == "" || imp.Distance < 0 {
+			return nil, fmt.Errorf("devmap blast impacted[%d] is not an identified symbol: %+v", i, imp)
+		}
+		// Backward-compatible with host-contract-v2 producers that omit
+		// per-row confidence: default omitted values to 1.0, while rejecting
+		// explicit null, non-numeric, or out-of-range values.
+		c := 1.0
+		if rawConf := bytes.TrimSpace(imp.Confidence); len(rawConf) > 0 {
+			if bytes.Equal(rawConf, []byte("null")) {
+				return nil, fmt.Errorf("devmap blast impacted[%d] (%s) confidence must be a number in [0, 1], got null", i, imp.QualifiedName)
+			}
+			if err := json.Unmarshal(rawConf, &c); err != nil {
+				return nil, fmt.Errorf("devmap blast impacted[%d] (%s) has invalid confidence: %w", i, imp.QualifiedName, err)
+			}
+			if math.IsNaN(c) || math.IsInf(c, 0) || c < 0 || c > 1 {
+				return nil, fmt.Errorf("devmap blast impacted[%d] (%s) confidence %v is outside [0, 1]", i, imp.QualifiedName, c)
+			}
+		}
+		b.Impacted = append(b.Impacted, BlastImpact{
+			Distance:      imp.Distance,
+			FilePath:      imp.FilePath,
+			QualifiedName: imp.QualifiedName,
+			Confidence:    c,
+		})
+	}
 	for i, f := range *w.ChangedFiles {
 		if err := checkRepoPath(f.Path); err != nil {
 			return nil, fmt.Errorf("devmap blast changed_files[%d]: %w", i, err)

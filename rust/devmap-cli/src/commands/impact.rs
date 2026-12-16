@@ -3,8 +3,11 @@ use std::collections::HashSet;
 use devmap_query::Request;
 
 use crate::cli::Cli;
-use crate::daemon_client::{try_query, DaemonQueryOutcome};
-use crate::output::{emit_blast_radius, emit_daemon_answer, emit_edges, open_for_read};
+use crate::daemon_client::{daemon_answer_honored_access_modes, try_query, DaemonQueryOutcome};
+use crate::output::{
+    emit_blast_radius, emit_daemon_answer, emit_edges, emit_edges_section, emit_text_footer,
+    open_for_read, TextFooter,
+};
 
 #[derive(clap::Args)]
 #[group(id = "Impact")]
@@ -172,6 +175,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
              their source_file and source_symbol instead, so the counts stay the engine's"
         );
     }
+    let access_modes_param = (!access_modes.is_empty()).then_some(access_modes.as_slice());
     if !*no_tests {
         match try_query(
             cli,
@@ -182,26 +186,40 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 "budget": *budget,
                 "depth": *depth,
                 "min_rung": min_rung,
+                "access_modes": access_modes_param,
                 "layers": *layers,
             }),
         ) {
             DaemonQueryOutcome::Answered(value) => {
-                if cli.json {
-                    emit_daemon_answer(cli, &cli.db(), value)?;
-                    return Ok(());
-                }
-                if *layers {
-                    if let Ok(resp) = serde_json::from_value::<devmap_query::LayeredImpact>(value) {
-                        emit_edges(&resp.edges, cli.verbose);
-                        emit_blast_radius(&resp.blast_radius, cli.verbose);
+                if daemon_answer_honored_access_modes(&value, !access_modes.is_empty()) {
+                    if cli.json {
+                        emit_daemon_answer(cli, &cli.db(), value)?;
                         return Ok(());
                     }
-                } else if let Ok(resp) = serde_json::from_value::<
-                    devmap_query::Response<devmap_resolve::ResolvedEdge>,
-                >(value)
-                {
-                    emit_edges(&resp, cli.verbose);
-                    return Ok(());
+                    if *layers {
+                        if let Ok(resp) =
+                            serde_json::from_value::<devmap_query::LayeredImpact>(value)
+                        {
+                            let available = emit_edges_section(&resp.edges, cli.verbose);
+                            emit_blast_radius(&resp.blast_radius, cli.verbose);
+                            if available {
+                                emit_text_footer(
+                                    &TextFooter::freshness_and_lane(
+                                        Some(&resp.edges.source_freshness),
+                                        None,
+                                    ),
+                                    cli.verbose,
+                                )?;
+                            }
+                            return Ok(());
+                        }
+                    } else if let Ok(resp) = serde_json::from_value::<
+                        devmap_query::Response<devmap_resolve::ResolvedEdge>,
+                    >(value)
+                    {
+                        emit_edges(&resp, cli.verbose, None)?;
+                        return Ok(());
+                    }
                 }
             }
             DaemonQueryOutcome::Rejected(err) => return Err(err),
@@ -232,10 +250,20 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         if cli.json {
             store.emit_answer(cli, serde_json::to_value(&resp)?)?;
         } else {
-            emit_edges(&resp.edges, cli.verbose);
+            let available = emit_edges_section(&resp.edges, cli.verbose);
             emit_blast_radius(&resp.blast_radius, cli.verbose);
             note_dropped(dropped, band_nodes, unclassified);
-            store.warn_incomplete()?;
+            if available {
+                emit_text_footer(
+                    &TextFooter::freshness_and_lane(
+                        Some(&resp.edges.source_freshness),
+                        Some(&store),
+                    ),
+                    cli.verbose,
+                )?;
+            } else {
+                store.warn_incomplete()?;
+            }
         }
     } else {
         let mut resp = engine.impact_at_rung(
@@ -254,9 +282,16 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         if cli.json {
             store.emit_answer(cli, serde_json::to_value(&resp)?)?;
         } else {
-            emit_edges(&resp, cli.verbose);
+            let available = emit_edges_section(&resp, cli.verbose);
             note_dropped(dropped, 0, unclassified);
-            store.warn_incomplete()?;
+            if available {
+                emit_text_footer(
+                    &TextFooter::freshness_and_lane(Some(&resp.source_freshness), Some(&store)),
+                    cli.verbose,
+                )?;
+            } else {
+                store.warn_incomplete()?;
+            }
         }
     }
     Ok(())

@@ -1115,7 +1115,32 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// (`is_test_harness_reason`). A v128 payload lacks `is_test_scoped` on inline
 /// test helpers and test-scoped symbols.
 /// (Its branch stamped 124; the merge takes 129.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "129";
+///
+/// v130 normalizes a Rust postfix `try_expression` receiver in
+/// `receiver_identity` to its inner expression plus a `?` marker
+/// (`open_for_read(cli)?.require_plain()` has receiver `open_for_read?`,
+/// multi-step chains `a?.b?`), leaving Swift prefix `try` alone. A v129 Rust
+/// row carries the raw `try_expression` text as the receiver, which the
+/// resolver's call-result and `?` peeling rungs cannot read. (Pull request
+/// #571 did not bump; the wave 7 merge takes 130.)
+///
+/// v131 records the intermediate lowercase module segments of a Rust
+/// `scoped_identifier` / `scoped_type_identifier` path (`handlers` and
+/// `alpha` of `crate::handlers::alpha::cmd()`, `sync` and `mpsc` of
+/// `std::sync::mpsc::Receiver`) as `TypeQualifier` with `assigned_to: None`
+/// instead of `Name`, keeping bare path heads and `UpperCamelCase` type
+/// segments as `Name`. A v130 Rust row still emits those segments as `Name`
+/// rows that land in `module_path` / `external`. (Pull request #572 stamped
+/// 127 on its branch; the wave 7 merge takes 131.)
+///
+/// v132 stops a Rust pattern constructor on a binding wrapper's `type` field
+/// (`Some(x)`, `Ok(v)`, `Err(e)`, `Reverse(n)`, user tuple-struct and
+/// struct patterns) from being a defining name, so it is no longer recorded in
+/// `local_bindings` / `scope_locals`; the pattern's inner bindings still are.
+/// A v131 Rust row records those constructors as locals, which block later
+/// constructor calls in the same function. (Pull request #575 did not bump; the
+/// wave 7 merge takes 132.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "132";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

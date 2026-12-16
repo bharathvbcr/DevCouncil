@@ -71,8 +71,20 @@ jobs:
       - name: Script tests
         run: npm run test:scripts
 
+      - name: Benchmark docs
+        run: npm run check:benchmark-docs
+      - name: Research ledger contract
+        run: npm run check:research-ledger
+
       - name: dcverify wire bindings
         run: npm run check:dcverify-wire
+
+      - name: Parity matrix
+        run: npm run check:parity-matrix
+      - name: Generated docs
+        run: npm run check:gen-docs
+      - name: Generated agent assets
+        run: npm run assets:check
 
       - name: Release identity
         run: |
@@ -154,7 +166,7 @@ jobs:
         run: |
           set -euo pipefail
           (cd backend/go_orchestrator && go build -o "${RUNNER_TEMP}/devcouncil" ./cmd/devcouncil)
-          (cd rust && cargo build --locked -p devmap-cli --bin devmap)
+          (cd rust && cargo build --release --locked -p devmap-cli --bin devmap)
           (cd tools/mcp-conformance && go build -o "${RUNNER_TEMP}/mcp-conformance" .)
 
       - name: Run stdio conformance against devcouncil mcp
@@ -171,7 +183,19 @@ jobs:
           set -euo pipefail
           "${RUNNER_TEMP}/mcp-conformance" \
             --transcript protocols/mcp/negotiation.v1.json \
-            -- rust/target/debug/devmap mcp
+            -- rust/target/release/devmap mcp
+
+      - name: Run persistent MCP latency gate against devmap mcp
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/mcp-latency-src" "${RUNNER_TEMP}/mcp-latency.sqlite"
+          mkdir -p "${RUNNER_TEMP}/mcp-latency-src"
+          cp -R rust/testdata/. "${RUNNER_TEMP}/mcp-latency-src/"
+          rust/target/release/devmap --db "${RUNNER_TEMP}/mcp-latency.sqlite" --progress never build "${RUNNER_TEMP}/mcp-latency-src" >/dev/null
+          "${RUNNER_TEMP}/mcp-conformance" \
+            --latency-transcript protocols/mcp/latency.v1.json \
+            -- rust/target/release/devmap --db "${RUNNER_TEMP}/mcp-latency.sqlite" mcp
 
   prgate-regression-gate:
     name: PR Gate Corpus Regression Gate

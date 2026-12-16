@@ -19,7 +19,7 @@ import (
 // two ways (E: quickstart, F: with the plugin) against vanilla. Then the base
 // build's plugin install (the "before"), the improvement F/P, and the base
 // quickstart. A comparison whose arms have no data is skipped.
-var comparisons = [][2]string{{ArmE, ArmV}, {ArmF, ArmV}, {ArmR, ArmV}, {ArmP, ArmV}, {ArmF, ArmP}, {ArmD, ArmV}, {ArmE, ArmD}}
+var comparisons = [][2]string{{ArmE, ArmV}, {ArmF, ArmV}, {ArmR, ArmV}, {ArmG, ArmV}, {ArmG, ArmF}, {ArmP, ArmV}, {ArmF, ArmP}, {ArmD, ArmV}, {ArmE, ArmD}}
 
 const primaryAlpha = 0.05 / 2
 
@@ -89,6 +89,7 @@ type Summary struct {
 	ThirdPartyLeaveOneRepoOut map[string]Estimate `json:"third_party_leave_one_repo_out,omitempty"`
 	Verdicts                  map[string]string   `json:"verdicts"`
 	SpentUSD                  float64             `json:"spent_usd"`
+	Ergonomics                *ErgonomicsReport   `json:"ergonomics,omitempty"`
 }
 
 func jsonIndent() json.Options { return jsontext.WithIndent("  ") }
@@ -120,6 +121,11 @@ func cmdAnalyze(c *config) error {
 	s.SpentUSD, _, _ = c.spent()
 	s.LeaveOneRepoOut = leaveOneRepoOut(s.Tasks, repoOf)
 	s.ThirdPartyLeaveOneRepoOut = thirdPartyLeaveOneRepoOut(s.Tasks, repoOf, tuned)
+	erg, err := loadOrRunErgonomics(c)
+	if err != nil {
+		return err
+	}
+	s.Ergonomics = erg
 	b, err := json.Marshal(s, jsonIndent())
 	if err != nil {
 		return err
@@ -534,6 +540,9 @@ func report(s Summary) string {
 			fmt.Fprintf(&b, "| %s | %s | %s | %d | %.2f | %.0f | %.0f | $%.3f | %.1f | %.2f | %d | %d | %d | %.0f / %.0f / %.0f / %.0f |\n",
 				t.Task, t.Stratum, arm, a.Runs, a.Pass, a.Tokens, a.Uncached, a.Cost, a.WallS, a.CV, a.Exercised, a.Censored, a.Invalid, a.Class[0], a.Class[1], a.Class[2], a.Class[3])
 		}
+	}
+	if s.Ergonomics != nil {
+		b.WriteString(renderErgonomicsMarkdown(s.Ergonomics))
 	}
 	return b.String()
 }

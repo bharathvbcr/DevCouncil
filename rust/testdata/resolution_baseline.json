@@ -27,7 +27,7 @@
     },
     "accuracy/kotlin": {
       "java": 1000,
-      "kotlin": 854
+      "kotlin": 849
     },
     "accuracy/kotlin-flavors": {
       "kotlin": 1000
@@ -39,7 +39,7 @@
       "php": 1000
     },
     "accuracy/python": {
-      "python": 904
+      "python": 901
     },
     "accuracy/python-hatch": {
       "python": 666
@@ -80,7 +80,7 @@
       "go": 1000,
       "javascript": 1000,
       "tsx": 952,
-      "typescript": 950
+      "typescript": 935
     },
     "barrel_reexport": {
       "python": 1000

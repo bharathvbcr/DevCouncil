@@ -89,9 +89,10 @@ fn db_override_wins_when_file_exists_else_discovery_continues() {
     .resolve_with_db_override()
     .unwrap();
     assert_eq!(
-        got.canonicalize().unwrap_or(got),
+        got.store.canonicalize().unwrap_or(got.store),
         want.canonicalize().unwrap_or(want)
     );
+    assert_eq!(got.resolved_from, "db");
 
     // Unexpanded ${CLAUDE_PROJECT_DIR} class: --db names a missing path, roots win.
     let missing = via_db.join("no-such.sqlite");
@@ -104,9 +105,10 @@ fn db_override_wins_when_file_exists_else_discovery_continues() {
     .resolve_with_db_override()
     .unwrap();
     assert_eq!(
-        recovered.canonicalize().unwrap_or(recovered),
+        recovered.store.canonicalize().unwrap_or(recovered.store),
         want_root.canonicalize().unwrap_or(want_root)
     );
+    assert_eq!(recovered.resolved_from, "mcp_roots");
 }
 
 #[tokio::test]

@@ -2,7 +2,8 @@ use devmap_query::DocDriftReport;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read, WIDEN_BUDGET,
+    emit_text_footer, emit_truncation, emit_unavailable, emit_walk_incomplete, open_for_read,
+    ReadStore, TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -36,16 +37,16 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
-        emit_doc_drift(&report, cli.verbose);
-        store.warn_incomplete()?;
+        emit_doc_drift(&report, cli.verbose, &store)?;
     }
     Ok(())
 }
 
-fn emit_doc_drift(report: &DocDriftReport, verbose: bool) {
+fn emit_doc_drift(report: &DocDriftReport, verbose: bool, store: &ReadStore) -> anyhow::Result<()> {
     if !report.available {
         emit_unavailable(report.walk_incomplete.as_deref().unwrap_or("no generation"));
-        return;
+        store.warn_incomplete()?;
+        return Ok(());
     }
     for finding in &report.findings {
         outln!(
@@ -91,4 +92,5 @@ fn emit_doc_drift(report: &DocDriftReport, verbose: bool) {
         counts(&report.checked),
         counts(&report.skipped)
     );
+    emit_text_footer(&TextFooter::freshness_and_lane(None, Some(store)), verbose)
 }

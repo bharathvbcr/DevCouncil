@@ -1,6 +1,26 @@
 # DevMap competitor benchmarks
 
-- [**v0.2.2 full comparison** — six graph tools across four repositories: indexing, callers, queries, staleness, plus two controlled v0.2.1/v0.2.2 A/Bs](20260914-v0.2.2/REPORT.md)
+<!-- BEGIN GENERATED: competition-index -->
+### Structured competition runs (auto-indexed from `summary.json`)
+
+Each row is a separate benchmark session. **Do not compare cells across sessions or across different corpus sets.**
+
+| Run | Date | Corpora | Statistic | Tools | Artifacts |
+|---|---|---:|---|---|---|
+| `20261119-orbit` | 2026-11-19 | 4 | min-of-5 interleaved | DevMap 0.2.5 (main 290e355b), DevMap 0.2.5 (schema 29 5a4a15e7), Orbit | [REPORT.md](20261119-orbit/REPORT.md) · [summary.json](20261119-orbit/summary.json) · [provenance.json](20261119-orbit/provenance.json) |
+| `20261105-orbit` | 2026-11-05 | 5 | min-of-5 interleaved | DevMap 0.2.5 (schema 29), DevMap 0.2.5 (schema 27), Orbit | [REPORT.md](20261105-orbit/REPORT.md) · [summary.json](20261105-orbit/summary.json) · [provenance.json](20261105-orbit/provenance.json) |
+| `20260914-v0.2.2` | 2026-09-14 | 4 | min-of-3 interleaved | DevMap, CodeGraph, codebase-memory-mcp, Graphify, GitNexus, Gortex | [REPORT.md](20260914-v0.2.2/REPORT.md) · [summary.json](20260914-v0.2.2/summary.json) · [comparison.json](20260914-v0.2.2/comparison.json) |
+| `20260913-multirepo` | 2026-09-13 | 4 | min-of-3 interleaved | DevMap, CodeGraph, codebase-memory-mcp, Graphify, GitNexus, Gortex | [REPORT.md](20260913-multirepo/REPORT.md) · [summary.json](20260913-multirepo/summary.json) · [comparison.json](20260913-multirepo/comparison.json) |
+
+### Latest session headlines
+
+- **2026-11-05 (`20261105-orbit`, DevMap 0.2.5 vs Orbit):** Orbit beat DevMap schema 29 on **4/5 cold indexes** (1.7×–2.7× faster) and **4/5 one-file edits** (1.3×–3.2× faster); DevMap led **4/5 unchanged refreshes** and `scholarlm` cold/edit.
+- **2026-11-19 (`20261119-orbit`, edit instruction follow-up):** DevMap `main` retired **2.3×–9.9×** Orbit's instructions on one-file edits across 4 repos (load-independent metric).
+- **2026-09-14 (`20260914-v0.2.2`, six-tool matrix):** DevMap 0.2.2 led cold index and unchanged refresh across 4 corpora against the 4 other standalone CLIs, and lost one-file edit to CodeGraph on all 4 corpora.
+<!-- END GENERATED: competition-index -->
+
+### Earlier historical runs
+
 - [Four-repository comparison — DevMap against five graph tools on DevPrism, DevCouncil, GitPulse and scholarlm](20260913-multirepo/REPORT.md)
 - [DevMap build 48cd3c7 rerun — six graph tools, ripgrep, and alternating build control](20260913-48cd3c7/REPORT.md)
 - [Prior v0.2.1 run against build 506a617](20260913-v0.2.1/REPORT.md)

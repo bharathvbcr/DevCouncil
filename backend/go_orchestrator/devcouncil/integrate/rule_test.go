@@ -1,6 +1,8 @@
 package integrate
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -90,5 +92,66 @@ func TestCursorRuleIsAValidAlwaysAppliedMdc(t *testing.T) {
 	}
 	if !strings.Contains(front, "description:") {
 		t.Fatalf("front matter must carry a description: %q", front)
+	}
+}
+
+func TestHostRulesMatchCanonicalTemplateAndCarrySharedGuidance(t *testing.T) {
+	// Resolve repository root from backend/go_orchestrator/devcouncil/integrate.
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	antigravityRuleBytes, err := os.ReadFile(filepath.Join(repoRoot, "agents", "antigravity", "rule.md"))
+	if err != nil {
+		t.Fatalf("read agents/antigravity/rule.md: %v", err)
+	}
+	embeddedRuleBytes, err := os.ReadFile(filepath.Join(repoRoot, "backend", "go_orchestrator", "devcouncil", "agents", "library", "rules", "devcouncil.md"))
+	if err != nil {
+		t.Fatalf("read embedded antigravity rule: %v", err)
+	}
+	if string(antigravityRuleBytes) != string(embeddedRuleBytes) {
+		t.Fatal("agents/antigravity/rule.md and embedded library/rules/devcouncil.md diverged")
+	}
+
+	antigravityRule := string(antigravityRuleBytes)
+	if !strings.HasPrefix(antigravityRule, "---\n") || !strings.Contains(antigravityRule[:strings.Index(antigravityRule[4:], "\n---\n")+4], "trigger: always_on") {
+		t.Fatalf("Antigravity rule must preserve trigger: always_on frontmatter:\n%s", antigravityRule)
+	}
+
+	// Both Cursor and Antigravity must carry gap-record, repo_path, and repository.root guidance.
+	for name, rule := range map[string]string{
+		"cursorRule":               cursorRule,
+		"agents/antigravity/rule":  antigravityRule,
+		"library/rules/devcouncil": string(embeddedRuleBytes),
+	} {
+		for _, required := range []string{
+			"devmap gap-record --tool <tool> --gap-id <id> --reason <why>",
+			"repo_path",
+			"repository.root",
+		} {
+			if !strings.Contains(rule, required) {
+				t.Errorf("%s missing required shared guidance %q", name, required)
+			}
+		}
+		if strings.Contains(rule, "record a gap in ") {
+			t.Errorf("%s still instructs direct writes to gaps.jsonl", name)
+		}
+	}
+
+	// Verify shared body paragraphs (between frontmatter and host-specific Engineering skills line) match byte-for-byte.
+	sharedBody := func(doc string) string {
+		_, rest, ok := strings.Cut(doc, "\n---\n\n")
+		if !ok {
+			t.Fatalf("missing frontmatter separator in:\n%s", doc)
+		}
+		body, _, ok := strings.Cut(rest, "\nEngineering skills live under ")
+		if !ok {
+			t.Fatalf("missing skills note delimiter in:\n%s", doc)
+		}
+		return body
+	}
+	if gotCursor, gotAg := sharedBody(cursorRule), sharedBody(antigravityRule); gotCursor != gotAg {
+		t.Fatalf("Cursor and Antigravity shared rule bodies diverged.\n--- cursor ---\n%s\n--- antigravity ---\n%s", gotCursor, gotAg)
 	}
 }

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use devmap_store::Store;
 
 use crate::cli::{default_root_hint, root_parser, Cli};
-use crate::output::{open_for_read, ReadStore};
+use crate::output::{emit_text_footer, open_for_read, ReadStore, TextFooter};
 
 #[derive(clap::Args)]
 #[group(id = "Routes")]
@@ -54,7 +54,10 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         read_store.emit_answer(cli, mapped)?;
     } else {
         report_routes(&mapped);
-        read_store.warn_incomplete()?;
+        emit_text_footer(
+            &TextFooter::freshness_and_lane(None, Some(&read_store)),
+            cli.verbose,
+        )?;
     }
     Ok(())
 }

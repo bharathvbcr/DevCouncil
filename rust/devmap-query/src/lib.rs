@@ -17,6 +17,7 @@ pub mod bounded;
 pub mod cancel;
 pub mod cas;
 pub mod code_graph;
+pub use crate::engine::context_pack;
 pub mod contract;
 pub mod cypher;
 pub mod delta;
@@ -97,6 +98,13 @@ pub use code_graph::{
     generate_code_graph_encodings, generate_code_graph_json, write_code_graph_atomically,
     write_verbose_code_graph_atomically, CODE_GRAPH_COMPACT_ENCODING, CODE_GRAPH_EXPORT_MAX_BYTES,
     CODE_GRAPH_SCHEMA_VERSION, CODE_GRAPH_TOP_LEVEL_KEYS, EDGE_KIND_LABELS,
+};
+pub use context_pack::{
+    is_context_pack_enabled, parse_exp_flag, ContextPackOmissions, ContextPackOptions,
+    ContextPackReport, FocalSymbol, NeighborSkeleton, CONTEXT_PACK_DEFAULT_BUDGET,
+    CONTEXT_PACK_DEFAULT_FOCAL_COUNT, CONTEXT_PACK_DEFAULT_HOPS, CONTEXT_PACK_DEFAULT_MAX_NODES,
+    CONTEXT_PACK_DEFAULT_MIN_CONFIDENCE, CONTEXT_PACK_MAX_FOCAL_COUNT, CONTEXT_PACK_MAX_HOPS,
+    CONTEXT_PACK_MAX_NODES, EXP_CONTEXT_PACK_ENV,
 };
 pub use devmap_analyze::SubsystemGranularity;
 pub use diff_check::{

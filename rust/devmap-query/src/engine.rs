@@ -13,6 +13,7 @@ use crate::model::*;
 // defined in this file: public ones are re-exported below, and private ones are
 // `pub(super)` there and imported here, so `engine::` names are unchanged.
 mod budget;
+pub mod context_pack;
 mod dependencies;
 mod gaps;
 mod hits;
@@ -1562,13 +1563,16 @@ impl<'a> StoreQueryEngine<'a> {
             };
             let (from, to) = req.query;
             let repo_root = self.latest_repo_root()?;
-            let from_norm = crate::path_norm::normalize_query_target(&from, repo_root.as_deref());
-            let to_norm = crate::path_norm::normalize_query_target(&to, repo_root.as_deref());
-            let from = from_norm.as_str();
-            let to = to_norm.as_str();
+            let from_norm =
+                crate::path_norm::normalize_query_target(from.trim(), repo_root.as_deref());
+            let to_norm = crate::path_norm::normalize_query_target(to.trim(), repo_root.as_deref());
+            let from = from_norm.trim();
+            let to = to_norm.trim();
             if from.is_empty() || to.is_empty() {
                 return Ok(unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: "scoped trace endpoints must not be empty".to_string(),
+                    reason: "scoped trace endpoints must not be empty; pass a symbol name, file \
+path, or `file::symbol` for both `from` and `to`"
+                        .to_string(),
                 }));
             }
             // `trace X X` walked the graph from `X` looking for `X`, never counted
@@ -3359,14 +3363,21 @@ impl<'a> StoreQueryEngine<'a> {
             .iter()
             .map(|(symbol, _)| symbol.clone())
             .collect();
+        let mut node_conf: BTreeMap<String, f32> = walk
+            .seeds
+            .iter()
+            .map(|(symbol, _)| (symbol.clone(), 1.0_f32))
+            .collect();
         let mut frontier: Vec<String> = visited.iter().cloned().collect();
         let mut checked = 0usize;
         for depth in 1..=depth_cap {
             self.cancel.check()?;
             let mut members: BTreeSet<(String, String)> = BTreeSet::new();
             let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut band_confidences: BTreeMap<String, f32> = BTreeMap::new();
             let mut lowest: Option<f32> = None;
             for node in &frontier {
+                let parent_conf = node_conf.get(node).copied().unwrap_or(1.0);
                 for id in index.into_target_symbol(node).iter().copied() {
                     self.cancel.check_every(checked)?;
                     checked = checked.wrapping_add(1);
@@ -3374,7 +3385,16 @@ impl<'a> StoreQueryEngine<'a> {
                         continue;
                     }
                     let source_symbol = index.source_symbol(id);
-                    if visited.contains(source_symbol) || seen.contains(source_symbol) {
+                    if visited.contains(source_symbol) {
+                        continue;
+                    }
+                    let edge_conf = index.confidence(id);
+                    let path_conf = parent_conf.min(edge_conf);
+                    if seen.contains(source_symbol) {
+                        band_confidences
+                            .entry(source_symbol.to_string())
+                            .and_modify(|c| *c = c.max(path_conf))
+                            .or_insert(path_conf);
                         continue;
                     }
                     // The cap is a *withholding*, recorded as one. A radius
@@ -3391,10 +3411,10 @@ impl<'a> StoreQueryEngine<'a> {
                     // reached symbol to the wrong one puts the wrong test in
                     // the answer.
                     members.insert((source_symbol.to_string(), index.source_file(id).to_string()));
-                    let confidence = index.confidence(id);
+                    band_confidences.insert(source_symbol.to_string(), path_conf);
                     lowest = Some(match lowest {
-                        Some(current) => current.min(confidence),
-                        None => confidence,
+                        Some(current) => current.min(edge_conf),
+                        None => edge_conf,
                     });
                 }
             }
@@ -3404,9 +3424,13 @@ impl<'a> StoreQueryEngine<'a> {
             walk.total_impacted = walk
                 .total_impacted
                 .saturating_add(u32::try_from(seen.len()).unwrap_or(u32::MAX));
+            for (sym, conf) in &band_confidences {
+                node_conf.insert(sym.clone(), *conf);
+            }
             walk.bands.push(BlastBand {
                 depth,
                 members,
+                node_confidences: band_confidences,
                 lowest_confidence: lowest,
                 node_count: u32::try_from(seen.len()).unwrap_or(u32::MAX),
             });
@@ -6304,9 +6328,9 @@ impl<'a> StoreQueryEngine<'a> {
                 self.store
                     .callers_page(&at_risk, canonical_path, min_confidence)?
             };
-            let (caller_edges, total_unfiltered) = match page {
-                Some(page) => (page.callers, page.total_unfiltered),
-                None => (Vec::new(), 0),
+            let (caller_edges, total_unfiltered, generation) = match page {
+                Some(page) => (page.callers, page.total_unfiltered, Some(page.generation)),
+                None => (Vec::new(), 0, None),
             };
             let callers: Vec<PreviewCaller> = caller_edges
                 .into_iter()
@@ -6358,6 +6382,28 @@ against nothing and no symbol can be reported as removed; this is not a clean de
                 None => (true, degraded_reason),
             };
 
+            let mut broken_callers = budget_take(callers, token_budget, |_| PREVIEW_CALLER_TOKENS);
+            // Match `Engine::impact` honesty guarantees: when at-risk symbols
+            // exist on an indexed generation, attach unresolved namesake
+            // candidates and corpus parse failures so zero confident callers
+            // cannot masquerade as a proven-safe edit.
+            if delta_available && !at_risk.is_empty() {
+                if let Some(generation) = generation {
+                    let starts: Vec<(String, String)> = at_risk
+                        .iter()
+                        .map(|qualified| (qualified.clone(), canonical_path.to_string()))
+                        .collect();
+                    self.attach_unresolved_namesakes_for_starts(
+                        generation,
+                        &at_risk,
+                        &starts,
+                        token_budget,
+                        &mut broken_callers,
+                    )?;
+                    self.note_failed_parses(&mut broken_callers)?;
+                }
+            }
+
             Ok(PreviewReport {
                 file_path: canonical_path.to_string(),
                 parse_status,
@@ -6368,7 +6414,7 @@ against nothing and no symbol can be reported as removed; this is not a clean de
                 symbols,
                 bodies_not_compared,
                 ambiguous_callers,
-                broken_callers: budget_take(callers, token_budget, |_| PREVIEW_CALLER_TOKENS),
+                broken_callers,
             })
         })
     }

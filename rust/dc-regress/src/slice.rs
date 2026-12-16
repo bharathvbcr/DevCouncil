@@ -739,11 +739,13 @@ mod tests {
                 qualified_name: "src/lib.rs::caller".to_string(),
                 file_path: "src/lib.rs".to_string(),
                 distance: 1,
+                confidence: 1.0,
             }],
             callees: vec![ConeEntry {
                 qualified_name: "src/lib.rs::helper".to_string(),
                 file_path: "src/lib.rs".to_string(),
                 distance: 1,
+                confidence: 1.0,
             }],
         };
 

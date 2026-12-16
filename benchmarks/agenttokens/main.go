@@ -38,6 +38,7 @@ func main() {
 		}
 		err = launch(args[0])
 	case "prepare", "smoke", "validate", "run", "analyze":
+		fmt.Fprintln(os.Stderr, "agenttokens: DEPRECATED — DevMap lift evaluation has moved to bharathvbcr/Manvi (manvi/cmd/manvibench --devmap-mode=off|on); see docs/research/devmap-agent-lift.md")
 		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 		c := defaultConfig()
 		c.bind(fs)

@@ -209,6 +209,8 @@ mod ruby_attributes_are_methods;
 #[cfg(feature = "parse")]
 mod rust_accuracy_core;
 #[cfg(feature = "parse")]
+mod rust_call_result_unwrap_try_propagation;
+#[cfg(feature = "parse")]
 mod rust_deref_fields_and_weak_upgrades;
 #[cfg(feature = "parse")]
 mod rust_glob_publication;

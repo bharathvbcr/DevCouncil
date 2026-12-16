@@ -46,6 +46,22 @@ pub(crate) enum DaemonQueryOutcome {
     Fallback,
 }
 
+/// Verify that a daemon answer actually honored an `access_modes` filter.
+///
+/// Older daemons ignore unknown request fields and return unfiltered edges
+/// without an `access_accounting` object. When `access_modes_requested` is
+/// true, requiring `access_accounting` to be an object ensures the CLI falls
+/// back to local store execution rather than returning unfiltered results.
+pub(crate) fn daemon_answer_honored_access_modes(
+    value: &Value,
+    access_modes_requested: bool,
+) -> bool {
+    if !access_modes_requested {
+        return true;
+    }
+    value.get("access_accounting").is_some_and(Value::is_object)
+}
+
 /// Probe and query the repository's resident `devmap serve` daemon for a
 /// supported read command. Never opens SQLite.
 pub(crate) fn try_query(cli: &Cli, request: Value) -> DaemonQueryOutcome {

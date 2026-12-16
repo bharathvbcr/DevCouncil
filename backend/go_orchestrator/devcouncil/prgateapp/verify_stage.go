@@ -261,19 +261,20 @@ func (s *Server) buildVerifyCheckRun(ctx context.Context, headSHA string, report
 	}
 
 	summary := b.String()
-	if s.cfg.Scrubber != nil {
-		scrubbed, err := s.cfg.Scrubber.Scrub(ctx, summary)
-		if err != nil {
-			conclusion = "failure"
-			title = "DevCouncil Verify: egress scrubbing failed (failing closed)"
-			summary = "Egress redaction failed while rendering the Manvi verification summary; failing closed."
-		} else {
-			summary = scrubbed
+	scrubbed, err := s.cfg.Scrubber.Scrub(ctx, summary)
+	if err != nil {
+		return CheckRunRequest{
+			Name:       VerifyCheckRunName,
+			HeadSHA:    headSHA,
+			Status:     "completed",
+			Conclusion: "failure",
+			Output: CheckRunOutput{
+				Title:   "DevCouncil Verify: egress scrubbing failed (failing closed)",
+				Summary: "Egress redaction failed while rendering the Manvi verification summary; failing closed.",
+			},
 		}
 	}
-	if len(summary) > MaxCheckRunSummaryBytes {
-		summary = summary[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
-	}
+	summary = enforceMaxSummaryBytes(scrubbed)
 
 	var annotations []CheckRunAnnotation
 	for _, g := range report.Gaps {
