@@ -1808,10 +1808,11 @@ async fn mcp_stacked_graph_tools_merge_delta_with_zero_writes_and_refuse_legacy_
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// MCP `dead` over a lane must not list a base cycle the delta deleted: the
-/// base's cluster scan is dropped and the answer says so.
+/// MCP `dead` over a lane recomputes abandoned cycles over the merged graph
+/// when the delta has changes: deleting a base cycle's file removes it from
+/// `dead_clusters` without dropping the cluster scan.
 #[tokio::test]
-async fn mcp_dead_over_a_lane_drops_the_cluster_scan_when_the_delta_deletes_the_cycle() {
+async fn mcp_dead_over_a_lane_recomputes_the_cluster_scan_when_the_delta_deletes_the_cycle() {
     fn git(cwd: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid"])
@@ -1891,10 +1892,14 @@ async fn mcp_dead_over_a_lane_drops_the_cluster_scan_when_the_delta_deletes_the_
     // Since #298 a dirty lane recomputes the cluster scan over the merged
     // graph instead of dropping the base's scan with a reason, so the deleted
     // cycle is answered as a completed pass that found none, not as missing.
-    assert_eq!(structured(&after)["dead_clusters"], json!([]), "{after}");
+    assert_eq!(
+        structured(&after)["dead_clusters"],
+        json!([]),
+        "the recomputed cluster scan must be empty after deleting the cycle: {after}"
+    );
     assert!(
         structured(&after).get("dead_clusters_incomplete").is_none(),
-        "{after}"
+        "the cluster scan was recomputed over the merged graph, not dropped: {after}"
     );
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -640,8 +640,9 @@ fn dead_clusters_shares_liveness_guards_and_module_private_semantics() {
     );
 
     // 3. A call-blind file's cycle is excluded from dead_clusters and unreachable_files.
-    //    CFML is the linked grammar with no call extractor; `hcl`, used here
-    //    before, gained one in #192 and is no longer call-blind.
+    //    CFML is a linked grammar with no call extractor; `hcl`, used here
+    //    before, gained one in #192 and is no longer call-blind, and COBOL is
+    //    not linked at all, so no grammar reads it.
     let (mut cb_ext, cb_res) = resolve(&[("blind.py", ABANDONED)]);
     cb_ext[0].language = "cfml".to_string();
     assert!(

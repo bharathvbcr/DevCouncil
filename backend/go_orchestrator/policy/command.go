@@ -979,8 +979,15 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 // segment words already split for the harness-only and remote pull-request
 // rules, which are the words shellCommandStrings reads.
 func gitSafetyAt(normalized, taskID string, depth int, clause *clauseSegments) (Decision, bool) {
-	if d, fired := gitSafetyLine(normalized, taskID); fired {
-		return d, true
+	// A soft refusal or a warning for the line must not hide a hard refusal
+	// for a command string it runs, so only a hard one ends the search; the
+	// first of the others, the one reported before, is reported at the end.
+	var held firstGitSafety
+	if d, ok := gitSafetyLine(normalized, taskID); ok {
+		if refusesForWhatItDoes(d) {
+			return d, true
+		}
+		held.note(d)
 	}
 	var bodies []string
 	if clause != nil && clause.clause == normalized {
@@ -991,17 +998,35 @@ func gitSafetyAt(normalized, taskID string, depth int, clause *clauseSegments) (
 	for _, body := range bodies {
 		if depth >= maxHarnessDepth {
 			if strings.Contains(strings.ToLower(body), "git") {
-				return deny(RuleCommandRemotePush,
+				held.note(deny(RuleCommandRemotePush,
 					"A git command nested more than four command strings deep cannot be read to the end, so the gate "+
-						"cannot tell it is not a push; remote git pushes require explicit authorization.", normalized, taskID), true
+						"cannot tell it is not a push; remote git pushes require explicit authorization.", normalized, taskID))
+				break
 			}
 			continue
 		}
-		if d, fired := gitSafetyAt(collapseSpaces(body), taskID, depth+1, nil); fired {
-			return d, true
+		if d, ok := gitSafetyAt(collapseSpaces(body), taskID, depth+1, nil); ok {
+			if refusesForWhatItDoes(d) {
+				return d, true
+			}
+			held.note(d)
 		}
 	}
-	return Decision{}, false
+	return held.d, held.ok
+}
+
+// firstGitSafety holds the first git-safety verdict that did not end the
+// search (a soft refusal or a warning). It is reported only when no reading
+// finds a hard refusal; which of the others is reported is unchanged.
+type firstGitSafety struct {
+	d  Decision
+	ok bool
+}
+
+func (f *firstGitSafety) note(d Decision) {
+	if !f.ok {
+		f.d, f.ok = d, true
+	}
 }
 
 // shellCommandStrings returns the arguments of a line that a program in it
@@ -1087,9 +1112,18 @@ func gitSafetyLine(normalized, taskID string) (Decision, bool) {
 			add(stripped)
 		}
 	}
+	// Only a hard refusal ends the search: a soft refusal or a warning from
+	// one reading (a push that another reading would call a dry run) must not
+	// hide a hard refusal from a later reading or from the hook-bypass rules
+	// below (`env -i git push … -n 3>&-…` both pushes and clears the managed
+	// hooks). The first of the others is reported at the end.
+	var held firstGitSafety
 	for _, variant := range variants {
-		if d, fired := gitSafetyVariant(strings.ToLower(variant), taskID); fired {
-			return d, true
+		if d, ok := gitSafetyVariant(strings.ToLower(variant), taskID); ok {
+			if refusesForWhatItDoes(d) {
+				return d, true
+			}
+			held.note(d)
 		}
 	}
 	// The hook-bypass readings below find `git` by its position in a command,
@@ -1116,7 +1150,7 @@ func gitSafetyLine(normalized, taskID string) (Decision, bool) {
 			return deny(RuleCommandBypassFlag, fmt.Sprintf("Raw git plumbing (`git %s`) bypasses verification hooks and is not allowed.", sub), normalized, taskID), true
 		}
 	}
-	return Decision{}, false
+	return held.d, held.ok
 }
 
 // gitDirectoryEscape reports whether a git invocation redirects itself at a

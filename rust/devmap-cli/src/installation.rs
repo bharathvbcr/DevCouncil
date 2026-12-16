@@ -382,6 +382,19 @@ struct McpConfigSite {
     project_scoped: bool,
 }
 
+impl McpConfigSite {
+    /// True when this site is a Claude Code global config document
+    /// (`~/.claude.json` or a sibling profile's `~/.claude-*/.claude.json`)
+    /// that carries both top-level `mcpServers` and per-project
+    /// `projects.<repo>.mcpServers`.
+    fn is_claude_global_config(&self) -> bool {
+        matches!(self.host, Some(McpHost::ClaudeCode(_)))
+            && !self.plugin
+            && !self.claude_project_mcp
+            && !self.project_scoped
+    }
+}
+
 /// Marketplace-root `.mcp.json` files from the bundle layout before the plugin
 /// moved into its own `<out>/devmap/` directory. No host loads a file at a
 /// marketplace root; the in-place plugin a local marketplace does load is
@@ -694,7 +707,7 @@ fn json_command_and_args(entry: &serde_json::Value) -> Vec<String> {
 fn host_devmap_entries(home: Option<&Path>, cwd: &Path) -> HostEntries {
     let mut found = HostEntries::default();
     for site in host_mcp_config_sites(home, cwd) {
-        let Some(host) = site.host else { continue };
+        let Some(ref host) = site.host else { continue };
         let rewrite = host.rewrite_host();
         match site.format {
             McpConfigFormat::JsonMcpServers => {
@@ -706,15 +719,21 @@ fn host_devmap_entries(home: Option<&Path>, cwd: &Path) -> HostEntries {
                 {
                     continue;
                 }
-                let Some(entry) = value.pointer("/mcpServers/devmap") else {
-                    continue;
+                let filter = if site.is_claude_global_config() {
+                    claude::config_scope::ProjectFilter::Matching(cwd)
+                } else {
+                    claude::config_scope::ProjectFilter::None
                 };
-                found.entries.push(HostEntry {
-                    at: site.path.display().to_string(),
-                    rewrite,
-                    hook: false,
-                    words: json_command_and_args(entry),
-                });
+                for scoped in
+                    claude::config_scope::server_entries(&value, claude::MCP_SERVER_NAME, filter)
+                {
+                    found.entries.push(HostEntry {
+                        at: scoped.scope.label_for(&site.path.display().to_string()),
+                        rewrite,
+                        hook: false,
+                        words: json_command_and_args(scoped.entry),
+                    });
+                }
             }
             McpConfigFormat::JsonBareMap => {
                 let Some(value) = found.read_json(&site.path) else {
@@ -1506,30 +1525,18 @@ fn read_server_commands_from_site(
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
                 return out;
             };
-            if let Some(cmd) = value
-                .get("mcpServers")
-                .and_then(|s| s.get(server_name))
-                .and_then(|e| e.get("command"))
-                .and_then(serde_json::Value::as_str)
-            {
-                out.push((site.label.clone(), cmd.to_string()));
-            }
-            if let Some(projects) = value.get("projects").and_then(serde_json::Value::as_object) {
-                let mut project_keys: Vec<&String> = projects.keys().collect();
-                project_keys.sort();
-                for project_key in project_keys {
-                    if let Some(cmd) = projects
-                        .get(project_key)
-                        .and_then(|p| p.get("mcpServers"))
-                        .and_then(|s| s.get(server_name))
-                        .and_then(|e| e.get("command"))
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        out.push((
-                            format!("{} [project: {project_key}]", site.label),
-                            cmd.to_string(),
-                        ));
-                    }
+            let filter = if site.is_claude_global_config() {
+                claude::config_scope::ProjectFilter::All
+            } else {
+                claude::config_scope::ProjectFilter::None
+            };
+            for scoped in claude::config_scope::server_entries(&value, server_name, filter) {
+                if let Some(cmd) = scoped
+                    .entry
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    out.push((scoped.scope.label_for(&site.label), cmd.to_string()));
                 }
             }
         }
@@ -1719,6 +1726,10 @@ struct DetectedProvider {
     /// `WAYLODE_MCP_NO_DEVMAP=1` (or legacy `GITPULSE_MCP_NO_DEVMAP=1`), which
     /// embeds the 11 `devmap_*` tools alongside Waylode's own tools.
     embedded: bool,
+    /// When the provider came from Claude Code's local-scope
+    /// `projects.<key>.mcpServers` map in `~/.claude.json`, carries `<key>` so
+    /// inventory labels tag it as `[project: <key>]`.
+    project_key: Option<String>,
 }
 
 fn is_truthy_env_flag(value: &str) -> bool {
@@ -1797,6 +1808,7 @@ fn entry_disabled_json(entry: &serde_json::Value, is_opencode: bool) -> bool {
 fn detect_json_server_map_providers(
     servers: &serde_json::Map<String, serde_json::Value>,
     site: &McpConfigSite,
+    project_key: Option<&str>,
     found: &mut Vec<DetectedProvider>,
 ) {
     for (name, entry) in servers {
@@ -1816,6 +1828,7 @@ fn detect_json_server_map_providers(
                 server_name: name.clone(),
                 pinned: integrate::entry_is_pinned(entry),
                 embedded: false,
+                project_key: project_key.map(str::to_string),
             });
         } else if command.is_some_and(|cmd| command_is_embedded_devmap_host(cmd, &args))
             && !site.profile_disables_embedded_devmap
@@ -1825,12 +1838,13 @@ fn detect_json_server_map_providers(
                 server_name: name.clone(),
                 pinned: false,
                 embedded: true,
+                project_key: project_key.map(str::to_string),
             });
         }
     }
 }
 
-fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
+fn detect_devmap_providers(site: &McpConfigSite, cwd: &Path) -> Vec<DetectedProvider> {
     let Ok(text) = integrate::read_host_config(&site.path) else {
         return Vec::new();
     };
@@ -1840,13 +1854,19 @@ fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
                 return Vec::new();
             };
-            let Some(servers) = value
-                .get("mcpServers")
-                .and_then(serde_json::Value::as_object)
-            else {
-                return Vec::new();
+            let filter = if site.is_claude_global_config() {
+                claude::config_scope::ProjectFilter::Matching(cwd)
+            } else {
+                claude::config_scope::ProjectFilter::None
             };
-            detect_json_server_map_providers(servers, site, &mut found);
+            for scoped in claude::config_scope::mcp_server_maps(&value, filter) {
+                detect_json_server_map_providers(
+                    scoped.servers,
+                    site,
+                    scoped.scope.project_key(),
+                    &mut found,
+                );
+            }
         }
         McpConfigFormat::JsonBareMap => {
             let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -1855,7 +1875,7 @@ fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
             let Some(servers) = value.as_object() else {
                 return Vec::new();
             };
-            detect_json_server_map_providers(servers, site, &mut found);
+            detect_json_server_map_providers(servers, site, None, &mut found);
         }
         McpConfigFormat::TomlMcpServers => {
             let Ok(table) = text.parse::<toml::Table>() else {
@@ -1887,6 +1907,7 @@ fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
                         server_name: name.clone(),
                         pinned,
                         embedded: false,
+                        project_key: None,
                     });
                 } else if command.is_some_and(|cmd| command_is_embedded_devmap_host(cmd, &args))
                     && !env_disables_embedded_devmap_toml(entry_table)
@@ -1895,6 +1916,7 @@ fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
                         server_name: name.clone(),
                         pinned: false,
                         embedded: true,
+                        project_key: None,
                     });
                 }
             }
@@ -1934,6 +1956,7 @@ fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
                         server_name: name.clone(),
                         pinned,
                         embedded: false,
+                        project_key: None,
                     });
                 } else if command.is_some_and(|cmd| command_is_embedded_devmap_host(cmd, &args))
                     && !site.profile_disables_embedded_devmap
@@ -1943,6 +1966,7 @@ fn detect_devmap_providers(site: &McpConfigSite) -> Vec<DetectedProvider> {
                         server_name: name.clone(),
                         pinned: false,
                         embedded: true,
+                        project_key: None,
                     });
                 }
             }
@@ -1980,12 +2004,14 @@ fn mcp_registration_inventory_of(
         if !site.path.is_file() {
             continue;
         }
-        for provider in detect_devmap_providers(site) {
+        for provider in detect_devmap_providers(site, cwd) {
             let rejected = site.claude_project_mcp
                 && claude::claude_project_server_rejected(home, cwd, &provider.server_name);
             let effective_host = if rejected { None } else { site.host.as_ref() };
             let mut label = if rejected {
                 format!("{} (rejected by disabledMcpjsonServers)", site.label)
+            } else if let Some(project_key) = &provider.project_key {
+                claude::config_scope::McpScope::Project(project_key.clone()).label_for(&site.label)
             } else {
                 site.label.clone()
             };
@@ -2243,11 +2269,12 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
             .is_some()
     };
     let registers_global = |config: &serde_json::Value| {
-        has_devmap(config.get("mcpServers"))
-            || config
-                .get("projects")
-                .and_then(|projects| projects.get(cwd.to_str()?))
-                .is_some_and(|project| has_devmap(project.get("mcpServers")))
+        !claude::config_scope::server_entries(
+            config,
+            claude::MCP_SERVER_NAME,
+            claude::config_scope::ProjectFilter::Matching(cwd),
+        )
+        .is_empty()
     };
     let unchecked_registration = |error: String| {
         format!(
@@ -2371,6 +2398,61 @@ pub(crate) fn profile_hooks_warning(cwd: &Path) -> Option<String> {
         config_dir.display(),
         registration_path.display()
     ))
+}
+
+/// Whether a DevMap `UserPromptSubmit` hook is configured for `cwd` in the
+/// active Claude profile, project `.claude/settings*.json`, an enabled Claude
+/// DevMap plugin, or a project `.codex-plugin/hooks/hooks.json`. Read-only.
+pub(crate) fn user_prompt_submit_configured(cwd: &Path) -> bool {
+    let project_settings = cwd.join(".claude");
+    let mut settings_docs = vec![
+        project_settings.join("settings.json"),
+        project_settings.join("settings.local.json"),
+        cwd.join(".codex-plugin").join("hooks").join("hooks.json"),
+    ];
+    let mut plugin_docs = Vec::new();
+    if let Some(home) = user_home_dir() {
+        let config_dir = claude::claude_config_dir(&home);
+        settings_docs.push(config_dir.join("settings.json"));
+        let install = claude::claude_plugin_install(&home);
+        if install.enabled == Some(true) {
+            for plugin in &install.loaded {
+                plugin_docs.push(plugin.dir.join("hooks").join("hooks.json"));
+            }
+        }
+    }
+    user_prompt_submit_configured_in(&settings_docs, &plugin_docs)
+}
+
+/// [`user_prompt_submit_configured`] over explicit settings and plugin hook
+/// documents.
+pub(crate) fn user_prompt_submit_configured_in(
+    settings_docs: &[PathBuf],
+    plugin_docs: &[PathBuf],
+) -> bool {
+    let read_hooks = |path: &Path| -> Option<serde_json::Value> {
+        let text = integrate::read_host_config(path).ok()?;
+        let config: serde_json::Value = serde_json::from_str(&text).ok()?;
+        config.get("hooks").cloned()
+    };
+    for path in settings_docs {
+        if let Some(hooks) = read_hooks(path) {
+            if hooks
+                .get("UserPromptSubmit")
+                .is_some_and(|entry| entry.to_string().contains("devmap"))
+            {
+                return true;
+            }
+        }
+    }
+    for path in plugin_docs {
+        if let Some(hooks) = read_hooks(path) {
+            if hooks.get("UserPromptSubmit").is_some() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Dev Map's PostToolUse hook is installed with a matcher older than the one
@@ -2520,7 +2602,7 @@ struct PluginHealth {
 /// Compare embedded plugin skills and binary assets in `plugin_dir` against the
 /// digests embedded in this binary. Returns relative paths of missing or
 /// differing files.
-fn plugin_content_digest_drift(plugin_dir: &Path) -> Vec<String> {
+pub(crate) fn plugin_content_digest_drift(plugin_dir: &Path) -> Vec<String> {
     let mut drifted = Vec::new();
     let skills_root = plugin_dir.join("skills");
     if skills_root.is_dir() {
@@ -3200,6 +3282,209 @@ export const Hook = async () => ({
         let posix_found = resolve_devmap_in_path_dirs([dir_a, dir_b], false);
         assert_eq!(posix_found.len(), 1, "posix_found = {posix_found:?}");
         assert_eq!(posix_found[0], bin_b.canonicalize().unwrap());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_scope_claude_entries_are_detected_for_duplicates_symlinks_and_sibling_profiles() {
+        let base =
+            std::env::temp_dir().join(format!("devmap-local-scope-doctor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let repo = base.join("repo");
+        let other_repo = base.join("other-repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&other_repo).unwrap();
+
+        // Set up an enabled Dev Map plugin in default ~/.claude and in sibling ~/.claude-seat.
+        for profile_dir in [home.join(".claude"), home.join(".claude-seat")] {
+            let plugin_dir = profile_dir
+                .join("plugins")
+                .join("cache")
+                .join(claude::MARKETPLACE_NAME)
+                .join(claude::PLUGIN_NAME)
+                .join("1.0.0");
+            std::fs::create_dir_all(&plugin_dir).unwrap();
+            std::fs::write(
+                plugin_dir.join(".mcp.json"),
+                r#"{"mcpServers":{"devmap":{"command":"/opt/plugin/devmap","args":["mcp"]}}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                profile_dir.join("plugins").join("installed_plugins.json"),
+                serde_json::json!({
+                    "plugins": {
+                        format!("{}@{}", claude::PLUGIN_NAME, claude::MARKETPLACE_NAME): [{
+                            "installPath": plugin_dir.display().to_string()
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                profile_dir.join("settings.json"),
+                serde_json::json!({
+                    "enabledPlugins": {
+                        format!("{}@{}", claude::PLUGIN_NAME, claude::MARKETPLACE_NAME): true
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+
+        let repo_key = format!("{}/", repo.display());
+        let other_key = other_repo.display().to_string();
+        std::fs::write(
+            home.join(".claude.json"),
+            serde_json::json!({
+                "projects": {
+                    repo_key.clone(): {
+                        "mcpServers": {
+                            "devmap": { "command": "/opt/local/devmap", "args": ["mcp"] }
+                        }
+                    },
+                    other_key.clone(): {
+                        "mcpServers": {
+                            "devmap": { "command": "/opt/other/devmap", "args": ["mcp"] }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Sibling profile registers local-scope devmap for the same repo.
+        std::fs::write(
+            home.join(".claude-seat").join(".claude.json"),
+            serde_json::json!({
+                "projects": {
+                    repo.display().to_string(): {
+                        "mcpServers": {
+                            "devmap": { "command": "/opt/seat/devmap", "args": ["mcp"] }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let inventory = mcp_registration_inventory_for(Some(&home), &repo);
+        let global = inventory["global"].as_array().unwrap();
+        assert!(
+            global.iter().any(|row| {
+                row["label"]
+                    .as_str()
+                    .is_some_and(|l| l == format!("~/.claude.json [project: {repo_key}]"))
+            }),
+            "expected tagged local-scope row in global inventory: {inventory}"
+        );
+        assert!(
+            global.iter().any(|row| {
+                row["label"].as_str().is_some_and(|l| {
+                    l == format!("~/.claude-seat/.claude.json [project: {}]", repo.display())
+                })
+            }),
+            "expected sibling-profile local-scope row in global inventory: {inventory}"
+        );
+        assert!(
+            !global.iter().any(|row| {
+                row["label"]
+                    .as_str()
+                    .is_some_and(|l| l.contains(&other_key))
+            }),
+            "unrelated project must not appear in repo inventory: {inventory}"
+        );
+
+        let warning = duplicate_registration_message(&inventory)
+            .expect("expected duplicate warning for local-scope entry beside enabled plugin");
+        assert!(
+            warning.contains(&format!("[project: {repo_key}]")),
+            "warning = {warning}"
+        );
+        assert!(
+            warning.contains("claude-code (.claude-seat)"),
+            "expected sibling profile duplicate in warning: {warning}"
+        );
+
+        #[cfg(unix)]
+        {
+            let link_repo = base.join("repo-symlink");
+            std::os::unix::fs::symlink(&repo, &link_repo).unwrap();
+            let sym_inventory = mcp_registration_inventory_for(Some(&home), &link_repo);
+            let sym_warning = duplicate_registration_message(&sym_inventory)
+                .expect("symlinked cwd must still detect local-scope duplicate");
+            assert!(sym_warning.contains(&format!("[project: {repo_key}]")));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_scope_claude_command_defects_are_flagged() {
+        let base =
+            std::env::temp_dir().join(format!("devmap-local-scope-defect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let repo_key = repo.display().to_string();
+        let in_repo_bin = repo.join("target").join("debug").join("devmap");
+        std::fs::write(
+            home.join(".claude.json"),
+            serde_json::json!({
+                "projects": {
+                    repo_key.clone(): {
+                        "mcpServers": {
+                            "devmap": { "command": "./devmap", "args": ["mcp"] }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let entries = host_devmap_entries(Some(&home), &repo);
+        let warning = command_defects(&entries, Some(&home), Some(&repo))
+            .expect("expected relative command defect on local-scope entry");
+        assert!(
+            warning.contains(&format!("[project: {repo_key}]")),
+            "warning = {warning}"
+        );
+
+        // Also check an in-repo absolute command under local scope.
+        std::fs::write(
+            home.join(".claude.json"),
+            serde_json::json!({
+                "projects": {
+                    repo_key.clone(): {
+                        "mcpServers": {
+                            "devmap": {
+                                "command": in_repo_bin.display().to_string(),
+                                "args": ["mcp"]
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let entries = host_devmap_entries(Some(&home), &repo);
+        let warning = command_defects(&entries, Some(&home), Some(&repo))
+            .expect("expected in-repo command defect on local-scope entry");
+        assert!(
+            warning.contains(&format!("[project: {repo_key}]")),
+            "warning = {warning}"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

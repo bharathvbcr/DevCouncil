@@ -40,6 +40,8 @@ func FixedGapMessage(gapType string) string {
 		return "Changed symbol lies outside the planned DevMap dependency cone."
 	case "rigor_check_unavailable":
 		return "Required verification gate could not run."
+	case GapTypeSymbolCollision:
+		return "Changed symbol overlaps with an active branch claim in refs/notes/waylode-claims."
 	case "breaking_symbol_removed":
 		return "Removed symbol still has un-updated callers in the repository."
 	case "breaking_signature_change":
@@ -85,6 +87,10 @@ func FixedDegradedMessage(code string) string {
 		return "Stub AST parser degraded on one or more files; weaker line checks used."
 	case verify.DegradedBinarySecretScanSkipped:
 		return "Secret scan could not read one or more binary files."
+	case verify.DegradedCoverageNotMeasured:
+		return "Diff coverage enforcement is enabled, but coverage was not measured."
+	case DegradedCollisionCheckIncomplete:
+		return "Cross-branch symbol collision check could not complete; claims in refs/notes/waylode-claims were not fully verified."
 	case "store_schema_mismatch", "breaking_store_schema_mismatch":
 		return "DevMap store schema version does not match breaking-change engine; rebuild index."
 	case "breaking_check_unavailable":
@@ -264,6 +270,32 @@ func Evaluate(in EvalInput) Report {
 		}
 		findings = append(findings, item)
 		advisoryCount++
+	}
+
+	if in.Collisions != nil {
+		for _, c := range in.Collisions.Collisions {
+			redactedPath := redactSecretPath(c.Path)
+			shortHash := strings.TrimPrefix(c.SymbolHash, "sha256:")
+			if len(shortHash) > 12 {
+				shortHash = shortHash[:12]
+			}
+			blocking := mode == "enforce"
+			item := FindingItem{
+				ID:         fmt.Sprintf("%s:%s:%s", GapTypeSymbolCollision, redactedPath, shortHash),
+				GapType:    GapTypeSymbolCollision,
+				Severity:   "high",
+				Blocking:   blocking,
+				HardSafety: false,
+				Path:       redactedPath,
+				Message:    FixedGapMessage(GapTypeSymbolCollision),
+			}
+			findings = append(findings, item)
+			if blocking {
+				blockingCount++
+			} else {
+				advisoryCount++
+			}
+		}
 	}
 
 	sort.Slice(stubAllowed, func(i, j int) bool {
@@ -546,6 +578,12 @@ func Evaluate(in EvalInput) Report {
 		}
 	}
 
+	if in.Collisions != nil && in.Collisions.Incomplete {
+		degraded = append(degraded, DegradedItem{
+			Code:    DegradedCollisionCheckIncomplete,
+			Message: FixedDegradedMessage(DegradedCollisionCheckIncomplete),
+		})
+	}
 	degraded = sortDegradedItems(degraded)
 
 	var notices []NoticeItem
@@ -632,6 +670,9 @@ func Evaluate(in EvalInput) Report {
 	}
 	if diffCheckQ != nil {
 		gatesRun = append(gatesRun, "devmap_diff_check")
+	}
+	if in.Collisions != nil && in.Collisions.Checked && in.Collisions.NotesRefFound {
+		gatesRun = append(gatesRun, "symbol_collisions")
 	}
 	sort.Strings(gatesRun)
 

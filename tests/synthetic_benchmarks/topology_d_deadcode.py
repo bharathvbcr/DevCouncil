@@ -1,144 +1,215 @@
 """Topology-D: Dead-Code Island & Cluster.
 
-Exactly 100 dead symbols partitioned across four distinct topology patterns:
-- Pattern 1: 40 isolated, unexported leaf functions.
-- Pattern 2: 10 mutually recursive function pairs (20 symbols: f <-> g) with 0 inbound callers.
-- Pattern 3: 20 unreferenced structures and methods.
-- Pattern 4: 20 symbols in an isolated private module cluster.
-Total: 100 dead symbols.
-Plus active, live application entry points and services.
-Asserts:
-- Mutual recursion does NOT trick liveness propagation into marking dead clusters as alive.
-- Exactly 100 symbols classified as DeadHigh.
-- Zero false positives on active live symbols.
+Generates a real Go library package containing:
+- Live application graph: 20 exported entrypoints calling 50 unexported live
+  service functions and an internal live holder type.
+- Exactly 100 unexported dead symbols across four distinct topology patterns:
+  - Pattern 1: 40 isolated, unexported leaf functions.
+  - Pattern 2: 10 mutually recursive function pairs (20 symbols: a <-> b).
+  - Pattern 3: 10 unreferenced unexported structs + 10 unreferenced unexported
+    methods (20 symbols).
+  - Pattern 4: 20 unexported functions in an isolated private ring cluster.
+
+Builds the repository with `devmap build` and runs `devmap dead --json` to
+verify 1.0 precision, 1.0 recall, mutual recursion detection, and isolated
+cluster detection.
 """
 
-from typing import Dict, List, Set, Tuple
+from __future__ import annotations
 
+from pathlib import Path
+import tempfile
+from typing import Any, Dict, List, Optional, Set
 
-class SymbolNode:
-    def __init__(self, name: str, is_entrypoint: bool = False, pattern: str = None):
-        self.name = name
-        self.is_entrypoint = is_entrypoint
-        self.pattern = pattern
-        self.callers: Set[str] = set()
-        self.callees: Set[str] = set()
+from devmap_runner import build_index, resolve_devmap_bin, run_devmap
 
 
 class TopologyDDeadcode:
-    def __init__(self):
-        self.symbols: Dict[str, SymbolNode] = {}
-        self.ground_truth_dead: Set[str] = set()
+    def __init__(self, devmap_bin: Optional[str] = None):
+        self.devmap_bin = resolve_devmap_bin(devmap_bin)
         self.ground_truth_live: Set[str] = set()
-        self.build()
+        self.ground_truth_dead: Set[str] = set()
+        self.mutual_recursion_symbols: Set[str] = set()
+        self.cluster_symbols: Set[str] = set()
+        self._init_ground_truth()
 
-    def add_edge(self, caller: str, callee: str):
-        if caller in self.symbols and callee in self.symbols:
-            self.symbols[caller].callees.add(callee)
-            self.symbols[callee].callers.add(caller)
-
-    def build(self):
-        # 1. Live Application Graph (Entrypoint -> Services -> Handlers)
+    def _init_ground_truth(self) -> None:
         for i in range(20):
-            sym = f"live_entry_{i}"
-            self.symbols[sym] = SymbolNode(name=sym, is_entrypoint=True)
-            self.ground_truth_live.add(sym)
-
+            self.ground_truth_live.add(f"LiveEntry{i}")
         for i in range(50):
-            sym = f"live_service_{i}"
-            self.symbols[sym] = SymbolNode(name=sym, is_entrypoint=False)
-            self.ground_truth_live.add(sym)
-            # Connect from entrypoints
-            self.add_edge(f"live_entry_{i % 20}", sym)
+            self.ground_truth_live.add(f"liveService{i}")
+        self.ground_truth_live.add("liveInternalHolder")
 
-        # 2. Pattern 1: 40 isolated, unexported leaf functions (0 callers, 0 callees)
+        # Pattern 1: 40 isolated unexported leaf functions
         for i in range(40):
-            sym = f"dead_leaf_fn_{i}"
-            self.symbols[sym] = SymbolNode(name=sym, is_entrypoint=False, pattern="isolated_leaf")
-            self.ground_truth_dead.add(sym)
+            self.ground_truth_dead.add(f"deadLeaf{i}")
 
-        # 3. Pattern 2: 10 mutually recursive pairs (10 * 2 = 20 symbols)
+        # Pattern 2: 10 mutually recursive pairs (20 symbols)
         for i in range(10):
-            sym_a = f"dead_rec_a_{i}"
-            sym_b = f"dead_rec_b_{i}"
-            self.symbols[sym_a] = SymbolNode(name=sym_a, is_entrypoint=False, pattern="mutual_recursion")
-            self.symbols[sym_b] = SymbolNode(name=sym_b, is_entrypoint=False, pattern="mutual_recursion")
+            sym_a = f"deadRecA{i}"
+            sym_b = f"deadRecB{i}"
             self.ground_truth_dead.add(sym_a)
             self.ground_truth_dead.add(sym_b)
-            # Mutual calls
-            self.add_edge(sym_a, sym_b)
-            self.add_edge(sym_b, sym_a)
+            self.mutual_recursion_symbols.add(sym_a)
+            self.mutual_recursion_symbols.add(sym_b)
 
-        # 4. Pattern 3: 20 unreferenced structures and methods (20 symbols)
-        for i in range(20):
-            sym = f"DeadStructType_{i}"
-            self.symbols[sym] = SymbolNode(name=sym, is_entrypoint=False, pattern="unreferenced_struct")
-            self.ground_truth_dead.add(sym)
-
-        # 5. Pattern 4: 20 symbols in an isolated private module cluster (interconnected but no external inbound edge)
-        for i in range(20):
-            sym = f"dead_cluster_node_{i}"
-            self.symbols[sym] = SymbolNode(name=sym, is_entrypoint=False, pattern="isolated_cluster")
-            self.ground_truth_dead.add(sym)
-        # Add internal ring / mesh edges inside cluster
-        for i in range(20):
-            curr = f"dead_cluster_node_{i}"
-            next_node = f"dead_cluster_node_{(i + 1) % 20}"
-            self.add_edge(curr, next_node)
-
-    def analyze_liveness(self) -> Tuple[Set[str], Set[str]]:
-        """Breadth-first search forward reachability from entrypoint roots."""
-        live_set = set()
-        queue = []
-
-        for name, node in self.symbols.items():
-            if node.is_entrypoint:
-                live_set.add(name)
-                queue.append(name)
-
-        while queue:
-            curr = queue.pop(0)
-            for callee in self.symbols[curr].callees:
-                if callee not in live_set:
-                    live_set.add(callee)
-                    queue.append(callee)
-
-        all_symbols = set(self.symbols.keys())
-        dead_set = all_symbols - live_set
-        return live_set, dead_set
-
-    def verify(self) -> Dict[str, any]:
-        assert len(self.ground_truth_dead) == 100, f"Expected 100 dead symbols, got {len(self.ground_truth_dead)}"
-
-        live_computed, dead_computed = self.analyze_liveness()
-
-        # Check precision and recall
-        tp = len(dead_computed & self.ground_truth_dead)
-        fp = len(dead_computed - self.ground_truth_dead)
-        fn = len(self.ground_truth_dead - dead_computed)
-
-        precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-        recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-
-        assert precision == 1.0, f"False positive dead symbols: {fp}"
-        assert recall == 1.0, f"False negative dead symbols: {fn}"
-        assert dead_computed == self.ground_truth_dead
-
-        # Specifically check mutual recursion pattern
+        # Pattern 3: 10 unreferenced unexported structs + 10 unreferenced methods (20 symbols)
         for i in range(10):
-            assert f"dead_rec_a_{i}" in dead_computed
-            assert f"dead_rec_b_{i}" in dead_computed
+            self.ground_truth_dead.add(f"deadStruct{i}")
+        for i in range(10):
+            self.ground_truth_dead.add(f"liveInternalHolder.deadMethod{i}")
 
-        # Check isolated cluster
+        # Pattern 4: 20 symbols in an isolated private ring cluster
         for i in range(20):
-            assert f"dead_cluster_node_{i}" in dead_computed
+            sym = f"deadCluster{i}"
+            self.ground_truth_dead.add(sym)
+            self.cluster_symbols.add(sym)
 
-        return {
-            "status": "PASS",
-            "total_symbols": len(self.symbols),
-            "dead_symbols_count": len(dead_computed),
-            "precision": precision,
-            "recall": recall,
-            "mutual_recursion_handled": True,
-            "clusters_handled": True,
-        }
+    def _generate_repo(self, repo_dir: Path) -> None:
+        (repo_dir / "go.mod").write_text(
+            "module bench.local/deadcode\n\ngo 1.22\n",
+            encoding="utf-8",
+        )
+
+        # Live application graph in live.go
+        live_lines: List[str] = [
+            "package app",
+            "",
+            "type liveInternalHolder struct { val int }",
+            "",
+        ]
+        # Map each entrypoint i to services where s % 20 == i
+        for i in range(20):
+            callees = [f"liveService{s}()" for s in range(50) if s % 20 == i]
+            expr = " + ".join(callees) if callees else "0"
+            live_lines.append(f"func LiveEntry{i}() int {{ return {expr} }}")
+        live_lines.append("")
+        for s in range(50):
+            if s == 0:
+                live_lines.append(
+                    "func liveService0() int { h := &liveInternalHolder{val: 1}; return h.val }"
+                )
+            else:
+                live_lines.append(f"func liveService{s}() int {{ return {s} }}")
+        live_lines.append("")
+        (repo_dir / "live.go").write_text("\n".join(live_lines), encoding="utf-8")
+
+        # Dead islands and clusters in dead.go
+        dead_lines: List[str] = ["package app", ""]
+
+        # Pattern 1: 40 isolated unexported leaf functions
+        for i in range(40):
+            dead_lines.append(f"func deadLeaf{i}() int {{ return {100 + i} }}")
+        dead_lines.append("")
+
+        # Pattern 2: 10 mutually recursive pairs
+        for i in range(10):
+            dead_lines.append(
+                f"func deadRecA{i}(n int) int {{ if n <= 0 {{ return 0 }}; return deadRecB{i}(n - 1) }}"
+            )
+            dead_lines.append(
+                f"func deadRecB{i}(n int) int {{ if n <= 0 {{ return 0 }}; return deadRecA{i}(n - 1) }}"
+            )
+        dead_lines.append("")
+
+        # Pattern 3: 10 unreferenced structs + 10 unreferenced methods on liveInternalHolder
+        for i in range(10):
+            dead_lines.append(f"type deadStruct{i} struct {{ v int }}")
+        for i in range(10):
+            dead_lines.append(
+                f"func (h *liveInternalHolder) deadMethod{i}() int {{ return h.val + {i} }}"
+            )
+        dead_lines.append("")
+
+        # Pattern 4: 20-node isolated private ring cluster
+        for i in range(20):
+            nxt = (i + 1) % 20
+            dead_lines.append(
+                f"func deadCluster{i}(n int) int {{ if n <= 0 {{ return {i} }}; return deadCluster{nxt}(n - 1) }}"
+            )
+        dead_lines.append("")
+
+        (repo_dir / "dead.go").write_text("\n".join(dead_lines), encoding="utf-8")
+
+    def verify(self) -> Dict[str, Any]:
+        assert len(self.ground_truth_dead) == 100
+
+        with tempfile.TemporaryDirectory(prefix="devmap_topo_d_") as tmp:
+            repo_dir = Path(tmp) / "repo"
+            repo_dir.mkdir()
+            db_path = Path(tmp) / "devmap.sqlite"
+
+            self._generate_repo(repo_dir)
+            build_index(repo_dir, db_path, devmap_bin=self.devmap_bin)
+
+            resp = run_devmap(
+                [
+                    "dead",
+                    "--root",
+                    str(repo_dir),
+                    "--db",
+                    str(db_path),
+                    "--budget",
+                    "100000",
+                    "--max-json-bytes",
+                    "1048576",
+                    "--json",
+                ],
+                cwd=repo_dir,
+                devmap_bin=self.devmap_bin,
+            ).payload
+            assert resp is not None
+            assert resp.get("truncated") is False, f"devmap dead output truncated: {resp}"
+
+            single_dead: Set[str] = {
+                str(item["symbol_name"])
+                for item in resp.get("items", [])
+                if not item.get("is_exempt", False)
+            }
+
+            cluster_dead: Set[str] = set()
+            for cluster in resp.get("dead_clusters", []):
+                for member in cluster.get("members", []):
+                    short = str(member).rsplit("::", 1)[-1]
+                    cluster_dead.add(short)
+
+            dead_computed = single_dead | cluster_dead
+
+            tp = len(dead_computed & self.ground_truth_dead)
+            fp_set = dead_computed - self.ground_truth_dead
+            fn_set = self.ground_truth_dead - dead_computed
+            fp = len(fp_set)
+            fn = len(fn_set)
+
+            precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+            recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+
+            assert precision == 1.0, f"False positive dead symbols ({fp}): {sorted(fp_set)}"
+            assert recall == 1.0, f"False negative dead symbols ({fn}): {sorted(fn_set)}"
+            assert dead_computed == self.ground_truth_dead
+
+            # Verify zero live symbols leaked into dead findings.
+            live_leaks = dead_computed & self.ground_truth_live
+            assert not live_leaks, f"Live symbols falsely flagged as dead: {sorted(live_leaks)}"
+
+            # Specifically verify mutual recursion pairs and isolated cluster were caught by dead_clusters.
+            mutual_rec_handled = self.mutual_recursion_symbols.issubset(cluster_dead)
+            clusters_handled = self.cluster_symbols.issubset(cluster_dead)
+            assert mutual_rec_handled, (
+                f"Mutual recursion symbols missing from dead_clusters: "
+                f"{sorted(self.mutual_recursion_symbols - cluster_dead)}"
+            )
+            assert clusters_handled, (
+                f"Isolated cluster symbols missing from dead_clusters: "
+                f"{sorted(self.cluster_symbols - cluster_dead)}"
+            )
+
+            return {
+                "status": "PASS",
+                "total_symbols": len(self.ground_truth_live) + len(self.ground_truth_dead),
+                "dead_symbols_count": len(dead_computed),
+                "precision": precision,
+                "recall": recall,
+                "mutual_recursion_handled": mutual_rec_handled,
+                "clusters_handled": clusters_handled,
+            }

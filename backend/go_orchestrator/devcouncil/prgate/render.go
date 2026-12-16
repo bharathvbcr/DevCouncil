@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -992,8 +993,49 @@ func sarifURI(p string) string {
 	return strings.Join(parts, "/")
 }
 
+// ScrubbedReport wraps a Report that has been unmarshaled from egress-scrubbed
+// JSON inside RenderScrubbed. Because the underlying report field is unexported,
+// callers outside package prgate cannot construct a populated ScrubbedReport
+// from a raw Report, enforcing the egress redaction boundary at compile time.
+type ScrubbedReport struct {
+	report Report
+}
+
+// Report returns a read-only copy of the egress-scrubbed Report.
+func (s ScrubbedReport) Report() Report {
+	cp := s.report
+	cp.GatesRun = slices.Clone(s.report.GatesRun)
+	cp.Blast.AffectedTests = slices.Clone(s.report.Blast.AffectedTests)
+	cp.Blast.AffectedSubsystems = slices.Clone(s.report.Blast.AffectedSubsystems)
+	cp.Blast.AffectedLayers = slices.Clone(s.report.Blast.AffectedLayers)
+	cp.Blast.Degraded = slices.Clone(s.report.Blast.Degraded)
+	cp.Blast.Notices = slices.Clone(s.report.Blast.Notices)
+	if s.report.Breaking != nil {
+		b := *s.report.Breaking
+		cp.Breaking = &b
+	}
+	if s.report.DiffCheck != nil {
+		d := *s.report.DiffCheck
+		cp.DiffCheck = &d
+	}
+	if s.report.Structural != nil {
+		st := *s.report.Structural
+		st.DegradedCodes = slices.Clone(s.report.Structural.DegradedCodes)
+		cp.Structural = &st
+	}
+	cp.Findings = slices.Clone(s.report.Findings)
+	cp.StubAllowed = slices.Clone(s.report.StubAllowed)
+	cp.Degraded = slices.Clone(s.report.Degraded)
+	cp.Notices = slices.Clone(s.report.Notices)
+	cp.SensitivePaths = slices.Clone(s.report.SensitivePaths)
+	cp.DependencyPaths = slices.Clone(s.report.DependencyPaths)
+	cp.UnscannedPaths = slices.Clone(s.report.UnscannedPaths)
+	return cp
+}
+
 // RenderedOutputs holds all egress-scrubbed PR Gate render surfaces.
 type RenderedOutputs struct {
+	Report      ScrubbedReport
 	JSON        []byte
 	Markdown    string
 	SARIF       []byte
@@ -1081,6 +1123,10 @@ func RenderScrubbed(ctx context.Context, r Report, s *redact.Scrubber) (Rendered
 	if err != nil {
 		return RenderedOutputs{}, err
 	}
+	var scrubbedReport Report
+	if err := json.Unmarshal(scrubbedJSON, &scrubbedReport); err != nil {
+		return RenderedOutputs{}, fmt.Errorf("unmarshal scrubbed json: %w", err)
+	}
 	scrubbedMD, err := ScrubMarkdown(ctx, md, s)
 	if err != nil {
 		return RenderedOutputs{}, err
@@ -1095,6 +1141,7 @@ func RenderScrubbed(ctx context.Context, r Report, s *redact.Scrubber) (Rendered
 	}
 
 	return RenderedOutputs{
+		Report:      ScrubbedReport{report: scrubbedReport},
 		JSON:        scrubbedJSON,
 		Markdown:    scrubbedMD,
 		SARIF:       scrubbedSARIF,

@@ -111,7 +111,7 @@ func TestCommandGateVerdictEqualsFileGateVerdict(t *testing.T) {
 // `rm -rf src` removes every file under src, not only the planned one; the
 // directory is not itself planned, so it is judged as the unplanned path it is.
 func TestRecursiveRemoveOfADirectoryHoldingAPlannedFileIsRefused(t *testing.T) {
-	for _, command := range []string{"rm -rf src", "rm -rf src/", "rm -r ./src", "rm -rf *"} {
+	for _, command := range []string{"rm -rf src", "rm -rf src/", "rm -r ./src"} {
 		g := newGate(t, nil)
 		d, err := g.EvaluateCommand(command, scopedWriteTask())
 		if err != nil {
@@ -120,6 +120,17 @@ func TestRecursiveRemoveOfADirectoryHoldingAPlannedFileIsRefused(t *testing.T) {
 		if !d.Blocked() || d.Rule != policy.RuleUnplannedScope {
 			t.Errorf("%q = %s/%s, want blocked as %s", command, d.Action, d.Rule, policy.RuleUnplannedScope)
 		}
+	}
+	// `rm -rf *` removes whatever the pattern expands to, which its text does
+	// not name. That hard refusal outranks the soft scope.unplanned of the
+	// literal `*`, which a file-scope grant would clear.
+	g := newGate(t, nil)
+	d, err := g.EvaluateCommand("rm -rf *", scopedWriteTask())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != policy.RuleCommandSubstitution {
+		t.Errorf("%q = %s/%s/%s, want deny/hard/%s", "rm -rf *", d.Action, d.Severity, d.Rule, policy.RuleCommandSubstitution)
 	}
 }
 

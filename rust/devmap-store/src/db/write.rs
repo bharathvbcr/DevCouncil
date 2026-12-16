@@ -143,6 +143,9 @@ pub(super) struct PayloadJson {
     /// identity: the digest a v28 store stamped on a payload is the digest of
     /// the same payload at v29.
     digest: [u8; 16],
+    /// HTTP client call sites scanned from `extraction.source_code` on the
+    /// serializer thread, or `None` when `source_code` was absent.
+    route_sites: Option<devmap_extract::route_sites::ScannedRouteSites>,
 }
 
 #[cfg(feature = "parse")]
@@ -161,6 +164,7 @@ impl PayloadJson {
             extraction_json_bytes: extraction.len(),
             entry_wiring,
             digest,
+            route_sites: None,
         })
     }
 }
@@ -264,7 +268,13 @@ pub(super) fn serialize_payload(extraction: &Extraction) -> Result<PayloadJson> 
         ))
     })?;
     let entry_wiring = entry_wiring_json(&durable_extraction.wiring)?;
-    PayloadJson::new(parse_outcome, engine, &extraction_json, entry_wiring)
+    let route_sites = extraction
+        .source_code
+        .as_deref()
+        .map(|text| devmap_extract::route_sites::scan_source_for_path(&extraction.file_path, text));
+    let mut payload = PayloadJson::new(parse_outcome, engine, &extraction_json, entry_wiring)?;
+    payload.route_sites = route_sites;
+    Ok(payload)
 }
 
 /// Runs `serialize` on `extraction`, turning a panic into the extraction's
@@ -507,6 +517,7 @@ impl Store {
             extraction_frame,
             entry_wiring_json,
             payload_digest,
+            route_sites_bytes,
         } = payload;
         if let Some(id) = tx
             .prepare_cached(
@@ -535,8 +546,8 @@ impl Store {
             "INSERT INTO file_payloads
              (file_id, content_hash, language, grammar_version, analyzer_version,
               parse_outcome_json, engine_json, extraction_json, payload_digest,
-              entry_wiring_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              entry_wiring_json, route_sites_bytes)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?
         .execute(params![
             file_id,
@@ -548,7 +559,8 @@ impl Store {
             engine_json,
             extraction_frame,
             payload_digest,
-            entry_wiring_json
+            entry_wiring_json,
+            route_sites_bytes
         ])?;
         Ok((tx.last_insert_rowid(), PayloadState::New))
     }
@@ -658,11 +670,41 @@ impl Store {
     /// disagrees rewrites the rows from the extraction in hand, which equals
     /// the one the payload was made from.
     #[cfg(feature = "parse")]
+    fn write_payload_route_sites(
+        tx: &Connection,
+        payload_id: i64,
+        scanned: &devmap_extract::route_sites::ScannedRouteSites,
+    ) -> Result<()> {
+        let mut insert = tx.prepare_cached(
+            "INSERT INTO payload_route_sites
+                (payload_id, ord_in_file, line, url, verb, response_var,
+                 keys_json, unreadable_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        for (ord_in_file, site) in scanned.rows.iter().enumerate() {
+            let keys_json = serde_json::to_string(&site.accessed_keys)
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+            insert.execute(params![
+                payload_id,
+                ord_in_file as i64,
+                i64::try_from(site.line).unwrap_or(i64::MAX),
+                site.url,
+                site.verb,
+                site.response_var,
+                keys_json,
+                i64::try_from(site.unreadable_count).unwrap_or(i64::MAX),
+            ])?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "parse")]
     fn write_payload_rows(
         tx: &Connection,
         payload_id: i64,
         state: PayloadState,
         extraction: &Extraction,
+        route_sites: Option<&devmap_extract::route_sites::ScannedRouteSites>,
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
         if state == PayloadState::Reused {
@@ -679,9 +721,40 @@ impl Store {
                 && usize::try_from(stored_routes).ok() == Some(extraction.routes.len())
                 && usize::try_from(stored_blocks).ok() == Some(extraction.clone_blocks.len())
             {
+                if let Some(scanned) = route_sites {
+                    let stored_bytes: Option<i64> = tx
+                        .prepare_cached(
+                            "SELECT route_sites_bytes FROM file_payloads WHERE payload_id = ?1",
+                        )?
+                        .query_row(params![payload_id], |row| row.get(0))?;
+                    let stored_sites: i64 = tx
+                        .prepare_cached(
+                            "SELECT COUNT(*) FROM payload_route_sites WHERE payload_id = ?1",
+                        )?
+                        .query_row(params![payload_id], |row| row.get(0))?;
+                    let expected_bytes = i64::try_from(scanned.source_bytes).unwrap_or(i64::MAX);
+                    if stored_bytes != Some(expected_bytes)
+                        || usize::try_from(stored_sites).ok() != Some(scanned.rows.len())
+                    {
+                        tx.prepare_cached("DELETE FROM payload_route_sites WHERE payload_id = ?1")?
+                            .execute(params![payload_id])?;
+                        Self::write_payload_route_sites(tx, payload_id, scanned)?;
+                        tx.prepare_cached(
+                            "UPDATE file_payloads SET route_sites_bytes = ?2 WHERE payload_id = ?1",
+                        )?
+                        .execute(params![payload_id, expected_bytes])?;
+                    }
+                }
                 return Ok(());
             }
             Self::delete_payload_rows(tx, payload_id)?;
+            if let Some(scanned) = route_sites {
+                let expected_bytes = i64::try_from(scanned.source_bytes).unwrap_or(i64::MAX);
+                tx.prepare_cached(
+                    "UPDATE file_payloads SET route_sites_bytes = ?2 WHERE payload_id = ?1",
+                )?
+                .execute(params![payload_id, expected_bytes])?;
+            }
         }
         let encode_sketch =
             |sketch: Option<[u32; devmap_extract::model::SHINGLE_SKETCH_LEN]>| -> Option<Vec<u8>> {
@@ -852,6 +925,9 @@ impl Store {
                 })?,
                 middleware_json,
             ])?;
+        }
+        if let Some(scanned) = route_sites {
+            Self::write_payload_route_sites(tx, payload_id, scanned)?;
         }
         Ok(())
     }
@@ -1134,6 +1210,100 @@ impl Store {
             )));
         }
         let mut conn = lock_conn(&self.conn)?;
+        let used_memory_journal = if self.db_path.is_some() {
+            let _charge = charge(&mut spent.commit);
+            Self::try_enter_cold_memory_journal(&conn)?
+        } else {
+            false
+        };
+        let tx_result = self.save_generation_tx(
+            &mut conn,
+            extractions,
+            resolution,
+            analysis,
+            opts,
+            head_sha,
+            tuning,
+            excluded_by_policy,
+            policy_rule_set,
+            &unique_paths,
+            &mut spent,
+        );
+        // Back to WAL whether or not the write worked, following the
+        // restore-on-failure pattern in `Store::convert_page_size`.
+        let restored = if used_memory_journal {
+            let _charge = charge(&mut spent.commit);
+            Self::enable_wal(&conn).and_then(|()| {
+                // Switching from MEMORY back to WAL updates the database header
+                // without opening the WAL pager handle until the next
+                // transaction. Trigger a read transaction now so an immediate
+                // `checkpoint_wal()` does not hit SQLITE_LOCKED on SQLite's
+                // uninitialized-WAL checkpoint path.
+                let _: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+                Ok(())
+            })
+        } else {
+            Ok(())
+        };
+        let gen_id = tx_result?;
+        restored?;
+        if let Ok(mut cache) = self.docstrings_cache.lock() {
+            *cache = None;
+        }
+        spent.attribute_residual(write_started.elapsed().as_secs_f64());
+        Ok((gen_id, spent))
+    }
+
+    /// Switch an empty file-backed store to `MEMORY` journal mode for its
+    /// initial cold generation commit so SQLite writes pages directly to the
+    /// main file once instead of double-writing through the WAL and running a
+    /// synchronous auto-checkpoint on commit.
+    ///
+    /// Returns `Ok(true)` only when the database had zero generations and
+    /// SQLite confirmed `memory` mode. Lock contention (`SQLITE_BUSY` /
+    /// `SQLITE_LOCKED`) or any non-`memory` reply is treated as a no-op so the
+    /// write proceeds safely in `WAL` mode.
+    #[cfg(feature = "parse")]
+    fn try_enter_cold_memory_journal(conn: &Connection) -> Result<bool> {
+        let has_generation = conn
+            .query_row("SELECT 1 FROM generations LIMIT 1", [], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if has_generation {
+            return Ok(false);
+        }
+        match conn.query_row("PRAGMA journal_mode = MEMORY", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(mode) => Ok(mode.eq_ignore_ascii_case("memory")),
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(feature = "parse")]
+    #[allow(clippy::too_many_arguments)]
+    fn save_generation_tx(
+        &self,
+        conn: &mut Connection,
+        extractions: &[Extraction],
+        resolution: &ResolutionResult,
+        analysis: &AnalysisSummary,
+        opts: GenerationWriteOpts,
+        head_sha: &str,
+        tuning: &PayloadTuning,
+        excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
+        policy_rule_set: Option<&str>,
+        unique_paths: &std::collections::BTreeSet<&str>,
+        spent: &mut WriteBreakdown,
+    ) -> Result<u32> {
         let tx = conn.transaction_with_behavior(Self::GENERATION_TX_BEHAVIOR)?;
         if let Some(root) = &opts.repo_root {
             Self::bind_repo_root_in(&tx, &Self::normalized_repo_root(Path::new(root))?)?;
@@ -1459,7 +1629,11 @@ impl Store {
                             extraction_json_bytes: _,
                             entry_wiring,
                             digest,
+                            route_sites,
                         } = documents?;
+                        let route_sites_bytes = route_sites
+                            .as_ref()
+                            .map(|s| i64::try_from(s.source_bytes).unwrap_or(i64::MAX));
                         let file_id =
                             Self::ensure_path_id_cached(&tx, &mut path_ids, &extraction.file_path)?;
                         // The identity this payload was produced with, so a stored
@@ -1482,6 +1656,7 @@ impl Store {
                                     extraction_frame: &extraction_frame,
                                     entry_wiring_json: &entry_wiring,
                                     payload_digest: &digest,
+                                    route_sites_bytes,
                                 },
                             )?
                         };
@@ -1492,7 +1667,8 @@ impl Store {
                             payload_id,
                             payload_state,
                             extraction,
-                            &mut spent,
+                            route_sites.as_ref(),
+                            spent,
                         )?;
                         // This file's membership as a delta: nothing when its open
                         // row already names this payload, otherwise that row is
@@ -3241,6 +3417,195 @@ impl Store {
                     i64::from(unconverted_payloads == 0),
                 ],
             )?;
+
+            // Persist the precomputed per-generation symbol-name, file-metadata,
+            // and bounded unattributed-site summary snapshot atomically inside
+            // the commit transaction.
+            let extractions_cover_all = extractions
+                .iter()
+                .filter(|ext| !deleted.contains(&ext.file_path))
+                .count()
+                == member_files.len();
+            let (live_file_inputs, live_symbol_names) = if extractions_cover_all {
+                let mut files = Vec::with_capacity(member_files.len());
+                let mut sym_names = std::collections::BTreeSet::new();
+                for ext in extractions {
+                    if deleted.contains(&ext.file_path) {
+                        continue;
+                    }
+                    let display_language = if ext.language == "c" {
+                        devmap_extract::model::code_language_of(&ext.language, &ext.engine)
+                            .to_string()
+                    } else {
+                        ext.language.clone()
+                    };
+                    files.push(crate::summary_snapshot::SummaryFileInput {
+                        path: ext.file_path.clone(),
+                        language: ext.language.clone(),
+                        display_language,
+                        is_clean: matches!(
+                            ext.parse_outcome,
+                            devmap_extract::model::ParseOutcome::Clean
+                        ),
+                        is_call_blind: devmap_extract::model::is_call_blind(
+                            &ext.language,
+                            &ext.engine,
+                            &ext.parse_outcome,
+                        ),
+                    });
+                    for sym in &ext.symbols {
+                        sym_names.insert(sym.name.clone());
+                    }
+                }
+                (files, sym_names)
+            } else {
+                let prev_summary = prev_gen.and_then(|pg| {
+                    tx.query_row(
+                        "SELECT format_version, snapshot_blob
+                           FROM generation_summary_snapshots
+                          WHERE generation_id = ?1",
+                        params![pg],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .filter(|(ver, _)| {
+                        *ver == i64::from(crate::summary_snapshot::SUMMARY_SNAPSHOT_FORMAT_VERSION)
+                    })
+                    .and_then(|(_, blob)| {
+                        crate::summary_snapshot::GenerationSummarySnapshot::decode_snapshot(
+                            &blob, pg,
+                        )
+                        .ok()
+                    })
+                });
+                let files = if let Some(prev) = prev_summary {
+                    let mut out = Vec::with_capacity(member_files.len());
+                    for (path, meta) in prev.iter_live_files() {
+                        if carry.contains(path) {
+                            out.push(crate::summary_snapshot::SummaryFileInput {
+                                path: path.to_string(),
+                                language: meta.language.to_string(),
+                                display_language: meta.display_language.to_string(),
+                                is_clean: meta.is_clean,
+                                is_call_blind: meta.is_call_blind,
+                            });
+                        }
+                    }
+                    for ext in &fresh {
+                        let display_language = if ext.language == "c" {
+                            devmap_extract::model::code_language_of(&ext.language, &ext.engine)
+                                .to_string()
+                        } else {
+                            ext.language.clone()
+                        };
+                        out.push(crate::summary_snapshot::SummaryFileInput {
+                            path: ext.file_path.clone(),
+                            language: ext.language.clone(),
+                            display_language,
+                            is_clean: matches!(
+                                ext.parse_outcome,
+                                devmap_extract::model::ParseOutcome::Clean
+                            ),
+                            is_call_blind: devmap_extract::model::is_call_blind(
+                                &ext.language,
+                                &ext.engine,
+                                &ext.parse_outcome,
+                            ),
+                        });
+                    }
+                    out
+                } else {
+                    let mut out = Vec::with_capacity(member_files.len());
+                    let mut stmt = tx.prepare(
+                        "SELECT p.path, fp.language, fp.engine_json, fp.parse_outcome_json
+                           FROM file_rows r
+                           JOIN paths p ON p.id = r.file_id
+                           JOIN file_payloads fp ON fp.payload_id = r.payload_id
+                          WHERE r.valid_to IS NULL",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let path: String = row.get(0)?;
+                        let language: String = row.get(1)?;
+                        let engine_json: String = row.get(2)?;
+                        let outcome_json: String = row.get(3)?;
+                        let engine: devmap_extract::model::ExtractionEngine =
+                            serde_json::from_str(&engine_json).map_err(|err| {
+                                refusal(format!("could not decode engine_json for {path}: {err}"))
+                            })?;
+                        let parse_outcome: devmap_extract::model::ParseOutcome =
+                            serde_json::from_str(&outcome_json).map_err(|err| {
+                                refusal(format!(
+                                    "could not decode parse_outcome_json for {path}: {err}"
+                                ))
+                            })?;
+                        let display_language = if language == "c" {
+                            devmap_extract::model::code_language_of(&language, &engine).to_string()
+                        } else {
+                            language.clone()
+                        };
+                        let is_clean =
+                            matches!(parse_outcome, devmap_extract::model::ParseOutcome::Clean);
+                        let is_call_blind = devmap_extract::model::is_call_blind(
+                            &language,
+                            &engine,
+                            &parse_outcome,
+                        );
+                        out.push(crate::summary_snapshot::SummaryFileInput {
+                            path,
+                            language,
+                            display_language,
+                            is_clean,
+                            is_call_blind,
+                        });
+                    }
+                    out
+                };
+                let mut sym_names = std::collections::BTreeSet::new();
+                let mut stmt = tx.prepare(
+                    "SELECT DISTINCT n.name
+                       FROM file_rows r
+                       JOIN payload_nodes n ON n.payload_id = r.payload_id
+                      WHERE r.valid_to IS NULL",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    sym_names.insert(row.get::<_, String>(0)?);
+                }
+                (files, sym_names)
+            };
+            let unresolved_inputs: Vec<crate::summary_snapshot::SummaryUnresolvedInput<'_>> =
+                resolution
+                    .unresolved
+                    .iter()
+                    .map(|u| crate::summary_snapshot::SummaryUnresolvedInput {
+                        source_file: u.source_file.as_str(),
+                        source_symbol: u.source_symbol.as_str(),
+                        callee_name: u.callee_name.as_str(),
+                        receiver: u.receiver.as_deref(),
+                        is_explained: u.class.is_explained(),
+                    })
+                    .collect();
+            let summary_snapshot = crate::summary_snapshot::GenerationSummarySnapshot::build(
+                gen_id,
+                &live_file_inputs,
+                live_symbol_names,
+                &unresolved_inputs,
+            )
+            .map_err(refusal)?;
+            let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO generation_summary_snapshots
+                 (generation_id, format_version, snapshot_blob)
+                 VALUES (?1, ?2, ?3)",
+                params![
+                    gen_id,
+                    i64::from(crate::summary_snapshot::SUMMARY_SNAPSHOT_FORMAT_VERSION),
+                    summary_blob,
+                ],
+            )?;
         }
 
         if let Some(manifests) = opts.package_manifests.as_ref() {
@@ -3288,11 +3653,7 @@ impl Store {
             let _charge = charge(&mut spent.commit);
             tx.commit()?;
         }
-        if let Ok(mut cache) = self.docstrings_cache.lock() {
-            *cache = None;
-        }
-        spent.attribute_residual(write_started.elapsed().as_secs_f64());
-        Ok((gen_id, spent))
+        Ok(gen_id)
     }
 }
 

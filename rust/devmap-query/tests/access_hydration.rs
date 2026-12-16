@@ -89,16 +89,16 @@ fn make_ref_edge(
 /// `access_mode` is payload-only and bumps neither the store schema nor the
 /// extraction schema. The PR pinned the numbers of its base (store 30,
 /// extraction 109); the pins below track the numbers this tree carries: store
-/// v39 (main's #373 at v38 and #353 at v39), reader floor 30, and extraction
-/// 124 (#299's module docstrings, above main's v123). `access_mode` itself
-/// raised none of them.
+/// v41 (main's #373 at v38, #353 at v39, and its v40 and v41 migrations),
+/// reader floor 30, and extraction 127 (#299's module docstrings, above
+/// main's v126). `access_mode` itself raised none of them.
 #[test]
 fn schema_constants_remain_unchanged() {
     // Hydration reads access_mode out of extraction payloads, so it moves no
     // store schema; the pins track the numbers this tree carries.
-    assert_eq!(CURRENT_SCHEMA_VERSION, 39);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 41);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "124");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "127");
 }
 
 #[test]

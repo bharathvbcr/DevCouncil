@@ -160,14 +160,16 @@ const (
 	// approval ticket. Hard, so no lease, allowlist entry, grant, or posture
 	// (`dev`, `host`, `strict`) demotes it.
 	RuleCommandRemotePrMutation RuleID = "command.remote_pr_mutation"
-	// RuleCommandGitReadArgument refuses a read-only git subcommand (diff, log,
-	// show, status, whatchanged) whose arguments do more than read the working
-	// tree: an argument carrying an expansion only the shell can resolve, a
-	// path outside the root or under SecretPathPatterns (`git show HEAD:.env`),
-	// an option that writes a file, reads one the repository does not hold or
-	// runs a program (--output, --no-index, -O), or an unsafe global option or
-	// GIT_* assignment. An allowlist entry like `git diff *` admits the command
-	// by its leading words, so this rung is what reads the rest.
+	// RuleCommandGitReadArgument refuses unmodelled git subcommands and aliases,
+	// unsafe global options or GIT_* assignments on any git invocation, and
+	// read-only git subcommands (diff, log, show, status, whatchanged) whose
+	// arguments do more than read the working tree: an argument carrying an
+	// expansion only the shell can resolve, a path outside the root or under
+	// SecretPathPatterns (`git show HEAD:.env`), or an option that writes a
+	// file, reads one the repository does not hold or runs a program (--output,
+	// --no-index, -O). An allowlist entry like `git diff *` or `git *` admits
+	// the command by its leading words, so this rung is what enforces the closed
+	// git subcommand allowlist and reads the rest.
 	//
 	// It used to be reported as command.bypass_flag, which names the
 	// verification-bypass flags; `git log -1 --format=%s "$b"` was refused as

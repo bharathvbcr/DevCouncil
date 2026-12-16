@@ -47,11 +47,13 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 /// the persisted edge snapshot and the status summary. v36 (#295) added the four
 /// normalized architecture tables, each with `generation_id` leading its
 /// primary key. v39 (#353) added the three package-boundary tables, again with
-/// `generation_id` leading each primary key.
-const PRUNED_PER_GENERATION: [&str; 11] = [
+/// `generation_id` leading each primary key, and v41 (#417) the per-generation
+/// summary snapshot.
+const PRUNED_PER_GENERATION: [&str; 12] = [
     "generation_coverage_gaps",
     "generation_dead_symbols",
     "generation_edge_snapshots",
+    "generation_summary_snapshots",
     "generation_status_summary",
     "generation_layers",
     "generation_subsystems",
@@ -65,7 +67,7 @@ const PRUNED_PER_GENERATION: [&str; 11] = [
 /// What a generation *reads*, through the compatibility views and the
 /// per-generation tables: the rows a prune must leave whole for a retained
 /// generation and take from a pruned one.
-const READ_BY_GENERATION: [&str; 9] = [
+const READ_BY_GENERATION: [&str; 10] = [
     "nodes_fts_map",
     "generation_nodes",
     "generation_file_rows",
@@ -74,6 +76,7 @@ const READ_BY_GENERATION: [&str; 9] = [
     "generation_dead_symbols",
     "generation_literals",
     "generation_edge_snapshots",
+    "generation_summary_snapshots",
     "generation_status_summary",
 ];
 

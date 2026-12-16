@@ -681,10 +681,58 @@ func EvaluateRedirectsOpsInRoot(command, root, taskID string, scopeBound bool, e
 			}
 		}
 	}
+	// unnamedWrites is the refusal for files the command writes without naming
+	// them, if any. It is hard, so it also outranks a soft refusal for a named
+	// target: `sed -n 'w out' x; xargs tee` must not be reported as the
+	// scope.unplanned of out, which a grant clears while xargs tee still writes
+	// paths only its input supplies.
+	unnamedWrites := func() (RedirectRefusal, bool) {
+		// A sibling's files are another session's, never the caller's scope, so
+		// this does not depend on scopeBound. Policy records why it could not
+		// name them (git apply reads its targets from the patch); without this
+		// refusal that reason was collected and never read, and the command ran
+		// unexamined.
+		if siblingUnjudged != nil {
+			return RedirectRefusal{
+				Decision: policy.Decision{
+					Action:   policy.Deny,
+					Rule:     policy.RuleCommandSubstitution,
+					Severity: policy.SeverityOf(policy.RuleCommandSubstitution),
+					Reason: "This command writes files in the registered worktree " + siblingUnjudged.Root +
+						" that its text does not name (" + siblingUnjudged.Unjudged + "), so they cannot be checked before it runs, " +
+						"and that worktree belongs to another session. Apply changes to explicit file paths or use your file editing tools instead.",
+					Target: command,
+					TaskID: taskID,
+				},
+				Refused: true,
+			}, true
+		}
+		if scopeBound && set.Unjudged != "" {
+			return RedirectRefusal{
+				Decision: policy.Decision{
+					Action:   policy.Deny,
+					Rule:     policy.RuleCommandSubstitution,
+					Severity: policy.SeverityOf(policy.RuleCommandSubstitution),
+					Reason: "This task has a declared scope, and this command writes files its text does not name (" +
+						set.Unjudged + "), so they cannot be checked against the scope before it runs. " +
+						"Apply changes to explicit file paths or use your file editing tools instead.",
+					Target: command,
+					TaskID: taskID,
+				},
+				Refused: true,
+			}, true
+		}
+		return RedirectRefusal{}, false
+	}
 	if chosen, refused := policy.MostImportant(blocked); refused {
 		hardChosen := chosen.Severity == policy.Hard && !policy.IsUnreadableRule(chosen.Rule)
 		if unjudgeableRefusal.Refused && !hardChosen {
 			return unjudgeableRefusal, nil
+		}
+		if !hardChosen {
+			if r, ok := unnamedWrites(); ok {
+				return r, nil
+			}
 		}
 		if opaque && !hardChosen {
 			return opaqueRefusal, nil
@@ -694,42 +742,11 @@ func EvaluateRedirectsOpsInRoot(command, root, taskID string, scopeBound bool, e
 	if unjudgeableRefusal.Refused {
 		return unjudgeableRefusal, nil
 	}
+	if r, ok := unnamedWrites(); ok {
+		return r, nil
+	}
 	if opaque {
 		return opaqueRefusal, nil
-	}
-	// A sibling's files are another session's, never the caller's scope, so this
-	// does not depend on scopeBound. Policy records why it could not name them
-	// (git apply reads its targets from the patch); without this refusal that
-	// reason was collected and never read, and the command ran unexamined.
-	if siblingUnjudged != nil {
-		return RedirectRefusal{
-			Decision: policy.Decision{
-				Action:   policy.Deny,
-				Rule:     policy.RuleCommandSubstitution,
-				Severity: policy.SeverityOf(policy.RuleCommandSubstitution),
-				Reason: "This command writes files in the registered worktree " + siblingUnjudged.Root +
-					" that its text does not name (" + siblingUnjudged.Unjudged + "), so they cannot be checked before it runs, " +
-					"and that worktree belongs to another session. Apply changes to explicit file paths or use your file editing tools instead.",
-				Target: command,
-				TaskID: taskID,
-			},
-			Refused: true,
-		}, nil
-	}
-	if scopeBound && set.Unjudged != "" {
-		return RedirectRefusal{
-			Decision: policy.Decision{
-				Action:   policy.Deny,
-				Rule:     policy.RuleCommandSubstitution,
-				Severity: policy.SeverityOf(policy.RuleCommandSubstitution),
-				Reason: "This task has a declared scope, and this command writes files its text does not name (" +
-					set.Unjudged + "), so they cannot be checked against the scope before it runs. " +
-					"Apply changes to explicit file paths or use your file editing tools instead.",
-				Target: command,
-				TaskID: taskID,
-			},
-			Refused: true,
-		}, nil
 	}
 	return RedirectRefusal{}, nil
 }

@@ -1072,17 +1072,38 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// config manifests. A v122 row for those manifests lacks `ModulePrivateScope`
 /// wiring annotations. (Its branch stamped 119; the merge takes 123.)
 ///
-/// v124 adds `module_docstring`: the first plain-text sentence of a file's
+/// v124 adds optional C++ template metadata (`cpp_template_fn_facts`,
+/// `cpp_call_type_args`) for propagating call-site template type arguments into
+/// factory resolution, and emits `ReferenceKind::Constructor` and `ExtractedCall`
+/// for C++ `compound_literal_expression` (`Service{1}`) and stack direct/brace
+/// initializers (`Service s(1)`, `Service s{1}`). A v123 row carries empty C++
+/// template facts and no RAII/brace constructor edges. (Its branch stamped
+/// 119; the merge takes 124.)
+///
+/// v125 extends `ReceiverChain` with typed `steps` (`Root`, `Field`,
+/// `MethodCall`, `Constructor`) and populates structured receiver chains for
+/// chained field, method, and constructor receivers across Java, C#, Kotlin,
+/// Dart, PHP, and Ruby. A v124 row carries no typed `steps` and no structured
+/// receiver chains for method calls, constructors, Kotlin, Dart, PHP, or Ruby.
+/// (Its branch stamped 119; the merge takes 125.)
+///
+/// v126 extracts Java 8+ `method_reference` expressions (`Type::m`,
+/// `obj::m`, `this::m`, `super::m`, non-array `Type::new`) as calls and
+/// constructor references and keeps `super.m()` / `Interface.super.m()` calls
+/// with a `super` receiver. A v125 Java row has none of those calls. (Its
+/// branch did not bump; the merge takes 126.)
+///
+/// v127 adds `module_docstring`: the first plain-text sentence of a file's
 /// module-level doc comment or docstring (`//!`/`/*!` in Rust, module
 /// docstring in Python, package comment in Go, leading JSDoc in TS/JS). A
-/// v123 payload omits the field, which `serde(default)` reads back as `None`,
+/// v126 payload omits the field, which `serde(default)` reads back as `None`,
 /// so reusing cached rows would mix partial docstring coverage across
 /// subsystems. (Its branch stamped 110; PR #381 stamped it 119; merged after
-/// main's v119-v123 it takes 124.) The same bump re-extracts rows cached
+/// main's v119-v126 it takes 127.) The same bump re-extracts rows cached
 /// before the PR #381 review fixes that stop a Protobuf declaration name from
 /// counting as a use of itself and withhold secret-bearing HTTP client call
 /// URLs like literals.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "124";
+pub const EXTRACTION_SCHEMA_VERSION: &str = "127";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

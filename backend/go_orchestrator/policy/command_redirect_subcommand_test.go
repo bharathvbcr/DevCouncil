@@ -18,6 +18,21 @@ func redirectSubcommandGate() (CommandGate, *dc.Task) {
 	}}
 }
 
+// refusedAsPush reports whether EvaluateCommand refused a line that may push
+// at least as strictly as command.remote_push, and git safety on its own
+// reads it as a push. The closed git subcommand allowlist
+// (RuleCommandGitReadArgument, hard) runs after git safety and outranks its
+// held soft refusal; it reads the word after a redirection it does not model
+// (`&>f`, `{fd}>f`, `2>$(…)`) or a computed word as the subcommand, which is
+// not allowlisted. Either refusal blocks the push; the git-safety reading is
+// what these rows pin.
+func refusedAsPush(cmd string, d Decision) bool {
+	if !d.Blocked() || GitSafety(cmd).Rule != RuleCommandRemotePush {
+		return false
+	}
+	return d.Rule == RuleCommandRemotePush || (d.Rule == RuleCommandGitReadArgument && d.Severity == Hard)
+}
+
 func TestRemotePushIsReadPastRedirections(t *testing.T) {
 	gate, task := redirectSubcommandGate()
 	for _, cmd := range []string{
@@ -62,8 +77,9 @@ func TestRemotePushIsReadPastRedirections(t *testing.T) {
 		`sh -c "git 2>&1 push origin feat"`,
 	} {
 		d := gate.EvaluateCommand(cmd, task)
-		if !d.Blocked() || d.Rule != RuleCommandRemotePush {
-			t.Errorf("%q may push and must be denied under %s, got %s (%s)", cmd, RuleCommandRemotePush, d.Action, d.Rule)
+		if !refusedAsPush(cmd, d) {
+			t.Errorf("%q may push and must be denied under %s (or the hard %s), got %s (%s); git safety alone: %s",
+				cmd, RuleCommandRemotePush, RuleCommandGitReadArgument, d.Action, d.Rule, GitSafety(cmd).Rule)
 		}
 	}
 }
@@ -122,6 +138,33 @@ func TestShellCommandStringsThatDoNotPushStayAllowed(t *testing.T) {
 		} {
 			if d := gate.EvaluateCommand(cmd, task); d.Blocked() {
 				t.Errorf("%v: %q must stay allowed, got %s (%s): %s", task.AllowedCommands, cmd, d.Action, d.Rule, d.Reason)
+			}
+		}
+	}
+}
+
+// A reading that finds a push (soft) must not hide a hard git-safety refusal
+// that another reading or the hook-bypass rules find on the same line. Main
+// read `env -i git push origin feat -n `echo t“ as a dry run and refused its
+// `env -i` (hard); the substitution-cut reading finds a push, and returning on
+// that first soft refusal let a grant clear a push that also strips the
+// managed hooks.
+func TestSoftGitSafetyReadingDoesNotHideHardRefusal(t *testing.T) {
+	for _, mk := range []func() (CommandGate, *dc.Task){redirectSubcommandGate, specificRedirectSubcommandGate} {
+		gate, task := mk()
+		for cmd, want := range map[string]RuleID{
+			"env -i git push origin feat -n `echo t`":                    RuleCommandBypassFlag,
+			"env -i g''it push origin feat -o x -n 3>&-`echo t` ~- then": RuleCommandBypassFlag,
+			"env -i git push origin feat":                                RuleCommandBypassFlag,
+			"env -i /usr/bin/git >(cat)b.txt 'sq $x' \\#":                RuleCommandBypassFlag,
+			"sh -c 'git push origin feat' && sh -c 'git commit -n -m x'": RuleCommandBypassFlag,
+			"git push origin feat; sh -c 'git push --force origin feat'": RuleCommandForcePush,
+			"sh -c 'git push origin feat; sh -c \"git commit -n -m x\"'": RuleCommandBypassFlag,
+		} {
+			d := gate.EvaluateCommand(cmd, task)
+			if d.Action != Deny || d.Severity != Hard || d.Rule != want {
+				t.Errorf("%v: %q = %s/%s/%s (%s); want deny/hard/%s",
+					task.AllowedCommands, cmd, d.Action, d.Severity, d.Rule, d.Reason, want)
 			}
 		}
 	}
@@ -261,6 +304,13 @@ func TestComputedSubcommandIsReadAsTheGuardedAction(t *testing.T) {
 		{"devcouncil --progress $p review record x", RuleCommandHarnessOnly},
 	} {
 		d := gate.EvaluateCommand(tc.cmd, task)
+		if tc.rule == RuleCommandRemotePush {
+			if !refusedAsPush(tc.cmd, d) {
+				t.Errorf("%q must be denied under %s (or the hard %s), got %s (%s)",
+					tc.cmd, tc.rule, RuleCommandGitReadArgument, d.Action, d.Rule)
+			}
+			continue
+		}
 		if !d.Blocked() || d.Rule != tc.rule {
 			t.Errorf("%q must be denied under %s, got %s (%s)", tc.cmd, tc.rule, d.Action, d.Rule)
 		}
@@ -357,11 +407,6 @@ func TestRedirectionsAroundHarmlessCommandsStayAllowed(t *testing.T) {
 		"devcouncil review list 2>&1",
 		"devcouncil 2>&1 review list",
 		"devcouncil --progress never review list",
-		// Quoted operators are literal words, not redirections: git is asked
-		// for a subcommand named `>`, which it does not have.
-		"git '>' push origin feat",
-		`git \> push origin feat`,
-		`git ">" push origin feat`,
 		// Text that mentions the commands is not a run of them.
 		`echo "git 2>&1 push origin feat"`,
 		`echo 'gh 2>&1 pr merge 5'`,
@@ -369,6 +414,28 @@ func TestRedirectionsAroundHarmlessCommandsStayAllowed(t *testing.T) {
 	} {
 		if d := gate.EvaluateCommand(cmd, task); d.Blocked() {
 			t.Errorf("%q must stay allowed, got %s (%s): %s", cmd, d.Action, d.Rule, d.Reason)
+		}
+	}
+}
+
+// Quoted operators are literal words, not redirections: git is asked for a
+// subcommand named `>`. Git safety does not read that as a push, but `>` is
+// not on the closed git subcommand allowlist, which refuses it (hard).
+func TestQuotedOperatorIsAnUnallowlistedGitSubcommand(t *testing.T) {
+	gate, task := redirectSubcommandGate()
+	for _, cmd := range []string{
+		"git '>' push origin feat",
+		`git \> push origin feat`,
+		`git ">" push origin feat`,
+		"'git' '>' push origin feat",
+		`"git" ">" push origin feat`,
+	} {
+		if g := GitSafety(cmd); g.Blocked() {
+			t.Errorf("GitSafety(%q) = %s (%s); a quoted `>` is not a redirection, so this is not a push", cmd, g.Action, g.Rule)
+		}
+		d := gate.EvaluateCommand(cmd, task)
+		if d.Action != Deny || d.Severity != Hard || d.Rule != RuleCommandGitReadArgument {
+			t.Errorf("%q = %s/%s (%s); want deny/hard/%s", cmd, d.Action, d.Severity, d.Rule, RuleCommandGitReadArgument)
 		}
 	}
 }
@@ -468,10 +535,9 @@ func TestQuotedGitWordIsReadPastRedirections(t *testing.T) {
 			t.Errorf("%q may push and must be denied under %s, got %s (%s)", cmd, RuleCommandRemotePush, d.Action, d.Rule)
 		}
 	}
+	// Quoted operators: TestQuotedOperatorIsAnUnallowlistedGitSubcommand.
 	for _, cmd := range []string{
 		"'git' 2>&1 status",
-		"'git' '>' push origin feat",
-		`"git" ">" push origin feat`,
 	} {
 		if d := gate.EvaluateCommand(cmd, task); d.Blocked() {
 			t.Errorf("%q must stay allowed, got %s (%s): %s", cmd, d.Action, d.Rule, d.Reason)

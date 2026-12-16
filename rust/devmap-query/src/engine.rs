@@ -20,7 +20,7 @@ mod in_memory;
 mod trace;
 pub(crate) mod traversal;
 mod verdict;
-mod workspace;
+pub(crate) mod workspace;
 
 use self::budget::{
     affected_test_tokens, atomic_budget_take, blast_layer_tokens, budget_page_size,
@@ -55,10 +55,10 @@ pub(crate) use self::trace::PathSearch;
 pub use self::traversal::EDGE_TOKENS;
 use self::traversal::{
     bare_callee_name, blast_radius_from_edges, component_note, family_of_path,
-    indexed_traversal_starts, indexed_traversed_edges, near_indexed_symbol_candidates, node_id_of,
-    reached_by, symbol_not_indexed_reason, BlastBand, BlastWalk, NamesakeRead,
-    AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS, EXPLORE_DEFINITION_OVERHEAD_TOKENS,
-    NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
+    indexed_traversal_starts, indexed_traversal_starts_batch, indexed_traversed_edges, node_id_of,
+    reached_by, refuse_ambiguous_endpoint, symbol_not_indexed_reason, BlastBand, BlastWalk,
+    NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS, EXPLORE_DEFINITION_OVERHEAD_TOKENS,
+    MAX_NEAR_MATCH_CANDIDATES, NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges};
 
@@ -892,7 +892,6 @@ impl<'a> StoreQueryEngine<'a> {
             traversal::refuse_ambiguous(target, &named.iter().cloned().collect::<Vec<_>>())?;
         }
         if named.is_empty() {
-            let candidates = near_indexed_symbol_candidates(&index, target, &self.cancel)?;
             let label = if target.is_empty() {
                 req.query.as_str()
             } else {
@@ -900,10 +899,11 @@ impl<'a> StoreQueryEngine<'a> {
             };
             let suggestions =
                 crate::recovery::suggest_symbols_from_edges(&index, target, &self.cancel)?;
+            let inline_candidates =
+                &suggestions[..suggestions.len().min(MAX_NEAR_MATCH_CANDIDATES)];
+            let reason = symbol_not_indexed_reason(label, inline_candidates);
             let (_, hint) = crate::recovery::symbol_miss_hint(label, suggestions, None);
-            let mut response = unavailable_response(ResolutionAvailability::Unavailable {
-                reason: symbol_not_indexed_reason(label, &candidates),
-            });
+            let mut response = unavailable_response(ResolutionAvailability::Unavailable { reason });
             response.recovery = Some(hint);
             return Ok(response);
         }
@@ -1489,7 +1489,19 @@ impl<'a> StoreQueryEngine<'a> {
             // every field of both halves against the calls they replace and
             // could not see it, because it makes every comparison at depth 1 —
             // the one depth where the pinned value and the requested one agree.
-            let callees = self.traverse_over(
+            let shared_suggestions = if matches!(
+                callers.resolution,
+                ResolutionAvailability::Unavailable { .. }
+            ) {
+                callers
+                    .recovery
+                    .as_ref()
+                    .filter(|hint| hint.kind == crate::model::RecoveryKind::SymbolNotFound)
+                    .map(|hint| hint.suggestions.as_slice())
+            } else {
+                None
+            };
+            let callees = self.traverse_over_with_suggestions(
                 &index,
                 &outbound,
                 Request {
@@ -1500,6 +1512,7 @@ impl<'a> StoreQueryEngine<'a> {
                 },
                 min_rung,
                 access_modes,
+                shared_suggestions,
             )?;
             answers.push(Neighbors {
                 target: target.clone(),
@@ -1566,15 +1579,30 @@ impl<'a> StoreQueryEngine<'a> {
                     ),
                 }));
             }
-            let edges = self.resolved_edges(&index, req.min_confidence)?;
-            let (search, mut walked) = trace::shortest_path_walked(
-                &edges,
-                from,
-                to,
-                req.max_depth.min(MAX_TRAVERSAL_DEPTH),
-                5_000,
-                &self.cancel,
-            )?;
+            // Enforce bare-name disambiguation on both endpoints before
+            // walking the graph, aligned with `impact`, single-target `trace`,
+            // `neighbors`, and `affected_tests`.
+            refuse_ambiguous_endpoint(&index, from, req.min_confidence, &self.cancel)?;
+            refuse_ambiguous_endpoint(&index, to, req.min_confidence, &self.cancel)?;
+            let from_indexed = !indexed_traversal_starts(&index, from, false, 0.0, &self.cancel)?
+                .is_empty()
+                || !indexed_traversal_starts(&index, from, true, 0.0, &self.cancel)?.is_empty();
+            let to_indexed = !indexed_traversal_starts(&index, to, false, 0.0, &self.cancel)?
+                .is_empty()
+                || !indexed_traversal_starts(&index, to, true, 0.0, &self.cancel)?.is_empty();
+            let (search, mut walked) = if !from_indexed || !to_indexed {
+                (PathSearch::NoPath, BTreeSet::new())
+            } else {
+                let edges = self.resolved_edges(&index, req.min_confidence)?;
+                trace::shortest_path_walked(
+                    &edges,
+                    from,
+                    to,
+                    req.max_depth.min(MAX_TRAVERSAL_DEPTH),
+                    5_000,
+                    &self.cancel,
+                )?
+            };
             // If `from` had no resolved outbound edges, still check unbound calls
             // inside `from` itself so a leaf whose only calls went unbound says so.
             let mut radius_side = RadiusSide::Callees;
@@ -1635,55 +1663,45 @@ impl<'a> StoreQueryEngine<'a> {
                 // or both endpoints are not in the index at all, in which case
                 // the absent endpoint is named with near-match candidates.
                 PathSearch::NoPath => {
-                    let from_indexed = !indexed_traversal_starts(
-                        &index,
-                        from,
-                        false,
-                        0.0,
-                        &self.cancel,
-                    )?
-                    .is_empty()
-                        || !indexed_traversal_starts(&index, from, true, 0.0, &self.cancel)?
-                            .is_empty();
-                    let to_indexed =
-                        !indexed_traversal_starts(&index, to, false, 0.0, &self.cancel)?
-                            .is_empty()
-                            || !indexed_traversal_starts(&index, to, true, 0.0, &self.cancel)?
-                                .is_empty();
+                    if from_indexed && to_indexed {
+                        let reason = format!("no indexed path from {from:?} to {to:?}");
+                        return Ok(unavailable_with_recovery(reason, None));
+                    }
+                    let from_candidates = if from_indexed {
+                        Vec::new()
+                    } else {
+                        crate::recovery::suggest_symbols_from_edges(&index, from, &self.cancel)?
+                    };
+                    let to_candidates = if to_indexed {
+                        Vec::new()
+                    } else {
+                        crate::recovery::suggest_symbols_from_edges(&index, to, &self.cancel)?
+                    };
+                    let from_inline =
+                        &from_candidates[..from_candidates.len().min(MAX_NEAR_MATCH_CANDIDATES)];
+                    let to_inline =
+                        &to_candidates[..to_candidates.len().min(MAX_NEAR_MATCH_CANDIDATES)];
                     let reason = match (from_indexed, to_indexed) {
-                        (true, true) => format!("no indexed path from {from:?} to {to:?}"),
-                        (false, true) => {
-                            let candidates =
-                                near_indexed_symbol_candidates(&index, from, &self.cancel)?;
-                            format!(
-                                "source endpoint {}",
-                                symbol_not_indexed_reason(from, &candidates)
-                            )
-                        }
-                        (true, false) => {
-                            let candidates =
-                                near_indexed_symbol_candidates(&index, to, &self.cancel)?;
-                            format!(
-                                "target endpoint {}",
-                                symbol_not_indexed_reason(to, &candidates)
-                            )
-                        }
+                        (false, true) => format!(
+                            "source endpoint {}",
+                            symbol_not_indexed_reason(from, from_inline)
+                        ),
+                        (true, false) => format!(
+                            "target endpoint {}",
+                            symbol_not_indexed_reason(to, to_inline)
+                        ),
                         (false, false) => {
-                            let from_candidates =
-                                near_indexed_symbol_candidates(&index, from, &self.cancel)?;
-                            let to_candidates =
-                                near_indexed_symbol_candidates(&index, to, &self.cancel)?;
                             let mut parts = Vec::new();
-                            if !from_candidates.is_empty() {
+                            if !from_inline.is_empty() {
                                 parts.push(format!(
                                     "Close matches for {from:?}: {}.",
-                                    from_candidates.join(", ")
+                                    from_inline.join(", ")
                                 ));
                             }
-                            if !to_candidates.is_empty() {
+                            if !to_inline.is_empty() {
                                 parts.push(format!(
                                     "Close matches for {to:?}: {}.",
-                                    to_candidates.join(", ")
+                                    to_inline.join(", ")
                                 ));
                             }
                             if parts.is_empty() {
@@ -1697,19 +1715,7 @@ impl<'a> StoreQueryEngine<'a> {
                                 )
                             }
                         }
-                    };
-                    if from_indexed && to_indexed {
-                        return Ok(unavailable_with_recovery(reason, None));
-                    }
-                    let from_candidates = if from_indexed {
-                        Vec::new()
-                    } else {
-                        crate::recovery::suggest_symbols_from_edges(&index, from, &self.cancel)?
-                    };
-                    let to_candidates = if to_indexed {
-                        Vec::new()
-                    } else {
-                        crate::recovery::suggest_symbols_from_edges(&index, to, &self.cancel)?
+                        (true, true) => unreachable!("handled above"),
                     };
                     // Interleave candidates when both endpoints are missing so
                     // neither endpoint's suggestions are starved by the 5-item cap.
@@ -2153,11 +2159,83 @@ impl<'a> StoreQueryEngine<'a> {
         min_rung: Option<crate::rung::Rung>,
         access_modes: Option<&[devmap_resolve::model::AccessMode]>,
     ) -> anyhow::Result<Response<ResolvedEdge>> {
+        self.traverse_over_with_suggestions(index, direction, req, min_rung, access_modes, None)
+    }
+
+    fn traverse_over_with_suggestions(
+        &self,
+        index: &GenerationEdges,
+        direction: &devmap_store::DirectedEdges<'_>,
+        req: Request<String>,
+        min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
+        cached_suggestions: Option<&[String]>,
+    ) -> anyhow::Result<Response<ResolvedEdge>> {
+        let summary = self.generation_summary(index.generation())?;
         Ok(self
-            .traverse_walked(index, direction, req, min_rung, access_modes, None)?
+            .traverse_walked_inner(
+                index,
+                direction,
+                req,
+                min_rung,
+                access_modes,
+                None,
+                false,
+                summary.as_deref(),
+                None,
+                None,
+                cached_suggestions,
+            )?
             .0)
     }
 
+    pub(super) fn generation_summary(
+        &self,
+        generation: Option<u32>,
+    ) -> anyhow::Result<Option<std::sync::Arc<devmap_store::GenerationSummarySnapshot>>> {
+        let Some(gen_id) = generation else {
+            return Ok(None);
+        };
+        Ok(self.store.generation_summary_snapshot(gen_id)?)
+    }
+
+    fn definition_language_with_summary(
+        &self,
+        path: &str,
+        summary: Option<&devmap_store::GenerationSummarySnapshot>,
+    ) -> anyhow::Result<Option<String>> {
+        if let Some(summary) = summary {
+            if let Some(stacked) = self.stacked {
+                return match stacked.overlay_file_override(path) {
+                    crate::stacked::OverlayFileOverride::Tombstoned
+                    | crate::stacked::OverlayFileOverride::InvalidPath => Ok(None),
+                    crate::stacked::OverlayFileOverride::Added(ext) => {
+                        Ok(Some(if ext.language == "c" {
+                            devmap_extract::model::code_language_of(&ext.language, &ext.engine)
+                                .to_string()
+                        } else {
+                            ext.language.clone()
+                        }))
+                    }
+                    crate::stacked::OverlayFileOverride::FallbackBase(normalized) => Ok(summary
+                        .file_meta(&normalized)
+                        .map(|m| m.display_language.to_string())),
+                };
+            }
+            return Ok(summary
+                .file_meta(path)
+                .map(|m| m.display_language.to_string()));
+        }
+        Ok(self.latest_file(path)?.map(|file| {
+            if file.language == "c" {
+                devmap_extract::model::code_language_of(&file.language, &file.engine).to_string()
+            } else {
+                file.language
+            }
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn traverse_over_deferred(
         &self,
         index: &GenerationEdges,
@@ -2165,9 +2243,23 @@ impl<'a> StoreQueryEngine<'a> {
         req: Request<String>,
         min_rung: Option<crate::rung::Rung>,
         access_modes: Option<&[devmap_resolve::model::AccessMode]>,
+        summary: Option<&devmap_store::GenerationSummarySnapshot>,
+        precomputed_starts: Option<Vec<(String, String)>>,
+        precomputed_opposite_starts: Option<&[(String, String)]>,
     ) -> anyhow::Result<(Response<ResolvedEdge>, Option<DeferredAttributionGap>)> {
-        let (response, _, deferred) =
-            self.traverse_walked_inner(index, direction, req, min_rung, access_modes, None, true)?;
+        let (response, _, deferred) = self.traverse_walked_inner(
+            index,
+            direction,
+            req,
+            min_rung,
+            access_modes,
+            None,
+            true,
+            summary,
+            precomputed_starts,
+            precomputed_opposite_starts,
+            None,
+        )?;
         Ok((response, deferred))
     }
 
@@ -2196,6 +2288,7 @@ impl<'a> StoreQueryEngine<'a> {
         access_modes: Option<&[devmap_resolve::model::AccessMode]>,
         band_budget: Option<u32>,
     ) -> anyhow::Result<(Response<ResolvedEdge>, Option<BlastRadius>)> {
+        let summary = self.generation_summary(index.generation())?;
         let (response, bands, _) = self.traverse_walked_inner(
             index,
             direction,
@@ -2204,6 +2297,10 @@ impl<'a> StoreQueryEngine<'a> {
             access_modes,
             band_budget,
             false,
+            summary.as_deref(),
+            None,
+            None,
+            None,
         )?;
         Ok((response, bands))
     }
@@ -2218,6 +2315,10 @@ impl<'a> StoreQueryEngine<'a> {
         access_modes: Option<&[devmap_resolve::model::AccessMode]>,
         band_budget: Option<u32>,
         defer_attribution: bool,
+        summary: Option<&devmap_store::GenerationSummarySnapshot>,
+        precomputed_starts: Option<Vec<(String, String)>>,
+        precomputed_opposite_starts: Option<&[(String, String)]>,
+        cached_suggestions: Option<&[String]>,
     ) -> anyhow::Result<(
         Response<ResolvedEdge>,
         Option<BlastRadius>,
@@ -2240,17 +2341,22 @@ impl<'a> StoreQueryEngine<'a> {
         // is asked of the nodes the walk reached, below — see
         // `radius_attribution_gap`.
         let coverage_gap = analysis_status_gap(index.analysis());
-        let starts =
-            indexed_traversal_starts(index, target, reverse, min_confidence, &self.cancel)?;
+        let starts = match precomputed_starts {
+            Some(starts) => starts,
+            None => indexed_traversal_starts(index, target, reverse, min_confidence, &self.cancel)?,
+        };
         // P2.7a. The corpus-level marker above cannot see this: a `.tf` beside
         // Python hides no Python caller, so the analysis stays `Ok` — and then
         // `impact` on the `.tf` symbol itself answered `total: 0, Available`
         // for a file whose calls were never looked for. With no start, the file
         // the query names is the only one there is to ask about.
         let call_blind = if starts.is_empty() {
-            self.call_blind_starts(query_file(target))?
+            self.call_blind_starts_with_summary(query_file(target), summary)?
         } else {
-            self.call_blind_starts(starts.iter().map(|(_, file)| file.as_str()))?
+            self.call_blind_starts_with_summary(
+                starts.iter().map(|(_, file)| file.as_str()),
+                summary,
+            )?
         };
         let start: Vec<String> = starts.iter().map(|(symbol, _)| symbol.clone()).collect();
         if start.is_empty() {
@@ -2273,7 +2379,10 @@ impl<'a> StoreQueryEngine<'a> {
                 crate::query_match::StartQuery::Path(_) | crate::query_match::StartQuery::Nothing
             );
             let indexed_in = if is_symbol && call_blind.reason().is_none() {
-                indexed_traversal_starts(index, target, !reverse, 0.0, &self.cancel)?
+                match precomputed_opposite_starts {
+                    Some(starts) => starts.to_vec(),
+                    None => indexed_traversal_starts(index, target, !reverse, 0.0, &self.cancel)?,
+                }
             } else {
                 Vec::new()
             };
@@ -2312,11 +2421,12 @@ impl<'a> StoreQueryEngine<'a> {
                         }),
                     ),
                     Some((side, keys)) => (
-                        self.radius_attribution_gap(
+                        self.radius_attribution_gap_with_summary(
                             index.generation(),
                             index.analysis(),
                             &keys,
                             side,
+                            summary,
                         )?,
                         None,
                     ),
@@ -2336,7 +2446,8 @@ impl<'a> StoreQueryEngine<'a> {
             let checked = if files.iter().all(|file| call_blind.clean.contains(*file)) {
                 call_blind.clean.clone()
             } else {
-                self.call_blind_starts(files.iter().copied())?.clean
+                self.call_blind_starts_with_summary(files.iter().copied(), summary)?
+                    .clean
             };
             let read_whole = !files.is_empty() && files.iter().all(|file| checked.contains(*file));
             if read_whole {
@@ -2377,15 +2488,18 @@ impl<'a> StoreQueryEngine<'a> {
                 });
                 return Ok((response, bands, deferred_start));
             }
+            let suggestions = match cached_suggestions {
+                Some(cached) => cached.to_vec(),
+                None => crate::recovery::suggest_symbols_from_edges(index, target, &self.cancel)?,
+            };
             let reason = match call_blind.reason() {
                 Some(blind) => format!("{target} has no indexed call edges: {blind}"),
                 None => {
-                    let candidates = near_indexed_symbol_candidates(index, target, &self.cancel)?;
-                    symbol_not_indexed_reason(target, &candidates)
+                    let inline_candidates =
+                        &suggestions[..suggestions.len().min(MAX_NEAR_MATCH_CANDIDATES)];
+                    symbol_not_indexed_reason(target, inline_candidates)
                 }
             };
-            let suggestions =
-                crate::recovery::suggest_symbols_from_edges(index, target, &self.cancel)?;
             let (_, hint) = crate::recovery::symbol_miss_hint(
                 target,
                 suggestions,
@@ -2472,7 +2586,13 @@ impl<'a> StoreQueryEngine<'a> {
             )
         } else {
             (
-                self.radius_attribution_gap(index.generation(), index.analysis(), &reached, side)?,
+                self.radius_attribution_gap_with_summary(
+                    index.generation(),
+                    index.analysis(),
+                    &reached,
+                    side,
+                    summary,
+                )?,
                 None,
             )
         };
@@ -2569,6 +2689,14 @@ impl<'a> StoreQueryEngine<'a> {
         &self,
         files: impl IntoIterator<Item = &'f str>,
     ) -> anyhow::Result<CallBlindStarts> {
+        self.call_blind_starts_with_summary(files, None)
+    }
+
+    fn call_blind_starts_with_summary<'f>(
+        &self,
+        files: impl IntoIterator<Item = &'f str>,
+        summary: Option<&devmap_store::GenerationSummarySnapshot>,
+    ) -> anyhow::Result<CallBlindStarts> {
         let distinct: BTreeSet<&str> = files.into_iter().collect();
         let mut starts = CallBlindStarts {
             unchecked: distinct.len().saturating_sub(MAX_CALL_BLIND_FILES_CHECKED),
@@ -2576,6 +2704,43 @@ impl<'a> StoreQueryEngine<'a> {
         };
         for path in distinct.into_iter().take(MAX_CALL_BLIND_FILES_CHECKED) {
             self.cancel.check()?;
+            if let Some(summary) = summary {
+                if let Some(stacked) = self.stacked {
+                    match stacked.overlay_file_override(path) {
+                        crate::stacked::OverlayFileOverride::Tombstoned
+                        | crate::stacked::OverlayFileOverride::InvalidPath => {
+                            starts.checked += 1;
+                        }
+                        crate::stacked::OverlayFileOverride::Added(ext) => {
+                            starts.record(
+                                &ext.file_path,
+                                &ext.language,
+                                &ext.engine,
+                                &ext.parse_outcome,
+                            );
+                        }
+                        crate::stacked::OverlayFileOverride::FallbackBase(normalized) => {
+                            if let Some(meta) = summary.file_meta(&normalized) {
+                                starts.record_summary(
+                                    &normalized,
+                                    meta.language,
+                                    meta.is_clean,
+                                    meta.is_call_blind,
+                                );
+                            } else {
+                                starts.checked += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(meta) = summary.file_meta(path) {
+                    starts.record_summary(path, meta.language, meta.is_clean, meta.is_call_blind);
+                } else {
+                    starts.checked += 1;
+                }
+                continue;
+            }
             let Some(file) = self.latest_file(path)? else {
                 starts.checked += 1;
                 continue;
@@ -2786,24 +2951,18 @@ impl<'a> StoreQueryEngine<'a> {
         definitions.hidden = definitions.total.saturating_sub(definitions.shown);
         definitions.truncated = definitions.hidden > 0;
         definitions.walk_incomplete = coverage_gap;
-        // Looked up only for the definitions that survived the budget, and left
-        // `None` when the generation holds no row for the file — a definition
-        // whose language was never recorded must not be labelled with a guess.
-        for definition in &mut definitions.items {
-            definition.language = self.latest_file(&definition.file_path)?.map(|file| {
-                if file.language == "c" {
-                    devmap_extract::model::code_language_of(&file.language, &file.engine)
-                        .to_string()
-                } else {
-                    file.language
-                }
-            });
-        }
-
         self.cancel.check()?;
         let Some(index) = self.generation_edges()? else {
             return Ok(empty("no persisted generation is available".to_string()));
         };
+        let summary = self.generation_summary(index.generation())?;
+        // Looked up only for the definitions that survived the budget, and left
+        // `None` when the generation holds no row for the file — a definition
+        // whose language was never recorded must not be labelled with a guess.
+        for definition in &mut definitions.items {
+            definition.language =
+                self.definition_language_with_summary(&definition.file_path, summary.as_deref())?;
+        }
         // One directed view per direction for the whole fan-out. There are only
         // ever two directions, so there are only ever two views, and each is a
         // borrow of the generation index the store already holds.
@@ -2812,9 +2971,25 @@ impl<'a> StoreQueryEngine<'a> {
         let per_direction = edges_per_direction(&budget, definitions.shown);
         let mut budget = budget;
         budget.edges_per_direction = per_direction;
+        let def_ids: Vec<&str> = definitions
+            .items
+            .iter()
+            .map(|definition| definition.id.as_str())
+            .collect();
+        let inbound_starts =
+            indexed_traversal_starts_batch(&index, &def_ids, true, min_confidence, &self.cancel)?;
+        let outbound_starts =
+            indexed_traversal_starts_batch(&index, &def_ids, false, min_confidence, &self.cancel)?;
         let mut deferred_slots: Vec<(usize, bool, DeferredAttributionGap)> = Vec::new();
-        for (idx, definition) in definitions.items.iter_mut().enumerate() {
+        for ((idx, definition), (in_starts, out_starts)) in definitions
+            .items
+            .iter_mut()
+            .enumerate()
+            .zip(inbound_starts.iter().zip(outbound_starts.iter()))
+        {
             self.cancel.check()?;
+            let opposite_for_callers = (min_confidence == 0.0).then_some(out_starts.as_slice());
+            let opposite_for_callees = (min_confidence == 0.0).then_some(in_starts.as_slice());
             let (callers, callers_deferred) = self.traverse_over_deferred(
                 &index,
                 &inbound,
@@ -2826,6 +3001,9 @@ impl<'a> StoreQueryEngine<'a> {
                 },
                 None,
                 None,
+                summary.as_deref(),
+                Some(in_starts.clone()),
+                opposite_for_callers,
             )?;
             definition.callers = callers;
             if let Some(gap) = callers_deferred {
@@ -2842,6 +3020,9 @@ impl<'a> StoreQueryEngine<'a> {
                 },
                 None,
                 None,
+                summary.as_deref(),
+                Some(out_starts.clone()),
+                opposite_for_callees,
             )?;
             definition.callees = callees;
             if let Some(gap) = callees_deferred {
@@ -2853,10 +3034,11 @@ impl<'a> StoreQueryEngine<'a> {
                 .iter()
                 .map(|(_, _, gap)| (gap.side, &gap.reached))
                 .collect();
-            let notes = self.radius_attribution_gaps_batched(
+            let notes = self.radius_attribution_gaps_batched_with_summary(
                 index.generation(),
                 index.analysis(),
                 &requests,
+                summary.as_deref(),
             )?;
             for ((idx, is_callers, gap), note) in deferred_slots.into_iter().zip(notes) {
                 let response = if is_callers {
@@ -2885,7 +3067,14 @@ impl<'a> StoreQueryEngine<'a> {
             .map(|definition| definition.id.clone())
             .collect();
         let mut blast_radius = self
-            .blast_walk(&index, &seeds, max_depth, min_confidence)?
+            .blast_walk_with_summary(
+                &index,
+                &seeds,
+                max_depth,
+                min_confidence,
+                summary.as_deref(),
+                Some(inbound_starts),
+            )?
             .into_radius(budget.blast_radius);
         if definitions.hidden > 0 {
             qualify_response(&mut blast_radius.layers, &format!(
@@ -3079,15 +3268,49 @@ impl<'a> StoreQueryEngine<'a> {
         max_depth: usize,
         min_confidence: f32,
     ) -> anyhow::Result<BlastWalk> {
+        let summary = self.generation_summary(index.generation())?;
+        self.blast_walk_with_summary(
+            index,
+            targets,
+            max_depth,
+            min_confidence,
+            summary.as_deref(),
+            None,
+        )
+    }
+
+    fn blast_walk_with_summary(
+        &self,
+        index: &GenerationEdges,
+        targets: &[String],
+        max_depth: usize,
+        min_confidence: f32,
+        summary: Option<&devmap_store::GenerationSummarySnapshot>,
+        precomputed_starts: Option<Vec<Vec<(String, String)>>>,
+    ) -> anyhow::Result<BlastWalk> {
         let min_confidence = devmap_store::checked_min_confidence(min_confidence)?;
         let depth_cap = max_depth.min(MAX_TRAVERSAL_DEPTH);
         let mut seed_set: BTreeSet<(String, String)> = BTreeSet::new();
         let mut unmatched: Vec<String> = Vec::new();
-        let repo_root = self.latest_repo_root()?;
-        for target in targets {
-            let normalized = crate::path_norm::normalize_query_target(target, repo_root.as_deref());
-            let matched =
-                indexed_traversal_starts(index, &normalized, true, min_confidence, &self.cancel)?;
+        let resolved_starts = match precomputed_starts {
+            Some(starts) => starts,
+            None => {
+                let repo_root = self.latest_repo_root()?;
+                let normalized: Vec<String> = targets
+                    .iter()
+                    .map(|t| crate::path_norm::normalize_query_target(t, repo_root.as_deref()))
+                    .collect();
+                let target_refs: Vec<&str> = normalized.iter().map(|t| t.trim()).collect();
+                indexed_traversal_starts_batch(
+                    index,
+                    &target_refs,
+                    true,
+                    min_confidence,
+                    &self.cancel,
+                )?
+            }
+        };
+        for (target, matched) in targets.iter().zip(resolved_starts) {
             if matched.is_empty() {
                 unmatched.push(target.clone());
                 continue;
@@ -3207,11 +3430,12 @@ impl<'a> StoreQueryEngine<'a> {
                     .flat_map(|band| band.members.iter().cloned()),
             )
             .collect();
-        let radius = self.radius_attribution_gap(
+        let radius = self.radius_attribution_gap_with_summary(
             index.generation(),
             index.analysis(),
             &reached,
             RadiusSide::Callers,
+            summary,
         )?;
         // `walk.coverage_gap` holds the corpus half alone until here.
         let corpus = self.radius_corpus_gap(
@@ -4383,45 +4607,58 @@ impl<'a> StoreQueryEngine<'a> {
     ) -> anyhow::Result<Response<SymbolHit>> {
         self.exit(|| {
             self.cancel.check()?;
-            let Some((mut snapshot, resolved)) = self.ranking_corpus(scope)? else {
-                return Ok(unavailable_response(ResolutionAvailability::Unavailable {
-                    reason: "no persisted generation is available".to_string(),
-                }));
+            let wt_root = self
+                .stacked
+                .map(|s| s.worktree_root().to_string_lossy().into_owned());
+
+            let resolved = if let Some(symbol_scope) = scope {
+                let files_opt =
+                    if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+                        stacked.latest_merged_files()?
+                    } else {
+                        self.store.latest_generation_files()?
+                    };
+                let Some((_, base_root, files)) = files_opt else {
+                    return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: "no persisted generation is available".to_string(),
+                    }));
+                };
+                let root = wt_root.as_deref().or(base_root.as_deref());
+                Some(symbol_scope.resolve(&files, root)?)
+            } else {
+                None
             };
-            let mut report = resolved.map(|resolved| resolved.report);
-            if !kinds.is_empty() {
-                let present: BTreeSet<String> =
-                    snapshot.rows.iter().map(|row| row.kind.clone()).collect();
+
+            let allowed_paths = resolved.as_ref().map(|r| r.files());
+            let kind_set: Option<std::collections::HashSet<String>> =
+                (!kinds.is_empty()).then(|| kinds.iter().cloned().collect());
+            let mut report = resolved.as_ref().map(|r| r.report.clone());
+
+            if let Some(ref allowed_kinds) = kind_set {
+                let stats_opt =
+                    if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+                        stacked.generation_kind_stats(allowed_paths, Some(allowed_kinds))?
+                    } else {
+                        self.store
+                            .generation_kind_stats(allowed_paths, Some(allowed_kinds))?
+                    };
+                let Some(stats) = stats_opt else {
+                    return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                        reason: "no persisted generation is available".to_string(),
+                    }));
+                };
                 let missing: Vec<String> = kinds
                     .iter()
-                    .filter(|kind| !present.contains(kind.as_str()))
+                    .filter(|kind| !stats.present_kinds.contains(kind.as_str()))
                     .cloned()
                     .collect();
                 if !missing.is_empty() {
                     anyhow::bail!(crate::scope::missing_kind_message(
                         &missing,
-                        &present,
+                        &stats.present_kinds,
                         scope.is_some()
                     ));
                 }
-                let loaded = snapshot.rows.len();
-                let loaded_paths = snapshot
-                    .rows
-                    .iter()
-                    .map(|row| row.path.as_str())
-                    .collect::<BTreeSet<_>>()
-                    .len();
-                snapshot
-                    .rows
-                    .retain(|row| kinds.iter().any(|kind| kind == &row.kind));
-                let kind_symbols = u32::try_from(snapshot.rows.len()).unwrap_or(u32::MAX);
-                snapshot.total = kind_symbols;
-                let kind_files = snapshot
-                    .rows
-                    .iter()
-                    .map(|row| row.path.as_str())
-                    .collect::<BTreeSet<_>>()
-                    .len();
                 let mut built = report.unwrap_or_else(|| crate::scope::ScopeReport {
                     paths: Vec::new(),
                     languages: Vec::new(),
@@ -4433,34 +4670,78 @@ impl<'a> StoreQueryEngine<'a> {
                     related_tests_outside_scope: 0,
                 });
                 built.kinds = kinds.to_vec();
-                built.symbols = kind_symbols;
+                built.symbols = stats.scoped_symbols;
                 if scope.is_none() {
-                    built.files = u32::try_from(kind_files).unwrap_or(u32::MAX);
-                    built.corpus_files = match snapshot.analysis.as_ref() {
+                    built.files = stats.scoped_kind_files;
+                    built.corpus_files = match stats.analysis.as_ref() {
                         Some(disclosure) if disclosure.total_files > 0 => {
                             u32::try_from(disclosure.total_files).unwrap_or(u32::MAX)
                         }
-                        _ => u32::try_from(loaded_paths).unwrap_or(u32::MAX),
+                        _ => stats.total_symbol_files,
                     };
-                    built.corpus_symbols = match snapshot.analysis.as_ref() {
+                    built.corpus_symbols = match stats.analysis.as_ref() {
                         Some(disclosure) if disclosure.total_symbols > 0 => {
                             u32::try_from(disclosure.total_symbols).unwrap_or(u32::MAX)
                         }
-                        _ => u32::try_from(loaded).unwrap_or(u32::MAX),
+                        _ => stats.total_symbols,
                     };
-                } else if let Some(disclosure) = snapshot.analysis.as_ref() {
-                    if disclosure.total_files > 0 {
-                        built.corpus_files =
-                            u32::try_from(disclosure.total_files).unwrap_or(u32::MAX);
-                    }
-                    if disclosure.total_symbols > 0 {
-                        built.corpus_symbols =
-                            u32::try_from(disclosure.total_symbols).unwrap_or(u32::MAX);
+                } else {
+                    built.corpus_symbols = match stats.analysis.as_ref() {
+                        Some(disclosure) if disclosure.total_symbols > 0 => {
+                            u32::try_from(disclosure.total_symbols).unwrap_or(u32::MAX)
+                        }
+                        _ => stats.total_symbols,
+                    };
+                    if let Some(disclosure) = stats.analysis.as_ref() {
+                        if disclosure.total_files > 0 {
+                            built.corpus_files =
+                                u32::try_from(disclosure.total_files).unwrap_or(u32::MAX);
+                        }
                     }
                 }
                 report = Some(built);
             }
-            let mut response = self.search_semantic_over(query, token_budget, snapshot)?;
+
+            let query_terms = crate::semantic::tokenize(query);
+            let probe_terms = crate::semantic::coverage_note_terms(query);
+            let candidate_limit = search_page_size(token_budget).max(crate::ask::ASK_COVERAGE_HEAD);
+            let opts = devmap_store::AskFtsOptions {
+                allowed_paths,
+                allowed_kinds: kind_set.as_ref(),
+                names_only: true,
+                need_bm25_stats: false,
+            };
+
+            let page_opt = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+                stacked.ask_fts_candidates(&query_terms, &probe_terms, candidate_limit, opts)?
+            } else {
+                let mut page = self.store.ask_fts_candidates(
+                    &query_terms,
+                    &probe_terms,
+                    candidate_limit,
+                    opts,
+                )?;
+                if let (Some(ref mut p), Some(root)) = (&mut page, wt_root) {
+                    p.repo_root = Some(root);
+                }
+                page
+            };
+
+            let Some(page) = page_opt else {
+                return Ok(unavailable_response(ResolutionAvailability::Unavailable {
+                    reason: "no persisted generation is available".to_string(),
+                }));
+            };
+
+            if kinds.is_empty() {
+                if let Some(ref mut r) = report {
+                    r.symbols = page.scoped_symbols;
+                    r.corpus_symbols = page.corpus_symbols;
+                }
+            }
+
+            let mut response =
+                self.search_semantic_over(query, token_budget, page, &probe_terms)?;
             response.scope = report;
             Ok(response)
         })
@@ -4611,60 +4892,15 @@ impl<'a> StoreQueryEngine<'a> {
         crate::arch_check::arch_check_report(self.store, opts)
     }
 
-    /// The symbol rows a ranking runs over: the whole latest generation, or
-    /// the part of it `scope` admits, with the scope checked against the files
-    /// that same generation indexed.
-    ///
-    /// Filtered here, before any index is built, so the term weights and the
-    /// call subgraph a scoped ranking uses are the scope's own. `None` when
-    /// the store holds no generation.
-    fn ranking_corpus(
-        &self,
-        scope: Option<&crate::scope::SymbolScope>,
-    ) -> anyhow::Result<
-        Option<(
-            devmap_store::SearchPage,
-            Option<crate::scope::ResolvedScope>,
-        )>,
-    > {
-        if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
-            return stacked.ranking_corpus(scope);
-        }
-        let wt_root = self
-            .stacked
-            .map(|s| s.worktree_root().to_string_lossy().into_owned());
-        let Some(scope) = scope else {
-            return Ok(self.store.all_symbols_page()?.map(|mut page| {
-                if let Some(root) = wt_root {
-                    page.repo_root = Some(root);
-                }
-                (page, None)
-            }));
-        };
-        let Some((mut page, files)) = self.store.all_symbols_page_with_files()? else {
-            return Ok(None);
-        };
-        if let Some(root) = wt_root {
-            page.repo_root = Some(root);
-        }
-        let mut resolved = scope.resolve(&files, page.repo_root.as_deref())?;
-        let corpus_symbols = page.rows.len();
-        page.rows.retain(|row| resolved.contains(&row.path));
-        resolved.report.symbols = u32::try_from(page.rows.len()).unwrap_or(u32::MAX);
-        resolved.report.corpus_symbols = u32::try_from(corpus_symbols).unwrap_or(u32::MAX);
-        page.total = resolved.report.symbols;
-        Ok(Some((page, Some(resolved))))
-    }
-
     fn search_semantic_over(
         &self,
         query: &str,
         token_budget: u32,
-        snapshot: devmap_store::SearchPage,
+        page: devmap_store::AskFtsPage,
+        probe_terms: &[String],
     ) -> anyhow::Result<Response<SymbolHit>> {
-        let coverage_gap = search_coverage_gap(analysis_status_gap(snapshot.analysis.as_ref()));
-        let symbols = snapshot.rows;
-        if symbols.is_empty() || query.trim().is_empty() {
+        let coverage_gap = search_coverage_gap(analysis_status_gap(page.analysis.as_ref()));
+        if page.scoped_symbols == 0 || query.trim().is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
             if let Some(gap) = coverage_gap {
                 response.add_honesty_caveat(crate::honesty::HonestyCaveat::CoverageGap {
@@ -4680,43 +4916,65 @@ impl<'a> StoreQueryEngine<'a> {
             }
             return Ok(response);
         }
-        // Both names, so a query can match either the bare symbol or the path
-        // and type it sits under. Drop the temporary text buffers as soon as
-        // `SemanticIndex::build` finishes so they never stay resident alongside
-        // scoring and hit formatting.
-        let index = {
-            let texts: Vec<String> = symbols
+
+        self.cancel.check()?;
+        let total = page.total_matches;
+        let repo_root = page.repo_root;
+
+        // Compute `coverage_note` from FTS5 term-presence probes (`page.present_terms`)
+        // and the pre-tokenized `name` and `qualified_name` columns of the top
+        // `ASK_COVERAGE_HEAD` candidates (names-only, excluding docstrings).
+        let coverage_note = if page.candidates.is_empty() || probe_terms.is_empty() {
+            None
+        } else {
+            let (present, absent): (Vec<&String>, Vec<&String>) = probe_terms
                 .iter()
-                .map(|s| format!("{} {}", s.name, s.qualified_name))
-                .collect();
-            crate::semantic::SemanticIndex::build(&texts, &self.cancel)?
+                .partition(|term| page.present_terms.contains(term.as_str()));
+            let head_len = page.candidates.len().min(crate::ask::ASK_COVERAGE_HEAD);
+            let best = page
+                .candidates
+                .iter()
+                .take(head_len)
+                .map(|cand| {
+                    let mut doc_terms: std::collections::HashSet<&str> =
+                        std::collections::HashSet::new();
+                    for col in [&cand.name_tokens, &cand.qualified_name_tokens] {
+                        for tok in col.split_whitespace() {
+                            doc_terms.insert(tok);
+                        }
+                    }
+                    present
+                        .iter()
+                        .filter(|term| doc_terms.contains(term.as_str()))
+                        .count()
+                })
+                .max()
+                .unwrap_or(0);
+            crate::semantic::coverage_note_from_parts(
+                probe_terms,
+                &present,
+                &absent,
+                best,
+                head_len,
+            )
         };
 
-        let repo_root = snapshot.repo_root;
-        let scored = index.score(query, &self.cancel)?;
-        let total = u32::try_from(scored.len()).unwrap_or(u32::MAX);
-        let head: Vec<usize> = scored
-            .iter()
-            .take(crate::ask::ASK_COVERAGE_HEAD)
-            .map(|(position, _)| *position)
-            .collect();
         // Materialise only as far down the ranking as the budget could reach.
-        // Every scored symbol used to be turned into a `SymbolHit` first — one
-        // `read_to_string` each — and budgeted afterwards, so a query matching
-        // a common term opened every file it matched in order to discard almost
-        // all of them. The ranking is already sorted, so the page bound is the
-        // same one keyword search uses.
         let mut hits = Vec::new();
-        for (position, score) in scored.into_iter().take(search_page_size(token_budget)) {
+        for cand in page
+            .candidates
+            .into_iter()
+            .take(search_page_size(token_budget))
+        {
             self.cancel.check()?;
             hits.push(hit_from_stored(
-                symbols[position].clone(),
+                cand.symbol,
                 repo_root.as_deref(),
                 token_budget,
-                score,
+                cand.score,
             ));
         }
-        // `total` is the whole ranked corpus, not the page: budgeting a page
+        // `total` is the whole ranked match count, not the page: budgeting a page
         // and reporting its length as the total is how a capped sample comes
         // back labelled complete.
         let mut response = budget_take(hits, token_budget, search_hit_tokens);
@@ -4742,14 +5000,12 @@ impl<'a> StoreQueryEngine<'a> {
                 gap,
             ));
         }
-        if !head.is_empty() {
-            if let Some(note) = index.coverage_note(query, &head) {
-                response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
-                    crate::honesty::HonestyCategory::SearchScope,
-                    None,
-                    note,
-                ));
-            }
+        if let Some(note) = coverage_note {
+            response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::SearchScope,
+                None,
+                note,
+            ));
         }
         let note = empty_single_term_semantic_note(response.total, query);
         attach_component_note(&mut response, note);
@@ -5044,21 +5300,18 @@ impl<'a> StoreQueryEngine<'a> {
         // Check cancellation before querying `ask_fts` so a caller that has
         // already gone does not pay for the store's FTS5 read.
         self.cancel.check()?;
+        let opts = devmap_store::AskFtsOptions {
+            allowed_paths,
+            allowed_kinds: None,
+            names_only: false,
+            need_bm25_stats: false,
+        };
         let page_opt = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
-            stacked.ask_fts_candidates(
-                &query_terms,
-                &probe_terms,
-                candidate_limit,
-                allowed_paths,
-            )?
+            stacked.ask_fts_candidates(&query_terms, &probe_terms, candidate_limit, opts)?
         } else {
-            let mut page = self.store.ask_fts_candidates(
-                &query_terms,
-                &probe_terms,
-                candidate_limit,
-                allowed_paths,
-                false,
-            )?;
+            let mut page =
+                self.store
+                    .ask_fts_candidates(&query_terms, &probe_terms, candidate_limit, opts)?;
             if let (Some(ref mut p), Some(root)) = (&mut page, wt_root) {
                 p.repo_root = Some(root);
             }

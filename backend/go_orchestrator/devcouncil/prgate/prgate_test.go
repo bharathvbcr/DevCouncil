@@ -837,6 +837,86 @@ func TestEvaluateBudgetedPartialScanExitCodes(t *testing.T) {
 	}
 }
 
+func TestRenderScrubbedPopulatesScrubbedReportAndFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	ghpTok := "ghp_" + strings.Repeat("Z9y8X7w6", 4) + "1234"
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+
+	rep := Report{
+		Schema:  SchemaVersion,
+		Outcome: OutcomeFailure,
+		Mode:    "enforce",
+		BaseSHA: testBase,
+		HeadSHA: testHead,
+		Summary: SummaryCounts{
+			ChangedFiles:     2,
+			BlockingFindings: 1,
+			Degraded:         1,
+		},
+		Findings: []FindingItem{
+			{
+				ID:       "GAP-1",
+				GapType:  "security_risk",
+				Severity: "critical",
+				Blocking: true,
+				Path:     "pkg/auth/client.go",
+				Line:     19,
+				Message:  "embedded token " + ghpTok + " in finding",
+			},
+		},
+		Degraded: []DegradedItem{
+			{
+				Code:    "scan_degraded",
+				Path:    "pkg/auth/config.go",
+				Message: "failed near " + awsKey + " and " + ghpTok,
+			},
+		},
+	}
+
+	// 1. RenderScrubbed populates RenderedOutputs.Report from scrubbed JSON.
+	out, err := RenderScrubbed(ctx, rep, nil)
+	if err != nil {
+		t.Fatalf("RenderScrubbed error: %v", err)
+	}
+	scrubbed := out.Report.Report()
+	if len(scrubbed.Findings) != 1 || len(scrubbed.Degraded) != 1 {
+		t.Fatalf("expected scrubbed report to preserve findings/degraded counts, got findings=%d degraded=%d",
+			len(scrubbed.Findings), len(scrubbed.Degraded))
+	}
+	for _, secret := range []string{ghpTok, awsKey} {
+		if strings.Contains(scrubbed.Findings[0].Message, secret) {
+			t.Errorf("ScrubbedReport finding message leaked %q: %q", secret, scrubbed.Findings[0].Message)
+		}
+		if strings.Contains(scrubbed.Degraded[0].Message, secret) {
+			t.Errorf("ScrubbedReport degraded message leaked %q: %q", secret, scrubbed.Degraded[0].Message)
+		}
+	}
+
+	// Verify Report() returns an isolated copy (mutating caller slice does not alter ScrubbedReport).
+	scrubbed.Findings[0].Message = "mutated"
+	if out.Report.Report().Findings[0].Message == "mutated" {
+		t.Fatal("ScrubbedReport.Report() must return a read-only copy")
+	}
+
+	// 2. RequireBinary with nil Client fails closed.
+	if _, err := RenderScrubbed(ctx, rep, &redact.Scrubber{RequireBinary: true}); err == nil {
+		t.Fatal("expected RenderScrubbed to fail closed when RequireBinary is true and Client is nil")
+	}
+
+	// 3. Valid JSON that cannot unmarshal into Report fails closed.
+	if runtime.GOOS != "windows" {
+		badJSONBin := filepath.Join(t.TempDir(), "dcredact")
+		script := "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{\"ok\":true,\"id\":\"dc-redact\",\"component\":\"dcredact\",\"schema_version\":1,\"redaction_ran\":true,\"text\":\"{\\\"summary\\\":\\\"not-an-object\\\"}\"}'\n"
+		if err := os.WriteFile(badJSONBin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		scrubber := &redact.Scrubber{Client: redact.New(badJSONBin), RequireBinary: true}
+		if _, err := RenderScrubbed(ctx, rep, scrubber); err == nil {
+			t.Fatal("expected RenderScrubbed to fail closed when scrubbed JSON cannot unmarshal into Report")
+		}
+	}
+}
+
 func TestEvaluateBreakingChangeFindingsAndDegraded(t *testing.T) {
 	// 1. Removed symbol + signature change with callers + API shape mismatch -> ExitFail (1), blocking findings, no symbol leakage.
 	rep := Evaluate(EvalInput{

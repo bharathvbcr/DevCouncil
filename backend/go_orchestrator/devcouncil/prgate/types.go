@@ -134,6 +134,8 @@ type EvalInput struct {
 	BlastDetail string
 	// Enrichment holds optional bounded DevMap graph enrichment results.
 	Enrichment *GraphEnrichment
+	// Collisions holds optional cross-branch symbol collision results from refs/notes/waylode-claims.
+	Collisions *CollisionCheckResult
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 	// AllowIncompleteBlast is a trusted policy override (never read from the PR

@@ -70,10 +70,10 @@ var nonConfigEnv = []string{
 	"CLAUDE_PROJECT_DIR", "CURSOR_PROJECT_DIR",
 	// Whether a git repository is present (devmap-extract has_safe_git_repo).
 	"GIT_DIR",
-	// Never read: devmap-resolve's contract binder (resolver/contracts.rs,
-	// #346) recognises `concat!(env!("CARGO_MANIFEST_DIR"), "/../x.json")` in
-	// the Rust source it analyses and names it in its comments and tests.
-	// A compile-time variable of the analysed crate, not a config location.
+	// devmap-resolve's contract binder names env!("CARGO_MANIFEST_DIR") as a
+	// path pattern it recognises in the source it analyses; it is the
+	// analysed crate's compile-time variable, never read from devmap's
+	// environment.
 	"CARGO_MANIFEST_DIR",
 }
 

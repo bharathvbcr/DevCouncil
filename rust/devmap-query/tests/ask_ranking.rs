@@ -726,5 +726,120 @@ fn stacked_worktree_delta_merges_added_and_modified_docstrings_with_base_ask_fts
         "modified base file's old docstring must be excluded: {stale_hits:?}"
     );
 
+    // 4. Semantic search over stacked worktree: names-only, delta-aware, and kind-filtered.
+    let sem_delta = engine.search_semantic("nebula telemetry", 10_000).unwrap();
+    assert!(
+        sem_delta
+            .items
+            .iter()
+            .any(|h| h.symbol_name == "dispatch_nebula_telemetry"),
+        "stacked semantic search must find delta symbol by name: {sem_delta:?}"
+    );
+    let sem_base_doc_only = engine.search_semantic("quantum routing", 10_000).unwrap();
+    assert_eq!(
+        sem_base_doc_only.total, 0,
+        "stacked semantic search must stay names-only for base docstrings: {sem_base_doc_only:?}"
+    );
+    let sem_removed = engine
+        .search_semantic("old removed symbol", 10_000)
+        .unwrap();
+    assert!(
+        sem_removed
+            .items
+            .iter()
+            .all(|h| h.symbol_name != "old_removed_symbol"),
+        "modified base file's replaced symbol must be excluded: {sem_removed:?}"
+    );
+    let sem_fn_only = engine
+        .search_semantic_filtered("nebula", 10_000, None, &["Function".to_string()])
+        .unwrap();
+    assert_eq!(sem_fn_only.total, 1);
+    assert_eq!(
+        sem_fn_only.scope.as_ref().unwrap().kinds,
+        vec!["Function".to_string()]
+    );
+    let missing_kind_err = engine
+        .search_semantic_filtered("nebula", 10_000, None, &["Interface".to_string()])
+        .expect_err("missing kind in stacked store must refuse");
+    assert!(
+        missing_kind_err.to_string().contains("Interface"),
+        "refusal must name missing kind: {missing_kind_err}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn search_semantic_filtered_enforces_kinds_scope_counts_coverage_and_empty_tokens() {
+    let mut ext_a = extract_file(
+        "service/cache.py",
+        "class CacheManager:\n    pass\n\ndef cache_evict():\n    return 1\n",
+    );
+    for sym in &mut ext_a.symbols {
+        if sym.name == "cache_evict" {
+            sym.docstring = Some("doconly_unindexed_prose".to_string());
+        }
+    }
+    let ext_b = extract_file(
+        "other/worker.py",
+        "class CacheWorker:\n    pass\n\ndef state_store():\n    return 2\n",
+    );
+    let store = store_of_extractions(vec![ext_a, ext_b]);
+    let engine = StoreQueryEngine::new(&store);
+
+    // 1. Kind-only filter sets ScopeReport with accurate counts.
+    let classes = engine
+        .search_semantic_filtered("cache", 10_000, None, &["Class".to_string()])
+        .unwrap();
+    assert_eq!(classes.total, 2);
+    assert!(classes.items.iter().all(|h| h.kind == "Class"));
+    let report = classes.scope.expect("kind-only filter must set scope");
+    assert_eq!(report.kinds, vec!["Class".to_string()]);
+    assert_eq!(report.symbols, 2);
+    assert_eq!(report.files, 2);
+
+    // 2. Path + kind filter narrows further and preserves exact missing_kind_message refusal.
+    let service_scope = devmap_query::SymbolScope::new(&["service".to_string()], &[]).unwrap();
+    let scoped_classes = engine
+        .search_semantic_filtered(
+            "cache",
+            10_000,
+            service_scope.as_ref(),
+            &["Class".to_string()],
+        )
+        .unwrap();
+    assert_eq!(scoped_classes.total, 1);
+    assert_eq!(scoped_classes.items[0].symbol_name, "CacheManager");
+    assert_eq!(scoped_classes.scope.as_ref().unwrap().symbols, 1);
+
+    let missing_err = engine
+        .search_semantic_filtered(
+            "cache",
+            10_000,
+            service_scope.as_ref(),
+            &["Struct".to_string()],
+        )
+        .expect_err("absent kind must refuse");
+    assert!(
+        missing_err.to_string().contains("Struct"),
+        "expected missing_kind_message, got: {missing_err}"
+    );
+
+    // 3. Single-character and punctuation-only queries tokenize to empty cleanly.
+    for q in ["x", "!!!", "   "] {
+        let res = engine.search_semantic(q, 10_000).unwrap();
+        assert_eq!(res.total, 0, "query {q:?} must return 0 matches: {res:?}");
+        assert!(res.items.is_empty());
+    }
+
+    // 4. Coverage note reflects names-only vocabulary (docstring-only terms are absent).
+    let with_doc_term = engine
+        .search_semantic("cache doconly unindexed prose", 10_000)
+        .unwrap();
+    assert!(with_doc_term.total >= 1);
+    let note = with_doc_term.walk_incomplete.as_deref().unwrap_or("");
+    assert!(
+        note.contains("doconly"),
+        "docstring-only term must be reported absent in names-only semantic search: {note:?}"
+    );
 }

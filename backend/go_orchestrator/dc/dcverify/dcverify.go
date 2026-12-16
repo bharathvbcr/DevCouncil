@@ -281,6 +281,9 @@ type Request struct {
 	// coverage gate does not run — see Coverage.Measured for why that is not
 	// the same as a diff with no coverage gaps.
 	CoveragePath string
+	// StrictCoverage asks dcverify to emit a CoverageGap containing all added
+	// lines for every changed executable file absent from CoveragePath.
+	StrictCoverage bool
 }
 
 // Blocking reports whether this finding is one the verifier meant to block on.
@@ -311,6 +314,9 @@ type Coverage struct {
 	// because a file the gate never asked about otherwise reads exactly like a
 	// file that was measured and clean.
 	SkippedByType []string
+	// Warnings are diagnostic warnings produced while preparing coverage data
+	// (for example, unreadable or malformed go.mod files).
+	Warnings []string
 }
 
 // Result is what the verifier returned.
@@ -364,6 +370,7 @@ type Result struct {
 	coverageGaps          []CoverageGap
 	coverageUnmeasured    []string
 	coverageSkippedByType []string
+	coverageWarnings      []string
 	coverageMeasured      bool
 }
 
@@ -391,6 +398,7 @@ func (r *Result) Coverage() Coverage {
 		Gaps:          r.coverageGaps,
 		Unmeasured:    r.coverageUnmeasured,
 		SkippedByType: r.coverageSkippedByType,
+		Warnings:      r.coverageWarnings,
 	}
 }
 
@@ -458,6 +466,9 @@ func (c *Client) Check(ctx context.Context, req Request) (*Result, error) {
 	}
 	if req.CoveragePath != "" {
 		args = append(args, "--coverage", req.CoveragePath)
+		if req.StrictCoverage {
+			args = append(args, "--strict-coverage")
+		}
 	}
 	if c.Root != "" {
 		args = append(args, "--root", c.Root)
@@ -495,6 +506,7 @@ func (c *Client) Check(ctx context.Context, req Request) (*Result, error) {
 		coverageGaps:          wire.CoverageGaps,
 		coverageUnmeasured:    wire.CoverageUnmeasured,
 		coverageSkippedByType: wire.CoverageSkippedByType,
+		coverageWarnings:      wire.CoverageWarnings,
 		coverageMeasured:      req.CoveragePath != "",
 	}
 	if wire.Substance == nil {

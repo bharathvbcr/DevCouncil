@@ -1115,37 +1115,46 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, job prGateJob) (En
 }
 
 func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report prgate.Report) (CheckRunRequest, bool) {
-	isDegraded := len(report.Degraded) > 0 ||
-		report.Summary.Degraded > 0 ||
-		len(report.Blast.Degraded) > 0 ||
-		report.Blast.Error ||
-		report.Outcome == prgate.OutcomeError
+	rendered, err := prgate.RenderScrubbed(ctx, report, s.cfg.Scrubber)
+	if err != nil {
+		// Fail closed if egress scrubbing itself fails: never leak unscrubbed output,
+		// never publish annotations, and never report success when egress scrubbing failed.
+		// A scrubbing failure is degraded, so the run never counts as non-degraded.
+		return CheckRunRequest{
+			Name:       CheckRunName,
+			HeadSHA:    headSHA,
+			Status:     "completed",
+			Conclusion: "failure",
+			Output: CheckRunOutput{
+				Title:       "DevCouncil PR Gate: egress scrubbing failed (failing closed)",
+				Summary:     "Egress redaction failed while rendering the PR Gate summary; failing closed.",
+				Annotations: nil,
+			},
+		}, false
+	}
+
+	scrubbed := rendered.Report
+	r := scrubbed.Report()
+
+	isDegraded := len(r.Degraded) > 0 ||
+		r.Summary.Degraded > 0 ||
+		len(r.Blast.Degraded) > 0 ||
+		r.Blast.Error ||
+		r.Outcome == prgate.OutcomeError
 
 	// CRITICAL INVARIANT: Degraded NEVER maps to `neutral` or `success`.
 	conclusion := "failure"
-	if report.Outcome == prgate.OutcomeSuccess && !isDegraded && report.Summary.BlockingFindings == 0 {
+	if r.Outcome == prgate.OutcomeSuccess && !isDegraded && r.Summary.BlockingFindings == 0 {
 		conclusion = "success"
 	}
 
-	title := buildCheckTitle(report, conclusion, isDegraded)
-
-	rendered, err := prgate.RenderScrubbed(ctx, report, s.cfg.Scrubber)
-	var summary string
-	if err != nil {
-		// Fail closed if egress scrubbing itself fails: never leak unscrubbed output
-		// and never report success when egress scrubbing failed.
-		isDegraded = true
-		conclusion = "failure"
-		title = "DevCouncil PR Gate: egress scrubbing failed (failing closed)"
-		summary = "Egress redaction failed while rendering the PR Gate summary; failing closed."
-	} else {
-		summary = rendered.Markdown
-		if len(summary) > MaxCheckRunSummaryBytes {
-			summary = summary[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
-		}
+	title := buildCheckTitle(scrubbed, conclusion, isDegraded)
+	summary := rendered.Markdown
+	if len(summary) > MaxCheckRunSummaryBytes {
+		summary = summary[:MaxCheckRunSummaryBytes] + "\n\n_(truncated)_"
 	}
 
-	annotations := buildCheckAnnotations(report)
+	annotations := buildCheckAnnotations(scrubbed)
 
 	return CheckRunRequest{
 		Name:       CheckRunName,
@@ -1173,7 +1182,8 @@ func buildDegradedCheckRun(headSHA, summary string) CheckRunRequest {
 	}
 }
 
-func buildCheckTitle(report prgate.Report, conclusion string, isDegraded bool) string {
+func buildCheckTitle(scrubbed prgate.ScrubbedReport, conclusion string, isDegraded bool) string {
+	report := scrubbed.Report()
 	if isDegraded {
 		return fmt.Sprintf("DevCouncil PR Gate: degraded (%d incomplete check(s); failing closed)", max(len(report.Degraded), report.Summary.Degraded))
 	}
@@ -1183,7 +1193,8 @@ func buildCheckTitle(report prgate.Report, conclusion string, isDegraded bool) s
 	return fmt.Sprintf("DevCouncil PR Gate: blocked (%d blocking finding(s))", report.Summary.BlockingFindings)
 }
 
-func buildCheckAnnotations(report prgate.Report) []CheckRunAnnotation {
+func buildCheckAnnotations(scrubbed prgate.ScrubbedReport) []CheckRunAnnotation {
+	report := scrubbed.Report()
 	var out []CheckRunAnnotation
 	for _, f := range report.Findings {
 		if len(out) >= MaxCheckRunAnnotations {
@@ -1220,7 +1231,7 @@ func buildCheckAnnotations(report prgate.Report) []CheckRunAnnotation {
 		if len(out) >= MaxCheckRunAnnotations {
 			break
 		}
-		if d.Path == "" {
+		if d.Path == "" || d.Path == "[withheld-secret-path]" {
 			continue
 		}
 		if err := gitrev.CheckRepoPath(d.Path); err != nil {

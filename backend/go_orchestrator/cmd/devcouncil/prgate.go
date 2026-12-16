@@ -58,7 +58,9 @@ func runPRGate(args []string) int {
                      [--allow-incomplete-blast]
                      [--graph-enrich=true|false] [--graph-budget N]
                      [--strict-unattributed] [--full-suite-verified SHA]
-                     [--coverage PATH] [--test-attestation PATH] [--timeout 5m]
+                     [--check-collisions=true|false]
+                     [--coverage PATH] [--enforce-coverage] [--min-coverage-ratio RATIO]
+                     [--test-attestation PATH] [--timeout 5m]
                      [--llm-review --budget-cap-usd USD [--bedrock-region R]
                       [--bedrock-model ID] [--bedrock-tier flex|batch]
                       [--budget-ledger PATH] [--review-record-out PATH]
@@ -99,8 +101,11 @@ Exit codes:
 		graphEnrich           bool
 		blastDetailFlag       string
 		graphBudget           int
+		checkCollisions       bool
 		coveragePath          string
 		testAttestationPath   string
+		enforceCoverage       bool
+		minCoverageRatio      float64
 		timeout               time.Duration
 		llmReview             bool
 		bedrockRegion         string
@@ -133,9 +138,12 @@ Exit codes:
 	fs.BoolVar(&graphEnrich, "graph-enrich", true, "run bounded DevMap neighbors, deps, dead, and preview enrichment after blast")
 	fs.IntVar(&graphBudget, "graph-budget", prgate.DefaultGraphBudget, "token budget per DevMap enrichment query")
 	fs.BoolVar(&strictUnattributed, "strict-unattributed", false, "keep outside_every_symbol blast gaps degraded even under --allow-incomplete-blast or --full-suite-verified (they are degraded by default)")
+	fs.BoolVar(&checkCollisions, "check-collisions", true, "check current PR devmap blast Seeds against refs/notes/waylode-claims on active remote branches")
 	fs.StringVar(&fullSuiteVerifiedFlag, "full-suite-verified", "", "trusted CI 40-hex commit SHA verified by full test suite fallback (must match head SHA; never read from PR tree)")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
 	fs.StringVar(&testAttestationPath, "test-attestation", "", "optional Go test attestation JSON path bound to --head")
+	fs.BoolVar(&enforceCoverage, "enforce-coverage", false, "require diff coverage measurement and block on uncovered added lines (never read from PR tree)")
+	fs.Float64Var(&minCoverageRatio, "min-coverage-ratio", 0.0, "minimum added-line coverage ratio in [0.0, 1.0] when --enforce-coverage is set")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "timeout for devmap build and blast")
 	fs.BoolVar(&llmReview, "llm-review", false, "opt-in multi-persona AWS Bedrock review (deterministic static checks only when false)")
 	fs.StringVar(&bedrockRegion, "bedrock-region", "", "AWS Bedrock region (defaults to AWS_REGION or us-east-1)")
@@ -174,6 +182,10 @@ Exit codes:
 	case "json", "markdown", "sarif", "annotations":
 	default:
 		console.Errorf("pr-gate: invalid --format %q (expected json, markdown, sarif, or annotations)\n", formatFlag)
+		return prgate.ExitUsage
+	}
+	if math.IsNaN(minCoverageRatio) || math.IsInf(minCoverageRatio, 0) || minCoverageRatio < 0.0 || minCoverageRatio > 1.0 {
+		console.Errorf("pr-gate: --min-coverage-ratio must be in [0.0, 1.0] (got %v)\n", minCoverageRatio)
 		return prgate.ExitUsage
 	}
 
@@ -277,6 +289,9 @@ Exit codes:
 		GraphEnrich:          graphEnrich,
 		BlastDetail:          blastDetail,
 		GraphBudget:          graphBudget,
+		CheckCollisions:      checkCollisions,
+		EnforceCoverage:      enforceCoverage,
+		MinCoverageRatio:     minCoverageRatio,
 		LLMReview: prGateLLMReviewOptions{
 			Enabled:         llmReview,
 			BedrockRegion:   bedrockRegion,

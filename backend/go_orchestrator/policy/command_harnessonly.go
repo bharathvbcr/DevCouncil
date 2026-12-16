@@ -320,7 +320,7 @@ func guessCommandWord(words []shellWord, from int) int {
 	for j := from; j < len(words); j++ {
 		name := wrapperName(words[j].text)
 		if pathWritingCommands[name] || fileReaders[name] || readsOnlyCommands[name] || isGitWord(words[j].text) ||
-			name == "sort" || name == "uniq" {
+			name == "sort" || name == "uniq" || name == "perl" || name == "ruby" {
 			return j
 		}
 		if _, ok := wrapperSpecs[name]; ok {

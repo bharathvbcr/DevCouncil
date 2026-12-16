@@ -2,7 +2,7 @@ use super::dependencies::{
     dependency_note, dependency_order, shadowed_symbol_count, DependencyFacts, InboundTarget,
 };
 use super::gaps::{empty_single_term_search_note, CallBlindStarts};
-use super::traversal::{near_edge_symbol_candidates, symbol_not_indexed_reason};
+use super::traversal::{symbol_not_indexed_reason, MAX_NEAR_MATCH_CANDIDATES};
 use super::{
     attach_component_note, attribution_coverage_gap, budget_take, byte_span_to_line_range,
     cap_source_span, empty_result_gap, file_edge_coverage_gap, reached_by, search_coverage_gap,
@@ -125,6 +125,7 @@ impl<'a> QueryEngine<'a> {
 
                 hits.push(SymbolHit {
                     symbol_name: sym.name.clone(),
+                    qualified_name: sym.qualified_name.clone(),
                     file_path: ext.file_path.clone(),
                     kind: format!("{:?}", sym.kind),
                     span: line_span,
@@ -264,16 +265,24 @@ impl<'a> QueryEngine<'a> {
                     }
                 }
                 if named.is_empty() {
-                    let candidates = near_edge_symbol_candidates(&self.resolution.edges, target);
                     // The normalized target, as the store-backed engine names it.
                     let label = if target.is_empty() {
                         raw_query.as_str()
                     } else {
                         target
                     };
-                    return unavailable_response(ResolutionAvailability::Unavailable {
-                        reason: symbol_not_indexed_reason(label, &candidates),
-                    });
+                    let suggestions = crate::recovery::suggest_symbols_from_resolved_edges(
+                        &self.resolution.edges,
+                        target,
+                    );
+                    let inline_candidates =
+                        &suggestions[..suggestions.len().min(MAX_NEAR_MATCH_CANDIDATES)];
+                    let reason = symbol_not_indexed_reason(label, inline_candidates);
+                    let (_, hint) = crate::recovery::symbol_miss_hint(label, suggestions, None);
+                    let mut response =
+                        unavailable_response(ResolutionAvailability::Unavailable { reason });
+                    response.recovery = Some(hint);
+                    return response;
                 }
                 let files: BTreeSet<&str> = named.iter().map(|(_, file)| file.as_str()).collect();
                 for path in files {
