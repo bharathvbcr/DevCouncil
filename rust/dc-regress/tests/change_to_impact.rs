@@ -597,6 +597,7 @@ fn a_pure_rename_seeds_indexed_symbols_and_marks_report_incomplete() {
             qualified_name: "src/caller.rs::uses_old".into(),
             file_path: "src/caller.rs".into(),
             distance: 1,
+            confidence: 1.0,
         }],
         tests: vec![AffectedTestFile {
             path: "tests/rename_it.rs".into(),
@@ -688,6 +689,7 @@ fn a_deleted_file_seeds_indexed_symbols_with_deletion_only() {
             qualified_name: "src/caller.rs::calls_removed".into(),
             file_path: "src/caller.rs".into(),
             distance: 1,
+            confidence: 1.0,
         }],
         tests: vec![AffectedTestFile {
             path: "tests/deleted_it.rs".into(),
@@ -750,11 +752,13 @@ fn the_inbound_walk_is_handed_the_seeds_and_its_result_is_reported() {
                 qualified_name: "src/caller.rs::calls_helper".into(),
                 file_path: "src/caller.rs".into(),
                 distance: 1,
+                confidence: 1.0,
             },
             ConeEntry {
                 qualified_name: "src/far.rs::indirect".into(),
                 file_path: "src/far.rs".into(),
                 distance: 2,
+                confidence: 1.0,
             },
         ],
         tests: vec![AffectedTestFile {
@@ -822,6 +826,7 @@ fn the_report_is_deterministic_across_runs() {
                 file_path: format!("src/c{index}.rs"),
                 // Equal distances, so only the tie-break decides the order.
                 distance: 1,
+                confidence: 1.0,
             })
             .collect(),
         ..Default::default()
