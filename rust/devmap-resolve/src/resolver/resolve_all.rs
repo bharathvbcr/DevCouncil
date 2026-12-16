@@ -117,7 +117,14 @@ use super::*;
 /// class with the local-binding reason; stored unresolved classes in every
 /// family are stale. (Pull request #575 did not bump; the wave 7 merge takes
 /// 22.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "22";
+/// 23: Go `Name` member references (field accesses and method values) resolve
+/// through extraction v133's `GoFacts::member_sites` and `GoModel` instead of
+/// bare-name receiver matching, `error`-typed receivers answer `.Error()` in
+/// `go_member`, and a call or member on an external package
+/// (`exec.Command(..).Dir`) types `External`, so stored Go edges and
+/// unresolved classes are stale. (Pull request #582 did not bump; the wave 9
+/// merge takes 23.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "23";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
