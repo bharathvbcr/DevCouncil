@@ -1459,11 +1459,20 @@ pub const JS_BUILTIN_SLOT: &str = ".<js_builtin>";
 /// skipped by [`is_receiver_slot`] and `binding_declared_types`.
 pub const JS_LITERAL_SLOT: &str = ".<js_literal>";
 
+/// The receiver-typing slot a JS/TS explicit collection annotation
+/// (`T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`, `Set<T>`,
+/// `ReadonlySet<T>`, and nullable single-type forms like `T[] | null`)
+/// files its nominal element type `T` under: `xs.<js_element>`. Kept
+/// distinct from [`JS_BUILTIN_SLOT`] so member calls on the collection
+/// itself still classify as `Builtin` (`Array` / `Set`), while iterated
+/// and indexed elements resolve to `T`.
+pub const JS_ELEMENT_SLOT: &str = ".<js_element>";
+
 /// Whether a reference is one of the receiver-typing slots filed for
 /// receiver typing (`RUST_HELD_BY`, `RUST_UPGRADE_SLOT`, `JS_BUILTIN_SLOT`,
-/// `JS_LITERAL_SLOT`) rather than a use of a type. Such a reference is a fact
-/// the resolver indexes for typing receivers: a reader counting uses must skip
-/// the slot.
+/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`) rather than a use of a type. Such a
+/// reference is a fact the resolver indexes for typing receivers: a reader
+/// counting uses must skip the slot.
 pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
     reference.kind == ReferenceKind::Type
         && reference.assigned_to.as_deref().is_some_and(|slot| {
@@ -1471,6 +1480,7 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
                 || slot.ends_with(RUST_UPGRADE_SLOT)
                 || slot.ends_with(JS_BUILTIN_SLOT)
                 || slot.ends_with(JS_LITERAL_SLOT)
+                || slot.ends_with(JS_ELEMENT_SLOT)
         })
 }
 
@@ -3458,6 +3468,10 @@ pub struct LocalBinding {
     /// Swift: the collection initializer shape (`loadItems`) whose element this
     /// closure binding (`$0` or single explicit parameter) iterates over when
     /// the collection's type is not known in-file (`sw.O1c`).
+    /// JS/TS/Svelte: the collection binding (`nodes`, `this.nodes`) whose
+    /// declared element type (`JS_ELEMENT_SLOT`) types this `for..of` loop
+    /// variable, array/set callback parameter, or indexed variable (`coll[i]` /
+    /// `coll.at(i)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub element_of: Option<String>,
     /// Kotlin: `(callee_shape, param_index)` when this local is a lambda
