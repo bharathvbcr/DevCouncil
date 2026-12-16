@@ -139,7 +139,11 @@ use super::*;
 /// it, and JS/TS function-scoped declared types no longer write the file-wide
 /// `@type` fallback, so stored JS/TS edges and unresolved classes are stale.
 /// (Pull request #587 did not bump; the wave 12 merge takes 25.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "25";
+/// 26: bare Kotlin `ReferenceKind::Name` references resolve to top-level
+/// declarations in the same package via `Resolution::SamePackage`, restoring
+/// `References` edges (such as `object` receivers and top-level `val`/`const val`
+/// reads), so stored Kotlin edges are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "26";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

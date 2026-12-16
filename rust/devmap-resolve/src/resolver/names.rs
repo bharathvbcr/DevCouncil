@@ -207,6 +207,86 @@ impl Resolver {
         }
     }
 
+    /// Resolve a bare Kotlin `ReferenceKind::Name` to a top-level declaration
+    /// in the same package via `Resolution::SamePackage`.
+    ///
+    /// In-repo enclosing/inherited members and local declarations/bindings
+    /// shadow the package target. Type-kind targets (`object`, `class`, `enum`,
+    /// `interface`) remain resolvable inside subclasses of external supertypes
+    /// (matching `inherited_member` for `Namespace::Type`), whereas non-type
+    /// targets (`val`, `var`, `const val`, `fun`) abstain conservatively when
+    /// an enclosing class has an unresolved external supertype.
+    pub(super) fn kotlin_same_package_name_resolution(
+        &self,
+        ext: &Extraction,
+        reference: &ExtractedReference,
+    ) -> Option<Resolution> {
+        deps::record_bucket(deps::whole_bucket_id(deps::TableId::JvmTables));
+        let file = ext.file_path.as_str();
+        let name = reference.name.as_str();
+        if name.contains('.') {
+            return None;
+        }
+        let package = self
+            .jvm_package_by_file
+            .get(file)
+            .and_then(|raw| Package::new(raw))?;
+        let site = NameSite {
+            file,
+            language: "kotlin",
+            enclosing: reference.enclosing_symbol.as_deref(),
+            byte_offset: reference.span.start_byte,
+            call: false,
+        };
+        if !matches!(
+            self.local_state(&site, name, Namespace::Value),
+            Local::Nothing
+        ) {
+            return None;
+        }
+        if self
+            .explicit_import_rank(file, name, Namespace::Value)
+            .is_some()
+        {
+            return None;
+        }
+        let NameVerdict::Decl(id) =
+            self.same_package_rank(file, package.as_str(), name, Namespace::Value)?
+        else {
+            return None;
+        };
+        if id.file.as_ref() == file {
+            return None;
+        }
+        let row = self.jvm_decl(&id)?;
+        let target_is_type = is_type_kind(row.kind);
+        if !target_is_type && self.inside_local_class(file, site.byte_offset) {
+            return None;
+        }
+        if let Some(scope) = self.scope_at(file, site.byte_offset) {
+            for owner in self.type_chain(scope) {
+                if let Some(verdict) = self.member_rank(file, owner, name, Namespace::Value) {
+                    match verdict {
+                        NameVerdict::MaybeExternal if target_is_type => {
+                            if self
+                                .member_rank(file, owner, name, Namespace::Type)
+                                .is_some()
+                            {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        Some(Resolution::SamePackage {
+            target_symbol: row.symbol.clone(),
+            target_file: id.file.to_string(),
+            package_name: row.package.as_str().to_string(),
+        })
+    }
+
     /// Resolve a bare Java head segment in `Namespace::Type` without
     /// unindexed-star fallback, to determine whether a `TypeQualifier` head is
     /// claimed as a `TypeName` (explicit import, enclosing/same-package type,
