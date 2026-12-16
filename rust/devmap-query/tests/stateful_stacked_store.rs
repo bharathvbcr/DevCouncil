@@ -2005,18 +2005,15 @@ impl World {
                     ),
                 ));
             }
-        } else if s_dead.unwired_candidates.is_some()
-            || s_dead.unwired_excluded.is_some()
-            || s_dead.unwired_incomplete.is_none()
+        } else if s_dead.unwired_incomplete.is_some()
+            || s_dead.unwired_candidates != c_dead.unwired_candidates
         {
             return StepOutcome::CheckFailed(CheckFailure::new(
-                "dead_dirty_unwired_not_dropped",
+                "dead_dirty_unwired_parity",
                 ACT_QUERY_PARITY,
                 format!(
-                    "dirty stacked dead_symbols must drop unwired_candidates/unwired_excluded and explain why: unwired={:?}, excluded={:?}, incomplete={:?}",
-                    s_dead.unwired_candidates.is_some(),
-                    s_dead.unwired_excluded.is_some(),
-                    s_dead.unwired_incomplete
+                    "dirty stacked unwired mismatch: incomplete={:?}\nstacked={:?}\ncold={:?}",
+                    s_dead.unwired_incomplete, s_dead.unwired_candidates, c_dead.unwired_candidates
                 ),
             ));
         }

@@ -7,7 +7,7 @@ use crate::model::{BlastLayer, BlastRadius, ResolutionAvailability, UnresolvedNa
 use devmap_analyze::traversal::TraversalStop;
 use devmap_resolve::model::{AccessMode, LangFamily, ResolutionKind, ResolvedEdge};
 use devmap_store::GenerationEdges;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 /// Every node a walk reached, with the file it was reached in: its starts and
@@ -234,6 +234,41 @@ pub(super) fn indexed_traversal_starts(
     min_confidence: f32,
     cancel: &Cancel,
 ) -> anyhow::Result<Vec<(String, String)>> {
+    let (starts, check_ambiguity) =
+        indexed_traversal_starts_inner(index, target, reverse, min_confidence, cancel)?;
+    if check_ambiguity {
+        refuse_ambiguous(target, &starts)?;
+    }
+    Ok(starts)
+}
+
+/// Validate one `trace_between` endpoint across both outbound and inbound edge
+/// tables using the exact same bare-name disambiguation rule as `impact`,
+/// single-target `trace`, `neighbors`, and `affected_tests`.
+pub(super) fn refuse_ambiguous_endpoint(
+    index: &GenerationEdges,
+    target: &str,
+    min_confidence: f32,
+    cancel: &Cancel,
+) -> anyhow::Result<()> {
+    let (mut starts, check_out) =
+        indexed_traversal_starts_inner(index, target, false, min_confidence, cancel)?;
+    let (in_starts, check_in) =
+        indexed_traversal_starts_inner(index, target, true, min_confidence, cancel)?;
+    if check_out || check_in {
+        starts.extend(in_starts);
+        refuse_ambiguous(target, &starts)?;
+    }
+    Ok(())
+}
+
+fn indexed_traversal_starts_inner(
+    index: &GenerationEdges,
+    target: &str,
+    reverse: bool,
+    min_confidence: f32,
+    cancel: &Cancel,
+) -> anyhow::Result<(Vec<(String, String)>, bool)> {
     let query = crate::query_match::classify(target);
     let mut ids: Vec<u32> = Vec::new();
     let mut symbol_fallback = false;
@@ -331,10 +366,155 @@ pub(super) fn indexed_traversal_starts(
         .collect();
     // Bare names only. A file seed expanding to every member, or a qualified
     // `file::symbol`, is a deliberate scope — unioning those is correct.
-    if symbol_fallback || matches!(query, crate::query_match::StartQuery::Symbol(_)) {
-        refuse_ambiguous(target, &starts)?;
+    let check_ambiguity =
+        symbol_fallback || matches!(query, crate::query_match::StartQuery::Symbol(_));
+    Ok((starts, check_ambiguity))
+}
+
+/// Resolves traversal starts for a batch of targets against `index` in a single
+/// pass over `index.symbols(reverse)` for all `StartQuery::Qualified` targets,
+/// falling back to [`indexed_traversal_starts`] for any non-qualified target.
+///
+/// Mathematically identical to calling [`indexed_traversal_starts`] for each
+/// target in order, while avoiding `O(targets * |symbols|)` linear scans when
+/// `explore` fans out across up to 20 definitions or `blast_walk` seeds from
+/// many targets.
+pub(super) fn indexed_traversal_starts_batch(
+    index: &GenerationEdges,
+    targets: &[&str],
+    reverse: bool,
+    min_confidence: f32,
+    cancel: &Cancel,
+) -> anyhow::Result<Vec<Vec<(String, String)>>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
     }
-    Ok(starts)
+    if targets.len() == 1 {
+        return Ok(vec![indexed_traversal_starts(
+            index,
+            targets[0],
+            reverse,
+            min_confidence,
+            cancel,
+        )?]);
+    }
+
+    struct QualifiedTarget<'a> {
+        index: usize,
+        trimmed: &'a str,
+        symbol: &'a str,
+    }
+
+    let mut qualified: Vec<QualifiedTarget<'_>> = Vec::new();
+    let mut qualified_by_leaf: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut non_qualified: Vec<usize> = Vec::new();
+
+    for (ti, target) in targets.iter().enumerate() {
+        match crate::query_match::classify(target) {
+            crate::query_match::StartQuery::Qualified { symbol, .. } => {
+                let qi = qualified.len();
+                let leaf = symbol.rsplit('.').next().unwrap_or(symbol);
+                qualified.push(QualifiedTarget {
+                    index: ti,
+                    trimmed: target.trim(),
+                    symbol,
+                });
+                qualified_by_leaf.entry(leaf).or_default().push(qi);
+            }
+            _ => non_qualified.push(ti),
+        }
+    }
+
+    let mut results: Vec<Option<Vec<(String, String)>>> = vec![None; targets.len()];
+
+    if !qualified.is_empty() {
+        let mut per_q_ids: Vec<Vec<u32>> = vec![Vec::new(); qualified.len()];
+        let mut per_q_matched_file_or_mod: Vec<bool> = vec![false; qualified.len()];
+
+        for (checked, (candidate, group)) in index.symbols(reverse).enumerate() {
+            cancel.check_every(checked)?;
+            let tail = candidate.rsplit("::").next().unwrap_or(candidate);
+            let leaf = tail.rsplit('.').next().unwrap_or(tail);
+            let bare = leaf.trim_start_matches(['-', '+']);
+
+            let check_bucket =
+                |bucket: &[usize],
+                 per_q_ids: &mut [Vec<u32>],
+                 per_q_matched_file_or_mod: &mut [bool]| {
+                    for &qi in bucket {
+                        let qt = &qualified[qi];
+                        if !crate::query_match::symbol_matches(candidate, qt.symbol) {
+                            continue;
+                        }
+                        for &id in group {
+                            let path = if reverse {
+                                index.target_file(id)
+                            } else {
+                                index.source_file(id)
+                            };
+                            if crate::query_match::qualified_file_or_module_matches(
+                                qt.trimmed, candidate, path,
+                            ) {
+                                per_q_matched_file_or_mod[qi] = true;
+                                per_q_ids[qi].push(id);
+                            } else if crate::query_match::scoped_symbol_matches(
+                                candidate, qt.trimmed,
+                            ) {
+                                per_q_ids[qi].push(id);
+                            }
+                        }
+                    }
+                };
+
+            if let Some(bucket) = qualified_by_leaf.get(leaf) {
+                check_bucket(bucket, &mut per_q_ids, &mut per_q_matched_file_or_mod);
+            }
+            if bare != leaf {
+                if let Some(bucket) = qualified_by_leaf.get(bare) {
+                    check_bucket(bucket, &mut per_q_ids, &mut per_q_matched_file_or_mod);
+                }
+            }
+        }
+
+        for (qi, qt) in qualified.iter().enumerate() {
+            let mut ids = std::mem::take(&mut per_q_ids[qi]);
+            let symbol_fallback = !ids.is_empty() && !per_q_matched_file_or_mod[qi];
+            ids.retain(|id| index.admits(*id, min_confidence));
+            ids.sort_unstable();
+            let starts: Vec<(String, String)> = ids
+                .into_iter()
+                .map(|id| {
+                    if reverse {
+                        (
+                            index.target_symbol(id).to_string(),
+                            index.target_file(id).to_string(),
+                        )
+                    } else {
+                        (
+                            index.source_symbol(id).to_string(),
+                            index.source_file(id).to_string(),
+                        )
+                    }
+                })
+                .collect();
+            if symbol_fallback {
+                refuse_ambiguous(targets[qt.index], &starts)?;
+            }
+            results[qt.index] = Some(starts);
+        }
+    }
+
+    for ti in non_qualified {
+        results[ti] = Some(indexed_traversal_starts(
+            index,
+            targets[ti],
+            reverse,
+            min_confidence,
+            cancel,
+        )?);
+    }
+
+    Ok(results.into_iter().map(|r| r.unwrap_or_default()).collect())
 }
 
 /// What an answer says about a component its bare name did not reach.
@@ -477,157 +657,6 @@ pub(crate) fn bounded_levenshtein(a: &str, b: &str, max_dist: usize) -> Option<u
     }
     let dist = prev[b_chars.len()];
     (dist <= max_dist).then_some(dist)
-}
-
-fn split_candidate_needle(target: &str) -> (Option<String>, String) {
-    let trimmed = target.trim();
-    match trimmed.rsplit_once("::") {
-        Some((prefix, sym)) if !sym.trim().is_empty() => (
-            Some(prefix.trim().to_lowercase()),
-            sym.trim().to_lowercase(),
-        ),
-        _ => (None, trimmed.to_lowercase()),
-    }
-}
-
-fn score_symbol_name(candidate: &str, sym_needle: &str) -> u32 {
-    if sym_needle.is_empty() || candidate.is_empty() {
-        return 0;
-    }
-    let sym_lower = candidate.to_lowercase();
-    let tail_lower = sym_lower
-        .rsplit("::")
-        .next()
-        .unwrap_or(&sym_lower)
-        .rsplit('.')
-        .next()
-        .unwrap_or(&sym_lower);
-    if sym_lower == sym_needle || tail_lower == sym_needle {
-        return 1000;
-    }
-    let needle_chars = sym_needle.chars().count();
-    let tail_chars = tail_lower.chars().count();
-    let len_penalty = u32::try_from(tail_chars.abs_diff(needle_chars).min(50)).unwrap_or(50);
-    if sym_lower.starts_with(sym_needle)
-        || tail_lower.starts_with(sym_needle)
-        || (tail_chars >= 3 && sym_needle.starts_with(tail_lower))
-    {
-        return 800u32.saturating_sub(len_penalty);
-    }
-    if (needle_chars >= 3 && (sym_lower.contains(sym_needle) || tail_lower.contains(sym_needle)))
-        || (tail_chars >= 3 && sym_needle.contains(tail_lower))
-    {
-        return 600u32.saturating_sub(len_penalty);
-    }
-    if needle_chars >= 3 {
-        let max_dist = (needle_chars / 3).clamp(1, 3);
-        let dist = bounded_levenshtein(tail_lower, sym_needle, max_dist)
-            .or_else(|| bounded_levenshtein(&sym_lower, sym_needle, max_dist));
-        if let Some(d) = dist {
-            return match d {
-                1 => 500u32.saturating_sub(len_penalty),
-                2 => 350u32.saturating_sub(len_penalty),
-                _ => 200u32.saturating_sub(len_penalty),
-            };
-        }
-    }
-    0
-}
-
-fn file_hint_bonus(file: &str, file_hint: Option<&str>) -> u32 {
-    let Some(hint) = file_hint else {
-        return 0;
-    };
-    if hint.is_empty() {
-        return 0;
-    }
-    let file_lower = file.to_lowercase();
-    if file_lower == hint || file_lower.ends_with(hint) || file_lower.contains(hint) {
-        100
-    } else {
-        0
-    }
-}
-
-fn top_scored_candidates(scores: std::collections::BTreeMap<String, u32>) -> Vec<String> {
-    let mut ranked: Vec<(u32, String)> =
-        scores.into_iter().map(|(id, score)| (score, id)).collect();
-    ranked.sort_by(|(sa, ia), (sb, ib)| sb.cmp(sa).then_with(|| ia.cmp(ib)));
-    ranked
-        .into_iter()
-        .take(MAX_NEAR_MATCH_CANDIDATES)
-        .map(|(_, id)| id)
-        .collect()
-}
-
-/// Up to three close `file::symbol` names from the in-memory edge index,
-/// bounded to distinct symbols already in memory and checking cancellation.
-pub(super) fn near_indexed_symbol_candidates(
-    index: &GenerationEdges,
-    target: &str,
-    cancel: &Cancel,
-) -> anyhow::Result<Vec<String>> {
-    let (file_hint, sym_needle) = split_candidate_needle(target);
-    if sym_needle.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut scores: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
-    let mut checked = 0usize;
-    for reverse in [false, true] {
-        for (symbol, group) in index.symbols(reverse) {
-            cancel.check_every(checked)?;
-            checked += 1;
-            let base = score_symbol_name(symbol, &sym_needle);
-            if base == 0 {
-                continue;
-            }
-            let mut seen_files: BTreeSet<&str> = BTreeSet::new();
-            for &id in group {
-                let file = if reverse {
-                    index.target_file(id)
-                } else {
-                    index.source_file(id)
-                };
-                if seen_files.insert(file) {
-                    let score = base + file_hint_bonus(file, file_hint.as_deref());
-                    let node_id = node_id_of(file, symbol);
-                    scores
-                        .entry(node_id)
-                        .and_modify(|s| *s = (*s).max(score))
-                        .or_insert(score);
-                }
-            }
-        }
-    }
-    Ok(top_scored_candidates(scores))
-}
-
-/// Up to three close `file::symbol` names from an in-memory edge slice,
-/// matching [`near_indexed_symbol_candidates`] for store/in-memory parity.
-pub(super) fn near_edge_symbol_candidates(edges: &[ResolvedEdge], target: &str) -> Vec<String> {
-    let (file_hint, sym_needle) = split_candidate_needle(target);
-    if sym_needle.is_empty() {
-        return Vec::new();
-    }
-    let mut scores: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
-    for edge in edges {
-        for (symbol, file) in [
-            (edge.source_symbol.as_str(), edge.source_file.as_str()),
-            (edge.target_symbol.as_str(), edge.target_file.as_str()),
-        ] {
-            let base = score_symbol_name(symbol, &sym_needle);
-            if base == 0 {
-                continue;
-            }
-            let score = base + file_hint_bonus(file, file_hint.as_deref());
-            let node_id = node_id_of(file, symbol);
-            scores
-                .entry(node_id)
-                .and_modify(|s| *s = (*s).max(score))
-                .or_insert(score);
-        }
-    }
-    top_scored_candidates(scores)
 }
 
 /// Plain-language miss reason for a symbol lookup on a built index.

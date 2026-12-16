@@ -644,3 +644,790 @@ fn composer_manifest_discovery_records_psr4_psr0_and_malformed_refusals() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn non_c_and_non_erlang_languages_do_not_bind_external_imports_by_unique_basename() {
+    let cases: &[(&str, &[(&str, &str)])] = &[
+        (
+            "kotlin",
+            &[
+                (
+                    "src/main/kotlin/app/App.kt",
+                    "package app\n\nimport ext.Repo\n\nfun run(r: Repo) = r.find()\n",
+                ),
+                (
+                    "unrelated/Repo.kt",
+                    "package other\n\nclass Repo {\n    fun find(): Int = 1\n}\n",
+                ),
+            ],
+        ),
+        (
+            "scala",
+            &[
+                (
+                    "src/main/scala/app/App.scala",
+                    "package app\n\nimport ext.Repo\n\nobject App\n",
+                ),
+                (
+                    "unrelated/Repo.scala",
+                    "package other\n\nclass Repo\n",
+                ),
+            ],
+        ),
+        (
+            "dart",
+            &[
+                (
+                    "lib/app.dart",
+                    "import 'package:ext/helper.dart';\nvoid main() {}\n",
+                ),
+                ("unrelated/helper.dart", "int help() => 1;\n"),
+            ],
+        ),
+        (
+            "php",
+            &[
+                (
+                    "src/App.php",
+                    "<?php\nnamespace App;\n\nuse Ext\\Repo;\nclass App {}\n",
+                ),
+                (
+                    "unrelated/Repo.php",
+                    "<?php\nnamespace Other;\nclass Repo {}\n",
+                ),
+            ],
+        ),
+        (
+            "ruby",
+            &[
+                ("bin/run.rb", "require 'ext/helper'\n"),
+                ("unrelated/helper.rb", "def help; 1; end\n"),
+            ],
+        ),
+        (
+            "lua",
+            &[
+                ("src/main.lua", "local u = require(\"ext.util\")\n"),
+                ("unrelated/util.lua", "return { f = function() return 1 end }\n"),
+            ],
+        ),
+        (
+            "luau",
+            &[
+                ("src/main.luau", "local u = require(\"ext.util\")\n"),
+                (
+                    "unrelated/util.luau",
+                    "return { f = function() return 1 end }\n",
+                ),
+            ],
+        ),
+        (
+            "r",
+            &[
+                ("R/main.R", "source(\"ext/helpers.R\")\n"),
+                ("unrelated/helpers.R", "help_fn <- function(x) x\n"),
+            ],
+        ),
+        (
+            "nix",
+            &[
+                ("default.nix", "let h = import <ext/helper.nix>; in h\n"),
+                ("unrelated/helper.nix", "{ x = 1; }\n"),
+            ],
+        ),
+        (
+            "pascal",
+            &[
+                (
+                    "src/App.pas",
+                    "unit App;\n\ninterface\n\nuses Ext.Helpers;\n\nimplementation\n\nend.\n",
+                ),
+                (
+                    "unrelated/Helpers.pas",
+                    "unit Helpers;\n\ninterface\n\nimplementation\n\nend.\n",
+                ),
+            ],
+        ),
+        (
+            "solidity",
+            &[
+                (
+                    "contracts/Token.sol",
+                    "pragma solidity ^0.8.0;\nimport \"@openzeppelin/contracts/Ownable.sol\";\ncontract Token {}\n",
+                ),
+                (
+                    "unrelated/Ownable.sol",
+                    "pragma solidity ^0.8.0;\ncontract Ownable {}\n",
+                ),
+            ],
+        ),
+        (
+            "cfml",
+            &[
+                ("index.cfm", "<cfinclude template=\"ext/header.cfm\">\n"),
+                ("unrelated/header.cfm", "<cfoutput>hi</cfoutput>\n"),
+            ],
+        ),
+    ];
+
+    for (lang, files) in cases {
+        let extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, source)| extract_file(path, source))
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+
+        let imports: Vec<_> = resolved
+            .edges
+            .iter()
+            .filter(|edge| edge.edge_kind == EdgeKind::Imports)
+            .collect();
+        assert!(
+            imports.is_empty(),
+            "{lang}: external import must not bind unrelated local file by basename, got {imports:?}"
+        );
+
+        let import_scoped_calls: Vec<_> = resolved
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.edge_kind == EdgeKind::Calls
+                    && edge.evidence.is_some_and(|ev| {
+                        ev.kind == devmap_resolve::model::ResolutionKind::ImportScoped
+                    })
+            })
+            .collect();
+        assert!(
+            import_scoped_calls.is_empty(),
+            "{lang}: external import must not create ImportScoped call edges, got {import_scoped_calls:?}"
+        );
+    }
+}
+
+type ImportConfidenceCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, &'a str);
+
+#[test]
+fn c_family_and_erlang_exact_matches_emit_import_scoped_deterministic() {
+    use devmap_extract::model::Confidence;
+    use devmap_resolve::model::ResolutionKind;
+
+    let cases: &[ImportConfidenceCase<'_>] = &[
+        (
+            "c",
+            &[
+                (
+                    "src/main.c",
+                    "#include \"util.h\"\nint main(void){return 0;}\n",
+                ),
+                ("src/util.h", "int helper(void);\n"),
+            ],
+            "src/main.c",
+            "src/util.h",
+        ),
+        (
+            "cpp",
+            &[
+                (
+                    "src/main.cpp",
+                    "#include \"core/widget.hpp\"\nint main(){return 0;}\n",
+                ),
+                ("include/core/widget.hpp", "class Widget {};\n"),
+            ],
+            "src/main.cpp",
+            "include/core/widget.hpp",
+        ),
+        (
+            "erlang",
+            &[
+                (
+                    "src/app.erl",
+                    "-module(app).\n-include(\"records.hrl\").\nrun() -> ok.\n",
+                ),
+                ("include/records.hrl", "-record(r, {a}).\n"),
+            ],
+            "src/app.erl",
+            "include/records.hrl",
+        ),
+    ];
+
+    for (lang, files, src, dst) in cases {
+        let extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, source)| extract_file(path, source))
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+
+        let edge = resolved
+            .edges
+            .iter()
+            .find(|e| {
+                e.edge_kind == EdgeKind::Imports && e.source_file == *src && e.target_file == *dst
+            })
+            .unwrap_or_else(|| panic!("{lang}: expected exact Imports edge {src} -> {dst}"));
+        assert_eq!(
+            edge.evidence.expect("resolved edge carries evidence").kind,
+            ResolutionKind::ImportScoped,
+            "{lang}: exact import match must emit ImportScoped"
+        );
+        assert_eq!(
+            edge.confidence,
+            Confidence::DETERMINISTIC,
+            "{lang}: exact import match must score at DETERMINISTIC"
+        );
+    }
+}
+
+#[test]
+fn c_family_and_erlang_basename_fallback_emits_unique_global_high_and_not_deterministic_bindings() {
+    use devmap_extract::model::Confidence;
+    use devmap_resolve::model::ResolutionKind;
+
+    let cases: &[ImportConfidenceCase<'_>] = &[
+        (
+            "c",
+            &[
+                (
+                    "app/main.c",
+                    "#include \"util.h\"\nint main(void){return 0;}\n",
+                ),
+                ("third_party/custom_inc/util.h", "int helper(void);\n"),
+            ],
+            "app/main.c",
+            "third_party/custom_inc/util.h",
+        ),
+        (
+            "cpp",
+            &[
+                (
+                    "app/main.cpp",
+                    "#include \"widget.hpp\"\nvoid run(Widget* w) { w->draw(); }\n",
+                ),
+                (
+                    "vendor/unconfigured/widget.hpp",
+                    "class Widget { public: void draw(); };\n",
+                ),
+            ],
+            "app/main.cpp",
+            "vendor/unconfigured/widget.hpp",
+        ),
+        (
+            "erlang",
+            &[
+                (
+                    "src/app.erl",
+                    "-module(app).\n-include_lib(\"mydep/include/records.hrl\").\nrun() -> ok.\n",
+                ),
+                ("deps/mydep/priv_headers/records.hrl", "-record(r, {a}).\n"),
+            ],
+            "src/app.erl",
+            "deps/mydep/priv_headers/records.hrl",
+        ),
+    ];
+
+    for (lang, files, src, dst) in cases {
+        let extractions: Vec<Extraction> = files
+            .iter()
+            .map(|(path, source)| extract_file(path, source))
+            .collect();
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolved = resolver.resolve_all(&extractions).unwrap();
+
+        let edge = resolved
+            .edges
+            .iter()
+            .find(|e| {
+                e.edge_kind == EdgeKind::Imports && e.source_file == *src && e.target_file == *dst
+            })
+            .unwrap_or_else(|| {
+                panic!("{lang}: expected basename-fallback Imports edge {src} -> {dst}")
+            });
+        assert_eq!(
+            edge.evidence.expect("resolved edge carries evidence").kind,
+            ResolutionKind::UniqueGlobal,
+            "{lang}: basename-fallback import must emit UniqueGlobal"
+        );
+        assert_eq!(
+            edge.confidence,
+            Confidence::HIGH,
+            "{lang}: basename-fallback import must score at HIGH, below DETERMINISTIC"
+        );
+
+        // Downstream calls in the C++ case must not be elevated to DETERMINISTIC
+        // through deterministic file_bindings / cstyle_included_files.
+        for call_edge in resolved
+            .edges
+            .iter()
+            .filter(|e| e.edge_kind == EdgeKind::Calls && e.source_file == *src)
+        {
+            assert!(
+                call_edge.confidence < Confidence::DETERMINISTIC,
+                "{lang}: basename-fallback include must not elevate downstream call to DETERMINISTIC, got {call_edge:?}"
+            );
+        }
+    }
+}
+
+fn unresolved_imports(files: &[(&str, &str)]) -> Vec<(String, String)> {
+    use devmap_resolve::model::UnresolvedKind;
+    let extractions: Vec<Extraction> = files
+        .iter()
+        .map(|(path, source)| extract_file(path, source))
+        .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolved = resolver.resolve_all(&extractions).unwrap();
+    let mut rows: Vec<(String, String)> = resolved
+        .unresolved
+        .iter()
+        .filter(|u| u.kind == UnresolvedKind::Import)
+        .map(|u| (u.source_file.clone(), u.callee_name.clone()))
+        .collect();
+    rows.sort();
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// C# semantic `using` resolution (non-folder-aligned namespaces, static types,
+// aliases, global usings, and external namespace abstention).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn csharp_using_namespace_static_alias_and_global_resolve_non_folder_aligned_files() {
+    assert_imports(
+        &[
+            (
+                "src/entry/App.cs",
+                "using System;\n\
+                 using MyApp.Services;\n\
+                 using static MyApp.Math.MathUtil;\n\
+                 using OrderSvc = MyApp.Domain.OrderService;\n\
+                 using DomainAlias = MyApp.Extra;\n\
+                 namespace MyApp.Entry;\n\
+                 public class App {}\n",
+            ),
+            (
+                "src/entry/GlobalUsings.cs",
+                "global using MyApp.Services;\n\
+                 global using static MyApp.Math.MathUtil;\n",
+            ),
+            (
+                "weird/folder/One.cs",
+                "namespace MyApp.Services;\npublic class BillingService {}\n",
+            ),
+            (
+                "other/dir/Two.cs",
+                "namespace MyApp.Services {\n    public class NotificationService {}\n}\n",
+            ),
+            (
+                "anywhere/Helpers.cs",
+                "namespace MyApp.Math;\npublic static class MathUtil { public static int Add(int a, int b) => a + b; }\n",
+            ),
+            (
+                "deep/nested/Orders.cs",
+                "namespace MyApp.Domain;\npublic class OrderService {}\n",
+            ),
+            (
+                "misc/ExtraDefs.cs",
+                "namespace MyApp.Extra;\npublic class ExtraThing {}\n",
+            ),
+        ],
+        &[
+            ("src/entry/App.cs", "anywhere/Helpers.cs"),
+            ("src/entry/App.cs", "deep/nested/Orders.cs"),
+            ("src/entry/App.cs", "misc/ExtraDefs.cs"),
+            ("src/entry/App.cs", "other/dir/Two.cs"),
+            ("src/entry/App.cs", "weird/folder/One.cs"),
+            ("src/entry/GlobalUsings.cs", "anywhere/Helpers.cs"),
+            ("src/entry/GlobalUsings.cs", "other/dir/Two.cs"),
+            ("src/entry/GlobalUsings.cs", "weird/folder/One.cs"),
+        ],
+    );
+
+    // External `using System;` must not emit UnresolvedKind::Import.
+    assert!(
+        unresolved_imports(&[(
+            "src/App.cs",
+            "using System;\nusing System.Collections.Generic;\nclass App {}\n",
+        )])
+        .is_empty(),
+        "external C# namespaces must not record UnresolvedKind::Import"
+    );
+}
+
+#[test]
+fn csharp_using_own_namespace_excludes_self_edge() {
+    assert_imports(
+        &[
+            (
+                "a/One.cs",
+                "using MyApp.Shared;\nnamespace MyApp.Shared;\npublic class One {}\n",
+            ),
+            ("b/Two.cs", "namespace MyApp.Shared;\npublic class Two {}\n"),
+        ],
+        &[("a/One.cs", "b/Two.cs")],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Protobuf path-based import resolution and external abstention.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn protobuf_relative_and_root_based_imports_resolve_without_false_unresolved() {
+    let files = [
+        (
+            "proto/api/v1/service.proto",
+            "syntax = \"proto3\";\n\
+             import \"./common.proto\";\n\
+             import \"../../shared/types.proto\";\n\
+             import \"api/v1/user.proto\";\n\
+             import \"google/protobuf/timestamp.proto\";\n\
+             message ServiceReq {}\n",
+        ),
+        (
+            "proto/api/v1/common.proto",
+            "syntax = \"proto3\";\nmessage Common {}\n",
+        ),
+        (
+            "proto/shared/types.proto",
+            "syntax = \"proto3\";\nmessage SharedType {}\n",
+        ),
+        (
+            "proto/api/v1/user.proto",
+            "syntax = \"proto3\";\nmessage User {}\n",
+        ),
+        // Same basename as google/protobuf/timestamp.proto — must NOT be matched
+        // because protobuf is excluded from the unique-basename stem rung.
+        (
+            "unrelated/timestamp.proto",
+            "syntax = \"proto3\";\nmessage LocalTimestamp {}\n",
+        ),
+    ];
+
+    assert_imports(
+        &files,
+        &[
+            ("proto/api/v1/service.proto", "proto/api/v1/common.proto"),
+            ("proto/api/v1/service.proto", "proto/api/v1/user.proto"),
+            ("proto/api/v1/service.proto", "proto/shared/types.proto"),
+        ],
+    );
+    assert!(
+        unresolved_imports(&files).is_empty(),
+        "indexed relative proto imports and external google/protobuf imports must emit zero UnresolvedKind::Import"
+    );
+}
+
+#[test]
+fn protobuf_missing_relative_import_never_falls_back_to_root() {
+    let files = [
+        (
+            "proto/sub/service.proto",
+            "syntax = \"proto3\";\nimport \"./missing.proto\";\nmessage Req {}\n",
+        ),
+        (
+            "missing.proto",
+            "syntax = \"proto3\";\nmessage RootMissing {}\n",
+        ),
+    ];
+    assert_imports(&files, &[]);
+    assert_eq!(
+        unresolved_imports(&files),
+        vec![(
+            "proto/sub/service.proto".to_string(),
+            "./missing.proto".to_string()
+        )]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// PowerShell dot-source and Import-Module resolution.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn powershell_dot_sources_and_import_module_resolve_across_separators_and_manifests() {
+    let files = [
+        (
+            "scripts/deploy/run.ps1",
+            ". ./helper.ps1\n\
+             . .\\lib\\util.ps1\n\
+             . common.ps1\n\
+             Import-Module MyMod\n\
+             Import-Module ManifestMod\n\
+             Import-Module ./LocalMod\n\
+             Import-Module Microsoft.PowerShell.Utility\n\
+             function Invoke-Deploy { }\n",
+        ),
+        ("scripts/deploy/helper.ps1", "function Get-Helper { 1 }\n"),
+        ("scripts/deploy/lib/util.ps1", "function Get-Util { 2 }\n"),
+        ("scripts/common.ps1", "function Get-Common { 3 }\n"),
+        (
+            "modules/MyMod/MyMod.psm1",
+            "function Invoke-MyMod { 4 }\nExport-ModuleMember -Function Invoke-MyMod\n",
+        ),
+        (
+            "Modules/ManifestMod/ManifestMod.psd1",
+            "@{ ModuleVersion = '1.0.0' }\n",
+        ),
+        (
+            "scripts/deploy/LocalMod/LocalMod.psm1",
+            "function Invoke-LocalMod { 5 }\n",
+        ),
+    ];
+
+    assert_imports(
+        &files,
+        &[
+            (
+                "scripts/deploy/run.ps1",
+                "Modules/ManifestMod/ManifestMod.psd1",
+            ),
+            ("scripts/deploy/run.ps1", "modules/MyMod/MyMod.psm1"),
+            ("scripts/deploy/run.ps1", "scripts/common.ps1"),
+            (
+                "scripts/deploy/run.ps1",
+                "scripts/deploy/LocalMod/LocalMod.psm1",
+            ),
+            ("scripts/deploy/run.ps1", "scripts/deploy/helper.ps1"),
+            ("scripts/deploy/run.ps1", "scripts/deploy/lib/util.ps1"),
+        ],
+    );
+    assert!(
+        unresolved_imports(&files).is_empty(),
+        "indexed PowerShell relative dot-sources and built-in modules must emit zero UnresolvedKind::Import"
+    );
+}
+
+#[test]
+fn powershell_missing_relative_dot_source_never_falls_back_to_root() {
+    let files = [
+        (
+            "scripts/sub/run.ps1",
+            ". ./missing.ps1\n. .\\also_missing.ps1\n",
+        ),
+        ("missing.ps1", "function RootMissing { }\n"),
+        ("also_missing.ps1", "function RootAlsoMissing { }\n"),
+    ];
+    assert_imports(&files, &[]);
+    assert_eq!(
+        unresolved_imports(&files),
+        vec![
+            (
+                "scripts/sub/run.ps1".to_string(),
+                "./missing.ps1".to_string()
+            ),
+            (
+                "scripts/sub/run.ps1".to_string(),
+                ".\\also_missing.ps1".to_string()
+            ),
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Extractor-resolver parity guard: every language in IMPORT_EXTRACTION_LANGUAGES
+// must have resolver coverage and emit an EdgeKind::Imports edge on a minimal
+// two-file fixture.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_import_extraction_language_has_resolver_coverage() {
+    use devmap_extract::langimports::IMPORT_EXTRACTION_LANGUAGES;
+
+    let fixture_for = |lang: &str| -> Option<[(&'static str, &'static str); 2]> {
+        Some(match lang {
+            "c" => [
+                (
+                    "src/main.c",
+                    "#include \"util.h\"\nint main(void){return 0;}\n",
+                ),
+                ("src/util.h", "int helper(void);\n"),
+            ],
+            "cfml" => [
+                ("index.cfm", "<cfinclude template=\"header.cfm\">\n"),
+                ("header.cfm", "<cfoutput>hi</cfoutput>\n"),
+            ],
+            "cpp" => [
+                (
+                    "src/main.cpp",
+                    "#include \"util.hpp\"\nint main(){return 0;}\n",
+                ),
+                ("src/util.hpp", "int helper();\n"),
+            ],
+            "csharp" => [
+                (
+                    "app/Program.cs",
+                    "using MyApp.Services;\nclass Program {}\n",
+                ),
+                (
+                    "lib/Svc.cs",
+                    "namespace MyApp.Services;\npublic class Svc {}\n",
+                ),
+            ],
+            "cuda" => [
+                (
+                    "src/kernel.cu",
+                    "#include \"math.cuh\"\n__global__ void k() {}\n",
+                ),
+                ("src/math.cuh", "__device__ int add(int a, int b);\n"),
+            ],
+            "dart" => [
+                (
+                    "lib/app.dart",
+                    "import 'package:app/helper.dart';\nvoid main() {}\n",
+                ),
+                ("lib/helper.dart", "int help() => 1;\n"),
+            ],
+            "erlang" => [
+                (
+                    "src/app.erl",
+                    "-module(app).\n-include(\"records.hrl\").\nrun() -> ok.\n",
+                ),
+                ("include/records.hrl", "-record(r, {a}).\n"),
+            ],
+            "hcl" => [
+                (
+                    "main.tf",
+                    "module \"vpc\" {\n  source = \"./modules/vpc\"\n}\n",
+                ),
+                ("modules/vpc/main.tf", "output \"id\" {\n  value = 1\n}\n"),
+            ],
+            "java" => [
+                (
+                    "src/main/java/app/App.java",
+                    "package app;\nimport com.foo.Bar;\nclass App {}\n",
+                ),
+                (
+                    "src/main/java/com/foo/Bar.java",
+                    "package com.foo;\npublic class Bar {}\n",
+                ),
+            ],
+            "kotlin" => [
+                (
+                    "src/main/kotlin/app/App.kt",
+                    "package app\nimport com.foo.Bar\nfun main() {}\n",
+                ),
+                (
+                    "src/main/kotlin/com/foo/Bar.kt",
+                    "package com.foo\nclass Bar\n",
+                ),
+            ],
+            "lua" => [
+                ("src/main.lua", "local u = require(\"app.util\")\n"),
+                (
+                    "src/app/util.lua",
+                    "return { f = function() return 1 end }\n",
+                ),
+            ],
+            "luau" => [
+                ("src/main.luau", "local u = require(\"app.util\")\n"),
+                (
+                    "src/app/util.luau",
+                    "return { f = function() return 1 end }\n",
+                ),
+            ],
+            "nix" => [
+                ("default.nix", "let lib = import ./lib; in lib\n"),
+                ("lib/default.nix", "{ x = 1; }\n"),
+            ],
+            "objc" => [
+                (
+                    "src/main.m",
+                    "#import \"Helper.h\"\nint main(void) { return 0; }\n",
+                ),
+                ("src/Helper.h", "void help(void);\n"),
+            ],
+            "pascal" => [
+                (
+                    "src/App.pas",
+                    "unit App;\ninterface\nuses App.Helpers;\nimplementation\nend.\n",
+                ),
+                (
+                    "src/App.Helpers.pas",
+                    "unit App.Helpers;\ninterface\nimplementation\nend.\n",
+                ),
+            ],
+            "php" => [
+                ("src/App.php", "<?php\nrequire_once 'lib/util.php';\n"),
+                ("lib/util.php", "<?php\nfunction util() { return 1; }\n"),
+            ],
+            "powershell" => [
+                ("scripts/main.ps1", ". ./helper.ps1\n"),
+                ("scripts/helper.ps1", "function Get-Help { 1 }\n"),
+            ],
+            "protobuf" => [
+                (
+                    "proto/service.proto",
+                    "syntax = \"proto3\";\nimport \"./common.proto\";\nmessage Req {}\n",
+                ),
+                (
+                    "proto/common.proto",
+                    "syntax = \"proto3\";\nmessage Common {}\n",
+                ),
+            ],
+            "r" => [
+                ("R/main.R", "source(\"helpers.R\")\n"),
+                ("R/helpers.R", "help_fn <- function(x) x\n"),
+            ],
+            "ruby" => [
+                ("app/main.rb", "require_relative 'helper'\n"),
+                ("app/helper.rb", "def help; 2; end\n"),
+            ],
+            "rust" => [
+                ("src/lib.rs", "pub mod parser;\n"),
+                ("src/parser.rs", "pub fn parse() {}\n"),
+            ],
+            "scala" => [
+                (
+                    "src/main/scala/app/App.scala",
+                    "package app\nimport foo.bar.Baz\nobject App\n",
+                ),
+                (
+                    "src/main/scala/foo/bar/Baz.scala",
+                    "package foo.bar\nclass Baz\n",
+                ),
+            ],
+            "shell" => [
+                (
+                    "scripts/run.sh",
+                    "#!/usr/bin/env bash\nsource ./helper.sh\n",
+                ),
+                ("scripts/helper.sh", "helper() { echo ok; }\n"),
+            ],
+            "solidity" => [
+                (
+                    "contracts/Token.sol",
+                    "pragma solidity ^0.8.0;\nimport \"./Ownable.sol\";\ncontract Token {}\n",
+                ),
+                (
+                    "contracts/Ownable.sol",
+                    "pragma solidity ^0.8.0;\ncontract Ownable {}\n",
+                ),
+            ],
+            "swift" => [
+                ("Sources/App/main.swift", "import Kit\nfunc start() {}\n"),
+                ("Sources/Kit/Kit.swift", "public func run() {}\n"),
+            ],
+            _ => return None,
+        })
+    };
+
+    for &lang in IMPORT_EXTRACTION_LANGUAGES {
+        let fixture = fixture_for(lang).unwrap_or_else(|| {
+            panic!(
+                "language {lang:?} is in IMPORT_EXTRACTION_LANGUAGES but has no resolver parity fixture"
+            )
+        });
+        let edges = import_edges(&fixture);
+        assert!(
+            edges.iter().any(|(src, _)| src == fixture[0].0),
+            "language {lang:?} in IMPORT_EXTRACTION_LANGUAGES emitted no EdgeKind::Imports edge from {}: got {edges:?}",
+            fixture[0].0
+        );
+    }
+}

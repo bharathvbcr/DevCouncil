@@ -91,6 +91,7 @@ mod doctor_gaps;
 #[cfg(unix)]
 mod doctor_host_registry_and_root;
 mod doctor_reports_edge_confidence;
+mod edge_confidence_and_namesakes_text;
 mod every_command_is_in_the_presentation_stress;
 mod every_test_target_declares_its_grammar_need;
 mod export_write_security;
@@ -132,6 +133,7 @@ mod repo_scope_hardening;
 mod resolution_rate_attack;
 mod schema_versions_manifest;
 mod secret_paths_stay_out_of_answers_and_artifacts;
+mod semantic_conflicts_cli;
 mod shipped_skills_name_only_real_devmap_surface;
 mod small_native_stack;
 mod standalone_namespace;
