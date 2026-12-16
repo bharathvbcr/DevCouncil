@@ -3044,7 +3044,14 @@ impl Resolver {
                         edges.extend(self.resolve_entry_name_reference(ext, reference));
                         continue;
                     }
-                    if let Some(edge) = self.resolve_name_reference(ext, family, reference) {
+                    let mut go_ref_unresolved: Option<(UnresolvedClass, String)> = None;
+                    if let Some(edge) = self.resolve_name_reference(
+                        ext,
+                        family,
+                        reference,
+                        go_index.as_ref(),
+                        &mut go_ref_unresolved,
+                    ) {
                         edges.push(edge);
                         continue;
                     }
@@ -3267,28 +3274,35 @@ impl Resolver {
                     } else {
                         (None, None)
                     };
+                    let (go_ref_class, go_ref_reason) = match go_ref_unresolved {
+                        Some((class, reason)) => (Some(class), Some(reason)),
+                        None => (None, None),
+                    };
                     unresolved.push(UnresolvedReference {
                         source_file: ext.file_path.clone(),
                         source_symbol,
                         callee_name: name.to_string(),
                         kind: UnresolvedKind::Reference,
                         resolution: Arc::new(Resolution::Unresolved {
-                            reason: java_reason.or(csharp_ref_reason).unwrap_or_else(|| {
-                                format!(
-                                    "no resolution rung matched {:?} reference {:?} in {} family {:?}{}",
-                                    reference.kind,
-                                    name,
-                                    ext.file_path,
-                                    family,
-                                    if type_parameter_doubt {
-                                        ": possibly a type parameter"
-                                    } else {
-                                        ""
-                                    }
-                                )
-                            }),
+                            reason: go_ref_reason
+                                .or(java_reason)
+                                .or(csharp_ref_reason)
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "no resolution rung matched {:?} reference {:?} in {} family {:?}{}",
+                                        reference.kind,
+                                        name,
+                                        ext.file_path,
+                                        family,
+                                        if type_parameter_doubt {
+                                            ": possibly a type parameter"
+                                        } else {
+                                            ""
+                                        }
+                                    )
+                                }),
                         }),
-                        class: csharp_ref_class.unwrap_or(class),
+                        class: go_ref_class.or(csharp_ref_class).unwrap_or(class),
                         receiver: reference.receiver_expr.clone(),
                         site: Some(SiteBytes::of(&reference.span)),
                     });
