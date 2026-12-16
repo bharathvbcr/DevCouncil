@@ -21,14 +21,20 @@ var (
 	forcePushPlusRefspecRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+push\s+\S+\s+\+\S`) })
 	remotePushRe           = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+push\b`) })
 	pushDryRunFlagRe       = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?:^|\s)(?:--dry-run|-n)(?:\s|$)`) })
-	protectedBranchPushRe  = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+push\s+\S+\s+((head:)?(main|master)|(main|master):\S+)\b`) })
+	protectedBranchPushRe  = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`\bgit\s+push\s+\S+\s+((head:)?(main|master)|(main|master):\S+)\b`)
+	})
 
-	uvRunDirFlagRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^(uv\s+run)((?:\s+(?:--project|--directory|-p)\s+\S+)+)(\s+.+)$`) })
+	uvRunDirFlagRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`^(uv\s+run)((?:\s+(?:--project|--directory|-p)\s+\S+)+)(\s+.+)$`)
+	})
 	// A directory change at the head of a clause, including inside a subshell
 	// or group — `(cd ..; echo x > f)` moves where f lands just as surely, and
 	// was missed while the rung only matched the clause's first word — and when
 	// spelled through `builtin` or `command`.
-	cdSegmentRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^(?:[({]\s*)*(?:(?:builtin|command)\s+)?(?:cd|pushd|popd)(?:\s|$|[;)}])`) })
+	cdSegmentRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`^(?:[({]\s*)*(?:(?:builtin|command)\s+)?(?:cd|pushd|popd)(?:\s|$|[;)}])`)
+	})
 	// Trailing shell redirections break glob matching against patterns like
 	// "dev map *". Stripped for matching only, in a loop, so the pattern itself
 	// stays single-clause and cannot backtrack pathologically.
