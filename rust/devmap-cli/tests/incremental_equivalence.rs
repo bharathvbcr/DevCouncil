@@ -779,9 +779,9 @@ fn an_unchanged_v50_generation_recomputes_captured_receiver_attribution_after_up
     assert_unchanged_attribution_upgrade(
         "50",
         "src/use.ts",
-        // `Math` is a captured `number` parameter, so `Math.toFixed()` resolves
-        // to `builtin` rather than the `host_global` `Math` (matching
-        // `devmap-resolve/tests/captured_receiver_attribution.rs`).
+        // `Math: number` shadows the host global `Math`; since PR #587 (wave 12),
+        // `Math.toFixed()` on a typed `number` parameter classifies as `builtin`
+        // rather than `host_global`.
         "export function outer(Math: number) {\n\
          function inner() { return Math.toFixed(); }\n\
          return inner();\n}\n\

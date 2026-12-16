@@ -1168,7 +1168,34 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `string`, regex literals as `RegExp`). A v134 JS/TS payload omits those
 /// bindings, leaving builtin value receivers in `uninferred_receiver`.
 /// (Pull request #587 stamped 134 on its branch; the wave 12 merge takes 135.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "135";
+///
+/// v136 is wave 15's extraction payload, taken once for pull requests #604, #607 and #608:
+/// pull request #604 guards `name_is_shadowed_by_local` in `maybe_push_name_reference_inner`
+/// on `receiver_expr.is_none()` so qualified member reads and writes (such as
+/// `val state by vm.state.collectAsState()` or `self.count = count`) are no
+/// longer dropped when an enclosing-scope local or parameter shares the member
+/// name. A v135 payload omits those qualified `Name` references.
+/// Pull request #608 extends JavaScript, TypeScript, and Svelte extraction to emit
+/// `JS_ELEMENT_SLOT` (`".<js_element>"`) bindings for explicit collection
+/// element types (`T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`,
+/// `Set<T>`, `ReadonlySet<T>`, nullable single-type forms, and `new Set<T>()` /
+/// `new Array<T>()`) and populates `LocalBinding.element_of` for `for..of`
+/// loops, standard array/set iteration callbacks (`.map`, `.filter`,
+/// `.forEach`, `.find`, `.some`, `.every`, `.flatMap`, `.sort`), and simple
+/// indexed bindings (`coll[i]`, `coll.at(i)`). A v135 payload omits those
+/// element facts, leaving iterated and indexed receivers in
+/// `uninferred_receiver`.
+/// Pull request #607 makes `name_is_shadowed_by_local` receiver-aware so qualified member
+/// accesses (`obj.field`, `this.count`, `this->count`, `self.count`, `vm.state`)
+/// are not dropped when a same-named local or parameter is in scope, extends
+/// `member_access_receiver` and write classification (`lift_member_access_expr`)
+/// to Java `field_access`, C/C++ `field_expression` (`argument`/`field`), and
+/// C# `member_access_expression` (gated on a non-empty receiver so bare member
+/// `Name` references are never emitted), and tracks Python `typed_parameter`
+/// bindings in `is_defining_name` / `scope_locals`. A v135 payload drops
+/// shadowed member references, omits receiver expressions on Java/C/C++/C#
+/// field accesses, and emits stray bare `Name` refs for Python typed parameters.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "136";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

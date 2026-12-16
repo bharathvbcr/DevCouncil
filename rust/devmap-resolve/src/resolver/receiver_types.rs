@@ -284,6 +284,112 @@ impl Resolver {
         (declarations.len() == 1).then_some(nominal)
     }
 
+    fn jsts_collection_element_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        source_shape: &str,
+    ) -> Option<String> {
+        let elem_name = if source_shape.starts_with("this.") {
+            let owner_scope = scope
+                .and_then(|s| self.jsts_enclosing_or_self_class(file, s))
+                .map(|owner| format!("{file}::{owner}"));
+            owner_scope
+                .as_deref()
+                .and_then(|s| {
+                    self.declared_types
+                        .get(&format!("{file}:{s}:{source_shape}@elem"))
+                })
+                .or_else(|| {
+                    scope.and_then(|s| {
+                        self.declared_types
+                            .get(&format!("{file}:{s}:{source_shape}@elem"))
+                    })
+                })
+        } else {
+            let mut found = scope.and_then(|s| {
+                self.declared_types
+                    .get(&format!("{file}:{s}:{source_shape}@elem"))
+            });
+            if found.is_none() {
+                if let Some(mut cur_scope) = scope {
+                    while let Some((parent_scope, _)) = cur_scope.rsplit_once('.') {
+                        if !parent_scope.contains("::") {
+                            break;
+                        }
+                        if let Some(ty) = self
+                            .declared_types
+                            .get(&format!("{file}:{parent_scope}:{source_shape}@elem"))
+                        {
+                            found = Some(ty);
+                            break;
+                        }
+                        cur_scope = parent_scope;
+                    }
+                }
+            }
+            found.or_else(|| {
+                self.declared_types
+                    .get(&format!("{file}:{source_shape}@elem"))
+            })
+        }?;
+        let nominal = Self::admissible_nominal_type_for(Some(LangFamily::JsTs), elem_name)?;
+        if let Some((target_file, original)) = self
+            .import_bindings
+            .get(file)
+            .and_then(|bindings| bindings.get(&nominal))
+        {
+            let target_name = if !original.is_empty() && original != "*" && original != "default" {
+                original.as_str()
+            } else {
+                nominal.as_str()
+            };
+            let exists = self.symbol_index.get(target_name).is_some_and(|entries| {
+                entries.iter().any(|(path, kind, family, _)| {
+                    path == target_file
+                        && LangFamily::JsTs.admits(*family)
+                        && matches!(
+                            kind,
+                            SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
+                        )
+                })
+            });
+            return exists.then(|| target_name.to_string());
+        }
+        if self.names_a_non_local_import(file, &nominal) {
+            return None;
+        }
+        let candidates = self.symbol_index.get(nominal.as_str())?;
+        let mut same_file: Vec<&(String, SymbolKind, LangFamily, Arc<str>)> = candidates
+            .iter()
+            .filter(|(path, kind, family, _)| {
+                path == file
+                    && LangFamily::JsTs.admits(*family)
+                    && matches!(
+                        kind,
+                        SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
+                    )
+            })
+            .collect();
+        same_file.dedup_by(|a, b| a.0 == b.0 && a.3 == b.3);
+        if !same_file.is_empty() {
+            return (same_file.len() == 1).then_some(nominal);
+        }
+        let mut declarations: Vec<&(String, SymbolKind, LangFamily, Arc<str>)> = candidates
+            .iter()
+            .filter(|(path, kind, family, identity)| {
+                LangFamily::JsTs.admits(*family)
+                    && matches!(
+                        kind,
+                        SymbolKind::Class | SymbolKind::Struct | SymbolKind::Interface
+                    )
+                    && self.candidate_is_visible_from(LangFamily::JsTs, file, path, identity)
+            })
+            .collect();
+        declarations.dedup_by(|a, b| a.0 == b.0 && a.3 == b.3);
+        (declarations.len() == 1).then_some(nominal)
+    }
+
     /// Swift: whether a bare call `name()` written inside a type's body names a
     /// member of that type or of one of its supertypes rather than a free
     /// function. `None`: no member of the name is declared anywhere in the
@@ -559,14 +665,26 @@ impl Resolver {
                 return Some(from_factory);
             }
             if let Some(source_shape) = binding.element_of.as_deref() {
-                if self.family_of_file(file) == Some(LangFamily::Swift) {
-                    if let Some(elem) = self.swift_collection_element_type(
-                        file,
-                        binding.scope.as_deref().or(scope),
-                        source_shape,
-                    ) {
-                        return Some(elem);
+                match self.family_of_file(file) {
+                    Some(LangFamily::Swift) => {
+                        if let Some(elem) = self.swift_collection_element_type(
+                            file,
+                            binding.scope.as_deref().or(scope),
+                            source_shape,
+                        ) {
+                            return Some(elem);
+                        }
                     }
+                    Some(LangFamily::JsTs) => {
+                        if let Some(elem) = self.jsts_collection_element_type(
+                            file,
+                            binding.scope.as_deref().or(scope),
+                            source_shape,
+                        ) {
+                            return Some(elem);
+                        }
+                    }
+                    _ => {}
                 }
             }
             if let Some((callee_shape, param_idx)) = binding.lambda_param_of.as_ref() {
