@@ -281,10 +281,12 @@ func (c *Client) StructuralManifest(ctx context.Context) (*ManifestDiagnostics, 
 		DeadClustersTruncated  int           `json:"dead_clusters_truncated"`
 		DeadClustersIncomplete *string       `json:"dead_clusters_incomplete"`
 		Meta                   struct {
-			GodNodes        []GodNode     `json:"god_nodes"`
-			CircularImports []ImportCycle `json:"circular_imports"`
-			Hotspots        []Hotspot     `json:"hotspots"`
-			DevMapRust      struct {
+			GraphExportIncompleteReason *string       `json:"graph_export_incomplete_reason"`
+			GraphExportStub             bool          `json:"graph_export_stub"`
+			GodNodes                    []GodNode     `json:"god_nodes"`
+			CircularImports             []ImportCycle `json:"circular_imports"`
+			Hotspots                    []Hotspot     `json:"hotspots"`
+			DevMapRust                  struct {
 				GenerationID                int    `json:"generation_id"`
 				AnalysisStatus              string `json:"analysis_status"`
 				UnwiredExcludedCoverageLoss int    `json:"unwired_excluded_coverage_loss"`
@@ -294,6 +296,15 @@ func (c *Client) StructuralManifest(ctx context.Context) (*ManifestDiagnostics, 
 	}
 	if err := json.Unmarshal(raw, &cg); err != nil {
 		return nil, fmt.Errorf("decode structural code_graph.json: %w", err)
+	}
+	// A size-capped export is a stub with empty lists: they were not exported,
+	// so they cannot be read as "nothing unwired".
+	if cg.Meta.GraphExportStub || (cg.Meta.GraphExportIncompleteReason != nil && *cg.Meta.GraphExportIncompleteReason != "") {
+		reason := "graph_export_stub"
+		if cg.Meta.GraphExportIncompleteReason != nil && *cg.Meta.GraphExportIncompleteReason != "" {
+			reason = *cg.Meta.GraphExportIncompleteReason
+		}
+		return nil, fmt.Errorf("structural code_graph.json export incomplete: %s", reason)
 	}
 
 	after, err := c.Status(statusCtx)
