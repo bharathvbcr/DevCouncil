@@ -2187,6 +2187,14 @@ struct UnresolvedTuple<'a> {
     receiver: Option<std::borrow::Cow<'a, str>>,
 }
 
+/// Row counts recorded in `generation_intel_meta` for a committed v43 generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrecomputedIntelMeta {
+    pub god_nodes_total: usize,
+    pub import_cycles_total: usize,
+    pub file_coupling_total: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredFile {
     pub path: String,

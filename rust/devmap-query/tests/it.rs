@@ -119,6 +119,8 @@ mod miss_prose_and_recovery_hints;
 #[cfg(feature = "parse")]
 mod name_query_filters;
 #[cfg(feature = "parse")]
+mod v43_precomputed_intel;
+#[cfg(feature = "parse")]
 mod neighbors_adversarial;
 #[cfg(feature = "parse")]
 mod neighbors_composition;

@@ -3,7 +3,8 @@ use super::{
     checked_span, decode_stored_outcome, distinct_kinds, fts_match_query, literal_predicate,
     lock_conn, refusal, sqlite_limit, stored_symbol_from_row, AskFtsCandidate, AskFtsOptions,
     AskFtsPage, CallersPage, DeadFilter, DeadPage, EdgeSide, FileEdges, GenerationKindStats,
-    IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, SearchNarrowing, SearchPage, Store,
+    IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, PrecomputedIntelMeta, SearchNarrowing,
+    SearchPage, Store,
     StoredEdge, StoredFile, StoredLiteral, StoredSymbol, StoredSymbolDefinition, ASK_FTS_ORD_SQL,
     ASK_FTS_PAYLOAD_SQL, FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
@@ -13,12 +14,14 @@ use devmap_analyze::clones::CloneCandidate;
 use devmap_analyze::model::{
     AnalysisDisclosure, DeadEvidence, DeadSymbolReport, ExcludedPopulation,
 };
-use devmap_analyze::{DeadClusterScan, UnwiredScan};
+use devmap_analyze::{
+    DeadClusterScan, FileCouplingRecord, GodNode, ImportCycle, UnwiredScan,
+};
 use devmap_extract::model::{confidence_millis, Extraction, SymbolKind};
 use rusqlite::types::ToSql;
 use rusqlite::OptionalExtension;
 use rusqlite::{params, params_from_iter, Connection, Result};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 impl Store {
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
@@ -1812,17 +1815,7 @@ impl Store {
         // empty partial indexes on healthy stores): if any live row has a
         // confidence mismatch or missing resolution, fall back to the live SQL
         // scan so callers see the mutated rows rather than the stale snapshot.
-        let live_edge_anomaly: bool = snapshot.query_row(
-            &format!(
-                "SELECT EXISTS(SELECT 1 FROM edge_rows WHERE {})
-                     OR EXISTS(SELECT 1 FROM edge_rows WHERE {})",
-                crate::schema::EDGE_MISSING_RESOLUTION_PREDICATE_SQL,
-                crate::schema::EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL,
-            ),
-            [],
-            |row| row.get::<_, i64>(0).map(|v| v != 0),
-        )?;
-        if live_edge_anomaly {
+        if Self::has_live_edge_anomaly(&snapshot)? {
             return Ok(None);
         }
         let row: Option<(i64, i64, Vec<u8>)> = snapshot
@@ -2305,6 +2298,282 @@ impl Store {
         serde_json::from_str::<UnwiredScan>(&raw)
             .map(Some)
             .map_err(|error| refusal(format!("stored unwired scan is invalid: {error}")))
+    }
+
+    /// O(1) guard against out-of-band SQL mutations to `edge_rows` (using the
+    /// empty partial indexes on healthy stores). Returns `true` if any live
+    /// edge row has a confidence mismatch or missing resolution.
+    fn has_live_edge_anomaly(snapshot: &Connection) -> Result<bool> {
+        snapshot.query_row(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM edge_rows WHERE {})
+                     OR EXISTS(SELECT 1 FROM edge_rows WHERE {})",
+                crate::schema::EDGE_MISSING_RESOLUTION_PREDICATE_SQL,
+                crate::schema::EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL,
+            ),
+            [],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )
+    }
+
+    /// Read the persisted [`UnwiredScan`] for `generation` from
+    /// `generations.analysis_json` without decoding `file_payloads`.
+    pub fn unwired_for_generation(&self, generation: u32) -> Result<Option<UnwiredScan>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        Self::unwired_in(&snapshot, generation)
+    }
+
+    /// Check whether v43 precomputed graph-intelligence tables are populated
+    /// and clean for `generation`.
+    ///
+    /// Returns `Ok(None)` on pre-v43 stores, when `generation` has no
+    /// `generation_intel_meta` row, or when out-of-band `edge_rows` mutations
+    /// are detected via [`Self::has_live_edge_anomaly`].
+    pub fn precomputed_intel_meta(&self, generation: u32) -> Result<Option<PrecomputedIntelMeta>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        if !Self::relation_is_table(&snapshot, "generation_intel_meta")? {
+            return Ok(None);
+        }
+        if Self::has_live_edge_anomaly(&snapshot)? {
+            return Ok(None);
+        }
+        let row: Option<(i64, i64, i64)> = snapshot
+            .query_row(
+                "SELECT god_nodes_total, import_cycles_total, file_coupling_total
+                   FROM generation_intel_meta
+                  WHERE generation_id = ?1",
+                params![generation],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        let Some((god_total, cycle_total, coupling_total)) = row else {
+            return Ok(None);
+        };
+        if god_total < 0 || cycle_total < 0 || coupling_total < 0 {
+            return Ok(None);
+        }
+        Ok(Some(PrecomputedIntelMeta {
+            god_nodes_total: god_total as usize,
+            import_cycles_total: cycle_total as usize,
+            file_coupling_total: coupling_total as usize,
+        }))
+    }
+
+    /// Read ranked `god_nodes` from v43 `generation_god_nodes` in O(k).
+    ///
+    /// Returns `(nodes, total_matching)` where `total_matching` is the exact
+    /// pre-limit count (repo-wide when `scope` is `None`, or under `scope`
+    /// when `scope` is `Some`). When `include_sizes` is `false`, `body_nodes`
+    /// and `byte_span` are returned as `None` (matching `diagnostics`).
+    pub fn precomputed_god_nodes(
+        &self,
+        generation: u32,
+        scope: Option<&str>,
+        limit: Option<usize>,
+        include_sizes: bool,
+    ) -> Result<(Vec<GodNode>, usize)> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok((Vec::new(), 0));
+        };
+        let limit_sql = match limit {
+            Some(n) => format!(" LIMIT {}", sqlite_limit(n)),
+            None => String::new(),
+        };
+        let map_row = |row: &rusqlite::Row<'_>| -> Result<GodNode> {
+            let body_nodes: Option<i64> = row.get(6)?;
+            let byte_span: Option<i64> = row.get(7)?;
+            Ok(GodNode {
+                id: row.get(0)?,
+                path: row.get(1)?,
+                name: row.get(2)?,
+                degree: row.get::<_, i64>(3)?.max(0) as u32,
+                fan_in: row.get::<_, i64>(4)?.max(0) as u32,
+                fan_out: row.get::<_, i64>(5)?.max(0) as u32,
+                body_nodes: if include_sizes {
+                    body_nodes.and_then(|v| u32::try_from(v).ok())
+                } else {
+                    None
+                },
+                byte_span: if include_sizes {
+                    byte_span.and_then(|v| usize::try_from(v).ok())
+                } else {
+                    None
+                },
+            })
+        };
+
+        if let Some(raw_scope) = scope {
+            let trimmed = raw_scope.trim_start_matches("./").trim_end_matches('/');
+            if trimmed.is_empty() {
+                return Ok((Vec::new(), 0));
+            }
+            let prefix_slash = format!("{trimmed}/");
+            let prefix_upper = format!("{trimmed}0");
+            let total: i64 = snapshot.query_row(
+                "SELECT COUNT(*)
+                   FROM generation_god_nodes
+                  WHERE generation_id = ?1
+                    AND (path = ?2 OR (path >= ?3 AND path < ?4))",
+                params![generation, trimmed, prefix_slash, prefix_upper],
+                |row| row.get(0),
+            )?;
+            if total <= 0 || limit == Some(0) {
+                return Ok((Vec::new(), total.max(0) as usize));
+            }
+            let sql = format!(
+                "SELECT id, path, name, degree, fan_in, fan_out, body_nodes, byte_span
+                   FROM generation_god_nodes
+                  WHERE generation_id = ?1
+                    AND (path = ?2 OR (path >= ?3 AND path < ?4))
+                  ORDER BY degree DESC, id ASC{limit_sql}"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
+            let rows = stmt
+                .query_map(
+                    params![generation, trimmed, prefix_slash, prefix_upper],
+                    map_row,
+                )?
+                .collect::<Result<Vec<_>>>()?;
+            Ok((rows, total as usize))
+        } else {
+            let total: i64 = snapshot
+                .query_row(
+                    "SELECT god_nodes_total
+                       FROM generation_intel_meta
+                      WHERE generation_id = ?1",
+                    params![generation],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            if total <= 0 || limit == Some(0) {
+                return Ok((Vec::new(), total.max(0) as usize));
+            }
+            let sql = format!(
+                "SELECT id, path, name, degree, fan_in, fan_out, body_nodes, byte_span
+                   FROM generation_god_nodes
+                  WHERE generation_id = ?1
+                  ORDER BY degree DESC, id ASC{limit_sql}"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
+            let rows = stmt
+                .query_map(params![generation], map_row)?
+                .collect::<Result<Vec<_>>>()?;
+            Ok((rows, total as usize))
+        }
+    }
+
+    /// Read ranked `circular_imports` from v43 `generation_import_cycles`.
+    ///
+    /// Returns `(cycles, total)` where `total` is the repo-wide count recorded
+    /// in `generation_intel_meta`.
+    pub fn precomputed_import_cycles(
+        &self,
+        generation: u32,
+        limit: Option<usize>,
+    ) -> Result<(Vec<ImportCycle>, usize)> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok((Vec::new(), 0));
+        };
+        let total: i64 = snapshot
+            .query_row(
+                "SELECT import_cycles_total
+                   FROM generation_intel_meta
+                  WHERE generation_id = ?1",
+                params![generation],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if total <= 0 || limit == Some(0) {
+            return Ok((Vec::new(), total.max(0) as usize));
+        }
+        let limit_sql = match limit {
+            Some(n) => format!(" LIMIT {}", sqlite_limit(n)),
+            None => String::new(),
+        };
+        let sql = format!(
+            "SELECT length, nodes_json
+               FROM generation_import_cycles
+              WHERE generation_id = ?1
+              ORDER BY ordinal ASC{limit_sql}"
+        );
+        let mut stmt = snapshot.prepare(&sql)?;
+        let mut rows = stmt.query(params![generation])?;
+        let mut cycles = Vec::new();
+        while let Some(row) = rows.next()? {
+            let length: i64 = row.get(0)?;
+            let nodes_json: String = row.get(1)?;
+            let nodes: Vec<String> = serde_json::from_str(&nodes_json).map_err(|err| {
+                refusal(format!("stored import cycle nodes_json is invalid: {err}"))
+            })?;
+            cycles.push(ImportCycle {
+                length: usize::try_from(length).unwrap_or(nodes.len()),
+                nodes,
+            });
+        }
+        Ok((cycles, total as usize))
+    }
+
+    /// Look up static per-file coupling and symbol-size aggregates from v43
+    /// `generation_file_coupling` for a set of churned file paths using PK
+    /// point lookups.
+    pub fn precomputed_file_coupling_for_paths(
+        &self,
+        generation: u32,
+        paths: &[&str],
+    ) -> Result<BTreeMap<String, FileCouplingRecord>> {
+        if paths.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(BTreeMap::new());
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT fan_in, call_fan_in, symbol_count, total_body_nodes, total_symbol_bytes
+               FROM generation_file_coupling
+              WHERE generation_id = ?1 AND path = ?2",
+        )?;
+        let mut out = BTreeMap::new();
+        for &path in paths {
+            let row: Option<(i64, i64, Option<i64>, Option<i64>, Option<i64>)> = stmt
+                .query_row(params![generation, path], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })
+                .optional()?;
+            if let Some((fan_in, call_fan_in, symbol_count, total_body_nodes, total_symbol_bytes)) =
+                row
+            {
+                out.insert(
+                    path.to_string(),
+                    FileCouplingRecord {
+                        path: path.to_string(),
+                        fan_in: fan_in.max(0) as u32,
+                        call_fan_in: call_fan_in.max(0) as u32,
+                        symbol_count: symbol_count.and_then(|v| usize::try_from(v).ok()),
+                        total_body_nodes: total_body_nodes.and_then(|v| u64::try_from(v).ok()),
+                        total_symbol_bytes: total_symbol_bytes
+                            .and_then(|v| usize::try_from(v).ok()),
+                    },
+                );
+            }
+        }
+        Ok(out)
     }
 
     /// The dead-symbol rows and the analysis that qualifies them, against one
