@@ -555,15 +555,27 @@ fn collect_factory_local_inits(
     source: &str,
 ) -> Vec<FactoryLocalInit> {
     let mut inits: BTreeMap<String, StructuralValueExpr> = BTreeMap::new();
-    let mut insert = |name: String, expr: StructuralValueExpr| {
+    let mut callable_consts: HashSet<String> = HashSet::new();
+    fn record_init(
+        inits: &mut BTreeMap<String, StructuralValueExpr>,
+        callable_consts: &mut HashSet<String>,
+        excluded_local: Option<&str>,
+        name: String,
+        expr: StructuralValueExpr,
+    ) {
         if excluded_local == Some(name.as_str()) || name.is_empty() {
             return;
         }
+        let was_callable = callable_consts.remove(&name);
         inits
             .entry(name)
             .and_modify(|existing| *existing = StructuralValueExpr::Opaque)
-            .or_insert(expr);
-    };
+            .or_insert(if was_callable {
+                StructuralValueExpr::Opaque
+            } else {
+                expr
+            });
+    }
 
     let mut cursor = block.walk();
     for stmt in block.named_children(&mut cursor) {
@@ -587,14 +599,38 @@ fn collect_factory_local_inits(
             match pattern.kind() {
                 "identifier" => {
                     let name = text(pattern, source).to_string();
-                    let expr = if !is_const {
-                        StructuralValueExpr::Opaque
+                    let is_callable_literal = is_const
+                        && value.is_some_and(|v| {
+                            matches!(
+                                v.kind(),
+                                "arrow_function" | "function_expression" | "generator_function"
+                            )
+                        });
+                    if is_callable_literal
+                        && excluded_local != Some(name.as_str())
+                        && !name.is_empty()
+                    {
+                        // Inner callable `const goBack = () => 2;` is indexed in
+                        // `scope_children` unless duplicated or mutated below.
+                        if inits.contains_key(&name) || !callable_consts.insert(name.clone()) {
+                            record_init(
+                                &mut inits,
+                                &mut callable_consts,
+                                excluded_local,
+                                name,
+                                StructuralValueExpr::Opaque,
+                            );
+                        }
                     } else {
-                        value
-                            .map(|v| extract_value_expr(v, source, 0))
-                            .unwrap_or(StructuralValueExpr::Opaque)
-                    };
-                    insert(name, expr);
+                        let expr = if !is_const {
+                            StructuralValueExpr::Opaque
+                        } else {
+                            value
+                                .map(|v| extract_value_expr(v, source, 0))
+                                .unwrap_or(StructuralValueExpr::Opaque)
+                        };
+                        record_init(&mut inits, &mut callable_consts, excluded_local, name, expr);
+                    }
                 }
                 "object_pattern" => {
                     let call_callee = is_const
@@ -615,7 +651,13 @@ fn collect_factory_local_inits(
                                     },
                                     None => StructuralValueExpr::Opaque,
                                 };
-                                insert(local, expr);
+                                record_init(
+                                    &mut inits,
+                                    &mut callable_consts,
+                                    excluded_local,
+                                    local,
+                                    expr,
+                                );
                             }
                             "pair_pattern" => {
                                 let key = prop
@@ -634,12 +676,21 @@ fn collect_factory_local_inits(
                                         },
                                         None => StructuralValueExpr::Opaque,
                                     };
-                                    insert(local, expr);
+                                    record_init(
+                                        &mut inits,
+                                        &mut callable_consts,
+                                        excluded_local,
+                                        local,
+                                        expr,
+                                    );
                                 }
                             }
                             "object_assignment_pattern" => {
                                 if let Some(left) = prop.child_by_field_name("left") {
-                                    insert(
+                                    record_init(
+                                        &mut inits,
+                                        &mut callable_consts,
+                                        excluded_local,
                                         text(left, source).to_string(),
                                         StructuralValueExpr::Opaque,
                                     );
@@ -647,7 +698,10 @@ fn collect_factory_local_inits(
                             }
                             "rest_pattern" => {
                                 if let Some(inner) = prop.named_child(0) {
-                                    insert(
+                                    record_init(
+                                        &mut inits,
+                                        &mut callable_consts,
+                                        excluded_local,
                                         text(inner, source).to_string(),
                                         StructuralValueExpr::Opaque,
                                     );
@@ -663,14 +717,13 @@ fn collect_factory_local_inits(
     }
 
     // Mark any local that is reassigned or mutated anywhere in `block` as Opaque.
-    if !inits.is_empty() {
-        let tracked: HashSet<String> = inits.keys().cloned().collect();
+    if !inits.is_empty() || !callable_consts.is_empty() {
+        let mut tracked: HashSet<String> = inits.keys().cloned().collect();
+        tracked.extend(callable_consts.iter().cloned());
         let mut mutated = HashSet::new();
         collect_mutated_locals(block, &tracked, &mut mutated, source);
         for name in mutated {
-            if let Some(entry) = inits.get_mut(&name) {
-                *entry = StructuralValueExpr::Opaque;
-            }
+            inits.insert(name, StructuralValueExpr::Opaque);
         }
     }
 

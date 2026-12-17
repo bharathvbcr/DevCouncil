@@ -201,14 +201,38 @@ impl Resolver {
             return;
         }
 
-        // Discard duplicate same-file factories of the same name (sound abstention).
+        // Discard duplicate same-file factories of the same name (sound abstention),
+        // and factories whose explicit return type names a nominal class/interface
+        // (not a structural `type` alias) so nominal return-type resolution and its
+        // ambiguity abstention remain authoritative.
         raw_factories.retain(|f| {
             let bare = f.qname.rsplit("::").next().unwrap_or(&f.qname);
-            factory_name_counts
+            let unique_name = factory_name_counts
                 .get(&(f.file.clone(), bare.to_string()))
                 .copied()
                 .unwrap_or(0)
-                == 1
+                == 1;
+            if !unique_name {
+                return false;
+            }
+            if let Some(rt) = f.return_type.as_deref() {
+                if !aliases_by_name.contains_key(rt)
+                    && self.symbol_index.get(rt).is_some_and(|hits| {
+                        hits.iter().any(|(_, kind, _, _)| {
+                            matches!(
+                                kind,
+                                SymbolKind::Class
+                                    | SymbolKind::Interface
+                                    | SymbolKind::Struct
+                                    | SymbolKind::Trait
+                            )
+                        })
+                    })
+                {
+                    return false;
+                }
+            }
+            true
         });
 
         for (name, files) in &aliases_by_name {
@@ -376,7 +400,7 @@ impl Resolver {
         let mut local_env: BTreeMap<&str, StructuralMember> = BTreeMap::new();
         for _ in 0..2 {
             for li in f.local_inits {
-                let val = self.eval_structural_value_expr(
+                let mut val = self.eval_structural_value_expr(
                     &f.file,
                     Some(&f.qname),
                     &li.init,
@@ -384,6 +408,28 @@ impl Resolver {
                     shapes,
                     0,
                 );
+                // Unmutated `const` locals initialized by a wrapper call like
+                // `const goToHome = useCallback(() => 1, [])` have no structural
+                // shape from `useCallback`, but tree-sitter indexes the inner
+                // callable in `scope_children`. Keep `StructuralValueExpr::Opaque`
+                // (non-const, reassigned, mutated, or duplicate locals) opaque.
+                if val == StructuralMember::Opaque && li.init != StructuralValueExpr::Opaque {
+                    if let Some(children) =
+                        self.scope_children
+                            .get(&(f.file.clone(), f.qname.clone(), li.name.clone()))
+                    {
+                        let callables: Vec<&Arc<str>> = children
+                            .iter()
+                            .filter(|(kind, _)| {
+                                matches!(kind, SymbolKind::Function | SymbolKind::Method)
+                            })
+                            .map(|(_, id)| id)
+                            .collect();
+                        if let [only] = callables.as_slice() {
+                            val = StructuralMember::Symbol(f.file.clone(), only.to_string());
+                        }
+                    }
+                }
                 local_env.insert(li.name.as_str(), val);
             }
         }
@@ -718,6 +764,9 @@ impl Resolver {
         scope: Option<&str>,
         shape: &str,
     ) -> Option<String> {
+        if self.structural_types.is_empty() {
+            return None;
+        }
         let member = self.resolve_structural_expr(file, scope, shape, None, true, 0)?;
         match member {
             StructuralMember::NominalType(ty) => Some(ty),
@@ -743,6 +792,9 @@ impl Resolver {
         member: &str,
         allow_shape_as_target: bool,
     ) -> ObjectMember {
+        if self.structural_types.is_empty() {
+            return ObjectMember::Absent;
+        }
         let Some(recv_val) = self.resolve_structural_receiver(
             file,
             scope,
