@@ -7144,7 +7144,8 @@ impl KeywordRead {
 #[path = "engine/tests/attribution_disclosure_tests.rs"]
 mod attribution_disclosure_tests;
 
-#[cfg(all(test, feature = "parse"))]
+#[cfg(test)]
+#[cfg(feature = "parse")]
 mod conflict_and_merge_queue_verdict_tests {
     use super::StoreQueryEngine;
     use crate::merge_queue::MergeQueuePlanOptions;
