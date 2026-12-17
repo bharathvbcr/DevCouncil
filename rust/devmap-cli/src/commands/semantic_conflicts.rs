@@ -45,14 +45,14 @@ pub(crate) struct Args {
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let opened = open_for_read(cli)?;
-    let store = match &opened {
-        ReadStore::Plain(s) => s.as_ref(),
-        ReadStore::Stacked(st) => st.base_store(),
+    let (store, stacked) = match &opened {
+        ReadStore::Plain(s) => (s.as_ref(), None),
+        ReadStore::Stacked(st) => (st.base_store(), Some(st.as_ref())),
     };
     let root = repo_root_for(store, &cli.root_hint())?;
-    let report = devmap_query::query_semantic_conflicts(
+    let engine = devmap_query::StoreQueryEngine::new(store).with_stacked(stacked);
+    let report = engine.semantic_conflicts(
         &root,
-        store,
         &args.target_a,
         &args.target_b,
         args.base_ref.as_deref(),

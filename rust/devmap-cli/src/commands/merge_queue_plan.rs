@@ -46,9 +46,9 @@ pub(crate) struct Args {
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let opened = open_for_read(cli)?;
-    let store = match &opened {
-        ReadStore::Plain(s) => s.as_ref(),
-        ReadStore::Stacked(st) => st.base_store(),
+    let (store, stacked) = match &opened {
+        ReadStore::Plain(s) => (s.as_ref(), None),
+        ReadStore::Stacked(st) => (st.base_store(), Some(st.as_ref())),
     };
     let root = repo_root_for(store, &cli.root_hint())?;
     let opts = devmap_query::MergeQueuePlanOptions {
@@ -57,7 +57,8 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         max_targets: args.max_targets,
         ..Default::default()
     };
-    let report = devmap_query::plan_merge_queue(&root, store, &args.targets, &opts)?;
+    let engine = devmap_query::StoreQueryEngine::new(store).with_stacked(stacked);
+    let report = engine.merge_queue_plan(&root, &args.targets, &opts)?;
 
     if cli.json {
         let value = serde_json::to_value(&report)?;

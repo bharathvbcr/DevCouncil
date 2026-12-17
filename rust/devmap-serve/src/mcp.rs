@@ -3855,6 +3855,11 @@ Candidate list to verify, not a delete list.",
         "semantic_conflicts" => json!({
             "type": "object",
             "properties": {
+                "index_state": {"type": "string",
+                    "description": "Machine-readable index health state: `ready`, `missing_store`, `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+                "recovery_action": {"type": "object",
+                    "description": "Structured recovery command (`command`, `summary`) when `index_state` is not `ready`; omitted on healthy `ready` answers."},
+                "source_freshness": devmap_query::contract::source_freshness_schema(),
                 "target_a": {"type": "string"},
                 "target_b": {"type": "string"},
                 "base_head_sha": {"type": ["string", "null"]},
@@ -3876,6 +3881,7 @@ Candidate list to verify, not a delete list.",
                 "truncated": {"type": "boolean"}
             },
             "required": [
+                "index_state", "source_freshness",
                 "target_a", "target_b", "status", "verified", "csr_graph_available",
                 "has_conflicts", "direct_dirty_node_overlap", "caller_callee_linked_nodes",
                 "direct_symbols", "caller_callee_links", "diagnostics_truncated", "truncated"
@@ -3885,6 +3891,11 @@ Candidate list to verify, not a delete list.",
         "merge_queue_plan" => json!({
             "type": "object",
             "properties": {
+                "index_state": {"type": "string",
+                    "description": "Machine-readable index health state: `ready`, `missing_store`, `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+                "recovery_action": {"type": "object",
+                    "description": "Structured recovery command (`command`, `summary`) when `index_state` is not `ready`; omitted on healthy `ready` answers."},
+                "source_freshness": devmap_query::contract::source_freshness_schema(),
                 "status": {"type": "string", "enum": ["clean", "conflicts", "degraded"]},
                 "verified": {"type": "boolean"},
                 "csr_graph_available": {"type": "boolean"},
@@ -3902,6 +3913,7 @@ Candidate list to verify, not a delete list.",
                 "compatible_batches": {"type": "array"}
             },
             "required": [
+                "index_state", "source_freshness",
                 "status", "verified", "csr_graph_available", "has_conflicts",
                 "targets_requested", "targets_analyzed", "truncated",
                 "targets", "recommended_order", "conflict_matrix", "compatible_batches"
@@ -8319,29 +8331,103 @@ mod cache_open_stat_and_poison_tests {
 
     #[test]
     fn output_schemas_publish_index_state_and_recovery_action() {
-        for tool in [
-            "deps",
-            "skeleton",
-            "literals",
-            "diagnostics",
-            "access",
-            "writers",
-            "doc_drift",
-            "arch_check",
-        ] {
-            let schema = super::describe_output(tool);
+        // Composite single-repo tools whose `index_state` and `recovery_action`
+        // live inside nested `Response<T>` envelopes rather than top-level keys.
+        const NESTED_ENVELOPE_TOOLS: &[&str] = &[
+            "ask_evidence",
+            "neighbors",
+            "clones",
+            "bloat",
+            "intel",
+            "preview",
+            "explore",
+            "affected",
+        ];
+        // Non-StoreVerdict single-repo tools (status reports store readiness
+        // directly; architecture/routes/api_impact/cypher/suspects/blast use
+        // dedicated availability/complete contracts).
+        const NON_VERDICT_SINGLE_REPO_TOOLS: &[&str] = &[
+            "status",
+            "architecture",
+            "routes",
+            "api_impact",
+            "cypher",
+            "suspects",
+            "blast",
+        ];
+
+        let mut checked = Vec::new();
+        for tool in super::TOOLS
+            .iter()
+            .filter(|t| t.category != super::ToolCategory::Workspace)
+        {
+            if NESTED_ENVELOPE_TOOLS.contains(&tool.cmd)
+                || NON_VERDICT_SINGLE_REPO_TOOLS.contains(&tool.cmd)
+            {
+                continue;
+            }
+            let schema = super::describe_output(tool.cmd);
             let props = schema["properties"]
                 .as_object()
                 .expect("output schema must have properties object");
             assert!(
                 props.contains_key("index_state"),
-                "{tool} outputSchema must include index_state"
+                "{} ({}) outputSchema must include index_state",
+                tool.name,
+                tool.cmd
             );
             assert!(
                 props.contains_key("recovery_action"),
-                "{tool} outputSchema must include recovery_action"
+                "{} ({}) outputSchema must include recovery_action",
+                tool.name,
+                tool.cmd
             );
+            checked.push(tool.cmd);
         }
+
+        assert!(
+            checked.contains(&"semantic_conflicts"),
+            "semantic_conflicts must be covered by single-repo outputSchema check"
+        );
+        assert!(
+            checked.contains(&"merge_queue_plan"),
+            "merge_queue_plan must be covered by single-repo outputSchema check"
+        );
+
+        let attribution = json!({
+            "root": "/tmp/repo",
+            "store": "/tmp/repo/.devmap/devmap.sqlite",
+            "resolved_from": "test",
+        });
+
+        let mut sc_report = devmap_query::SemanticConflictsReport::degraded(
+            "branch-a",
+            "branch-b",
+            None,
+            "CSR graph sidecar unavailable",
+        );
+        sc_report.index_state = devmap_store::IndexState::Unbuilt;
+        sc_report.recovery_action = Some(devmap_store::RecoveryAction::build_index());
+        let mut sc_val = serde_json::to_value(&sc_report).unwrap();
+        sc_val["repository"] = attribution.clone();
+        assert_eq!(
+            super::structured_content_violation("devmap_semantic_conflicts", &sc_val),
+            None
+        );
+
+        let mut mq_report = devmap_query::MergeQueuePlanReport::degraded(
+            &["branch-a".to_string(), "branch-b".to_string()],
+            None,
+            "CSR graph sidecar unavailable",
+        );
+        mq_report.index_state = devmap_store::IndexState::Unbuilt;
+        mq_report.recovery_action = Some(devmap_store::RecoveryAction::build_index());
+        let mut mq_val = serde_json::to_value(&mq_report).unwrap();
+        mq_val["repository"] = attribution;
+        assert_eq!(
+            super::structured_content_violation("devmap_merge_queue_plan", &mq_val),
+            None
+        );
     }
 
     #[test]
@@ -8478,6 +8564,66 @@ mod cache_open_stat_and_poison_tests {
             failures.len(),
             failures.join("\n")
         );
+    }
+
+    #[tokio::test]
+    async fn unbuilt_store_semantic_conflicts_and_merge_queue_plan_fail_closed() {
+        let scratch_dir = scratch("unbuilt-conflicts-and-merge-queue");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let db = root.join(".devmap").join("devmap.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let _store = devmap_store::Store::open(&db).unwrap();
+        let slot = Arc::new(StoreSlot::new(&db));
+
+        let cases: [(&str, Value); 2] = [
+            (
+                "devmap_semantic_conflicts",
+                json!({"target_a": "branch-a", "target_b": "branch-b"}),
+            ),
+            (
+                "devmap_merge_queue_plan",
+                json!({"targets": ["branch-a", "branch-b"]}),
+            ),
+        ];
+
+        for (tool, args) in cases {
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": args}
+            })
+            .to_string();
+            let reply = handle_line(&slot, &frame)
+                .await
+                .unwrap_or_else(|| panic!("{tool} returned no frame"));
+            let result = &reply["result"];
+            assert_eq!(
+                result["isError"],
+                json!(true),
+                "{tool} must return isError: true on unbuilt store: {reply}"
+            );
+            let sc = &result["structuredContent"];
+            assert_eq!(
+                sc["index_state"],
+                json!("unbuilt"),
+                "{tool} must report index_state == unbuilt: {sc}"
+            );
+            assert!(
+                sc["recovery_action"]["command"].is_string(),
+                "{tool} must include recovery_action.command on unbuilt store: {sc}"
+            );
+            assert_eq!(
+                sc["verified"],
+                json!(false),
+                "{tool} must report verified == false on unbuilt store: {sc}"
+            );
+            assert_eq!(
+                super::structured_content_violation(tool, sc),
+                None,
+                "{tool} output must conform to its published outputSchema: {sc}"
+            );
+        }
     }
 
     #[test]
