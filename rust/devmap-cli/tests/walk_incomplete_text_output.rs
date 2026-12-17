@@ -205,15 +205,58 @@ fn explore_emits_definition_caller_callee_and_unavailable_warnings() {
         "callees warning must not suggest --depth: {callee_warn}"
     );
 
-    // 3. Call-blind file (Terraform): callers/callees are Unavailable and must
-    // print an unavailable label instead of `0 of 0`.
+    // 3. Call-blind file (CFML — HCL gained a call extractor in #192, so CFML
+    // is the remaining linked call-blind grammar, matching
+    // `devmap-query/tests/a_call_blind_target_is_unavailable_not_empty.rs`):
+    // callers/callees are Unavailable and must print an unavailable label
+    // instead of `0 of 0`.
     let blind = scratch("explore-blind");
-    std::fs::write(
-        blind.join("main.tf"),
-        "resource \"aws_s3_bucket\" \"data_bucket\" {\n  bucket = \"example\"\n}\n",
-    )
-    .unwrap();
-    let _ = run_json(&blind, &["--json", "build", "."]);
+    let cfml_source =
+        "<cfcomponent>\n  <cffunction name=\"data_bucket\">\n  </cffunction>\n</cfcomponent>\n";
+    std::fs::write(blind.join("util.cfc"), cfml_source).unwrap();
+    let mut blind_ext = devmap_extract::extract_file("util.cfc", cfml_source);
+    assert_eq!(
+        blind_ext.language, "cfml",
+        "fixture assumption: util.cfc parses as CFML"
+    );
+    assert!(
+        matches!(
+            blind_ext.parse_outcome,
+            devmap_extract::model::ParseOutcome::Clean
+        ),
+        "fixture assumption: CFML parses cleanly — {:?}",
+        blind_ext.parse_outcome
+    );
+    assert!(
+        blind_ext.calls.is_empty(),
+        "fixture assumption: this build extracts no CFML calls"
+    );
+    assert!(
+        blind_ext.is_call_blind(),
+        "fixture assumption: CFML is still call-blind"
+    );
+    let mut declared = blind_ext.symbols[0].clone();
+    declared.name = "data_bucket".to_string();
+    declared.qualified_name = "util.cfc::data_bucket".to_string();
+    declared.kind = devmap_extract::model::SymbolKind::Function;
+    blind_ext.symbols.push(declared);
+    let blind_extractions = vec![blind_ext];
+    let mut blind_resolver = devmap_resolve::Resolver::new();
+    blind_resolver.index_extractions(&blind_extractions);
+    let blind_resolution = blind_resolver.resolve_all(&blind_extractions).unwrap();
+    let blind_analysis = devmap_analyze::analyze(&blind_extractions, &blind_resolution);
+    let blind_db = blind.join(".devmap/codeintel/devmap.sqlite");
+    std::fs::create_dir_all(blind_db.parent().unwrap()).unwrap();
+    let blind_store = devmap_store::Store::open(&blind_db).unwrap();
+    blind_store
+        .save_generation_with_opts(
+            &blind_extractions,
+            &blind_resolution,
+            &blind_analysis,
+            devmap_store::GenerationWriteOpts::default(),
+        )
+        .unwrap();
+    drop(blind_store);
 
     let blind_json = run_json(&blind, &["--json", "explore", "data_bucket"]);
     assert!(
