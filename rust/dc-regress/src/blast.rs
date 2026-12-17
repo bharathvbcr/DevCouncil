@@ -44,7 +44,9 @@ use crate::change::{
     ChangedRange, FileChange, MergeMode, WHOLE_FILE_END_LINE,
 };
 use crate::history;
-use crate::{BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable, WalkCompleteness};
+use crate::{
+    BlobIdentity, CodeGraph, ConeEntry, GraphSymbol, Unavailable, WalkCaveat, WalkCompleteness,
+};
 
 /// How far the inbound walk goes by default.
 ///
@@ -92,6 +94,19 @@ pub struct SeedSymbol {
     pub deletion_only: bool,
 }
 
+/// Classification of a changed line range that fell outside every indexed
+/// symbol span in an indexed file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NonSymbolKind {
+    /// Blank or whitespace-only lines.
+    Whitespace,
+    /// Line or block comments (and optional whitespace).
+    Comment,
+    /// Non-re-export import statements (and optional comments/whitespace).
+    Import,
+}
+
 /// Why some changed lines could not be placed in a symbol.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -115,6 +130,10 @@ pub enum UnattributedReason {
         /// Lines between the range and `nearest_symbol`. Zero means adjacent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lines_away: Option<u32>,
+        /// Classification when the range consists strictly of benign
+        /// whitespace, comments, or non-re-export imports.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        non_symbol_kind: Option<NonSymbolKind>,
     },
     /// The graph holds no symbols for this file — it is not a language the
     /// index parses, it is excluded, or the index predates it.
@@ -147,10 +166,24 @@ impl UnattributedReason {
             UnattributedReason::OutsideEverySymbol {
                 nearest_symbol,
                 lines_away,
+                non_symbol_kind,
             } => {
-                let base = "module-level: inside no symbol the graph declares, so the inbound \
-                            walk has nothing to start from — imports, top-level constants, \
-                            attributes and macro invocations all land here";
+                let base = match non_symbol_kind {
+                    Some(NonSymbolKind::Whitespace) => {
+                        "non-symbol whitespace outside every indexed symbol"
+                    }
+                    Some(NonSymbolKind::Comment) => {
+                        "non-symbol comment lines outside every indexed symbol"
+                    }
+                    Some(NonSymbolKind::Import) => {
+                        "non-symbol import lines outside every indexed symbol"
+                    }
+                    None => {
+                        "module-level: inside no symbol the graph declares, so the inbound \
+                         walk has nothing to start from — imports, top-level constants, \
+                         attributes and macro invocations all land here"
+                    }
+                };
                 match (nearest_symbol, lines_away) {
                     (Some(symbol), Some(0)) => {
                         format!("{base}; immediately adjacent to {symbol}")
@@ -323,6 +356,11 @@ pub struct BlastReport {
     /// Everything that could not be done. Non-empty means every list above is
     /// a lower bound.
     pub unavailable: Vec<Unavailable>,
+    /// Structured non-fatal walk diagnostics (for example, indexed seeds with
+    /// no inbound edges or unresolved-namesake candidates) that do not make
+    /// the report incomplete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub walk_caveats: Vec<WalkCaveat>,
     /// False whenever anything at all could not be done.
     pub complete: bool,
 }
@@ -355,8 +393,15 @@ impl BlastReport {
             tests,
             owners,
             unavailable,
+            walk_caveats: Vec::new(),
             complete,
         }
+    }
+
+    /// Attach non-fatal structured walk caveats without altering `complete`.
+    pub fn with_walk_caveats(mut self, walk_caveats: Vec<WalkCaveat>) -> Self {
+        self.walk_caveats = walk_caveats;
+        self
     }
 
     /// An empty answer that says why it is empty.
@@ -637,19 +682,26 @@ fn blast_change_inner<G: CodeGraph>(
         }
     }
 
-    // Every unattributed range means the walk started from fewer places than
-    // the change touched, so everything downstream is a lower bound. Recorded
-    // once with the total rather than once per range, because a formatting
-    // sweep would otherwise fill the ledger with a thousand identical rows.
-    if !unattributed.is_empty() {
+    // Every non-benign unattributed range means the walk started from fewer
+    // places than the change touched, so everything downstream is a lower
+    // bound. Benign whitespace/comment ranges (and non-re-export import ranges
+    // when changed code lines mapped to symbols) stay recorded in
+    // `unattributed` for transparency without flipping `complete` to `false`.
+    let has_seeds = !seeds.is_empty();
+    let significant_unattributed: Vec<&UnattributedChange> = unattributed
+        .iter()
+        .filter(|entry| !is_benign_unattributed(entry, has_seeds))
+        .collect();
+    if !significant_unattributed.is_empty() {
         // A range still ending at the whole-file sentinel is one whose file
         // length was never learned (not indexed, unreadable, basis mismatch).
         // It is counted apart rather than summed: its length is unknown, and
         // `u32::MAX - start + 1` is not a count of anything.
         // A range past the end of the file holds no lines at all, so it adds
         // nothing to either count.
-        let (unbounded, bounded): (Vec<_>, Vec<_>) = unattributed
+        let (unbounded, bounded): (Vec<_>, Vec<_>) = significant_unattributed
             .iter()
+            .copied()
             .filter(|entry| !matches!(entry.reason, UnattributedReason::BeyondEndOfFile { .. }))
             .partition(|entry| entry.end_line == WHOLE_FILE_END_LINE);
         let lines: u64 = bounded
@@ -660,7 +712,7 @@ fn blast_change_inner<G: CodeGraph>(
             .map(|entry| u64::from(entry.end_line).saturating_sub(u64::from(entry.start_line)) + 1)
             .sum();
         unavailable.push(Unavailable::ChangeUnattributed {
-            ranges: unattributed.len(),
+            ranges: significant_unattributed.len(),
             lines,
             lines_unknown_ranges: unbounded.len(),
         });
@@ -699,17 +751,24 @@ fn blast_change_inner<G: CodeGraph>(
     // with an empty `files` list, reporting that a change which demonstrably
     // touched a file had touched none. The roll-up is below every branch now,
     // so there is no second path for it to be forgotten on.
+    let mut walk_caveats: Vec<WalkCaveat> = Vec::new();
     let (reached, walk_completeness) = if seed_names.is_empty() {
         (Vec::new(), WalkCompleteness::Complete)
     } else {
         graph.impacted(&seed_names, depth)
     };
-    if let WalkCompleteness::Incomplete { reason } = walk_completeness {
-        unavailable.push(Unavailable::ImpactIncomplete {
-            depth,
-            reached: reached.len(),
-            reason,
-        });
+    match walk_completeness {
+        WalkCompleteness::Complete => {}
+        WalkCompleteness::CompleteWithCaveats { caveats, .. } => {
+            walk_caveats.extend(caveats);
+        }
+        WalkCompleteness::Incomplete { reason } => {
+            unavailable.push(Unavailable::ImpactIncomplete {
+                depth,
+                reached: reached.len(),
+                reason,
+            });
+        }
     }
 
     let impacted = roll_up_symbols(reached, &seed_set);
@@ -722,11 +781,17 @@ fn blast_change_inner<G: CodeGraph>(
         graph.affected_tests(&seed_names, depth)
     };
     let tests_incomplete = tests_completeness.is_incomplete();
-    if let WalkCompleteness::Incomplete { reason } = tests_completeness {
-        unavailable.push(Unavailable::AffectedTestsIncomplete {
-            found: tests.len(),
-            reason,
-        });
+    match tests_completeness {
+        WalkCompleteness::Complete => {}
+        WalkCompleteness::CompleteWithCaveats { caveats, .. } => {
+            walk_caveats.extend(caveats);
+        }
+        WalkCompleteness::Incomplete { reason } => {
+            unavailable.push(Unavailable::AffectedTestsIncomplete {
+                found: tests.len(),
+                reason,
+            });
+        }
     }
 
     annotate_test_signals(
@@ -765,6 +830,7 @@ fn blast_change_inner<G: CodeGraph>(
         owners,
         unavailable,
     )
+    .with_walk_caveats(walk_caveats)
 }
 
 /// What placing every changed file accumulates: the seed symbols, the
@@ -990,6 +1056,8 @@ fn place_file<G: CodeGraph>(
         }
         if !hit {
             let (nearest_symbol, lines_away) = nearest_to(&placed, range);
+            let non_symbol_kind =
+                classify_outside_symbol_range(&resolved.content, range.start_line, range.end_line);
             unattributed.push(UnattributedChange {
                 path: file.path.clone(),
                 start_line: range.start_line,
@@ -997,10 +1065,162 @@ fn place_file<G: CodeGraph>(
                 reason: UnattributedReason::OutsideEverySymbol {
                     nearest_symbol,
                     lines_away,
+                    non_symbol_kind,
                 },
             });
         }
     }
+}
+
+/// Whether an unattributed range is benign and should not flip `complete` to
+/// `false` via [`Unavailable::ChangeUnattributed`].
+fn is_benign_unattributed(entry: &UnattributedChange, has_seeds: bool) -> bool {
+    match entry.reason {
+        UnattributedReason::OutsideEverySymbol {
+            non_symbol_kind: Some(NonSymbolKind::Whitespace | NonSymbolKind::Comment),
+            ..
+        } => true,
+        UnattributedReason::OutsideEverySymbol {
+            non_symbol_kind: Some(NonSymbolKind::Import),
+            ..
+        } => has_seeds,
+        _ => false,
+    }
+}
+
+/// Classify a 1-based inclusive line range that fell outside every symbol span
+/// as benign whitespace, comment, or non-re-export import lines. Returns `None`
+/// if any line in the range contains executable/declarative code such as a
+/// top-level constant, static, re-export, attribute, or macro invocation.
+fn classify_outside_symbol_range(
+    content: &str,
+    start_line: u32,
+    end_line: u32,
+) -> Option<NonSymbolKind> {
+    if start_line == 0 || end_line < start_line {
+        return None;
+    }
+    let mut in_block_comment = false;
+    let mut import_block_depth: usize = 0;
+    let mut import_block_open = '(';
+    let mut import_block_close = ')';
+    let mut saw_any = false;
+    let mut saw_comment = false;
+    let mut saw_import = false;
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        if line_no > end_line {
+            break;
+        }
+        let in_target = line_no >= start_line && line_no <= end_line;
+        let trimmed = raw_line.trim();
+
+        let line_kind = if in_block_comment {
+            if let Some(pos) = trimmed.find("*/") {
+                in_block_comment = false;
+                let rest = trimmed[pos + 2..].trim();
+                if rest.is_empty() || is_single_line_comment(rest) {
+                    Some(NonSymbolKind::Comment)
+                } else {
+                    None
+                }
+            } else {
+                Some(NonSymbolKind::Comment)
+            }
+        } else if trimmed.is_empty() {
+            Some(NonSymbolKind::Whitespace)
+        } else if is_single_line_comment(trimmed) {
+            Some(NonSymbolKind::Comment)
+        } else if let Some(after_open) = trimmed.strip_prefix("/*") {
+            if let Some(pos) = after_open.find("*/") {
+                let rest = after_open[pos + 2..].trim();
+                if rest.is_empty() || is_single_line_comment(rest) {
+                    Some(NonSymbolKind::Comment)
+                } else {
+                    None
+                }
+            } else {
+                in_block_comment = true;
+                Some(NonSymbolKind::Comment)
+            }
+        } else if import_block_depth > 0 {
+            let opens = trimmed.matches(import_block_open).count();
+            let closes = trimmed.matches(import_block_close).count();
+            import_block_depth = import_block_depth
+                .saturating_add(opens)
+                .saturating_sub(closes);
+            Some(NonSymbolKind::Import)
+        } else if is_import_start(trimmed) {
+            // Track multi-line import blocks (with nesting) such as Go
+            // `import ( ... )`, Rust `use foo::{ a::{B, C}, };`, or JS/TS
+            // `import { ... } from '...'`.
+            let paren_net = trimmed
+                .matches('(')
+                .count()
+                .saturating_sub(trimmed.matches(')').count());
+            let brace_net = trimmed
+                .matches('{')
+                .count()
+                .saturating_sub(trimmed.matches('}').count());
+            if paren_net > 0 {
+                import_block_depth = paren_net;
+                import_block_open = '(';
+                import_block_close = ')';
+            } else if brace_net > 0 {
+                import_block_depth = brace_net;
+                import_block_open = '{';
+                import_block_close = '}';
+            }
+            Some(NonSymbolKind::Import)
+        } else {
+            None
+        };
+
+        if in_target {
+            saw_any = true;
+            match line_kind {
+                Some(NonSymbolKind::Whitespace) => {}
+                Some(NonSymbolKind::Comment) => saw_comment = true,
+                Some(NonSymbolKind::Import) => saw_import = true,
+                None => return None,
+            }
+        }
+    }
+
+    if !saw_any {
+        return None;
+    }
+    if saw_import {
+        Some(NonSymbolKind::Import)
+    } else if saw_comment {
+        Some(NonSymbolKind::Comment)
+    } else {
+        Some(NonSymbolKind::Whitespace)
+    }
+}
+
+fn is_single_line_comment(trimmed: &str) -> bool {
+    trimmed.starts_with("//")
+        || trimmed.starts_with("--")
+        || (trimmed.starts_with('#')
+            && !trimmed.starts_with("#[")
+            && !trimmed.starts_with("#![")
+            && !trimmed.starts_with("#include"))
+}
+
+fn is_import_start(trimmed: &str) -> bool {
+    // Exclude re-exports (`pub use`, `export ...`) so public API surface edits
+    // remain unattributed when outside symbol spans.
+    trimmed.starts_with("use ")
+        || trimmed.starts_with("extern crate ")
+        || trimmed.starts_with("import ")
+        || trimmed.starts_with("import(")
+        || trimmed.starts_with("import{")
+        || (trimmed.starts_with("from ") && trimmed.contains(" import "))
+        || trimmed.starts_with("using ")
+        || trimmed.starts_with("#include ")
+        || trimmed.starts_with("#include<")
 }
 
 /// Seed all indexed symbols from a deleted or pure-renamed file.

@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 
 use dc_regress::history::HistoryRefusal;
 use dc_regress::{
-    AffectedTestFile, BlobIdentity, BlobReader, CodeGraph, ConeEntry, GraphSymbol,
+    AffectedTestFile, BlobIdentity, BlobReader, CodeGraph, ConeEntry, GraphSymbol, WalkCaveat,
     WalkCompleteness, WalkReasonCollector,
 };
 use devmap_query::model::{Request, ResolutionAvailability};
@@ -241,6 +241,20 @@ impl<'a> StoreGraph<'a> {
     /// disagreement that constructor exists to remove.
     pub fn indexed_repo(&self) -> &Path {
         &self.repo
+    }
+
+    /// Returns `true` when `target` names a symbol or file node known to this
+    /// graph (as opposed to an unknown or unindexed symbol ID).
+    fn is_known_symbol(&self, target: &str) -> bool {
+        if self.file_nodes.contains(target) {
+            return true;
+        }
+        let Some(file) = file_of(target) else {
+            return false;
+        };
+        self.by_file
+            .get(file)
+            .is_some_and(|symbols| symbols.iter().any(|s| s.qualified_name == target))
     }
 
     /// The blob id of `file` as of the indexed commit.
@@ -495,8 +509,13 @@ impl CodeGraph for StoreGraph<'_> {
         let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
         let mut nearest: HashMap<String, (String, u32, f32)> = HashMap::new();
         let mut collector = WalkReasonCollector::default();
-        let mut unmatched: BTreeSet<String> = BTreeSet::new();
+        let mut caveat_collector = WalkReasonCollector::default();
+        let mut caveats: Vec<WalkCaveat> = Vec::new();
+        let mut seen_caveat_messages: BTreeSet<String> = BTreeSet::new();
+        let mut unknown_unmatched: BTreeSet<String> = BTreeSet::new();
+        let mut known_zero_inbound: BTreeSet<String> = BTreeSet::new();
         let mut omitted_nodes: usize = 0;
+        let all_seeds_known = seeds.iter().all(|s| self.is_known_symbol(s));
 
         // One multi-seed walk. A seed set of hundreds is the normal case for a
         // change, so `impact_layered_many` walks every seed at once and bands
@@ -509,22 +528,45 @@ impl CodeGraph for StoreGraph<'_> {
             }
             Ok(layered) => {
                 if let ResolutionAvailability::Unavailable { reason } = &layered.edges.resolution {
-                    collector.push_reason(reason);
+                    if !(all_seeds_known && is_no_target_matched_reason(reason)) {
+                        collector.push_reason(reason);
+                    }
                 }
                 if let ResolutionAvailability::Unavailable { reason } =
                     &layered.blast_radius.layers.resolution
                 {
-                    collector.push_reason(reason);
+                    if !(all_seeds_known && is_no_target_matched_reason(reason)) {
+                        collector.push_reason(reason);
+                    }
                 }
                 if let Some(reason) = &layered.edges.walk_incomplete {
-                    collector.push_reason(reason);
+                    classify_walk_reason_clauses(
+                        reason,
+                        &mut collector,
+                        &mut caveat_collector,
+                        &mut caveats,
+                        &mut seen_caveat_messages,
+                    );
                 }
                 if let Some(reason) = &layered.blast_radius.layers.walk_incomplete {
-                    collector.push_reason(reason);
+                    classify_walk_reason_clauses(
+                        reason,
+                        &mut collector,
+                        &mut caveat_collector,
+                        &mut caveats,
+                        &mut seen_caveat_messages,
+                    );
                 }
-                // A target the walk could not resolve contributes nothing, and a
-                // silent nothing is the failure this whole crate is built around.
-                unmatched.extend(layered.blast_radius.unmatched_targets.iter().cloned());
+                // Separate genuinely unknown targets (which remain hard
+                // incompleteness) from known indexed symbols that simply have
+                // zero inbound edges in the call graph.
+                for target in &layered.blast_radius.unmatched_targets {
+                    if self.is_known_symbol(target) {
+                        known_zero_inbound.insert(target.clone());
+                    } else {
+                        unknown_unmatched.insert(target.clone());
+                    }
+                }
                 if layered.blast_radius.layers.truncated {
                     collector.push_reason("inbound impact layers truncated by token budget");
                 }
@@ -547,8 +589,22 @@ impl CodeGraph for StoreGraph<'_> {
                 }
             }
         }
-        if let Some(note) = format_unmatched_targets("inbound walk", &unmatched) {
+        if let Some(note) = format_unmatched_targets("inbound walk", &unknown_unmatched) {
             collector.push_reason(note);
+        }
+        if !known_zero_inbound.is_empty() {
+            let msg = format!(
+                "{} seeded symbol(s) have no inbound callers in the call graph",
+                known_zero_inbound.len()
+            );
+            caveat_collector.push_reason(&msg);
+            if seen_caveat_messages.insert(msg.clone()) {
+                caveats.push(WalkCaveat {
+                    kind: "seed_without_inbound_edges".to_string(),
+                    message: msg,
+                    seed_count: Some(known_zero_inbound.len()),
+                });
+            }
         }
         if omitted_nodes > 0 {
             collector.push_reason(format!(
@@ -574,7 +630,8 @@ impl CodeGraph for StoreGraph<'_> {
                 .then(a.file_path.cmp(&b.file_path))
                 .then(a.qualified_name.cmp(&b.qualified_name))
         });
-        (entries, collector.finish())
+        let completeness = finalize_walk_completeness(collector, caveat_collector, caveats);
+        (entries, completeness)
     }
 
     fn affected_tests(
@@ -595,7 +652,11 @@ impl CodeGraph for StoreGraph<'_> {
         let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
         let mut nearest: HashMap<String, u32> = HashMap::new();
         let mut collector = WalkReasonCollector::default();
-        let mut unmatched: BTreeSet<String> = BTreeSet::new();
+        let mut caveat_collector = WalkReasonCollector::default();
+        let mut caveats: Vec<WalkCaveat> = Vec::new();
+        let mut seen_caveat_messages: BTreeSet<String> = BTreeSet::new();
+        let mut unknown_unmatched: BTreeSet<String> = BTreeSet::new();
+        let mut known_zero_inbound: BTreeSet<String> = BTreeSet::new();
 
         let preloaded_test_symbols = match engine.latest_test_entry_symbols() {
             Ok(symbols) => Some(symbols),
@@ -606,6 +667,7 @@ impl CodeGraph for StoreGraph<'_> {
         };
 
         for chunk in seeds.chunks(devmap_query::MAX_NEIGHBOR_TARGETS) {
+            let chunk_all_known = chunk.iter().all(|s| self.is_known_symbol(s));
             let report = match preloaded_test_symbols.as_ref() {
                 Some(symbols) => engine.affected_tests_with_symbols(
                     chunk,
@@ -624,20 +686,42 @@ impl CodeGraph for StoreGraph<'_> {
                 }
             };
             if let ResolutionAvailability::Unavailable { reason } = &report.tests.resolution {
-                collector.push_reason(reason);
+                if !(chunk_all_known && is_no_target_matched_reason(reason)) {
+                    collector.push_reason(reason);
+                }
             }
             if let ResolutionAvailability::Unavailable { reason } =
                 &report.blast_radius.layers.resolution
             {
-                collector.push_reason(reason);
+                if !(chunk_all_known && is_no_target_matched_reason(reason)) {
+                    collector.push_reason(reason);
+                }
             }
             if let Some(reason) = &report.tests.walk_incomplete {
-                collector.push_reason(reason);
+                classify_walk_reason_clauses(
+                    reason,
+                    &mut collector,
+                    &mut caveat_collector,
+                    &mut caveats,
+                    &mut seen_caveat_messages,
+                );
             }
             if let Some(reason) = &report.blast_radius.layers.walk_incomplete {
-                collector.push_reason(reason);
+                classify_walk_reason_clauses(
+                    reason,
+                    &mut collector,
+                    &mut caveat_collector,
+                    &mut caveats,
+                    &mut seen_caveat_messages,
+                );
             }
-            unmatched.extend(report.blast_radius.unmatched_targets.iter().cloned());
+            for target in &report.blast_radius.unmatched_targets {
+                if self.is_known_symbol(target) {
+                    known_zero_inbound.insert(target.clone());
+                } else {
+                    unknown_unmatched.insert(target.clone());
+                }
+            }
             if report.tests.truncated {
                 collector.push_reason("affected-tests list truncated by token budget");
             }
@@ -652,8 +736,22 @@ impl CodeGraph for StoreGraph<'_> {
                     .or_insert(distance);
             }
         }
-        if let Some(note) = format_unmatched_targets("affected-tests walk", &unmatched) {
+        if let Some(note) = format_unmatched_targets("affected-tests walk", &unknown_unmatched) {
             collector.push_reason(note);
+        }
+        if !known_zero_inbound.is_empty() {
+            let msg = format!(
+                "{} seeded symbol(s) have no inbound callers in the affected-tests walk",
+                known_zero_inbound.len()
+            );
+            caveat_collector.push_reason(&msg);
+            if seen_caveat_messages.insert(msg.clone()) {
+                caveats.push(WalkCaveat {
+                    kind: "seed_without_inbound_edges".to_string(),
+                    message: msg,
+                    seed_count: Some(known_zero_inbound.len()),
+                });
+            }
         }
 
         let mut tests: Vec<AffectedTestFile> = nearest
@@ -661,7 +759,8 @@ impl CodeGraph for StoreGraph<'_> {
             .map(|(path, distance)| AffectedTestFile { path, distance })
             .collect();
         tests.sort_by(|a, b| a.distance.cmp(&b.distance).then(a.path.cmp(&b.path)));
-        (tests, collector.finish())
+        let completeness = finalize_walk_completeness(collector, caveat_collector, caveats);
+        (tests, completeness)
     }
 
     fn resolve_symptom(&self, symptom: &str) -> Vec<String> {
@@ -701,6 +800,70 @@ impl CodeGraph for StoreGraph<'_> {
         matches.sort();
         matches.dedup();
         matches
+    }
+}
+
+fn is_no_target_matched_reason(reason: &str) -> bool {
+    reason.to_ascii_lowercase().contains("no target matched")
+}
+
+/// Partition semicolon-delimited `walk_incomplete` clauses from `devmap-query`
+/// into hard walk/coverage gaps vs non-fatal per-seed caveats (such as
+/// unresolved-namesake diagnostics or namesake-check caps).
+fn classify_walk_reason_clauses(
+    reason: &str,
+    hard_collector: &mut WalkReasonCollector,
+    caveat_collector: &mut WalkReasonCollector,
+    caveats: &mut Vec<WalkCaveat>,
+    seen_caveat_messages: &mut BTreeSet<String>,
+) {
+    for raw_clause in reason.split(';') {
+        let clause = raw_clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        if clause.contains("unresolved_namesakes.names_not_checked")
+            || clause.starts_with("the unresolved ledger was checked for ")
+        {
+            caveat_collector.push_reason(clause);
+            if seen_caveat_messages.insert(clause.to_string()) {
+                caveats.push(WalkCaveat {
+                    kind: "namesake_check_capped".to_string(),
+                    message: clause.to_string(),
+                    seed_count: None,
+                });
+            }
+        } else if clause.contains("unresolved call site(s) name ")
+            || clause.contains("call site(s) the resolver could not bind name ")
+            || clause.contains("listed in `unresolved_namesakes`")
+        {
+            caveat_collector.push_reason(clause);
+            if seen_caveat_messages.insert(clause.to_string()) {
+                caveats.push(WalkCaveat {
+                    kind: "unresolved_namesakes".to_string(),
+                    message: clause.to_string(),
+                    seed_count: None,
+                });
+            }
+        } else {
+            hard_collector.push_reason(clause);
+        }
+    }
+}
+
+fn finalize_walk_completeness(
+    hard_collector: WalkReasonCollector,
+    caveat_collector: WalkReasonCollector,
+    caveats: Vec<WalkCaveat>,
+) -> WalkCompleteness {
+    let hard = hard_collector.finish();
+    if hard.is_incomplete() {
+        return hard;
+    }
+    if caveats.is_empty() {
+        WalkCompleteness::Complete
+    } else {
+        WalkCompleteness::complete_with_caveats(caveat_collector.finish().into_reason(), caveats)
     }
 }
 
@@ -1584,6 +1747,57 @@ mod tests {
 
             drop(graph);
             drop(stacked);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn unresolved_namesake_caveat_records_walk_caveat_without_marking_blast_incomplete() {
+            let root = temp_dir("namesake-caveat");
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::write(
+                root.join("src/lib.rs"),
+                "pub fn helper(x: i32) -> i32 {\n    x + 1\n}\n\npub fn caller(v: UnknownType) -> i32 {\n    v.helper(1)\n}\n",
+            )
+            .unwrap();
+
+            git(&root, &["init", "-b", "main"]);
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-m", "initial"]);
+            let c1 = git(&root, &["rev-parse", "HEAD"]);
+
+            fs::write(
+                root.join("src/lib.rs"),
+                "pub fn helper(x: i32) -> i32 {\n    x + 2\n}\n\npub fn caller(v: UnknownType) -> i32 {\n    v.helper(1)\n}\n",
+            )
+            .unwrap();
+            git(&root, &["add", "src/lib.rs"]);
+            git(&root, &["commit", "-m", "edit helper"]);
+            let c2 = git(&root, &["rev-parse", "HEAD"]);
+
+            let store = index_repo(&root, &["src/lib.rs"]);
+            let graph = StoreGraph::new(&store, &root).unwrap();
+
+            let report = dc_regress::blast(&root, &graph, &c1, &c2, 3);
+            assert!(
+                report.complete,
+                "unresolved-namesake caveat should not flip blast complete to false: {report:#?}"
+            );
+            assert!(
+                report.unavailable.is_empty(),
+                "expected no unavailable entries, got: {:#?}",
+                report.unavailable
+            );
+            assert!(
+                report
+                    .walk_caveats
+                    .iter()
+                    .any(|c| c.kind == "unresolved_namesakes"),
+                "expected structured unresolved_namesakes caveat: {:#?}",
+                report.walk_caveats
+            );
+
+            drop(graph);
+            drop(store);
             let _ = remove_readonly_tree(&root);
         }
     }

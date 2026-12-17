@@ -840,3 +840,103 @@ fn the_report_is_deterministic_across_runs() {
         "a report that cannot reproduce itself is not evidence"
     );
 }
+
+#[test]
+fn whitespace_and_comment_only_hunks_outside_symbols_do_not_trigger_change_unattributed() {
+    const WITH_COMMENTS: &str = "use std::fmt;\n\
+                                 \n\
+                                 // doc comment above helper\n\
+                                 /* block comment\n\
+                                    second line */\n\
+                                 pub fn helper() -> u32 {\n\
+                                 \x20   1\n\
+                                 }\n";
+    let repo = init_repo("benign-non-symbol");
+    write(&repo, "src/lib.rs", WITH_COMMENTS);
+    let head = commit(&repo, "base");
+    let helper_start = WITH_COMMENTS.find("pub fn helper").expect("helper");
+    let graph = FakeGraph {
+        symbols: vec![GraphSymbol {
+            qualified_name: "src/lib.rs::helper".into(),
+            file_path: "src/lib.rs".into(),
+            span_start: helper_start,
+            span_end: WITH_COMMENTS.len(),
+            body_exact: None,
+        }],
+        basis: Some(blob_of(&repo, &head, "src/lib.rs")),
+        ..Default::default()
+    };
+
+    // Blank line only (line 2) -> benign whitespace, report stays complete.
+    let ws_report = run(&repo, &graph, &change_of("src/lib.rs", &[(2, 2)]), &head);
+    assert!(
+        ws_report.complete,
+        "whitespace-only hunk should stay complete: {ws_report:#?}"
+    );
+    assert!(
+        !ws_report
+            .unavailable
+            .iter()
+            .any(|u| matches!(u, dc_regress::Unavailable::ChangeUnattributed { .. })),
+        "whitespace-only hunk must not emit ChangeUnattributed: {:#?}",
+        ws_report.unavailable
+    );
+    assert!(matches!(
+        ws_report.unattributed.first().map(|u| &u.reason),
+        Some(UnattributedReason::OutsideEverySymbol {
+            non_symbol_kind: Some(dc_regress::NonSymbolKind::Whitespace),
+            ..
+        })
+    ));
+
+    // Comment-only hunk (lines 3..=5, line + multi-line block comment) -> benign comment, complete.
+    let comment_report = run(&repo, &graph, &change_of("src/lib.rs", &[(3, 5)]), &head);
+    assert!(
+        comment_report.complete,
+        "comment-only hunk should stay complete: {comment_report:#?}"
+    );
+    assert!(matches!(
+        comment_report.unattributed.first().map(|u| &u.reason),
+        Some(UnattributedReason::OutsideEverySymbol {
+            non_symbol_kind: Some(dc_regress::NonSymbolKind::Comment),
+            ..
+        })
+    ));
+
+    // Import line (line 1) edited alongside a symbol body (line 7) -> benign import, complete.
+    let import_and_sym = run(
+        &repo,
+        &graph,
+        &change_of("src/lib.rs", &[(1, 1), (7, 7)]),
+        &head,
+    );
+    assert!(
+        import_and_sym.complete,
+        "import edited alongside a seeded symbol should stay complete: {import_and_sym:#?}"
+    );
+    assert_eq!(import_and_sym.seeds.len(), 1);
+    assert!(matches!(
+        import_and_sym.unattributed.first().map(|u| &u.reason),
+        Some(UnattributedReason::OutsideEverySymbol {
+            non_symbol_kind: Some(dc_regress::NonSymbolKind::Import),
+            ..
+        })
+    ));
+
+    // Unindexed source file must still emit FileNotIndexed + ChangeUnattributed + complete: false.
+    let unindexed_report = run(
+        &repo,
+        &graph,
+        &change_of("src/unindexed.rs", &[(1, 3)]),
+        &head,
+    );
+    assert!(!unindexed_report.complete);
+    assert_eq!(
+        unindexed_report.unattributed[0].reason,
+        UnattributedReason::FileNotIndexed
+    );
+    assert!(unindexed_report
+        .unavailable
+        .iter()
+        .any(|u| matches!(u, dc_regress::Unavailable::ChangeUnattributed { .. })));
+}
