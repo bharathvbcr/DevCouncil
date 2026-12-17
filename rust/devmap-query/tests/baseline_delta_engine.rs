@@ -355,6 +355,7 @@ fn baseline_generation_delta_engine_end_to_end() {
                 include_tests: false,
                 cross_file_only: false,
                 min_similarity: devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY,
+                min_confidence: 0.0,
                 granularity: CloneGranularity::Symbols,
                 since: Some("main"),
                 delta: true,
@@ -416,6 +417,39 @@ fn baseline_generation_delta_engine_end_to_end() {
         .items
         .iter()
         .any(|g| g.members.iter().any(|m| m.file_path == "legacy_dup_1.py")));
+    assert!(
+        multi_clones
+            .groups
+            .items
+            .iter()
+            .all(|g| g.confidence > 0.0 && g.confidence <= 1.0 && g.similarity == Some(1.0)),
+        "exact clone groups must emit calibrated confidence and similarity=1.0: {:?}",
+        multi_clones.groups.items
+    );
+    let max_conf = multi_clones
+        .groups
+        .items
+        .iter()
+        .map(|g| g.confidence)
+        .fold(0.0_f32, f32::max);
+    let strict_clones = engine
+        .clones_with_options(
+            4000,
+            &CloneQueryOptions {
+                paths: &multi_paths,
+                min_confidence: (max_conf + 0.01).min(1.0),
+                ..Default::default()
+            },
+        )
+        .expect("min_confidence filtered clones");
+    assert!(
+        strict_clones.groups.items.is_empty(),
+        "min_confidence above max group confidence must filter out all clone groups: {:?}",
+        strict_clones.groups.items
+    );
+    assert!(!strict_clones.lsh_incomplete);
+    assert_eq!(strict_clones.lsh_buckets_skipped, 0);
+    assert_eq!(strict_clones.lsh_candidates_affected, 0);
 
     // 5. Unified `diagnostics_with_options` with delta + SQL filters.
     let diag = engine

@@ -124,6 +124,8 @@ mod js_destructured_parameters_are_locals;
 #[cfg(feature = "parse")]
 mod js_ts_builtin_value_receivers;
 #[cfg(feature = "parse")]
+mod js_ts_collection_element_types;
+#[cfg(feature = "parse")]
 mod kotlin_receivers_and_packages;
 #[cfg(feature = "parse")]
 mod kotlin_written_types;

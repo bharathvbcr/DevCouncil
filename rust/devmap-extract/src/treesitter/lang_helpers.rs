@@ -997,13 +997,17 @@ pub(super) fn member_access_receiver(node: Node, source: &str) -> Option<String>
         return (!joined.is_empty()).then_some(joined);
     }
     // The grammars spell the same shape several ways: `attribute` in Python,
-    // `member_expression` in JS/TS, `selector_expression` in Go, Rust's
-    // `field_expression` (`self.field`) and `scoped_identifier` (`Self::f`).
+    // `member_expression` in JS/TS, `selector_expression` in Go, `field_access`
+    // in Java, `field_expression` in Rust/Scala (`value`/`field`) and C/C++
+    // (`argument`/`field`), `member_access_expression` in C# (`expression`/`name`),
+    // and `scoped_identifier` (`Self::f`) in Rust.
     let (object_field, member_field) = match parent.kind() {
         "attribute" => ("object", "attribute"),
         "member_expression" => ("object", "property"),
         "selector_expression" => ("operand", "field"),
+        "field_access" => ("object", "field"),
         "field_expression" => ("value", "field"),
+        "member_access_expression" => ("expression", "name"),
         "scoped_identifier" | "scoped_type_identifier" => ("path", "name"),
         _ => return None,
     };
@@ -1013,7 +1017,11 @@ pub(super) fn member_access_receiver(node: Node, source: &str) -> Option<String>
     if member.id() != node.id() {
         return None;
     }
-    let object = parent.child_by_field_name(object_field)?;
+    let object = parent.child_by_field_name(object_field).or_else(|| {
+        (parent.kind() == "field_expression")
+            .then(|| parent.child_by_field_name("argument"))
+            .flatten()
+    })?;
     // X44. The object's *identity*, not its source text: `runner.invoke(app,
     // ["init"]).output` names the call it reads from, and a receiver that is a
     // block copied into a column groups with nothing.

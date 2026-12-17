@@ -55,6 +55,7 @@ impl<'a> QueryEngine<'a> {
                 dead_clusters_incomplete: None,
                 unreachable_files: None,
                 unwired_candidates: None,
+                unwired_candidates_detailed: None,
                 unwired_excluded: None,
                 unwired_incomplete: None,
                 excluded: None,

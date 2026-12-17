@@ -100,6 +100,8 @@ mod js_object_facts;
 #[cfg(feature = "parse")]
 mod js_ts_builtin_bindings;
 #[cfg(feature = "parse")]
+mod js_ts_collection_element_types;
+#[cfg(feature = "parse")]
 mod kotlin_followups;
 #[cfg(feature = "parse")]
 mod kotlin_node_recall;
@@ -141,6 +143,8 @@ mod markup_and_style;
 #[cfg(feature = "parse")]
 mod markup_under_stress;
 #[cfg(feature = "parse")]
+mod member_access_not_shadowed_by_local;
+#[cfg(feature = "parse")]
 mod metal_coverage;
 #[cfg(feature = "parse")]
 mod module_bindings_and_import_names;
@@ -171,6 +175,8 @@ mod python_path_loads;
 #[cfg(feature = "parse")]
 mod python_path_loads_under_stress;
 mod python_source_roots_collect;
+#[cfg(feature = "parse")]
+mod receiver_aware_shadowing;
 #[cfg(feature = "parse")]
 mod receiver_is_an_identity;
 mod reliability_source_reads;

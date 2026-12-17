@@ -3683,7 +3683,12 @@ impl StackedStore {
                 scan.unreachable_files.retain(|path| file_matches(path));
             }
             if let Some(ref mut scan) = unwired {
-                scan.paths.retain(|path| file_matches(path));
+                scan.retain_paths(file_matches);
+            }
+        }
+        if f.min_confidence > 0.0 {
+            if let Some(ref mut scan) = unwired {
+                scan.filter_by_confidence(f.min_confidence);
             }
         }
         Ok(Some(DeadPage {

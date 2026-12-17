@@ -353,7 +353,25 @@ fn unwired_candidate_lines(
                 .to_string(),
         ];
     };
-    let mut lines = if paths.is_empty() {
+    let mut lines = if let Some(detailed) = resp.unwired_candidates_detailed.as_ref() {
+        if detailed.is_empty() {
+            vec!["\nunwired candidates: none".to_string()]
+        } else {
+            let mut out = vec![format!(
+                "\nunwired candidates: {} file(s) with no inbound production wiring",
+                detailed.len()
+            )];
+            for cand in detailed {
+                out.push(format!(
+                    "  {}  (confidence: {:.2}, reason: {})",
+                    cand.path,
+                    cand.confidence,
+                    cand.reason.as_str()
+                ));
+            }
+            out
+        }
+    } else if paths.is_empty() {
         vec!["\nunwired candidates: none".to_string()]
     } else {
         let mut out = vec![format!(
@@ -431,6 +449,7 @@ mod tests {
                 dead_clusters_incomplete: incomplete.map(str::to_string),
                 unreachable_files: None,
                 unwired_candidates: None,
+                unwired_candidates_detailed: None,
                 unwired_excluded: None,
                 unwired_incomplete: None,
                 excluded: None,
@@ -504,6 +523,7 @@ mod tests {
             dead_clusters_incomplete: None,
             unreachable_files: None,
             unwired_candidates: None,
+            unwired_candidates_detailed: None,
             unwired_excluded: None,
             unwired_incomplete: None,
             excluded: None,

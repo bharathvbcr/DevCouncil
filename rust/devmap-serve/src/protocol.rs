@@ -1003,6 +1003,8 @@ pub enum IpcCommand {
         #[serde(default)]
         min_similarity: Option<f32>,
         #[serde(default)]
+        min_confidence: f32,
+        #[serde(default)]
         granularity: Option<String>,
         #[serde(default)]
         since: Option<String>,
@@ -1870,6 +1872,7 @@ trace or pass a symbol name, file path, or `file::symbol`"
             path,
             paths,
             min_similarity,
+            min_confidence,
             granularity,
             since,
             delta,
@@ -1928,7 +1931,7 @@ trace or pass a symbol name, file path, or `file::symbol`"
                     .unwrap_or(""),
                 *budget,
                 1,
-                None,
+                Some(*min_confidence),
             )
         }
         IpcCommand::Architecture {
@@ -3340,6 +3343,7 @@ pub(crate) fn dispatch_with_stacked(
             include_tests,
             cross_file_only,
             min_similarity,
+            min_confidence,
             granularity,
             since,
             delta,
@@ -3362,6 +3366,7 @@ pub(crate) fn dispatch_with_stacked(
                 cross_file_only,
                 min_similarity: min_similarity
                     .unwrap_or(devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY),
+                min_confidence,
                 granularity: gran,
                 since: since.as_deref(),
                 delta,
@@ -3468,6 +3473,7 @@ pub(crate) fn dispatch_with_stacked(
                     cross_file_only,
                     min_similarity: min_similarity
                         .unwrap_or(devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY),
+                    min_confidence: 0.0,
                     granularity: gran,
                     since: since.as_deref(),
                     delta,
