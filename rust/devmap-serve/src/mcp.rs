@@ -9065,7 +9065,7 @@ mod cache_open_stat_and_poison_tests {
             .copied()
             .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
             .collect();
-        assert_eq!(non_core.len(), 23, "expected 23 non-core tools");
+        assert_eq!(non_core.len(), 24, "expected 24 non-core tools");
 
         for tool_name in non_core {
             let expected_cli = super::cli_command_for_tool(tool_name)
