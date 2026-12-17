@@ -1718,3 +1718,249 @@ esac
 		t.Fatalf("outside_every_symbol --strict-unattributed exit=%d want 2\nstdout=%s", code6, stdout6.String())
 	}
 }
+
+func TestPRGateE2EActionCoverageEnforcementModes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int {\n\tx := 1\n\treturn x + 1\n}\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	// Coverage profile file on disk (outside or inside tmpdir); fake dcverify reports 1 of 2 added lines uncovered (ratio 0.50).
+	covFile := filepath.Join(t.TempDir(), "coverage.out")
+	if err := os.WriteFile(covFile, []byte("mode: set\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	uncoveredHalfDCVerify := `{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["app.go"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[{"path":"app.go","added_lines":2,"uncovered_lines":[3]}],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":2,"substantive_lines":2}]}}`
+	binDir := makeFakeBinDirForPRGateAction(t, base, head, uncoveredHalfDCVerify)
+
+	runAction := func(extra ...string) (int, prgate.Report, string) {
+		t.Helper()
+		outDir := t.TempDir()
+		t.Setenv("GITHUB_OUTPUT", "")
+		t.Setenv("GITHUB_STEP_SUMMARY", "")
+		args := []string{
+			"pr-gate", "action",
+			"--repo", repo,
+			"--workspace", repo,
+			"--bin-dir", binDir,
+			"--base", base,
+			"--head", head,
+			"--out-dir", outDir,
+			"--post-comment", "false",
+			"--post-status", "false",
+		}
+		args = append(args, extra...)
+		stdout, restoreOut := swapStdout(t)
+		stderr, restoreErr := swapStderr(t)
+		code := dispatch(args)
+		restoreErr()
+		restoreOut()
+		var rep prgate.Report
+		if data, err := os.ReadFile(filepath.Join(outDir, "pr-gate.json")); err == nil {
+			_ = json.Unmarshal(data, &rep)
+		}
+		return code, rep, stdout.String() + "\n" + stderr.String()
+	}
+
+	// 1. Default (--enforce-coverage omitted -> "auto") with mode=enforce + --coverage blocks uncovered lines (exit 1).
+	code1, rep1, out1 := runAction("--mode", "enforce", "--coverage", covFile)
+	if code1 != prgate.ExitFail {
+		t.Fatalf("enforce + coverage + default(auto) exit=%d want %d\n%s", code1, prgate.ExitFail, out1)
+	}
+	if rep1.Outcome != prgate.OutcomeFailure {
+		t.Fatalf("enforce + coverage + default(auto) outcome=%q want failure", rep1.Outcome)
+	}
+
+	// 2. Explicit --enforce-coverage auto with mode=enforce + --coverage blocks uncovered lines (exit 1).
+	code2, _, out2 := runAction("--mode", "enforce", "--coverage", covFile, "--enforce-coverage", "auto")
+	if code2 != prgate.ExitFail {
+		t.Fatalf("enforce + coverage + auto exit=%d want %d\n%s", code2, prgate.ExitFail, out2)
+	}
+
+	// 3. Explicit --enforce-coverage false with mode=enforce + --coverage leaves uncovered lines non-blocking (exit 0).
+	code3, rep3, out3 := runAction("--mode", "enforce", "--coverage", covFile, "--enforce-coverage", "false")
+	if code3 != prgate.ExitPass {
+		t.Fatalf("enforce + coverage + false exit=%d want %d\n%s", code3, prgate.ExitPass, out3)
+	}
+	if rep3.Outcome != prgate.OutcomeSuccess {
+		t.Fatalf("enforce + coverage + false outcome=%q want success", rep3.Outcome)
+	}
+
+	// 4. --mode advisory + --coverage + --enforce-coverage auto does not block (exit 0).
+	code4, rep4, out4 := runAction("--mode", "advisory", "--coverage", covFile, "--enforce-coverage", "auto")
+	if code4 != prgate.ExitPass {
+		t.Fatalf("advisory + coverage + auto exit=%d want %d\n%s", code4, prgate.ExitPass, out4)
+	}
+	if rep4.Outcome != prgate.OutcomeSuccess {
+		t.Fatalf("advisory + coverage + auto outcome=%q want success", rep4.Outcome)
+	}
+
+	// 5. --mode enforce + --coverage + --enforce-coverage true + --min-coverage-ratio 0.5 passes (ratio 0.50 >= 0.50),
+	//    while --min-coverage-ratio 0.75 blocks (ratio 0.50 < 0.75).
+	code5a, _, out5a := runAction("--mode", "enforce", "--coverage", covFile, "--enforce-coverage", "true", "--min-coverage-ratio", "0.5")
+	if code5a != prgate.ExitPass {
+		t.Fatalf("enforce + coverage + true + min-ratio=0.5 exit=%d want %d\n%s", code5a, prgate.ExitPass, out5a)
+	}
+	code5b, _, out5b := runAction("--mode", "enforce", "--coverage", covFile, "--enforce-coverage", "true", "--min-coverage-ratio", "0.75")
+	if code5b != prgate.ExitFail {
+		t.Fatalf("enforce + coverage + true + min-ratio=0.75 exit=%d want %d\n%s", code5b, prgate.ExitFail, out5b)
+	}
+
+	// 6. --mode enforce + omitted --coverage + --enforce-coverage true fails closed when coverage is unmeasured (exit 2).
+	unmeasuredBinDir := makeFakeBinDirForPRGateAction(t, base, head, e2eCleanDCVerify)
+	t.Setenv("GITHUB_OUTPUT", "")
+	t.Setenv("GITHUB_STEP_SUMMARY", "")
+	stdout6, restoreOut6 := swapStdout(t)
+	stderr6, restoreErr6 := swapStderr(t)
+	code6 := dispatch([]string{
+		"pr-gate", "action",
+		"--mode", "enforce",
+		"--repo", repo,
+		"--workspace", repo,
+		"--bin-dir", unmeasuredBinDir,
+		"--base", base,
+		"--head", head,
+		"--out-dir", t.TempDir(),
+		"--enforce-coverage", "true",
+		"--post-comment", "false",
+		"--post-status", "false",
+	})
+	restoreErr6()
+	restoreOut6()
+	if code6 != prgate.ExitError {
+		t.Fatalf("enforce + no coverage + true exit=%d want %d\nstdout=%s\nstderr=%s", code6, prgate.ExitError, stdout6.String(), stderr6.String())
+	}
+}
+
+func TestPRGateE2EActionStrictUnattributedAndFullSuiteVerified(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	makeActionBinDir := func(blastJSON string) string {
+		t.Helper()
+		binDir := t.TempDir()
+		dmScript := `#!/bin/sh
+if [ "$1" = "--json" ]; then shift; fi
+case "$1" in
+  manifest) echo "Usage: devmap manifest --graph-output PATH"; exit 0 ;;
+  build) echo '{"nodes":2,"edges":1}'; exit 0 ;;
+  status) echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'; exit 0 ;;
+  blast) printf '%s\n' '` + blastJSON + `'; exit 0 ;;
+` + prGateFakeDevmapAnalysisCases(base, head) + prGateFakeDevmapRangeCases(base, head) + `  *) exit 1 ;;
+esac
+`
+		if err := os.WriteFile(filepath.Join(binDir, "devmap"), []byte(dmScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dcvSrc := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+		dcvBytes, err := os.ReadFile(dcvSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "dcverify"), dcvBytes, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return binDir
+	}
+
+	// 1. outside_every_symbol passes by default (strict-unattributed=false) and fails closed with --strict-unattributed true (exit 2).
+	outsideBlast := `{"change":"` + base + `..` + head + `","complete":false,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[],"impacted":[],"tests":[],"unattributed":[{"path":"app.go","reason":{"kind":"outside_every_symbol"}}],"unavailable":[{"kind":"change_unattributed"}]}`
+	outsideBinDir := makeActionBinDir(outsideBlast)
+	t.Setenv("GITHUB_OUTPUT", "")
+	t.Setenv("GITHUB_STEP_SUMMARY", "")
+	_, restoreOut0 := swapStdout(t)
+	_, restoreErr0 := swapStderr(t)
+	code0 := dispatch([]string{
+		"pr-gate", "action",
+		"--mode", "enforce",
+		"--repo", repo,
+		"--workspace", repo,
+		"--bin-dir", outsideBinDir,
+		"--base", base,
+		"--head", head,
+		"--out-dir", t.TempDir(),
+		"--post-comment", "false",
+		"--post-status", "false",
+	})
+	restoreErr0()
+	restoreOut0()
+	if code0 != prgate.ExitPass {
+		t.Fatalf("action default strict-unattributed exit=%d want 0", code0)
+	}
+
+	_, restoreOut1 := swapStdout(t)
+	_, restoreErr1 := swapStderr(t)
+	code1 := dispatch([]string{
+		"pr-gate", "action",
+		"--mode", "enforce",
+		"--repo", repo,
+		"--workspace", repo,
+		"--bin-dir", outsideBinDir,
+		"--base", base,
+		"--head", head,
+		"--out-dir", t.TempDir(),
+		"--strict-unattributed", "true",
+		"--post-comment", "false",
+		"--post-status", "false",
+	})
+	restoreErr1()
+	restoreOut1()
+	if code1 != prgate.ExitError {
+		t.Fatalf("action --strict-unattributed true exit=%d want 2", code1)
+	}
+
+	// 2. impact_incomplete with --full-suite-verified <head> passes (exit 0) with fallback applied.
+	truncBlast := `{"change":"` + base + `..` + head + `","complete":false,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[{"file_path":"app.go","qualified_name":"app.go::Run","start_line":1,"end_line":3}],"impacted":[],"tests":[],"unattributed":[],"unavailable":[{"kind":"impact_incomplete","depth":3,"reached":250}]}`
+	truncBinDir := makeActionBinDir(truncBlast)
+	outDir2 := t.TempDir()
+	t.Setenv("GITHUB_OUTPUT", "")
+	t.Setenv("GITHUB_STEP_SUMMARY", "")
+	_, restoreOut2 := swapStdout(t)
+	_, restoreErr2 := swapStderr(t)
+	code2 := dispatch([]string{
+		"pr-gate", "action",
+		"--mode", "enforce",
+		"--repo", repo,
+		"--workspace", repo,
+		"--bin-dir", truncBinDir,
+		"--base", base,
+		"--head", head,
+		"--out-dir", outDir2,
+		"--full-suite-verified", head,
+		"--post-comment", "false",
+		"--post-status", "false",
+	})
+	restoreErr2()
+	restoreOut2()
+	if code2 != prgate.ExitPass {
+		t.Fatalf("action --full-suite-verified <head> exit=%d want 0", code2)
+	}
+	var rep2 prgate.Report
+	if err := json.Unmarshal([]byte(mustReadFile(t, filepath.Join(outDir2, "pr-gate.json"))), &rep2); err != nil {
+		t.Fatal(err)
+	}
+	if !rep2.FullSuiteVerified || rep2.FullSuiteFallback != prgate.FullSuiteFallbackApplied {
+		t.Fatalf("expected FullSuiteFallbackApplied, got %+v", rep2)
+	}
+}
