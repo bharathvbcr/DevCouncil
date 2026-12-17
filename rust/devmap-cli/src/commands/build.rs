@@ -1041,10 +1041,12 @@ fn run_build(
         })
         .collect();
     let mut lsp_report = None;
+    let mut lsp_reuse_applied = devmap_store::reuse_cache::LspReuseApplied::default();
     let mut lsp_file_enrichments = std::collections::BTreeMap::new();
     if *lsp {
         progress.display.detail("language-server pass (opt-in)");
         let applied = apply_reused_lsp_blobs(&mut resolution, &reused_lsp_files);
+        lsp_reuse_applied = applied;
         let skip_files: std::collections::BTreeSet<String> =
             reused_lsp_files.keys().cloned().collect();
         drop(reused_lsp_files);
@@ -1428,6 +1430,9 @@ fn run_build(
                         "edges_added": report.edges_added,
                         "sites_resolved": report.sites_resolved,
                         "sites_left_unresolved": report.sites_left_unresolved,
+                        "reused_files": lsp_reuse_applied.files_reused,
+                        "reused_edges": lsp_reuse_applied.edges_reused,
+                        "reused_sites": lsp_reuse_applied.sites_reused,
                         "servers": report.servers.iter().map(lsp_server_json).collect::<Vec<_>>(),
                         "skipped_languages": report
                             .skipped_languages

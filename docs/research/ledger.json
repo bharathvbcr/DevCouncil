@@ -7,7 +7,7 @@
       "repository": "DevCouncil",
       "flag_name": "devmap build --lsp",
       "flag_kind": "cli_flag",
-      "status": "grandfathered",
+      "status": "iterate",
       "hypothesis_summary": "Running an opt-in language-server pass on sites left unresolved by tree-sitter syntax resolution increases call-graph edge recall without unacceptable latency or memory overhead.",
       "owning_loop": "devmap-resolve",
       "study_path": "docs/research/devmap-build-lsp.md",
@@ -15,7 +15,7 @@
       "aliases": [
         "DEVMAP_EXP_LSP"
       ],
-      "migration_notes": "Public CLI flags (--lsp, --lsp-timeout, --lsp-memory-mb, --lsp-max-files) remain backward-compatible while grandfathered. Do not promote to default-on until a committed precision/recall/cost evaluation justifies adoption."
+      "migration_notes": "Evaluated in benchmarks/results/accuracy/20261216-multirepo-lsp/REPORT.md: +6.6 pp impact recall on ripgrep (92.5%-97.5% lsp_ran, 24.7% warm reuse speedup, max 864.7 MiB RSS), +0.0 pp on zap, and 0% lsp_ran (40/40 protocol failures) on zod. Keep --lsp strictly opt-in while iterating on typescript-language-server protocol handling and gopls edge yield."
     },
     {
       "study_id": "lappi-verify-advisory",

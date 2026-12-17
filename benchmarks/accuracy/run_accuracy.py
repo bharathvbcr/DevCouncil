@@ -10,6 +10,7 @@ during measurement.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
@@ -21,6 +22,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -41,9 +43,9 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def offline_env() -> dict[str, str]:
+def offline_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     extra_path = "/tmp/lsp-tools/bin:/tmp/lsp-tools/node_modules/.bin"
-    return {
+    env = {
         **os.environ,
         "PATH": f"{extra_path}{os.pathsep}{os.environ.get('PATH', '')}",
         "GIT_TERMINAL_PROMPT": "0",
@@ -52,9 +54,17 @@ def offline_env() -> dict[str, str]:
         "CARGO_NET_OFFLINE": "true",
         "NO_PROXY": "*",
     }
+    if extra_env:
+        env.update(extra_env)
+    return env
 
 
-def run_cmd(cmd: list[str], cwd: Path | None = None, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+def run_cmd(
+    cmd: list[str],
+    cwd: Path | None = None,
+    timeout: float = 60.0,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
@@ -62,9 +72,182 @@ def run_cmd(cmd: list[str], cwd: Path | None = None, timeout: float = 60.0) -> s
         text=True,
         encoding="utf-8",
         errors="replace",
-        env=offline_env(),
+        env=offline_env(extra_env),
         timeout=timeout,
     )
+
+
+def run_cmd_measured(
+    cmd: list[str],
+    cwd: Path | None = None,
+    timeout: float = 120.0,
+    extra_env: dict[str, str] | None = None,
+) -> dict:
+    """Run a command with offline env, measuring wall-time and peak child RSS (MiB)."""
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=offline_env(extra_env),
+    )
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+
+    def _drain(pipe, sink: list[bytes]) -> None:
+        if pipe is None:
+            return
+        try:
+            sink.append(pipe.read())
+        finally:
+            pipe.close()
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    deadline = t0 + timeout
+    rusage = None
+    status = 0
+    while True:
+        pid, st, ru = os.wait4(proc.pid, os.WNOHANG)
+        if pid == proc.pid:
+            status = st
+            rusage = ru
+            break
+        if time.perf_counter() >= deadline:
+            timed_out = True
+            proc.kill()
+            _, status, rusage = os.wait4(proc.pid, 0)
+            break
+        time.sleep(0.02)
+
+    proc.returncode = os.waitstatus_to_exitcode(status)
+    t_out.join(timeout=5.0)
+    t_err.join(timeout=5.0)
+    wall_s = time.perf_counter() - t0
+
+    peak_rss_mb: float | None = None
+    if rusage is not None and rusage.ru_maxrss > 0:
+        divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+        peak_rss_mb = round(rusage.ru_maxrss / divisor, 2)
+
+    return {
+        "returncode": proc.returncode,
+        "stdout": b"".join(out_chunks).decode("utf-8", errors="replace"),
+        "stderr": b"".join(err_chunks).decode("utf-8", errors="replace"),
+        "wall_s": wall_s,
+        "peak_rss_mb": peak_rss_mb,
+        "timed_out": timed_out,
+    }
+
+
+def parse_lsp_build_report(build_res: dict, expected_server: str | None = None) -> dict:
+    """Parse structured `--lsp` status from `devmap build --json --lsp` output."""
+    if build_res.get("timed_out"):
+        return {
+            "lsp_ran": False,
+            "did_not_run": True,
+            "did_not_run_reasons": ["subprocess_timeout"],
+            "lsp_edges_added": 0,
+            "lsp_sites_resolved": 0,
+            "lsp_sites_left_unresolved": None,
+            "lsp_reused_files": 0,
+            "lsp_reused_edges": 0,
+            "lsp_reused_sites": 0,
+            "lsp_servers": [],
+        }
+
+    data: dict = {}
+    if build_res.get("returncode") == 0 and (build_res.get("stdout") or "").strip():
+        try:
+            data = json.loads(build_res["stdout"])
+        except json.JSONDecodeError:
+            data = {}
+
+    lsp = data.get("lsp")
+    if not isinstance(lsp, dict):
+        reason = "build_failed" if build_res.get("returncode") != 0 else "missing_lsp_report"
+        return {
+            "lsp_ran": False,
+            "did_not_run": True,
+            "did_not_run_reasons": [reason],
+            "lsp_edges_added": 0,
+            "lsp_sites_resolved": 0,
+            "lsp_sites_left_unresolved": None,
+            "lsp_reused_files": 0,
+            "lsp_reused_edges": 0,
+            "lsp_reused_sites": 0,
+            "lsp_servers": [],
+        }
+
+    servers = [s for s in (lsp.get("servers") or []) if isinstance(s, dict)]
+    primary_servers = (
+        [s for s in servers if s.get("binary") == expected_server]
+        if expected_server
+        else servers
+    )
+    eval_servers = primary_servers if primary_servers else ([] if expected_server else servers)
+    did_not_run_reasons = [
+        f"{s.get('binary', 'unknown')}: {s['did_not_run']}"
+        for s in eval_servers
+        if s.get("did_not_run")
+    ]
+    reused_files = int(lsp.get("reused_files") or 0)
+    reused_edges = int(lsp.get("reused_edges") or 0)
+    reused_sites = int(lsp.get("reused_sites") or 0)
+    any_server_ran = any(bool(s.get("ran")) for s in eval_servers)
+    did_not_run = bool(did_not_run_reasons)
+    lsp_ran = (not did_not_run) and (any_server_ran or reused_files > 0)
+
+    compact_servers = [
+        {
+            "binary": s.get("binary"),
+            "version": s.get("version"),
+            "ran": bool(s.get("ran")),
+            "did_not_run": s.get("did_not_run"),
+            "files_considered": int(s.get("files_considered") or 0),
+            "files_finished": int(s.get("files_finished") or 0),
+            "edges_added": int(s.get("edges_added") or 0),
+        }
+        for s in servers
+    ]
+    return {
+        "lsp_ran": lsp_ran,
+        "did_not_run": did_not_run,
+        "did_not_run_reasons": did_not_run_reasons,
+        "lsp_edges_added": int(lsp.get("edges_added") or 0),
+        "lsp_sites_resolved": int(lsp.get("sites_resolved") or 0),
+        "lsp_sites_left_unresolved": (
+            int(lsp["sites_left_unresolved"]) if lsp.get("sites_left_unresolved") is not None else None
+        ),
+        "lsp_reused_files": reused_files,
+        "lsp_reused_edges": reused_edges,
+        "lsp_reused_sites": reused_sites,
+        "lsp_servers": compact_servers,
+    }
+
+
+def remove_sqlite_store(db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+
+
+def copy_sqlite_and_state(src_db: Path, dst_db: Path, src_state: Path, dst_state: Path) -> None:
+    remove_sqlite_store(dst_db)
+    for suffix in ("", "-wal", "-shm"):
+        s = Path(f"{src_db}{suffix}")
+        if s.exists():
+            shutil.copy2(s, Path(f"{dst_db}{suffix}"))
+    if dst_state.exists():
+        shutil.rmtree(dst_state)
+    if src_state.is_dir():
+        shutil.copytree(src_state, dst_state)
+    else:
+        dst_state.mkdir(parents=True, exist_ok=True)
 
 
 def ensure_clean_checkout(worktree: Path, commit: str) -> None:
@@ -93,19 +276,20 @@ def compute_prf(predicted: set[str], ground_truth: set[str]) -> dict[str, float 
 
 
 def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
-    n = len(rows)
+    valid_rows = [r for r in rows if arm in r]
+    n = len(valid_rows)
     if n == 0:
         return {"cases": 0}
-    tp = sum(r[arm]["tp"] for r in rows)
-    fp = sum(r[arm]["fp"] for r in rows)
-    fn = sum(r[arm]["fn"] for r in rows)
+    tp = sum(r[arm]["tp"] for r in valid_rows)
+    fp = sum(r[arm]["fp"] for r in valid_rows)
+    fn = sum(r[arm]["fn"] for r in valid_rows)
     micro_p = tp / (tp + fp) if (tp + fp) > 0 else 0.0
     micro_r = tp / (tp + fn) if (tp + fn) > 0 else 0.0
     micro_f1 = (2 * micro_p * micro_r / (micro_p + micro_r)) if (micro_p + micro_r) > 0 else 0.0
-    macro_p = statistics.mean(r[arm]["precision"] for r in rows)
-    macro_r = statistics.mean(r[arm]["recall"] for r in rows)
-    macro_f1 = statistics.mean(r[arm]["f1"] for r in rows)
-    walls = [r[arm]["wall_s"] for r in rows if r[arm].get("wall_s") is not None]
+    macro_p = statistics.mean(r[arm]["precision"] for r in valid_rows)
+    macro_r = statistics.mean(r[arm]["recall"] for r in valid_rows)
+    macro_f1 = statistics.mean(r[arm]["f1"] for r in valid_rows)
+    walls = [r[arm]["wall_s"] for r in valid_rows if r[arm].get("wall_s") is not None]
     out: dict = {
         "cases": n,
         "tp": tp,
@@ -119,20 +303,20 @@ def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
         "macro_f1": round(macro_f1, 4),
         "median_wall_s": round(statistics.median(walls), 4) if walls else None,
     }
-    if arm == "devmap_impact":
-        wi = sum(1 for r in rows if r[arm].get("walk_incomplete"))
-        unavail = sum(1 for r in rows if r[arm].get("unavailable"))
-        trunc = sum(1 for r in rows if r[arm].get("truncated"))
+    if arm in ("devmap_impact", "devmap_impact_lsp"):
+        wi = sum(1 for r in valid_rows if r[arm].get("walk_incomplete"))
+        unavail = sum(1 for r in valid_rows if r[arm].get("unavailable"))
+        trunc = sum(1 for r in valid_rows if r[arm].get("truncated"))
         out["walk_incomplete_count"] = wi
         out["walk_incomplete_rate"] = round(wi / n, 4)
         out["unavailable_count"] = unavail
         out["unavailable_rate"] = round(unavail / n, 4)
         out["truncated_count"] = trunc
-    elif arm == "devmap_blast":
-        cf = sum(1 for r in rows if r[arm].get("complete") is False)
-        wi = sum(1 for r in rows if r[arm].get("walk_incomplete"))
-        sc = sum(1 for r in rows if r[arm].get("seeds_capped"))
-        cu = sum(1 for r in rows if r[arm].get("change_unattributed"))
+    elif arm in ("devmap_blast", "devmap_blast_lsp"):
+        cf = sum(1 for r in valid_rows if r[arm].get("complete") is False)
+        wi = sum(1 for r in valid_rows if r[arm].get("walk_incomplete"))
+        sc = sum(1 for r in valid_rows if r[arm].get("seeds_capped"))
+        cu = sum(1 for r in valid_rows if r[arm].get("change_unattributed"))
         out["complete_false_count"] = cf
         out["complete_false_rate"] = round(cf / n, 4)
         out["walk_incomplete_count"] = wi
@@ -142,9 +326,53 @@ def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
         out["change_unattributed_count"] = cu
         out["change_unattributed_rate"] = round(cu / n, 4)
     elif arm == "lsp":
-        ok_n = sum(1 for r in rows if r[arm].get("ok"))
+        ok_n = sum(1 for r in valid_rows if r[arm].get("ok"))
         out["lsp_ok_count"] = ok_n
         out["lsp_ok_rate"] = round(ok_n / n, 4)
+
+    if arm in ("devmap_impact", "devmap_blast", "devmap_impact_lsp", "devmap_blast_lsp"):
+        build_walls = [r[arm]["build_wall_s"] for r in valid_rows if r[arm].get("build_wall_s") is not None]
+        build_rss = [r[arm]["build_peak_rss_mb"] for r in valid_rows if r[arm].get("build_peak_rss_mb") is not None]
+        if build_walls:
+            out["build_median_wall_s"] = round(statistics.median(build_walls), 4)
+            out["build_max_wall_s"] = round(max(build_walls), 4)
+        if build_rss:
+            out["build_peak_rss_mb_median"] = round(statistics.median(build_rss), 2)
+            out["build_peak_rss_mb_max"] = round(max(build_rss), 2)
+
+    if arm in ("devmap_impact_lsp", "devmap_blast_lsp"):
+        ran_rows = [r[arm] for r in valid_rows if r[arm].get("lsp_ran") and not r[arm].get("did_not_run")]
+        dnr_rows = [r[arm] for r in valid_rows if r[arm].get("did_not_run")]
+        reason_counts = Counter(
+            reason
+            for m in dnr_rows
+            for reason in (m.get("did_not_run_reasons") or ["unknown"])
+        )
+        out["lsp_ran_count"] = len(ran_rows)
+        out["lsp_ran_rate"] = round(len(ran_rows) / n, 4)
+        out["did_not_run_count"] = len(dnr_rows)
+        out["did_not_run_rate"] = round(len(dnr_rows) / n, 4)
+        out["did_not_run_reasons"] = dict(sorted(reason_counts.items()))
+        # Only compute edge/site/reuse stats over cases where LSP actually ran (or served cache);
+        # never count did-not-run cases as zero-edge runs.
+        if ran_rows:
+            edges = [int(m.get("lsp_edges_added") or 0) for m in ran_rows]
+            sites = [int(m.get("lsp_sites_resolved") or 0) for m in ran_rows]
+            reused_files = [int(m.get("lsp_reused_files") or 0) for m in ran_rows]
+            reused_edges = [int(m.get("lsp_reused_edges") or 0) for m in ran_rows]
+            out["lsp_edges_added_total"] = sum(edges)
+            out["lsp_edges_added_median"] = round(statistics.median(edges), 2)
+            out["lsp_sites_resolved_total"] = sum(sites)
+            out["lsp_reused_files_total"] = sum(reused_files)
+            out["lsp_reused_files_median"] = round(statistics.median(reused_files), 2)
+            out["lsp_reused_edges_total"] = sum(reused_edges)
+        else:
+            out["lsp_edges_added_total"] = None
+            out["lsp_edges_added_median"] = None
+            out["lsp_sites_resolved_total"] = None
+            out["lsp_reused_files_total"] = None
+            out["lsp_reused_files_median"] = None
+            out["lsp_reused_edges_total"] = None
     return out
 
 
@@ -223,7 +451,7 @@ def evaluate_verdicts(blast_summary: dict, suspects_summary: dict) -> dict:
         )
     suspects_verdict = "REFUTED" if suspects_reasons else "PASSED"
 
-    return {
+    verdicts: dict = {
         "blast_radius": {
             "verdict": blast_verdict,
             "thresholds": {
@@ -238,6 +466,43 @@ def evaluate_verdicts(blast_summary: dict, suspects_summary: dict) -> dict:
             "reasons": suspects_reasons,
         },
     }
+
+    impact_lsp = blast_summary.get("devmap_impact_lsp")
+    blast_lsp = blast_summary.get("devmap_blast_lsp")
+    if isinstance(impact_lsp, dict) and isinstance(blast_lsp, dict) and impact_lsp.get("cases", 0) > 0:
+        lsp_recall = impact_lsp.get("micro_recall", 0.0)
+        lsp_wi = impact_lsp.get("walk_incomplete_rate", 0.0)
+        lsp_cf = blast_lsp.get("complete_false_rate", 0.0)
+        lsp_reasons: list[str] = []
+        if lsp_recall < BLAST_RECALL_THRESHOLD:
+            lsp_reasons.append(
+                f"devmap impact (--lsp) micro recall {lsp_recall:.1%} < {BLAST_RECALL_THRESHOLD:.0%} threshold"
+            )
+        if lsp_wi > BLAST_INCOMPLETE_THRESHOLD:
+            lsp_reasons.append(
+                f"devmap impact (--lsp) walk_incomplete rate {lsp_wi:.1%} > {BLAST_INCOMPLETE_THRESHOLD:.0%} threshold"
+            )
+        if lsp_cf > BLAST_INCOMPLETE_THRESHOLD:
+            lsp_reasons.append(
+                f"devmap blast (--lsp) complete:false rate {lsp_cf:.1%} > {BLAST_INCOMPLETE_THRESHOLD:.0%} threshold"
+            )
+        verdicts["blast_radius_lsp"] = {
+            "verdict": "REFUTED" if lsp_reasons else "PASSED",
+            "thresholds": {
+                "min_recall": BLAST_RECALL_THRESHOLD,
+                "max_incomplete_rate": BLAST_INCOMPLETE_THRESHOLD,
+            },
+            "reasons": lsp_reasons,
+            "delta_vs_syntax": {
+                "impact_micro_recall_delta": round(lsp_recall - impact_recall, 4),
+                "impact_walk_incomplete_delta": round(lsp_wi - impact_wi, 4),
+                "blast_micro_recall_delta": round(
+                    blast_lsp.get("micro_recall", 0.0) - blast.get("micro_recall", 0.0), 4
+                ),
+                "blast_complete_false_delta": round(lsp_cf - blast_cf, 4),
+            },
+        }
+    return verdicts
 
 
 def run_rg_baseline(worktree: Path, symbol: str, def_file: str, extensions: list[str], rg_bin: str) -> dict:
@@ -450,6 +715,25 @@ def render_report(summary: dict) -> str:
     if not verdicts["blast_radius"]["reasons"]:
         lines.append("  - Passed all stated thresholds (recall >= 80%, incomplete rate <= 50%).")
 
+    has_lsp_build = "devmap_impact_lsp" in blast["overall"] and "devmap_blast_lsp" in blast["overall"]
+    if has_lsp_build and "blast_radius_lsp" in verdicts:
+        vlsp = verdicts["blast_radius_lsp"]
+        lines.append(
+            f"- **Blast-radius suite with `--lsp` ({blast['overall']['devmap_impact_lsp']['cases']} breaking PRs across {len(prov['repositories'])} external repos):** **{vlsp['verdict']}**"
+        )
+        for r in vlsp["reasons"]:
+            lines.append(f"  - Refutation trigger: {r}")
+        if not vlsp["reasons"]:
+            lines.append("  - Passed all stated thresholds (recall >= 80%, incomplete rate <= 50%).")
+        delta = vlsp.get("delta_vs_syntax") or {}
+        if delta:
+            lines.append(
+                f"  - Delta vs syntax-only: `impact` recall `{delta.get('impact_micro_recall_delta', 0.0):+.1%}`, "
+                f"`impact` `walk_incomplete` `{delta.get('impact_walk_incomplete_delta', 0.0):+.1%}`, "
+                f"`blast` recall `{delta.get('blast_micro_recall_delta', 0.0):+.1%}`, "
+                f"`blast` `complete:false` `{delta.get('blast_complete_false_delta', 0.0):+.1%}`."
+            )
+
     lines.append(
         f"- **Regression-suspects suite ({susp['cases']} `git bisect`-verified regressions across {len(prov['repositories'])} external repos):** **{verdicts['regression_suspects']['verdict']}**"
     )
@@ -465,20 +749,31 @@ def render_report(summary: dict) -> str:
         "| Arm | Cases | Micro Precision | Micro Recall | Micro F1 | Macro Recall | `walk_incomplete` | `complete: false` | `seeds_capped` | `change_unattributed` | Median Wall (s) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
-    for label, key in [
+    blast_arm_rows = [
         ("`devmap impact`", "devmap_impact"),
         ("`devmap blast`", "devmap_blast"),
+    ]
+    if has_lsp_build:
+        blast_arm_rows.extend([
+            ("`devmap impact` (`--lsp`)", "devmap_impact_lsp"),
+            ("`devmap blast` (`--lsp`)", "devmap_blast_lsp"),
+        ])
+    blast_arm_rows.extend([
         ("`rg` (literal)", "rg"),
         ("LSP (`references`)", "lsp"),
-    ]:
+    ])
+    for label, key in blast_arm_rows:
         m = blast["overall"][key]
+        if m.get("cases", 0) == 0:
+            continue
         wi = f"{m['walk_incomplete_rate']:.1%} ({m['walk_incomplete_count']})" if "walk_incomplete_rate" in m else "—"
         cf = f"{m['complete_false_rate']:.1%} ({m['complete_false_count']})" if "complete_false_rate" in m else "—"
         sc = f"{m['seeds_capped_rate']:.1%} ({m['seeds_capped_count']})" if "seeds_capped_rate" in m else "—"
         cu = f"{m['change_unattributed_rate']:.1%} ({m['change_unattributed_count']})" if "change_unattributed_rate" in m else "—"
+        wall_str = f"{m['median_wall_s']:.3f}" if m.get("median_wall_s") is not None else "—"
         lines.append(
             f"| {label} | {m['cases']} | {m['micro_precision']:.1%} | {m['micro_recall']:.1%} | {m['micro_f1']:.1%} | "
-            f"{m['macro_recall']:.1%} | {wi} | {cf} | {sc} | {cu} | {m['median_wall_s']:.3f} |"
+            f"{m['macro_recall']:.1%} | {wi} | {cf} | {sc} | {cu} | {wall_str} |"
         )
 
     lines.extend([
@@ -504,6 +799,92 @@ def render_report(summary: dict) -> str:
             f"{rgm['micro_recall']:.1%} / {rgm['micro_precision']:.1%} | "
             f"{lspm['micro_recall']:.1%} / {lspm['micro_precision']:.1%} ({lspm['lsp_ok_rate']:.0%}) |"
         )
+
+    if has_lsp_build:
+        def _fmt_opt(val: float | int | None, fmt: str) -> str:
+            return format(val, fmt) if val is not None else "—"
+
+        lines.extend([
+            "",
+            "### Hybrid `--lsp` Build Comparison (Deltas, Coverage & Reuse Cache)",
+            "",
+            "| Repo (Language) | Cases | `impact --lsp` Recall / Prec (Δ Recall) | `blast --lsp` Recall / `complete:false` (Δ Recall) | Cold `lsp_ran` (did-not-run) | Warm `lsp_ran` (did-not-run) | Cold Edges Added (Total / Med) | Warm Reuse File Hits (Total / Med) |",
+            "|---|---:|---|---|---|---|---|---|",
+        ])
+        for repo_meta in prov["repositories"]:
+            rname = repo_meta["name"]
+            rm = blast["by_repo"].get(rname, {})
+            if not rm or rm.get("devmap_impact_lsp", {}).get("cases", 0) == 0:
+                continue
+            di = rm["devmap_impact"]
+            db = rm["devmap_blast"]
+            dil = rm["devmap_impact_lsp"]
+            dbl = rm["devmap_blast_lsp"]
+            d_imp = dil["micro_recall"] - di["micro_recall"]
+            d_bl = dbl["micro_recall"] - db["micro_recall"]
+            edges_str = (
+                f"{dil['lsp_edges_added_total']} / {_fmt_opt(dil['lsp_edges_added_median'], '.1f')}"
+                if dil.get("lsp_edges_added_total") is not None
+                else "— (did not run)"
+            )
+            reuse_str = (
+                f"{dbl['lsp_reused_files_total']} / {_fmt_opt(dbl['lsp_reused_files_median'], '.1f')}"
+                if dbl.get("lsp_reused_files_total") is not None
+                else "— (did not run)"
+            )
+            lines.append(
+                f"| `{repo_meta['repo']}` ({repo_meta['language']}) | {dil['cases']} | "
+                f"{dil['micro_recall']:.1%} / {dil['micro_precision']:.1%} ({d_imp:+.1%}) | "
+                f"{dbl['micro_recall']:.1%} / {dbl['complete_false_rate']:.1%} ({d_bl:+.1%}) | "
+                f"{dil['lsp_ran_rate']:.1%} ({dil['did_not_run_count']}) | "
+                f"{dbl['lsp_ran_rate']:.1%} ({dbl['did_not_run_count']}) | "
+                f"{edges_str} | {reuse_str} |"
+            )
+
+        lines.extend([
+            "",
+            "### Build Latency, Peak RSS & Server Accounting",
+            "",
+            "| Build Mode | Cases | Median Build Wall (s) | Max Build Wall (s) | Median Peak RSS (MiB) | Max Peak RSS (MiB) | `lsp_ran` | `did_not_run` |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ])
+        for b_label, b_key in [
+            ("Syntax-only parent (`--full`)", "devmap_impact"),
+            ("Syntax-only commit (`--full`)", "devmap_blast"),
+            ("Hybrid `--lsp` parent (cold `--full --lsp`)", "devmap_impact_lsp"),
+            ("Hybrid `--lsp` commit (warm incremental `--lsp`)", "devmap_blast_lsp"),
+        ]:
+            bm = blast["overall"][b_key]
+            if bm.get("cases", 0) == 0:
+                continue
+            lsp_ran_s = (
+                f"{bm['lsp_ran_rate']:.1%} ({bm['lsp_ran_count']})"
+                if "lsp_ran_rate" in bm
+                else "—"
+            )
+            dnr_s = (
+                f"{bm['did_not_run_rate']:.1%} ({bm['did_not_run_count']})"
+                if "did_not_run_rate" in bm
+                else "—"
+            )
+            lines.append(
+                f"| {b_label} | {bm['cases']} | "
+                f"{_fmt_opt(bm.get('build_median_wall_s'), '.3f')} | "
+                f"{_fmt_opt(bm.get('build_max_wall_s'), '.3f')} | "
+                f"{_fmt_opt(bm.get('build_peak_rss_mb_median'), '.1f')} | "
+                f"{_fmt_opt(bm.get('build_peak_rss_mb_max'), '.1f')} | "
+                f"{lsp_ran_s} | {dnr_s} |"
+            )
+
+        cold_dnr = blast["overall"]["devmap_impact_lsp"].get("did_not_run_reasons") or {}
+        warm_dnr = blast["overall"]["devmap_blast_lsp"].get("did_not_run_reasons") or {}
+        if cold_dnr or warm_dnr:
+            lines.append("")
+            lines.append("Did-not-run reasons:")
+            if cold_dnr:
+                lines.append(f"- Cold parent `--lsp`: {json.dumps(cold_dnr, sort_keys=True)}")
+            if warm_dnr:
+                lines.append(f"- Warm commit `--lsp`: {json.dumps(warm_dnr, sort_keys=True)}")
 
     lines.extend([
         "",
@@ -573,6 +954,7 @@ def render_report(summary: dict) -> str:
     for tool, info in sorted(prov["binaries"].items()):
         lines.append(f"| `{tool}` | `{info['path']}` | `{info['sha256']}` |")
 
+    repro_extra = " \\\n  --include-lsp-build" if prov.get("include_lsp_build") else ""
     lines.extend([
         "",
         "### Reproducing",
@@ -583,7 +965,7 @@ def render_report(summary: dict) -> str:
         "  --repos-dir /tmp/accuracy-corpus \\",
         "  --devmap rust/target/release/devmap \\",
         f"  --cases-dir benchmarks/results/accuracy/{summary['run_id']} \\",
-        "  --out /tmp/accuracy-repro",
+        f"  --out /tmp/accuracy-repro{repro_extra}",
         "```",
         "",
     ])
@@ -599,6 +981,10 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--lsp-timeout", type=float, default=12.0)
+    parser.add_argument("--include-lsp-build", action="store_true", default=False)
+    parser.add_argument("--lsp-build-timeout", type=int, default=None)
+    parser.add_argument("--lsp-memory-mb", type=int, default=None)
+    parser.add_argument("--lsp-max-files", type=int, default=None)
     parser.add_argument("--limit-blast", type=int, default=0)
     parser.add_argument("--limit-suspects", type=int, default=0)
     args = parser.parse_args()
@@ -656,6 +1042,17 @@ def main() -> int:
             run_cmd(["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(wt), rmeta["pinned_commit"]])
             worktrees[rname] = wt
 
+        lsp_build_flags: list[str] = []
+        if args.include_lsp_build:
+            lsp_build_flags.append("--lsp")
+            if args.lsp_build_timeout is not None:
+                lsp_build_flags.extend(["--lsp-timeout", str(args.lsp_build_timeout)])
+            if args.lsp_memory_mb is not None:
+                lsp_build_flags.extend(["--lsp-memory-mb", str(args.lsp_memory_mb)])
+            if args.lsp_max_files is not None:
+                lsp_build_flags.extend(["--lsp-max-files", str(args.lsp_max_files)])
+        lsp_build_proc_timeout = float((args.lsp_build_timeout or 90) + 120)
+
         def eval_repo(rname: str) -> tuple[list[dict], list[dict], list[float]]:
             rmeta = repo_by_name[rname]
             wt = worktrees[rname]
@@ -667,18 +1064,79 @@ def main() -> int:
             db_parent = scratch_root / f"db-{rname}-parent.sqlite"
             db_commit = scratch_root / f"db-{rname}-commit.sqlite"
             db_until = scratch_root / f"db-{rname}-until.sqlite"
+            state_syntax = scratch_root / f"state-{rname}-syntax"
+            db_parent_lsp = scratch_root / f"db-{rname}-parent-lsp.sqlite"
+            db_commit_lsp = scratch_root / f"db-{rname}-commit-lsp.sqlite"
+            state_parent_lsp = scratch_root / f"state-{rname}-parent-lsp"
+            state_commit_lsp = scratch_root / f"state-{rname}-commit-lsp"
 
             for idx, case in enumerate(r_blast, start=1):
                 gt = set(case["ground_truth_caller_files"])
                 local_loads.append(os.getloadavg()[0])
 
                 ensure_clean_checkout(wt, case["parent_commit"])
-                db_parent.unlink(missing_ok=True)
-                build_p = run_cmd([str(devmap_bin), "--db", str(db_parent), "--progress", "never", "build", "--full", str(wt)])
-                if build_p.returncode != 0:
-                    raise RuntimeError(f"devmap build failed on {case['case_id']} parent: {build_p.stderr[-500:]}")
+                remove_sqlite_store(db_parent)
+                if state_syntax.exists():
+                    shutil.rmtree(state_syntax)
+                build_p = run_cmd_measured(
+                    [str(devmap_bin), "--db", str(db_parent), "--progress", "never", "build", "--full", str(wt)],
+                    timeout=120.0,
+                    extra_env={"DEVMAP_HOME": str(state_syntax)},
+                )
+                if build_p["returncode"] != 0:
+                    raise RuntimeError(f"devmap build failed on {case['case_id']} parent: {build_p['stderr'][-500:]}")
 
                 dm_imp = run_devmap_impact(devmap_bin, db_parent, wt, case["symbol"], case["def_file"])
+                dm_imp["build_wall_s"] = round(build_p["wall_s"], 4)
+                dm_imp["build_peak_rss_mb"] = build_p["peak_rss_mb"]
+
+                dm_imp_lsp: dict | None = None
+                if args.include_lsp_build:
+                    remove_sqlite_store(db_parent_lsp)
+                    if state_parent_lsp.exists():
+                        shutil.rmtree(state_parent_lsp)
+                    build_p_lsp = run_cmd_measured(
+                        [
+                            str(devmap_bin),
+                            "--db",
+                            str(db_parent_lsp),
+                            "--json",
+                            "--progress",
+                            "never",
+                            "build",
+                            "--full",
+                            *lsp_build_flags,
+                            str(wt),
+                        ],
+                        timeout=lsp_build_proc_timeout,
+                        extra_env={"DEVMAP_HOME": str(state_parent_lsp)},
+                    )
+                    lsp_meta_p = parse_lsp_build_report(build_p_lsp, expected_server=rmeta["lsp_server"])
+                    if build_p_lsp["returncode"] == 0 and not build_p_lsp["timed_out"]:
+                        dm_imp_lsp = run_devmap_impact(
+                            devmap_bin, db_parent_lsp, wt, case["symbol"], case["def_file"]
+                        )
+                    else:
+                        dm_imp_lsp = {
+                            "query": case["symbol"],
+                            "files": [],
+                            "items": 0,
+                            "walk_incomplete": True,
+                            "walk_incomplete_reason": "lsp_build_failed",
+                            "unavailable": True,
+                            "truncated": False,
+                            "wall_s": 0.0,
+                        }
+                    dm_imp_lsp.update(lsp_meta_p)
+                    dm_imp_lsp["build_wall_s"] = round(build_p_lsp["wall_s"], 4)
+                    dm_imp_lsp["build_peak_rss_mb"] = build_p_lsp["peak_rss_mb"]
+                    if build_p_lsp["returncode"] == 0 and not build_p_lsp["timed_out"]:
+                        copy_sqlite_and_state(db_parent_lsp, db_commit_lsp, state_parent_lsp, state_commit_lsp)
+                    else:
+                        remove_sqlite_store(db_commit_lsp)
+                        if state_commit_lsp.exists():
+                            shutil.rmtree(state_commit_lsp)
+
                 rg_res = run_rg_baseline(wt, case["symbol"], case["def_file"], rmeta["extensions"], rg_bin)
                 lsp_res = query_lsp_references(
                     wt,
@@ -693,13 +1151,58 @@ def main() -> int:
                 lsp_files = {f for f in lsp_res["files"] if f != case["def_file"]}
 
                 ensure_clean_checkout(wt, case["commit"])
-                db_commit.unlink(missing_ok=True)
-                build_c = run_cmd([str(devmap_bin), "--db", str(db_commit), "--progress", "never", "build", "--full", str(wt)])
-                if build_c.returncode != 0:
-                    raise RuntimeError(f"devmap build failed on {case['case_id']} commit: {build_c.stderr[-500:]}")
+                remove_sqlite_store(db_commit)
+                if state_syntax.exists():
+                    shutil.rmtree(state_syntax)
+                build_c = run_cmd_measured(
+                    [str(devmap_bin), "--db", str(db_commit), "--progress", "never", "build", "--full", str(wt)],
+                    timeout=120.0,
+                    extra_env={"DEVMAP_HOME": str(state_syntax)},
+                )
+                if build_c["returncode"] != 0:
+                    raise RuntimeError(f"devmap build failed on {case['case_id']} commit: {build_c['stderr'][-500:]}")
                 dm_blast = run_devmap_blast(devmap_bin, db_commit, wt, case["parent_commit"], case["def_file"])
+                dm_blast["build_wall_s"] = round(build_c["wall_s"], 4)
+                dm_blast["build_peak_rss_mb"] = build_c["peak_rss_mb"]
 
-                local_blast.append({
+                dm_blast_lsp: dict | None = None
+                if args.include_lsp_build:
+                    build_c_lsp = run_cmd_measured(
+                        [
+                            str(devmap_bin),
+                            "--db",
+                            str(db_commit_lsp),
+                            "--json",
+                            "--progress",
+                            "never",
+                            "build",
+                            *lsp_build_flags,
+                            str(wt),
+                        ],
+                        timeout=lsp_build_proc_timeout,
+                        extra_env={"DEVMAP_HOME": str(state_commit_lsp)},
+                    )
+                    lsp_meta_c = parse_lsp_build_report(build_c_lsp, expected_server=rmeta["lsp_server"])
+                    if build_c_lsp["returncode"] == 0 and not build_c_lsp["timed_out"]:
+                        dm_blast_lsp = run_devmap_blast(
+                            devmap_bin, db_commit_lsp, wt, case["parent_commit"], case["def_file"]
+                        )
+                    else:
+                        dm_blast_lsp = {
+                            "files": [],
+                            "complete": False,
+                            "walk_incomplete": True,
+                            "seeds_capped": False,
+                            "change_unattributed": False,
+                            "unavailable": ["lsp_build_failed"],
+                            "seeds": 0,
+                            "wall_s": 0.0,
+                        }
+                    dm_blast_lsp.update(lsp_meta_c)
+                    dm_blast_lsp["build_wall_s"] = round(build_c_lsp["wall_s"], 4)
+                    dm_blast_lsp["build_peak_rss_mb"] = build_c_lsp["peak_rss_mb"]
+
+                row = {
                     "suite": "blast_radius",
                     "case_id": case["case_id"],
                     "repo": rname,
@@ -714,7 +1217,11 @@ def main() -> int:
                     "rg": {**compute_prf(set(rg_res["files"]), gt), **rg_res},
                     "lsp": {**compute_prf(lsp_files, gt), "ok": lsp_res["ok"], "error": lsp_res["error"],
                             "files": sorted(lsp_files), "wall_s": lsp_res["wall_s"]},
-                })
+                }
+                if args.include_lsp_build and dm_imp_lsp is not None and dm_blast_lsp is not None:
+                    row["devmap_impact_lsp"] = {**compute_prf(set(dm_imp_lsp["files"]), gt), **dm_imp_lsp}
+                    row["devmap_blast_lsp"] = {**compute_prf(set(dm_blast_lsp["files"]), gt), **dm_blast_lsp}
+                local_blast.append(row)
                 if idx % 10 == 0 or idx == len(r_blast):
                     print(f"[{rname} blast] {idx}/{len(r_blast)} completed", file=sys.stderr, flush=True)
 
@@ -784,18 +1291,24 @@ def main() -> int:
     finally:
         shutil.rmtree(scratch_root, ignore_errors=True)
 
-    # Verify binary hashes did not change during run
-    if sha256_file(devmap_bin) != binaries_prov["devmap"]["sha256"]:
-        raise SystemExit("devmap binary changed during benchmark; results invalid")
+    # Verify all provisioned binary hashes did not change during run
+    for tool_name, info in binaries_prov.items():
+        if sha256_file(Path(info["path"])) != info["sha256"]:
+            raise SystemExit(f"{tool_name} binary changed during benchmark; results invalid")
 
+    blast_arms = (
+        ("devmap_impact", "devmap_blast", "devmap_impact_lsp", "devmap_blast_lsp", "rg", "lsp")
+        if args.include_lsp_build
+        else ("devmap_impact", "devmap_blast", "rg", "lsp")
+    )
     blast_overall = {
         arm: aggregate_blast_arm(blast_rows, arm)
-        for arm in ("devmap_impact", "devmap_blast", "rg", "lsp")
+        for arm in blast_arms
     }
     blast_by_repo = {
         rname: {
             arm: aggregate_blast_arm([r for r in blast_rows if r["repo"] == rname], arm)
-            for arm in ("devmap_impact", "devmap_blast", "rg", "lsp")
+            for arm in blast_arms
         }
         for rname in repo_by_name
     }
@@ -820,6 +1333,16 @@ def main() -> int:
             "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "repeats": 1,
             "offline_measurement": True,
+            "include_lsp_build": args.include_lsp_build,
+            "lsp_build_config": (
+                {
+                    "lsp_timeout_s": args.lsp_build_timeout if args.lsp_build_timeout is not None else 90,
+                    "lsp_memory_mb": args.lsp_memory_mb if args.lsp_memory_mb is not None else 2048,
+                    "lsp_max_files": args.lsp_max_files if args.lsp_max_files is not None else 256,
+                }
+                if args.include_lsp_build
+                else None
+            ),
             "excluded_owner_repos": sorted(EXCLUDED_OWNER_REPOS),
             "binaries": binaries_prov,
             "repositories": corpus["repositories"],
