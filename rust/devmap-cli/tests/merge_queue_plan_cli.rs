@@ -325,7 +325,7 @@ pub fn beta() -> i32 {
         String::from_utf8_lossy(&sync.stderr)
     );
 
-    let session_id = "sess-mq-stacked-01";
+    let sid = "sess-mq-stacked-01";
     let out = Command::new(bin)
         .current_dir(&lane)
         .env("HOME", &home)
@@ -333,7 +333,7 @@ pub fn beta() -> i32 {
         .env("DEVMAP_LOG_DIR", home.join("logs"))
         .env("DEVMAP_AUTOSPAWN", "0")
         .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
-        .env(devmap_serve::session_log::HOST_SESSION_ENV, session_id)
+        .env(devmap_serve::session_log::HOST_SESSION_ENV, sid)
         .args([
             "--root",
             lane_str,
@@ -375,10 +375,10 @@ pub fn beta() -> i32 {
     let row = ledger
         .records
         .iter()
-        .find(|r| r["session_id"] == session_id)
+        .find(|r| r["session_id"] == sid)
         .unwrap_or_else(|| {
             panic!(
-                "expected session log row for {session_id} in {:?}",
+                "expected session log row for stacked merge-queue-plan in {:?}",
                 ledger.records
             )
         });
