@@ -484,7 +484,7 @@ devmap logs [--tail N] [--path] [--hook]   # Durable log of mcp/serve/hook, kept
 ### Complete `devmap` Subcommand Reference
 
 <!-- BEGIN GENERATED: devmap-commands -->
-Live `devmap` CLI subcommands (64 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
+Live `devmap` CLI subcommands (65 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
 
 | Subcommand | Aliases | Summary |
 |---|---|---|
@@ -543,6 +543,7 @@ Live `devmap` CLI subcommands (64 commands from `Cli::command()` in `rust/devmap
 | `devmap api-impact` | — | What changing one route reaches: callers, shape, and a risk band. |
 | `devmap breaking-check` | — | Evaluate breaking changes (symbol deltas, transitive callers, route contracts) over a git range. |
 | `devmap semantic-conflicts` | — | Compare two git branches/revisions or worktrees for semantic conflicts. |
+| `devmap merge-queue-plan` | — | Plan an N-by-N merge queue across branches/revisions or worktrees. |
 | `devmap lean-tcb` | — | Audit Lean 4 (`.lean`) Trusted Computing Base (TCB) boundaries and soundness holes. |
 | `devmap html` | — | Render the graph as one self-contained HTML file. |
 | `devmap hook` | — | Host-neutral hook entry point for Claude Code, Cursor, and Codex. |
@@ -557,7 +558,7 @@ Live `devmap` CLI subcommands (64 commands from `Cli::command()` in `rust/devmap
 ### Complete DevMap MCP Tool Reference
 
 <!-- BEGIN GENERATED: devmap-mcp-tools -->
-Live `devmap mcp` read-only tool catalog (**34** tools total; **11** in `DEVMAP_MCP_TOOLS=core`, from `TOOLS` in `rust/devmap-serve/src/mcp.rs`):
+Live `devmap mcp` read-only tool catalog (**35** tools total; **11** in `DEVMAP_MCP_TOOLS=core`, from `TOOLS` in `rust/devmap-serve/src/mcp.rs`):
 
 | MCP Tool | IPC Tag | Category | Profile | Summary |
 |---|---|---|---|---|
@@ -591,6 +592,7 @@ Live `devmap mcp` read-only tool catalog (**34** tools total; **11** in `DEVMAP_
 | `devmap_federate_impact` | `federate_impact` | Workspace | `all` | — |
 | `devmap_architecture` | `architecture` | Navigation | `all`, `core` | layers, subsystems |
 | `devmap_semantic_conflicts` | `semantic_conflicts` | Diff/audit | `all` | branch/worktree overlap |
+| `devmap_merge_queue_plan` | `merge_queue_plan` | Diff/audit | `all` | N-by-N merge queue risk & batch planner |
 | `devmap_workspace_clones` | `workspace_clones` | Workspace | `all` | — |
 | `devmap_workspace_dead` | `workspace_dead` | Workspace | `all` | — |
 | `devmap_access` | `access` | Impact | `all` | field access |

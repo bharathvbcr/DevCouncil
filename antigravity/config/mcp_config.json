@@ -60,6 +60,7 @@
         "devmap_federate_impact",
         "devmap_architecture",
         "devmap_semantic_conflicts",
+        "devmap_merge_queue_plan",
         "devmap_workspace_clones",
         "devmap_workspace_dead",
         "devmap_access",

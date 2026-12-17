@@ -20,7 +20,7 @@ use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETE
 use crate::binary_identity::{executable_identity, should_retire_for_new_binary};
 #[cfg(unix)]
 use crate::repo_scope::StoreFileIdentity;
-use crate::watcher::{start_file_watcher_observed, WatchBacklog};
+use crate::watcher::{start_file_watcher_observed_excluding, WatchBacklog};
 
 const STABLE_READ_ATTEMPTS: usize = 3;
 
@@ -2453,20 +2453,25 @@ impl Daemon {
             .canonicalize()
             .unwrap_or_else(|_| self.root.clone());
         let watcher_state = Arc::clone(&state);
-        // This daemon's own socket and endpoint lock, which it creates and
-        // unlinks itself. See `endpoint_artifacts`.
-        let own_artifacts = endpoint_artifacts(&self.ipc_path);
+        // This daemon's own socket, endpoint lock, and `<db>.artifacts.json`
+        // stamp (plus its atomic `.tmp` siblings), which it creates, renames,
+        // and unlinks itself. See `DaemonOwnArtifacts`.
+        let own_store_path = self
+            .store_path
+            .clone()
+            .or_else(|| self.store.db_path().map(std::path::Path::to_path_buf));
+        let own_artifacts = Arc::new(DaemonOwnArtifacts::new(
+            &self.ipc_path,
+            own_store_path.as_deref(),
+        ));
+        let callback_own_artifacts = Arc::clone(&own_artifacts);
         let watch_backlog = self.watch_backlog.clone();
-        let _watcher = start_file_watcher_observed(
+        let _watcher = start_file_watcher_observed_excluding(
             root,
             move |paths| {
                 let paths: Vec<String> = paths
                     .into_iter()
-                    .filter(|path| {
-                        !own_artifacts
-                            .iter()
-                            .any(|artifact| artifact.as_os_str() == path.as_str())
-                    })
+                    .filter(|path| !callback_own_artifacts.matches(std::path::Path::new(path)))
                     .collect();
                 if paths.is_empty() {
                     return;
@@ -2489,6 +2494,7 @@ impl Daemon {
                 }
             },
             watch_backlog,
+            move |path| own_artifacts.matches(path),
         )?;
         // From here an edit the watcher sees queues a path and ends the
         // store's remembered freshness verdict, so verdicts remembered now are
@@ -3376,6 +3382,58 @@ fn endpoint_artifacts(ipc_path: &std::path::Path) -> Vec<std::path::PathBuf> {
         out.push(path);
     }
     out
+}
+
+/// Paths this daemon itself writes and renames — its IPC endpoint, endpoint
+/// lock, and `<db>.artifacts.json` stamp plus atomic `.tmp` siblings.
+///
+/// Filtered both before `WatchBacklog` (so writing `<db>.artifacts.json`
+/// inside the watched root does not hold the debounce window busy or trigger a
+/// self-feeding drain loop) and in the watcher callback.
+struct DaemonOwnArtifacts {
+    exact: Vec<std::path::PathBuf>,
+    stamp_tmp_prefix: Option<String>,
+}
+
+impl DaemonOwnArtifacts {
+    fn new(ipc_path: &std::path::Path, store_path: Option<&std::path::Path>) -> Self {
+        let mut exact = endpoint_artifacts(ipc_path);
+        let mut stamp_tmp_prefix = None;
+        if let Some(db_path) = store_path {
+            let stamp = devmap_query::artifact_stamp_path(db_path);
+            let normalised = stamp.parent().and_then(|parent| {
+                let name = stamp.file_name()?;
+                let parent = parent
+                    .canonicalize()
+                    .unwrap_or_else(|_| parent.to_path_buf());
+                Some(parent.join(name))
+            });
+            if let Some(path) = normalised {
+                if let Some(text) = path.to_str() {
+                    stamp_tmp_prefix = Some(format!("{text}."));
+                }
+                exact.push(path);
+            }
+        }
+        Self {
+            exact,
+            stamp_tmp_prefix,
+        }
+    }
+
+    fn matches(&self, path: &std::path::Path) -> bool {
+        if self
+            .exact
+            .iter()
+            .any(|artifact| artifact.as_os_str() == path.as_os_str())
+        {
+            return true;
+        }
+        self.stamp_tmp_prefix.as_deref().is_some_and(|prefix| {
+            path.to_str()
+                .is_some_and(|text| text.starts_with(prefix) && text.ends_with(".tmp"))
+        })
+    }
 }
 
 /// Whether a daemon that dropped edits should try the sweep that repairs it.
@@ -6754,6 +6812,24 @@ mod tests {
             "and so must its endpoint lock, which is unlinked in the same breath: \
              {artifacts:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_own_artifact_filter_covers_store_stamp_and_atomic_temps() {
+        let dir = short_unix_fixture_dir("own-artifacts");
+        let canonical_dir = dir.canonicalize().unwrap();
+        let socket = dir.join("d.sock");
+        let db = dir.join("devmap.sqlite");
+        let own = DaemonOwnArtifacts::new(&socket, Some(&db));
+
+        assert!(own.matches(&canonical_dir.join("d.sock")));
+        assert!(own.matches(&canonical_dir.join("devmap.sqlite.artifacts.json")));
+        assert!(own.matches(&canonical_dir.join("devmap.sqlite.artifacts.json.1234.1.tmp")));
+        assert!(!own.matches(&canonical_dir.join("lib.rs")));
+        assert!(!own.matches(&canonical_dir.join("package.json")));
 
         let _ = fs::remove_dir_all(&dir);
     }

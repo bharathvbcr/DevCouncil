@@ -44,6 +44,7 @@ pub(crate) mod logs;
 pub(crate) mod manifest;
 pub(crate) mod map_html;
 pub(crate) mod mcp;
+pub(crate) mod merge_queue_plan;
 pub(crate) mod neighbors;
 pub(crate) mod paths;
 pub(crate) mod pdg;
@@ -165,6 +166,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::ApiImpact(args) => api_impact::run(cli, args),
         Commands::BreakingCheck(args) => breaking_check::run(cli, args),
         Commands::SemanticConflicts(args) => semantic_conflicts::run(cli, args),
+        Commands::MergeQueuePlan(args) => merge_queue_plan::run(cli, args),
         Commands::Html(args) => html::run(cli, args),
         Commands::Hook(args) => hook::run(cli, args),
         Commands::Logs(args) => logs::run(cli, args),

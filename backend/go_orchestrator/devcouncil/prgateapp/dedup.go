@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -49,14 +50,16 @@ type SiblingOverlap struct {
 
 // DedupReport summarizes pre-CI deduplication and merge collision checks.
 type DedupReport struct {
-	BaseRef           string           `json:"base_ref,omitempty"`
-	BaseSHA           string           `json:"base_sha"`
-	HeadSHA           string           `json:"head_sha"`
-	TargetPatchID     string           `json:"target_patch_id,omitempty"`
-	InspectedSiblings int              `json:"inspected_siblings"`
-	FetchedSiblings   int              `json:"fetched_siblings"`
-	Overlaps          []SiblingOverlap `json:"overlaps,omitempty"`
-	Degraded          []string         `json:"degraded,omitempty"`
+	BaseRef           string                       `json:"base_ref,omitempty"`
+	BaseSHA           string                       `json:"base_sha"`
+	HeadSHA           string                       `json:"head_sha"`
+	TargetPatchID     string                       `json:"target_patch_id,omitempty"`
+	InspectedSiblings int                          `json:"inspected_siblings"`
+	FetchedSiblings   int                          `json:"fetched_siblings"`
+	Overlaps          []SiblingOverlap             `json:"overlaps,omitempty"`
+	Degraded          []string                     `json:"degraded,omitempty"`
+	MergeQueuePlan    *devmap.MergeQueuePlanReport `json:"merge_queue_plan,omitempty"`
+	MergeQueueLabels  map[string]string            `json:"merge_queue_labels,omitempty"`
 }
 
 // HasBlockingCollision reports whether the dedup report detected a duplicate
@@ -436,6 +439,10 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 		}
 	}
 
+	if report.MergeQueuePlan != nil {
+		renderMergeQueuePlanMarkdown(&b, report.MergeQueuePlan, report.MergeQueueLabels)
+	}
+
 	summary := b.String()
 	scrubbed, err := s.cfg.Scrubber.Scrub(ctx, summary)
 	if err != nil {
@@ -541,5 +548,81 @@ func buildDegradedDedupCheckRun(headSHA, summary string) CheckRunRequest {
 			Title:   "DevCouncil PR Dedup: verification degraded (failing closed)",
 			Summary: summary,
 		},
+	}
+}
+
+func formatMergeQueueTarget(target string, labels map[string]string) string {
+	if label, ok := labels[target]; ok && strings.TrimSpace(label) != "" {
+		return sanitizeCode(label)
+	}
+	if len(target) >= 12 {
+		return sanitizeCode(target[:12])
+	}
+	return sanitizeCode(target)
+}
+
+func renderMergeQueuePlanMarkdown(b *strings.Builder, plan *devmap.MergeQueuePlanReport, labels map[string]string) {
+	b.WriteString("\n#### DevMap Merge Queue Plan\n\n")
+	fmt.Fprintf(b, "- **Planner status:** `%s` (verified: `%t`)\n", sanitizeCode(plan.Status), plan.Verified)
+	if plan.Truncated {
+		b.WriteString("- **Truncated:** `true` (bounded by sibling/target cap or wall-clock budget)\n")
+	}
+	if plan.DegradedReason != "" {
+		fmt.Fprintf(b, "- **Fallback:** %s\n", sanitizeCode(plan.DegradedReason))
+	}
+	if !plan.Verified || plan.Status == "degraded" {
+		return
+	}
+
+	if len(plan.Targets) > 0 {
+		b.WriteString("\n**Recommended Merge Order (Lowest Risk First)**\n\n")
+		b.WriteString("| Rank | Target | Risk | Tier | Blast Radius | Conflicts | Batch |\n| --- | --- | --- | --- | --- | --- | --- |\n")
+		for _, t := range plan.Targets {
+			fmt.Fprintf(
+				b,
+				"| %d | `%s` | %d | `%s` | %d | %d | Batch %d |\n",
+				t.Rank,
+				formatMergeQueueTarget(t.Target, labels),
+				t.RiskScore,
+				sanitizeCode(t.RiskTier),
+				t.BlastRadius,
+				t.ConflictDegree,
+				t.BatchIndex+1,
+			)
+		}
+	}
+
+	if len(plan.ConflictMatrix) > 0 {
+		b.WriteString("\n**Semantic Conflict Matrix**\n\n")
+		b.WriteString("| Pair | Relation | Direct | Add/Add | 1-Hop |\n| --- | --- | --- | --- | --- |\n")
+		for _, edge := range plan.ConflictMatrix {
+			fmt.Fprintf(
+				b,
+				"| `%s` <-> `%s` | `%s` | %d | %d | %d |\n",
+				formatMergeQueueTarget(edge.TargetA, labels),
+				formatMergeQueueTarget(edge.TargetB, labels),
+				sanitizeCode(edge.Relation),
+				edge.DirectSymbolOverlap,
+				edge.PathAddAddCollisions,
+				edge.CallerCalleeLinks,
+			)
+		}
+	}
+
+	if len(plan.CompatibleBatches) > 0 {
+		b.WriteString("\n**Compatible Batches**\n\n")
+		for _, batch := range plan.CompatibleBatches {
+			var members []string
+			for _, m := range batch.Targets {
+				members = append(members, "`"+formatMergeQueueTarget(m, labels)+"`")
+			}
+			fmt.Fprintf(
+				b,
+				"- **Batch %d** (max risk %d): %s\n",
+				batch.BatchIndex+1,
+				batch.MaxRiskScore,
+				strings.Join(members, ", "),
+			)
+		}
 	}
 }

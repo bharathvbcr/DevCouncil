@@ -150,7 +150,17 @@ use super::*;
 /// `JS_ELEMENT_SLOT` (`@elem`) facts from extraction v136 to unique visible
 /// nominal classes, interfaces, or structs, so stored JS/TS and Svelte edges
 /// and unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "26";
+/// 27: direct Rust value receivers typed as primitives/slices (`[T]`, `str`,
+/// numeric/bool/char), `vec!`/`format!`/string literals, or established stdlib
+/// constructors (extraction v137) classify `Builtin` or `External` (including
+/// reserved `std::`/`core::`/`alloc::` `@mod` roots without external `use`
+/// imports) when not guarded by a repo-local method or extension trait
+/// (including concrete slice impls like `[u8]`), and Rust prelude shadowing
+/// ignores non-type symbols (e.g. `Method` named `Drop`) with Rust
+/// `HeritageInterface` classified in type position, so stored Rust edges and
+/// unresolved classes are stale.
+/// (Pull request #609 stamped 26 on its branch; the wave 17 merge takes 27.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "27";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -3213,7 +3223,9 @@ impl Resolver {
                     let position = if matches!(
                         reference.kind,
                         ReferenceKind::Type | ReferenceKind::TypeQualifier
-                    ) {
+                    ) || (family == LangFamily::Rust
+                        && reference.kind == ReferenceKind::HeritageInterface)
+                    {
                         UsePosition::Type {
                             types: reference.assigned_to.as_deref(),
                             scope: reference.enclosing_symbol.as_deref(),
