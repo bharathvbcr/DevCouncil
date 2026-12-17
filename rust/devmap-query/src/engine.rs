@@ -1188,7 +1188,7 @@ impl<'a> StoreQueryEngine<'a> {
             let seeds = walk.seeds.clone();
             let mut blast_radius = walk.into_radius(layer_budget);
             let mut edges = budget_take(Vec::<ResolvedEdge>::new(), edge_budget, |_| EDGE_TOKENS);
-            edges.walk_incomplete = blast_radius.layers.walk_incomplete.clone();
+            edges.merge_honesty(blast_radius.layers.honesty.clone());
             let added = self.attach_unresolved_namesakes_for_starts(
                 generation,
                 targets,
@@ -1196,11 +1196,25 @@ impl<'a> StoreQueryEngine<'a> {
                 edge_budget,
                 &mut edges,
             )?;
-            blast_radius.layers.walk_incomplete =
-                devmap_analyze::combine_reasons(blast_radius.layers.walk_incomplete.take(), added);
-            let failed = self.note_failed_parses(&mut edges)?;
-            blast_radius.layers.walk_incomplete =
-                devmap_analyze::combine_reasons(blast_radius.layers.walk_incomplete.take(), failed);
+            if let Some(note) = added {
+                let count = edges.unresolved_namesakes.as_ref().map(|n| n.sites.len());
+                blast_radius.layers.add_honesty_caveat(
+                    crate::honesty::HonestyCaveat::coverage_gap(
+                        crate::honesty::HonestyCategory::UnresolvedAttribution,
+                        count,
+                        note,
+                    ),
+                );
+            }
+            if let Some(note) = self.note_failed_parses(&mut edges)? {
+                blast_radius.layers.add_honesty_caveat(
+                    crate::honesty::HonestyCaveat::coverage_gap(
+                        crate::honesty::HonestyCategory::ParseFailure,
+                        None,
+                        note,
+                    ),
+                );
+            }
             Ok(LayeredImpact {
                 edges,
                 blast_radius,
@@ -3250,7 +3264,7 @@ path, or `file::symbol` for both `from` and `to`"
         }
         // A test list derived from a walk that stopped early is a lower bound,
         // and the counters above cannot say so — they describe the budget.
-        response.walk_incomplete = walk.incomplete_reason();
+        response.merge_honesty(walk.honesty_summary());
         Ok(AffectedTestsReport {
             targets: targets.to_vec(),
             tests: response,
@@ -3342,6 +3356,7 @@ path, or `file::symbol` for both `from` and `to`"
             unresolved_seeds: false,
             // The corpus half; the reached radius adds its own below.
             coverage_gap: analysis_status_gap(index.analysis()),
+            attribution_gap: None,
         };
         if walk.seeds.is_empty() {
             walk.unresolved_seeds = true;
@@ -3475,7 +3490,8 @@ path, or `file::symbol` for both `from` and `to`"
             RadiusSide::Callers,
             walk.coverage_gap.take(),
         )?;
-        walk.coverage_gap = devmap_analyze::combine_reasons(corpus, radius);
+        walk.coverage_gap = corpus;
+        walk.attribution_gap = radius;
         Ok(walk)
     }
 

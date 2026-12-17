@@ -45,7 +45,9 @@ use dc_regress::{
     WalkCompleteness, WalkReasonCollector,
 };
 use devmap_query::model::{Request, ResolutionAvailability};
-use devmap_query::{StackedStore, StoreQueryEngine};
+use devmap_query::{
+    HonestyCategory, HonestyCaveat, HonestySummary, StackedStore, StoreQueryEngine,
+};
 use devmap_store::Store;
 
 /// Token budget for the cone walk.
@@ -497,6 +499,7 @@ impl CodeGraph for StoreGraph<'_> {
         let mut collector = WalkReasonCollector::default();
         let mut unmatched: BTreeSet<String> = BTreeSet::new();
         let mut omitted_nodes: usize = 0;
+        let mut unresolved_attribution: Vec<String> = Vec::new();
 
         // One multi-seed walk. A seed set of hundreds is the normal case for a
         // change, so `impact_layered_many` walks every seed at once and bands
@@ -516,12 +519,16 @@ impl CodeGraph for StoreGraph<'_> {
                 {
                     collector.push_reason(reason);
                 }
-                if let Some(reason) = &layered.edges.walk_incomplete {
-                    collector.push_reason(reason);
-                }
-                if let Some(reason) = &layered.blast_radius.layers.walk_incomplete {
-                    collector.push_reason(reason);
-                }
+                collect_blocking_honesty_caveats(
+                    &layered.edges.honesty,
+                    &mut collector,
+                    &mut unresolved_attribution,
+                );
+                collect_blocking_honesty_caveats(
+                    &layered.blast_radius.layers.honesty,
+                    &mut collector,
+                    &mut unresolved_attribution,
+                );
                 // A target the walk could not resolve contributes nothing, and a
                 // silent nothing is the failure this whole crate is built around.
                 unmatched.extend(layered.blast_radius.unmatched_targets.iter().cloned());
@@ -545,6 +552,11 @@ impl CodeGraph for StoreGraph<'_> {
                         &mut nearest,
                     );
                 }
+            }
+        }
+        if nearest.is_empty() {
+            for reason in unresolved_attribution {
+                collector.push_reason(reason);
             }
         }
         if let Some(note) = format_unmatched_targets("inbound walk", &unmatched) {
@@ -596,6 +608,7 @@ impl CodeGraph for StoreGraph<'_> {
         let mut nearest: HashMap<String, u32> = HashMap::new();
         let mut collector = WalkReasonCollector::default();
         let mut unmatched: BTreeSet<String> = BTreeSet::new();
+        let mut unresolved_attribution: Vec<String> = Vec::new();
 
         let preloaded_test_symbols = match engine.latest_test_entry_symbols() {
             Ok(symbols) => Some(symbols),
@@ -631,12 +644,16 @@ impl CodeGraph for StoreGraph<'_> {
             {
                 collector.push_reason(reason);
             }
-            if let Some(reason) = &report.tests.walk_incomplete {
-                collector.push_reason(reason);
-            }
-            if let Some(reason) = &report.blast_radius.layers.walk_incomplete {
-                collector.push_reason(reason);
-            }
+            collect_blocking_honesty_caveats(
+                &report.tests.honesty,
+                &mut collector,
+                &mut unresolved_attribution,
+            );
+            collect_blocking_honesty_caveats(
+                &report.blast_radius.layers.honesty,
+                &mut collector,
+                &mut unresolved_attribution,
+            );
             unmatched.extend(report.blast_radius.unmatched_targets.iter().cloned());
             if report.tests.truncated {
                 collector.push_reason("affected-tests list truncated by token budget");
@@ -650,6 +667,11 @@ impl CodeGraph for StoreGraph<'_> {
                     .entry(test.path.clone())
                     .and_modify(|held| *held = (*held).min(distance))
                     .or_insert(distance);
+            }
+        }
+        if nearest.is_empty() {
+            for reason in unresolved_attribution {
+                collector.push_reason(reason);
             }
         }
         if let Some(note) = format_unmatched_targets("affected-tests walk", &unmatched) {
@@ -701,6 +723,38 @@ impl CodeGraph for StoreGraph<'_> {
         matches.sort();
         matches.dedup();
         matches
+    }
+}
+
+/// Classify typed [`HonestyCaveat`] items into blocking walk incompleteness
+/// reasons versus deferred `UnresolvedAttribution` reasons (which only mark
+/// the walk incomplete when zero impact or test results were reached for a
+/// non-empty seed set).
+fn collect_blocking_honesty_caveats(
+    honesty: &HonestySummary,
+    collector: &mut WalkReasonCollector,
+    unresolved_attribution: &mut Vec<String>,
+) {
+    for caveat in &honesty.caveats {
+        match caveat {
+            HonestyCaveat::DepthStop { .. } => {
+                // Depth-only stops are caller-requested bounds, not coverage gaps.
+            }
+            HonestyCaveat::WalkCap { message, .. } | HonestyCaveat::CallBlind { message, .. } => {
+                collector.push_reason(message);
+            }
+            HonestyCaveat::CoverageGap {
+                category, message, ..
+            } => match category {
+                HonestyCategory::ParseFailure | HonestyCategory::CoverageGap => {
+                    collector.push_reason(message);
+                }
+                HonestyCategory::UnresolvedAttribution => {
+                    unresolved_attribution.push(message.clone());
+                }
+                _ => {}
+            },
+        }
     }
 }
 
@@ -1159,29 +1213,21 @@ mod tests {
                 "ConeIncomplete should carry depth-limit reason from devmap-query: {cone_gap:?}"
             );
 
-            // Depth 1 inbound blast from leaf stops before entry: blast must report complete=false
-            // with the depth-limit reason from devmap-query inside ImpactIncomplete.
+            // Depth 1 inbound blast from leaf reaches `mid` and stops solely on
+            // `HonestyCaveat::DepthStop` without hitting caps or errors, so
+            // calibrated `StoreGraph::impacted` stays complete while `suspects`
+            // (cone) above still reports `ConeIncomplete`.
             let blast_report = dc_regress::blast(&root, &graph, &c1, &c2, 1);
             assert!(
-                !blast_report.complete,
-                "depth-1 blast over 2-hop chain must be incomplete: {blast_report:#?}"
+                blast_report.complete,
+                "depth-1 blast that reached callers with only DepthStop should be complete: {blast_report:#?}"
             );
-            let impact_gap = blast_report
-                .unavailable
-                .iter()
-                .find_map(|u| match u {
-                    Unavailable::ImpactIncomplete { reason, .. } => {
-                        Some((reason.clone(), u.describe()))
-                    }
-                    _ => None,
-                })
-                .expect("expected ImpactIncomplete in blast report");
             assert!(
-                impact_gap
-                    .0
-                    .as_deref()
-                    .is_some_and(|r| r.contains("depth")),
-                "ImpactIncomplete should carry depth-limit reason from devmap-query: {impact_gap:?}"
+                blast_report
+                    .impacted
+                    .iter()
+                    .any(|s| s.qualified_name == "src/mid.rs::mid"),
+                "depth-1 blast should still reach mid: {blast_report:#?}"
             );
 
             drop(graph);
@@ -1346,43 +1392,16 @@ mod tests {
                 .save_generation(&extractions, &resolution, &analysis)
                 .unwrap();
 
-            // Depth 3, not 2: the inbound walk follows containment, so the
-            // test functions at depth 2 still have one inbound edge (their
-            // file node, `tests/all_test.rs`) and a depth-2 walk is honestly
-            // reported as "stopped at depth 2" since #103 carries
-            // `walk_incomplete` into `WalkCompleteness`. At depth 3 the walk
-            // runs out of graph, so a depth-cap reason here would be a defect.
-            //
-            // What remains is the namesake cap: more than
-            // `MAX_NEIGHBOR_TARGETS` seeds is necessarily more than
-            // `MAX_NAMESAKE_NAMES` names, and devmap-query reports the names it
-            // did not look up rather than letting a capped ledger check read
-            // as a clean one. That reason is expected; any other (unmatched
-            // target, truncation, omitted band members, depth cap, a failed
-            // query) would mean the multi-seed walk lost something.
-            // `affected_tests` reads no namesake ledger, so it must be fully
-            // complete.
+            // Multi-seed impacted reaches all callers; the namesake-check cap
+            // is an incidental `UnresolvedAttribution` caveat and does not mark
+            // a covered walk incomplete.
             let depth = 3;
-            let only_namesake_cap = |completeness: &dc_regress::WalkCompleteness, what: &str| {
-                let reason = completeness.reason().unwrap_or_else(|| {
-                    panic!("{what}: expected the namesake-cap reason, got {completeness:?}")
-                });
-                assert!(
-                    reason.contains("unresolved_namesakes.names_not_checked"),
-                    "{what}: expected the namesake-cap reason: {reason}"
-                );
-                for clause in reason.split(';').map(str::trim).filter(|c| !c.is_empty()) {
-                    assert!(
-                        clause.starts_with("the unresolved ledger was checked for")
-                            || clause.contains("unresolved_namesakes.names_not_checked"),
-                        "{what}: unexpected incompleteness clause {clause:?} in {reason}"
-                    );
-                }
-            };
-
             let graph = StoreGraph::new(&store, &root).unwrap();
             let (impacted, impact_completeness) = graph.impacted(&seeds, depth);
-            only_namesake_cap(&impact_completeness, "multi-seed impacted");
+            assert!(
+                !impact_completeness.is_incomplete(),
+                "multi-seed impacted with reached callers and only incidental UnresolvedAttribution should be complete: {impact_completeness:?}"
+            );
             for i in 0..seed_count {
                 let expected = format!("src/callers.rs::caller_{i}");
                 assert!(
@@ -1584,6 +1603,167 @@ mod tests {
 
             drop(graph);
             drop(stacked);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn collect_blocking_honesty_caveats_classifies_every_variant_strictly_by_type() {
+            use super::super::collect_blocking_honesty_caveats;
+            use dc_regress::WalkReasonCollector;
+            use devmap_query::{HonestyCategory, HonestyCaveat, HonestySummary};
+
+            let classify = |summary: &HonestySummary, has_results: bool| {
+                let mut collector = WalkReasonCollector::default();
+                let mut unresolved = Vec::new();
+                collect_blocking_honesty_caveats(summary, &mut collector, &mut unresolved);
+                if !has_results {
+                    for reason in unresolved {
+                        collector.push_reason(reason);
+                    }
+                }
+                collector.finish()
+            };
+
+            // DepthStop alone stays complete regardless of wording.
+            let mut depth_only = HonestySummary::default();
+            depth_only.push(HonestyCaveat::DepthStop {
+                depth: 3,
+                message: "arbitrary rewritten depth prose".to_string(),
+            });
+            assert!(classify(&depth_only, true).is_complete());
+            assert!(classify(&depth_only, false).is_complete());
+
+            // WalkCap is always blocking.
+            let mut walk_cap = HonestySummary::default();
+            walk_cap.push(HonestyCaveat::WalkCap {
+                category: HonestyCategory::NodeLimit,
+                count: Some(5_000),
+                message: "node cap hit".to_string(),
+            });
+            assert!(classify(&walk_cap, true).is_incomplete());
+
+            // CallBlind is always blocking.
+            let mut call_blind = HonestySummary::default();
+            call_blind.push(HonestyCaveat::CallBlind {
+                count: Some(1),
+                unchecked: 0,
+                message: "call-blind start".to_string(),
+            });
+            assert!(classify(&call_blind, true).is_incomplete());
+
+            // ParseFailure and CoverageGap are always blocking.
+            let mut parse_failure = HonestySummary::default();
+            parse_failure.push_coverage_gap(
+                HonestyCategory::ParseFailure,
+                Some(1),
+                "1 file failed to parse",
+            );
+            assert!(classify(&parse_failure, true).is_incomplete());
+
+            let mut coverage_gap = HonestySummary::default();
+            coverage_gap.push_coverage_gap(
+                HonestyCategory::CoverageGap,
+                None,
+                "analysis was partial",
+            );
+            assert!(classify(&coverage_gap, true).is_incomplete());
+
+            // UnresolvedAttribution is non-blocking when results were reached,
+            // and blocking when zero results were reached.
+            let mut unresolved_attr = HonestySummary::default();
+            unresolved_attr.push_coverage_gap(
+                HonestyCategory::UnresolvedAttribution,
+                Some(4),
+                "4 unresolved call sites",
+            );
+            assert!(classify(&unresolved_attr, true).is_complete());
+            assert!(classify(&unresolved_attr, false).is_incomplete());
+        }
+
+        #[test]
+        fn unresolved_attribution_stays_complete_when_covered_and_blocks_when_zero_results() {
+            let root = temp_dir("unresolved-attribution-calibration");
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::create_dir_all(root.join("tests")).unwrap();
+            fs::write(
+                root.join("src/lib.rs"),
+                "pub fn covered_fn(x: i32) -> i32 { x + 1 }\n\
+                 pub fn isolated_fn(x: i32) -> i32 { x + 2 }\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("src/caller.rs"),
+                "use crate::lib::covered_fn;\n\
+                 pub fn call_covered(x: i32) -> i32 {\n\
+                     dyn_obj.covered_fn();\n\
+                     dyn_obj.isolated_fn();\n\
+                     covered_fn(x)\n\
+                 }\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("tests/covered_test.rs"),
+                "#[test]\n\
+                 fn test_covered() { let _ = call_covered(1); }\n",
+            )
+            .unwrap();
+
+            git(&root, &["init", "-b", "main"]);
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-m", "initial"]);
+
+            let store = index_repo(
+                &root,
+                &["src/lib.rs", "src/caller.rs", "tests/covered_test.rs"],
+            );
+            let graph = StoreGraph::new(&store, &root).unwrap();
+
+            // `covered_fn` has a real caller and a reached test despite the
+            // incidental unresolved namesake `dyn_obj.covered_fn()`, so both
+            // `impacted` and `affected_tests` stay Complete.
+            let (impacted_covered, covered_impact_comp) =
+                graph.impacted(&["src/lib.rs::covered_fn".to_string()], 3);
+            assert!(
+                !impacted_covered.is_empty(),
+                "expected covered_fn to reach call_covered"
+            );
+            assert!(
+                covered_impact_comp.is_complete(),
+                "incidental UnresolvedAttribution on covered impact walk must stay complete: {covered_impact_comp:?}"
+            );
+
+            let (tests_covered, covered_tests_comp) =
+                graph.affected_tests(&["src/lib.rs::covered_fn".to_string()], 3);
+            assert!(
+                !tests_covered.is_empty(),
+                "expected covered_fn to reach tests/covered_test.rs"
+            );
+            assert!(
+                covered_tests_comp.is_complete(),
+                "incidental UnresolvedAttribution on covered affected_tests walk must stay complete: {covered_tests_comp:?}"
+            );
+
+            // `isolated_fn` has zero resolved callers/tests while having an
+            // unresolved call site naming it (`dyn_obj.isolated_fn()`), so
+            // `impacted` and `affected_tests` must stay Incomplete!
+            let (impacted_isolated, isolated_impact_comp) =
+                graph.impacted(&["src/lib.rs::isolated_fn".to_string()], 3);
+            assert!(impacted_isolated.is_empty());
+            assert!(
+                isolated_impact_comp.is_incomplete(),
+                "UnresolvedAttribution with zero reached callers must be incomplete: {isolated_impact_comp:?}"
+            );
+
+            let (tests_isolated, isolated_tests_comp) =
+                graph.affected_tests(&["src/lib.rs::isolated_fn".to_string()], 3);
+            assert!(tests_isolated.is_empty());
+            assert!(
+                isolated_tests_comp.is_incomplete(),
+                "UnresolvedAttribution with zero reached tests must be incomplete: {isolated_tests_comp:?}"
+            );
+
+            drop(graph);
+            drop(store);
             let _ = remove_readonly_tree(&root);
         }
     }
