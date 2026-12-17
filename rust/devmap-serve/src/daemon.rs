@@ -2453,9 +2453,9 @@ impl Daemon {
             .canonicalize()
             .unwrap_or_else(|_| self.root.clone());
         let watcher_state = Arc::clone(&state);
-        // This daemon's own socket, endpoint lock, and `<db>.artifacts.json`
-        // stamp (plus its atomic `.tmp` siblings), which it creates, renames,
-        // and unlinks itself. See `DaemonOwnArtifacts`.
+        // This daemon's own socket, endpoint lock, `<db>.artifacts.json` stamp,
+        // and `<db>.csr` graph sidecar (plus their atomic temp-file siblings),
+        // which it creates, renames, and unlinks itself. See `DaemonOwnArtifacts`.
         let own_store_path = self
             .store_path
             .clone()
@@ -3385,32 +3385,49 @@ fn endpoint_artifacts(ipc_path: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 /// Paths this daemon itself writes and renames — its IPC endpoint, endpoint
-/// lock, and `<db>.artifacts.json` stamp plus atomic `.tmp` siblings.
+/// lock, `<db>.artifacts.json` stamp, and `<db>.csr` graph sidecar plus their
+/// atomic temp-file siblings.
 ///
-/// Filtered both before `WatchBacklog` (so writing `<db>.artifacts.json`
-/// inside the watched root does not hold the debounce window busy or trigger a
-/// self-feeding drain loop) and in the watcher callback.
+/// Filtered both before `WatchBacklog` (so writing `<db>.artifacts.json` or
+/// `<db>.csr` inside the watched root does not hold the debounce window busy or
+/// trigger a self-feeding drain loop) and in the watcher callback.
 struct DaemonOwnArtifacts {
     exact: Vec<std::path::PathBuf>,
     stamp_tmp_prefix: Option<String>,
+    csr_tmp_prefix: Option<String>,
 }
 
 impl DaemonOwnArtifacts {
     fn new(ipc_path: &std::path::Path, store_path: Option<&std::path::Path>) -> Self {
         let mut exact = endpoint_artifacts(ipc_path);
         let mut stamp_tmp_prefix = None;
+        let mut csr_tmp_prefix = None;
+        let normalise_sidecar = |sidecar: &std::path::Path| -> Option<std::path::PathBuf> {
+            let parent = sidecar.parent()?;
+            let name = sidecar.file_name()?;
+            let parent = parent
+                .canonicalize()
+                .unwrap_or_else(|_| parent.to_path_buf());
+            Some(parent.join(name))
+        };
         if let Some(db_path) = store_path {
             let stamp = devmap_query::artifact_stamp_path(db_path);
-            let normalised = stamp.parent().and_then(|parent| {
-                let name = stamp.file_name()?;
-                let parent = parent
-                    .canonicalize()
-                    .unwrap_or_else(|_| parent.to_path_buf());
-                Some(parent.join(name))
-            });
-            if let Some(path) = normalised {
+            if let Some(path) = normalise_sidecar(&stamp) {
                 if let Some(text) = path.to_str() {
                     stamp_tmp_prefix = Some(format!("{text}."));
+                }
+                exact.push(path);
+            }
+            let csr = devmap_store::Store::csr_sidecar_path(db_path);
+            if let Some(path) = normalise_sidecar(&csr) {
+                if let (Some(parent), Some(name)) = (
+                    path.parent(),
+                    path.file_name().and_then(|name| name.to_str()),
+                ) {
+                    csr_tmp_prefix = parent
+                        .join(format!(".{name}.tmp-"))
+                        .to_str()
+                        .map(str::to_string);
                 }
                 exact.push(path);
             }
@@ -3418,6 +3435,7 @@ impl DaemonOwnArtifacts {
         Self {
             exact,
             stamp_tmp_prefix,
+            csr_tmp_prefix,
         }
     }
 
@@ -3429,9 +3447,23 @@ impl DaemonOwnArtifacts {
         {
             return true;
         }
-        self.stamp_tmp_prefix.as_deref().is_some_and(|prefix| {
+        if self.stamp_tmp_prefix.as_deref().is_some_and(|prefix| {
             path.to_str()
                 .is_some_and(|text| text.starts_with(prefix) && text.ends_with(".tmp"))
+        }) {
+            return true;
+        }
+        self.csr_tmp_prefix.as_deref().is_some_and(|prefix| {
+            path.to_str().is_some_and(|text| {
+                text.strip_prefix(prefix).is_some_and(|suffix| {
+                    suffix.split_once('-').is_some_and(|(pid, seq)| {
+                        !pid.is_empty()
+                            && !seq.is_empty()
+                            && pid.bytes().all(|b| b.is_ascii_digit())
+                            && seq.bytes().all(|b| b.is_ascii_digit())
+                    })
+                })
+            })
         })
     }
 }
@@ -6828,6 +6860,10 @@ mod tests {
         assert!(own.matches(&canonical_dir.join("d.sock")));
         assert!(own.matches(&canonical_dir.join("devmap.sqlite.artifacts.json")));
         assert!(own.matches(&canonical_dir.join("devmap.sqlite.artifacts.json.1234.1.tmp")));
+        assert!(own.matches(&canonical_dir.join("devmap.sqlite.csr")));
+        assert!(own.matches(&canonical_dir.join(".devmap.sqlite.csr.tmp-1234-0")));
+        assert!(!own.matches(&canonical_dir.join("devmap.sqlite.csr.py")));
+        assert!(!own.matches(&canonical_dir.join("devmap.sqlite.csr_sources/lib.rs")));
         assert!(!own.matches(&canonical_dir.join("lib.rs")));
         assert!(!own.matches(&canonical_dir.join("package.json")));
 
