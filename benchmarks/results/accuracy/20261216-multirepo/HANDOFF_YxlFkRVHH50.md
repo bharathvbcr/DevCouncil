@@ -4,9 +4,9 @@
 
 After fixing benign non-symbol diff-line attribution in `dc-regress`, separating non-fatal per-seed walk caveats in `dc-regress-store`, and updating `benchmarks/accuracy/run_accuracy.py` to seed qualified `def_file::symbol` queries first, we re-ran the pinned 113-commit multi-repo accuracy corpus (`BurntSushi/ripgrep`, `uber-go/zap`, `colinhacks/zod`) at DevCouncil HEAD.
 
-All three languages remain below the 80% `devmap impact` micro-recall gate, and `unresolved_namesakes` diagnostics confirm that genuine resolver and extractor gaps—not harness seeding—account for the remaining recall deficit:
+All three languages remain below the 80% `devmap impact` micro-recall gate, and `unresolved_namesakes` diagnostics provide candidate evidence that genuine resolver and extractor gaps—not harness seeding—account for a large share of the remaining recall deficit (note that namesake totals are an unverified candidate upper bound until each callee is confirmed to belong to the workspace rather than an external dependency):
 
-| Repository (Language) | Cases | `devmap impact` Recall | `devmap impact` (+ `unresolved_namesakes`) | Recoverable from Namesakes | Zero-TP Cases | `walk_incomplete` |
+| Repository (Language) | Cases | `devmap impact` Recall | `devmap impact` (+ `unresolved_namesakes` candidates) | Candidate Recall Ceiling | Zero-TP Cases | `walk_incomplete` |
 |---|---:|---:|---:|---:|---:|---:|
 | `BurntSushi/ripgrep` (Rust) | 40 | 44.3% (27/61) | 55.7% (34/61) | +11.4 pp | 17/40 | 100.0% (40/40) |
 | `uber-go/zap` (Go) | 33 | 55.4% (31/56) | 76.8% (43/56) | +21.4 pp | 7/33 | 69.7% (23/33) |
@@ -39,9 +39,9 @@ Data source: `benchmarks/results/accuracy/20261216-multirepo/measurements.jsonl`
 - **Observed failure patterns:**
   1. **Intra-module interface & cross-package method calls misclassified as `external`:** Calls on interface-typed receivers (`arr.AppendByteString`, `co.Enabled`, `o.Enabled`, `enc.AddString` in `zap-blast-011`, `zap-blast-017`, `zap-blast-022`) are logged as `external` instead of resolving to implementing types in the same Go module.
   2. **Local interface/encoder receivers (`uninferred_receiver`):** `enc.EncodeEntry` and `json.EncodeEntry` in benchmark and test files (`zap-blast-018`).
-- **Expected impact:** Resolving Go interface-method dispatch within the same module can lift `zap` recall from **55.4%** toward **76.8%+**.
+- **Candidate impact ceiling:** Resolving Go interface-method dispatch within the same module has a candidate recovery ceiling from **55.4%** toward **76.8%** (subject to verifying each candidate callee is intra-module).
 
-### C. Rust (`BurntSushi/ripgrep`) — 44.3% recall (+11.4 pp recoverable via `unresolved_namesakes`)
+### C. Rust (`BurntSushi/ripgrep`) — 44.3% recall (+11.4 pp candidate ceiling via `unresolved_namesakes`)
 
 - **Unresolved site classifications (`unresolved_namesakes`):**
   - `uninferred_receiver`: **108** sites
@@ -51,13 +51,13 @@ Data source: `benchmarks/results/accuracy/20261216-multirepo/measurements.jsonl`
 - **Top missed symbols (by FN):** `regex` (5), `empty` (4), `files` (3), `encoding` (3), `long_version` (2), `matches` (2), `read_dir` (1), `alias` (1).
 - **Observed failure patterns:**
   1. **Field-projected & chained `self` receivers (`uninferred_receiver`, 108 sites):** Tuple-struct and field-projected receivers such as `self.0.dir.as_path()` (`ripgrep-blast-003`) and `self.wtr.into_inner()` (`ripgrep-blast-011`) fail receiver type propagation.
-  2. **Workspace cross-crate calls misclassified as `external` (24 sites):** Calls like `Hir::empty` and `Seq::empty` across Cargo workspace crates (`ripgrep-blast-010`).
+  2. **Unverified `external`-classified namesake sites (24 candidate sites):** Some `external`-classified namesake sites are genuinely external dependencies (for example, `Hir::empty` and `Seq::empty` in `ripgrep-blast-010` resolve to the external `regex_syntax` crate rather than `HyperlinkPattern::empty` and add 0 TP / 3 FP); remaining `external` sites should be audited individually before treating them as workspace cross-crate failures.
   3. **Bare/module-path calls (`unresolved`, 39 sites):** Free/module-level calls such as `files` in `crates/core/main.rs` (`ripgrep-blast-004`).
 
 ## 3. Recommended Priority Order for `YxlFkRVHH50`
 
-1. **Go intra-module interface & cross-package method resolution** (highest ROI: +21.4 pp on `zap`, smallest surface).
-2. **Rust field-projection (`self.field.method()`, `self.0.field.method()`) and Cargo workspace cross-crate resolution** (+11.4 pp on `ripgrep`, 108 `uninferred_receiver` sites).
+1. **Go intra-module interface & cross-package method resolution** (highest candidate ROI: up to +21.4 pp on `zap`, smallest surface).
+2. **Rust field-projection (`self.field.method()`, `self.0.field.method()`) and bare/module-path resolution** (up to +11.4 pp candidate ceiling on `ripgrep`, 108 `uninferred_receiver` + 39 `unresolved` sites).
 3. **TypeScript barrel/namespace re-export resolution (`export * as ...`), fluent chain return-type propagation, and factory `export const X = $constructor(...)` extraction** (addresses the 33/40 zero-TP cases on `zod`).
 
 ## 4. Reproducing & Verifying Gains

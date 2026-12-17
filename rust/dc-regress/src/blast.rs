@@ -1056,8 +1056,26 @@ fn place_file<G: CodeGraph>(
         }
         if !hit {
             let (nearest_symbol, lines_away) = nearest_to(&placed, range);
-            let non_symbol_kind =
-                classify_outside_symbol_range(&resolved.content, range.start_line, range.end_line);
+            let non_symbol_kind = if range.deletion_only {
+                // Pure deletions only give post-image boundary lines; we
+                // cannot verify that the removed lines were benign.
+                None
+            } else {
+                let language = devmap_extract::languages::detect_language(Path::new(&file.path));
+                let scan_start = placed
+                    .iter()
+                    .filter(|(_, end, _)| *end < range.start_line)
+                    .map(|(_, end, _)| end.saturating_add(1))
+                    .max()
+                    .unwrap_or(1);
+                classify_outside_symbol_range(
+                    &resolved.content,
+                    language,
+                    scan_start,
+                    range.start_line,
+                    range.end_line,
+                )
+            };
             unattributed.push(UnattributedChange {
                 path: file.path.clone(),
                 start_line: range.start_line,
@@ -1088,18 +1106,90 @@ fn is_benign_unattributed(entry: &UnattributedChange, has_seeds: bool) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CommentSyntax {
+    slash_slash: bool,
+    hash: bool,
+    dash_dash: bool,
+    c_block: bool,
+    is_go: bool,
+}
+
+fn comment_syntax_for_language(language: &str) -> CommentSyntax {
+    match language {
+        "rust" | "c" | "cpp" | "objc" | "cuda" | "csharp" | "java" | "kotlin" | "scala"
+        | "swift" | "dart" | "javascript" | "typescript" | "tsx" | "protobuf" | "solidity"
+        | "php" => CommentSyntax {
+            slash_slash: true,
+            hash: false,
+            dash_dash: false,
+            c_block: true,
+            is_go: false,
+        },
+        "go" => CommentSyntax {
+            slash_slash: true,
+            hash: false,
+            dash_dash: false,
+            c_block: true,
+            is_go: true,
+        },
+        "python" | "ruby" | "shell" | "r" | "nix" | "powershell" | "makefile" | "yaml" | "toml" => {
+            CommentSyntax {
+                slash_slash: false,
+                hash: true,
+                dash_dash: false,
+                c_block: false,
+                is_go: false,
+            }
+        }
+        "hcl" => CommentSyntax {
+            slash_slash: true,
+            hash: true,
+            dash_dash: false,
+            c_block: true,
+            is_go: false,
+        },
+        "sql" | "lua" | "luau" | "lean" => CommentSyntax {
+            slash_slash: false,
+            hash: false,
+            dash_dash: true,
+            c_block: language == "sql",
+            is_go: false,
+        },
+        "css" => CommentSyntax {
+            slash_slash: false,
+            hash: false,
+            dash_dash: false,
+            c_block: true,
+            is_go: false,
+        },
+        _ => CommentSyntax {
+            slash_slash: false,
+            hash: false,
+            dash_dash: false,
+            c_block: false,
+            is_go: false,
+        },
+    }
+}
+
 /// Classify a 1-based inclusive line range that fell outside every symbol span
 /// as benign whitespace, comment, or non-re-export import lines. Returns `None`
 /// if any line in the range contains executable/declarative code such as a
-/// top-level constant, static, re-export, attribute, or macro invocation.
+/// top-level constant, static, re-export, attribute, preprocessor directive,
+/// or macro invocation.
 fn classify_outside_symbol_range(
     content: &str,
+    language: &str,
+    scan_start: u32,
     start_line: u32,
     end_line: u32,
 ) -> Option<NonSymbolKind> {
     if start_line == 0 || end_line < start_line {
         return None;
     }
+    let syntax = comment_syntax_for_language(language);
+    let scan_start = scan_start.max(1).min(start_line);
     let mut in_block_comment = false;
     let mut import_block_depth: usize = 0;
     let mut import_block_open = '(';
@@ -1110,17 +1200,31 @@ fn classify_outside_symbol_range(
 
     for (idx, raw_line) in content.lines().enumerate() {
         let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        if line_no < scan_start {
+            continue;
+        }
         if line_no > end_line {
             break;
         }
         let in_target = line_no >= start_line && line_no <= end_line;
         let trimmed = raw_line.trim();
 
+        // If a preceding non-comment line in the gap contains a multiline
+        // raw/template string delimiter, lexical context for `/*` scanning is
+        // uncertain; fail closed rather than misclassifying code as a comment.
+        if !in_target
+            && !in_block_comment
+            && !is_single_line_comment(trimmed, syntax)
+            && contains_multiline_string_delimiter(trimmed)
+        {
+            return None;
+        }
+
         let line_kind = if in_block_comment {
             if let Some(pos) = trimmed.find("*/") {
                 in_block_comment = false;
                 let rest = trimmed[pos + 2..].trim();
-                if rest.is_empty() || is_single_line_comment(rest) {
+                if rest.is_empty() || is_single_line_comment(rest, syntax) {
                     Some(NonSymbolKind::Comment)
                 } else {
                     None
@@ -1130,12 +1234,13 @@ fn classify_outside_symbol_range(
             }
         } else if trimmed.is_empty() {
             Some(NonSymbolKind::Whitespace)
-        } else if is_single_line_comment(trimmed) {
+        } else if is_single_line_comment(trimmed, syntax) {
             Some(NonSymbolKind::Comment)
-        } else if let Some(after_open) = trimmed.strip_prefix("/*") {
+        } else if syntax.c_block && trimmed.starts_with("/*") {
+            let after_open = &trimmed[2..];
             if let Some(pos) = after_open.find("*/") {
                 let rest = after_open[pos + 2..].trim();
-                if rest.is_empty() || is_single_line_comment(rest) {
+                if rest.is_empty() || is_single_line_comment(rest, syntax) {
                     Some(NonSymbolKind::Comment)
                 } else {
                     None
@@ -1145,13 +1250,24 @@ fn classify_outside_symbol_range(
                 Some(NonSymbolKind::Comment)
             }
         } else if import_block_depth > 0 {
-            let opens = trimmed.matches(import_block_open).count();
-            let closes = trimmed.matches(import_block_close).count();
-            import_block_depth = import_block_depth
-                .saturating_add(opens)
-                .saturating_sub(closes);
-            Some(NonSymbolKind::Import)
-        } else if is_import_start(trimmed) {
+            if is_side_effect_import_entry(trimmed, language) {
+                None
+            } else if let Some(valid) = advance_import_block(
+                trimmed,
+                &mut import_block_depth,
+                import_block_open,
+                import_block_close,
+                syntax,
+            ) {
+                if valid {
+                    Some(NonSymbolKind::Import)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if is_import_start(trimmed, language) {
             // Track multi-line import blocks (with nesting) such as Go
             // `import ( ... )`, Rust `use foo::{ a::{B, C}, };`, or JS/TS
             // `import { ... } from '...'`.
@@ -1167,12 +1283,17 @@ fn classify_outside_symbol_range(
                 import_block_depth = paren_net;
                 import_block_open = '(';
                 import_block_close = ')';
+                Some(NonSymbolKind::Import)
             } else if brace_net > 0 {
                 import_block_depth = brace_net;
                 import_block_open = '{';
                 import_block_close = '}';
+                Some(NonSymbolKind::Import)
+            } else if has_only_import_statement(trimmed, syntax) {
+                Some(NonSymbolKind::Import)
+            } else {
+                None
             }
-            Some(NonSymbolKind::Import)
         } else {
             None
         };
@@ -1200,27 +1321,121 @@ fn classify_outside_symbol_range(
     }
 }
 
-fn is_single_line_comment(trimmed: &str) -> bool {
-    trimmed.starts_with("//")
-        || trimmed.starts_with("--")
-        || (trimmed.starts_with('#')
-            && !trimmed.starts_with("#[")
-            && !trimmed.starts_with("#![")
-            && !trimmed.starts_with("#include"))
+fn contains_multiline_string_delimiter(trimmed: &str) -> bool {
+    trimmed.contains("r#\"")
+        || trimmed.contains("r##\"")
+        || trimmed.contains("\"\"\"")
+        || trimmed.contains("'''")
+        || trimmed.contains('`')
 }
 
-fn is_import_start(trimmed: &str) -> bool {
-    // Exclude re-exports (`pub use`, `export ...`) so public API surface edits
-    // remain unattributed when outside symbol spans.
-    trimmed.starts_with("use ")
-        || trimmed.starts_with("extern crate ")
-        || trimmed.starts_with("import ")
-        || trimmed.starts_with("import(")
-        || trimmed.starts_with("import{")
-        || (trimmed.starts_with("from ") && trimmed.contains(" import "))
-        || trimmed.starts_with("using ")
-        || trimmed.starts_with("#include ")
-        || trimmed.starts_with("#include<")
+fn is_single_line_comment(trimmed: &str, syntax: CommentSyntax) -> bool {
+    if syntax.slash_slash && trimmed.starts_with("//") {
+        // Go build constraints and compiler directives (`//go:build`,
+        // `// +build`, `//go:embed`, `//go:generate`, `//go:linkname`) affect
+        // compilation and are not benign comments.
+        if syntax.is_go && (trimmed.starts_with("//go:") || trimmed.starts_with("// +build")) {
+            return false;
+        }
+        return true;
+    }
+    if syntax.dash_dash && trimmed.starts_with("--") {
+        return true;
+    }
+    if syntax.hash && trimmed.starts_with('#') && !trimmed.starts_with("#!") {
+        return true;
+    }
+    false
+}
+
+/// Validate that a single-line import statement does not carry a second
+/// statement (e.g. `use std::fmt; pub use crate::inner::Thing;`) after `;`.
+fn has_only_import_statement(trimmed: &str, syntax: CommentSyntax) -> bool {
+    if let Some((_, after_semi)) = trimmed.split_once(';') {
+        let rest = after_semi.trim();
+        return rest.is_empty() || is_single_line_comment(rest, syntax);
+    }
+    true
+}
+
+/// Advance a multi-line import block by one line. Returns `Some(true)` if the
+/// line (and any text after the closing delimiter) is strictly part of the
+/// import statement, or `Some(false)` / `None` if trailing executable code is
+/// present.
+fn advance_import_block(
+    trimmed: &str,
+    depth: &mut usize,
+    open: char,
+    close: char,
+    syntax: CommentSyntax,
+) -> Option<bool> {
+    let mut close_byte_idx: Option<usize> = None;
+    for (byte_idx, ch) in trimmed.char_indices() {
+        if ch == open {
+            *depth = depth.saturating_add(1);
+        } else if ch == close {
+            *depth = depth.saturating_sub(1);
+            if *depth == 0 {
+                close_byte_idx = Some(byte_idx);
+                break;
+            }
+        }
+    }
+    if let Some(idx) = close_byte_idx {
+        let rest = trimmed[idx + close.len_utf8()..].trim();
+        if rest.is_empty() || rest == ";" || is_single_line_comment(rest, syntax) {
+            return Some(true);
+        }
+        // JS/TS closing brace tail: `} from "./mod";`
+        if close == '}' && rest.starts_with("from ") {
+            return Some(has_only_import_statement(rest, syntax));
+        }
+        // Trailing `; // comment` after closing delimiter.
+        if let Some(after_semi) = rest.strip_prefix(';') {
+            let tail = after_semi.trim();
+            return Some(tail.is_empty() || is_single_line_comment(tail, syntax));
+        }
+        return Some(false);
+    }
+    // Still inside the multi-line import block: reject any embedded `;`
+    // followed by non-comment code.
+    Some(has_only_import_statement(trimmed, syntax))
+}
+
+fn is_side_effect_import_entry(trimmed: &str, language: &str) -> bool {
+    language == "go" && (trimmed.starts_with("_ \"") || trimmed.starts_with("_ `"))
+}
+
+fn is_import_start(trimmed: &str, language: &str) -> bool {
+    // Exclude re-exports (`pub use`, `export ...`) and side-effect imports
+    // (`import _ "..."` in Go, bare `import "..."` in JS/TS) so public API and
+    // module-init edits remain unattributed when outside symbol spans.
+    match language {
+        "rust" => trimmed.starts_with("use ") || trimmed.starts_with("extern crate "),
+        "go" => {
+            if trimmed.starts_with("import _ ") || trimmed.starts_with("import _\"") {
+                return false;
+            }
+            trimmed.starts_with("import ") || trimmed.starts_with("import(")
+        }
+        "javascript" | "typescript" | "tsx" => {
+            if trimmed.starts_with("import \"") || trimmed.starts_with("import '") {
+                return false;
+            }
+            trimmed.starts_with("import ") || trimmed.starts_with("import{")
+        }
+        "python" => {
+            trimmed.starts_with("import ")
+                || (trimmed.starts_with("from ") && trimmed.contains(" import "))
+        }
+        "java" | "kotlin" | "scala" | "dart" | "swift" => trimmed.starts_with("import "),
+        "csharp" => trimmed.starts_with("using "),
+        "c" | "cpp" | "objc" | "cuda" => {
+            trimmed.starts_with("#include ") || trimmed.starts_with("#include<")
+        }
+        "php" => trimmed.starts_with("use "),
+        _ => false,
+    }
 }
 
 /// Seed all indexed symbols from a deleted or pure-renamed file.

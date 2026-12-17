@@ -243,18 +243,61 @@ impl<'a> StoreGraph<'a> {
         &self.repo
     }
 
-    /// Returns `true` when `target` names a symbol or file node known to this
-    /// graph (as opposed to an unknown or unindexed symbol ID).
     fn is_known_symbol(&self, target: &str) -> bool {
         if self.file_nodes.contains(target) {
             return true;
         }
-        let Some(file) = file_of(target) else {
+        file_of(target).is_some_and(|file| {
+            self.by_file
+                .get(file)
+                .is_some_and(|symbols| symbols.iter().any(|s| s.qualified_name == target))
+        })
+    }
+
+    /// Returns `true` only when `target` names a symbol or file node known to
+    /// this graph AND its defining file is cleanly indexed by a call-capable
+    /// extractor (not missing from the store, not call-blind, and not
+    /// partial/failed/fallback).
+    ///
+    /// `devmap-query` puts not-indexed and call-blind seeds into
+    /// `unmatched_targets` alongside zero-inbound-edge seeds. Downgrading a
+    /// call-blind or non-clean seed to a `seed_without_inbound_edges` caveat
+    /// would falsely report `complete: true` when callers could not be
+    /// extracted at all.
+    fn is_known_call_indexed_symbol(&self, target: &str) -> bool {
+        if !self.is_known_symbol(target) {
             return false;
+        }
+        let file = file_of(target).unwrap_or(target);
+        let stored = match self.stacked {
+            Some(stacked) => stacked.latest_file(file).ok().flatten(),
+            None => self.store.latest_file(file).ok().flatten(),
         };
-        self.by_file
-            .get(file)
-            .is_some_and(|symbols| symbols.iter().any(|s| s.qualified_name == target))
+        stored.is_some_and(|file| file.is_clean_call_indexed())
+    }
+
+    /// Collect seeded file paths that are known to this graph but lack clean
+    /// call extraction (call-blind languages or non-clean parse outcomes).
+    fn non_call_indexed_seed_files(&self, seeds: &[String]) -> BTreeSet<String> {
+        let mut files = BTreeSet::new();
+        let mut checked = BTreeSet::new();
+        for seed in seeds {
+            if !self.is_known_symbol(seed) {
+                continue;
+            }
+            let file = file_of(seed).unwrap_or(seed.as_str());
+            if !checked.insert(file) {
+                continue;
+            }
+            let stored = match self.stacked {
+                Some(stacked) => stacked.latest_file(file).ok().flatten(),
+                None => self.store.latest_file(file).ok().flatten(),
+            };
+            if !stored.is_some_and(|f| f.is_clean_call_indexed()) {
+                files.insert(file.to_string());
+            }
+        }
+        files
     }
 
     /// The blob id of `file` as of the indexed commit.
@@ -515,7 +558,7 @@ impl CodeGraph for StoreGraph<'_> {
         let mut unknown_unmatched: BTreeSet<String> = BTreeSet::new();
         let mut known_zero_inbound: BTreeSet<String> = BTreeSet::new();
         let mut omitted_nodes: usize = 0;
-        let all_seeds_known = seeds.iter().all(|s| self.is_known_symbol(s));
+        let all_seeds_known = seeds.iter().all(|s| self.is_known_call_indexed_symbol(s));
 
         // One multi-seed walk. A seed set of hundreds is the normal case for a
         // change, so `impact_layered_many` walks every seed at once and bands
@@ -557,11 +600,11 @@ impl CodeGraph for StoreGraph<'_> {
                         &mut seen_caveat_messages,
                     );
                 }
-                // Separate genuinely unknown targets (which remain hard
-                // incompleteness) from known indexed symbols that simply have
-                // zero inbound edges in the call graph.
+                // Separate genuinely unknown, not-indexed, or call-blind
+                // targets (which remain hard incompleteness) from cleanly
+                // call-indexed symbols that simply have zero inbound edges.
                 for target in &layered.blast_radius.unmatched_targets {
-                    if self.is_known_symbol(target) {
+                    if self.is_known_call_indexed_symbol(target) {
                         known_zero_inbound.insert(target.clone());
                     } else {
                         unknown_unmatched.insert(target.clone());
@@ -590,6 +633,10 @@ impl CodeGraph for StoreGraph<'_> {
             }
         }
         if let Some(note) = format_unmatched_targets("inbound walk", &unknown_unmatched) {
+            collector.push_reason(note);
+        }
+        if let Some(note) = format_non_call_indexed_files(&self.non_call_indexed_seed_files(seeds))
+        {
             collector.push_reason(note);
         }
         if !known_zero_inbound.is_empty() {
@@ -667,7 +714,7 @@ impl CodeGraph for StoreGraph<'_> {
         };
 
         for chunk in seeds.chunks(devmap_query::MAX_NEIGHBOR_TARGETS) {
-            let chunk_all_known = chunk.iter().all(|s| self.is_known_symbol(s));
+            let chunk_all_known = chunk.iter().all(|s| self.is_known_call_indexed_symbol(s));
             let report = match preloaded_test_symbols.as_ref() {
                 Some(symbols) => engine.affected_tests_with_symbols(
                     chunk,
@@ -716,7 +763,7 @@ impl CodeGraph for StoreGraph<'_> {
                 );
             }
             for target in &report.blast_radius.unmatched_targets {
-                if self.is_known_symbol(target) {
+                if self.is_known_call_indexed_symbol(target) {
                     known_zero_inbound.insert(target.clone());
                 } else {
                     unknown_unmatched.insert(target.clone());
@@ -737,6 +784,10 @@ impl CodeGraph for StoreGraph<'_> {
             }
         }
         if let Some(note) = format_unmatched_targets("affected-tests walk", &unknown_unmatched) {
+            collector.push_reason(note);
+        }
+        if let Some(note) = format_non_call_indexed_files(&self.non_call_indexed_seed_files(seeds))
+        {
             collector.push_reason(note);
         }
         if !known_zero_inbound.is_empty() {
@@ -805,6 +856,26 @@ impl CodeGraph for StoreGraph<'_> {
 
 fn is_no_target_matched_reason(reason: &str) -> bool {
     reason.to_ascii_lowercase().contains("no target matched")
+}
+
+fn format_non_call_indexed_files(files: &BTreeSet<String>) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    const SAMPLE_CAP: usize = 3;
+    let sample: Vec<&str> = files.iter().take(SAMPLE_CAP).map(String::as_str).collect();
+    let overflow = files.len().saturating_sub(SAMPLE_CAP);
+    if overflow > 0 {
+        Some(format!(
+            "seeded file(s) lack clean call extraction (call-blind or non-clean parse): {} (+{overflow} more)",
+            sample.join(", ")
+        ))
+    } else {
+        Some(format!(
+            "seeded file(s) lack clean call extraction (call-blind or non-clean parse): {}",
+            sample.join(", ")
+        ))
+    }
 }
 
 /// Partition semicolon-delimited `walk_incomplete` clauses from `devmap-query`
@@ -1794,6 +1865,121 @@ mod tests {
                     .any(|c| c.kind == "unresolved_namesakes"),
                 "expected structured unresolved_namesakes caveat: {:#?}",
                 report.walk_caveats
+            );
+
+            drop(graph);
+            drop(store);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn call_blind_and_not_indexed_seeds_remain_incomplete_not_caveats() {
+            let root = temp_dir("call-blind-seed");
+            fs::create_dir_all(root.join("src")).unwrap();
+            let cfml_v1 =
+                "<cfcomponent>\n  <cffunction name=\"region\">\n  </cffunction>\n</cfcomponent>\n";
+            let cfml_v2 = "<cfcomponent>\n  <cffunction name=\"region\">\n    <cfreturn 1>\n  </cffunction>\n</cfcomponent>\n";
+            let rust_src = "pub fn orphan_fn(x: i32) -> i32 {\n    x + 1\n}\n";
+            fs::write(root.join("src/util.cfc"), cfml_v1).unwrap();
+            fs::write(root.join("src/lib.rs"), rust_src).unwrap();
+
+            git(&root, &["init", "-b", "main"]);
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-m", "initial"]);
+            let c1 = git(&root, &["rev-parse", "HEAD"]);
+
+            fs::write(root.join("src/util.cfc"), cfml_v2).unwrap();
+            git(&root, &["add", "src/util.cfc"]);
+            git(&root, &["commit", "-m", "edit call-blind cfml"]);
+            let c2 = git(&root, &["rev-parse", "HEAD"]);
+
+            // Build a real CFML extraction (clean parse, call-blind language)
+            // with a declared function symbol spanning the file, plus a clean
+            // Rust file whose orphan function genuinely has zero callers.
+            let mut cfml_ext = devmap_extract::extract_file("src/util.cfc", cfml_v2);
+            assert_eq!(cfml_ext.language, "cfml");
+            assert!(
+                cfml_ext.is_call_blind(),
+                "fixture assumption: CFML must be call-blind"
+            );
+            let mut cfml_sym = cfml_ext.symbols[0].clone();
+            cfml_sym.name = "region".to_string();
+            cfml_sym.qualified_name = "src/util.cfc::region".to_string();
+            cfml_sym.kind = devmap_extract::model::SymbolKind::Function;
+            cfml_ext.symbols.push(cfml_sym);
+
+            let rust_ext = devmap_extract::extract_file("src/lib.rs", rust_src);
+            assert!(!rust_ext.is_call_blind());
+
+            let extractions = vec![cfml_ext, rust_ext];
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&extractions);
+            let resolution = resolver.resolve_all(&extractions).unwrap();
+            let analysis = devmap_analyze::analyze(&extractions, &resolution);
+
+            let db_path = root.join(".devmap").join("store.sqlite");
+            fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let store = Store::open(&db_path).unwrap();
+            let canon = root.canonicalize().unwrap();
+            store.bind_repo_root(&canon).unwrap();
+            store
+                .save_generation_with_metadata(
+                    &extractions,
+                    &resolution,
+                    &analysis,
+                    GenerationWriteOpts::default(),
+                    &c2,
+                )
+                .unwrap();
+
+            let graph = StoreGraph::new(&store, &root).unwrap();
+
+            // 1. Call-blind seed must stay hard WalkCompleteness::Incomplete
+            //    in both impacted() and affected_tests() — never downgraded to
+            //    a seed_without_inbound_edges caveat.
+            let (_, impact_completeness) = graph.impacted(&["src/util.cfc::region".to_string()], 3);
+            assert!(
+                impact_completeness.is_incomplete(),
+                "call-blind seed must remain Incomplete in impacted(): {impact_completeness:?}"
+            );
+            let (_, tests_completeness) =
+                graph.affected_tests(&["src/util.cfc::region".to_string()], 3);
+            assert!(
+                tests_completeness.is_incomplete(),
+                "call-blind seed must remain Incomplete in affected_tests(): {tests_completeness:?}"
+            );
+
+            // 2. End-to-end blast over the CFML edit must report complete: false
+            //    and no seed_without_inbound_edges caveat.
+            let report = dc_regress::blast(&root, &graph, &c1, &c2, 3);
+            assert!(
+                !report.complete,
+                "blast touching a call-blind seed must report complete: false: {report:#?}"
+            );
+            assert!(
+                !report
+                    .walk_caveats
+                    .iter()
+                    .any(|c| c.kind == "seed_without_inbound_edges"),
+                "call-blind seed must not be downgraded into seed_without_inbound_edges caveat: {:#?}",
+                report.walk_caveats
+            );
+
+            // 3. Not-indexed seed must stay hard WalkCompleteness::Incomplete.
+            let (_, missing_completeness) =
+                graph.impacted(&["src/not_indexed.rs::ghost".to_string()], 3);
+            assert!(
+                missing_completeness.is_incomplete(),
+                "not-indexed seed must remain Incomplete: {missing_completeness:?}"
+            );
+
+            // 4. Cleanly call-indexed Rust orphan with 0 inbound callers is
+            //    still downgraded to CompleteWithCaveats (seed_without_inbound_edges).
+            let (_, orphan_completeness) =
+                graph.impacted(&["src/lib.rs::orphan_fn".to_string()], 3);
+            assert!(
+                !orphan_completeness.is_incomplete(),
+                "cleanly call-indexed zero-caller Rust seed should be CompleteWithCaveats: {orphan_completeness:?}"
             );
 
             drop(graph);

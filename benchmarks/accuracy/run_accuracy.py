@@ -444,7 +444,9 @@ def run_devmap_suspects(
             try:
                 data2 = json.loads(proc2.stdout)
                 u2 = [u.get("kind", "") for u in (data2.get("unavailable") or []) if isinstance(u, dict)]
-                if "symptom_not_found" not in u2 and "symptom_ambiguous" not in u2:
+                if "symptom_not_found" not in u2 and (
+                    "symptom_ambiguous" not in u2 or "symptom_not_found" in unavail_kinds
+                ):
                     data = data2
                     unavail_kinds = u2
                     query = fallback

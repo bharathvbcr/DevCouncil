@@ -153,6 +153,31 @@ class AccuracyMetricsTest(unittest.TestCase):
         self.assertEqual(parsed["seeded_caller_files"], ["src/edited_caller.rs"])
         self.assertEqual(parsed["walk_caveats"], ["seed_without_inbound_edges"])
 
+    def test_run_devmap_suspects_retains_ambiguous_bare_fallback(self) -> None:
+        from unittest import mock
+        import subprocess
+        from pathlib import Path
+
+        primary_proc = subprocess.CompletedProcess(
+            args=["devmap"],
+            returncode=0,
+            stdout='{"complete": false, "suspects": [], "unavailable": [{"kind": "symptom_not_found"}]}',
+            stderr="",
+        )
+        fallback_proc = subprocess.CompletedProcess(
+            args=["devmap"],
+            returncode=0,
+            stdout='{"complete": false, "suspects": [], "unavailable": [{"kind": "symptom_ambiguous"}]}',
+            stderr="",
+        )
+        with mock.patch.object(ra, "run_cmd", side_effect=[primary_proc, fallback_proc]):
+            res = ra.run_devmap_suspects(
+                Path("devmap"), Path("db"), Path("wt"), "Enabled", "a.go", "abc123"
+            )
+        self.assertEqual(res["query"], "Enabled")
+        self.assertEqual(res["unavailable"], ["symptom_ambiguous"])
+        self.assertFalse(res["refused"])
+
 
 if __name__ == "__main__":
     unittest.main()
