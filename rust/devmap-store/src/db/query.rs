@@ -4522,6 +4522,652 @@ impl Store {
         Ok(Some(routes))
     }
 
+    /// Execute a node-only Cypher query directly in SQLite without loading all
+    /// graph nodes into Rust memory or joining `file_payloads`.
+    ///
+    /// Returns `Ok(Some((rows, total)))` in exact `code_graph.rs` order
+    /// (`path ASC`, symbols by `(qualified_name, span_start, span_end)` before
+    /// routes by `ord_in_file`, keeping the first row per duplicate `id`), or
+    /// `Ok(None)` if cancelled via `stop`.
+    pub fn cypher_query_nodes(
+        &self,
+        name_needle_ascii_lower: Option<&str>,
+        limit: usize,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<(Vec<super::CypherNodeRow>, usize)>> {
+        if stop() {
+            return Ok(None);
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, _gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Some((Vec::new(), 0)));
+        };
+        let has_routes = Self::relation_is_table(&snapshot, "payload_routes")?
+            && snapshot.query_row(
+                "SELECT EXISTS(
+                    SELECT 1
+                      FROM file_rows r
+                      JOIN payload_routes pr ON pr.payload_id = r.payload_id
+                     WHERE r.valid_to IS NULL
+                 )",
+                [],
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
+            )?;
+        if stop() {
+            return Ok(None);
+        }
+
+        // 1. Exact deduplicated total count pushed into SQLite.
+        let total: i64 = match (has_routes, name_needle_ascii_lower) {
+            (false, None) => snapshot.query_row(
+                "SELECT COUNT(DISTINCT n.qualified_name)
+                   FROM file_rows r
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE r.valid_to IS NULL",
+                [],
+                |row| row.get(0),
+            )?,
+            (false, Some(needle)) => snapshot.query_row(
+                "SELECT COUNT(DISTINCT n.qualified_name)
+                   FROM file_rows r
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE r.valid_to IS NULL
+                    AND INSTR(lower(n.name), ?1) > 0",
+                params![needle],
+                |row| row.get(0),
+            )?,
+            (true, None) => snapshot.query_row(
+                "SELECT COUNT(DISTINCT id) FROM (
+                    SELECT n.qualified_name AS id
+                      FROM file_rows r
+                      JOIN payload_nodes n ON n.payload_id = r.payload_id
+                     WHERE r.valid_to IS NULL
+                    UNION ALL
+                    SELECT pr.node_id AS id
+                      FROM file_rows r
+                      JOIN payload_routes pr ON pr.payload_id = r.payload_id
+                     WHERE r.valid_to IS NULL
+                 )",
+                [],
+                |row| row.get(0),
+            )?,
+            (true, Some(needle)) => snapshot.query_row(
+                "SELECT COUNT(DISTINCT id) FROM (
+                    SELECT n.qualified_name AS id
+                      FROM file_rows r
+                      JOIN payload_nodes n ON n.payload_id = r.payload_id
+                     WHERE r.valid_to IS NULL
+                       AND INSTR(lower(n.name), ?1) > 0
+                    UNION ALL
+                    SELECT pr.node_id AS id
+                      FROM file_rows r
+                      JOIN payload_routes pr ON pr.payload_id = r.payload_id
+                     WHERE r.valid_to IS NULL
+                       AND INSTR(lower(pr.http_method || ' ' || pr.path_pattern), ?1) > 0
+                 )",
+                params![needle],
+                |row| row.get(0),
+            )?,
+        };
+        if stop() {
+            return Ok(None);
+        }
+        if total <= 0 || limit == 0 {
+            return Ok(Some((Vec::new(), total.max(0) as usize)));
+        }
+
+        // 2. Stream rows in exact `code_graph.rs` order, stopping as soon as
+        // `limit` distinct node IDs are collected.
+        let mut out = Vec::with_capacity(limit.min(total as usize));
+        let mut seen: HashSet<String> = HashSet::with_capacity(limit.min(total as usize));
+        let mut scanned = 0usize;
+
+        let sql = match (has_routes, name_needle_ascii_lower.is_some()) {
+            (false, false) => {
+                "SELECT n.qualified_name, n.name, p.path, n.kind
+                   FROM file_rows r
+                   JOIN paths p ON p.id = r.file_id
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE r.valid_to IS NULL
+                  ORDER BY p.path ASC, n.qualified_name ASC, n.span_start ASC, n.span_end ASC"
+            }
+            (false, true) => {
+                "SELECT n.qualified_name, n.name, p.path, n.kind
+                   FROM file_rows r
+                   JOIN paths p ON p.id = r.file_id
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE r.valid_to IS NULL
+                    AND INSTR(lower(n.name), ?1) > 0
+                  ORDER BY p.path ASC, n.qualified_name ASC, n.span_start ASC, n.span_end ASC"
+            }
+            (true, false) => {
+                "SELECT id, name, path, kind FROM (
+                    SELECT p.path AS path, 0 AS is_route,
+                           n.qualified_name AS k1, n.span_start AS k2, n.span_end AS k3,
+                           n.qualified_name AS id, n.name AS name, n.kind AS kind
+                      FROM file_rows r
+                      JOIN paths p ON p.id = r.file_id
+                      JOIN payload_nodes n ON n.payload_id = r.payload_id
+                     WHERE r.valid_to IS NULL
+                    UNION ALL
+                    SELECT p.path AS path, 1 AS is_route,
+                           '' AS k1, pr.ord_in_file AS k2, 0 AS k3,
+                           pr.node_id AS id,
+                           (pr.http_method || ' ' || pr.path_pattern) AS name,
+                           'Route' AS kind
+                      FROM file_rows r
+                      JOIN paths p ON p.id = r.file_id
+                      JOIN payload_routes pr ON pr.payload_id = r.payload_id
+                     WHERE r.valid_to IS NULL
+                 )
+                 ORDER BY path ASC, is_route ASC, k1 ASC, k2 ASC, k3 ASC"
+            }
+            (true, true) => {
+                "SELECT id, name, path, kind FROM (
+                    SELECT p.path AS path, 0 AS is_route,
+                           n.qualified_name AS k1, n.span_start AS k2, n.span_end AS k3,
+                           n.qualified_name AS id, n.name AS name, n.kind AS kind
+                      FROM file_rows r
+                      JOIN paths p ON p.id = r.file_id
+                      JOIN payload_nodes n ON n.payload_id = r.payload_id
+                     WHERE r.valid_to IS NULL
+                       AND INSTR(lower(n.name), ?1) > 0
+                    UNION ALL
+                    SELECT p.path AS path, 1 AS is_route,
+                           '' AS k1, pr.ord_in_file AS k2, 0 AS k3,
+                           pr.node_id AS id,
+                           (pr.http_method || ' ' || pr.path_pattern) AS name,
+                           'Route' AS kind
+                      FROM file_rows r
+                      JOIN paths p ON p.id = r.file_id
+                      JOIN payload_routes pr ON pr.payload_id = r.payload_id
+                     WHERE r.valid_to IS NULL
+                       AND INSTR(lower(pr.http_method || ' ' || pr.path_pattern), ?1) > 0
+                 )
+                 ORDER BY path ASC, is_route ASC, k1 ASC, k2 ASC, k3 ASC"
+            }
+        };
+
+        let mut stmt = snapshot.prepare(sql)?;
+        let mut rows = if let Some(needle) = name_needle_ascii_lower {
+            stmt.query(params![needle])?
+        } else {
+            stmt.query([])?
+        };
+        while let Some(row) = rows.next()? {
+            scanned += 1;
+            if scanned.is_multiple_of(256) && stop() {
+                return Ok(None);
+            }
+            let id: String = row.get(0)?;
+            if seen.insert(id.clone()) {
+                out.push(super::CypherNodeRow {
+                    id,
+                    name: row.get(1)?,
+                    path: row.get(2)?,
+                    kind: row.get(3)?,
+                });
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        Ok(Some((out, total as usize)))
+    }
+
+    /// Look up one live node (`payload_nodes` or `payload_routes`) in exact
+    /// `code_graph.rs` tie-break order, trying `file_id_hint` first.
+    fn hydrate_cypher_node(
+        snapshot: &Connection,
+        has_routes: bool,
+        file_id_hint: i64,
+        node_id: &str,
+    ) -> Result<Option<super::CypherNodeRow>> {
+        // Fast path: check `file_id_hint` directly via unique `idx_file_rows_file`.
+        let hinted: Option<(String, String, String)> = snapshot
+            .query_row(
+                "SELECT n.name, p.path, n.kind
+                   FROM file_rows r
+                   JOIN paths p ON p.id = r.file_id
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE r.file_id = ?1
+                    AND r.valid_to IS NULL
+                    AND n.qualified_name = ?2
+                  ORDER BY n.span_start ASC, n.span_end ASC
+                  LIMIT 1",
+                params![file_id_hint, node_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((name, path, kind)) = hinted {
+            return Ok(Some(super::CypherNodeRow {
+                id: node_id.to_string(),
+                name,
+                path,
+                kind,
+            }));
+        }
+        if has_routes {
+            let hinted_route: Option<(String, String)> = snapshot
+                .query_row(
+                    "SELECT (pr.http_method || ' ' || pr.path_pattern), p.path
+                       FROM file_rows r
+                       JOIN paths p ON p.id = r.file_id
+                       JOIN payload_routes pr ON pr.payload_id = r.payload_id
+                      WHERE r.file_id = ?1
+                        AND r.valid_to IS NULL
+                        AND pr.node_id = ?2
+                      ORDER BY pr.ord_in_file ASC
+                      LIMIT 1",
+                    params![file_id_hint, node_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((name, path)) = hinted_route {
+                return Ok(Some(super::CypherNodeRow {
+                    id: node_id.to_string(),
+                    name,
+                    path,
+                    kind: "Route".to_string(),
+                }));
+            }
+        }
+        // Fallback: node lives in a different file than `file_id_hint`.
+        let global_sym: Option<(String, String, String)> = snapshot
+            .query_row(
+                "SELECT n.name, p.path, n.kind
+                   FROM file_rows r
+                   JOIN paths p ON p.id = r.file_id
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE r.valid_to IS NULL
+                    AND n.qualified_name = ?1
+                  ORDER BY p.path ASC, n.span_start ASC, n.span_end ASC
+                  LIMIT 1",
+                params![node_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((name, path, kind)) = global_sym {
+            return Ok(Some(super::CypherNodeRow {
+                id: node_id.to_string(),
+                name,
+                path,
+                kind,
+            }));
+        }
+        if has_routes {
+            let global_route: Option<(String, String)> = snapshot
+                .query_row(
+                    "SELECT (pr.http_method || ' ' || pr.path_pattern), p.path
+                       FROM file_rows r
+                       JOIN paths p ON p.id = r.file_id
+                       JOIN payload_routes pr ON pr.payload_id = r.payload_id
+                      WHERE r.valid_to IS NULL
+                        AND pr.node_id = ?1
+                      ORDER BY p.path ASC, pr.ord_in_file ASC
+                      LIMIT 1",
+                    params![node_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((name, path)) = global_route {
+                return Ok(Some(super::CypherNodeRow {
+                    id: node_id.to_string(),
+                    name,
+                    path,
+                    kind: "Route".to_string(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Execute an edge Cypher query with SQLite `edge_kind` and `b.path`
+    /// pushdown, bounded top-K heap selection, exact deduplicated `total`,
+    /// and point-lookup hydration of ONLY the `<= limit` returned rows.
+    ///
+    /// Never calls `latest_graph_nodes_until`, never joins `file_payloads`,
+    /// and never sorts the full edge table in memory.
+    pub fn cypher_query_edges<F>(
+        &self,
+        edge_kinds: &[&str],
+        kind_label_of: F,
+        name_needle_ascii_lower: Option<&str>,
+        path_prefix: Option<&str>,
+        limit: usize,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<(Vec<super::CypherEdgeRow>, usize)>>
+    where
+        F: Fn(&str) -> &'static str,
+    {
+        if stop() {
+            return Ok(None);
+        }
+        if edge_kinds.is_empty() {
+            return Ok(Some((Vec::new(), 0)));
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, _gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Some((Vec::new(), 0)));
+        };
+        let has_routes = Self::relation_is_table(&snapshot, "payload_routes")?
+            && snapshot.query_row(
+                "SELECT EXISTS(
+                    SELECT 1
+                      FROM file_rows r
+                      JOIN payload_routes pr ON pr.payload_id = r.payload_id
+                     WHERE r.valid_to IS NULL
+                 )",
+                [],
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
+            )?;
+        if stop() {
+            return Ok(None);
+        }
+
+        // If `name_needle_ascii_lower` is provided, pre-collect only the live
+        // node IDs whose `name` matches the needle (pushed into SQLite).
+        let matching_src_ids: Option<HashSet<String>> = if let Some(needle) = name_needle_ascii_lower
+        {
+            let mut ids = HashSet::new();
+            let mut stmt = snapshot.prepare(
+                "SELECT n.qualified_name
+                   FROM file_rows r
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE r.valid_to IS NULL
+                    AND INSTR(lower(n.name), ?1) > 0",
+            )?;
+            let mut rows = stmt.query(params![needle])?;
+            let mut n = 0usize;
+            while let Some(row) = rows.next()? {
+                n += 1;
+                if n.is_multiple_of(512) && stop() {
+                    return Ok(None);
+                }
+                ids.insert(row.get::<_, String>(0)?);
+            }
+            if has_routes {
+                let mut rstmt = snapshot.prepare(
+                    "SELECT pr.node_id
+                       FROM file_rows r
+                       JOIN payload_routes pr ON pr.payload_id = r.payload_id
+                      WHERE r.valid_to IS NULL
+                        AND INSTR(lower(pr.http_method || ' ' || pr.path_pattern), ?1) > 0",
+                )?;
+                let mut rrows = rstmt.query(params![needle])?;
+                while let Some(row) = rrows.next()? {
+                    ids.insert(row.get::<_, String>(0)?);
+                }
+            }
+            if ids.is_empty() {
+                return Ok(Some((Vec::new(), 0)));
+            }
+            Some(ids)
+        } else {
+            None
+        };
+
+        // For unfiltered queries (no `path_prefix` and no `name_filter`), load
+        // only the lightweight live node ID set (no `file_payloads`, no
+        // `paths`, no `ORDER BY`, no `name`/`kind`/`span` columns) so
+        // dangling-edge checks are O(1) in RAM. When `path_prefix` or
+        // `name_filter` is active, candidate edges are few, so we verify node
+        // existence via a small memoized point-lookup cache instead of reading
+        // all live node IDs.
+        let use_live_id_set = path_prefix.is_none() && name_needle_ascii_lower.is_none();
+        let live_ids: Option<HashSet<String>> = if use_live_id_set {
+            let mut ids = HashSet::new();
+            let mut stmt = snapshot.prepare(
+                "SELECT n.qualified_name
+                   FROM file_rows r
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE r.valid_to IS NULL",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut n = 0usize;
+            while let Some(row) = rows.next()? {
+                n += 1;
+                if n.is_multiple_of(1024) && stop() {
+                    return Ok(None);
+                }
+                ids.insert(row.get::<_, String>(0)?);
+            }
+            if has_routes {
+                let mut rstmt = snapshot.prepare(
+                    "SELECT pr.node_id
+                       FROM file_rows r
+                       JOIN payload_routes pr ON pr.payload_id = r.payload_id
+                      WHERE r.valid_to IS NULL",
+                )?;
+                let mut rrows = rstmt.query([])?;
+                while let Some(row) = rrows.next()? {
+                    ids.insert(row.get::<_, String>(0)?);
+                }
+            }
+            Some(ids)
+        } else {
+            None
+        };
+
+        // Build SQLite query pushing `edge_kind IN (...)` and `path_prefix`
+        // (via `paths` index + `idx_edge_rows_target`) directly into SQLite.
+        let mut sql = String::from(
+            "SELECT e.source_symbol, e.target_symbol, e.edge_kind,
+                    CASE WHEN CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= 800 THEN 'extracted'
+                         WHEN CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= 400 THEN 'inferred'
+                         ELSE 'ambiguous' END AS conf,
+                    e.source_file_id, e.target_file_id
+               FROM edge_rows e",
+        );
+        let mut bind_params: Vec<Box<dyn ToSql>> = Vec::new();
+        if path_prefix.is_some() {
+            sql.push_str(" JOIN paths tp ON tp.id = e.target_file_id");
+        }
+        sql.push_str(" WHERE e.valid_to IS NULL AND e.edge_kind IN (");
+        for (idx, kind) in edge_kinds.iter().enumerate() {
+            if idx > 0 {
+                sql.push_str(", ");
+            }
+            sql.push('?');
+            bind_params.push(Box::new((*kind).to_string()));
+        }
+        sql.push(')');
+
+        if let Some(prefix) = path_prefix {
+            if !prefix.is_empty() {
+                if let Some(upper) = ascii_prefix_upper_bound(prefix) {
+                    sql.push_str(" AND tp.path >= ? AND tp.path < ?");
+                    bind_params.push(Box::new(prefix.to_string()));
+                    bind_params.push(Box::new(upper));
+                } else {
+                    sql.push_str(" AND SUBSTR(tp.path, 1, length(?)) = ?");
+                    bind_params.push(Box::new(prefix.to_string()));
+                    bind_params.push(Box::new(prefix.to_string()));
+                }
+            }
+        }
+
+        // Bounded max-heap of size `<= limit` keyed by
+        // `(source_symbol, target_symbol, kind_label, conf_label)` so we keep
+        // the `limit` lexicographically smallest distinct edges without sorting
+        // the full edge table.
+        #[derive(Eq, PartialEq)]
+        struct TopEdge {
+            source: String,
+            target: String,
+            kind_label: &'static str,
+            conf_label: &'static str,
+            raw_edge_kind: String,
+            source_file_id: i64,
+            target_file_id: i64,
+        }
+        impl Ord for TopEdge {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                (
+                    self.source.as_str(),
+                    self.target.as_str(),
+                    self.kind_label,
+                    self.conf_label,
+                )
+                    .cmp(&(
+                        other.source.as_str(),
+                        other.target.as_str(),
+                        other.kind_label,
+                        other.conf_label,
+                    ))
+            }
+        }
+        impl PartialOrd for TopEdge {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let mut dedup: HashSet<(String, String, &'static str, &'static str)> = HashSet::new();
+        let mut heap: std::collections::BinaryHeap<TopEdge> =
+            std::collections::BinaryHeap::with_capacity(limit.saturating_add(1));
+        let mut hydrated_cache: HashMap<String, Option<super::CypherNodeRow>> = HashMap::new();
+        let mut total = 0usize;
+        let mut scanned = 0usize;
+
+        let mut stmt = snapshot.prepare(&sql)?;
+        let param_refs: Vec<&dyn ToSql> = bind_params.iter().map(|b| b.as_ref()).collect();
+        let mut rows = stmt.query(params_from_iter(param_refs))?;
+        while let Some(row) = rows.next()? {
+            scanned += 1;
+            if scanned.is_multiple_of(1024) && stop() {
+                return Ok(None);
+            }
+            let source: String = row.get(0)?;
+            if let Some(ref allowed_src) = matching_src_ids {
+                if !allowed_src.contains(&source) {
+                    continue;
+                }
+            }
+            let target: String = row.get(1)?;
+            let raw_edge_kind: String = row.get(2)?;
+            let conf_str: String = row.get(3)?;
+            let source_file_id: i64 = row.get(4)?;
+            let target_file_id: i64 = row.get(5)?;
+
+            let kind_label = kind_label_of(&raw_edge_kind);
+            let conf_label: &'static str = match conf_str.as_str() {
+                "extracted" => "extracted",
+                "inferred" => "inferred",
+                _ => "ambiguous",
+            };
+
+            if let Some(ref ids) = live_ids {
+                if !ids.contains(&source) || !ids.contains(&target) {
+                    continue;
+                }
+            } else {
+                // Verify both endpoints exist in live nodes (and that `b.path`
+                // matches `path_prefix` on the hydrated node in case `target`
+                // lives in a different file than `target_file_id`).
+                let src_exists = if let Some(cached) = hydrated_cache.get(&source) {
+                    cached.is_some()
+                } else {
+                    let h = Self::hydrate_cypher_node(&snapshot, has_routes, source_file_id, &source)?;
+                    let ok = h.is_some();
+                    hydrated_cache.insert(source.clone(), h);
+                    ok
+                };
+                if !src_exists {
+                    continue;
+                }
+                let tgt_ok = if let Some(cached) = hydrated_cache.get(&target) {
+                    cached
+                        .as_ref()
+                        .is_some_and(|b| path_prefix.is_none_or(|p| b.path.starts_with(p)))
+                } else {
+                    let h = Self::hydrate_cypher_node(&snapshot, has_routes, target_file_id, &target)?;
+                    let ok = h
+                        .as_ref()
+                        .is_some_and(|b| path_prefix.is_none_or(|p| b.path.starts_with(p)));
+                    hydrated_cache.insert(target.clone(), h);
+                    ok
+                };
+                if !tgt_ok {
+                    continue;
+                }
+            }
+
+            if !dedup.insert((source.clone(), target.clone(), kind_label, conf_label)) {
+                continue;
+            }
+            total += 1;
+
+            if limit > 0 {
+                let candidate = TopEdge {
+                    source,
+                    target,
+                    kind_label,
+                    conf_label,
+                    raw_edge_kind,
+                    source_file_id,
+                    target_file_id,
+                };
+                if heap.len() < limit {
+                    heap.push(candidate);
+                } else if let Some(largest) = heap.peek() {
+                    if candidate < *largest {
+                        heap.pop();
+                        heap.push(candidate);
+                    }
+                }
+            }
+        }
+        drop(rows);
+        drop(stmt);
+        drop(dedup);
+        drop(live_ids);
+
+        // Drain the `<= limit` winning edges in ascending order and hydrate
+        // ONLY those rows via indexed point lookups.
+        let mut winners: Vec<TopEdge> = heap.into_vec();
+        winners.sort();
+
+        let mut out = Vec::with_capacity(winners.len());
+        for edge in winners {
+            let a = if let Some(Some(cached)) = hydrated_cache.get(&edge.source) {
+                cached.clone()
+            } else {
+                let Some(h) = Self::hydrate_cypher_node(
+                    &snapshot,
+                    has_routes,
+                    edge.source_file_id,
+                    &edge.source,
+                )? else {
+                    continue;
+                };
+                hydrated_cache.insert(edge.source.clone(), Some(h.clone()));
+                h
+            };
+            let b = if let Some(Some(cached)) = hydrated_cache.get(&edge.target) {
+                cached.clone()
+            } else {
+                let Some(h) = Self::hydrate_cypher_node(
+                    &snapshot,
+                    has_routes,
+                    edge.target_file_id,
+                    &edge.target,
+                )? else {
+                    continue;
+                };
+                hydrated_cache.insert(edge.target.clone(), Some(h.clone()));
+                h
+            };
+            out.push(super::CypherEdgeRow {
+                a,
+                rel_edge_kind: edge.raw_edge_kind,
+                b,
+            });
+        }
+
+        Ok(Some((out, total)))
+    }
+
     /// Sorted list of all indexed file paths in the latest generation.
     pub fn latest_indexed_file_paths(&self) -> Result<Vec<String>> {
         let conn = lock_conn(&self.conn)?;
@@ -5012,4 +5658,20 @@ fn decode_sketch(
         *slot = u32::from_le_bytes(*chunk);
     }
     Some(out)
+}
+
+/// Compute an exclusive UTF-8 upper bound for a `starts_with(prefix)` B-tree
+/// range scan (`path >= prefix AND path < upper`) when `prefix` is non-empty
+/// ASCII with a last byte strictly less than `0x7F`.
+fn ascii_prefix_upper_bound(prefix: &str) -> Option<String> {
+    if prefix.is_empty() || !prefix.is_ascii() {
+        return None;
+    }
+    let mut bytes = prefix.as_bytes().to_vec();
+    let last = bytes.last_mut()?;
+    if *last >= 0x7F {
+        return None;
+    }
+    *last += 1;
+    String::from_utf8(bytes).ok()
 }

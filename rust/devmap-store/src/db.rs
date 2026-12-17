@@ -2195,6 +2195,23 @@ pub struct PrecomputedIntelMeta {
     pub file_coupling_total: usize,
 }
 
+/// Lightweight node projection returned by SQLite-pushed Cypher queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CypherNodeRow {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+}
+
+/// Lightweight edge projection returned by SQLite-pushed Cypher queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CypherEdgeRow {
+    pub a: CypherNodeRow,
+    pub rel_edge_kind: String,
+    pub b: CypherNodeRow,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredFile {
     pub path: String,

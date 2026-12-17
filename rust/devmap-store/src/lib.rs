@@ -43,7 +43,8 @@ pub use csr::{
 };
 pub use db::{
     checked_min_confidence, current_git_head, resolve_base_branch_head_shas, AskFtsCandidate,
-    AskFtsOptions, AskFtsPage, BuildHistoryRow, CallersPage, DeadFilter, DeadPage, FileEdges,
+    AskFtsOptions, AskFtsPage, BuildHistoryRow, CallersPage, CypherEdgeRow, CypherNodeRow,
+    DeadFilter, DeadPage, FileEdges,
     FileSymbolsPage, GenerationKindStats, GenerationWriteOpts, KeywordNarrowing, LiteralPage,
     MissingDeclaredIndexes, MultiFileSymbolsPage, PageSizeConversion, PendingClaim,
     PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
