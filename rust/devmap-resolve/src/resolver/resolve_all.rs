@@ -159,6 +159,7 @@ use super::*;
 /// ignores non-type symbols (e.g. `Method` named `Drop`) with Rust
 /// `HeritageInterface` classified in type position, so stored Rust edges and
 /// unresolved classes are stale.
+/// (Pull request #609 stamped 26 on its branch; the wave 17 merge takes 27.)
 pub const RESOLUTION_REUSE_EPOCH: &str = "27";
 
 /// How the reuse cache's per-file blobs are encoded on disk.

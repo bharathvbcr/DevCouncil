@@ -1175,7 +1175,7 @@ const GIT_BOUNDS: devmap_extract::subprocess::Bounds = devmap_extract::subproces
 /// Run git in `root` under bounds. Every failure (spawn, deadline, non-success,
 /// output cap) is an `Err`: a git that could not answer must never read as an
 /// empty change set.
-fn run_git_checked(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) fn run_git_checked(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     run_git_within(root, args, GIT_BOUNDS.deadline)
 }
 
@@ -6983,15 +6983,16 @@ fn insert_file_wide_nodes(
     }
 }
 
-struct TargetDirtyCollection {
-    merge_base_sha: String,
-    dirty: RoaringBitmap,
-    node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef>,
-    delta: crate::overlay::TargetConflictDelta,
-    truncated: bool,
+pub(crate) struct TargetDirtyCollection {
+    pub(crate) merge_base_sha: String,
+    pub(crate) dirty: RoaringBitmap,
+    pub(crate) node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef>,
+    pub(crate) delta: crate::overlay::TargetConflictDelta,
+    pub(crate) touched_files: std::collections::BTreeSet<String>,
+    pub(crate) truncated: bool,
 }
 
-fn collect_target_dirty_nodes(
+pub(crate) fn collect_target_dirty_nodes(
     repo_root: &Path,
     store: &Store,
     lookup: &crate::overlay::CsrDigestLookup,
@@ -7075,6 +7076,8 @@ fn collect_target_dirty_nodes(
     let mut dirty = RoaringBitmap::new();
     let mut node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef> = HashMap::new();
     let mut delta = crate::overlay::TargetConflictDelta::default();
+    let touched_files: std::collections::BTreeSet<String> =
+        deltas.iter().map(|(p, _)| p.clone()).collect();
 
     for (rel_path, kind) in deltas {
         if kind == ConflictDeltaKind::Added {
@@ -7207,6 +7210,7 @@ fn collect_target_dirty_nodes(
         dirty,
         node_symbols,
         delta,
+        touched_files,
         truncated,
     })
 }

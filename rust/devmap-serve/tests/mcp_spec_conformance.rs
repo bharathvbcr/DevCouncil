@@ -628,6 +628,10 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
                 "devmap_semantic_conflicts",
                 json!({"target_a": base, "target_b": "HEAD"}),
             ),
+            (
+                "devmap_merge_queue_plan",
+                json!({"targets": [base, "HEAD"]}),
+            ),
         ],
         None => Vec::new(),
     };
@@ -657,6 +661,7 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
                         | "devmap_routes"
                         | "devmap_api_impact"
                         | "devmap_semantic_conflicts"
+                        | "devmap_merge_queue_plan"
                 ) =>
             {
                 git_store

@@ -1126,6 +1126,17 @@ pub enum IpcCommand {
         #[serde(default = "default_semantic_conflicts_limit")]
         limit: usize,
     },
+    /// Plan an N-by-N merge queue across branches/revisions or worktree paths:
+    /// conflict matrix, layered blast-radius risk ranking, and compatible zero-conflict batches.
+    MergeQueuePlan {
+        targets: Vec<String>,
+        #[serde(default)]
+        base_ref: Option<String>,
+        #[serde(default = "default_semantic_conflicts_limit")]
+        limit: usize,
+        #[serde(default = "default_merge_queue_max_targets")]
+        max_targets: usize,
+    },
     /// Static read/write access provenance for a symbol, field, or file.
     Access {
         target: String,
@@ -1158,6 +1169,10 @@ fn default_access_limit() -> usize {
 
 fn default_semantic_conflicts_limit() -> usize {
     devmap_query::DEFAULT_SEMANTIC_CONFLICTS_LIMIT
+}
+
+fn default_merge_queue_max_targets() -> usize {
+    devmap_query::DEFAULT_MERGE_QUEUE_MAX_TARGETS
 }
 
 fn default_preview_confidence() -> f32 {
@@ -2219,6 +2234,55 @@ trace or pass a symbol name, file path, or `file::symbol`"
             }
             if *limit > 1024 {
                 return Err("semantic_conflicts limit exceeds 1024".to_string());
+            }
+            ("", default_budget(), 1, None)
+        }
+        IpcCommand::MergeQueuePlan {
+            targets,
+            base_ref,
+            limit,
+            max_targets,
+        } => {
+            if targets.is_empty() {
+                return Err("merge_queue_plan requires at least one target".to_string());
+            }
+            if targets.len() > devmap_query::MAX_MERGE_QUEUE_TARGETS {
+                return Err(format!(
+                    "merge_queue_plan accepts at most {} targets",
+                    devmap_query::MAX_MERGE_QUEUE_TARGETS
+                ));
+            }
+            for target in targets {
+                if target.trim().is_empty() {
+                    return Err("merge_queue_plan targets must be non-empty".to_string());
+                }
+                if target.len() > MAX_QUERY_BYTES {
+                    return Err(format!(
+                        "merge_queue_plan target exceeds {MAX_QUERY_BYTES} bytes"
+                    ));
+                }
+            }
+            if let Some(base) = base_ref {
+                if base.len() > MAX_QUERY_BYTES {
+                    return Err(format!(
+                        "merge_queue_plan base_ref exceeds {MAX_QUERY_BYTES} bytes"
+                    ));
+                }
+            }
+            if *limit == 0 {
+                return Err("merge_queue_plan limit must be at least 1".to_string());
+            }
+            if *limit > devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT {
+                return Err(format!(
+                    "merge_queue_plan limit exceeds {}",
+                    devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT
+                ));
+            }
+            if *max_targets == 0 || *max_targets > devmap_query::MAX_MERGE_QUEUE_TARGETS {
+                return Err(format!(
+                    "merge_queue_plan max_targets must be between 1 and {}",
+                    devmap_query::MAX_MERGE_QUEUE_TARGETS
+                ));
             }
             ("", default_budget(), 1, None)
         }
@@ -3505,6 +3569,23 @@ pub(crate) fn dispatch_with_stacked(
                 base_ref.as_deref(),
                 limit,
             )?;
+            cancel.check()?;
+            Ok(serde_json::to_value(report)?)
+        }
+        IpcCommand::MergeQueuePlan {
+            targets,
+            base_ref,
+            limit,
+            max_targets,
+        } => {
+            let root = route_scan_root(store, stacked)?;
+            let opts = devmap_query::MergeQueuePlanOptions {
+                base_ref,
+                limit,
+                max_targets,
+                ..Default::default()
+            };
+            let report = devmap_query::plan_merge_queue(&root, store, &targets, &opts)?;
             cancel.check()?;
             Ok(serde_json::to_value(report)?)
         }

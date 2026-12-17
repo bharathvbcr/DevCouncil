@@ -39,6 +39,7 @@ pub mod lean_tcb;
 pub mod linguist;
 pub mod manifest;
 pub mod map_preview;
+pub mod merge_queue;
 pub mod model;
 pub mod overlay;
 mod page;
@@ -154,6 +155,12 @@ pub use manifest::{
 pub use map_preview::{
     build_preview_payload, fingerprint_for, render_map_preview_html, write_map_preview,
     FileAttribution,
+};
+pub use merge_queue::{
+    plan_merge_queue, plan_merge_queue_from_targets, CompatibleBatch, ExternalConflictPair,
+    MergeQueueConflictEdge, MergeQueuePlanOptions, MergeQueuePlanReport, MergeQueueTargetRisk,
+    PrecollectedMergeTarget, DEFAULT_MERGE_QUEUE_BUDGET_MS, DEFAULT_MERGE_QUEUE_DIAGNOSTICS_LIMIT,
+    DEFAULT_MERGE_QUEUE_MAX_TARGETS, MAX_MERGE_QUEUE_TARGETS,
 };
 pub use model::*;
 pub use snapshots::{semantic_snapshot_for_file, semantic_snapshots, SemanticSnapshot};
