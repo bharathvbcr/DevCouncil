@@ -4,9 +4,8 @@ use super::{
     lock_conn, refusal, sqlite_limit, stored_symbol_from_row, AskFtsCandidate, AskFtsOptions,
     AskFtsPage, CallersPage, DeadFilter, DeadPage, EdgeSide, FileEdges, GenerationKindStats,
     IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, PrecomputedIntelMeta, SearchNarrowing,
-    SearchPage, Store,
-    StoredEdge, StoredFile, StoredLiteral, StoredSymbol, StoredSymbolDefinition, ASK_FTS_ORD_SQL,
-    ASK_FTS_PAYLOAD_SQL, FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
+    SearchPage, Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol, StoredSymbolDefinition,
+    ASK_FTS_ORD_SQL, ASK_FTS_PAYLOAD_SQL, FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::bloat::SymbolSizeRecord;
@@ -14,9 +13,7 @@ use devmap_analyze::clones::CloneCandidate;
 use devmap_analyze::model::{
     AnalysisDisclosure, DeadEvidence, DeadSymbolReport, ExcludedPopulation,
 };
-use devmap_analyze::{
-    DeadClusterScan, FileCouplingRecord, GodNode, ImportCycle, UnwiredScan,
-};
+use devmap_analyze::{DeadClusterScan, FileCouplingRecord, GodNode, ImportCycle, UnwiredScan};
 use devmap_extract::model::{confidence_millis, Extraction, SymbolKind};
 use rusqlite::types::ToSql;
 use rusqlite::OptionalExtension;
@@ -1808,14 +1805,24 @@ impl Store {
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
-        if !Self::relation_is_table(&snapshot, "generation_edge_snapshots")? {
+        let Some(index) = Self::latest_edge_snapshot_in_tx(&snapshot, gen)? else {
+            return Ok(None);
+        };
+        Ok(Some((gen, index)))
+    }
+
+    fn latest_edge_snapshot_in_tx(
+        snapshot: &Connection,
+        gen: u32,
+    ) -> Result<Option<GenerationEdges>> {
+        if !Self::relation_is_table(snapshot, "generation_edge_snapshots")? {
             return Ok(None);
         }
         // O(1) guard against out-of-band SQL mutations to `edge_rows` (using
         // empty partial indexes on healthy stores): if any live row has a
         // confidence mismatch or missing resolution, fall back to the live SQL
         // scan so callers see the mutated rows rather than the stale snapshot.
-        if Self::has_live_edge_anomaly(&snapshot)? {
+        if Self::has_live_edge_anomaly(snapshot)? {
             return Ok(None);
         }
         let row: Option<(i64, i64, Vec<u8>)> = snapshot
@@ -1835,7 +1842,7 @@ impl Store {
         {
             return Ok(None);
         }
-        let analysis = Self::analysis_disclosure_in(&snapshot, gen)?;
+        let analysis = Self::analysis_disclosure_in(snapshot, gen)?;
         let index = match GenerationEdges::decode_snapshot(&blob, gen, analysis) {
             Ok(index) if index.len() as i64 == stored_edge_count => index,
             _ => return Ok(None),
@@ -1848,8 +1855,8 @@ impl Store {
         // whether the store is readable at all. One keyed lookup per distinct
         // file the snapshot names keeps the check proportional to the files,
         // not to the edges.
-        Self::refuse_snapshot_files_missing_from_paths(&snapshot, gen, &index)?;
-        Ok(Some((gen, index)))
+        Self::refuse_snapshot_files_missing_from_paths(snapshot, gen, &index)?;
+        Ok(Some(index))
     }
 
     /// Load and decode the precomputed [`crate::summary_snapshot::GenerationSummarySnapshot`]
@@ -2387,15 +2394,19 @@ impl Store {
             None => String::new(),
         };
         let map_row = |row: &rusqlite::Row<'_>| -> Result<GodNode> {
-            let body_nodes: Option<i64> = row.get(6)?;
-            let byte_span: Option<i64> = row.get(7)?;
+            let id: String = row.get(0)?;
+            let (path, name) = devmap_analyze::god_node_path_and_name(&id);
+            let path = path.to_string();
+            let name = name.to_string();
+            let body_nodes: Option<i64> = row.get(4)?;
+            let byte_span: Option<i64> = row.get(5)?;
             Ok(GodNode {
-                id: row.get(0)?,
-                path: row.get(1)?,
-                name: row.get(2)?,
-                degree: row.get::<_, i64>(3)?.max(0) as u32,
-                fan_in: row.get::<_, i64>(4)?.max(0) as u32,
-                fan_out: row.get::<_, i64>(5)?.max(0) as u32,
+                id,
+                path,
+                name,
+                degree: row.get::<_, i64>(1)?.max(0) as u32,
+                fan_in: row.get::<_, i64>(2)?.max(0) as u32,
+                fan_out: row.get::<_, i64>(3)?.max(0) as u32,
                 body_nodes: if include_sizes {
                     body_nodes.and_then(|v| u32::try_from(v).ok())
                 } else {
@@ -2418,9 +2429,10 @@ impl Store {
             let prefix_upper = format!("{trimmed}0");
             let total: i64 = snapshot.query_row(
                 "SELECT COUNT(*)
-                   FROM generation_god_nodes
-                  WHERE generation_id = ?1
-                    AND (path = ?2 OR (path >= ?3 AND path < ?4))",
+                   FROM paths p
+                   JOIN generation_god_nodes g
+                     ON g.generation_id = ?1 AND g.file_id = p.id
+                  WHERE (p.path = ?2 OR (p.path >= ?3 AND p.path < ?4))",
                 params![generation, trimmed, prefix_slash, prefix_upper],
                 |row| row.get(0),
             )?;
@@ -2428,11 +2440,12 @@ impl Store {
                 return Ok((Vec::new(), total.max(0) as usize));
             }
             let sql = format!(
-                "SELECT id, path, name, degree, fan_in, fan_out, body_nodes, byte_span
-                   FROM generation_god_nodes
-                  WHERE generation_id = ?1
-                    AND (path = ?2 OR (path >= ?3 AND path < ?4))
-                  ORDER BY degree DESC, id ASC{limit_sql}"
+                "SELECT g.id, g.degree, g.fan_in, g.fan_out, g.body_nodes, g.byte_span
+                   FROM paths p
+                   JOIN generation_god_nodes g
+                     ON g.generation_id = ?1 AND g.file_id = p.id
+                  WHERE (p.path = ?2 OR (p.path >= ?3 AND p.path < ?4))
+                  ORDER BY g.degree DESC, g.id ASC{limit_sql}"
             );
             let mut stmt = snapshot.prepare(&sql)?;
             let rows = stmt
@@ -2457,7 +2470,7 @@ impl Store {
                 return Ok((Vec::new(), total.max(0) as usize));
             }
             let sql = format!(
-                "SELECT id, path, name, degree, fan_in, fan_out, body_nodes, byte_span
+                "SELECT id, degree, fan_in, fan_out, body_nodes, byte_span
                    FROM generation_god_nodes
                   WHERE generation_id = ?1
                   ORDER BY degree DESC, id ASC{limit_sql}"
@@ -2545,23 +2558,14 @@ impl Store {
         )?;
         let mut out = BTreeMap::new();
         for &path in paths {
-            let row: Option<(i64, i64, Option<i64>, Option<i64>, Option<i64>)> = stmt
+            let record = stmt
                 .query_row(params![generation, path], |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                })
-                .optional()?;
-            if let Some((fan_in, call_fan_in, symbol_count, total_body_nodes, total_symbol_bytes)) =
-                row
-            {
-                out.insert(
-                    path.to_string(),
-                    FileCouplingRecord {
+                    let fan_in: i64 = row.get(0)?;
+                    let call_fan_in: i64 = row.get(1)?;
+                    let symbol_count: Option<i64> = row.get(2)?;
+                    let total_body_nodes: Option<i64> = row.get(3)?;
+                    let total_symbol_bytes: Option<i64> = row.get(4)?;
+                    Ok(FileCouplingRecord {
                         path: path.to_string(),
                         fan_in: fan_in.max(0) as u32,
                         call_fan_in: call_fan_in.max(0) as u32,
@@ -2569,8 +2573,11 @@ impl Store {
                         total_body_nodes: total_body_nodes.and_then(|v| u64::try_from(v).ok()),
                         total_symbol_bytes: total_symbol_bytes
                             .and_then(|v| usize::try_from(v).ok()),
-                    },
-                );
+                    })
+                })
+                .optional()?;
+            if let Some(record) = record {
+                out.insert(path.to_string(), record);
             }
         }
         Ok(out)
@@ -4847,7 +4854,7 @@ impl Store {
             return Ok(Some((Vec::new(), 0)));
         }
         let conn = lock_conn(&self.conn)?;
-        let Some((snapshot, _gen)) = Self::latest_snapshot(&conn)? else {
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(Some((Vec::new(), 0)));
         };
         let has_routes = Self::relation_is_table(&snapshot, "payload_routes")?
@@ -4865,47 +4872,239 @@ impl Store {
             return Ok(None);
         }
 
+        // Fast path for unfiltered edge queries (e.g. `MATCH (a)-[r:CALLS]->(b)
+        // RETURN a, r, b LIMIT 10`): when the compact `generation_edge_snapshots`
+        // blob is available and clean, scan interned `u32` symbol ranks directly
+        // instead of full-scanning the 80+ MB `edge_rows` B-tree and building a
+        // SQLite temp B-tree for `GROUP BY`. Live-endpoint filtering uses a compact
+        // `Vec<bool>` bitset indexed by `GenerationEdges` symbol rank (zero String
+        // allocations), and only the `<= limit` winning endpoints are hydrated via
+        // indexed point lookups.
+        if path_prefix.is_none() && name_needle_ascii_lower.is_none() {
+            if let Some(edges) = Self::latest_edge_snapshot_in_tx(&snapshot, gen)? {
+                if stop() {
+                    return Ok(None);
+                }
+                let mut distinct_labels: Vec<&'static str> =
+                    edge_kinds.iter().map(|k| kind_label_of(k)).collect();
+                distinct_labels.sort_unstable();
+                distinct_labels.dedup();
+
+                let kind_match: Vec<Option<u8>> = edges
+                    .kind_labels()
+                    .iter()
+                    .map(|raw| {
+                        let raw_str: &str = raw.as_ref();
+                        if edge_kinds.contains(&raw_str) {
+                            let lbl = kind_label_of(raw_str);
+                            distinct_labels
+                                .binary_search(&lbl)
+                                .ok()
+                                .and_then(|idx| u8::try_from(idx).ok())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+
+                if kind_match.iter().all(Option::is_none) {
+                    return Ok(Some((Vec::new(), 0)));
+                }
+
+                let mut is_live = vec![false; edges.symbol_count()];
+                {
+                    let mut stmt = snapshot.prepare(
+                        "SELECT n.qualified_name
+                           FROM file_rows r
+                           JOIN payload_nodes n ON n.payload_id = r.payload_id
+                          WHERE r.valid_to IS NULL",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    let mut n = 0usize;
+                    while let Some(row) = rows.next()? {
+                        n += 1;
+                        if n.is_multiple_of(2048) && stop() {
+                            return Ok(None);
+                        }
+                        let qname = row.get_ref(0)?.as_str()?;
+                        if let Some(rank) = edges.symbol_rank(qname) {
+                            is_live[rank as usize] = true;
+                        }
+                    }
+                }
+                if has_routes {
+                    let mut rstmt = snapshot.prepare(
+                        "SELECT pr.node_id
+                           FROM file_rows r
+                           JOIN payload_routes pr ON pr.payload_id = r.payload_id
+                          WHERE r.valid_to IS NULL",
+                    )?;
+                    let mut rrows = rstmt.query([])?;
+                    while let Some(row) = rrows.next()? {
+                        let node_id = row.get_ref(0)?.as_str()?;
+                        if let Some(rank) = edges.symbol_rank(node_id) {
+                            is_live[rank as usize] = true;
+                        }
+                    }
+                }
+
+                // `(src_rank, tgt_rank, kind_ord, conf_ord)` is in exact
+                // lexicographic order of `(source_symbol, target_symbol,
+                // kind_label, conf_label)` because:
+                // - `GenerationEdges` ranks symbols in byte order
+                // - `distinct_labels` is sorted in byte order
+                // - `"ambiguous"(0) < "extracted"(1) < "inferred"(2)`
+                #[derive(Eq, PartialEq)]
+                struct RankedWinner {
+                    key: (u32, u32, u8, u8),
+                    edge_id: u32,
+                }
+                impl Ord for RankedWinner {
+                    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                        self.key.cmp(&other.key)
+                    }
+                }
+                impl PartialOrd for RankedWinner {
+                    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                        Some(self.cmp(other))
+                    }
+                }
+
+                let mut seen: HashSet<(u32, u32, u8, u8)> = HashSet::new();
+                let mut heap: std::collections::BinaryHeap<RankedWinner> =
+                    std::collections::BinaryHeap::with_capacity(limit.saturating_add(1));
+                let mut total = 0usize;
+
+                for id in 0..edges.len() as u32 {
+                    if (id as usize).is_multiple_of(4096) && stop() {
+                        return Ok(None);
+                    }
+                    let Some(kind_ord) = kind_match[edges.kind_id(id) as usize] else {
+                        continue;
+                    };
+                    let src_rank = edges.source_symbol_rank(id);
+                    let tgt_rank = edges.target_symbol_rank(id);
+                    if !is_live[src_rank as usize] || !is_live[tgt_rank as usize] {
+                        continue;
+                    }
+                    let millis = devmap_extract::model::confidence_millis(edges.confidence(id));
+                    let conf_ord: u8 = if millis >= 800 {
+                        1 // "extracted"
+                    } else if millis >= 400 {
+                        2 // "inferred"
+                    } else {
+                        0 // "ambiguous"
+                    };
+                    let key = (src_rank, tgt_rank, kind_ord, conf_ord);
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    total += 1;
+                    if limit > 0 {
+                        let qualifies = heap.len() < limit
+                            || heap.peek().is_some_and(|largest| key < largest.key);
+                        if qualifies {
+                            if heap.len() == limit {
+                                heap.pop();
+                            }
+                            heap.push(RankedWinner { key, edge_id: id });
+                        }
+                    }
+                }
+                drop(seen);
+                drop(is_live);
+
+                let mut winners: Vec<RankedWinner> = heap.into_vec();
+                winners.sort();
+
+                let mut hydrated_cache: HashMap<String, Option<super::CypherNodeRow>> =
+                    HashMap::new();
+                let mut path_id_stmt = snapshot.prepare("SELECT id FROM paths WHERE path = ?1")?;
+                let mut out = Vec::with_capacity(winners.len());
+                for winner in winners {
+                    let src_sym = edges.source_symbol(winner.edge_id);
+                    let tgt_sym = edges.target_symbol(winner.edge_id);
+                    let src_file_id: i64 = path_id_stmt
+                        .query_row(params![edges.source_file(winner.edge_id)], |r| r.get(0))
+                        .optional()?
+                        .unwrap_or(-1);
+                    let tgt_file_id: i64 = path_id_stmt
+                        .query_row(params![edges.target_file(winner.edge_id)], |r| r.get(0))
+                        .optional()?
+                        .unwrap_or(-1);
+                    let a = if let Some(Some(cached)) = hydrated_cache.get(src_sym) {
+                        cached.clone()
+                    } else {
+                        let Some(h) =
+                            Self::hydrate_cypher_node(&snapshot, has_routes, src_file_id, src_sym)?
+                        else {
+                            continue;
+                        };
+                        hydrated_cache.insert(src_sym.to_string(), Some(h.clone()));
+                        h
+                    };
+                    let b = if let Some(Some(cached)) = hydrated_cache.get(tgt_sym) {
+                        cached.clone()
+                    } else {
+                        let Some(h) =
+                            Self::hydrate_cypher_node(&snapshot, has_routes, tgt_file_id, tgt_sym)?
+                        else {
+                            continue;
+                        };
+                        hydrated_cache.insert(tgt_sym.to_string(), Some(h.clone()));
+                        h
+                    };
+                    out.push(super::CypherEdgeRow {
+                        a,
+                        rel_edge_kind: edges.kind_label(winner.edge_id).to_string(),
+                        b,
+                    });
+                }
+                return Ok(Some((out, total)));
+            }
+        }
+
         // If `name_needle_ascii_lower` is provided, pre-collect only the live
         // node IDs whose `name` matches the needle (pushed into SQLite).
-        let matching_src_ids: Option<HashSet<String>> = if let Some(needle) = name_needle_ascii_lower
-        {
-            let mut ids = HashSet::new();
-            let mut stmt = snapshot.prepare(
-                "SELECT n.qualified_name
+        let matching_src_ids: Option<HashSet<String>> =
+            if let Some(needle) = name_needle_ascii_lower {
+                let mut ids = HashSet::new();
+                let mut stmt = snapshot.prepare(
+                    "SELECT n.qualified_name
                    FROM file_rows r
                    JOIN payload_nodes n ON n.payload_id = r.payload_id
                   WHERE r.valid_to IS NULL
                     AND INSTR(lower(n.name), ?1) > 0",
-            )?;
-            let mut rows = stmt.query(params![needle])?;
-            let mut n = 0usize;
-            while let Some(row) = rows.next()? {
-                n += 1;
-                if n.is_multiple_of(512) && stop() {
-                    return Ok(None);
+                )?;
+                let mut rows = stmt.query(params![needle])?;
+                let mut n = 0usize;
+                while let Some(row) = rows.next()? {
+                    n += 1;
+                    if n.is_multiple_of(512) && stop() {
+                        return Ok(None);
+                    }
+                    ids.insert(row.get::<_, String>(0)?);
                 }
-                ids.insert(row.get::<_, String>(0)?);
-            }
-            if has_routes {
-                let mut rstmt = snapshot.prepare(
-                    "SELECT pr.node_id
+                if has_routes {
+                    let mut rstmt = snapshot.prepare(
+                        "SELECT pr.node_id
                        FROM file_rows r
                        JOIN payload_routes pr ON pr.payload_id = r.payload_id
                       WHERE r.valid_to IS NULL
                         AND INSTR(lower(pr.http_method || ' ' || pr.path_pattern), ?1) > 0",
-                )?;
-                let mut rrows = rstmt.query(params![needle])?;
-                while let Some(row) = rrows.next()? {
-                    ids.insert(row.get::<_, String>(0)?);
+                    )?;
+                    let mut rrows = rstmt.query(params![needle])?;
+                    while let Some(row) = rrows.next()? {
+                        ids.insert(row.get::<_, String>(0)?);
+                    }
                 }
-            }
-            if ids.is_empty() {
-                return Ok(Some((Vec::new(), 0)));
-            }
-            Some(ids)
-        } else {
-            None
-        };
+                if ids.is_empty() {
+                    return Ok(Some((Vec::new(), 0)));
+                }
+                Some(ids)
+            } else {
+                None
+            };
 
         // For unfiltered queries (no `path_prefix` and no `name_filter`), load
         // only the lightweight live node ID set (no `file_payloads`, no
@@ -4915,8 +5114,8 @@ impl Store {
         // existence via a small memoized point-lookup cache instead of reading
         // all live node IDs.
         let use_live_id_set = path_prefix.is_none() && name_needle_ascii_lower.is_none();
-        let live_ids: Option<HashSet<String>> = if use_live_id_set {
-            let mut ids = HashSet::new();
+        let live_ids: Option<HashSet<Box<str>>> = if use_live_id_set {
+            let mut ids: HashSet<Box<str>> = HashSet::new();
             let mut stmt = snapshot.prepare(
                 "SELECT n.qualified_name
                    FROM file_rows r
@@ -4930,7 +5129,7 @@ impl Store {
                 if n.is_multiple_of(1024) && stop() {
                     return Ok(None);
                 }
-                ids.insert(row.get::<_, String>(0)?);
+                ids.insert(row.get_ref(0)?.as_str()?.into());
             }
             if has_routes {
                 let mut rstmt = snapshot.prepare(
@@ -4941,7 +5140,7 @@ impl Store {
                 )?;
                 let mut rrows = rstmt.query([])?;
                 while let Some(row) = rrows.next()? {
-                    ids.insert(row.get::<_, String>(0)?);
+                    ids.insert(row.get_ref(0)?.as_str()?.into());
                 }
             }
             Some(ids)
@@ -4949,17 +5148,28 @@ impl Store {
             None
         };
 
-        // Build SQLite query pushing `edge_kind IN (...)` and `path_prefix`
-        // (via `paths` index + `idx_edge_rows_target`) directly into SQLite.
+        // Build SQLite query pushing `edge_kind IN (...)`, `path_prefix`
+        // (via `paths` index + `idx_edge_rows_target`), and `GROUP BY`
+        // deduplication on `(source_symbol, target_symbol, kind_label, conf)`
+        // directly into SQLite so Rust allocates zero per-row Strings.
+        let mut bind_params: Vec<Box<dyn ToSql>> = Vec::new();
         let mut sql = String::from(
-            "SELECT e.source_symbol, e.target_symbol, e.edge_kind,
+            "SELECT e.source_symbol, e.target_symbol, MIN(e.edge_kind),
                     CASE WHEN CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= 800 THEN 'extracted'
                          WHEN CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= 400 THEN 'inferred'
                          ELSE 'ambiguous' END AS conf,
-                    e.source_file_id, e.target_file_id
-               FROM edge_rows e",
+                    MIN(e.source_file_id), MIN(e.target_file_id)",
         );
-        let mut bind_params: Vec<Box<dyn ToSql>> = Vec::new();
+        if edge_kinds.len() > 1 {
+            sql.push_str(", CASE e.edge_kind");
+            for &kind in edge_kinds {
+                sql.push_str(" WHEN ? THEN ?");
+                bind_params.push(Box::new(kind.to_string()));
+                bind_params.push(Box::new(kind_label_of(kind).to_string()));
+            }
+            sql.push_str(" ELSE e.edge_kind END AS kind_grp");
+        }
+        sql.push_str(" FROM edge_rows e");
         if path_prefix.is_some() {
             sql.push_str(" JOIN paths tp ON tp.id = e.target_file_id");
         }
@@ -4986,11 +5196,16 @@ impl Store {
                 }
             }
         }
+        if edge_kinds.len() > 1 {
+            sql.push_str(" GROUP BY e.source_symbol, e.target_symbol, kind_grp, conf");
+        } else {
+            sql.push_str(" GROUP BY e.source_symbol, e.target_symbol, conf");
+        }
 
         // Bounded max-heap of size `<= limit` keyed by
         // `(source_symbol, target_symbol, kind_label, conf_label)` so we keep
         // the `limit` lexicographically smallest distinct edges without sorting
-        // the full edge table.
+        // the full edge table or allocating Strings for non-winning rows.
         #[derive(Eq, PartialEq)]
         struct TopEdge {
             source: String,
@@ -5023,7 +5238,6 @@ impl Store {
             }
         }
 
-        let mut dedup: HashSet<(String, String, &'static str, &'static str)> = HashSet::new();
         let mut heap: std::collections::BinaryHeap<TopEdge> =
             std::collections::BinaryHeap::with_capacity(limit.saturating_add(1));
         let mut hydrated_cache: HashMap<String, Option<super::CypherNodeRow>> = HashMap::new();
@@ -5038,54 +5252,56 @@ impl Store {
             if scanned.is_multiple_of(1024) && stop() {
                 return Ok(None);
             }
-            let source: String = row.get(0)?;
+            let source = row.get_ref(0)?.as_str()?;
             if let Some(ref allowed_src) = matching_src_ids {
-                if !allowed_src.contains(&source) {
+                if !allowed_src.contains(source) {
                     continue;
                 }
             }
-            let target: String = row.get(1)?;
-            let raw_edge_kind: String = row.get(2)?;
-            let conf_str: String = row.get(3)?;
+            let target = row.get_ref(1)?.as_str()?;
+            let raw_edge_kind = row.get_ref(2)?.as_str()?;
+            let conf_str = row.get_ref(3)?.as_str()?;
             let source_file_id: i64 = row.get(4)?;
             let target_file_id: i64 = row.get(5)?;
 
-            let kind_label = kind_label_of(&raw_edge_kind);
-            let conf_label: &'static str = match conf_str.as_str() {
+            let kind_label = kind_label_of(raw_edge_kind);
+            let conf_label: &'static str = match conf_str {
                 "extracted" => "extracted",
                 "inferred" => "inferred",
                 _ => "ambiguous",
             };
 
             if let Some(ref ids) = live_ids {
-                if !ids.contains(&source) || !ids.contains(&target) {
+                if !ids.contains(source) || !ids.contains(target) {
                     continue;
                 }
             } else {
                 // Verify both endpoints exist in live nodes (and that `b.path`
                 // matches `path_prefix` on the hydrated node in case `target`
                 // lives in a different file than `target_file_id`).
-                let src_exists = if let Some(cached) = hydrated_cache.get(&source) {
+                let src_exists = if let Some(cached) = hydrated_cache.get(source) {
                     cached.is_some()
                 } else {
-                    let h = Self::hydrate_cypher_node(&snapshot, has_routes, source_file_id, &source)?;
+                    let h =
+                        Self::hydrate_cypher_node(&snapshot, has_routes, source_file_id, source)?;
                     let ok = h.is_some();
-                    hydrated_cache.insert(source.clone(), h);
+                    hydrated_cache.insert(source.to_string(), h);
                     ok
                 };
                 if !src_exists {
                     continue;
                 }
-                let tgt_ok = if let Some(cached) = hydrated_cache.get(&target) {
+                let tgt_ok = if let Some(cached) = hydrated_cache.get(target) {
                     cached
                         .as_ref()
                         .is_some_and(|b| path_prefix.is_none_or(|p| b.path.starts_with(p)))
                 } else {
-                    let h = Self::hydrate_cypher_node(&snapshot, has_routes, target_file_id, &target)?;
+                    let h =
+                        Self::hydrate_cypher_node(&snapshot, has_routes, target_file_id, target)?;
                     let ok = h
                         .as_ref()
                         .is_some_and(|b| path_prefix.is_none_or(|p| b.path.starts_with(p)));
-                    hydrated_cache.insert(target.clone(), h);
+                    hydrated_cache.insert(target.to_string(), h);
                     ok
                 };
                 if !tgt_ok {
@@ -5093,34 +5309,40 @@ impl Store {
                 }
             }
 
-            if !dedup.insert((source.clone(), target.clone(), kind_label, conf_label)) {
-                continue;
-            }
             total += 1;
 
             if limit > 0 {
-                let candidate = TopEdge {
-                    source,
-                    target,
-                    kind_label,
-                    conf_label,
-                    raw_edge_kind,
-                    source_file_id,
-                    target_file_id,
-                };
-                if heap.len() < limit {
-                    heap.push(candidate);
+                let qualifies = if heap.len() < limit {
+                    true
                 } else if let Some(largest) = heap.peek() {
-                    if candidate < *largest {
+                    (source, target, kind_label, conf_label)
+                        < (
+                            largest.source.as_str(),
+                            largest.target.as_str(),
+                            largest.kind_label,
+                            largest.conf_label,
+                        )
+                } else {
+                    false
+                };
+                if qualifies {
+                    if heap.len() == limit {
                         heap.pop();
-                        heap.push(candidate);
                     }
+                    heap.push(TopEdge {
+                        source: source.to_string(),
+                        target: target.to_string(),
+                        kind_label,
+                        conf_label,
+                        raw_edge_kind: raw_edge_kind.to_string(),
+                        source_file_id,
+                        target_file_id,
+                    });
                 }
             }
         }
         drop(rows);
         drop(stmt);
-        drop(dedup);
         drop(live_ids);
 
         // Drain the `<= limit` winning edges in ascending order and hydrate
@@ -5138,7 +5360,8 @@ impl Store {
                     has_routes,
                     edge.source_file_id,
                     &edge.source,
-                )? else {
+                )?
+                else {
                     continue;
                 };
                 hydrated_cache.insert(edge.source.clone(), Some(h.clone()));
@@ -5152,7 +5375,8 @@ impl Store {
                     has_routes,
                     edge.target_file_id,
                     &edge.target,
-                )? else {
+                )?
+                else {
                     continue;
                 };
                 hydrated_cache.insert(edge.target.clone(), Some(h.clone()));

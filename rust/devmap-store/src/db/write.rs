@@ -3724,8 +3724,7 @@ impl Store {
                     }
                     let start: i64 = row.get(4)?;
                     let end: i64 = row.get(5)?;
-                    let (span_start, span_end) =
-                        crate::db::checked_span(&path, &name, start, end)?;
+                    let (span_start, span_end) = crate::db::checked_span(&path, &name, start, end)?;
                     let is_exported: i64 = row.get(6)?;
                     let body_nodes: Option<i64> = row.get(7)?;
                     records.push(devmap_analyze::SymbolSizeRecord {
@@ -3741,10 +3740,8 @@ impl Store {
                 }
                 records
             };
-            let known_files_set: std::collections::BTreeSet<&str> = live_file_inputs
-                .iter()
-                .map(|f| f.path.as_str())
-                .collect();
+            let known_files_set: std::collections::BTreeSet<&str> =
+                live_file_inputs.iter().map(|f| f.path.as_str()).collect();
             let precomputed = devmap_analyze::compute_precomputed_intel(
                 &resolution.edges,
                 &known_files_set,
@@ -3752,16 +3749,16 @@ impl Store {
             );
             {
                 let mut insert_god = tx.prepare(
-                    "INSERT OR REPLACE INTO generation_god_nodes
-                     (generation_id, id, path, name, degree, fan_in, fan_out, body_nodes, byte_span)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    "INSERT INTO generation_god_nodes
+                     (generation_id, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )?;
                 for node in &precomputed.god_nodes {
+                    let file_id = Self::ensure_path_id_cached(&tx, &mut path_ids, &node.path)?;
                     insert_god.execute(params![
                         gen_id,
+                        i64::from(file_id),
                         node.id,
-                        node.path,
-                        node.name,
                         i64::from(node.degree),
                         i64::from(node.fan_in),
                         i64::from(node.fan_out),

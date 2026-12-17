@@ -3336,9 +3336,8 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         "generation_god_nodes",
         &[
             "generation_id",
+            "file_id",
             "id",
-            "path",
-            "name",
             "degree",
             "fan_in",
             "fan_out",

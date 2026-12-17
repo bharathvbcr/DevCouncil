@@ -210,9 +210,7 @@ fn v43_incremental_build_and_pruning_keep_tables_consistent() {
 
     // Push past GENERATION_RETENTION and prune; gen1 should be removed from all v43 tables.
     for _ in 0..(GENERATION_RETENTION + 2) {
-        store
-            .save_generation(&full_ext2, &res2, &ana2)
-            .unwrap();
+        store.save_generation(&full_ext2, &res2, &ana2).unwrap();
     }
     let pruned = store
         .prune_generations_keeping(GENERATION_RETENTION, &[])
@@ -280,6 +278,9 @@ fn v42_store_migrates_cleanly_to_v43() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(exists, 1, "table {table} must exist after v42->v43 migration");
+        assert_eq!(
+            exists, 1,
+            "table {table} must exist after v42->v43 migration"
+        );
     }
 }

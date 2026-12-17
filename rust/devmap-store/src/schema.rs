@@ -2161,19 +2161,20 @@ CREATE TABLE IF NOT EXISTS generation_intel_meta (
 
 CREATE TABLE IF NOT EXISTS generation_god_nodes (
     generation_id INTEGER NOT NULL,
+    file_id       INTEGER NOT NULL,
     id            TEXT NOT NULL,
-    path          TEXT NOT NULL,
-    name          TEXT NOT NULL,
     degree        INTEGER NOT NULL,
     fan_in        INTEGER NOT NULL,
     fan_out       INTEGER NOT NULL,
     body_nodes    INTEGER,
-    byte_span     INTEGER,
-    PRIMARY KEY (generation_id, degree DESC, id ASC)
-) WITHOUT ROWID;
+    byte_span     INTEGER
+);
 
-CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_path
-    ON generation_god_nodes(generation_id, path, degree DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_rank
+    ON generation_god_nodes(generation_id, degree DESC);
+
+CREATE INDEX IF NOT EXISTS idx_generation_god_nodes_file
+    ON generation_god_nodes(generation_id, file_id);
 
 CREATE TABLE IF NOT EXISTS generation_import_cycles (
     generation_id INTEGER NOT NULL,

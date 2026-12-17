@@ -133,7 +133,8 @@ fn v43_precomputed_and_dynamic_fallback_have_exact_json_parity() {
     let engine = StoreQueryEngine::new(&store);
 
     // 1. Capture precomputed v43 outputs across all modes.
-    let pre_intel_full = serde_json::to_value(engine.graph_intel(2000, None, None).unwrap()).unwrap();
+    let pre_intel_full =
+        serde_json::to_value(engine.graph_intel(2000, None, None).unwrap()).unwrap();
     let pre_intel_gods = serde_json::to_value(
         engine
             .graph_intel(2000, Some(GraphIntelKind::GodNodes), None)
@@ -158,12 +159,8 @@ fn v43_precomputed_and_dynamic_fallback_have_exact_json_parity() {
             .unwrap(),
     )
     .unwrap();
-    let pre_intel_scoped_dir = serde_json::to_value(
-        engine
-            .graph_intel(2000, None, Some("src/sub"))
-            .unwrap(),
-    )
-    .unwrap();
+    let pre_intel_scoped_dir =
+        serde_json::to_value(engine.graph_intel(2000, None, Some("src/sub")).unwrap()).unwrap();
 
     let pre_diag_full = serde_json::to_value(
         engine
@@ -208,12 +205,14 @@ fn v43_precomputed_and_dynamic_fallback_have_exact_json_parity() {
     // store and force the dynamic fallback path.
     {
         let conn = Connection::open(&db).unwrap();
-        conn.execute("DELETE FROM generation_intel_meta", []).unwrap();
+        conn.execute("DELETE FROM generation_intel_meta", [])
+            .unwrap();
     }
     let gen_id = store.latest_generation_id().unwrap().unwrap();
     assert!(store.precomputed_intel_meta(gen_id).unwrap().is_none());
 
-    let dyn_intel_full = serde_json::to_value(engine.graph_intel(2000, None, None).unwrap()).unwrap();
+    let dyn_intel_full =
+        serde_json::to_value(engine.graph_intel(2000, None, None).unwrap()).unwrap();
     let dyn_intel_gods = serde_json::to_value(
         engine
             .graph_intel(2000, Some(GraphIntelKind::GodNodes), None)
@@ -238,12 +237,8 @@ fn v43_precomputed_and_dynamic_fallback_have_exact_json_parity() {
             .unwrap(),
     )
     .unwrap();
-    let dyn_intel_scoped_dir = serde_json::to_value(
-        engine
-            .graph_intel(2000, None, Some("src/sub"))
-            .unwrap(),
-    )
-    .unwrap();
+    let dyn_intel_scoped_dir =
+        serde_json::to_value(engine.graph_intel(2000, None, Some("src/sub")).unwrap()).unwrap();
 
     let dyn_diag_full = serde_json::to_value(
         engine
@@ -285,8 +280,14 @@ fn v43_precomputed_and_dynamic_fallback_have_exact_json_parity() {
 
     assert_eq!(pre_intel_full, dyn_intel_full, "intel full mismatch");
     assert_eq!(pre_intel_gods, dyn_intel_gods, "intel god_nodes mismatch");
-    assert_eq!(pre_intel_cycles, dyn_intel_cycles, "intel circular_imports mismatch");
-    assert_eq!(pre_intel_hotspots, dyn_intel_hotspots, "intel hotspots mismatch");
+    assert_eq!(
+        pre_intel_cycles, dyn_intel_cycles,
+        "intel circular_imports mismatch"
+    );
+    assert_eq!(
+        pre_intel_hotspots, dyn_intel_hotspots,
+        "intel hotspots mismatch"
+    );
     assert_eq!(
         pre_intel_scoped_file, dyn_intel_scoped_file,
         "intel scoped file mismatch"
@@ -296,7 +297,10 @@ fn v43_precomputed_and_dynamic_fallback_have_exact_json_parity() {
         "intel scoped dir mismatch"
     );
     assert_eq!(pre_diag_full, dyn_diag_full, "diagnostics full mismatch");
-    assert_eq!(pre_diag_scoped, dyn_diag_scoped, "diagnostics scoped mismatch");
+    assert_eq!(
+        pre_diag_scoped, dyn_diag_scoped,
+        "diagnostics scoped mismatch"
+    );
     assert_eq!(
         pre_diag_no_churn, dyn_diag_no_churn,
         "diagnostics no_churn mismatch"
@@ -314,11 +318,8 @@ fn v43_diagnostics_and_intel_do_not_touch_file_payloads_or_edge_snapshots() {
         let conn = Connection::open(&db).unwrap();
         conn.execute("DELETE FROM generation_edge_snapshots", [])
             .unwrap();
-        conn.execute(
-            "UPDATE file_payloads SET extraction_json = X'DEADBEEF'",
-            [],
-        )
-        .unwrap();
+        conn.execute("UPDATE file_payloads SET extraction_json = X'DEADBEEF'", [])
+            .unwrap();
     }
 
     let store = Store::open_read_only(&db).unwrap();

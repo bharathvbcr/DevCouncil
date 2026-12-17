@@ -229,6 +229,11 @@ fn name_of(node_id: &str) -> &str {
     }
 }
 
+/// Derive `(path, name)` for a [`GodNode`] directly from its canonical `id`.
+pub fn god_node_path_and_name(node_id: &str) -> (&str, &str) {
+    (file_of(node_id), name_of(node_id))
+}
+
 /// Module barrel roots (`__init__.py`, `lib.rs`, `mod.rs`, `index.ts`).
 /// Re-exported here for unit tests; delegates to [`crate::arch::is_module_barrel`].
 #[cfg(test)]

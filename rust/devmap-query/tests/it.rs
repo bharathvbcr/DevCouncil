@@ -121,8 +121,6 @@ mod miss_prose_and_recovery_hints;
 #[cfg(feature = "parse")]
 mod name_query_filters;
 #[cfg(feature = "parse")]
-mod v43_precomputed_intel;
-#[cfg(feature = "parse")]
 mod neighbors_adversarial;
 #[cfg(feature = "parse")]
 mod neighbors_composition;
@@ -203,6 +201,8 @@ mod unwired_is_not_import_blind;
 mod unwired_never_names_a_non_code_file;
 #[cfg(feature = "parse")]
 mod v35_explore_summary_snapshot;
+#[cfg(feature = "parse")]
+mod v43_precomputed_intel;
 mod viz_projection;
 #[cfg(feature = "parse")]
 mod workspace_index_cache;
