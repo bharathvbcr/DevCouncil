@@ -238,5 +238,9 @@ name = "v35_generation_summary_snapshot"
 required-features = ["parse"]
 
 [[test]]
+name = "v43_precomputed_intel"
+required-features = ["parse"]
+
+[[test]]
 name = "symbol_sizes_excluding"
 required-features = ["parse"]

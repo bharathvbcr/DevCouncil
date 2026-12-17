@@ -1119,6 +1119,22 @@ impl Store {
                 params![old_gen],
             )?;
             tx.execute(
+                "DELETE FROM generation_intel_meta WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_god_nodes WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_import_cycles WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_file_coupling WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
                 "DELETE FROM generation_status_summary WHERE generation_id = ?1",
                 params![old_gen],
             )?;

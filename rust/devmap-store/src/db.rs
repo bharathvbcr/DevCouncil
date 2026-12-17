@@ -3299,6 +3299,45 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         &["generation_id", "format_version", "snapshot_blob"],
     ),
     (
+        "generation_intel_meta",
+        &[
+            "generation_id",
+            "god_nodes_total",
+            "import_cycles_total",
+            "file_coupling_total",
+        ],
+    ),
+    (
+        "generation_god_nodes",
+        &[
+            "generation_id",
+            "id",
+            "path",
+            "name",
+            "degree",
+            "fan_in",
+            "fan_out",
+            "body_nodes",
+            "byte_span",
+        ],
+    ),
+    (
+        "generation_import_cycles",
+        &["generation_id", "ordinal", "length", "nodes_json"],
+    ),
+    (
+        "generation_file_coupling",
+        &[
+            "generation_id",
+            "path",
+            "fan_in",
+            "call_fan_in",
+            "symbol_count",
+            "total_body_nodes",
+            "total_symbol_bytes",
+        ],
+    ),
+    (
         "generation_status_summary",
         &[
             "generation_id",
