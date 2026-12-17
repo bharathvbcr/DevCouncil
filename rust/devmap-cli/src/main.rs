@@ -428,7 +428,9 @@ async fn main() -> std::process::ExitCode {
     };
     // The durable log's last word, before anything below can exit.
     if let Err(error) = &outcome {
-        if !error.is::<commands::semantic_conflicts::SemanticConflictsExit>() {
+        if !error.is::<commands::semantic_conflicts::SemanticConflictsExit>()
+            && !error.is::<commands::merge_queue_plan::MergeQueuePlanExit>()
+        {
             filelog::event(Level::ERROR, "devmap::main", &render_error(error));
         }
     }
@@ -437,6 +439,10 @@ async fn main() -> std::process::ExitCode {
         Err(error) => {
             if let Some(exit) =
                 error.downcast_ref::<commands::semantic_conflicts::SemanticConflictsExit>()
+            {
+                i32::from(exit.0)
+            } else if let Some(exit) =
+                error.downcast_ref::<commands::merge_queue_plan::MergeQueuePlanExit>()
             {
                 i32::from(exit.0)
             } else if error.is::<devmap_extract::BuildCancelled>() {
@@ -456,6 +462,14 @@ async fn main() -> std::process::ExitCode {
         Err(error) => {
             if let Some(exit) =
                 error.downcast_ref::<commands::semantic_conflicts::SemanticConflictsExit>()
+            {
+                if let Some(session) = &presentation {
+                    session.finish(exit.0 == 0);
+                }
+                return std::process::ExitCode::from(exit.0);
+            }
+            if let Some(exit) =
+                error.downcast_ref::<commands::merge_queue_plan::MergeQueuePlanExit>()
             {
                 if let Some(session) = &presentation {
                     session.finish(exit.0 == 0);

@@ -119,7 +119,7 @@ DEVCOUNCIL_TOOLS = [
     "devcouncil_policy_check_command",
 ]
 
-# Full 34-tool surface published by `devmap mcp` (rust/devmap-serve/src/mcp.rs).
+# Full 35-tool surface published by `devmap mcp` (rust/devmap-serve/src/mcp.rs).
 DEVMAP_TOOLS = [
     "devmap_status",
     "devmap_search",
@@ -151,6 +151,7 @@ DEVMAP_TOOLS = [
     "devmap_federate_impact",
     "devmap_architecture",
     "devmap_semantic_conflicts",
+    "devmap_merge_queue_plan",
     "devmap_workspace_clones",
     "devmap_workspace_dead",
     "devmap_access",

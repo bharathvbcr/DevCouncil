@@ -141,6 +141,10 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
             "Semantic conflicts",
             "Comparing targets for symbol and call-graph conflicts",
         ),
+        Commands::MergeQueuePlan(_) => (
+            "Merge queue plan",
+            "Planning conflict matrix, risk order, and compatible batches",
+        ),
         Commands::Claude(_) => ("Claude integration", "Checking the connections"),
         Commands::Skills(_) => ("Skills", "Packing your toolkit"),
         Commands::Agents(_) => ("Agents", "Installing host agents"),

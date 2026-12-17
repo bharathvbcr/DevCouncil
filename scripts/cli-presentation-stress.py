@@ -247,6 +247,7 @@ def main():
             ["diagnostics"],
             ["slice-pr", "--since", "HEAD"],
             ["semantic-conflicts", "HEAD", "HEAD"],
+            ["merge-queue-plan", "HEAD", "HEAD"],
             ["literals", "needle"], ["doc-drift"], ["arch-check"], ["version"], ["logs"],
             ["architecture"], ["bloat"], ["intel"],
             ["diff-check", "--since", "HEAD"], ["breaking-check", "--base", "HEAD"],
