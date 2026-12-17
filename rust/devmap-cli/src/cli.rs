@@ -458,6 +458,10 @@ impl Cli {
             Commands::SemanticConflicts(_) => {
                 spec("semantic-conflicts", &["--limit", "--max-json-bytes"])
             }
+            Commands::MergeQueuePlan(_) => spec(
+                "merge-queue-plan",
+                &["--limit", "--max-targets", "--max-json-bytes"],
+            ),
             Commands::ContextPack(_) => spec(
                 "context-pack",
                 &[
@@ -1102,6 +1106,10 @@ pub(crate) enum Commands {
     #[command(name = "semantic-conflicts")]
     SemanticConflicts(commands::semantic_conflicts::Args),
 
+    /// Plan an N-by-N merge queue across branches/revisions or worktrees.
+    #[command(name = "merge-queue-plan")]
+    MergeQueuePlan(commands::merge_queue_plan::Args),
+
     /// Audit Lean 4 (`.lean`) Trusted Computing Base (TCB) boundaries and soundness holes.
     #[command(name = "lean-tcb")]
     LeanTcb(commands::lean_tcb::Args),
@@ -1637,6 +1645,29 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             }
             Ok(())
         }
+        Commands::MergeQueuePlan(commands::merge_queue_plan::Args {
+            targets,
+            limit,
+            max_targets,
+            ..
+        }) => {
+            if targets.is_empty() || targets.iter().any(|t| t.trim().is_empty()) {
+                return Err("merge-queue-plan requires non-empty targets".to_string());
+            }
+            if *limit == 0 || *limit > devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT {
+                return Err(format!(
+                    "--limit must be between 1 and {}, got {limit}",
+                    devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT
+                ));
+            }
+            if *max_targets == 0 || *max_targets > devmap_query::MAX_MERGE_QUEUE_TARGETS {
+                return Err(format!(
+                    "--max-targets must be between 1 and {}, got {max_targets}",
+                    devmap_query::MAX_MERGE_QUEUE_TARGETS
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1704,6 +1735,7 @@ impl Commands {
             Commands::Routes(_) => "routes",
             Commands::ApiImpact(_) => "api_impact",
             Commands::SemanticConflicts(_) => "semantic_conflicts",
+            Commands::MergeQueuePlan(_) => "merge_queue_plan",
             _ => return None,
         })
     }
@@ -1846,6 +1878,11 @@ mod tests {
                 &["devmap", "semantic-conflicts", "branch-a", "branch-b"],
                 "semantic_conflicts",
                 "devmap_semantic_conflicts",
+            ),
+            (
+                &["devmap", "merge-queue-plan", "branch-a", "branch-b"],
+                "merge_queue_plan",
+                "devmap_merge_queue_plan",
             ),
         ];
 

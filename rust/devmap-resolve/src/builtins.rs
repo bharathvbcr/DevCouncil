@@ -663,6 +663,15 @@ pub const RUST_PRELUDE_TYPES: &[&str] = &[
     "Vec",
 ];
 
+/// Rust primitive types and the canonical slice type token (`[T]`) that are
+/// always in scope without an import.
+///
+/// Sorted for `binary_search` in [`is_prelude_type`].
+pub const RUST_PRIMITIVE_TYPES: &[&str] = &[
+    "[T]", "bool", "char", "f32", "f64", "i128", "i16", "i32", "i64", "i8", "isize", "str", "u128",
+    "u16", "u32", "u64", "u8", "usize",
+];
+
 /// The shell's own builtins: POSIX.1-2017 XCU §2.14 ("Special Built-In
 /// Utilities") and §1.6 ("Built-In Utilities"), plus the builtins `bash` adds,
 /// which is the interpreter every `#!` line in this repository names.
@@ -1154,7 +1163,10 @@ pub const JS_PRELUDE_VALUE_TYPES: &[&str] = &[
 /// puts in scope with no import.
 pub fn is_prelude_type(family: LangFamily, name: &str) -> bool {
     match family {
-        LangFamily::Rust => RUST_PRELUDE_TYPES.binary_search(&name).is_ok(),
+        LangFamily::Rust => {
+            RUST_PRELUDE_TYPES.binary_search(&name).is_ok()
+                || RUST_PRIMITIVE_TYPES.binary_search(&name).is_ok()
+        }
         LangFamily::Swift => SWIFT_PRELUDE_TYPES.binary_search(&name).is_ok(),
         LangFamily::JsTs => JS_PRELUDE_VALUE_TYPES.binary_search(&name).is_ok(),
         _ => false,
@@ -2066,6 +2078,7 @@ mod tests {
             ("ruby", RUBY_BUILTINS),
             ("php", PHP_BUILTINS),
             ("rust prelude types", RUST_PRELUDE_TYPES),
+            ("rust primitive types", RUST_PRIMITIVE_TYPES),
             ("java.lang types", JAVA_LANG_TYPES),
             ("java memberless JDK types", JAVA_MEMBERLESS_JDK_FQNS),
             ("shell", SHELL_BUILTINS),

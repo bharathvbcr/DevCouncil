@@ -536,7 +536,70 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		return result, nil
 	}
 	result.PRGate = report
+
+	// Stage 4: Advisory DevMap N-by-N merge-queue planning across target + fetched siblings.
+	if len(checkout.fetchedSiblings) > 0 {
+		plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req)
+		result.Dedup.MergeQueuePlan = plan
+		result.Dedup.MergeQueueLabels = labels
+	}
 	return result, nil
+}
+
+func (r *CLIRunner) runMergeQueuePlanStage(
+	ctx context.Context,
+	checkout *ephemeralCheckout,
+	req RunRequest,
+) (*devmap.MergeQueuePlanReport, map[string]string) {
+	labels := make(map[string]string, 1+len(checkout.fetchedSiblings))
+	targets := make([]string, 0, 1+len(checkout.fetchedSiblings))
+
+	if req.PullNumber > 0 {
+		labels[req.HeadSHA] = fmt.Sprintf("pr-%d", req.PullNumber)
+	} else {
+		labels[req.HeadSHA] = "merge_group"
+	}
+	targets = append(targets, req.HeadSHA)
+
+	for _, sib := range checkout.fetchedSiblings {
+		if len(targets) >= 1+MaxSiblingFetches {
+			break
+		}
+		if sib.HeadSHA == "" {
+			continue
+		}
+		if _, exists := labels[sib.HeadSHA]; !exists {
+			labels[sib.HeadSHA] = fmt.Sprintf("pr-%d", sib.Number)
+			targets = append(targets, sib.HeadSHA)
+		}
+	}
+
+	if strings.TrimSpace(r.DevMapBin) == "" {
+		return &devmap.MergeQueuePlanReport{
+			Status:           "degraded",
+			Verified:         false,
+			DegradedReason:   "devmap binary not configured; falling back to git merge-tree and FIFO ordering",
+			TargetsRequested: len(targets),
+		}, labels
+	}
+
+	client := devmap.New(r.DevMapBin, checkout.repoDir)
+	client.Timeout = 30 * time.Second
+	client.Env = append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
+
+	plan, err := client.MergeQueuePlan(ctx, targets, devmap.MergeQueuePlanOptions{
+		BaseRef:    req.BaseSHA,
+		MaxTargets: 1 + MaxSiblingFetches,
+	})
+	if err != nil {
+		return &devmap.MergeQueuePlanReport{
+			Status:           "degraded",
+			Verified:         false,
+			DegradedReason:   "devmap merge-queue-plan unavailable; falling back to git merge-tree and FIFO ordering",
+			TargetsRequested: len(targets),
+		}, labels
+	}
+	return plan, labels
 }
 
 // RunReviewSlice produces an InternalReviewSlice for metered agentic review

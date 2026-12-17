@@ -151,6 +151,7 @@ impl Resolver {
                 .max()
                 .unwrap_or(0),
         );
+        let mut rust_slice_impl_types = BTreeSet::new();
         self.unique_basename.clear();
         for ext in extractions {
             let basename = ext
@@ -317,6 +318,12 @@ impl Resolver {
                         } else {
                             &mut self.type_methods
                         };
+                        if family == LangFamily::Rust
+                            && sym.kind == SymbolKind::Method
+                            && Self::is_rust_slice_impl_key(type_name)
+                        {
+                            rust_slice_impl_types.insert(type_name.to_string());
+                        }
                         target_map
                             .entry((family, type_name.to_string(), sym.name.clone()))
                             .or_default()
@@ -1899,6 +1906,9 @@ impl Resolver {
                 {
                     continue;
                 }
+                if family == LangFamily::Rust && Self::is_rust_slice_impl_key(subtype) {
+                    rust_slice_impl_types.insert(subtype.to_string());
+                }
                 self.supertypes
                     .entry((family, subtype.to_string()))
                     .or_default()
@@ -2490,6 +2500,7 @@ impl Resolver {
                 }
             }
         }
+        self.rust_slice_impl_types.set(rust_slice_impl_types);
         self.refresh_bucket_fingerprints();
     }
 
@@ -3935,6 +3946,22 @@ impl Resolver {
             }
         }
         (chains, cutoff, collisions)
+    }
+
+    pub(super) fn rust_corpus_declares_type(&self, name: &str) -> bool {
+        self.symbol_index.get(name).is_some_and(|hits| {
+            hits.iter().any(|(_, kind, candidate_family, _)| {
+                LangFamily::Rust.admits(*candidate_family)
+                    && matches!(
+                        kind,
+                        SymbolKind::Struct
+                            | SymbolKind::Enum
+                            | SymbolKind::Trait
+                            | SymbolKind::Interface
+                            | SymbolKind::Class
+                    )
+            })
+        })
     }
 }
 

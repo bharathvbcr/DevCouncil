@@ -230,6 +230,13 @@
       "key_params": ["target_a", "target_b", "base_ref", "limit"]
     },
     {
+      "name": "devmap_merge_queue_plan",
+      "ipc_cmd": "merge_queue_plan",
+      "cli": "devmap merge-queue-plan",
+      "profiles": ["all"],
+      "key_params": ["targets", "base_ref", "limit", "max_targets"]
+    },
+    {
       "name": "devmap_workspace_clones",
       "ipc_cmd": "workspace_clones",
       "cli": "devmap federate clones",
