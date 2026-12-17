@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
 
@@ -1248,4 +1249,140 @@ func TestStaleSiblingBranchUsesOwnMergeBaseWithZeroFalseConflicts(t *testing.T) 
 			t.Fatalf("expected unresolved sibling merge-base to conclude failure, got %q", cr.Conclusion)
 		}
 	})
+}
+
+func TestWebhookCheckRunsPublishMergeQueuePlanForPullRequestAndMergeGroup(t *testing.T) {
+	hasConflicts := true
+	plan := &devmap.MergeQueuePlanReport{
+		Status:            "conflicts",
+		Verified:          true,
+		CSRGraphAvailable: true,
+		HasConflicts:      &hasConflicts,
+		TargetsRequested:  3,
+		TargetsAnalyzed:   3,
+		Targets: []devmap.MergeQueueTargetRisk{
+			{Target: testHeadSHA, RiskScore: 10, RiskTier: "low", BlastRadius: 1, ConflictDegree: 0, TouchedSymbols: 1, BatchIndex: 0, Rank: 1},
+			{Target: "3333333333333333333333333333333333333333", RiskScore: 35, RiskTier: "medium", BlastRadius: 1, ConflictDegree: 1, TouchedSymbols: 1, BatchIndex: 0, Rank: 2},
+			{Target: "4444444444444444444444444444444444444444", RiskScore: 45, RiskTier: "medium", BlastRadius: 2, ConflictDegree: 1, TouchedSymbols: 1, BatchIndex: 1, Rank: 3},
+		},
+		RecommendedOrder: []string{testHeadSHA, "3333333333333333333333333333333333333333", "4444444444444444444444444444444444444444"},
+		ConflictMatrix: []devmap.MergeQueueConflictEdge{
+			{
+				TargetA:             "3333333333333333333333333333333333333333",
+				TargetB:             "4444444444444444444444444444444444444444",
+				Relation:            "caller_callee_1hop",
+				CallerCalleeLinks:   1,
+				DependencyDirection: "a_calls_b",
+			},
+		},
+		CompatibleBatches: []devmap.CompatibleBatch{
+			{BatchIndex: 0, Targets: []string{testHeadSHA, "3333333333333333333333333333333333333333"}, MaxRiskScore: 35, TotalRiskScore: 45},
+			{BatchIndex: 1, Targets: []string{"4444444444444444444444444444444444444444"}, MaxRiskScore: 45, TotalRiskScore: 45},
+		},
+	}
+	labels := map[string]string{
+		testHeadSHA: "pr-42",
+		"3333333333333333333333333333333333333333": "pr-17",
+		"4444444444444444444444444444444444444444": "pr-18",
+	}
+
+	mgBody, err := json.Marshal(MergeGroupEvent{
+		Action: "checks_requested",
+		MergeGroup: MergeGroupBody{
+			BaseRef: "refs/heads/main",
+			BaseSHA: testBaseSHA,
+			HeadRef: "refs/heads/gh-readonly-queue/main/pr-42",
+			HeadSHA: testHeadSHA,
+		},
+		Repository: RepositoryBody{
+			ID:         42,
+			Name:       "widget",
+			FullName:   "acme/widget",
+			Private:    false,
+			Visibility: "public",
+			CloneURL:   "https://github.com/acme/widget.git",
+			Owner:      AccountOwner{ID: 1001, Login: "acme", Type: "Organization"},
+		},
+		Installation: InstallationRef{ID: 777},
+	})
+	if err != nil {
+		t.Fatalf("marshal merge_group: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name      string
+		eventType string
+		payload   []byte
+	}{
+		{"pull_request", "pull_request", makePRPayload(t, false, "public")},
+		{"merge_group", "merge_group", mgBody},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sig := ComputeWebhookSignature(testSecret, tc.payload)
+			gh := &fakeGitHub{}
+			runner := &fakeSuiteRunner{
+				result: SuiteResult{
+					PRGate: passingReport(),
+					Verify: VerifyReport{BaseSHA: testBaseSHA, HeadSHA: testHeadSHA, Verdict: VerifyVerdictPassed, Passed: true},
+					Dedup: DedupReport{
+						BaseRef:           "main",
+						BaseSHA:           testBaseSHA,
+						HeadSHA:           testHeadSHA,
+						InspectedSiblings: 2,
+						FetchedSiblings:   2,
+						MergeQueuePlan:    plan,
+						MergeQueueLabels:  labels,
+					},
+				},
+			}
+			srv := NewServer(ServerConfig{WebhookSecret: testSecret, GitHub: gh, Runner: runner})
+			defer srv.Shutdown(context.Background())
+
+			rec := postWebhook(srv.Handler(), tc.payload, sig, "delivery-mq-"+tc.name, tc.eventType)
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+			}
+			waitIdle(t, srv)
+
+			completed := gh.allCompletedCheckRuns()
+			for _, wantName := range []string{CheckRunName, VerifyCheckRunName, DedupCheckRunName} {
+				if completed[wantName].Conclusion != "success" {
+					t.Fatalf("%s conclusion=%q, want success", wantName, completed[wantName].Conclusion)
+				}
+			}
+			summary := completed[DedupCheckRunName].Output.Summary
+			for _, want := range []string{
+				"#### DevMap Merge Queue Plan",
+				"Recommended Merge Order",
+				"Semantic Conflict Matrix",
+				"caller_callee_1hop",
+				"Compatible Batches",
+				"Batch 1",
+				"Batch 2",
+				"pr-42",
+				"pr-17",
+			} {
+				if !strings.Contains(summary, want) {
+					t.Fatalf("expected %q in %s summary, got:\n%s", want, DedupCheckRunName, summary)
+				}
+			}
+		})
+	}
+
+	// Degraded plan renders explicit degraded status and verified=false.
+	srv := NewServer(ServerConfig{WebhookSecret: testSecret})
+	defer srv.Shutdown(context.Background())
+	degradedCR := srv.buildDedupCheckRun(context.Background(), testHeadSHA, DedupReport{
+		BaseRef: "main",
+		BaseSHA: testBaseSHA,
+		HeadSHA: testHeadSHA,
+		MergeQueuePlan: &devmap.MergeQueuePlanReport{
+			Status:         "degraded",
+			Verified:       false,
+			DegradedReason: "CSR graph sidecar unavailable",
+		},
+	})
+	if !strings.Contains(degradedCR.Output.Summary, "`degraded` (verified: `false`)") {
+		t.Fatalf("expected degraded planner banner in summary, got:\n%s", degradedCR.Output.Summary)
+	}
 }

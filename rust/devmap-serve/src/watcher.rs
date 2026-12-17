@@ -1905,6 +1905,23 @@ pub fn start_file_watcher_observed<P: AsRef<Path>, F: Fn(Vec<String>) + Send + '
     callback: F,
     backlog: WatchBacklog,
 ) -> anyhow::Result<WatcherHandle> {
+    start_file_watcher_observed_excluding(root_path, callback, backlog, |_| false)
+}
+
+/// [`start_file_watcher_observed`] that drops OS events naming only paths the
+/// caller owns (for example the daemon's own IPC socket or `<db>.artifacts.json`
+/// stamp and its atomic `.tmp` siblings) before they enter the debounce buffer
+/// or mark `backlog` busy.
+pub(crate) fn start_file_watcher_observed_excluding<
+    P: AsRef<Path>,
+    F: Fn(Vec<String>) + Send + 'static,
+    E: Fn(&Path) -> bool + Send + 'static,
+>(
+    root_path: P,
+    callback: F,
+    backlog: WatchBacklog,
+    is_excluded: E,
+) -> anyhow::Result<WatcherHandle> {
     start_file_watcher_inner(
         root_path,
         callback,
@@ -1912,6 +1929,7 @@ pub fn start_file_watcher_observed<P: AsRef<Path>, F: Fn(Vec<String>) + Send + '
         Duration::from_secs(2),
         false,
         false,
+        is_excluded,
     )
 }
 
@@ -1930,16 +1948,22 @@ fn start_file_watcher_with_test_mode<P: AsRef<Path>, F: Fn(Vec<String>) + Send +
         debounce,
         silence_os_events,
         force_fallback,
+        |_| false,
     )
 }
 
-fn start_file_watcher_inner<P: AsRef<Path>, F: Fn(Vec<String>) + Send + 'static>(
+fn start_file_watcher_inner<
+    P: AsRef<Path>,
+    F: Fn(Vec<String>) + Send + 'static,
+    E: Fn(&Path) -> bool + Send + 'static,
+>(
     root_path: P,
     callback: F,
     backlog: WatchBacklog,
     debounce: Duration,
     silence_os_events: bool,
     force_fallback: bool,
+    is_excluded: E,
 ) -> anyhow::Result<WatcherHandle> {
     let root = root_path.as_ref().canonicalize()?;
     let (tx, rx) = sync_channel(WATCH_QUEUE_CAPACITY);
@@ -1952,10 +1976,21 @@ fn start_file_watcher_inner<P: AsRef<Path>, F: Fn(Vec<String>) + Send + 'static>
     let overflow_writer = Arc::clone(&overflowed);
     let offer_backlog = backlog.clone();
     let mut watcher = RecommendedWatcher::new(
-        move |event| {
+        move |event: notify::Result<notify::Event>| {
             if silence_os_events {
                 return;
             }
+            let event = match event {
+                Ok(mut ev) => {
+                    let had_paths = !ev.paths.is_empty();
+                    ev.paths.retain(|path| !is_excluded(path));
+                    if had_paths && ev.paths.is_empty() {
+                        return;
+                    }
+                    Ok(ev)
+                }
+                Err(err) => Err(err),
+            };
             offer_watch_event(&tx, &overflow_writer, &offer_backlog, event);
         },
         Config::default(),
