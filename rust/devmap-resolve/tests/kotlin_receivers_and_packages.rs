@@ -431,3 +431,235 @@ fn a_gradle_module_names_the_source_root_an_import_is_probed_under() {
             .collect::<Vec<_>>()
     );
 }
+
+/// `(source, target, resolution kind)` of every `References` edge.
+fn references(result: &ResolutionResult) -> Vec<(String, String, ResolutionKind)> {
+    let mut found: Vec<_> = result
+        .edges
+        .iter()
+        .filter(|edge| edge.edge_kind == EdgeKind::References)
+        .filter_map(|edge| {
+            Some((
+                edge.source_symbol.clone(),
+                edge.target_symbol.clone(),
+                edge.resolution.as_ref()?.kind(),
+            ))
+        })
+        .collect();
+    found.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+    found
+}
+
+fn has_ref(result: &ResolutionResult, from: &str, to: &str, kind: ResolutionKind) -> bool {
+    references(result)
+        .iter()
+        .any(|(source, target, res_kind)| source == from && target == to && *res_kind == kind)
+}
+
+#[test]
+fn same_package_object_receiver_resolves_inside_subclass_of_external_type() {
+    let result = resolve(&[
+        (
+            "app/src/main/java/com/fx/app/Registry.kt",
+            "package com.fx.app\nobject Registry {\n    fun register(name: String) {}\n}\n",
+        ),
+        (
+            "app/src/main/java/com/fx/app/FxApp.kt",
+            "package com.fx.app\nimport android.app.Application\n\
+             class FxApp : Application() {\n\
+             \x20   override fun onCreate() {\n\
+             \x20       Registry.register(\"app\")\n\
+             \x20   }\n\
+             }\n",
+        ),
+    ]);
+    assert!(
+        has_ref(
+            &result,
+            "app/src/main/java/com/fx/app/FxApp.kt::FxApp.onCreate",
+            "app/src/main/java/com/fx/app/Registry.kt::Registry",
+            ResolutionKind::SamePackage
+        ),
+        "expected SamePackage References edge to Registry: {:?}",
+        references(&result)
+    );
+}
+
+#[test]
+fn same_package_companion_owner_and_top_level_vals_resolve_as_bare_names() {
+    let result = resolve(&[
+        (
+            "a/Defs.kt",
+            "package com.example.samepkg\n\
+             object Singleton { fun ping() {} }\n\
+             val SHARED_CONST = 42\n\
+             const val COMPILE_CONST = \"ok\"\n\
+             class Helper {\n\
+             \x20   companion object {\n\
+             \x20       fun make(): Int = 1\n\
+             \x20   }\n\
+             }\n",
+        ),
+        (
+            "a/Use.kt",
+            "package com.example.samepkg\n\
+             fun use(): String {\n\
+             \x20   Singleton.ping()\n\
+             \x20   val n = SHARED_CONST + Helper.make()\n\
+             \x20   return COMPILE_CONST + n\n\
+             }\n",
+        ),
+    ]);
+    for target in [
+        "a/Defs.kt::Singleton",
+        "a/Defs.kt::SHARED_CONST",
+        "a/Defs.kt::COMPILE_CONST",
+        "a/Defs.kt::Helper",
+    ] {
+        assert!(
+            has_ref(
+                &result,
+                "a/Use.kt::use",
+                target,
+                ResolutionKind::SamePackage
+            ),
+            "expected SamePackage References edge from a/Use.kt::use to {target}: {:?}",
+            references(&result)
+        );
+    }
+}
+
+#[test]
+fn same_package_top_level_val_abstains_inside_subclass_of_external_type() {
+    let result = resolve(&[
+        (
+            "a/Defs.kt",
+            "package com.example.samepkg\nval SHARED_CONST = 42\nconst val COMPILE_CONST = \"ok\"\n",
+        ),
+        (
+            "a/Sub.kt",
+            "package com.example.samepkg\nimport android.app.Application\n\
+             class Sub : Application() {\n\
+             \x20   fun read(): String = COMPILE_CONST + SHARED_CONST\n\
+             }\n",
+        ),
+    ]);
+    for target in ["a/Defs.kt::SHARED_CONST", "a/Defs.kt::COMPILE_CONST"] {
+        assert!(
+            !references(&result)
+                .iter()
+                .any(|(source, tgt, _)| source == "a/Sub.kt::Sub.read" && tgt == target),
+            "non-type target {target} must abstain under an unresolved external supertype: {:?}",
+            references(&result)
+        );
+    }
+}
+
+#[test]
+fn same_package_private_top_level_declaration_abstains_across_files() {
+    let result = resolve(&[
+        (
+            "a/Defs.kt",
+            "package com.example.samepkg\nprivate val SECRET = 7\nprivate object Hidden { fun go() {} }\n",
+        ),
+        (
+            "a/Use.kt",
+            "package com.example.samepkg\nfun use(): Int {\n    Hidden.go()\n    return SECRET\n}\n",
+        ),
+    ]);
+    for target in ["a/Defs.kt::SECRET", "a/Defs.kt::Hidden"] {
+        assert!(
+            !references(&result).iter().any(|(_, tgt, _)| tgt == target),
+            "private file-local declaration {target} must not resolve from another file: {:?}",
+            references(&result)
+        );
+    }
+}
+
+#[test]
+fn same_package_bare_name_is_shadowed_by_local_binding() {
+    let result = resolve(&[
+        (
+            "a/Defs.kt",
+            "package com.example.samepkg\nobject Registry { fun register(s: String) {} }\nval SHARED = 10\n",
+        ),
+        (
+            "a/Use.kt",
+            "package com.example.samepkg\n\
+             fun useLocal(SHARED: Int): Int {\n\
+             \x20   val Registry = Any()\n\
+             \x20   Registry.toString()\n\
+             \x20   return SHARED\n\
+             }\n",
+        ),
+    ]);
+    for target in ["a/Defs.kt::Registry", "a/Defs.kt::SHARED"] {
+        assert!(
+            !references(&result)
+                .iter()
+                .any(|(source, tgt, _)| source == "a/Use.kt::useLocal" && tgt == target),
+            "local binding must shadow same-package {target}: {:?}",
+            references(&result)
+        );
+    }
+}
+
+#[test]
+fn same_package_bare_name_is_shadowed_by_in_repo_superclass_member() {
+    let result = resolve(&[
+        (
+            "a/Defs.kt",
+            "package com.example.samepkg\n\
+             object Registry { fun register(s: String) {} }\n\
+             val SHARED = 10\n\
+             open class Base {\n\
+             \x20   val Registry = Any()\n\
+             \x20   val SHARED = 20\n\
+             }\n",
+        ),
+        (
+            "a/Child.kt",
+            "package com.example.samepkg\n\
+             class Child : Base() {\n\
+             \x20   fun run(): Int {\n\
+             \x20       Registry.toString()\n\
+             \x20       return SHARED\n\
+             \x20   }\n\
+             }\n",
+        ),
+    ]);
+    for target in ["a/Defs.kt::Registry", "a/Defs.kt::SHARED"] {
+        assert!(
+            !references(&result)
+                .iter()
+                .any(|(source, tgt, _)| source == "a/Child.kt::Child.run" && tgt == target),
+            "in-repo superclass member must shadow same-package {target}: {:?}",
+            references(&result)
+        );
+    }
+}
+
+#[test]
+fn same_package_ambiguous_multi_declaration_abstains() {
+    let result = resolve(&[
+        (
+            "a/One.kt",
+            "package com.example.samepkg\nobject Dup { fun ping() {} }\nval VAL = 1\n",
+        ),
+        (
+            "a/Two.kt",
+            "package com.example.samepkg\nobject Dup { fun ping() {} }\nval VAL = 2\n",
+        ),
+        (
+            "a/Use.kt",
+            "package com.example.samepkg\nfun use(): Int {\n    Dup.ping()\n    return VAL\n}\n",
+        ),
+    ]);
+    assert!(
+        !references(&result).iter().any(|(source, tgt, _)| {
+            source == "a/Use.kt::use" && (tgt.ends_with("::Dup") || tgt.ends_with("::VAL"))
+        }),
+        "ambiguous same-package declarations must abstain: {:?}",
+        references(&result)
+    );
+}

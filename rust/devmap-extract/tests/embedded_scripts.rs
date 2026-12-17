@@ -1186,8 +1186,11 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v133 adds `GoFacts::member_sites` for non-call Go `selector_expression` sites.
         // v134 adds `Extraction::svelte_store_payloads` (Svelte store payload types; pull request #586).
         // v135 extends JS/TS extraction to bind array_type, container generics, predefined_type primitives, class field annotations/initializers, and literal initializers (pull request #587, stamped 134 on its branch).
+        // v136 guards `name_is_shadowed_by_local` on `receiver_expr.is_none()` so qualified member reads and writes are not dropped when a local shares the member name (pull request #604);
+        // v136 also extends JS/TS/Svelte extraction with JS_ELEMENT_SLOT collection element types and LocalBinding.element_of for for..of loops, array/set callbacks, and indexed reads (pull request #608);
+        // v136 also makes local shadowing receiver-aware, adds member-access receiver extraction for Java field_access, C/C++ field_expression (argument/field), and C# member_access_expression, and tracks Python typed_parameter bindings in scope_locals (pull request #607).
         EXTRACTION_SCHEMA_VERSION,
-        "135",
+        "136",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

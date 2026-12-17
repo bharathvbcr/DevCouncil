@@ -33,6 +33,9 @@ pub(crate) struct Args {
     /// Minimum AST shingle Jaccard similarity in (0.0, 1.0] for `near` clones.
     #[arg(long, default_value_t = devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY)]
     pub(crate) min_similarity: f32,
+    /// Minimum clone-group confidence in [0.0, 1.0].
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) min_confidence: f32,
     /// Clone granularity: whole symbols, sub-function AST blocks, or both.
     #[arg(long, value_parser = ["symbols", "blocks", "all"], default_value = "symbols")]
     pub(crate) granularity: String,
@@ -53,6 +56,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         include_tests,
         cross_file_only,
         min_similarity,
+        min_confidence,
         granularity,
         since,
         delta,
@@ -72,6 +76,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         include_tests: *include_tests,
         cross_file_only: *cross_file_only,
         min_similarity: *min_similarity,
+        min_confidence: *min_confidence,
         granularity: gran,
         since: since.as_deref(),
         delta: *delta,
@@ -127,17 +132,19 @@ fn emit_clones(
         let scope = if group.is_block { " [block]" } else { "" };
         if let Some(sim) = group.similarity {
             outln!(
-                "{tag}{kind}{scope}  {} members  {} nodes  {:.0}% sim  #{:016x}",
+                "{tag}{kind}{scope}  {} members  {} nodes  {:.0}% sim  conf {:.2}  #{:016x}",
                 group.members.len(),
                 group.min_nodes,
                 sim * 100.0,
+                group.confidence,
                 group.signature
             );
         } else {
             outln!(
-                "{tag}{kind}{scope}  {} members  {} nodes  #{:016x}",
+                "{tag}{kind}{scope}  {} members  {} nodes  conf {:.2}  #{:016x}",
                 group.members.len(),
                 group.min_nodes,
+                group.confidence,
                 group.signature
             );
         }
@@ -170,6 +177,14 @@ fn emit_clones(
         report.signed_symbols,
         report.unsigned_symbols
     );
+    if report.lsh_incomplete {
+        outln!(
+            "lsh incomplete: {} bucket(s) over {} items skipped ({} candidate(s) affected)",
+            report.lsh_buckets_skipped,
+            devmap_analyze::MAX_LSH_BUCKET,
+            report.lsh_candidates_affected
+        );
+    }
     emit_truncation(
         report.groups.shown,
         report.groups.hidden,

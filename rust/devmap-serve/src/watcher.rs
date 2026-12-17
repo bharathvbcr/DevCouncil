@@ -992,25 +992,6 @@ impl WatchPaths {
             hold: self.hold,
         }
     }
-
-    /// Drop any queued or held path matching one of the caller-owned artifact
-    /// prefixes (for example the daemon's own `<db>.artifacts.json` stamp and
-    /// its atomic temp files) before it can enter the debounce buffer or keep
-    /// `WatchBacklog` busy.
-    fn exclude_prefixes(self, prefixes: &[String]) -> Self {
-        if prefixes.is_empty() {
-            return self;
-        }
-        let keep = |path: &String| {
-            !prefixes
-                .iter()
-                .any(|prefix| path.starts_with(prefix.as_str()))
-        };
-        Self {
-            queue: self.queue.into_iter().filter(keep).collect(),
-            hold: self.hold.into_iter().filter(keep).collect(),
-        }
-    }
 }
 
 /// An event that queues exactly these paths and holds none.
@@ -1620,7 +1601,6 @@ fn run_watch_loop<F: Fn(Vec<String>)>(
         debounce,
         FallbackState::disabled(),
         IgnoreVerdictCache::default(),
-        Vec::new(),
         callback,
     );
 }
@@ -1635,7 +1615,6 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
     debounce: Duration,
     mut fallback: FallbackState,
     mut ignore_cache: IgnoreVerdictCache,
-    excluded_prefixes: Vec<String>,
     callback: F,
 ) {
     let mut buffer = DebounceBuffer::new(debounce, whole_tree_rescan(root));
@@ -1650,8 +1629,7 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
             for event in rx.try_iter().take(WATCH_QUEUE_CAPACITY) {
                 let admitted = match event {
                     Ok(event) => watch_event_paths(root, event, &mut ignore_cache)
-                        .filter_queue(|queue| fallback.filter_admitted(root, queue))
-                        .exclude_prefixes(&excluded_prefixes),
+                        .filter_queue(|queue| fallback.filter_admitted(root, queue)),
                     Err(error) => WatchPaths::queued(watch_error_paths(root, &error)),
                 };
                 buffer.absorb(admitted, Instant::now());
@@ -1691,8 +1669,7 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
                     Ok(event) => {
                         let admitted = match event {
                             Ok(event) => watch_event_paths(root, event, &mut ignore_cache)
-                                .filter_queue(|queue| fallback.filter_admitted(root, queue))
-                                .exclude_prefixes(&excluded_prefixes),
+                                .filter_queue(|queue| fallback.filter_admitted(root, queue)),
                             Err(error) => WatchPaths::queued(watch_error_paths(root, &error)),
                         };
                         buffer.absorb(admitted, Instant::now());
@@ -1814,8 +1791,7 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
                             crate::diag::event("t1_fallback", &diag_desc);
                         }
                         let admitted = watch_event_paths(root, event, &mut ignore_cache)
-                            .filter_queue(|queue| fallback.filter_admitted(root, queue))
-                            .exclude_prefixes(&excluded_prefixes);
+                            .filter_queue(|queue| fallback.filter_admitted(root, queue));
                         if crate::diag::enabled() {
                             crate::diag::event(
                                 "t2_filter",
@@ -1864,8 +1840,7 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
                     String::new()
                 };
                 let admitted = watch_event_paths(root, event, &mut ignore_cache)
-                    .filter_queue(|queue| fallback.filter_admitted(root, queue))
-                    .exclude_prefixes(&excluded_prefixes);
+                    .filter_queue(|queue| fallback.filter_admitted(root, queue));
                 if crate::diag::enabled() {
                     crate::diag::event(
                         "t2_filter",
@@ -1930,20 +1905,22 @@ pub fn start_file_watcher_observed<P: AsRef<Path>, F: Fn(Vec<String>) + Send + '
     callback: F,
     backlog: WatchBacklog,
 ) -> anyhow::Result<WatcherHandle> {
-    start_file_watcher_observed_excluding(root_path, callback, backlog, Vec::new())
+    start_file_watcher_observed_excluding(root_path, callback, backlog, |_| false)
 }
 
-/// [`start_file_watcher_observed`] that drops daemon-owned artifact paths
-/// matching `excluded_prefixes` before they can enter the debounce buffer or
-/// mark `backlog` busy.
-pub fn start_file_watcher_observed_excluding<
+/// [`start_file_watcher_observed`] that drops OS events naming only paths the
+/// caller owns (for example the daemon's own IPC socket or `<db>.artifacts.json`
+/// stamp and its atomic `.tmp` siblings) before they enter the debounce buffer
+/// or mark `backlog` busy.
+pub(crate) fn start_file_watcher_observed_excluding<
     P: AsRef<Path>,
     F: Fn(Vec<String>) + Send + 'static,
+    E: Fn(&Path) -> bool + Send + 'static,
 >(
     root_path: P,
     callback: F,
     backlog: WatchBacklog,
-    excluded_prefixes: Vec<String>,
+    is_excluded: E,
 ) -> anyhow::Result<WatcherHandle> {
     start_file_watcher_inner(
         root_path,
@@ -1952,7 +1929,7 @@ pub fn start_file_watcher_observed_excluding<
         Duration::from_secs(2),
         false,
         false,
-        excluded_prefixes,
+        is_excluded,
     )
 }
 
@@ -1971,18 +1948,22 @@ fn start_file_watcher_with_test_mode<P: AsRef<Path>, F: Fn(Vec<String>) + Send +
         debounce,
         silence_os_events,
         force_fallback,
-        Vec::new(),
+        |_| false,
     )
 }
 
-fn start_file_watcher_inner<P: AsRef<Path>, F: Fn(Vec<String>) + Send + 'static>(
+fn start_file_watcher_inner<
+    P: AsRef<Path>,
+    F: Fn(Vec<String>) + Send + 'static,
+    E: Fn(&Path) -> bool + Send + 'static,
+>(
     root_path: P,
     callback: F,
     backlog: WatchBacklog,
     debounce: Duration,
     silence_os_events: bool,
     force_fallback: bool,
-    excluded_prefixes: Vec<String>,
+    is_excluded: E,
 ) -> anyhow::Result<WatcherHandle> {
     let root = root_path.as_ref().canonicalize()?;
     let (tx, rx) = sync_channel(WATCH_QUEUE_CAPACITY);
@@ -1995,10 +1976,21 @@ fn start_file_watcher_inner<P: AsRef<Path>, F: Fn(Vec<String>) + Send + 'static>
     let overflow_writer = Arc::clone(&overflowed);
     let offer_backlog = backlog.clone();
     let mut watcher = RecommendedWatcher::new(
-        move |event| {
+        move |event: notify::Result<notify::Event>| {
             if silence_os_events {
                 return;
             }
+            let event = match event {
+                Ok(mut ev) => {
+                    let had_paths = !ev.paths.is_empty();
+                    ev.paths.retain(|path| !is_excluded(path));
+                    if had_paths && ev.paths.is_empty() {
+                        return;
+                    }
+                    Ok(ev)
+                }
+                Err(err) => Err(err),
+            };
             offer_watch_event(&tx, &overflow_writer, &offer_backlog, event);
         },
         Config::default(),
@@ -2060,7 +2052,6 @@ fn start_file_watcher_inner<P: AsRef<Path>, F: Fn(Vec<String>) + Send + 'static>
             debounce,
             fallback,
             IgnoreVerdictCache::default(),
-            excluded_prefixes,
             callback,
         );
     });
@@ -3332,7 +3323,6 @@ mod tests {
                     verdict,
                     ..IgnoreVerdictCache::default()
                 },
-                Vec::new(),
                 move |paths| {
                     let _ = batches_tx.send(paths);
                 },

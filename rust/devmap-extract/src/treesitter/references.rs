@@ -142,12 +142,26 @@ fn maybe_push_name_reference_inner(
             }
         }
     }
-    let arg_or_use = match table {
-        Some(t) => {
-            is_argument_label_with_table(node, t) || name_field_holds_a_use_with_table(node, t)
-        }
-        None => is_argument_label(node) || name_field_holds_a_use(node),
+    let arg_label = match table {
+        Some(t) => is_argument_label_with_table(node, t),
+        None => is_argument_label(node),
     };
+    let name_field_use = match table {
+        Some(t) => name_field_holds_a_use_with_table(node, t),
+        None => name_field_holds_a_use(node),
+    };
+    // C# `member_access_expression` (`this.count`, `other.Tag`) puts its member
+    // on the `name` field, so `name_field_holds_a_use` keeps `is_defining_name`
+    // from treating it as a local declaration. Allow reference emission through
+    // only when `member_access_receiver` produces a non-empty receiver; never
+    // emit a bare `Name` reference for a receiver-less member access.
+    let csharp_member_access_with_receiver = name_field_use
+        && lang == "csharp"
+        && bounded_parent(node).is_some_and(|parent| {
+            parent.kind() == "member_access_expression" && field_contains(parent, "name", node)
+        })
+        && member_access_receiver(node, source).is_some();
+    let arg_or_use = arg_label || (name_field_use && !csharp_member_access_with_receiver);
     if arg_or_use
         || defining
         || is_inside_import_or_export(node)
@@ -198,6 +212,7 @@ fn maybe_push_name_reference_inner(
     if ref_kind == ReferenceKind::Type && name.chars().all(|character| character == '_') {
         return;
     }
+    let receiver_expr = member_access_receiver(node, source);
     // A local destructured from a call's result, `const { goBack } = useNav()`,
     // named as a value (`{ goBack }`, `[goBack]`, `onClick={goBack}`) is the
     // member `useNav().goBack`, not a local whose value is unknown: recorded
@@ -206,7 +221,7 @@ fn maybe_push_name_reference_inner(
     if ref_kind == ReferenceKind::Name
         && matches!(lang, "javascript" | "typescript" | "tsx")
         && matches!(node.kind(), "identifier" | "shorthand_property_identifier")
-        && member_access_receiver(node, source).is_none()
+        && receiver_expr.is_none()
     {
         if let Some((member, receiver)) = js_destructured_call_member(node, source) {
             references.push(ExtractedReference {
@@ -226,7 +241,9 @@ fn maybe_push_name_reference_inner(
             return;
         }
     }
-    if ref_kind == ReferenceKind::Name && name_is_shadowed_by_local(node, source, &name) {
+    if ref_kind == ReferenceKind::Name
+        && name_is_shadowed_by_local(node, source, &name, receiver_expr.as_deref())
+    {
         return;
     }
     // A Go struct literal's key names a field of that struct, not a symbol.
@@ -237,7 +254,6 @@ fn maybe_push_name_reference_inner(
     {
         return;
     }
-    let receiver_expr = member_access_receiver(node, source);
     references.push(ExtractedReference {
         name,
         kind: ref_kind,
@@ -412,8 +428,8 @@ fn lift_member_access_expr(node: Node) -> Node {
     let member_field = match parent.kind() {
         "attribute" => Some("attribute"),
         "member_expression" => Some("property"),
-        "selector_expression" | "field_expression" => Some("field"),
-        "scoped_identifier" => Some("name"),
+        "selector_expression" | "field_expression" | "field_access" => Some("field"),
+        "scoped_identifier" | "member_access_expression" => Some("name"),
         _ => None,
     };
     if let Some(field) = member_field {
@@ -1188,11 +1204,13 @@ pub(super) fn is_defining_name_fallback(node: Node, lang: Option<&str>) -> bool 
         return true;
     }
     // Kotlin names a local (`val clock = …`, `for (item in …)`) in the first
-    // identifier of a `variable_declaration`, and a function parameter in the
-    // first identifier of a `parameter`; neither carries a `name` field, so the
-    // field test below cannot see them and a local was never a local.
+    // identifier of a `variable_declaration`, a Kotlin function parameter in
+    // the first identifier of a `parameter`, and a Python typed parameter
+    // (`count: int`) in the first named child of a `typed_parameter`; none
+    // carries a `name` field, so the field test below cannot see them.
     if bounded_parent(node).is_some_and(|parent| {
-        matches!(parent.kind(), "variable_declaration" | "parameter")
+        (matches!(parent.kind(), "variable_declaration" | "parameter")
+            || (parent.kind() == "typed_parameter" && lang.is_none_or(|l| l == "python")))
             && parent
                 .named_child(0)
                 .is_some_and(|first| first.id() == node.id())

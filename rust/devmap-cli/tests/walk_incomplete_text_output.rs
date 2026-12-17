@@ -205,13 +205,13 @@ fn explore_emits_definition_caller_callee_and_unavailable_warnings() {
         "callees warning must not suggest --depth: {callee_warn}"
     );
 
-    // 3. Call-blind file (CFML, the remaining linked grammar with no call
-    // extractor after #192 gave HCL one): callers/callees are Unavailable and
-    // must print an unavailable label instead of `0 of 0`.
+    // 3. Call-blind file (CFML — HCL gained call extraction in #192):
+    // callers/callees are Unavailable and must print an unavailable label
+    // instead of `0 of 0`.
     let blind = scratch("explore-blind");
     std::fs::write(
-        blind.join("data_bucket.cfm"),
-        "<cfcomponent>\n  <cfset x = 1>\n</cfcomponent>\n",
+        blind.join("data_bucket.cfc"),
+        "<cfcomponent>\n  <cffunction name=\"data_bucket\">\n  </cffunction>\n</cfcomponent>\n",
     )
     .unwrap();
     let _ = run_json(&blind, &["--json", "build", "."]);
