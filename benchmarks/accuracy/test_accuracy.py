@@ -84,6 +84,75 @@ class AccuracyMetricsTest(unittest.TestCase):
             for forbidden in ra.EXCLUDED_OWNER_REPOS:
                 self.assertNotIn(forbidden, slug)
 
+    def test_parse_impact_output_extracts_unresolved_namesakes(self) -> None:
+        payload = {
+            "resolution": "Available",
+            "items": [
+                {"source_file": "src/caller.rs"},
+                {"source_file": "src/def.rs"},
+            ],
+            "unresolved_namesakes": {
+                "sites": [
+                    {
+                        "source_file": "src/other.rs",
+                        "callee_name": "foo",
+                        "receiver": "x",
+                        "classification": "untyped_receiver",
+                    },
+                    {
+                        "source_file": "src/def.rs",
+                        "callee_name": "foo",
+                        "receiver": None,
+                        "classification": "untyped_receiver",
+                    },
+                ],
+                "sites_omitted": 2,
+            },
+            "walk_incomplete": "1 unresolved call site(s)",
+            "truncated": False,
+        }
+        parsed = ra._parse_impact_output(payload, "src/def.rs", "src/def.rs::foo", 0.05)
+        self.assertEqual(parsed["files"], ["src/caller.rs"])
+        self.assertEqual(parsed["namesake_files"], ["src/other.rs"])
+        self.assertEqual(parsed["files_with_namesakes"], ["src/caller.rs", "src/other.rs"])
+        self.assertEqual(parsed["namesake_sites_count"], 4)
+        self.assertEqual(parsed["namesake_classifications"], {"untyped_receiver": 2})
+
+    def test_parse_blast_output_tracks_benign_unattributed_and_seeded_callers(self) -> None:
+        payload = {
+            "complete": True,
+            "unavailable": [],
+            "unattributed": [
+                {
+                    "path": "src/def.rs",
+                    "start_line": 1,
+                    "end_line": 1,
+                    "reason": {"kind": "outside_every_symbol", "non_symbol_kind": "comment"},
+                }
+            ],
+            "walk_caveats": [
+                {"kind": "seed_without_inbound_edges", "message": "1 seeded symbol(s)"}
+            ],
+            "seeds": [
+                {"file_path": "src/def.rs", "qualified_name": "src/def.rs::foo"},
+                {"file_path": "src/edited_caller.rs", "qualified_name": "src/edited_caller.rs::bar"},
+            ],
+            "impacted": [
+                {"file_path": "src/unchanged_caller.rs", "qualified_name": "src/unchanged_caller.rs::baz"},
+            ],
+            "files": [
+                {"path": "src/def.rs", "changed": True},
+                {"path": "src/edited_caller.rs", "changed": True},
+                {"path": "src/unchanged_caller.rs", "changed": False},
+            ],
+        }
+        parsed = ra._parse_blast_output(payload, "src/def.rs", 0.12)
+        self.assertTrue(parsed["complete"])
+        self.assertFalse(parsed["change_unattributed"])
+        self.assertEqual(parsed["files"], ["src/unchanged_caller.rs"])
+        self.assertEqual(parsed["seeded_caller_files"], ["src/edited_caller.rs"])
+        self.assertEqual(parsed["walk_caveats"], ["seed_without_inbound_edges"])
+
 
 if __name__ == "__main__":
     unittest.main()
