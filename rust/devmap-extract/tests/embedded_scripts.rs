@@ -1189,6 +1189,7 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v136 guards `name_is_shadowed_by_local` on `receiver_expr.is_none()` so qualified member reads and writes are not dropped when a local shares the member name (pull request #604);
         // v136 also extends JS/TS/Svelte extraction with JS_ELEMENT_SLOT collection element types and LocalBinding.element_of for for..of loops, array/set callbacks, and indexed reads (pull request #608);
         // v136 also makes local shadowing receiver-aware, adds member-access receiver extraction for Java field_access, C/C++ field_expression (argument/field), and C# member_access_expression, and tracks Python typed_parameter bindings in scope_locals (pull request #607).
+        // v136 extends Rust binder typing to primitives, slices/arrays, direct vec!/format!/string literals, and preserves std/core/alloc prefixes on associated-call hints (pull request #609).
         EXTRACTION_SCHEMA_VERSION,
         "136",
         "reading <script> blocks changes what a cached payload means, and so does \

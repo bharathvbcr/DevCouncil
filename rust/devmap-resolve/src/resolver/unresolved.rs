@@ -349,23 +349,36 @@ impl Resolver {
         })
     }
 
-    /// Whether the Rust corpus declares its own symbol shadowing a prelude
-    /// type name. Preserves the `family_declares` veto while allowing idiomatic
-    /// `type Result<T> = std::result::Result<T, E>` aliases (`SymbolKind::Interface`
-    /// with no declared `Result` methods) to remain stdlib `Result`.
+    /// Whether the Rust corpus declares its own type/trait/module symbol
+    /// shadowing a prelude type name. Preserves real corpus shadowing while
+    /// allowing non-type symbols (such as `SymbolKind::Method` named `Drop`)
+    /// and idiomatic `type Result<T> = std::result::Result<T, E>` aliases
+    /// (`SymbolKind::Interface` with no declared `Result` methods) to remain
+    /// stdlib prelude types/traits.
     fn rust_prelude_type_is_shadowed(&self, name: &str) -> bool {
         let Some(hits) = self.symbol_index.get(name) else {
             return false;
         };
-        let rust_hits: Vec<_> = hits
+        let rust_type_hits: Vec<_> = hits
             .iter()
-            .filter(|(_, _, candidate_family, _)| LangFamily::Rust.admits(*candidate_family))
+            .filter(|(_, kind, candidate_family, _)| {
+                LangFamily::Rust.admits(*candidate_family)
+                    && matches!(
+                        kind,
+                        SymbolKind::Struct
+                            | SymbolKind::Enum
+                            | SymbolKind::Trait
+                            | SymbolKind::Interface
+                            | SymbolKind::Class
+                            | SymbolKind::Module
+                    )
+            })
             .collect();
-        if rust_hits.is_empty() {
+        if rust_type_hits.is_empty() {
             return false;
         }
         if name == "Result"
-            && rust_hits
+            && rust_type_hits
                 .iter()
                 .all(|(_, kind, _, _)| *kind == SymbolKind::Interface)
             && !self
@@ -376,6 +389,220 @@ impl Resolver {
             return false;
         }
         true
+    }
+
+    fn prelude_type_is_shadowed(&self, family: LangFamily, name: &str) -> bool {
+        if family == LangFamily::Rust {
+            self.rust_prelude_type_is_shadowed(name)
+        } else {
+            self.family_declares(family, name)
+        }
+    }
+
+    /// Whether `ty` is a Rust slice or array impl key such as `[u8]`, `[T]`,
+    /// `[u8; 4]`, or `&[u8]`.
+    pub(super) fn is_rust_slice_impl_key(ty: &str) -> bool {
+        let trimmed = ty.trim().trim_start_matches('&').trim();
+        let trimmed = trimmed.strip_prefix("mut ").map_or(trimmed, str::trim);
+        trimmed.starts_with('[') && trimmed.ends_with(']')
+    }
+
+    /// Whether the Rust corpus declares a method or trait-default method named
+    /// `callee_name` on `type_name` or its stdlib deref peer (`str`/`String`,
+    /// `Path`/`PathBuf`, `Vec`/`[T]`, `OsStr`/`OsString`, `CStr`/`CString`),
+    /// including concrete slice/array impl keys such as `[u8]` when `type_name`
+    /// is canonical `[T]` or `Vec`.
+    ///
+    /// Guards direct-value `Builtin`/`External` classification so repo-local
+    /// extension traits (`StrExt`, `PathExt`, `CmdExt`, `SliceExt`) stay
+    /// fail-open instead of being hidden behind a stdlib label.
+    fn rust_type_has_local_method_or_extension(&self, type_name: &str, callee_name: &str) -> bool {
+        let has_on = |ty: &str| {
+            if self.type_methods.contains_key(&(
+                LangFamily::Rust,
+                ty.to_string(),
+                callee_name.to_string(),
+            )) {
+                return true;
+            }
+            self.supertypes
+                .get(&(LangFamily::Rust, ty.to_string()))
+                .is_some_and(|traits| {
+                    traits.iter().any(|tr| {
+                        self.type_methods.contains_key(&(
+                            LangFamily::Rust,
+                            tr.clone(),
+                            callee_name.to_string(),
+                        ))
+                    })
+                })
+        };
+        let peers: &[&str] = match type_name {
+            "str" | "String" => &["str", "String"],
+            "Path" | "PathBuf" => &["Path", "PathBuf"],
+            "Vec" | "[T]" => &["Vec", "[T]"],
+            "OsStr" | "OsString" => &["OsStr", "OsString"],
+            "CStr" | "CString" => &["CStr", "CString"],
+            other => &[other],
+        };
+        if peers.iter().any(|ty| has_on(ty)) {
+            return true;
+        }
+        if matches!(type_name, "Vec" | "[T]") || Self::is_rust_slice_impl_key(type_name) {
+            return self
+                .rust_slice_impl_types
+                .get()
+                .iter()
+                .any(|slice_ty| has_on(slice_ty));
+        }
+        false
+    }
+
+    /// Extracts `(qualifier, type_name)` from a Rust `LocalBinding::initializer`
+    /// when the binding's direct RHS is an associated constructor with an
+    /// established return-type contract (infallible constructors such as
+    /// `Vec::new()`, `String::from()`, `BTreeMap::new()`,
+    /// `std::process::Command::new()`, or explicitly unwrapped `?`/`.unwrap()`
+    /// fallible constructors such as `std::ffi::CString::new()?`).
+    ///
+    /// Reading from `LocalBinding::initializer` keeps facts specific to the
+    /// originating binding (preventing leakage across shadowed `let` bindings
+    /// and excluding nested argument calls like `Some(String::new())`).
+    fn rust_binding_constructor_hint(
+        &self,
+        binding: &LocalBinding,
+    ) -> Option<(Option<String>, String)> {
+        let shape = binding.initializer.as_deref()?;
+        let (call, unwrapped) = match shape.strip_suffix("()?") {
+            Some(call) => (call, true),
+            None => (shape.strip_suffix("()")?, false),
+        };
+        let (owner_path, method) = call.rsplit_once("::")?;
+        if !Self::is_plain_ident(method) {
+            return None;
+        }
+        let (qualifier, type_name) = match owner_path.rsplit_once("::") {
+            Some((qual, ty)) => (Some(qual), ty),
+            None => (None, owner_path),
+        };
+        if type_name.is_empty()
+            || type_name == "Self"
+            || matches!(
+                type_name,
+                "Rc" | "Arc" | "Box" | "RefCell" | "Cell" | "Mutex" | "RwLock"
+            )
+            || !Self::is_plain_ident(type_name)
+            || !type_name.starts_with(|c: char| c.is_ascii_uppercase())
+        {
+            return None;
+        }
+        if let Some(qual) = qualifier {
+            if !qual.split("::").all(Self::is_plain_ident) {
+                return None;
+            }
+            if matches!(Self::path_root(qual), "crate" | "super" | "self") {
+                return None;
+            }
+        }
+        let contract_matches = if !unwrapped {
+            matches!(method, "default" | "from" | "from_iter")
+                || matches!(
+                    (type_name, method),
+                    ("Vec", "new" | "with_capacity" | "from_raw_parts")
+                        | ("String", "new" | "with_capacity")
+                        | (
+                            "HashMap"
+                                | "BTreeMap"
+                                | "HashSet"
+                                | "BTreeSet"
+                                | "VecDeque"
+                                | "BinaryHeap"
+                                | "LinkedList",
+                            "new" | "with_capacity" | "with_hasher" | "with_capacity_and_hasher"
+                        )
+                        | ("PathBuf" | "OsString", "new" | "with_capacity")
+                        | ("Command", "new")
+                        | (
+                            "Duration",
+                            "new"
+                                | "from_secs"
+                                | "from_millis"
+                                | "from_micros"
+                                | "from_nanos"
+                                | "from_secs_f32"
+                                | "from_secs_f64"
+                        )
+                        | ("Instant" | "SystemTime", "now")
+                        | (
+                            "BufReader" | "BufWriter" | "LineWriter",
+                            "new" | "with_capacity"
+                        )
+                        | ("Cursor", "new")
+                        | (
+                            "AtomicBool"
+                                | "AtomicUsize"
+                                | "AtomicIsize"
+                                | "AtomicU8"
+                                | "AtomicU16"
+                                | "AtomicU32"
+                                | "AtomicU64"
+                                | "AtomicI8"
+                                | "AtomicI16"
+                                | "AtomicI32"
+                                | "AtomicI64"
+                                | "AtomicPtr",
+                            "new"
+                        )
+                        | (
+                            "OnceLock"
+                                | "LazyLock"
+                                | "Condvar"
+                                | "Barrier"
+                                | "OpenOptions"
+                                | "DirBuilder",
+                            "new"
+                        )
+                )
+        } else {
+            matches!(
+                (type_name, method),
+                ("CString", "new")
+                    | ("File", "open" | "create" | "create_new")
+                    | (
+                        "TcpStream" | "TcpListener" | "UdpSocket",
+                        "connect" | "bind"
+                    )
+                    | ("String", "from_utf8" | "from_utf16")
+                    | (
+                        "NonZeroU8"
+                            | "NonZeroU16"
+                            | "NonZeroU32"
+                            | "NonZeroU64"
+                            | "NonZeroU128"
+                            | "NonZeroUsize"
+                            | "NonZeroI8"
+                            | "NonZeroI16"
+                            | "NonZeroI32"
+                            | "NonZeroI64"
+                            | "NonZeroI128"
+                            | "NonZeroIsize",
+                        "new"
+                    )
+            )
+        };
+        if !contract_matches {
+            return None;
+        }
+        if let Some(qual) = qualifier {
+            if !crate::builtins::is_reserved_module_root(LangFamily::Rust, Self::path_root(qual))
+                && self.rust_corpus_declares_type(type_name)
+            {
+                return None;
+            }
+        } else if self.rust_corpus_declares_type(type_name) {
+            return None;
+        }
+        Some((qualifier.map(str::to_string), type_name.to_string()))
     }
 
     /// Whether any Java, Kotlin, Scala or Groovy file of the corpus declares a
@@ -607,7 +834,7 @@ impl Resolver {
                     };
                 }
                 if crate::builtins::is_prelude_type(family, callee_name)
-                    && !self.family_declares(family, callee_name)
+                    && !self.prelude_type_is_shadowed(family, callee_name)
                 {
                     return UnresolvedClass::Builtin;
                 }
@@ -680,6 +907,31 @@ impl Resolver {
             UsePosition::Type { .. } => None,
         };
 
+        let declared = |slot: &str| {
+            self.declared_receiver_slot(file_path, enclosing_symbol, root, receiver_binding, slot)
+        };
+        let rust_ctor_hint = (family == LangFamily::Rust && receiver == root)
+            .then(|| receiver_binding.and_then(|b| self.rust_binding_constructor_hint(b)))
+            .flatten();
+        let rust_direct_type = (family == LangFamily::Rust && receiver == root)
+            .then(|| {
+                receiver_binding
+                    .and_then(|b| b.declared_type.as_deref())
+                    .or_else(|| rust_ctor_hint.as_ref().map(|(_, ty)| ty.as_str()))
+                    .or_else(|| declared("@type"))
+            })
+            .flatten();
+        let rust_direct_mod = (family == LangFamily::Rust && receiver == root)
+            .then(|| {
+                rust_ctor_hint
+                    .as_ref()
+                    .and_then(|(q, _)| q.as_deref())
+                    .or_else(|| declared("@mod"))
+            })
+            .flatten();
+        let rust_direct_extension_guard = rust_direct_type
+            .is_some_and(|ty| self.rust_type_has_local_method_or_extension(ty, callee_name));
+
         if let Some(imports) = external {
             // `strings.TrimSpace()` / `assert.Equal()`: the receiver is the
             // local handle for a module that resolved to no indexed file.
@@ -710,29 +962,49 @@ impl Resolver {
             //
             // So: if this scope says anything at all about the receiver, only
             // this scope may speak for it.
-            let declared = |slot: &str| {
-                self.declared_receiver_slot(
-                    file_path,
-                    enclosing_symbol,
-                    root,
-                    receiver_binding,
-                    slot,
-                )
-            };
+            let allow_external_receiver =
+                family != LangFamily::Rust || (receiver == root && !rust_direct_extension_guard);
 
             // `t *testing.T`: the type is written with its package, and that
             // package is the import that resolved to nothing.
-            if let Some(module) = declared("@mod").and_then(|q| imports.get(q)) {
-                return UnresolvedClass::External {
-                    module: module.clone(),
+            if allow_external_receiver {
+                let mod_qual = if family == LangFamily::Rust {
+                    rust_direct_mod
+                } else {
+                    declared("@mod")
                 };
+                if let Some(module) = mod_qual.and_then(|q| imports.get(q)) {
+                    return UnresolvedClass::External {
+                        module: module.clone(),
+                    };
+                }
+                // `use reqwest::Client; c: &Client`: no qualifier survives at the
+                // use site, but the bare type name is itself an imported binding.
+                let typed = if family == LangFamily::Rust {
+                    rust_direct_type
+                } else {
+                    declared("@type")
+                };
+                if let Some(module) = typed.and_then(|t| imports.get(t)) {
+                    return UnresolvedClass::External {
+                        module: module.clone(),
+                    };
+                }
             }
-            // `use reqwest::Client; c: &Client`: no qualifier survives at the
-            // use site, but the bare type name is itself an imported binding.
-            if let Some(module) = declared("@type").and_then(|t| imports.get(t)) {
-                return UnresolvedClass::External {
-                    module: module.clone(),
-                };
+        }
+
+        // Rust direct value receivers whose declared `@mod` qualifier is rooted
+        // at a reserved stdlib crate (`std::`, `core::`, `alloc::`), even when
+        // the file has no external `use` imports. Strictly gated on
+        // `receiver == root` and repo-local extension-trait abstention.
+        if family == LangFamily::Rust && receiver == root && !rust_direct_extension_guard {
+            if let Some(q) = rust_direct_mod {
+                let mod_root = Self::path_root(q);
+                if crate::builtins::is_reserved_module_root(LangFamily::Rust, mod_root) {
+                    return UnresolvedClass::External {
+                        module: mod_root.to_string(),
+                    };
+                }
             }
         }
 
@@ -770,6 +1042,8 @@ impl Resolver {
                         })
                         .map(String::as_str)
                 })
+            } else if family == LangFamily::Rust {
+                rust_direct_type
             } else {
                 self.declared_receiver_slot(
                     file_path,
@@ -788,8 +1062,9 @@ impl Resolver {
                 if !vetoed_by_local_gap
                     && !vetoed_by_external
                     && !open_index_record
+                    && !(family == LangFamily::Rust && rust_direct_extension_guard)
                     && crate::builtins::is_prelude_type(family, declared_type)
-                    && !self.family_declares(family, declared_type)
+                    && !self.prelude_type_is_shadowed(family, declared_type)
                 {
                     return UnresolvedClass::Builtin;
                 }
@@ -907,7 +1182,7 @@ impl Resolver {
                 && !root_is_a_value_here
                 && receiver == root
                 && crate::builtins::is_prelude_type(family, root)
-                && !self.family_declares(family, root)
+                && !self.prelude_type_is_shadowed(family, root)
             {
                 return UnresolvedClass::Builtin;
             }

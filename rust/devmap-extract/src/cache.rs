@@ -1195,6 +1195,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// bindings in `is_defining_name` / `scope_locals`. A v135 payload drops
 /// shadowed member references, omits receiver expressions on Java/C/C++/C#
 /// field accesses, and emits stray bare `Name` refs for Python typed parameters.
+/// v136 extends Rust binder typing to primitives (`str`, `bool`, `char`,
+/// `i8`..`i128`, `isize`, `u8`..`u128`, `usize`, `f32`, `f64`), slices/arrays
+/// (`[T]`), direct `vec!`/`format!` (when not shadowed) and string literal
+/// initializers, and preserves explicit `std::`/`core::`/`alloc::` prefixes on
+/// Rust associated-call initializer hints (while keeping Rust struct fields on
+/// primitive/slice types untyped). A v135 Rust payload omits those local and
+/// parameter types and stdlib constructor prefixes.
 pub const EXTRACTION_SCHEMA_VERSION: &str = "136";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

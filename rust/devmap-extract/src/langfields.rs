@@ -359,7 +359,8 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
             name: get_child_text(node, "name", source)?,
             type_name: node
                 .child_by_field_name("type")
-                .and_then(|ty| crate::treesitter::rust_type_name(ty, source, 0)),
+                .and_then(|ty| crate::treesitter::rust_type_name(ty, source, 0))
+                .filter(|name| !crate::treesitter::is_rust_primitive_or_slice_type(name)),
             qualifier: node
                 .child_by_field_name("type")
                 .and_then(|ty| crate::treesitter::rust_type_qualifier(ty, source, 0)),

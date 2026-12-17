@@ -395,6 +395,10 @@ fn rust_type_names_reduce_to_the_bare_identifier() {
         Some("Store"),
         "a scoped path reduces to its last segment"
     );
+    assert_eq!(probe("fn f(value: &str) {}").as_deref(), Some("str"));
+    assert_eq!(probe("fn f(value: usize) {}").as_deref(), Some("usize"));
+    assert_eq!(probe("fn f(value: &[u8]) {}").as_deref(), Some("[T]"));
+    assert_eq!(probe("fn f(value: [u8; 4]) {}").as_deref(), Some("[T]"));
 }
 
 /// A non-callee identifier is still recorded as a name use.
