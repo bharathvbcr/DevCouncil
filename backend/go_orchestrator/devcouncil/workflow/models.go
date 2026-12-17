@@ -22,6 +22,7 @@ type WorkflowDefinition struct {
 	Description string            `json:"description,omitempty" yaml:"description,omitempty"`
 	Variables   map[string]string `json:"variables,omitempty" yaml:"variables,omitempty"`
 	Steps       []StepDefinition  `json:"steps" yaml:"steps"`
+	SourcePath  string            `json:"-" yaml:"-"`
 }
 
 // StepDefinition represents an individual step in the DAG.
@@ -60,6 +61,7 @@ type StepResult struct {
 type RunState struct {
 	RunID        string                `json:"run_id"`
 	WorkflowName string                `json:"workflow_name"`
+	WorkflowPath string                `json:"workflow_path,omitempty"`
 	FeatureID    string                `json:"feature_id,omitempty"`
 	Status       string                `json:"status"` // running, paused_at_gate, completed, failed
 	CurrentStep  string                `json:"current_step"`

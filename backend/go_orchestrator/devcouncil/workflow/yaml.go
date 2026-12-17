@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -16,18 +17,33 @@ func ParseWorkflow(path string) (*WorkflowDefinition, error) {
 		return nil, fmt.Errorf("failed to read workflow file %s: %w", path, err)
 	}
 
-	content := strings.TrimSpace(string(data))
-	// If it starts with '{', treat as JSON directly
-	if strings.HasPrefix(content, "{") {
-		var def WorkflowDefinition
-		if err := json.Unmarshal(data, &def); err != nil {
-			return nil, fmt.Errorf("invalid workflow JSON: %w", err)
-		}
-		return &def, nil
+	sourcePath := path
+	if absPath, absErr := filepath.Abs(path); absErr == nil {
+		sourcePath = absPath
 	}
 
-	// Otherwise parse line-oriented YAML
-	return parseSimpleYAML(content)
+	content := strings.TrimSpace(string(data))
+	var def *WorkflowDefinition
+	// If it starts with '{', treat as JSON directly
+	if strings.HasPrefix(content, "{") {
+		var parsed WorkflowDefinition
+		if err := json.Unmarshal(data, &parsed); err != nil {
+			return nil, fmt.Errorf("invalid workflow JSON: %w", err)
+		}
+		def = &parsed
+	} else {
+		// Otherwise parse line-oriented YAML
+		def, err = parseSimpleYAML(content)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	def.SourcePath = sourcePath
+	if err := ValidateWorkflow(def); err != nil {
+		return nil, err
+	}
+	return def, nil
 }
 
 func parseSimpleYAML(content string) (*WorkflowDefinition, error) {

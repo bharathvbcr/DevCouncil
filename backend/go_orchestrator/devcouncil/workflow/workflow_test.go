@@ -178,3 +178,402 @@ func TestWorkflowCycleRejection(t *testing.T) {
 		t.Errorf("expected error mentioning cycle, got: %v", err)
 	}
 }
+
+func TestValidateWorkflowAndParseWorkflowFailClosed(t *testing.T) {
+	t.Run("nil and empty steps", func(t *testing.T) {
+		if err := ValidateWorkflow(nil); err == nil {
+			t.Fatal("expected error for nil workflow")
+		}
+		if err := ValidateWorkflow(&WorkflowDefinition{Name: "empty"}); err == nil {
+			t.Fatal("expected error for empty steps")
+		}
+	})
+
+	t.Run("empty and duplicate step IDs", func(t *testing.T) {
+		if err := ValidateWorkflow(&WorkflowDefinition{
+			Name:  "empty-id",
+			Steps: []StepDefinition{{ID: "  ", Type: StepTypeCommand, Command: "echo hi"}},
+		}); err == nil {
+			t.Fatal("expected error for empty step id")
+		}
+
+		if err := ValidateWorkflow(&WorkflowDefinition{
+			Name: "dup-id",
+			Steps: []StepDefinition{
+				{ID: "step-1", Type: StepTypeCommand, Command: "echo 1"},
+				{ID: "step-1", Type: StepTypeCommand, Command: "echo 2"},
+			},
+		}); err == nil || !strings.Contains(err.Error(), "duplicate") {
+			t.Fatalf("expected duplicate step id error, got: %v", err)
+		}
+	})
+
+	unsupportedTypes := []StepType{
+		StepTypePrompt,
+		StepTypeSlot,
+		StepTypeWhile,
+		StepTypeFanOut,
+		StepType("bogus"),
+		StepType(""),
+	}
+	tmpDir := t.TempDir()
+	for _, st := range unsupportedTypes {
+		name := string(st)
+		if name == "" {
+			name = "empty"
+		}
+		t.Run("parse_yaml_rejects_"+name, func(t *testing.T) {
+			wfYAML := "name: bad-" + name + "\nsteps:\n  - id: bad-step\n    type: " + string(st) + "\n"
+			wfPath := filepath.Join(tmpDir, "bad-"+name+".yaml")
+			if err := os.WriteFile(wfPath, []byte(wfYAML), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ParseWorkflow(wfPath); err == nil {
+				t.Fatalf("expected ParseWorkflow to reject step type %q", st)
+			}
+		})
+
+		t.Run("start_workflow_rejects_"+name, func(t *testing.T) {
+			def := &WorkflowDefinition{
+				Name: "bad-" + name,
+				Steps: []StepDefinition{
+					{ID: "bad-step", Type: st},
+				},
+			}
+			if _, err := StartWorkflow(tmpDir, def, nil, ""); err == nil {
+				t.Fatalf("expected StartWorkflow to reject step type %q", st)
+			}
+		})
+	}
+
+	t.Run("parse_json_rejects_unsupported", func(t *testing.T) {
+		wfJSON := `{"name":"bad-json","steps":[{"id":"s1","type":"prompt","prompt":"hello"}]}`
+		wfPath := filepath.Join(tmpDir, "bad.json")
+		if err := os.WriteFile(wfPath, []byte(wfJSON), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ParseWorkflow(wfPath); err == nil {
+			t.Fatal("expected ParseWorkflow to reject unsupported step type in JSON")
+		}
+	})
+}
+
+func TestExecuteLoopFailsClosedOnUnsupportedStepTypes(t *testing.T) {
+	unsupportedTypes := []StepType{
+		StepTypePrompt,
+		StepTypeSlot,
+		StepTypeWhile,
+		StepTypeFanOut,
+		StepType("unknown-type"),
+	}
+
+	for _, st := range unsupportedTypes {
+		t.Run(string(st), func(t *testing.T) {
+			tmpDir := t.TempDir()
+			def := &WorkflowDefinition{
+				Name: "direct-exec-" + string(st),
+				Steps: []StepDefinition{
+					{ID: "s1", Type: st, Prompt: "ignored"},
+				},
+			}
+			state := &RunState{
+				RunID:        NewRunID(),
+				WorkflowName: def.Name,
+				Status:       "running",
+				CurrentStep:  "s1",
+				StartedAt:    nowISO(),
+				UpdatedAt:    nowISO(),
+				Variables:    make(map[string]string),
+				StepResults:  make(map[string]StepResult),
+			}
+
+			finalState, err := ExecuteLoop(tmpDir, def, state)
+			if err == nil {
+				t.Fatalf("expected ExecuteLoop error for step type %q, got nil", st)
+			}
+			if !strings.Contains(err.Error(), "s1") {
+				t.Errorf("expected error to mention step ID 's1', got: %v", err)
+			}
+			if finalState.Status != "failed" {
+				t.Errorf("expected run status 'failed', got %q", finalState.Status)
+			}
+			if finalState.StepResults["s1"].Status != "failed" {
+				t.Errorf("expected step status 'failed', got %q", finalState.StepResults["s1"].Status)
+			}
+
+			loaded, loadErr := LoadState(tmpDir, state.RunID)
+			if loadErr != nil {
+				t.Fatalf("failed to load persisted failed state: %v", loadErr)
+			}
+			if loaded.Status != "failed" {
+				t.Errorf("expected persisted status 'failed', got %q", loaded.Status)
+			}
+		})
+	}
+}
+
+func TestEvalConditionAndBranchFailClosed(t *testing.T) {
+	validCases := []struct {
+		cond string
+		want bool
+	}{
+		{"true", true},
+		{"  true  ", true},
+		{"false", false},
+		{"prod == prod", true},
+		{`"prod" == 'prod'`, true},
+		{"staging == prod", false},
+		{"staging != prod", true},
+		{"prod != prod", false},
+		{`"" == ""`, true},
+		{`"" != "nonempty"`, true},
+	}
+
+	for _, tc := range validCases {
+		got, err := evalCondition(tc.cond, nil)
+		if err != nil {
+			t.Errorf("evalCondition(%q) unexpected error: %v", tc.cond, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("evalCondition(%q) = %v, want %v", tc.cond, got, tc.want)
+		}
+	}
+
+	invalidCases := []string{
+		"",
+		"   ",
+		"1 < 2",
+		"2 > 1",
+		"1 <= 2",
+		"2 >= 1",
+		"a == a && b == b",
+		"a == b || c == c",
+		"{{ missing }} == prod",
+		"{{missing}} != prod",
+		"unrecognized_expr",
+		"== foo",
+		"foo ==",
+		"a == b == c",
+	}
+
+	for _, cond := range invalidCases {
+		got, err := evalCondition(cond, nil)
+		if err == nil {
+			t.Errorf("evalCondition(%q) = (%v, nil), expected error", cond, got)
+		}
+	}
+
+	t.Run("execute_loop_fails_on_bad_condition", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		def := &WorkflowDefinition{
+			Name: "bad-cond-flow",
+			Steps: []StepDefinition{
+				{
+					ID:        "check-env",
+					Type:      StepTypeIf,
+					Condition: "{{ missing_var }} == prod",
+					ThenStep:  "done",
+				},
+				{
+					ID:      "done",
+					Type:    StepTypeCommand,
+					Command: "echo should-not-run",
+				},
+			},
+		}
+
+		state, err := StartWorkflow(tmpDir, def, nil, "")
+		if err == nil {
+			t.Fatal("expected error on uninterpolated condition, got nil")
+		}
+		if state == nil || state.Status != "failed" {
+			t.Fatalf("expected failed state, got: %+v", state)
+		}
+		if state.StepResults["check-env"].Status != "failed" {
+			t.Errorf("expected check-env status 'failed', got %q", state.StepResults["check-env"].Status)
+		}
+		if _, ran := state.StepResults["done"]; ran {
+			t.Errorf("expected 'done' step not to run after condition failure")
+		}
+	})
+
+	t.Run("execute_loop_supports_not_equal", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		def := &WorkflowDefinition{
+			Name: "neq-cond-flow",
+			Steps: []StepDefinition{
+				{
+					ID:        "check-env",
+					Type:      StepTypeIf,
+					Condition: "{{ env }} != prod",
+					ThenStep:  "non-prod",
+					ElseStep:  "prod-step",
+				},
+				{
+					ID:      "non-prod",
+					Type:    StepTypeCommand,
+					Command: "echo non-prod-ok",
+				},
+				{
+					ID:      "prod-step",
+					Type:    StepTypeCommand,
+					Command: "echo prod-ok",
+				},
+			},
+		}
+
+		state, err := StartWorkflow(tmpDir, def, map[string]string{"env": "staging"}, "")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if state.Status != "completed" {
+			t.Fatalf("expected completed, got %q", state.Status)
+		}
+		if state.StepResults["non-prod"].Output != "non-prod-ok" {
+			t.Errorf("expected non-prod step output 'non-prod-ok', got %q", state.StepResults["non-prod"].Output)
+		}
+	})
+}
+
+func TestResumeWorkflowCustomPathTopoSortAndStrictDecisions(t *testing.T) {
+	tmpDir := t.TempDir()
+	customDir := filepath.Join(tmpDir, "custom-location")
+	if err := os.MkdirAll(customDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deliberately list steps out of dependency order:
+	// step-final depends on step-after-gate, which depends on gate-review, which depends on step-prep.
+	orderFile := filepath.Join(tmpDir, "order.log")
+	wfYAML := `
+name: custom-dag-pipeline
+steps:
+  - id: step-final
+    type: command
+    command: "echo final >> ` + orderFile + `"
+    depends_on: [step-after-gate]
+  - id: step-after-gate
+    type: command
+    command: "echo after-gate >> ` + orderFile + `"
+    depends_on: [gate-review]
+  - id: gate-review
+    type: gate
+    prompt: "Proceed with release?"
+    allowed_decisions: [ship, reject]
+    depends_on: [step-prep]
+  - id: step-prep
+    type: command
+    command: "echo prep >> ` + orderFile + `"
+`
+	customPath := filepath.Join(customDir, "release-dag.yaml")
+	if err := os.WriteFile(customPath, []byte(wfYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	def, err := ParseWorkflow(customPath)
+	if err != nil {
+		t.Fatalf("ParseWorkflow failed: %v", err)
+	}
+
+	state, err := StartWorkflow(tmpDir, def, nil, "")
+	if err != nil {
+		t.Fatalf("StartWorkflow failed: %v", err)
+	}
+	if state.Status != "paused_at_gate" || state.CurrentStep != "gate-review" {
+		t.Fatalf("expected paused_at_gate at gate-review, got status=%q step=%q", state.Status, state.CurrentStep)
+	}
+	if state.WorkflowPath != customPath {
+		t.Fatalf("expected WorkflowPath=%q, got %q", customPath, state.WorkflowPath)
+	}
+
+	// 1. Invalid decision must fail and leave persisted state at paused_at_gate.
+	for _, badDecision := range []string{"approve", "maybe", "", "   "} {
+		resState, resumeErr := ResumeWorkflow(tmpDir, state.RunID, badDecision, nil)
+		if resumeErr == nil {
+			t.Fatalf("expected error for disallowed decision %q, got nil", badDecision)
+		}
+		if resState == nil || resState.Status != "paused_at_gate" {
+			t.Fatalf("expected returned status 'paused_at_gate' for %q, got: %+v", badDecision, resState)
+		}
+		persisted, loadErr := LoadState(tmpDir, state.RunID)
+		if loadErr != nil {
+			t.Fatalf("LoadState failed: %v", loadErr)
+		}
+		if persisted.Status != "paused_at_gate" {
+			t.Fatalf("expected persisted status 'paused_at_gate' after %q, got %q", badDecision, persisted.Status)
+		}
+		if persisted.StepResults["gate-review"].Status != "waiting_decision" {
+			t.Fatalf("expected gate-review to stay 'waiting_decision', got %q", persisted.StepResults["gate-review"].Status)
+		}
+	}
+
+	// 2. Allowed custom decision must reload customPath, sort DAG, and run remaining steps in dependency order.
+	resumed, err := ResumeWorkflow(tmpDir, state.RunID, "ship", nil)
+	if err != nil {
+		t.Fatalf("ResumeWorkflow with allowed decision 'ship' failed: %v", err)
+	}
+	if resumed.Status != "completed" {
+		t.Fatalf("expected completed status, got %q", resumed.Status)
+	}
+	if resumed.StepResults["gate-review"].Decision != "ship" {
+		t.Errorf("expected recorded decision 'ship', got %q", resumed.StepResults["gate-review"].Decision)
+	}
+
+	rawOrder, err := os.ReadFile(orderFile)
+	if err != nil {
+		t.Fatalf("failed to read execution order log: %v", err)
+	}
+	gotOrder := strings.TrimSpace(string(rawOrder))
+	wantOrder := "prep\nafter-gate\nfinal"
+	if gotOrder != wantOrder {
+		t.Fatalf("steps executed in wrong dependency order:\ngot:\n%s\nwant:\n%s", gotOrder, wantOrder)
+	}
+}
+
+func TestResumeWorkflowDefaultsAllowedDecisionsWhenEmpty(t *testing.T) {
+	tmpDir := t.TempDir()
+	wfYAML := `
+name: default-gate-decisions
+steps:
+  - id: gate-default
+    type: gate
+    prompt: "Default gate"
+  - id: finish
+    type: command
+    command: "echo ok"
+`
+	wfPath := filepath.Join(tmpDir, "default-gate.yaml")
+	if err := os.WriteFile(wfPath, []byte(wfYAML), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	def, err := ParseWorkflow(wfPath)
+	if err != nil {
+		t.Fatalf("ParseWorkflow failed: %v", err)
+	}
+	state, err := StartWorkflow(tmpDir, def, nil, "")
+	if err != nil {
+		t.Fatalf("StartWorkflow failed: %v", err)
+	}
+
+	if _, err := ResumeWorkflow(tmpDir, state.RunID, "lgtm", nil); err == nil {
+		t.Fatal("expected error for unrecognized decision 'lgtm' on default gate")
+	}
+
+	persisted, err := LoadState(tmpDir, state.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Status != "paused_at_gate" {
+		t.Fatalf("expected paused_at_gate after invalid decision, got %q", persisted.Status)
+	}
+
+	resumed, err := ResumeWorkflow(tmpDir, state.RunID, "approve", nil)
+	if err != nil {
+		t.Fatalf("expected 'approve' to succeed on default gate, got: %v", err)
+	}
+	if resumed.Status != "completed" {
+		t.Fatalf("expected completed, got %q", resumed.Status)
+	}
+}

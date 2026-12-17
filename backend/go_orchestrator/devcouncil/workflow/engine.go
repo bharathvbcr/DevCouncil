@@ -144,12 +144,34 @@ func TopologicalSortSteps(steps []StepDefinition) ([]StepDefinition, error) {
 	return result, nil
 }
 
-// StartWorkflow initializes and runs a workflow until pause, completion, or failure.
-func StartWorkflow(projectRoot string, def *WorkflowDefinition, initialVars map[string]string, featureID string) (*RunState, error) {
+// ValidateWorkflow validates workflow structure and ensures every step uses a supported step type.
+func ValidateWorkflow(def *WorkflowDefinition) error {
 	if def == nil || len(def.Steps) == 0 {
-		return nil, fmt.Errorf("workflow has no steps")
+		return fmt.Errorf("workflow has no steps")
 	}
 
+	seen := make(map[string]struct{}, len(def.Steps))
+	for i, step := range def.Steps {
+		if strings.TrimSpace(step.ID) == "" {
+			return fmt.Errorf("workflow step at index %d has an empty id", i)
+		}
+		if _, dup := seen[step.ID]; dup {
+			return fmt.Errorf("duplicate workflow step id %q", step.ID)
+		}
+		seen[step.ID] = struct{}{}
+
+		switch step.Type {
+		case StepTypeCommand, StepTypeGate, StepTypeIf, StepTypeSwitch:
+			// Supported step types.
+		default:
+			return fmt.Errorf("step %q has unsupported step type %q", step.ID, step.Type)
+		}
+	}
+
+	return nil
+}
+
+func sortStepsIfNeeded(def *WorkflowDefinition) error {
 	hasDeps := false
 	for _, s := range def.Steps {
 		if len(s.DependsOn) > 0 {
@@ -157,12 +179,38 @@ func StartWorkflow(projectRoot string, def *WorkflowDefinition, initialVars map[
 			break
 		}
 	}
-	if hasDeps {
-		sorted, err := TopologicalSortSteps(def.Steps)
-		if err != nil {
-			return nil, err
-		}
-		def.Steps = sorted
+	if !hasDeps {
+		return nil
+	}
+	sorted, err := TopologicalSortSteps(def.Steps)
+	if err != nil {
+		return err
+	}
+	def.Steps = sorted
+	return nil
+}
+
+// StartWorkflow initializes and runs a workflow until pause, completion, or failure.
+func StartWorkflow(projectRoot string, def *WorkflowDefinition, initialVars map[string]string, featureID string) (*RunState, error) {
+	workflowPath := ""
+	if def != nil {
+		workflowPath = def.SourcePath
+	}
+	return StartWorkflowWithPath(projectRoot, workflowPath, def, initialVars, featureID)
+}
+
+// StartWorkflowWithPath initializes and runs a workflow while recording its definition path for resume.
+func StartWorkflowWithPath(projectRoot, workflowPath string, def *WorkflowDefinition, initialVars map[string]string, featureID string) (*RunState, error) {
+	if err := ValidateWorkflow(def); err != nil {
+		return nil, err
+	}
+
+	if err := sortStepsIfNeeded(def); err != nil {
+		return nil, err
+	}
+
+	if workflowPath == "" {
+		workflowPath = def.SourcePath
 	}
 
 	runID := NewRunID()
@@ -180,6 +228,7 @@ func StartWorkflow(projectRoot string, def *WorkflowDefinition, initialVars map[
 	state := &RunState{
 		RunID:        runID,
 		WorkflowName: def.Name,
+		WorkflowPath: workflowPath,
 		FeatureID:    featureID,
 		Status:       "running",
 		CurrentStep:  def.Steps[0].ID,
@@ -207,10 +256,17 @@ func ResumeWorkflow(projectRoot, runID, decision string, decisionInputs map[stri
 		return nil, fmt.Errorf("cannot resume workflow in status '%s' (expected 'paused_at_gate' or 'running')", state.Status)
 	}
 
-	defPath := WorkflowDefPath(projectRoot, state.WorkflowName)
+	defPath := state.WorkflowPath
+	if defPath == "" {
+		defPath = WorkflowDefPath(projectRoot, state.WorkflowName)
+	}
 	def, err := ParseWorkflow(defPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load definition for resume: %w", err)
+	}
+
+	if err := sortStepsIfNeeded(def); err != nil {
+		return nil, fmt.Errorf("failed to sort workflow steps for resume: %w", err)
 	}
 
 	// If resuming an interrupted 'running' workflow, continue loop directly
@@ -218,19 +274,41 @@ func ResumeWorkflow(projectRoot, runID, decision string, decisionInputs map[stri
 		return ExecuteLoop(projectRoot, def, state)
 	}
 
-	// Update the gate step with the decision
+	// Validate the gate step and decision strictly before mutating state
 	currID := state.CurrentStep
+	gateStep := findStep(def, currID)
+	if gateStep == nil {
+		return state, fmt.Errorf("gate step %s not found in workflow definition", currID)
+	}
+
+	allowed := gateStep.AllowedDecisions
+	if len(allowed) == 0 {
+		allowed = []string{"approve", "reject"}
+	}
+
+	decClean := strings.ToLower(strings.TrimSpace(decision))
+	matchedDecision := ""
+	for _, opt := range allowed {
+		optClean := strings.TrimSpace(opt)
+		if decClean != "" && decClean == strings.ToLower(optClean) {
+			matchedDecision = optClean
+			break
+		}
+	}
+	if matchedDecision == "" {
+		return state, fmt.Errorf("invalid decision %q for gate step %s (allowed: %s)", decision, currID, strings.Join(allowed, ", "))
+	}
+
 	res, ok := state.StepResults[currID]
 	if !ok {
 		res = StepResult{StartedAt: nowISO()}
 	}
 
-	res.Decision = decision
+	res.Decision = matchedDecision
 	res.DecisionInputs = decisionInputs
 	res.CompletedAt = nowISO()
 
 	// Check if rejected
-	decClean := strings.ToLower(strings.TrimSpace(decision))
 	if decClean == "reject" {
 		res.Status = "rejected"
 		state.StepResults[currID] = res
@@ -264,6 +342,9 @@ func ResumeWorkflow(projectRoot, runID, decision string, decisionInputs map[stri
 // ExecuteLoop iterates through steps until a gate pause, completion, or error.
 func ExecuteLoop(projectRoot string, def *WorkflowDefinition, state *RunState) (*RunState, error) {
 	ctx := context.Background()
+	if state.StepResults == nil {
+		state.StepResults = make(map[string]StepResult)
+	}
 	stepIterations := make(map[string]int)
 	totalIterations := 0
 
@@ -353,18 +434,32 @@ func ExecuteLoop(projectRoot string, def *WorkflowDefinition, state *RunState) (
 			state.CurrentStep = findNextStep(def, step.ID)
 
 		case StepTypePrompt:
+			err := fmt.Errorf("step %s uses unsupported step type %q", step.ID, step.Type)
 			state.StepResults[step.ID] = StepResult{
-				Status:      "completed",
-				Prompt:      step.Prompt,
+				Status:      "failed",
+				Error:       err.Error(),
 				StartedAt:   nowISO(),
 				CompletedAt: nowISO(),
 			}
-			state.CurrentStep = findNextStep(def, step.ID)
+			state.Status = "failed"
+			_ = SaveState(projectRoot, state)
+			return state, err
 
 		case StepTypeIf, StepTypeSwitch:
 			// Evaluate condition
 			cond := interpolate(step.Condition, state.Variables)
-			matched := evalCondition(cond, state)
+			matched, err := evalCondition(cond, state)
+			if err != nil {
+				state.StepResults[step.ID] = StepResult{
+					Status:      "failed",
+					Error:       err.Error(),
+					StartedAt:   nowISO(),
+					CompletedAt: nowISO(),
+				}
+				state.Status = "failed"
+				_ = SaveState(projectRoot, state)
+				return state, fmt.Errorf("condition in step %s failed: %w", step.ID, err)
+			}
 			if matched && step.ThenStep != "" {
 				state.CurrentStep = step.ThenStep
 			} else if !matched && step.ElseStep != "" {
@@ -380,22 +475,28 @@ func ExecuteLoop(projectRoot string, def *WorkflowDefinition, state *RunState) (
 			}
 
 		case StepTypeSlot:
+			err := fmt.Errorf("step %s uses unsupported step type %q", step.ID, step.Type)
 			state.StepResults[step.ID] = StepResult{
-				Status:      "completed",
-				Output:      "slot pass-through",
+				Status:      "failed",
+				Error:       err.Error(),
 				StartedAt:   nowISO(),
 				CompletedAt: nowISO(),
 			}
-			state.CurrentStep = findNextStep(def, step.ID)
+			state.Status = "failed"
+			_ = SaveState(projectRoot, state)
+			return state, err
 
 		default:
-			// Default pass-through
+			err := fmt.Errorf("step %s uses unsupported step type %q", step.ID, step.Type)
 			state.StepResults[step.ID] = StepResult{
-				Status:      "completed",
+				Status:      "failed",
+				Error:       err.Error(),
 				StartedAt:   nowISO(),
 				CompletedAt: nowISO(),
 			}
-			state.CurrentStep = findNextStep(def, step.ID)
+			state.Status = "failed"
+			_ = SaveState(projectRoot, state)
+			return state, err
 		}
 
 		if err := SaveState(projectRoot, state); err != nil {
@@ -439,19 +540,51 @@ func interpolate(tmpl string, vars map[string]string) string {
 	return out
 }
 
-func evalCondition(cond string, state *RunState) bool {
+func evalCondition(cond string, state *RunState) (bool, error) {
 	cond = strings.TrimSpace(cond)
-	if cond == "" || cond == "true" {
-		return true
+	if cond == "" {
+		return false, fmt.Errorf("empty condition")
+	}
+	if strings.Contains(cond, "{{") || strings.Contains(cond, "}}") {
+		return false, fmt.Errorf("uninterpolated placeholder in condition %q", cond)
+	}
+	for _, op := range []string{"&&", "||", "<", ">"} {
+		if strings.Contains(cond, op) {
+			return false, fmt.Errorf("unsupported operator %q in condition %q", op, cond)
+		}
+	}
+	if cond == "true" {
+		return true, nil
 	}
 	if cond == "false" {
-		return false
+		return false, nil
 	}
-	if strings.Contains(cond, "==") {
+	eqCount := strings.Count(cond, "==")
+	neqCount := strings.Count(cond, "!=")
+	if eqCount+neqCount > 1 {
+		return false, fmt.Errorf("unsupported compound condition %q", cond)
+	}
+	if eqCount == 1 {
 		parts := strings.SplitN(cond, "==", 2)
-		left := strings.Trim(strings.TrimSpace(parts[0]), `"'`)
-		right := strings.Trim(strings.TrimSpace(parts[1]), `"'`)
-		return left == right
+		rawLeft := strings.TrimSpace(parts[0])
+		rawRight := strings.TrimSpace(parts[1])
+		if rawLeft == "" || rawRight == "" {
+			return false, fmt.Errorf("malformed equality condition %q", cond)
+		}
+		left := strings.Trim(rawLeft, `"'`)
+		right := strings.Trim(rawRight, `"'`)
+		return left == right, nil
 	}
-	return true
+	if neqCount == 1 {
+		parts := strings.SplitN(cond, "!=", 2)
+		rawLeft := strings.TrimSpace(parts[0])
+		rawRight := strings.TrimSpace(parts[1])
+		if rawLeft == "" || rawRight == "" {
+			return false, fmt.Errorf("malformed inequality condition %q", cond)
+		}
+		left := strings.Trim(rawLeft, `"'`)
+		right := strings.Trim(rawRight, `"'`)
+		return left != right, nil
+	}
+	return false, fmt.Errorf("unsupported condition expression %q", cond)
 }

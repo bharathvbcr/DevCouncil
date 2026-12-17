@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
@@ -109,7 +110,7 @@ func runWorkflowRun(args []string) int {
 		return 1
 	}
 
-	state, err := workflow.StartWorkflow(root, def, vars, featureID)
+	state, err := workflow.StartWorkflowWithPath(root, resolvedDefPath, def, vars, featureID)
 	if err != nil {
 		console.Errorf("workflow execution failed: %v\n", err)
 		if state != nil {
@@ -129,7 +130,7 @@ func runWorkflowRun(args []string) int {
 		if len(gateRes.AllowedDecisions) > 0 {
 			console.Printf("  Allowed decisions: %s\n", strings.Join(gateRes.AllowedDecisions, ", "))
 		}
-		console.Printf("  To resume: dev workflow resume %s --decision <choice>\n", state.RunID)
+		console.Printf("  To resume: devcouncil workflow resume %s --decision <choice>\n", state.RunID)
 	}
 	return 0
 }
@@ -203,7 +204,7 @@ func runWorkflowStatus(args []string) int {
 		if res.Decision != "" {
 			extra = " [decision: " + res.Decision + "]"
 		} else if res.ExitCode != 0 {
-			extra = " [exit: " + string(rune(res.ExitCode+'0')) + "]"
+			extra = " [exit: " + strconv.Itoa(res.ExitCode) + "]"
 		}
 		console.Printf("  - %-20s: %s%s\n", id, res.Status, extra)
 	}
