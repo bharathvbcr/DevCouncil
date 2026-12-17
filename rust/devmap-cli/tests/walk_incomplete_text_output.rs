@@ -205,12 +205,12 @@ fn explore_emits_definition_caller_callee_and_unavailable_warnings() {
         "callees warning must not suggest --depth: {callee_warn}"
     );
 
-    // 3. Call-blind file (Terraform): callers/callees are Unavailable and must
-    // print an unavailable label instead of `0 of 0`.
+    // 3. Call-blind file (CFML — HCL gained call extraction in #192): callers/callees
+    // are Unavailable and must print an unavailable label instead of `0 of 0`.
     let blind = scratch("explore-blind");
     std::fs::write(
-        blind.join("main.tf"),
-        "resource \"aws_s3_bucket\" \"data_bucket\" {\n  bucket = \"example\"\n}\n",
+        blind.join("data_bucket.cfc"),
+        "component {\n  function run() { return 1; }\n}\n",
     )
     .unwrap();
     let _ = run_json(&blind, &["--json", "build", "."]);
