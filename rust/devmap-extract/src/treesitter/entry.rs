@@ -1521,6 +1521,11 @@ pub(super) fn extract_treesitter_before_deadline(
                     } else {
                         Vec::new()
                     },
+                    structural_shapes: if matches!(lang, "javascript" | "typescript" | "tsx") {
+                        crate::structural::collect(root, source)
+                    } else {
+                        Vec::new()
+                    },
                     svelte_store_payloads: if matches!(lang, "javascript" | "typescript" | "tsx") {
                         crate::sveltestores::collect(root, source, path)
                     } else {

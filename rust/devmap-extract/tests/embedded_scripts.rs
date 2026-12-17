@@ -1191,7 +1191,7 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v136 also makes local shadowing receiver-aware, adds member-access receiver extraction for Java field_access, C/C++ field_expression (argument/field), and C# member_access_expression, and tracks Python typed_parameter bindings in scope_locals (pull request #607).
         // v137 extends Rust binder typing to primitives, slices/arrays, direct vec!/format!/string literals, and preserves std/core/alloc prefixes on associated-call hints (pull request #609, stamped 136 on its branch).
         EXTRACTION_SCHEMA_VERSION,
-        "137",
+        "138",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

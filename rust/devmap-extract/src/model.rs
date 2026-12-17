@@ -2624,6 +2624,12 @@ pub struct Extraction {
     /// with it, because an empty list cannot say "not collected".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub js_objects: Vec<JsObjectFact>,
+    /// Structural object-shape facts extracted from JS/TS/TSX/Svelte source:
+    /// factory return shapes with local initializer bindings, TypeScript `type`
+    /// object aliases, `createContext<T>` bindings, and JSX `<Context.Provider value={...}>`
+    /// bindings. Empty for every other language.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structural_shapes: Vec<StructuralShapeFact>,
     /// One fact per Kotlin/Java declaration that the `symbols` row cannot say:
     /// its kind, modifiers, type-parameter names, header and body spans, a
     /// type alias's target and a companion's name. Joined to a symbol by
@@ -3413,6 +3419,119 @@ pub enum JsObjectPart {
     /// A source or key the extraction cannot read (`...make()`, `[k]: v`,
     /// `...(a ? b : c)`): it may define any key.
     Unknown,
+}
+
+/// A structural object-shape fact extracted from JS/TS/TSX/Svelte source for
+/// the resolver's structural object-type table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StructuralShapeFact {
+    /// A module-level JS/TS factory function returning an object literal
+    /// (directly or via a single unmodified `const` local object literal).
+    Factory {
+        /// Bare name of the factory (matches module-level symbol name).
+        name: String,
+        start_byte: usize,
+        /// Explicit return type annotation if present (e.g. `Some("Auth")`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        return_type: Option<String>,
+        /// Properties of the returned object literal in source order.
+        properties: Vec<StructuralProperty>,
+        /// Local initializer bindings inside the factory block.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        local_inits: Vec<FactoryLocalInit>,
+    },
+    /// A TypeScript structural object type alias (`type Auth = { ... }`).
+    TypeAlias {
+        name: String,
+        start_byte: usize,
+        /// Member names declared in the object type literal, sorted and deduplicated.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        members: Vec<String>,
+    },
+    /// A JSX `<Context.Provider value={...}>` binding.
+    ContextProvider {
+        context_name: String,
+        start_byte: usize,
+        value: StructuralValueExpr,
+    },
+    /// A `const Ctx = createContext<T>(...)` binding linking a context name to `T`.
+    ContextType {
+        context_name: String,
+        start_byte: usize,
+        type_name: String,
+    },
+}
+
+impl StructuralShapeFact {
+    pub fn start_byte(&self) -> usize {
+        match self {
+            Self::Factory { start_byte, .. }
+            | Self::TypeAlias { start_byte, .. }
+            | Self::ContextProvider { start_byte, .. }
+            | Self::ContextType { start_byte, .. } => *start_byte,
+        }
+    }
+
+    pub fn start_byte_mut(&mut self) -> &mut usize {
+        match self {
+            Self::Factory { start_byte, .. }
+            | Self::TypeAlias { start_byte, .. }
+            | Self::ContextProvider { start_byte, .. }
+            | Self::ContextType { start_byte, .. } => start_byte,
+        }
+    }
+}
+
+/// One property or spread in a factory's returned object literal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StructuralProperty {
+    /// Inline method or function value (`key() {}` or `key: () => {}`).
+    Inline { key: String },
+    /// Property initialized by a direct call expression (`key: callee(...)`).
+    Call { key: String, callee: String },
+    /// Property forwarding an identifier (`key` or `key: value`).
+    Forward { key: String, value: String },
+    /// Property initialized by a member access (`key: base.member`).
+    Member {
+        key: String,
+        base: String,
+        member: String,
+    },
+    /// Nested inline object literal (depth-bounded).
+    Nested {
+        key: String,
+        properties: Vec<StructuralProperty>,
+    },
+    /// Spread of an identifier, dotted reference, or factory call (`...base`, `...make()`).
+    Spread { expr: String },
+    /// Opaque property whose value cannot be statically followed.
+    Opaque { key: String },
+    /// Unreadable spread or computed key that may overwrite earlier properties.
+    Unknown,
+}
+
+/// A local variable initializer inside a factory block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactoryLocalInit {
+    pub name: String,
+    pub init: StructuralValueExpr,
+}
+
+/// A statically readable value expression for a factory local or JSX provider value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StructuralValueExpr {
+    /// Direct call expression (`createRepoStore(...)`, `ns.make(...)`).
+    Call(String),
+    /// Plain identifier (`store`).
+    Ident(String),
+    /// Property destructured from a call (`const { store } = makeStore()`).
+    DestructuredCall { callee: String, member: String },
+    /// Member access (`graph.api`).
+    Member { base: String, member: String },
+    /// Inline object literal (`const state = { ... }`).
+    Object(Vec<StructuralProperty>),
+    /// Mutated, conditional, non-const, or unreadable value (sound abstention).
+    Opaque,
 }
 
 fn is_false(value: &bool) -> bool {

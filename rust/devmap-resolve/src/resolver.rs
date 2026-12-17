@@ -12,6 +12,7 @@ mod deps;
 use deps::{Fingerprint, TableId, TrackedMap, TrackedSet, TrackedValue, TrackedVec};
 mod gotypes;
 mod jsobjects;
+mod structural;
 
 /// A protocol method's own declaration, and the conformers' declarations of it:
 /// `(file, symbol)` pairs.
@@ -697,6 +698,12 @@ pub struct Resolver {
     /// `file` → how each of its module-scope JS/TS const objects is built, in
     /// source order. Read only through [`Self::object_member_target`].
     js_objects: TrackedMap<String, jsobjects::FileObjects>,
+    /// Structural object shapes inferred for JS/TS/TSX/Svelte factory functions
+    /// and structural `type` aliases via bounded fixed-point propagation.
+    structural_types: TrackedMap<structural::StructuralKey, structural::StructuralShape>,
+    /// Structural `type` alias name → defining file paths (sorted, deduplicated),
+    /// for cross-file lookup when a file refers to a structural type alias.
+    structural_aliases_by_name: TrackedMap<String, Vec<String>>,
     /// `(file, scope, name)` → unwrapped nominal payload type `T` for a Svelte
     /// store binding (`Readable<T>`/`Writable<T>`/`writable<T>`/`readable<T>`/
     /// `derived`), or `None` when poisoned by conflicting payload types.
@@ -1309,6 +1316,8 @@ impl Resolver {
             max_indexed_path_depth: TrackedValue::new(TableId::MaxIndexedPathDepth, 0),
             rust_slice_impl_types: TrackedValue::new(TableId::RustSliceImplTypes, BTreeSet::new()),
             unique_basename: TrackedMap::new(TableId::UniqueBasename),
+            structural_types: TrackedMap::new(TableId::StructuralTypes),
+            structural_aliases_by_name: TrackedMap::new(TableId::StructuralAliasesByName),
             cpp_index: cpp_using::CppIndex::default(),
             csharp_index: csharp_using::CSharpIndex::default(),
             php_index: php_namespace::PhpNamespaceIndex::default(),
@@ -1470,6 +1479,8 @@ impl Resolver {
             .write_debug_fingerprint(&mut out);
         self.rust_slice_impl_types.write_debug_fingerprint(&mut out);
         self.unique_basename.write_fingerprints(&mut out);
+        self.structural_types.write_fingerprints(&mut out);
+        self.structural_aliases_by_name.write_fingerprints(&mut out);
         self.cpp_index.write_fingerprints(&mut out);
         self.csharp_index.write_fingerprints(&mut out);
         self.php_index.write_fingerprints(&mut out);

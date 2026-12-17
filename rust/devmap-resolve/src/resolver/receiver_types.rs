@@ -564,7 +564,9 @@ impl Resolver {
                 if shadowed {
                     return None;
                 }
-                return self.factory_return_type(LangFamily::JsTs, file, scope, callee);
+                return self
+                    .factory_return_type(LangFamily::JsTs, file, scope, callee)
+                    .or_else(|| self.structural_value_nominal_type(file, scope, callee));
             }
         }
         if let Some((root, field)) = Self::one_hop_field(name) {

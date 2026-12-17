@@ -129,6 +129,8 @@ impl Resolver {
         self.cpp_index.clear();
         self.csharp_index.clear();
         self.php_index.clear();
+        self.structural_types.clear();
+        self.structural_aliases_by_name.clear();
         self.rust_crate_of_file.replace(
             extractions
                 .iter()
@@ -2501,6 +2503,7 @@ impl Resolver {
             }
         }
         self.rust_slice_impl_types.set(rust_slice_impl_types);
+        self.build_structural_types(extractions);
         self.refresh_bucket_fingerprints();
     }
 

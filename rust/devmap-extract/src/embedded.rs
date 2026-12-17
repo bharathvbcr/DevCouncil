@@ -1395,6 +1395,10 @@ fn rebase_parenthesized_expression(inner: &mut Extraction, body_len: usize) {
     for fact in &mut inner.js_objects {
         fact.start_byte = fact.start_byte.saturating_sub(PREFIX).min(body_len);
     }
+    for fact in &mut inner.structural_shapes {
+        let sb = fact.start_byte_mut();
+        *sb = sb.saturating_sub(PREFIX).min(body_len);
+    }
     for literal in &mut inner.literals {
         literal.start_byte = literal.start_byte.saturating_sub(PREFIX).min(body_len);
     }
@@ -2645,6 +2649,13 @@ fn absorb(extraction: &mut Extraction, inner: Extraction, offset: usize, source:
             fact
         }));
     extraction
+        .structural_shapes
+        .extend(inner.structural_shapes.into_iter().map(|mut fact| {
+            let sb = fact.start_byte_mut();
+            *sb = sb.saturating_add(offset);
+            fact
+        }));
+    extraction
         .svelte_store_payloads
         .extend(inner.svelte_store_payloads);
     extraction
@@ -2746,6 +2757,9 @@ pub(crate) fn reorder_after_merge(extraction: &mut Extraction) {
     extraction
         .js_objects
         .sort_by_key(|fact| (fact.start_byte, !fact.declaration));
+    extraction
+        .structural_shapes
+        .sort_by_key(|fact| fact.start_byte());
     extraction.svelte_store_payloads.sort();
     extraction.svelte_store_payloads.dedup();
     extraction.local_bindings.sort();

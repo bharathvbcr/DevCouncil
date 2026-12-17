@@ -160,7 +160,12 @@ use super::*;
 /// `HeritageInterface` classified in type position, so stored Rust edges and
 /// unresolved classes are stale.
 /// (Pull request #609 stamped 26 on its branch; the wave 17 merge takes 27.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "27";
+/// 28: JS/TS/TSX/Svelte structural object-type table (`structural_types`,
+/// extraction v138) resolves multi-hop factory return shapes, destructured
+/// factory locals, and single-provider structural `type` aliases (including
+/// React `createContext<T>` + `<Context.Provider value={...}>`), so stored
+/// JS/TS/TSX/Svelte edges and unresolved classes are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "28";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -1514,24 +1519,62 @@ impl Resolver {
                                     &call.callee_name,
                                     use_at,
                                 ) {
+                                    jsobjects::ObjectMember::Absent => {
+                                        match self.structural_member_target(
+                                            &ext.file_path,
+                                            call.caller_symbol.as_deref(),
+                                            recv,
+                                            None,
+                                            None,
+                                            chained_call,
+                                            &call.callee_name,
+                                            false,
+                                        ) {
+                                            jsobjects::ObjectMember::Absent => self
+                                                .factory_member_target(
+                                                    &ext.file_path,
+                                                    call.caller_symbol.as_deref(),
+                                                    recv,
+                                                    None,
+                                                    chained_call,
+                                                    &call.callee_name,
+                                                ),
+                                            decided => decided,
+                                        }
+                                    }
+                                    decided => decided,
+                                }
+                            } else if exact_binding.is_some() {
+                                match self.structural_member_target(
+                                    &ext.file_path,
+                                    call.caller_symbol.as_deref(),
+                                    recv,
+                                    first_binding,
+                                    exact_binding,
+                                    false,
+                                    &call.callee_name,
+                                    false,
+                                ) {
                                     jsobjects::ObjectMember::Absent => self.factory_member_target(
                                         &ext.file_path,
                                         call.caller_symbol.as_deref(),
                                         recv,
-                                        None,
-                                        chained_call,
+                                        exact_binding,
+                                        false,
                                         &call.callee_name,
                                     ),
                                     decided => decided,
                                 }
-                            } else if exact_binding.is_some() {
-                                self.factory_member_target(
+                            } else if first_binding.is_some() {
+                                self.structural_member_target(
                                     &ext.file_path,
                                     call.caller_symbol.as_deref(),
                                     recv,
-                                    exact_binding,
+                                    first_binding,
+                                    None,
                                     false,
                                     &call.callee_name,
+                                    false,
                                 )
                             } else {
                                 jsobjects::ObjectMember::Absent
