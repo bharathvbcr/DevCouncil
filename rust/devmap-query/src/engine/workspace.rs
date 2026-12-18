@@ -888,6 +888,15 @@ fn collect_maven_pom_recursive(
         own_xml = strip_xml_blocks(&own_xml, block_tag);
     }
     let group_id = extract_xml_tag(&own_xml, "groupId").or(parent_group);
+    if group_id.is_none()
+        && (own_xml.contains("<groupId>")
+            || own_xml.contains("<groupId ")
+            || stripped.contains("<groupId>") && !stripped.contains("</groupId>"))
+    {
+        gaps.push(format!(
+            "{rel_pom} has an unclosed `<groupId>` tag, so the Maven groupId it declares is unknown"
+        ));
+    }
     if let Some(group) = group_id
         .as_deref()
         .map(str::trim)
@@ -951,7 +960,13 @@ fn collect_gradle_providers(
             let Some(text) = read_manifest_if_present(root, &rel, gaps) else {
                 continue;
             };
-            for group in parse_gradle_groups(&text) {
+            let (groups, malformed) = parse_gradle_groups(&text);
+            if malformed {
+                gaps.push(format!(
+                    "{rel} has an unterminated string literal in `group`, so the Gradle group it declares is unknown"
+                ));
+            }
+            for group in groups {
                 provided.push(Declaration {
                     prefix: group.clone(),
                     evidence: format!("{rel} declares Gradle group `{group}`"),
@@ -979,8 +994,9 @@ fn collect_gradle_providers(
     }
 }
 
-fn parse_gradle_groups(text: &str) -> Vec<String> {
+fn parse_gradle_groups(text: &str) -> (Vec<String>, bool) {
     let mut groups = Vec::new();
+    let mut malformed = false;
     for line in text.lines() {
         let trimmed = line.split("//").next().unwrap_or(line).trim();
         let rest = if let Some(r) = trimmed.strip_prefix("group") {
@@ -996,9 +1012,11 @@ fn parse_gradle_groups(text: &str) -> Vec<String> {
             if !val.is_empty() && !val.contains('$') {
                 groups.push(val);
             }
+        } else if after.starts_with('"') || after.starts_with('\'') {
+            malformed = true;
         }
     }
-    groups
+    (groups, malformed)
 }
 
 fn parse_gradle_root_project_name(text: &str) -> Option<String> {
