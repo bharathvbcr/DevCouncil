@@ -1227,15 +1227,21 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// with `element_of: None`). A v139 Svelte payload omits those rune types,
 /// unwrapped initializers, general `$props()` types, and `{#each}` element
 /// links.
-/// v141 populates `LocalBinding.element_of` for Rust loops and iterator
+/// v141 records TypeScript `property_signature` members of an `object_type`
+/// directly inside a `type_alias_declaration` (`type Foo = { svc: Service }`)
+/// like interface members: `Field` symbols owned by the alias, `FieldType`
+/// entries and `JS_ELEMENT_SLOT` collection element bindings. A v140 payload
+/// omits those alias fields. (Pull request #667 stamped 139 on its branch; its
+/// Svelte 5 rune, `$props()` and `{#each}` half landed first as v140.)
+/// v142 populates `LocalBinding.element_of` for Rust loops and iterator
 /// closures over struct fields or chains when `declared_type` is absent, and
 /// extends Rust iterator/closure extraction to Rayon `par_iter`,
-/// `par_iter_mut`, and `into_par_iter`. A v140 Rust payload omits `element_of`
+/// `par_iter_mut`, and `into_par_iter`. A v141 Rust payload omits `element_of`
 /// and Rayon closure element types, leaving iterated field receivers in
 /// `uninferred_receiver`.
-/// (Pull request #672 stamped 138 on its branch; main took 138–140, so the
-/// merged payload takes 141.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "141";
+/// (Pull request #672 stamped 138 on its branch; main took 138-141, so the
+/// merged payload takes 142.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "142";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

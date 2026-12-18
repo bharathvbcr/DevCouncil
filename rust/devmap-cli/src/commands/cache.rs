@@ -9,7 +9,8 @@
 //!   must use `https://`.
 //! - `unpack` fails closed on schema version mismatch, format version mismatch,
 //!   SHA-256 mismatch, undeclared archive files, symlinks, hardlinks, `..` or
-//!   absolute paths, or archives exceeding 256 MiB (compressed or decompressed).
+//!   absolute paths, compressed archives exceeding 512 MiB, or uncompressed
+//!   payloads exceeding 2 GiB (or `DEVMAP_CACHE_MAX_UNCOMPRESSED_BYTES`).
 //! - Unpacked SQLite stores are staged beside the target, verified, rebound to
 //!   the target repository root, and swapped atomically under the store's writer
 //!   lock.
@@ -30,11 +31,12 @@ use devmap_store::{current_git_head, Store, CURRENT_SCHEMA_VERSION};
 use sha2::{Digest, Sha256};
 
 use crate::cache_archive::{
-    decrypt_cache_archive, encrypt_cache_archive, hmac_sha256_raw, is_dmc1_container,
-    is_dmc2_container, is_encrypted_container, pack_tar_gz, unpack_dmc2_tar_zstd_streaming,
-    unpack_tar_gz_strict, validate_archive_entry_path, zeroize_bytes, Dmc2TarZstdWriter,
-    SecretBytes, CACHE_FORMAT_VERSION, DMC2_DEFAULT_CHUNK_SIZE, MAX_ARCHIVE_BYTES,
-    MAX_DMC2_COMPRESSED_BYTES, MAX_DMC2_UNCOMPRESSED_BYTES,
+    decrypt_cache_archive, encrypt_cache_archive, gzip_compress, hmac_sha256_raw,
+    is_dmc1_container, is_dmc2_container, is_encrypted_container, unpack_dmc2_tar_zstd_streaming,
+    unpack_tar_gz_strict, validate_archive_entry_path, write_tar_bounded, zeroize_bytes,
+    Dmc2TarZstdWriter, SecretBytes, CACHE_FORMAT_VERSION, DMC2_DEFAULT_CHUNK_SIZE,
+    MAX_COMPRESSED_ARCHIVE_BYTES, MAX_DMC2_COMPRESSED_BYTES, MAX_DMC2_UNCOMPRESSED_BYTES,
+    MAX_UNCOMPRESSED_ARCHIVE_BYTES,
 };
 use crate::cli::{root_parser, Cli};
 use crate::output::{emit_json, ensure_parent};
@@ -50,6 +52,10 @@ pub const CACHE_SIGNING_KEY_ENV: &str = "DEVMAP_CACHE_SIGNING_KEY";
 /// Environment variable carrying the E2EE cache encryption key (read strictly
 /// from env, never argv, zeroized after use). Required for remote push/pull.
 pub const CACHE_ENCRYPTION_KEY_ENV: &str = "DEVMAP_CACHE_ENCRYPTION_KEY";
+/// Optional environment variable allowing operators to lower or tune the
+/// uncompressed cache payload ceiling within `1..=MAX_UNCOMPRESSED_ARCHIVE_BYTES`
+/// (legacy DMC1 / `.tar.gz`, and DMC2 below its own ceiling).
+pub const CACHE_MAX_UNCOMPRESSED_BYTES_ENV: &str = "DEVMAP_CACHE_MAX_UNCOMPRESSED_BYTES";
 /// Optional environment variable selecting the container format written by
 /// `devmap cache pack` and `devmap cache push` (`dmc1` or `dmc2`; default `dmc2`).
 pub const CACHE_FORMAT_ENV: &str = "DEVMAP_CACHE_FORMAT";
@@ -343,14 +349,24 @@ impl CacheManifest {
             .and_then(|x| x.as_str())
             .unwrap_or_default()
             .to_string();
-        let resolution_reuse_epoch = obj
-            .get("resolution_reuse_epoch")
-            .and_then(|x| x.as_str())
-            .map(str::to_string);
-        let resolution_reuse_dir = obj
-            .get("resolution_reuse_dir")
-            .and_then(|x| x.as_str())
-            .map(str::to_string);
+        let resolution_reuse_epoch = match obj.get("resolution_reuse_epoch") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or_else(|| {
+                        anyhow!("manifest.json resolution_reuse_epoch must be a string")
+                    })?
+                    .to_string(),
+            ),
+        };
+        let resolution_reuse_dir = match obj.get("resolution_reuse_dir") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or_else(|| anyhow!("manifest.json resolution_reuse_dir must be a string"))?
+                    .to_string(),
+            ),
+        };
         let repo_root_hash = obj
             .get("repo_root_hash")
             .and_then(|x| x.as_str())
@@ -844,7 +860,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
             let max_input = if is_dmc2_container(&magic) {
                 MAX_DMC2_COMPRESSED_BYTES
             } else {
-                MAX_ARCHIVE_BYTES as u64
+                MAX_COMPRESSED_ARCHIVE_BYTES as u64
             };
             ensure!(
                 meta.len() <= max_input,
@@ -870,6 +886,10 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
             )?;
             let local_head = current_git_head(&root).unwrap_or_default();
             let git_head_matches = !local_head.is_empty() && local_head == manifest.git_head;
+            let local_reuse_epoch = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+            let local_reuse_dir = devmap_resolve::resolver::resolution_reuse_dir_name();
+            let reuse_epoch_matches =
+                manifest_reuse_epoch_matches(&manifest, local_reuse_epoch, &local_reuse_dir);
             let payload = serde_json::json!({
                 "action": "unpack",
                 "in": input,
@@ -880,6 +900,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
                 "format_version": manifest.format_version,
                 "resolution_reuse_epoch": manifest.resolution_reuse_epoch,
                 "resolution_reuse_dir": manifest.resolution_reuse_dir,
+                "resolution_reuse_epoch_matches": reuse_epoch_matches,
                 "repo_root_hash": manifest.repo_root_hash,
                 "git_head": manifest.git_head,
                 "git_head_matches": git_head_matches,
@@ -889,14 +910,24 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
                 emit_json(cli, &payload)?;
             } else {
                 outln!(
-                    "unpacked {} into {} (schema {}, encrypted={}, {} entries, head_match={})",
+                    "unpacked {} into {} (schema {}, encrypted={}, {} entries, head_match={}, reuse_epoch_match={})",
                     input.display(),
                     db_path.display(),
                     manifest.schema_version,
                     encrypted,
                     manifest.entries.len(),
-                    git_head_matches
+                    git_head_matches,
+                    reuse_epoch_matches
                 );
+                if !reuse_epoch_matches {
+                    outln!(
+                        "notice: cache archive resolver reuse epoch ({:?}, dir {:?}) differs from local ({}, {}); local resolution will rebuild the reuse cache",
+                        manifest.resolution_reuse_epoch,
+                        manifest.resolution_reuse_dir,
+                        local_reuse_epoch,
+                        local_reuse_dir
+                    );
+                }
             }
         }
         CacheAction::Status { repo_hash } => {
@@ -1033,12 +1064,22 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
                     allow_plaintext: false,
                 },
             )?;
+            let local_reuse_epoch = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+            let local_reuse_dir = devmap_resolve::resolver::resolution_reuse_dir_name();
+            let reuse_epoch_matches = manifest_reuse_epoch_matches(
+                &manifest_and_digest.0,
+                local_reuse_epoch,
+                &local_reuse_dir,
+            );
             let payload = serde_json::json!({
                 "action": "pull",
                 "db_path": db_path,
                 "digest": manifest_and_digest.1,
                 "schema_version": manifest_and_digest.0.schema_version,
                 "format_version": manifest_and_digest.0.format_version,
+                "resolution_reuse_epoch": manifest_and_digest.0.resolution_reuse_epoch,
+                "resolution_reuse_dir": manifest_and_digest.0.resolution_reuse_dir,
+                "resolution_reuse_epoch_matches": reuse_epoch_matches,
                 "repo_root_hash": manifest_and_digest.0.repo_root_hash,
                 "git_head": manifest_and_digest.0.git_head,
                 "entries_restored": manifest_and_digest.0.entries.len(),
@@ -1047,12 +1088,22 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
                 emit_json(cli, &payload)?;
             } else {
                 outln!(
-                    "pulled and unpacked cache {} into {} (schema {}, {} entries)",
+                    "pulled and unpacked cache {} into {} (schema {}, {} entries, reuse_epoch_match={})",
                     &manifest_and_digest.1[..12],
                     db_path.display(),
                     manifest_and_digest.0.schema_version,
-                    manifest_and_digest.0.entries.len()
+                    manifest_and_digest.0.entries.len(),
+                    reuse_epoch_matches
                 );
+                if !reuse_epoch_matches {
+                    outln!(
+                        "notice: cache archive resolver reuse epoch ({:?}, dir {:?}) differs from local ({}, {}); local resolution will rebuild the reuse cache",
+                        manifest_and_digest.0.resolution_reuse_epoch,
+                        manifest_and_digest.0.resolution_reuse_dir,
+                        local_reuse_epoch,
+                        local_reuse_dir
+                    );
+                }
             }
         }
     }
@@ -1343,7 +1394,8 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
 /// Validate a `resolution-reuse-*` directory name under the state directory.
 ///
 /// Accepts both legacy numeric directories (`resolution-reuse-<digits>`) and
-/// format-qualified directories (`resolution-reuse-<digits>-<alnum_format>`),
+/// format-qualified directories (`resolution-reuse-<digits>-<format>`, the
+/// format being lowercase ASCII letters and digits),
 /// matching `devmap_resolve::resolver::resolution_reuse_dir_name()`.
 pub(crate) fn is_valid_reuse_dir_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("resolution-reuse-") else {
@@ -1358,7 +1410,9 @@ pub(crate) fn is_valid_reuse_dir_name(name: &str) -> bool {
             !epoch.is_empty()
                 && epoch.bytes().all(|b| b.is_ascii_digit())
                 && !fmt.is_empty()
-                && fmt.bytes().all(|b| b.is_ascii_alphanumeric())
+                && fmt
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
         }
     }
 }
@@ -1628,6 +1682,8 @@ fn pack_store_to_file_inner(
         }
     }
 
+    let max_uncompressed_bytes = resolve_max_uncompressed_bytes()?;
+
     // Optional resolution-reuse-* cache files in the state dir (regular files only).
     let sdir = state_dir(root);
     if let Ok(read_dir) = std::fs::read_dir(&sdir) {
@@ -1667,9 +1723,9 @@ fn pack_store_to_file_inner(
 
     let use_dmc2 = encryption_key.is_some() && format == CacheContainerFormat::Dmc2;
     let max_uncompressed: u64 = if use_dmc2 {
-        MAX_DMC2_UNCOMPRESSED_BYTES
+        resolve_dmc2_max_uncompressed_bytes()?
     } else {
-        MAX_ARCHIVE_BYTES as u64
+        max_uncompressed_bytes as u64
     };
 
     payload_files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1684,7 +1740,7 @@ fn pack_store_to_file_inner(
             .ok_or_else(|| anyhow!("cache payload size overflow"))?;
         ensure!(
             total_bytes <= max_uncompressed,
-            "cache payload ({total_bytes} bytes) exceeds maximum allowed size ({max_uncompressed} bytes)"
+            "cache payload ({total_bytes} bytes) exceeds maximum allowed uncompressed size ({max_uncompressed} bytes)"
         );
         manifest_entries.push(CacheManifestEntry {
             path: archive_path.clone(),
@@ -1764,14 +1820,21 @@ fn pack_store_to_file_inner(
             };
             all_entries.push((archive_path, bytes));
         }
-        let gz_bytes = pack_tar_gz(&all_entries)?;
+        let tar = write_tar_bounded(&all_entries, max_uncompressed_bytes)?;
+        drop(all_entries);
+        let gz_bytes = gzip_compress(&tar);
+        drop(tar);
         ensure!(
-            gz_bytes.len() <= MAX_ARCHIVE_BYTES,
-            "compressed cache archive ({} bytes) exceeds maximum allowed size ({MAX_ARCHIVE_BYTES} bytes)",
+            gz_bytes.len() <= MAX_COMPRESSED_ARCHIVE_BYTES,
+            "compressed cache archive ({} bytes) exceeds maximum allowed compressed size ({MAX_COMPRESSED_ARCHIVE_BYTES} bytes)",
             gz_bytes.len()
         );
         let archive_bytes = match encryption_key {
-            Some(key) => encrypt_cache_archive(&gz_bytes, key.as_slice(), &repo_root_hash)?,
+            Some(key) => {
+                let encrypted = encrypt_cache_archive(&gz_bytes, key.as_slice(), &repo_root_hash)?;
+                drop(gz_bytes);
+                encrypted
+            }
             None => {
                 ensure!(
                     allow_plaintext,
@@ -1781,12 +1844,13 @@ fn pack_store_to_file_inner(
             }
         };
         ensure!(
-            archive_bytes.len() <= MAX_ARCHIVE_BYTES,
-            "final cache archive ({} bytes) exceeds maximum allowed size ({MAX_ARCHIVE_BYTES} bytes)",
+            archive_bytes.len() <= MAX_COMPRESSED_ARCHIVE_BYTES,
+            "final cache archive ({} bytes) exceeds maximum allowed compressed size ({MAX_COMPRESSED_ARCHIVE_BYTES} bytes)",
             archive_bytes.len()
         );
         let mut hashing = hashing;
         hashing.write_all(&archive_bytes)?;
+        drop(archive_bytes);
         hashing.finish()?
     };
 
@@ -1798,12 +1862,58 @@ fn pack_store_to_file_inner(
     Ok((manifest, archive_bytes_len, archive_sha256))
 }
 
+fn resolve_max_uncompressed_bytes() -> Result<usize> {
+    let raw = match std::env::var(CACHE_MAX_UNCOMPRESSED_BYTES_ENV) {
+        Ok(v) => v,
+        Err(std::env::VarError::NotPresent) => return Ok(MAX_UNCOMPRESSED_ARCHIVE_BYTES),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("{CACHE_MAX_UNCOMPRESSED_BYTES_ENV} is not valid UTF-8")
+        }
+    };
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        "{CACHE_MAX_UNCOMPRESSED_BYTES_ENV} must not be empty"
+    );
+    let parsed: usize = trimmed.parse().map_err(|_| {
+        anyhow!(
+            "{CACHE_MAX_UNCOMPRESSED_BYTES_ENV} ({trimmed:?}) must be a positive integer byte count"
+        )
+    })?;
+    ensure!(
+        parsed > 0 && parsed <= MAX_UNCOMPRESSED_ARCHIVE_BYTES,
+        "{CACHE_MAX_UNCOMPRESSED_BYTES_ENV} ({parsed}) must be in 1..={MAX_UNCOMPRESSED_ARCHIVE_BYTES}"
+    );
+    Ok(parsed)
+}
+
+/// The DMC2 uncompressed ceiling: [`MAX_DMC2_UNCOMPRESSED_BYTES`], or the lower
+/// [`CACHE_MAX_UNCOMPRESSED_BYTES_ENV`] value when an operator sets one.
+fn resolve_dmc2_max_uncompressed_bytes() -> Result<u64> {
+    if std::env::var_os(CACHE_MAX_UNCOMPRESSED_BYTES_ENV).is_some() {
+        return Ok(resolve_max_uncompressed_bytes()? as u64);
+    }
+    Ok(MAX_DMC2_UNCOMPRESSED_BYTES)
+}
+
+fn manifest_reuse_epoch_matches(
+    manifest: &CacheManifest,
+    local_epoch: &str,
+    local_dir: &str,
+) -> bool {
+    manifest.resolution_reuse_epoch.as_deref() == Some(local_epoch)
+        && manifest
+            .resolution_reuse_dir
+            .as_deref()
+            .is_none_or(|dir| dir == local_dir)
+}
+
 fn is_allowed_payload_path(path: &str) -> bool {
     if matches!(path, DB_ENTRY_NAME | CSR_ENTRY_NAME | ARTIFACTS_ENTRY_NAME) {
         return true;
     }
     if let Some((dir, file)) = path.split_once('/') {
-        if !file.contains('/') && !file.is_empty() {
+        if !file.contains('/') && !file.is_empty() && file != "." && file != ".." {
             return is_valid_reuse_dir_name(dir);
         }
     }
@@ -1848,14 +1958,14 @@ fn unpack_bytes_into_store_inner(
         );
     }
 
+    let max_uncompressed_bytes = resolve_max_uncompressed_bytes()?;
     ensure!(
-        archive_bytes.len() <= MAX_ARCHIVE_BYTES,
-        "cache archive ({} bytes) exceeds maximum allowed size ({MAX_ARCHIVE_BYTES} bytes)",
+        archive_bytes.len() <= MAX_COMPRESSED_ARCHIVE_BYTES,
+        "cache archive ({} bytes) exceeds maximum allowed compressed size ({MAX_COMPRESSED_ARCHIVE_BYTES} bytes)",
         archive_bytes.len()
     );
 
-    let decrypted_gz: Vec<u8>;
-    let gz_bytes: &[u8] = if is_dmc1_container(archive_bytes) {
+    let extracted = if is_dmc1_container(archive_bytes) {
         let key = encryption_key.ok_or_else(|| {
             anyhow!(
                 "{CACHE_ENCRYPTION_KEY_ENV} environment variable is required to decrypt DMC1 cache archive"
@@ -1865,22 +1975,22 @@ fn unpack_bytes_into_store_inner(
             anyhow!("repo_root_hash is required to authenticate DMC1 cache archive")
         })?;
         let aad_repo_hash = validate_hex64(aad_repo_hash, "expected_repo_hash")?;
-        decrypted_gz = decrypt_cache_archive(
+        let decrypted_gz = decrypt_cache_archive(
             archive_bytes,
             key.as_slice(),
             &aad_repo_hash,
-            MAX_ARCHIVE_BYTES,
+            MAX_COMPRESSED_ARCHIVE_BYTES,
         )?;
-        &decrypted_gz
+        let entries = unpack_tar_gz_strict(&decrypted_gz, max_uncompressed_bytes)?;
+        drop(decrypted_gz);
+        entries
     } else {
         ensure!(
             opts.allow_plaintext,
             "refusing unencrypted cache archive (missing DMC1/DMC2 header); set {CACHE_ENCRYPTION_KEY_ENV} or pass --allow-plaintext for local offline archives"
         );
-        archive_bytes
+        unpack_tar_gz_strict(archive_bytes, max_uncompressed_bytes)?
     };
-
-    let extracted = unpack_tar_gz_strict(gz_bytes, MAX_ARCHIVE_BYTES)?;
     let mut map: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for (path, bytes) in extracted {
         ensure!(
@@ -1954,11 +2064,11 @@ fn unpack_file_into_store_inner(
         );
     }
     ensure!(
-        meta.len() <= MAX_ARCHIVE_BYTES as u64,
+        meta.len() <= MAX_COMPRESSED_ARCHIVE_BYTES as u64,
         "cache archive {} ({} bytes) exceeds maximum allowed size of {} bytes",
         archive_path.display(),
         meta.len(),
-        MAX_ARCHIVE_BYTES
+        MAX_COMPRESSED_ARCHIVE_BYTES
     );
     let archive_bytes = std::fs::read(archive_path)
         .with_context(|| format!("cannot read cache archive {}", archive_path.display()))?;
@@ -2005,13 +2115,14 @@ fn unpack_dmc2_reader_into_store<R: Read>(
     let mut manifest_bytes: Option<Vec<u8>> = None;
     let mut staged_entries: BTreeMap<String, StagedPayload> = BTreeMap::new();
     let mut entry_seq = 0usize;
+    let max_uncompressed_bytes = resolve_dmc2_max_uncompressed_bytes()?;
 
     unpack_dmc2_tar_zstd_streaming(
         reader,
         key.as_slice(),
         &aad_repo_hash,
         MAX_DMC2_COMPRESSED_BYTES,
-        MAX_DMC2_UNCOMPRESSED_BYTES,
+        max_uncompressed_bytes,
         |path, size, entry_reader| {
             if path == MANIFEST_ENTRY_NAME {
                 ensure!(
@@ -3561,7 +3672,7 @@ fn write_private_file(path: &Path, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache_archive::{gzip_compress, write_tar};
+    use crate::cache_archive::{pack_tar_gz, write_tar};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -4609,7 +4720,7 @@ mod tests {
         let repo_hash = resolve_repo_hash(&repo, None).unwrap();
         let (gz, _, _) =
             pack_store_to_bytes_with_policy(&repo, &db, &repo_hash, false, true).unwrap();
-        let entries = unpack_tar_gz_strict(&gz, MAX_ARCHIVE_BYTES).unwrap();
+        let entries = unpack_tar_gz_strict(&gz, MAX_UNCOMPRESSED_ARCHIVE_BYTES).unwrap();
         let (_, packed_db_bytes) = entries
             .iter()
             .find(|(p, _)| p == DB_ENTRY_NAME)
@@ -5357,5 +5468,495 @@ mod tests {
             .position(|a| a == "--data-binary")
             .expect("--data-binary must be present");
         assert_eq!(as_strings[data_idx + 1], "@/tmp/archive.dmc2");
+    }
+
+    struct ScopedEnvVar {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedEnvVar {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[test]
+    fn is_valid_reuse_dir_name_accepts_legacy_and_current_and_rejects_malformed() {
+        let current = devmap_resolve::resolver::resolution_reuse_dir_name();
+        assert!(is_valid_reuse_dir_name(&current), "{current}");
+        assert!(is_valid_reuse_dir_name("resolution-reuse-27"));
+        assert!(is_valid_reuse_dir_name("resolution-reuse-0"));
+        assert!(is_valid_reuse_dir_name("resolution-reuse-27-zst2"));
+        assert!(is_valid_reuse_dir_name("resolution-reuse-1-zst"));
+
+        for bad in [
+            "",
+            "resolution-reuse-",
+            "resolution-reuse-27-",
+            "resolution-reuse--zst2",
+            "resolution-reuse-27-ZST2",
+            "resolution-reuse-27-zst_2",
+            "resolution-reuse-27-zst.2",
+            "resolution-reuse-27-zst-2",
+            "resolution-reuse-27-../evil",
+            "resolution-reuse-..",
+            "resolution-reuse-27/sub",
+            "resolution-reuse-27-zst2/sub",
+            "other-27-zst2",
+        ] {
+            assert!(
+                !is_valid_reuse_dir_name(bad),
+                "expected is_valid_reuse_dir_name({bad:?}) to be false"
+            );
+        }
+
+        assert!(is_allowed_payload_path("resolution-reuse-27/a.json"));
+        assert!(is_allowed_payload_path(
+            "resolution-reuse-27-zst2/a.json.zst"
+        ));
+        assert!(!is_allowed_payload_path(
+            "resolution-reuse-27-../evil/a.json.zst"
+        ));
+        assert!(!is_allowed_payload_path(
+            "resolution-reuse-27-ZST2/a.json.zst"
+        ));
+        assert!(!is_allowed_payload_path(
+            "resolution-reuse-27-zst2/nested/a.json.zst"
+        ));
+        assert!(!is_allowed_payload_path("resolution-reuse-27-zst2/.."));
+        assert!(!is_allowed_payload_path("resolution-reuse-27-zst2/"));
+    }
+
+    #[test]
+    fn pack_and_unpack_roundtrip_preserves_resolution_reuse_zst2_and_manifest_epoch() {
+        let _env = CacheEnvGuard::set(TEST_CACHE_KEY_B64);
+        let _sign = ScopedEnvVar::set(CACHE_SIGNING_KEY_ENV, "team-reuse-signing-key");
+        let _cap = ScopedEnvVar::unset(CACHE_MAX_UNCOMPRESSED_BYTES_ENV);
+
+        let (src_repo, src_db) = build_indexed_repo("reuse-zst2-src");
+        let dst_repo = scratch_dir("reuse-zst2-dst");
+        let dst_db = devmap_extract::paths::store_path(&dst_repo);
+
+        let reuse_dir_name = devmap_resolve::resolver::resolution_reuse_dir_name();
+        let src_reuse_dir = state_dir(&src_repo).join(&reuse_dir_name);
+        std::fs::create_dir_all(&src_reuse_dir).unwrap();
+        std::fs::write(src_reuse_dir.join("generation.json"), br#"{"gen":1}"#).unwrap();
+        std::fs::write(
+            src_reuse_dir.join("file_a.json.zst"),
+            b"compressed-reuse-payload-a",
+        )
+        .unwrap();
+
+        // Malformed reuse directory name must be ignored during pack.
+        let bad_reuse_dir = state_dir(&src_repo).join("resolution-reuse-27-BAD");
+        std::fs::create_dir_all(&bad_reuse_dir).unwrap();
+        std::fs::write(bad_reuse_dir.join("ignored.txt"), b"should-not-pack").unwrap();
+
+        let repo_hash = resolve_repo_hash(&src_repo, None).unwrap();
+        let (dmc1, manifest, _digest) =
+            pack_store_to_bytes(&src_repo, &src_db, &repo_hash).unwrap();
+
+        assert_eq!(
+            manifest.resolution_reuse_epoch.as_deref(),
+            Some(devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH)
+        );
+        assert_eq!(
+            manifest.resolution_reuse_dir.as_deref(),
+            Some(reuse_dir_name.as_str())
+        );
+        assert!(manifest.manifest_hmac.is_some());
+        assert!(manifest
+            .entries
+            .iter()
+            .any(|e| e.path == format!("{reuse_dir_name}/generation.json")));
+        assert!(manifest
+            .entries
+            .iter()
+            .any(|e| e.path == format!("{reuse_dir_name}/file_a.json.zst")));
+        assert!(
+            !manifest
+                .entries
+                .iter()
+                .any(|e| e.path.starts_with("resolution-reuse-27-BAD/")),
+            "malformed reuse directory must not be packed"
+        );
+
+        let unpacked = unpack_bytes_into_store_opts(
+            &dst_repo,
+            &dst_db,
+            &dmc1,
+            &UnpackOptions {
+                expected_repo_hash: Some(repo_hash),
+                allow_foreign_repo: false,
+                require_git_head: false,
+                allow_plaintext: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            unpacked.resolution_reuse_epoch.as_deref(),
+            Some(devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH)
+        );
+        assert_eq!(
+            unpacked.resolution_reuse_dir.as_deref(),
+            Some(reuse_dir_name.as_str())
+        );
+        assert!(manifest_reuse_epoch_matches(
+            &unpacked,
+            devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH,
+            &reuse_dir_name
+        ));
+        assert!(!manifest_reuse_epoch_matches(
+            &unpacked,
+            "999",
+            "resolution-reuse-999-zst2"
+        ));
+
+        let dst_reuse_dir = state_dir(&dst_repo).join(&reuse_dir_name);
+        assert_eq!(
+            std::fs::read(dst_reuse_dir.join("generation.json")).unwrap(),
+            br#"{"gen":1}"#
+        );
+        assert_eq!(
+            std::fs::read(dst_reuse_dir.join("file_a.json.zst")).unwrap(),
+            b"compressed-reuse-payload-a"
+        );
+        assert!(!state_dir(&dst_repo)
+            .join("resolution-reuse-27-BAD")
+            .exists());
+
+        let _ = std::fs::remove_dir_all(&src_repo);
+        let _ = std::fs::remove_dir_all(&dst_repo);
+    }
+
+    #[test]
+    fn manifest_hmac_authenticates_reuse_epoch_and_accepts_legacy_manifests() {
+        let _env = CacheEnvGuard::unset();
+        let signing_key = "legacy-and-epoch-signing-key";
+        let _sign = ScopedEnvVar::set(CACHE_SIGNING_KEY_ENV, signing_key);
+        let _cap = ScopedEnvVar::unset(CACHE_MAX_UNCOMPRESSED_BYTES_ENV);
+
+        let (src_repo, src_db) = build_indexed_repo("legacy-manifest-src");
+        let dst_repo = scratch_dir("legacy-manifest-dst");
+        let dst_db = devmap_extract::paths::store_path(&dst_repo);
+        let db_bytes = std::fs::read(&src_db).unwrap();
+        let repo_hash = resolve_repo_hash(&src_repo, None).unwrap();
+
+        // 1. Tampering with resolution_reuse_epoch or resolution_reuse_dir breaks HMAC.
+        let mut modern = CacheManifest {
+            format_version: CACHE_FORMAT_VERSION,
+            schema_version: CURRENT_SCHEMA_VERSION,
+            extraction_schema_version: devmap_extract::cache::EXTRACTION_SCHEMA_VERSION.to_string(),
+            resolution_reuse_epoch: Some(
+                devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH.to_string(),
+            ),
+            resolution_reuse_dir: Some(devmap_resolve::resolver::resolution_reuse_dir_name()),
+            repo_root_hash: repo_hash.clone(),
+            git_head: String::new(),
+            entries: vec![CacheManifestEntry {
+                path: DB_ENTRY_NAME.to_string(),
+                size: db_bytes.len() as u64,
+                sha256: sha256_hex(&db_bytes),
+            }],
+            manifest_hmac: None,
+        };
+        let sig = hmac_sha256_hex(
+            signing_key.as_bytes(),
+            &modern.canonical_unsigned_bytes().unwrap(),
+        );
+        modern.manifest_hmac = Some(sig.clone());
+
+        let mut tampered_epoch = modern.clone();
+        tampered_epoch.resolution_reuse_epoch = Some("26".to_string());
+        assert!(!constant_time_eq_hex(
+            &sig,
+            &hmac_sha256_hex(
+                signing_key.as_bytes(),
+                &tampered_epoch.canonical_unsigned_bytes().unwrap()
+            )
+        ));
+
+        let mut tampered_dir = modern;
+        tampered_dir.resolution_reuse_dir = Some("resolution-reuse-27".to_string());
+        assert!(!constant_time_eq_hex(
+            &sig,
+            &hmac_sha256_hex(
+                signing_key.as_bytes(),
+                &tampered_dir.canonical_unsigned_bytes().unwrap()
+            )
+        ));
+
+        // 2. Legacy manifest omitting resolution_reuse_epoch and resolution_reuse_dir still
+        //    parses, verifies under HMAC, and unpacks cleanly.
+        let legacy_unsigned = serde_json::json!({
+            "format_version": CACHE_FORMAT_VERSION,
+            "schema_version": CURRENT_SCHEMA_VERSION,
+            "extraction_schema_version": devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
+            "repo_root_hash": repo_hash,
+            "git_head": "",
+            "entries": [{
+                "path": DB_ENTRY_NAME,
+                "size": db_bytes.len() as u64,
+                "sha256": sha256_hex(&db_bytes),
+            }],
+        });
+        let legacy_sig = hmac_sha256_hex(
+            signing_key.as_bytes(),
+            &serde_json::to_vec(&legacy_unsigned).unwrap(),
+        );
+        let mut legacy_obj = legacy_unsigned.as_object().unwrap().clone();
+        legacy_obj.insert("manifest_hmac".into(), serde_json::json!(legacy_sig));
+        let legacy_manifest_bytes =
+            serde_json::to_vec(&serde_json::Value::Object(legacy_obj)).unwrap();
+
+        let parsed_legacy = CacheManifest::from_json_slice(&legacy_manifest_bytes).unwrap();
+        assert_eq!(parsed_legacy.resolution_reuse_epoch, None);
+        assert_eq!(parsed_legacy.resolution_reuse_dir, None);
+        assert!(!manifest_reuse_epoch_matches(
+            &parsed_legacy,
+            devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH,
+            &devmap_resolve::resolver::resolution_reuse_dir_name()
+        ));
+
+        let gz = pack_tar_gz(&[
+            (MANIFEST_ENTRY_NAME.to_string(), legacy_manifest_bytes),
+            (DB_ENTRY_NAME.to_string(), db_bytes),
+        ])
+        .unwrap();
+        let unpacked = unpack_bytes_into_store_opts(
+            &dst_repo,
+            &dst_db,
+            &gz,
+            &UnpackOptions {
+                expected_repo_hash: Some(repo_hash),
+                allow_foreign_repo: false,
+                require_git_head: false,
+                allow_plaintext: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(unpacked.resolution_reuse_epoch, None);
+        assert_eq!(unpacked.resolution_reuse_dir, None);
+        assert!(dst_db.is_file());
+
+        let _ = std::fs::remove_dir_all(&src_repo);
+        let _ = std::fs::remove_dir_all(&dst_repo);
+    }
+
+    #[test]
+    fn unpack_rejects_malformed_reuse_dir_names_in_manifest() {
+        let _env = CacheEnvGuard::unset();
+        let _cap = ScopedEnvVar::unset(CACHE_MAX_UNCOMPRESSED_BYTES_ENV);
+        let (src_repo, src_db) = build_indexed_repo("bad-reuse-dir-src");
+        let dst_repo = scratch_dir("bad-reuse-dir-dst");
+        let dst_db = devmap_extract::paths::store_path(&dst_repo);
+        let db_bytes = std::fs::read(&src_db).unwrap();
+
+        for bad_path in [
+            "resolution-reuse-27-../evil/payload.zst",
+            "resolution-reuse-27-ZST2/payload.zst",
+        ] {
+            let bad_payload = b"evil".to_vec();
+            let manifest = CacheManifest {
+                format_version: CACHE_FORMAT_VERSION,
+                schema_version: CURRENT_SCHEMA_VERSION,
+                extraction_schema_version: devmap_extract::cache::EXTRACTION_SCHEMA_VERSION
+                    .to_string(),
+                resolution_reuse_epoch: None,
+                resolution_reuse_dir: None,
+                repo_root_hash: sha256_hex(b"repo"),
+                git_head: String::new(),
+                entries: vec![
+                    CacheManifestEntry {
+                        path: DB_ENTRY_NAME.to_string(),
+                        size: db_bytes.len() as u64,
+                        sha256: sha256_hex(&db_bytes),
+                    },
+                    CacheManifestEntry {
+                        path: bad_path.to_string(),
+                        size: bad_payload.len() as u64,
+                        sha256: sha256_hex(&bad_payload),
+                    },
+                ],
+                manifest_hmac: None,
+            };
+            let gz = pack_tar_gz(&[
+                (
+                    MANIFEST_ENTRY_NAME.to_string(),
+                    serde_json::to_vec(&manifest.to_json_value()).unwrap(),
+                ),
+                (DB_ENTRY_NAME.to_string(), db_bytes.clone()),
+                (bad_path.to_string(), bad_payload),
+            ])
+            .unwrap();
+            let err = unpack_bytes_into_store_opts(
+                &dst_repo,
+                &dst_db,
+                &gz,
+                &UnpackOptions {
+                    expected_repo_hash: None,
+                    allow_foreign_repo: true,
+                    require_git_head: false,
+                    allow_plaintext: true,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("refusing unexpected file path")
+                    || err.to_string().contains("traversal"),
+                "expected rejection for {bad_path:?}, got: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&src_repo);
+        let _ = std::fs::remove_dir_all(&dst_repo);
+    }
+
+    #[test]
+    fn max_uncompressed_bytes_env_tuning_and_fail_closed() {
+        let _env = CacheEnvGuard::set(TEST_CACHE_KEY_B64);
+        // The DMC1 limits are what this test covers; DMC2 has its own ceilings.
+        let _fmt = ScopedEnvVar::set(CACHE_FORMAT_ENV, "dmc1");
+        let (src_repo, src_db) = build_indexed_repo("env-cap-src");
+        let dst_repo = scratch_dir("env-cap-dst");
+        let dst_db = devmap_extract::paths::store_path(&dst_repo);
+        let repo_hash = resolve_repo_hash(&src_repo, None).unwrap();
+
+        // Invalid values fail closed.
+        let over_cap = (MAX_UNCOMPRESSED_ARCHIVE_BYTES + 1).to_string();
+        for invalid in ["", "   ", "0", "-1", "100MB", "abc", over_cap.as_str()] {
+            let _cap = ScopedEnvVar::set(CACHE_MAX_UNCOMPRESSED_BYTES_ENV, invalid);
+            assert!(
+                resolve_max_uncompressed_bytes().is_err(),
+                "expected {CACHE_MAX_UNCOMPRESSED_BYTES_ENV}={invalid:?} to fail closed"
+            );
+        }
+
+        // Pack succeeds under default cap.
+        let dmc1 = {
+            let _cap = ScopedEnvVar::unset(CACHE_MAX_UNCOMPRESSED_BYTES_ENV);
+            assert_eq!(
+                resolve_max_uncompressed_bytes().unwrap(),
+                MAX_UNCOMPRESSED_ARCHIVE_BYTES
+            );
+            pack_store_to_bytes(&src_repo, &src_db, &repo_hash)
+                .unwrap()
+                .0
+        };
+
+        // Lowering the cap below the store size fails closed on both pack and unpack.
+        {
+            let _cap = ScopedEnvVar::set(CACHE_MAX_UNCOMPRESSED_BYTES_ENV, "1024");
+            assert_eq!(resolve_max_uncompressed_bytes().unwrap(), 1024);
+
+            let pack_err = pack_store_to_bytes(&src_repo, &src_db, &repo_hash).unwrap_err();
+            assert!(
+                pack_err.to_string().contains("exceeds maximum allowed"),
+                "{pack_err}"
+            );
+
+            let unpack_err = unpack_bytes_into_store_opts(
+                &dst_repo,
+                &dst_db,
+                &dmc1,
+                &UnpackOptions {
+                    expected_repo_hash: Some(repo_hash),
+                    allow_foreign_repo: false,
+                    require_git_head: false,
+                    allow_plaintext: false,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                unpack_err.to_string().contains("exceeds maximum allowed"),
+                "{unpack_err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&src_repo);
+        let _ = std::fs::remove_dir_all(&dst_repo);
+    }
+
+    #[test]
+    fn decoupled_limits_allow_uncompressed_payload_over_256mib_within_caps() {
+        let _env = CacheEnvGuard::set(TEST_CACHE_KEY_B64);
+        // The DMC1 limits are what this test covers; DMC2 has its own ceilings.
+        let _fmt = ScopedEnvVar::set(CACHE_FORMAT_ENV, "dmc1");
+        let _cap = ScopedEnvVar::unset(CACHE_MAX_UNCOMPRESSED_BYTES_ENV);
+
+        let (src_repo, src_db) = build_indexed_repo("over-256mib-src");
+        let dst_repo = scratch_dir("over-256mib-dst");
+        let dst_db = devmap_extract::paths::store_path(&dst_repo);
+
+        // Create a 257 MiB zero-filled reuse file so uncompressed payload exceeds
+        // the old 256 MiB wall while staying well within MAX_UNCOMPRESSED_ARCHIVE_BYTES
+        // (2 GiB) and MAX_COMPRESSED_ARCHIVE_BYTES (512 MiB).
+        let large_size: usize = 257 * 1024 * 1024;
+        let reuse_dir_name = devmap_resolve::resolver::resolution_reuse_dir_name();
+        let src_reuse_dir = state_dir(&src_repo).join(&reuse_dir_name);
+        std::fs::create_dir_all(&src_reuse_dir).unwrap();
+        let large_file = src_reuse_dir.join("large_reuse.blob");
+        {
+            let f = std::fs::File::create(&large_file).unwrap();
+            f.set_len(large_size as u64).unwrap();
+        }
+
+        let repo_hash = resolve_repo_hash(&src_repo, None).unwrap();
+        let (dmc1, manifest, _digest) =
+            pack_store_to_bytes(&src_repo, &src_db, &repo_hash).unwrap();
+        assert!(is_dmc1_container(&dmc1));
+        assert!(
+            dmc1.len() < 16 * 1024 * 1024,
+            "expected compressed DMC1 container to stay compact, got {} bytes",
+            dmc1.len()
+        );
+        assert!(manifest
+            .entries
+            .iter()
+            .any(|e| e.path == format!("{reuse_dir_name}/large_reuse.blob")
+                && e.size == large_size as u64));
+
+        let unpacked = unpack_bytes_into_store_opts(
+            &dst_repo,
+            &dst_db,
+            &dmc1,
+            &UnpackOptions {
+                expected_repo_hash: Some(repo_hash),
+                allow_foreign_repo: false,
+                require_git_head: false,
+                allow_plaintext: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(unpacked.schema_version, CURRENT_SCHEMA_VERSION);
+        let restored_meta = std::fs::metadata(
+            state_dir(&dst_repo)
+                .join(&reuse_dir_name)
+                .join("large_reuse.blob"),
+        )
+        .unwrap();
+        assert_eq!(restored_meta.len(), large_size as u64);
+        assert!(dst_db.is_file());
+
+        let _ = std::fs::remove_dir_all(&src_repo);
+        let _ = std::fs::remove_dir_all(&dst_repo);
     }
 }
