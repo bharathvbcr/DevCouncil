@@ -1305,13 +1305,19 @@ impl Resolver {
                         // or every lookup through it asks for a name that file
                         // does not have.
                         let mut declared_as = name.clone();
+                        let is_namespace_reexport = via_reexport
+                            .as_ref()
+                            .is_some_and(|(_, symbol)| symbol == "*");
                         // Both branches that answer with a file *declaring* the
-                        // name bind a value; the submodule fallback below binds
-                        // a module. `via_reexport` keeps the terminal's own
-                        // name, because `export { svc as questions }` publishes
-                        // a name the declaring file never wrote.
+                        // name bind a value; a namespace re-export (`export * as
+                        // ns from ...`) and the submodule fallback below bind a
+                        // module. `via_reexport` keeps the terminal's own name,
+                        // because `export { svc as questions }` publishes a name
+                        // the declaring file never wrote.
                         let declared_value = if declares_name {
                             direct.clone().map(|file| (file, name.clone()))
+                        } else if is_namespace_reexport {
+                            None
                         } else {
                             via_reexport.clone()
                         };
@@ -2883,6 +2889,13 @@ impl Resolver {
     /// and is what this answered before default exports were recorded.
     pub(super) fn default_binding(&self, target: &str, local: &str) -> (String, String) {
         if let Some(declared) = self.default_exports.get(target) {
+            if let Some((file, terminal_name)) = self
+                .reexport_chains
+                .get(&format!("{target}::{declared}"))
+                .and_then(|terminal| terminal.rsplit_once("::"))
+            {
+                return (file.to_string(), terminal_name.to_string());
+            }
             return (target.to_string(), declared.clone());
         }
         if let Some((file, declared)) = self
@@ -2948,7 +2961,7 @@ impl Resolver {
                         .find(|(_, bound)| bound.as_str() == local)
                         .map(|(name, _)| name.clone())
                 };
-                let Some(imported) = imported.filter(|name| name != "*") else {
+                let Some(imported) = imported else {
                     continue;
                 };
                 if let Some(target) = self
@@ -3927,6 +3940,15 @@ impl Resolver {
                     name
                 };
                 let next = format!("{file}::{name}");
+                // A namespace re-export (`export * as ns from './m'` or
+                // `import * as ns from './m'; export { ns }`) names the target
+                // module itself rather than a symbol called `*`.
+                if name == "*" {
+                    if self.file_symbols.contains_key(file) {
+                        terminal = Some(next);
+                    }
+                    break;
+                }
                 // The file this hop names declares the symbol itself, so the
                 // walk is over and this is the answer.
                 if self

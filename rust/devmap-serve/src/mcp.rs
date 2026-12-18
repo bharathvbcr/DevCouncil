@@ -61,12 +61,32 @@ use crate::protocol::{
 };
 use crate::repo_scope::{
     canonicalize_path, corrupt_store_message, infer_root_from_store, is_lane_evictable_error,
-    open_mcp_store_classified_with, store_for_repo_path, CacheLookup, CorruptContext, DamageKind,
-    DamageMemory, DamageStamp, IdleSweeper, LaneCache, OpenFailure, OpenReservation, PoolCheckout,
-    RepositoryRef, StoreFileIdentity, StoreLease, StoreLru, StoreOrigin, DAMAGE_MEMORY_TTL,
-    POOLED_READER_MEMORY, STORE_IDLE_SWEEP,
+    open_mcp_store_classified_with, store_for_repo_path, target_for_repo_path, CacheLookup,
+    CorruptContext, DamageKind, DamageMemory, DamageStamp, IdleSweeper, LaneCache, OpenFailure,
+    OpenReservation, PoolCheckout, RepositoryRef, StoreFileIdentity, StoreLease, StoreLru,
+    StoreOrigin, DAMAGE_MEMORY_TTL, POOLED_READER_MEMORY, STORE_IDLE_SWEEP,
 };
-use crate::root_resolve::{file_uri_to_path, RootResolveInput, MAX_ROOTS};
+use crate::root_resolve::{file_uri_to_path, RootResolveInput, TargetKind, MAX_ROOTS};
+
+/// Checked-out execution target for an MCP tool call.
+///
+/// Single-repository tools always check out [`CheckedOutTarget::Store`] from the
+/// SQLite connection pool. Workspace tools check out
+/// [`CheckedOutTarget::WorkspaceOnly`] without opening or pooling a root SQLite
+/// database, so unindexed polyrepo containers holding `.devmap/workspace.json`
+/// succeed cleanly.
+enum CheckedOutTarget {
+    Store(StoreLease, RepositoryRef),
+    WorkspaceOnly(RepositoryRef),
+}
+
+impl CheckedOutTarget {
+    fn attribution(&self) -> &RepositoryRef {
+        match self {
+            Self::Store(_, attr) | Self::WorkspaceOnly(attr) => attr,
+        }
+    }
+}
 
 /// How this slot decides which store file to open.
 #[derive(Debug)]
@@ -343,11 +363,13 @@ untracked registry lists, or call through an unpinned server.",
     /// Record attribution capability beside the resolved store unconditionally
     /// (split out for deterministic unit testing without mutating process env).
     fn record_attribution_capability_now(&self) {
-        let Ok(attr) = self.resolve_path() else {
+        let Ok(attr) = self.resolve_path(TargetKind::RepositoryStore) else {
             return;
         };
-        if let Err(error) = crate::session_log::record_attribution_capability(&attr.store) {
-            tracing::warn!("attribution capability marker skipped: {error}");
+        if let Some(store) = &attr.store {
+            if let Err(error) = crate::session_log::record_attribution_capability(store) {
+                tracing::warn!("attribution capability marker skipped: {error}");
+            }
         }
     }
 
@@ -443,13 +465,38 @@ untracked registry lists, or call through an unpinned server.",
         *crate::lock_recover(&self.unusable_mcp_roots)
     }
 
-    fn resolve_path(&self) -> Result<RepositoryRef, String> {
+    fn resolve_path(&self, kind: TargetKind) -> Result<RepositoryRef, String> {
+        let target_label = match kind {
+            TargetKind::RepositoryStore => "a DevMap store",
+            TargetKind::WorkspaceRegistry => "a DevMap workspace registry",
+        };
         match &self.mode {
-            SlotMode::Pinned { db_path } => Ok(RepositoryRef {
-                root: infer_root_from_store(db_path),
-                store: canonicalize_path(db_path),
-                resolved_from: "db",
-            }),
+            SlotMode::Pinned { db_path } => {
+                let root = infer_root_from_store(db_path);
+                match kind {
+                    TargetKind::RepositoryStore => Ok(RepositoryRef {
+                        root,
+                        store: Some(canonicalize_path(db_path)),
+                        resolved_from: "db",
+                    }),
+                    TargetKind::WorkspaceRegistry => {
+                        let expected = devmap_extract::paths::workspace_path(&root);
+                        if crate::root_resolve::workspace_registry_for_root(&root).is_none() {
+                            return Err(format!(
+                                "no workspace registry at {}: register the repositories to search \
+                                 together with `devmap workspace add <path>` run in {}",
+                                expected.display(),
+                                root.display()
+                            ));
+                        }
+                        Ok(RepositoryRef {
+                            root,
+                            store: None,
+                            resolved_from: "db",
+                        })
+                    }
+                }
+            }
             SlotMode::Resolving {
                 explicit_db,
                 client_cwd,
@@ -458,41 +505,65 @@ untracked registry lists, or call through an unpinned server.",
                 ..
             } => {
                 if let Some(root) = explicit_root {
-                    let resolved_root = crate::root_resolve::resolve_worktree_root_for_store(root);
-                    if let Some(effective) =
-                        crate::root_resolve::effective_store_for_root(&resolved_root)?
-                    {
-                        let store = devmap_extract::safe_fs::resolve_file_alias(&effective)
-                            .map_err(|error| format!("unsafe store path: {error}"))?;
-                        if store.is_file() {
-                            return Ok(RepositoryRef {
-                                root: resolved_root,
-                                store,
-                                resolved_from: "root",
-                            });
+                    let resolved_root =
+                        crate::root_resolve::resolve_worktree_root_for_target(root, kind);
+                    match kind {
+                        TargetKind::RepositoryStore => {
+                            if let Some(effective) =
+                                crate::root_resolve::effective_store_for_root(&resolved_root)?
+                            {
+                                let store = devmap_extract::safe_fs::resolve_file_alias(&effective)
+                                    .map_err(|error| format!("unsafe store path: {error}"))?;
+                                if store.is_file() {
+                                    return Ok(RepositoryRef {
+                                        root: resolved_root,
+                                        store: Some(store),
+                                        resolved_from: "root",
+                                    });
+                                }
+                            }
+                            let expected = devmap_extract::paths::store_path(&resolved_root);
+                            return Err(format!(
+                                "could not resolve a DevMap store: --root {} has no readable store at {}. \
+Pass repo_path only when it names this same repository, or run `devmap build` there.",
+                                root.display(),
+                                expected.display()
+                            ));
+                        }
+                        TargetKind::WorkspaceRegistry => {
+                            if crate::root_resolve::workspace_registry_for_root(&resolved_root)
+                                .is_some()
+                            {
+                                return Ok(RepositoryRef {
+                                    root: resolved_root,
+                                    store: None,
+                                    resolved_from: "root",
+                                });
+                            }
+                            let expected = devmap_extract::paths::workspace_path(&resolved_root);
+                            return Err(format!(
+                                "could not resolve a DevMap workspace registry: --root {} has no \
+workspace registry at {}. Pass repo_path only when it names this same root, or run \
+`devmap workspace add <path>` there.",
+                                root.display(),
+                                expected.display()
+                            ));
                         }
                     }
-                    let expected = devmap_extract::paths::store_path(&resolved_root);
-                    return Err(format!(
-                        "could not resolve a DevMap store: --root {} has no readable store at {}. \
-Pass repo_path only when it names this same repository, or run `devmap build` there.",
-                        root.display(),
-                        expected.display()
-                    ));
                 }
                 let roots = crate::lock_recover(mcp_roots).clone();
                 let skipped = self.unusable_root_count();
                 if let Some(err) = self.roots_error_message() {
                     if roots.as_ref().is_none_or(|r| r.is_empty()) {
                         return Err(format!(
-                            "could not resolve a DevMap store: MCP roots/list failed ({err}). \
+                            "could not resolve {target_label}: MCP roots/list failed ({err}). \
 Pass repo_path with an absolute repository path."
                         ));
                     }
                 }
                 if skipped > 0 && roots.as_ref().is_some_and(|r| r.is_empty()) {
                     return Err(format!(
-                        "could not resolve a DevMap store: MCP roots/list returned {skipped} \
+                        "could not resolve {target_label}: MCP roots/list returned {skipped} \
 entries that were not usable unix file paths (including any over the {MAX_ROOTS}-root cap). \
 Windows-style and non-file URIs are skipped rather than reinterpreted. Pass repo_path \
 with an absolute repository path."
@@ -503,12 +574,20 @@ with an absolute repository path."
                     client_cwd: client_cwd.clone(),
                     explicit_db: explicit_db.clone(),
                 };
-                input.resolve_with_db_override()
+                input.resolve_with_db_override_for(kind)
             }
         }
     }
 
     pub fn candidate_roots(&self) -> Vec<PathBuf> {
+        self.candidate_roots_for(TargetKind::RepositoryStore)
+    }
+
+    pub fn workspace_candidate_roots(&self) -> Vec<PathBuf> {
+        self.candidate_roots_for(TargetKind::WorkspaceRegistry)
+    }
+
+    fn candidate_roots_for(&self, kind: TargetKind) -> Vec<PathBuf> {
         match &self.mode {
             SlotMode::Pinned { .. } => Vec::new(),
             SlotMode::Resolving {
@@ -524,16 +603,23 @@ with an absolute repository path."
                     client_cwd: client_cwd.clone(),
                     explicit_db: explicit_db.clone(),
                 }
-                .candidate_roots();
+                .candidate_roots_for(kind);
                 // A pin is itself a candidate so status stays honest about what
                 // this process could answer for, even when resolution prefers it.
                 if let Some(root) = explicit_root {
-                    let resolved_root = crate::root_resolve::resolve_worktree_root_for_store(root);
-                    if matches!(
-                        crate::root_resolve::effective_store_for_root(&resolved_root),
-                        Ok(Some(_))
-                    ) && !candidates.iter().any(|c| c == &resolved_root)
-                    {
+                    let resolved_root =
+                        crate::root_resolve::resolve_worktree_root_for_target(root, kind);
+                    let matches_target = match kind {
+                        TargetKind::RepositoryStore => matches!(
+                            crate::root_resolve::effective_store_for_root(&resolved_root),
+                            Ok(Some(_))
+                        ),
+                        TargetKind::WorkspaceRegistry => {
+                            crate::root_resolve::workspace_registry_for_root(&resolved_root)
+                                .is_some()
+                        }
+                    };
+                    if matches_target && !candidates.iter().any(|c| c == &resolved_root) {
                         candidates.push(resolved_root);
                     }
                 }
@@ -915,13 +1001,13 @@ with an absolute repository path."
         self.cache_checkout(store_path, budget, cancel).await
     }
 
-    fn check_pin_matches(&self, requested_root: &Path) -> Result<(), String> {
+    fn check_pin_matches(&self, requested_root: &Path, kind: TargetKind) -> Result<(), String> {
         let Some(pin) = self.explicit_root() else {
             return Ok(());
         };
         let resolved_requested =
-            crate::root_resolve::resolve_worktree_root_for_store(requested_root);
-        let resolved_pin = crate::root_resolve::resolve_worktree_root_for_store(&pin);
+            crate::root_resolve::resolve_worktree_root_for_target(requested_root, kind);
+        let resolved_pin = crate::root_resolve::resolve_worktree_root_for_target(&pin, kind);
         if resolved_requested != resolved_pin
             && !devmap_extract::same_registered_repo(&resolved_requested, &resolved_pin)
         {
@@ -942,19 +1028,30 @@ and select with repo_path.",
     async fn checkout_for_call(
         &self,
         repo_path: Option<&str>,
+        kind: TargetKind,
         budget: Duration,
         cancel: &devmap_query::Cancel,
-    ) -> Result<(StoreLease, RepositoryRef), String> {
-        if let Some(raw) = repo_path {
+    ) -> Result<CheckedOutTarget, String> {
+        let attr = if let Some(raw) = repo_path {
             let requested_root = crate::root_resolve::validate_repo_path(raw)?;
-            self.check_pin_matches(&requested_root)?;
-            let attr = store_for_repo_path(raw).map_err(|err| err.to_string())?;
-            let lease = self.cache_checkout(&attr.store, budget, cancel).await?;
-            return Ok((lease, attr));
+            self.check_pin_matches(&requested_root, kind)?;
+            target_for_repo_path(raw, kind).map_err(|err| err.to_string())?
+        } else {
+            self.resolve_path(kind)?
+        };
+        match kind {
+            TargetKind::RepositoryStore => {
+                let store_path = attr.store.as_deref().ok_or_else(|| {
+                    format!(
+                        "internal error: resolved repository {} without a SQLite store path",
+                        attr.root.display()
+                    )
+                })?;
+                let lease = self.cache_checkout(store_path, budget, cancel).await?;
+                Ok(CheckedOutTarget::Store(lease, attr))
+            }
+            TargetKind::WorkspaceRegistry => Ok(CheckedOutTarget::WorkspaceOnly(attr)),
         }
-        let attr = self.resolve_path()?;
-        let lease = self.cache_checkout(&attr.store, budget, cancel).await?;
-        Ok((lease, attr))
     }
 
     #[cfg(test)]
@@ -1120,15 +1217,20 @@ and select with repo_path.",
         &self,
         repo_path: Option<&str>,
     ) -> Result<(Arc<Store>, RepositoryRef), String> {
-        if let Some(raw) = repo_path {
+        let attr = if let Some(raw) = repo_path {
             let requested_root = crate::root_resolve::validate_repo_path(raw)?;
-            self.check_pin_matches(&requested_root)?;
-            let attr = store_for_repo_path(raw).map_err(|err| err.to_string())?;
-            let store = self.cache_open(&attr.store)?;
-            return Ok((store, attr));
-        }
-        let attr = self.resolve_path()?;
-        let store = self.cache_open(&attr.store)?;
+            self.check_pin_matches(&requested_root, TargetKind::RepositoryStore)?;
+            store_for_repo_path(raw).map_err(|err| err.to_string())?
+        } else {
+            self.resolve_path(TargetKind::RepositoryStore)?
+        };
+        let store_path = attr.store.as_deref().ok_or_else(|| {
+            format!(
+                "internal error: resolved repository {} without a SQLite store path",
+                attr.root.display()
+            )
+        })?;
+        let store = self.cache_open(store_path)?;
         Ok((store, attr))
     }
 
@@ -3376,6 +3478,11 @@ fn describe_output(cmd: &str) -> Value {
                 "candidate_roots": {"type": "array",
                     "description": "MCP roots that currently hold a DevMap store. Present so a \
             shared process can name every repository it could have answered from."},
+                "workspace_roots": {"type": "array",
+                    "description": "MCP roots or cwd that currently hold a `.devmap/workspace.json` \
+            workspace registry. Present when at least one workspace registry is discovered, so \
+            operators can distinguish indexed repositories (`candidate_roots`) from polyrepo \
+            workspace roots (`workspace_roots`)."},
                 "ambiguous": {"type": "boolean",
                     "description": "True when more than one repository has a store and this call \
             did not name repo_path. False when repo_path was provided — that path is authoritative."}
@@ -5276,12 +5383,15 @@ async fn call_tool(
     // Before any store is opened: a pinned server that was not asked to read
     // other repositories refuses, as an error naming the flag — never as an
     // empty answer.
-    if crate::workspace_tools::is_workspace_command(&request.command) {
+    let target_kind = if crate::workspace_tools::is_workspace_command(&request.command) {
         if let Some(reason) = store.workspace_tools_refusal() {
             log_err(&PathBuf::new(), &reason);
             return Ok(tool_error(reason));
         }
-    }
+        TargetKind::WorkspaceRegistry
+    } else {
+        TargetKind::RepositoryStore
+    };
 
     // The engine is synchronous and holds a mutex; running it on the runtime
     // thread would stall every other connection task for the duration. The
@@ -5292,9 +5402,10 @@ async fn call_tool(
     // a retryable condition rather than a permanent one.
     // `repo_path` is honoured before the slot's MCP-root resolve, and a miss
     // is a tool error naming that path — never a fallback to another repository.
-    let (engine, attribution) = match store
+    let target = match store
         .checkout_for_call(
             repo_path.as_deref(),
+            target_kind,
             CALL_TIMEOUT.saturating_sub(started.elapsed()),
             &cancel,
         )
@@ -5306,8 +5417,11 @@ async fn call_tool(
             return Ok(tool_error(reason));
         }
     };
+    let attribution = target.attribution().clone();
     let db_path = attribution.store.clone();
+    let log_path = attribution.session_log_anchor();
     let candidates = store.candidate_roots();
+    let workspace_candidates = store.workspace_candidate_roots();
 
     // The flag is the caller's: a stdio session holds a second handle so a
     // `notifications/cancelled` can trip it while this call is still running.
@@ -5315,10 +5429,8 @@ async fn call_tool(
     // thing that actually stops the traversal.
     let attr_root = attribution.root.clone();
     let mut outcome = run_dispatch(
-        engine,
+        target,
         store.lanes.clone(),
-        attr_root.clone(),
-        db_path.clone(),
         request,
         &cancel,
         CALL_TIMEOUT.saturating_sub(started.elapsed()),
@@ -5334,28 +5446,36 @@ async fn call_tool(
     // fails naming the store and the next step rather than quoting SQLite alone.
     outcome = match outcome {
         Ok(Ok(Err(first))) if Store::is_database_corrupt(&first) => {
-            recover_from_damage(
-                store,
-                first,
-                &db_path,
-                attr_root,
-                (&name, params.get("arguments")),
-                &cancel,
-                started,
-            )
-            .await
+            if let Some(db_path) = &db_path {
+                recover_from_damage(
+                    store,
+                    first,
+                    db_path,
+                    attr_root,
+                    (&name, params.get("arguments")),
+                    &cancel,
+                    started,
+                )
+                .await
+            } else {
+                Ok(Ok(Err(first)))
+            }
         }
         Ok(Ok(Err(first))) if is_store_mutex_poisoned(&first) => {
-            recover_from_poison(
-                store,
-                first,
-                &db_path,
-                attr_root,
-                (&name, params.get("arguments")),
-                &cancel,
-                started,
-            )
-            .await
+            if let Some(db_path) = &db_path {
+                recover_from_poison(
+                    store,
+                    first,
+                    db_path,
+                    attr_root,
+                    (&name, params.get("arguments")),
+                    &cancel,
+                    started,
+                )
+                .await
+            } else {
+                Ok(Ok(Err(first)))
+            }
         }
         other => other,
     };
@@ -5364,7 +5484,7 @@ async fn call_tool(
     match outcome {
         Ok(Ok(Ok(value))) => {
             crate::session_log::append_query(
-                &db_path,
+                &log_path,
                 session_id,
                 &name,
                 args.as_ref(),
@@ -5372,11 +5492,12 @@ async fn call_tool(
                 None,
                 latency_ms(),
             );
-            Ok(tool_success(
+            Ok(tool_success_with_workspaces(
                 &name,
                 value,
                 &attribution,
                 &candidates,
+                &workspace_candidates,
                 repo_path.is_some(),
                 store.tool_set(),
             ))
@@ -5384,7 +5505,7 @@ async fn call_tool(
         Ok(Ok(Err(err))) => {
             let message = err.to_string();
             crate::session_log::append_query(
-                &db_path,
+                &log_path,
                 session_id,
                 &name,
                 args.as_ref(),
@@ -5396,7 +5517,9 @@ async fn call_tool(
         }
         Ok(Err(join)) => {
             if join.is_panic() {
-                store.evict_cached(&db_path);
+                if let Some(db_path) = &db_path {
+                    store.evict_cached(db_path);
+                }
             }
             Err(RpcError::new(
                 codes::INTERNAL_ERROR,
@@ -5411,7 +5534,7 @@ being reported because a partial traversal cannot be distinguished from a comple
                 CALL_TIMEOUT.as_secs()
             );
             crate::session_log::append_query(
-                &db_path,
+                &log_path,
                 session_id,
                 &name,
                 args.as_ref(),
@@ -5567,10 +5690,15 @@ async fn recover_from_damage(
         Err(err) => return report(err.message().to_string()),
     };
     let again = run_dispatch(
-        engine,
+        CheckedOutTarget::Store(
+            engine,
+            RepositoryRef {
+                root: attr_root,
+                store: Some(db_path.to_path_buf()),
+                resolved_from: "recovery",
+            },
+        ),
         slot.lanes.clone(),
-        attr_root,
-        db_path.to_path_buf(),
         IpcRequest {
             version: PROTOCOL_VERSION,
             command,
@@ -5642,10 +5770,15 @@ async fn recover_from_poison(
         Err(err) => return Ok(Ok(Err(anyhow::anyhow!(err.message().to_string())))),
     };
     run_dispatch(
-        engine,
+        CheckedOutTarget::Store(
+            engine,
+            RepositoryRef {
+                root: attr_root,
+                store: Some(db_path.to_path_buf()),
+                resolved_from: "recovery",
+            },
+        ),
         slot.lanes.clone(),
-        attr_root,
-        db_path.to_path_buf(),
         IpcRequest {
             version: PROTOCOL_VERSION,
             command,
@@ -5723,10 +5856,15 @@ async fn recover_from_full_text_damage(
         Err(err) => return report(err.message().to_string()),
     };
     let again = run_dispatch(
-        StoreLease::detached(Arc::clone(&candidate.store)),
+        CheckedOutTarget::Store(
+            StoreLease::detached(Arc::clone(&candidate.store)),
+            RepositoryRef {
+                root: attr_root,
+                store: Some(db_path.to_path_buf()),
+                resolved_from: "recovery",
+            },
+        ),
         slot.lanes.clone(),
-        attr_root,
-        db_path.to_path_buf(),
         IpcRequest {
             version: PROTOCOL_VERSION,
             command,
@@ -5802,10 +5940,8 @@ fn heavy_blocking_runtime() -> Option<&'static tokio::runtime::Runtime> {
 /// The cancel flag is what stops the traversal when the budget runs out;
 /// dropping a blocking task's handle only detaches it.
 async fn run_dispatch(
-    engine: StoreLease,
+    target: CheckedOutTarget,
     lanes: LaneCache,
-    attr_root: PathBuf,
-    store_path: PathBuf,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     budget: Duration,
@@ -5814,18 +5950,10 @@ async fn run_dispatch(
     let unapplied = crate::protocol::UnappliedEdits::default();
     let heavy = is_heavy_command(&request.command);
     let task = move || {
-        // The lease moves into the worker so it returns to the pool when the
-        // blocking task finishes, including on panic unwind.
-        let engine = engine;
-        dispatch_with_stacked_overlay(
-            &engine,
-            &lanes,
-            &attr_root,
-            &store_path,
-            request,
-            &worker_cancel,
-            &unapplied,
-        )
+        // The lease (when store-backed) moves into the worker so it returns to
+        // the pool when the blocking task finishes, including on panic unwind.
+        let target = target;
+        dispatch_with_stacked_overlay(&target, &lanes, request, &worker_cancel, &unapplied)
     };
     let handle = if heavy {
         if let Some(rt) = heavy_blocking_runtime() {
@@ -5840,52 +5968,65 @@ async fn run_dispatch(
 }
 
 fn dispatch_with_stacked_overlay(
-    engine: &Store,
+    target: &CheckedOutTarget,
     lanes: &LaneCache,
-    attr_root: &Path,
-    store_path: &Path,
     request: IpcRequest,
     cancel: &devmap_query::Cancel,
     unapplied: &crate::protocol::UnappliedEdits,
 ) -> anyhow::Result<Value> {
-    // The lane opens its own base and delta, never the cached `engine`, and the
-    // open reads both files: damage met there (a corrupt delta fails the open)
-    // is attributed like damage met later, so the open is inside the naming.
-    // Answered from the call's own repository, before any lane: a lane's base
-    // store belongs to another worktree, and the registry is this one's.
-    if crate::workspace_tools::is_workspace_command(&request.command) {
-        return crate::workspace_tools::answer(attr_root, &request.command, cancel);
-    }
-    let stacked = match lanes.open_for_call(attr_root) {
-        Ok(Some(stacked)) => stacked,
-        Ok(None) => {
-            if store_path.file_name().and_then(|name| name.to_str()) == Some("base.sqlite") {
+    match target {
+        CheckedOutTarget::WorkspaceOnly(attr) => {
+            crate::workspace_tools::answer(&attr.root, &request.command, cancel)
+        }
+        CheckedOutTarget::Store(engine, attr) => {
+            // The lane opens its own base and delta, never the cached `engine`, and the
+            // open reads both files: damage met there (a corrupt delta fails the open)
+            // is attributed like damage met later, so the open is inside the naming.
+            // Answered from the call's own repository, before any lane: a lane's base
+            // store belongs to another worktree, and the registry is this one's.
+            if crate::workspace_tools::is_workspace_command(&request.command) {
+                return crate::workspace_tools::answer(&attr.root, &request.command, cancel);
+            }
+            let attr_root = &attr.root;
+            let Some(store_path) = attr.store.as_deref() else {
                 anyhow::bail!(
-                    "resolved stacked base snapshot {} for repository {}, but no stacked worktree \
-                     lease was found under {}; refusing to serve base.sqlite without the worktree \
-                     delta overlay. Run `devmap seed --stacked` or `devmap build --manifest` in {} \
-                     to repair it.",
-                    store_path.display(),
-                    attr_root.display(),
-                    attr_root.display(),
-                    attr_root.display(),
+                    "internal error: store-backed dispatch for {} has no store path",
+                    attr_root.display()
                 );
-            }
-            return dispatch(engine, request, cancel, unapplied);
+            };
+            let stacked = match lanes.open_for_call(attr_root) {
+                Ok(Some(stacked)) => stacked,
+                Ok(None) => {
+                    if store_path.file_name().and_then(|name| name.to_str()) == Some("base.sqlite")
+                    {
+                        anyhow::bail!(
+                            "resolved stacked base snapshot {} for repository {}, but no stacked worktree \
+                             lease was found under {}; refusing to serve base.sqlite without the worktree \
+                             delta overlay. Run `devmap seed --stacked` or `devmap build --manifest` in {} \
+                             to repair it.",
+                            store_path.display(),
+                            attr_root.display(),
+                            attr_root.display(),
+                            attr_root.display(),
+                        );
+                    }
+                    return dispatch(engine, request, cancel, unapplied);
+                }
+                Err(error) => {
+                    if is_lane_evictable_error(&error) {
+                        lanes.evict(attr_root);
+                    }
+                    return Err(name_lane_damage(attr_root, error));
+                }
+            };
+            lane_answer(&stacked, request, cancel, unapplied).map_err(|error| {
+                if is_lane_evictable_error(&error) {
+                    lanes.evict(attr_root);
+                }
+                name_lane_damage(attr_root, error)
+            })
         }
-        Err(error) => {
-            if is_lane_evictable_error(&error) {
-                lanes.evict(attr_root);
-            }
-            return Err(name_lane_damage(attr_root, error));
-        }
-    };
-    lane_answer(&stacked, request, cancel, unapplied).map_err(|error| {
-        if is_lane_evictable_error(&error) {
-            lanes.evict(attr_root);
-        }
-        name_lane_damage(attr_root, error)
-    })
+    }
 }
 
 fn lane_answer(
@@ -6063,11 +6204,32 @@ fn normalize_recovery_hints(value: &mut Value, tool_set: ToolSet) {
 /// and the text block is what a client that predates it — or one that only
 /// forwards `content` to the model — actually shows. Sending only one of them
 /// makes the answer invisible to half the clients in the field.
+#[cfg(test)]
 fn tool_success(
+    name: &str,
+    value: Value,
+    attribution: &RepositoryRef,
+    candidates: &[PathBuf],
+    repo_path_provided: bool,
+    tool_set: ToolSet,
+) -> Value {
+    tool_success_with_workspaces(
+        name,
+        value,
+        attribution,
+        candidates,
+        &[],
+        repo_path_provided,
+        tool_set,
+    )
+}
+
+fn tool_success_with_workspaces(
     name: &str,
     mut value: Value,
     attribution: &RepositoryRef,
     candidates: &[PathBuf],
+    workspace_candidates: &[PathBuf],
     repo_path_provided: bool,
     tool_set: ToolSet,
 ) -> Value {
@@ -6081,6 +6243,15 @@ fn tool_success(
                     .map(|path| path.display().to_string())
                     .collect::<Vec<_>>()),
             );
+            if !workspace_candidates.is_empty() {
+                object.insert(
+                    "workspace_roots".into(),
+                    json!(workspace_candidates
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()),
+                );
+            }
             // Explicit repo_path is authoritative: the process may still know
             // about other stores, but this answer is not ambiguous.
             let ambiguous = !repo_path_provided && candidates.len() > 1;
@@ -8424,7 +8595,7 @@ mod cache_open_stat_and_poison_tests {
             }
             let attribution = super::RepositoryRef {
                 root: std::path::PathBuf::from("/tmp/repo"),
-                store: std::path::PathBuf::from("/tmp/repo/.devmap/devmap.sqlite"),
+                store: Some(std::path::PathBuf::from("/tmp/repo/.devmap/devmap.sqlite")),
                 resolved_from: "test",
             };
             let reply = super::tool_success(
@@ -8630,7 +8801,7 @@ mod cache_open_stat_and_poison_tests {
 
         let attribution = RepositoryRef {
             root: "/tmp/repo".into(),
-            store: "/tmp/repo/.devmap/devmap.sqlite".into(),
+            store: Some("/tmp/repo/.devmap/devmap.sqlite".into()),
             resolved_from: "explicit",
         };
         // 1. Medium payload (> 256 KiB, < 8 MiB): text mirror is capped,
@@ -9097,10 +9268,18 @@ mod cache_open_stat_and_poison_tests {
         let cancel = devmap_query::Cancel::new();
         let mut leases = Vec::new();
         for _ in 0..crate::repo_scope::STORE_POOL_CAP {
-            let (lease, _) = slot
-                .checkout_for_call(None, std::time::Duration::from_secs(5), &cancel)
+            let super::CheckedOutTarget::Store(lease, _) = slot
+                .checkout_for_call(
+                    None,
+                    super::TargetKind::RepositoryStore,
+                    std::time::Duration::from_secs(5),
+                    &cancel,
+                )
                 .await
-                .expect("checkout pooled handle");
+                .expect("checkout pooled handle")
+            else {
+                panic!("expected Store checkout");
+            };
             for existing in &leases {
                 let existing: &crate::repo_scope::StoreLease = existing;
                 assert!(
@@ -9116,10 +9295,18 @@ mod cache_open_stat_and_poison_tests {
         // pipelined `devmap_search` calls run concurrently. Because `StoreSlot`
         // pools 4 handles, the searches complete in parallel without waiting
         // for the slow handle to be released.
-        let (slow_ask_lease, _) = slot
-            .checkout_for_call(None, std::time::Duration::from_secs(5), &cancel)
+        let super::CheckedOutTarget::Store(slow_ask_lease, _) = slot
+            .checkout_for_call(
+                None,
+                super::TargetKind::RepositoryStore,
+                std::time::Duration::from_secs(5),
+                &cancel,
+            )
             .await
-            .expect("reserve slow ask handle");
+            .expect("reserve slow ask handle")
+        else {
+            panic!("expected Store checkout");
+        };
 
         let mut search_tasks = Vec::new();
         for i in 0..4 {
@@ -9166,10 +9353,18 @@ mod cache_open_stat_and_poison_tests {
         // Trigger 4 worker panics (> pool_cap = 2) while holding checked-out
         // StoreLeases inside spawn_blocking. Each unwind must release its slot.
         for _ in 0..4 {
-            let (lease, _) = slot
-                .checkout_for_call(None, std::time::Duration::from_secs(5), &cancel)
+            let super::CheckedOutTarget::Store(lease, _) = slot
+                .checkout_for_call(
+                    None,
+                    super::TargetKind::RepositoryStore,
+                    std::time::Duration::from_secs(5),
+                    &cancel,
+                )
                 .await
-                .expect("checkout before panic");
+                .expect("checkout before panic")
+            else {
+                panic!("expected Store checkout");
+            };
             let joined = tokio::task::spawn_blocking(move || {
                 let _held = lease;
                 panic!("simulated MCP worker panic while holding StoreLease");
@@ -9180,14 +9375,30 @@ mod cache_open_stat_and_poison_tests {
 
         // Pool must still have full capacity (2 concurrent checkouts succeed)
         // and answer normal MCP queries cleanly.
-        let (l1, _) = slot
-            .checkout_for_call(None, std::time::Duration::from_secs(5), &cancel)
+        let super::CheckedOutTarget::Store(l1, _) = slot
+            .checkout_for_call(
+                None,
+                super::TargetKind::RepositoryStore,
+                std::time::Duration::from_secs(5),
+                &cancel,
+            )
             .await
-            .expect("first checkout after panics");
-        let (l2, _) = slot
-            .checkout_for_call(None, std::time::Duration::from_secs(5), &cancel)
+            .expect("first checkout after panics")
+        else {
+            panic!("expected Store checkout");
+        };
+        let super::CheckedOutTarget::Store(l2, _) = slot
+            .checkout_for_call(
+                None,
+                super::TargetKind::RepositoryStore,
+                std::time::Duration::from_secs(5),
+                &cancel,
+            )
             .await
-            .expect("second checkout after panics");
+            .expect("second checkout after panics")
+        else {
+            panic!("expected Store checkout");
+        };
         assert!(!Arc::ptr_eq(l1.store(), l2.store()));
         drop((l1, l2));
 
@@ -9924,27 +10135,39 @@ pub fn entry() -> i32 {
 
         // 1. Pinned with `--root repo`.
         let pinned_repo = StoreSlot::resolving(None, base.clone(), Some(repo.clone()));
-        assert!(pinned_repo.resolve_path().is_ok());
+        assert!(pinned_repo
+            .resolve_path(super::TargetKind::RepositoryStore)
+            .is_ok());
 
         let (_, attr) = pinned_repo
             .open_for_call(Some(subdir.to_str().unwrap()))
             .expect("subdirectory repo_path must match pinned repo");
         assert_eq!(attr.root, repo_canon);
-        let (_, attr) = pinned_repo
-            .checkout_for_call(Some(subdir.to_str().unwrap()), budget, &cancel)
+        let checked = pinned_repo
+            .checkout_for_call(
+                Some(subdir.to_str().unwrap()),
+                super::TargetKind::RepositoryStore,
+                budget,
+                &cancel,
+            )
             .await
             .expect("checkout_for_call must accept subdirectory repo_path");
-        assert_eq!(attr.root, repo_canon);
+        assert_eq!(checked.attribution().root, repo_canon);
 
         let (_, attr) = pinned_repo
             .open_for_call(Some(wt_subdir.to_str().unwrap()))
             .expect("subdirectory of registered worktree must match pinned repo");
         assert_eq!(attr.root, wt_canon);
-        let (_, attr) = pinned_repo
-            .checkout_for_call(Some(wt_subdir.to_str().unwrap()), budget, &cancel)
+        let checked = pinned_repo
+            .checkout_for_call(
+                Some(wt_subdir.to_str().unwrap()),
+                super::TargetKind::RepositoryStore,
+                budget,
+                &cancel,
+            )
             .await
             .expect("checkout_for_call must accept registered worktree subdirectory");
-        assert_eq!(attr.root, wt_canon);
+        assert_eq!(checked.attribution().root, wt_canon);
 
         for rejected in [&nested, &nested_subdir, &outside] {
             let err = pinned_repo
@@ -9957,7 +10180,12 @@ pub fn entry() -> i32 {
                 rejected.display()
             );
             let err = pinned_repo
-                .checkout_for_call(Some(rejected.to_str().unwrap()), budget, &cancel)
+                .checkout_for_call(
+                    Some(rejected.to_str().unwrap()),
+                    super::TargetKind::RepositoryStore,
+                    budget,
+                    &cancel,
+                )
                 .await
                 .err()
                 .expect("checkout_for_call must reject nested unrelated git repo or outside dir");
@@ -9971,10 +10199,14 @@ pub fn entry() -> i32 {
         // 2. Pinned with subdirectory `--root repo/crates/api`.
         let pinned_subdir = StoreSlot::resolving(None, base.clone(), Some(subdir.clone()));
         let resolved_store = pinned_subdir
-            .resolve_path()
+            .resolve_path(super::TargetKind::RepositoryStore)
             .expect("subdirectory --root must resolve to enclosing worktree store");
         assert_eq!(
-            resolved_store.store.canonicalize().unwrap(),
+            resolved_store
+                .store
+                .expect("RepositoryStore must carry store path")
+                .canonicalize()
+                .unwrap(),
             devmap_extract::paths::store_path(&repo)
                 .canonicalize()
                 .unwrap()
@@ -9984,12 +10216,12 @@ pub fn entry() -> i32 {
             .expect("open_for_call(None) with subdirectory --root must succeed");
         assert_eq!(attr.root, repo_canon);
         assert_eq!(attr.resolved_from, "root");
-        let (_, attr) = pinned_subdir
-            .checkout_for_call(None, budget, &cancel)
+        let checked = pinned_subdir
+            .checkout_for_call(None, super::TargetKind::RepositoryStore, budget, &cancel)
             .await
             .expect("checkout_for_call(None) with subdirectory --root must succeed");
-        assert_eq!(attr.root, repo_canon);
-        assert_eq!(attr.resolved_from, "root");
+        assert_eq!(checked.attribution().root, repo_canon);
+        assert_eq!(checked.attribution().resolved_from, "root");
         let (_, attr) = pinned_subdir
             .open_for_call(Some(wt_subdir.to_str().unwrap()))
             .expect("registered worktree subdir must match subdirectory --root pin");
@@ -10207,18 +10439,24 @@ pub fn entry() -> i32 {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let engine = Store::open_in_memory().unwrap();
+        let engine = Arc::new(Store::open_in_memory().unwrap());
         let lanes = super::LaneCache::new();
         let cancel = devmap_query::Cancel::new();
         let unapplied = crate::protocol::UnappliedEdits::default();
 
         // Stacked base.sqlite with no stack_lease.json under attr_root must fail closed.
         let stacked_base = dir.join(".devmap/codeintel/stack/base.sqlite");
+        let stacked_target = super::CheckedOutTarget::Store(
+            crate::repo_scope::StoreLease::detached(Arc::clone(&engine)),
+            super::RepositoryRef {
+                root: dir.clone(),
+                store: Some(stacked_base.clone()),
+                resolved_from: "test",
+            },
+        );
         let err = super::dispatch_with_stacked_overlay(
-            &engine,
+            &stacked_target,
             &lanes,
-            &dir,
-            &stacked_base,
             super::IpcRequest {
                 version: super::PROTOCOL_VERSION,
                 command: super::IpcCommand::Status {
@@ -10246,11 +10484,17 @@ pub fn entry() -> i32 {
 
         // Non-stacked devmap.sqlite with no lane lease must still dispatch directly.
         let regular_store = dir.join(".devmap/codeintel/devmap.sqlite");
+        let regular_target = super::CheckedOutTarget::Store(
+            crate::repo_scope::StoreLease::detached(Arc::clone(&engine)),
+            super::RepositoryRef {
+                root: dir.clone(),
+                store: Some(regular_store),
+                resolved_from: "test",
+            },
+        );
         let ok = super::dispatch_with_stacked_overlay(
-            &engine,
+            &regular_target,
             &lanes,
-            &dir,
-            &regular_store,
             super::IpcRequest {
                 version: super::PROTOCOL_VERSION,
                 command: super::IpcCommand::Status {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -296,30 +297,34 @@ func runPRGateAction(args []string) int {
 	fs.SetOutput(os.Stderr)
 
 	var (
-		modeFlag         string
-		repoFlag         string
-		workspaceFlag    string
-		binDirFlag       string
-		dcredactFlag     string
-		coverageFlag     string
-		baseFlag         string
-		headFlag         string
-		buildIndexFlag   string
-		timeout          time.Duration
-		outDirFlag       string
-		postCommentFlag  string
-		postStatusFlag   string
-		uploadSARIFFlag  string
-		relayURL         string
-		relayAudience    string
-		repoVisibility   string
-		repoPrivate      string
-		githubRepository string
-		githubRepoIDFlag string
-		prHeadRepoIDFlag string
-		prNumberFlag     string
-		githubAPIBase    string
-		deferExitCode    bool
+		modeFlag               string
+		repoFlag               string
+		workspaceFlag          string
+		binDirFlag             string
+		dcredactFlag           string
+		coverageFlag           string
+		enforceCoverageFlag    string
+		minCoverageRatioFlag   string
+		strictUnattributedFlag string
+		fullSuiteVerifiedFlag  string
+		baseFlag               string
+		headFlag               string
+		buildIndexFlag         string
+		timeout                time.Duration
+		outDirFlag             string
+		postCommentFlag        string
+		postStatusFlag         string
+		uploadSARIFFlag        string
+		relayURL               string
+		relayAudience          string
+		repoVisibility         string
+		repoPrivate            string
+		githubRepository       string
+		githubRepoIDFlag       string
+		prHeadRepoIDFlag       string
+		prNumberFlag           string
+		githubAPIBase          string
+		deferExitCode          bool
 	)
 
 	fs.StringVar(&modeFlag, "mode", "enforce", "gate mode: enforce, advisory, or off")
@@ -328,6 +333,10 @@ func runPRGateAction(args []string) int {
 	fs.StringVar(&binDirFlag, "bin-dir", "", "directory outside workspace/repo containing devmap, dcverify, and optional dcredact")
 	fs.StringVar(&dcredactFlag, "dcredact", "", "optional dcredact binary path outside workspace/repo")
 	fs.StringVar(&coverageFlag, "coverage", "", "optional coverage profile path")
+	fs.StringVar(&enforceCoverageFlag, "enforce-coverage", "false", "require diff coverage measurement and block on uncovered added lines (true|false; never read from PR tree)")
+	fs.StringVar(&minCoverageRatioFlag, "min-coverage-ratio", "0.0", "minimum added-line coverage ratio in [0.0, 1.0] when enforce-coverage is true")
+	fs.StringVar(&strictUnattributedFlag, "strict-unattributed", "false", "promote outside_every_symbol blast notices to degraded checks (true|false; never read from PR tree)")
+	fs.StringVar(&fullSuiteVerifiedFlag, "full-suite-verified", "", "trusted CI 40-hex commit SHA verified by full test suite fallback (must match head SHA; never read from PR tree)")
 	fs.StringVar(&baseFlag, "base", "", "PR base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "PR head commit SHA (40-hex)")
 	fs.StringVar(&buildIndexFlag, "build-index", "true", "whether to run devmap build before blast (true|false)")
@@ -373,6 +382,26 @@ func runPRGateAction(args []string) int {
 			emitWorkflowError("devcouncil pr-gate: head-sha must be a 40-char lowercase hex SHA")
 			return prgate.ExitUsage
 		}
+		if fullSuiteVerifiedFlag != "" && !gitrev.IsSHA40(fullSuiteVerifiedFlag) {
+			emitWorkflowError("devcouncil pr-gate: full-suite-verified must be a 40-char lowercase hex SHA")
+			return prgate.ExitUsage
+		}
+	}
+
+	enforceCoverage, err := parseStrictBool(enforceCoverageFlag)
+	if err != nil {
+		emitWorkflowError("devcouncil pr-gate: enforce-coverage must be true or false")
+		return prgate.ExitUsage
+	}
+	minCoverageRatio, err := parseCoverageRatio(minCoverageRatioFlag)
+	if err != nil {
+		emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: min-coverage-ratio must be a finite number in [0.0, 1.0] (got %q)", minCoverageRatioFlag))
+		return prgate.ExitUsage
+	}
+	strictUnattributed, err := parseStrictBool(strictUnattributedFlag)
+	if err != nil {
+		emitWorkflowError("devcouncil pr-gate: strict-unattributed must be true or false")
+		return prgate.ExitUsage
 	}
 
 	buildIndex, err := parseStrictBool(buildIndexFlag)
@@ -550,9 +579,13 @@ func runPRGateAction(args []string) int {
 		Timeout:      timeout,
 		// Same default as `pr-gate --access-provenance`: the advisory
 		// adapter never changes the exit code.
-		AccessProvenance: true,
+		AccessProvenance:     true,
+		StrictUnattributed:   strictUnattributed,
+		FullSuiteVerifiedSHA: fullSuiteVerifiedFlag,
 		// Same default as `pr-gate --check-collisions`.
-		CheckCollisions: true,
+		CheckCollisions:  true,
+		EnforceCoverage:  enforceCoverage,
+		MinCoverageRatio: minCoverageRatio,
 	})
 
 	outcome := rep.Outcome
@@ -866,6 +899,14 @@ func parseStrictBool(raw string) (bool, error) {
 	default:
 		return false, fmt.Errorf("invalid boolean %q", raw)
 	}
+}
+
+func parseCoverageRatio(raw string) (float64, error) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0.0 || v > 1.0 {
+		return 0, fmt.Errorf("invalid coverage ratio %q", raw)
+	}
+	return v, nil
 }
 
 func parsePositiveInt64(raw string) (int64, error) {

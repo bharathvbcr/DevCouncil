@@ -13,6 +13,11 @@ pub(crate) struct Args {
     /// Only this language.
     #[arg(long)]
     pub(crate) language: Option<String>,
+    /// Only files under this repository-relative path prefix (repeatable).
+    /// Applied before `--limit` truncation so `total` and `truncated` reflect
+    /// the scoped corpus.
+    #[arg(long = "path", value_name = "PREFIX")]
+    pub(crate) paths: Vec<String>,
     /// Rows to return. The total is reported whatever this is.
     #[arg(short, long, default_value_t = 100)]
     pub(crate) limit: usize,
@@ -26,6 +31,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         query,
         kind,
         language,
+        paths,
         limit,
         facets,
     } = args;
@@ -50,6 +56,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         query: query.clone(),
         kind: kind.clone(),
         language: language.clone(),
+        paths: paths.clone(),
         limit: *limit,
     };
     let answer = devmap_query::ast::ast_query(&store, &filter)?;
