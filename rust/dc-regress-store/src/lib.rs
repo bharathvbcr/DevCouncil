@@ -859,8 +859,8 @@ fn collect_honesty_caveats(
 ) {
     for caveat in &honesty.caveats {
         match caveat {
-            HonestyCaveat::DepthStop { .. } => {
-                // Depth-only stops are caller-requested bounds, not coverage gaps.
+            HonestyCaveat::DepthStop { .. } | HonestyCaveat::Note { .. } => {
+                // Depth-only stops and non-warning operational notes are not coverage gaps.
             }
             HonestyCaveat::WalkCap { message, .. } | HonestyCaveat::CallBlind { message, .. } => {
                 hard_collector.push_reason(message);
