@@ -1237,13 +1237,15 @@ impl<'a> StoreQueryEngine<'a> {
                 &mut edges,
             )?;
             if let Some(note) = added {
-                let count = edges.unresolved_namesakes.as_ref().map(|n| n.sites.len());
-                blast_radius.layers.add_honesty_caveat(
-                    crate::honesty::HonestyCaveat::coverage_gap(
+                let (category, count) = match edges.unresolved_namesakes.as_ref() {
+                    Some(n) => (
                         crate::honesty::HonestyCategory::UnresolvedAttribution,
-                        count,
-                        note,
+                        Some(n.sites.len().saturating_add(n.sites_omitted)),
                     ),
+                    None => (crate::honesty::HonestyCategory::CoverageGap, None),
+                };
+                blast_radius.layers.add_honesty_caveat(
+                    crate::honesty::HonestyCaveat::coverage_gap(category, count, note),
                 );
             }
             if let Some(note) = self.note_failed_parses(&mut edges)? {
@@ -1313,14 +1315,15 @@ impl<'a> StoreQueryEngine<'a> {
             0,
             &mut notes_sink,
         )? {
-            let count = notes_sink
-                .unresolved_namesakes
-                .as_ref()
-                .map(|n| n.sites.len());
+            let (category, count) = match notes_sink.unresolved_namesakes.as_ref() {
+                Some(n) => (
+                    crate::honesty::HonestyCategory::UnresolvedAttribution,
+                    Some(n.sites.len().saturating_add(n.sites_omitted)),
+                ),
+                None => (crate::honesty::HonestyCategory::CoverageGap, None),
+            };
             honesty.push(crate::honesty::HonestyCaveat::coverage_gap(
-                crate::honesty::HonestyCategory::UnresolvedAttribution,
-                count,
-                note,
+                category, count, note,
             ));
         }
         if let Some(note) = self.note_failed_parses(&mut notes_sink)? {
@@ -2112,7 +2115,7 @@ path, or `file::symbol` for both `from` and `to`"
                      not bind are not listed — ask again"
                 );
                 response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
-                    crate::honesty::HonestyCategory::UnresolvedAttribution,
+                    crate::honesty::HonestyCategory::CoverageGap,
                     None,
                     note.clone(),
                 ));
@@ -2171,7 +2174,7 @@ path, or `file::symbol` for both `from` and `to`"
         if let Some(reason) = &added {
             response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
                 crate::honesty::HonestyCategory::UnresolvedAttribution,
-                Some(namesakes.sites.len()),
+                Some(full_len),
                 reason.clone(),
             ));
         }

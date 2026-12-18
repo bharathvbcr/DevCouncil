@@ -1513,7 +1513,6 @@ mod tests {
             start_line: 1,
             end_line: WHOLE_FILE_END_LINE,
             reason: crate::blast::UnattributedReason::FileNotIndexed,
-            benign: false,
         };
         let json = serde_json::to_value(&change).unwrap();
         assert!(json["end_line"].is_null(), "{json}");

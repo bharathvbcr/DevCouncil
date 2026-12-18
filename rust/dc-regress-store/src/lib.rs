@@ -819,7 +819,9 @@ impl CodeGraph for StoreGraph<'_> {
 }
 
 /// Classify typed [`HonestyCaveat`] items into hard walk incompleteness
-/// reasons versus structured non-fatal [`WalkCaveat`] entries.
+/// reasons versus structured non-fatal [`WalkCaveat`] entries, preserving
+/// fail-closed completeness semantics for depth stops, walk caps, call-blind
+/// inputs, parse/coverage gaps, and non-incidental attribution gaps.
 fn collect_honesty_caveats(
     honesty: &HonestySummary,
     hard_collector: &mut WalkReasonCollector,
@@ -829,36 +831,54 @@ fn collect_honesty_caveats(
 ) {
     for caveat in &honesty.caveats {
         match caveat {
-            HonestyCaveat::DepthStop { .. } | HonestyCaveat::Note { .. } => {
-                // Depth-only stops and non-warning operational notes are not coverage gaps.
+            HonestyCaveat::Note { .. } => {
+                // Non-warning operational notes are not coverage gaps.
             }
-            HonestyCaveat::WalkCap { message, .. } | HonestyCaveat::CallBlind { message, .. } => {
+            HonestyCaveat::DepthStop { message, .. }
+            | HonestyCaveat::WalkCap { message, .. }
+            | HonestyCaveat::CallBlind { message, .. } => {
                 hard_collector.push_reason(message);
             }
             HonestyCaveat::CoverageGap {
                 category, message, ..
             } => match category {
-                HonestyCategory::ParseFailure | HonestyCategory::CoverageGap => {
-                    hard_collector.push_reason(message);
-                }
                 HonestyCategory::UnresolvedAttribution => {
-                    let kind = if message.contains("unresolved_namesakes.names_not_checked")
-                        || message.starts_with("the unresolved ledger was checked for ")
-                    {
-                        "namesake_check_capped"
-                    } else {
-                        "unresolved_namesakes"
-                    };
-                    caveat_collector.push_reason(message);
-                    if seen_caveat_messages.insert(message.clone()) {
-                        caveats.push(WalkCaveat {
-                            kind: kind.to_string(),
-                            message: message.clone(),
-                            seed_count: None,
-                        });
+                    for raw_clause in message.split(';') {
+                        let clause = raw_clause.trim();
+                        if clause.is_empty() {
+                            continue;
+                        }
+                        if clause.contains("unresolved_namesakes.names_not_checked")
+                            || clause.starts_with("the unresolved ledger was checked for ")
+                        {
+                            caveat_collector.push_reason(clause);
+                            if seen_caveat_messages.insert(clause.to_string()) {
+                                caveats.push(WalkCaveat {
+                                    kind: "namesake_check_capped".to_string(),
+                                    message: clause.to_string(),
+                                    seed_count: None,
+                                });
+                            }
+                        } else if clause.contains("unresolved call site(s) name ")
+                            || clause.contains("call site(s) the resolver could not bind name ")
+                            || clause.contains("listed in `unresolved_namesakes`")
+                        {
+                            caveat_collector.push_reason(clause);
+                            if seen_caveat_messages.insert(clause.to_string()) {
+                                caveats.push(WalkCaveat {
+                                    kind: "unresolved_namesakes".to_string(),
+                                    message: clause.to_string(),
+                                    seed_count: None,
+                                });
+                            }
+                        } else {
+                            hard_collector.push_reason(clause);
+                        }
                     }
                 }
-                _ => {}
+                _ => {
+                    hard_collector.push_reason(message);
+                }
             },
         }
     }
@@ -1128,8 +1148,12 @@ mod tests {
             dc_regress::CodeGraph::impacted(&chain_graph, &["core/hub.rs::hub".to_string()], 1);
         assert_eq!(depth_limited.len(), 1);
         assert!(
-            depth_status.is_complete(),
-            "depth-only stop without walk caps or errors must stay Complete: {depth_status:?}"
+            matches!(
+                depth_status,
+                dc_regress::WalkCompleteness::Incomplete { ref reason }
+                    if reason.as_deref().is_some_and(|r| r.contains("depth 1"))
+            ),
+            "depth-capped walk must report Incomplete with depth reason: {depth_status:?}"
         );
 
         // 2. TRAVERSAL_MAX_NODES (5,000) cap.
@@ -1546,21 +1570,29 @@ mod tests {
                 "ConeIncomplete should carry depth-limit reason from devmap-query: {cone_gap:?}"
             );
 
-            // Depth 1 inbound blast from leaf reaches `mid` and stops solely on
-            // `HonestyCaveat::DepthStop` without hitting caps or errors, so
-            // calibrated `StoreGraph::impacted` stays complete while `suspects`
-            // (cone) above still reports `ConeIncomplete`.
+            // Depth 1 inbound blast from leaf stops before entry: blast must report complete=false
+            // with the depth-limit reason from devmap-query inside ImpactIncomplete.
             let blast_report = dc_regress::blast(&root, &graph, &c1, &c2, 1);
             assert!(
-                blast_report.complete,
-                "depth-1 blast that reached callers with only DepthStop should be complete: {blast_report:#?}"
+                !blast_report.complete,
+                "depth-1 blast over 2-hop chain must be incomplete: {blast_report:#?}"
             );
+            let impact_gap = blast_report
+                .unavailable
+                .iter()
+                .find_map(|u| match u {
+                    Unavailable::ImpactIncomplete { reason, .. } => {
+                        Some((reason.clone(), u.describe()))
+                    }
+                    _ => None,
+                })
+                .expect("expected ImpactIncomplete in blast report");
             assert!(
-                blast_report
-                    .impacted
-                    .iter()
-                    .any(|s| s.qualified_name == "src/mid.rs::mid"),
-                "depth-1 blast should still reach mid: {blast_report:#?}"
+                impact_gap
+                    .0
+                    .as_deref()
+                    .is_some_and(|r| r.contains("depth")),
+                "ImpactIncomplete should carry depth-limit reason from devmap-query: {impact_gap:?}"
             );
 
             drop(graph);
@@ -1727,15 +1759,17 @@ mod tests {
 
             // Depth 3, not 2: the inbound walk follows containment, so the
             // test functions at depth 2 still have one inbound edge (their
-            // file node, `tests/all_test.rs`). At depth 3 the walk runs out of
-            // graph.
+            // file node, `tests/all_test.rs`) and a depth-2 walk is honestly
+            // reported as "stopped at depth 2" since #103 carries
+            // `walk_incomplete` into `WalkCompleteness`. At depth 3 the walk
+            // runs out of graph, so a depth-cap reason here would be a defect.
             //
             // With `MAX_NAMESAKE_NAMES` (512) covering all
             // `MAX_NEIGHBOR_TARGETS + 4` seeds (68 <= 512), both `impacted`
             // and `affected_tests` must come back fully complete; any
             // incompleteness reason (unmatched target, truncation, omitted
-            // band members, or a failed query) would mean the multi-seed walk
-            // lost something.
+            // band members, depth cap, namesake cap, or a failed query) would
+            // mean the multi-seed walk lost something.
             let depth = 3;
 
             let graph = StoreGraph::new(&store, &root).unwrap();
@@ -1971,14 +2005,22 @@ mod tests {
                 finalize_walk_completeness(hard, caveat_collector, caveats)
             };
 
-            // DepthStop alone stays complete regardless of wording.
+            // DepthStop remains fail-closed (Incomplete).
             let mut depth_only = HonestySummary::default();
             depth_only.push(HonestyCaveat::DepthStop {
                 depth: 3,
-                message: "arbitrary rewritten depth prose".to_string(),
+                message: "stopped at depth 3 (max_depth)".to_string(),
             });
-            assert!(classify(&depth_only).is_complete());
-            assert!(classify(&depth_only).caveats().is_empty());
+            assert!(classify(&depth_only).is_incomplete());
+
+            // Non-warning operational Note stays complete.
+            let mut note_only = HonestySummary::default();
+            note_only.push(HonestyCaveat::note(
+                HonestyCategory::SearchScope,
+                "lexical.bin not built",
+            ));
+            assert!(classify(&note_only).is_complete());
+            assert!(classify(&note_only).caveats().is_empty());
 
             // WalkCap is always blocking.
             let mut walk_cap = HonestySummary::default();
@@ -2015,12 +2057,12 @@ mod tests {
             );
             assert!(classify(&coverage_gap).is_incomplete());
 
-            // UnresolvedAttribution records a non-fatal WalkCaveat while staying complete.
+            // Incidental UnresolvedAttribution records a non-fatal WalkCaveat while staying complete.
             let mut unresolved_attr = HonestySummary::default();
             unresolved_attr.push_coverage_gap(
                 HonestyCategory::UnresolvedAttribution,
                 Some(4),
-                "4 unresolved call sites",
+                "4 unresolved call site(s) name foo and are not edges; they are listed in `unresolved_namesakes`",
             );
             let result = classify(&unresolved_attr);
             assert!(result.is_complete());
@@ -2028,6 +2070,24 @@ mod tests {
                 .caveats()
                 .iter()
                 .any(|c| c.kind == "unresolved_namesakes"));
+
+            // Material attribution gaps (e.g. failed ledger read or unchecked radius keys)
+            // remain blocking even under UnresolvedAttribution.
+            let mut failed_ledger = HonestySummary::default();
+            failed_ledger.push_coverage_gap(
+                HonestyCategory::UnresolvedAttribution,
+                None,
+                "the unresolved ledger could not be read at generation 7",
+            );
+            assert!(classify(&failed_ledger).is_incomplete());
+
+            let mut unchecked_keys = HonestySummary::default();
+            unchecked_keys.push_coverage_gap(
+                HonestyCategory::UnresolvedAttribution,
+                None,
+                "only 50 of 100 reached key(s) were checked against the unresolved ledger",
+            );
+            assert!(classify(&unchecked_keys).is_incomplete());
         }
 
         #[test]

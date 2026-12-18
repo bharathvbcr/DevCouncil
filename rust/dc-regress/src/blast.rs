@@ -224,10 +224,6 @@ impl UnattributedReason {
     }
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 /// Changed lines that reached no symbol, with why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnattributedChange {
@@ -237,11 +233,6 @@ pub struct UnattributedChange {
     #[serde(with = "crate::change::whole_file_end")]
     pub end_line: u32,
     pub reason: UnattributedReason,
-    /// True when the unattributed range is a benign non-symbol edit (blank
-    /// lines, comments, imports/re-exports, or non-source docs/config) in a
-    /// change that also placed at least one seed symbol.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub benign: bool,
 }
 
 fn default_impacted_confidence() -> f32 {
@@ -679,7 +670,7 @@ fn blast_change_inner<G: CodeGraph>(
     }
     let Placement {
         seeds,
-        mut unattributed,
+        unattributed,
         mut reported_ranges,
     } = placement;
     // The report names the file's real extent, not an end line the caller
@@ -693,25 +684,22 @@ fn blast_change_inner<G: CodeGraph>(
 
     // Every non-benign unattributed range means the walk started from fewer
     // places than the change touched, so everything downstream is a lower
-    // bound. Benign whitespace/comment ranges, non-re-export import ranges
-    // alongside placed symbols, and non-source docs/config or barrel-only
-    // re-export ranges alongside placed symbols stay recorded in
-    // `unattributed` with `benign: true` without flipping `complete` to
-    // `false`.
+    // bound. Benign whitespace/comment ranges (and non-re-export import ranges
+    // when changed code lines mapped to symbols) stay recorded in
+    // `unattributed` for transparency without flipping `complete` to `false`.
     let has_seeds = !seeds.is_empty();
-    for entry in &mut unattributed {
-        entry.benign = is_benign_unattributed(entry, has_seeds);
-    }
-    let blocking_unattributed: Vec<&UnattributedChange> =
-        unattributed.iter().filter(|entry| !entry.benign).collect();
-    if !blocking_unattributed.is_empty() {
+    let significant_unattributed: Vec<&UnattributedChange> = unattributed
+        .iter()
+        .filter(|entry| !is_benign_unattributed(entry, has_seeds))
+        .collect();
+    if !significant_unattributed.is_empty() {
         // A range still ending at the whole-file sentinel is one whose file
         // length was never learned (not indexed, unreadable, basis mismatch).
         // It is counted apart rather than summed: its length is unknown, and
         // `u32::MAX - start + 1` is not a count of anything.
         // A range past the end of the file holds no lines at all, so it adds
         // nothing to either count.
-        let (unbounded, bounded): (Vec<_>, Vec<_>) = blocking_unattributed
+        let (unbounded, bounded): (Vec<_>, Vec<_>) = significant_unattributed
             .iter()
             .copied()
             .filter(|entry| !matches!(entry.reason, UnattributedReason::BeyondEndOfFile { .. }))
@@ -724,7 +712,7 @@ fn blast_change_inner<G: CodeGraph>(
             .map(|entry| u64::from(entry.end_line).saturating_sub(u64::from(entry.start_line)) + 1)
             .sum();
         unavailable.push(Unavailable::ChangeUnattributed {
-            ranges: blocking_unattributed.len(),
+            ranges: significant_unattributed.len(),
             lines,
             lines_unknown_ranges: unbounded.len(),
         });
@@ -890,7 +878,6 @@ fn place_file<G: CodeGraph>(
                     _ => "binary".to_string(),
                 },
             },
-            benign: false,
         });
         return;
     }
@@ -903,7 +890,6 @@ fn place_file<G: CodeGraph>(
             reason: UnattributedReason::ContentUnavailable {
                 reason: reason.clone(),
             },
-            benign: false,
         });
         return;
     }
@@ -927,7 +913,6 @@ fn place_file<G: CodeGraph>(
                 reason: UnattributedReason::FileRenamed {
                     from: old_path.clone(),
                 },
-                benign: false,
             });
             return;
         }
@@ -940,49 +925,28 @@ fn place_file<G: CodeGraph>(
     let (symbols, spans_basis) = graph.symbols_in(&file.path);
     if symbols.is_empty() {
         // The length is only worth a read when a range is open-ended or was
-        // typed by the caller, or when a source file might contain only benign
-        // import/re-export/comment lines (such as a barrel `lib.rs`/`index.ts`).
-        let non_source_benign = is_non_source_doc_or_config(&file.path);
+        // typed by the caller; git's own ranges never exceed the file.
         let mut last_line = None;
-        let mut content: Option<String> = None;
         let open_ended = ranges.iter().any(|r| r.end_line == WHOLE_FILE_END_LINE);
-        if verify_extent || open_ended || !non_source_benign {
-            if let Ok(resolved) = blobs.read(until, &file.path) {
-                if verify_extent || open_ended {
-                    resolve_ranges(&mut ranges, &resolved.content);
-                    last_line = Some(last_line_of(&resolved.content));
-                    note_reported(reported_ranges, file, &ranges);
-                }
-                if !non_source_benign {
-                    content = Some(resolved.content);
-                }
-            }
+        if !(verify_extent || open_ended) {
+            // nothing to check
+        } else if let Ok(resolved) = blobs.read(until, &file.path) {
+            resolve_ranges(&mut ranges, &resolved.content);
+            last_line = Some(last_line_of(&resolved.content));
+            note_reported(reported_ranges, file, &ranges);
         }
         for range in &ranges {
-            let (reason, benign) = match last_line {
+            let reason = match last_line {
                 Some(last_line) if range.start_line > last_line => {
-                    (UnattributedReason::BeyondEndOfFile { last_line }, false)
+                    UnattributedReason::BeyondEndOfFile { last_line }
                 }
-                _ => {
-                    let range_benign = non_source_benign
-                        || (!range.deletion_only
-                            && content.as_deref().is_some_and(|text| {
-                                is_benign_non_symbol_range(
-                                    &file.path,
-                                    text,
-                                    range.start_line,
-                                    range.end_line,
-                                )
-                            }));
-                    (UnattributedReason::FileNotIndexed, range_benign)
-                }
+                _ => UnattributedReason::FileNotIndexed,
             };
             push_all(
                 unattributed,
                 &file.path,
                 std::slice::from_ref(range),
                 reason,
-                benign,
             );
         }
         return;
@@ -998,7 +962,6 @@ fn place_file<G: CodeGraph>(
             UnattributedReason::ContentUnavailable {
                 reason: reason.clone(),
             },
-            false,
         );
         return;
     }
@@ -1013,7 +976,6 @@ fn place_file<G: CodeGraph>(
                 UnattributedReason::ContentUnavailable {
                     reason: refusal.describe(),
                 },
-                false,
             );
             return;
         }
@@ -1027,7 +989,6 @@ fn place_file<G: CodeGraph>(
                 spans_taken_against: spans_basis.describe(),
                 lines_built_from: resolved.identity.describe(),
             },
-            false,
         );
         return;
     }
@@ -1063,7 +1024,6 @@ fn place_file<G: CodeGraph>(
                 start_line: range.start_line,
                 end_line: range.end_line,
                 reason: UnattributedReason::BeyondEndOfFile { last_line },
-                benign: false,
             });
             continue;
         }
@@ -1125,7 +1085,6 @@ fn place_file<G: CodeGraph>(
                     lines_away,
                     non_symbol_kind,
                 },
-                benign: false,
             });
         }
     }
@@ -1143,7 +1102,6 @@ fn is_benign_unattributed(entry: &UnattributedChange, has_seeds: bool) -> bool {
             non_symbol_kind: Some(NonSymbolKind::Import),
             ..
         } => has_seeds,
-        UnattributedReason::FileNotIndexed => has_seeds && entry.benign,
         _ => false,
     }
 }
@@ -1607,7 +1565,6 @@ fn push_all(
     path: &str,
     ranges: &[ChangedRange],
     reason: UnattributedReason,
-    benign: bool,
 ) {
     for range in ranges {
         unattributed.push(UnattributedChange {
@@ -1615,400 +1572,8 @@ fn push_all(
             start_line: range.start_line,
             end_line: range.end_line,
             reason: reason.clone(),
-            benign,
         });
     }
-}
-
-/// True when `path` is a non-source documentation, manifest, lock, or config
-/// file whose unindexed edits are benign alongside placed symbol seeds.
-fn is_non_source_doc_or_config(path: &str) -> bool {
-    let file_name = path.rsplit('/').next().unwrap_or(path);
-    let lower_name = file_name.to_ascii_lowercase();
-    let ext = lower_name
-        .rsplit_once('.')
-        .filter(|(stem, _)| !stem.is_empty())
-        .map(|(_, ext)| ext);
-
-    // Never treat source code extensions as non-source docs/config.
-    if let Some(ext) = ext {
-        if matches!(
-            ext,
-            "rs" | "go"
-                | "ts"
-                | "tsx"
-                | "mts"
-                | "cts"
-                | "js"
-                | "jsx"
-                | "mjs"
-                | "cjs"
-                | "py"
-                | "pyi"
-                | "java"
-                | "kt"
-                | "kts"
-                | "scala"
-                | "c"
-                | "h"
-                | "cc"
-                | "cpp"
-                | "cxx"
-                | "hh"
-                | "hpp"
-                | "hxx"
-                | "cs"
-                | "rb"
-                | "php"
-                | "swift"
-                | "dart"
-                | "lua"
-                | "luau"
-                | "r"
-                | "erl"
-                | "hrl"
-                | "sol"
-                | "pas"
-                | "pp"
-                | "cu"
-                | "cuh"
-                | "m"
-                | "mm"
-                | "metal"
-                | "svelte"
-                | "astro"
-                | "vue"
-                | "sh"
-                | "bash"
-                | "zsh"
-                | "ps1"
-                | "sql"
-                | "proto"
-                | "graphql"
-                | "gql"
-                | "cfm"
-                | "cfc"
-        ) {
-            return false;
-        }
-        if matches!(
-            ext,
-            "md" | "markdown"
-                | "mdx"
-                | "rst"
-                | "txt"
-                | "adoc"
-                | "asciidoc"
-                | "org"
-                | "rtf"
-                | "tex"
-                | "json"
-                | "jsonc"
-                | "json5"
-                | "yaml"
-                | "yml"
-                | "toml"
-                | "lock"
-                | "ini"
-                | "cfg"
-                | "conf"
-                | "env"
-                | "properties"
-                | "xml"
-                | "csv"
-                | "tsv"
-                | "sum"
-                | "mod"
-                | "work"
-                | "svg"
-                | "png"
-                | "jpg"
-                | "jpeg"
-                | "gif"
-                | "webp"
-                | "ico"
-                | "pdf"
-                | "plist"
-                | "man"
-                | "1"
-                | "2"
-                | "3"
-                | "5"
-                | "7"
-                | "8"
-        ) {
-            return true;
-        }
-    }
-
-    if matches!(
-        lower_name.as_str(),
-        "readme"
-            | "changelog"
-            | "changes"
-            | "history"
-            | "license"
-            | "licence"
-            | "unlicense"
-            | "copying"
-            | "notice"
-            | "authors"
-            | "contributors"
-            | "patents"
-            | "owners"
-            | "codeowners"
-            | "security"
-            | "support"
-            | "contributing"
-            | "todo"
-            | "news"
-            | "migrating"
-            | "upgrading"
-            | "release"
-            | "releases"
-            | "makefile"
-            | "gnumakefile"
-            | "dockerfile"
-            | "containerfile"
-            | "justfile"
-            | "procfile"
-            | "gemfile"
-            | "podfile"
-            | "rust-toolchain"
-            | "manifest.in"
-            | ".gitignore"
-            | ".gitattributes"
-            | ".gitmodules"
-            | ".editorconfig"
-            | ".dockerignore"
-            | ".npmignore"
-            | ".eslintignore"
-            | ".prettierignore"
-            | ".prettierrc"
-            | ".eslintrc"
-            | ".browserslistrc"
-            | ".nvmrc"
-            | ".node-version"
-            | ".python-version"
-            | ".ruby-version"
-            | ".tool-versions"
-            | ".env"
-            | ".env.example"
-            | ".env.sample"
-            | ".mailmap"
-            | ".clang-format"
-            | ".clang-tidy"
-            | ".flake8"
-            | ".coveragerc"
-            | ".yamllint"
-            | ".markdownlint"
-            | ".luacheckrc"
-    ) {
-        return true;
-    }
-
-    if lower_name.starts_with("license-")
-        || lower_name.starts_with("licence-")
-        || lower_name.starts_with("readme-")
-        || lower_name.starts_with("changelog-")
-    {
-        return true;
-    }
-
-    path.starts_with(".github/") || path.starts_with("doc/") || path.starts_with("docs/")
-}
-
-/// True when `#` introduces a single-line comment in `path`.
-fn uses_hash_comments(path: &str) -> bool {
-    let file_name = path.rsplit('/').next().unwrap_or(path);
-    let lower = file_name.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "makefile" | "gnumakefile" | "dockerfile" | "containerfile" | "justfile" | "gemfile"
-    ) {
-        return true;
-    }
-    lower
-        .rsplit_once('.')
-        .filter(|(stem, _)| !stem.is_empty())
-        .is_some_and(|(_, ext)| {
-            matches!(
-                ext,
-                "py" | "pyi"
-                    | "rb"
-                    | "sh"
-                    | "bash"
-                    | "zsh"
-                    | "yml"
-                    | "yaml"
-                    | "toml"
-                    | "r"
-                    | "pl"
-                    | "pm"
-                    | "tcl"
-                    | "nix"
-                    | "hcl"
-                    | "tf"
-                    | "cmake"
-                    | "mk"
-                    | "ps1"
-                    | "conf"
-                    | "cfg"
-                    | "ini"
-                    | "env"
-                    | "properties"
-            )
-        })
-}
-
-/// Strip a trailing `//` comment outside string literals for lightweight
-/// delimiter tracking on import/re-export lines.
-fn strip_slash_comment(line: &str) -> &str {
-    line.split_once("//").map_or(line, |(head, _)| head)
-}
-
-/// True when `trimmed` starts an import, package, or re-export statement.
-fn is_import_or_reexport_start(trimmed: &str) -> bool {
-    // Rust imports / re-exports
-    if trimmed.starts_with("use ")
-        || trimmed.starts_with("pub use ")
-        || trimmed.starts_with("pub(crate) use ")
-        || trimmed.starts_with("pub(super) use ")
-        || trimmed.starts_with("pub(self) use ")
-        || (trimmed.starts_with("pub(in ") && trimmed.contains(") use "))
-        || trimmed.starts_with("extern crate ")
-        || trimmed.starts_with("pub extern crate ")
-    {
-        return true;
-    }
-    // Go / Java / Kotlin / Scala package & import
-    if trimmed.starts_with("package ")
-        || trimmed.starts_with("import ")
-        || trimmed.starts_with("import(")
-        || trimmed.starts_with("import{")
-        || trimmed.starts_with("import*")
-        || trimmed.starts_with("import\"")
-        || trimmed.starts_with("import'")
-    {
-        return true;
-    }
-    // JS/TS re-exports (strictly `export *` / `export [type] { ... }`, never
-    // `export const/function/class/type Name = ...`)
-    if trimmed.starts_with("export *")
-        || trimmed.starts_with("export type *")
-        || trimmed.starts_with("export {")
-        || trimmed.starts_with("export{")
-        || trimmed.starts_with("export type {")
-        || trimmed.starts_with("export type{")
-    {
-        return true;
-    }
-    // Python `from pkg import ...`
-    if trimmed.starts_with("from ") && trimmed.contains(" import ") {
-        return true;
-    }
-    // C/C++ `#include` / `#pragma once`
-    if trimmed.starts_with("#include ")
-        || trimmed.starts_with("#include\"")
-        || trimmed.starts_with("#include<")
-        || trimmed == "#pragma once"
-    {
-        return true;
-    }
-    false
-}
-
-/// True when every line in the 1-indexed inclusive range `start_line..=end_line`
-/// is a blank line, comment (single-line or block), or import/re-export line.
-fn is_benign_non_symbol_range(path: &str, content: &str, start_line: u32, end_line: u32) -> bool {
-    if start_line == 0 || end_line < start_line {
-        return false;
-    }
-    let lines: Vec<&str> = content.lines().collect();
-    let start_idx = start_line as usize;
-    let end_idx = end_line as usize;
-    if start_idx > lines.len() + 1 {
-        return false;
-    }
-
-    let hash_comments = uses_hash_comments(path);
-    let mut in_block_comment = false;
-    let mut in_paren_import = false;
-    let mut in_brace_import = false;
-    let mut brace_depth: usize = 0;
-
-    let scan_end = end_idx.min(lines.len());
-    for (zero_idx, line) in lines.iter().take(scan_end).enumerate() {
-        let line_num = zero_idx + 1;
-        let trimmed = line.trim();
-        let benign = if in_block_comment {
-            if let Some((_, after_close)) = trimmed.rsplit_once("*/") {
-                in_block_comment = false;
-                let rest = after_close.trim();
-                rest.is_empty()
-                    || rest.starts_with("//")
-                    || (hash_comments && rest.starts_with('#'))
-            } else {
-                true
-            }
-        } else if trimmed.is_empty()
-            || trimmed.starts_with("//")
-            || (hash_comments && trimmed.starts_with('#'))
-        {
-            true
-        } else if let Some(after_open) = trimmed.strip_prefix("/*") {
-            if let Some((_, after_close)) = after_open.rsplit_once("*/") {
-                let rest = after_close.trim();
-                rest.is_empty()
-                    || rest.starts_with("//")
-                    || (hash_comments && rest.starts_with('#'))
-            } else {
-                in_block_comment = true;
-                true
-            }
-        } else if in_paren_import {
-            let code = strip_slash_comment(trimmed);
-            if code.contains(')') {
-                in_paren_import = false;
-            }
-            true
-        } else if in_brace_import {
-            let code = strip_slash_comment(trimmed);
-            for ch in code.chars() {
-                match ch {
-                    '{' => brace_depth = brace_depth.saturating_add(1),
-                    '}' => brace_depth = brace_depth.saturating_sub(1),
-                    _ => {}
-                }
-            }
-            if brace_depth == 0 {
-                in_brace_import = false;
-            }
-            true
-        } else if is_import_or_reexport_start(trimmed) {
-            let code = strip_slash_comment(trimmed);
-            let open_parens = code.chars().filter(|&c| c == '(').count();
-            let close_parens = code.chars().filter(|&c| c == ')').count();
-            if open_parens > close_parens {
-                in_paren_import = true;
-            }
-            let open_braces = code.chars().filter(|&c| c == '{').count();
-            let close_braces = code.chars().filter(|&c| c == '}').count();
-            if open_braces > close_braces {
-                in_brace_import = true;
-                brace_depth = open_braces - close_braces;
-            }
-            true
-        } else {
-            false
-        };
-
-        if line_num >= start_idx && !benign {
-            return false;
-        }
-    }
-
-    true
 }
 
 /// Reached symbols, nearest first, with the seeds themselves removed.
