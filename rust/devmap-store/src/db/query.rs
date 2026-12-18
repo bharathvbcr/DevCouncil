@@ -2583,7 +2583,7 @@ impl Store {
         Self::unwired_in(&snapshot, generation)
     }
 
-    /// Check whether v43 precomputed graph-intelligence tables are populated
+    /// Check whether v44 precomputed graph-intelligence tables are populated
     /// and clean for `generation`.
     ///
     /// Returns `Ok(None)` on pre-v43 stores, when `generation` has no
@@ -2622,7 +2622,7 @@ impl Store {
         }))
     }
 
-    /// Read ranked `god_nodes` from v43 `generation_god_nodes` in O(k).
+    /// Read ranked `god_nodes` from v44 `generation_god_nodes` in O(k).
     ///
     /// Returns `(nodes, total_matching)` where `total_matching` is the exact
     /// pre-limit count (repo-wide when `scope` is `None`, or under `scope`
@@ -2733,7 +2733,7 @@ impl Store {
         }
     }
 
-    /// Read ranked `circular_imports` from v43 `generation_import_cycles`.
+    /// Read ranked `circular_imports` from v44 `generation_import_cycles`.
     ///
     /// Returns `(cycles, total)` where `total` is the repo-wide count recorded
     /// in `generation_intel_meta`.
@@ -2786,7 +2786,7 @@ impl Store {
         Ok((cycles, total as usize))
     }
 
-    /// Look up static per-file coupling and symbol-size aggregates from v43
+    /// Look up static per-file coupling and symbol-size aggregates from v44
     /// `generation_file_coupling` for a set of churned file paths using PK
     /// point lookups.
     pub fn precomputed_file_coupling_for_paths(

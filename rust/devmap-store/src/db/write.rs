@@ -3701,7 +3701,7 @@ impl Store {
                 ],
             )?;
 
-            // v43: Persist precomputed graph-intelligence summary tables
+            // v44: Persist precomputed graph-intelligence summary tables
             // (`generation_intel_meta`, `generation_god_nodes`,
             // `generation_import_cycles`, `generation_file_coupling`) so
             // `diagnostics` and `intel` read pre-aggregated rows in O(k).
