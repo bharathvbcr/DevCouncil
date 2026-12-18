@@ -3930,10 +3930,9 @@ pub(crate) fn dispatch_with_stacked(
             base_ref,
             limit,
         } => {
-            let root = route_scan_root(store, stacked)?;
-            let report = devmap_query::query_semantic_conflicts(
+            let root = conflict_query_root(store, stacked)?;
+            let report = engine.semantic_conflicts(
                 &root,
-                store,
                 &target_a,
                 &target_b,
                 base_ref.as_deref(),
@@ -3948,17 +3947,38 @@ pub(crate) fn dispatch_with_stacked(
             limit,
             max_targets,
         } => {
-            let root = route_scan_root(store, stacked)?;
+            let root = conflict_query_root(store, stacked)?;
             let opts = devmap_query::MergeQueuePlanOptions {
                 base_ref,
                 limit,
                 max_targets,
                 ..Default::default()
             };
-            let report = devmap_query::plan_merge_queue(&root, store, &targets, &opts)?;
+            let report = engine.merge_queue_plan(&root, &targets, &opts)?;
             cancel.check()?;
             Ok(serde_json::to_value(report)?)
         }
+    }
+}
+
+/// Resolve the repository root for cross-branch conflict / merge-queue queries.
+/// When the store is unbuilt (0 persisted generations, so `latest_repo_root`
+/// has not been recorded yet), fall back to the parent of `.devmap/` so the
+/// query still runs through [`StoreQueryEngine::exit`] and returns a
+/// structured `IndexState::Unbuilt` verdict with a `RecoveryAction`.
+fn conflict_query_root(
+    store: &Store,
+    stacked: Option<&devmap_query::stacked::StackedStore>,
+) -> anyhow::Result<std::path::PathBuf> {
+    match route_scan_root(store, stacked) {
+        Ok(root) => Ok(root),
+        Err(_) if store.latest_generation_id()?.is_none() => Ok(store
+            .db_path()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default()),
+        Err(err) => Err(err),
     }
 }
 

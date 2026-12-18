@@ -831,6 +831,49 @@ pub(super) fn extract_node(
                     }
                 }
             }
+            "property_signature" => {
+                if let Some(body) = bounded_parent(node) {
+                    let owner_node = match body.kind() {
+                        "interface_body" => {
+                            bounded_parent(body).filter(|p| p.kind() == "interface_declaration")
+                        }
+                        "object_type" => {
+                            bounded_parent(body).filter(|p| p.kind() == "type_alias_declaration")
+                        }
+                        _ => None,
+                    };
+                    if let Some(owner_node) = owner_node {
+                        if let (Some(owner_name), Some(name_node), Some(type_ann)) = (
+                            get_child_text(owner_node, "name", source),
+                            node.child_by_field_name("name")
+                                .filter(|n| n.kind() == "property_identifier"),
+                            node.child_by_field_name("type"),
+                        ) {
+                            let field_name = get_node_text(name_node, source);
+                            if !owner_name.is_empty() && is_user_ident(&field_name) {
+                                if let Some(elem_type) =
+                                    ts_type_annotation_collection_element(type_ann, source)
+                                {
+                                    references.push(ExtractedReference {
+                                        name: elem_type,
+                                        kind: ReferenceKind::Type,
+                                        span: node_span(type_ann),
+                                        enclosing_symbol: Some(format!(
+                                            "{file_symbol_name}::{owner_name}"
+                                        )),
+                                        assigned_to: Some(format!(
+                                            "{field_name}{}",
+                                            crate::model::JS_ELEMENT_SLOT
+                                        )),
+                                        receiver_expr: None,
+                                        access_mode: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             "interface_declaration" | "type_alias_declaration" => {
                 if let Some(n) = get_child_text(node, "name", source) {
                     let is_exported = js_symbol_is_exported(node, source);
