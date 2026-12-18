@@ -388,7 +388,7 @@ pub(super) fn unavailable_extraction(
     };
     if lang == "html" {
         crate::embedded::merge_embedded_scripts_from_text(&mut extraction, source, lang, deadline);
-        super::drop_duplicate_callee_names(&mut extraction.references);
+        super::lang_helpers::drop_duplicate_callee_names(&mut extraction.references);
     }
     extraction
 }

@@ -359,8 +359,8 @@ fn every_capability_bit_reaches_the_per_language_readout() {
 }
 
 const REAL_PY: &str = "def helper():\n    return 1\n\n\ndef main():\n    return helper()\n";
-const CSS_WITH_REFERENCES: &str = ":root { --accent: red; }\n\
-.probe { color: var(--accent); }\n";
+const CSS_WITH_REFERENCES: &str = ":root { --accent: #336699; }\n\
+.btn { color: var(--accent); background: url(\"btn.png\"); }\n";
 const VENDORED_C: &str = "int add(int a, int b) { return a + b; }\n\
 int twice(int a) { return add(a, a) + missing_external(a); }\n";
 
@@ -373,7 +373,7 @@ int twice(int a) { return add(a, a) + missing_external(a); }\n";
 fn a_call_blind_language_with_resolved_non_call_sites_is_not_measured() {
     let extractions = vec![
         extract_file("lib.py", REAL_PY),
-        extract_file("site/app.css", CSS_WITH_REFERENCES),
+        extract_file("site/theme.css", CSS_WITH_REFERENCES),
     ];
     let rate = rate_of(&extractions);
     let css = rate.by_language.get("css").expect("css row");
@@ -419,7 +419,7 @@ fn vendored_sites_are_excluded_from_rows_and_headline_and_counted_apart() {
 fn the_headline_is_the_real_code_alone() {
     let extractions = vec![
         extract_file("lib.py", REAL_PY),
-        extract_file("site/app.css", CSS_WITH_REFERENCES),
+        extract_file("site/theme.css", CSS_WITH_REFERENCES),
         extract_file("third_party/lib/scanner.c", VENDORED_C),
     ];
     let rate = rate_of(&extractions);

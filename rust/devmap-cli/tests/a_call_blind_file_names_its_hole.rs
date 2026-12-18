@@ -1,11 +1,11 @@
 //! ft-37dcb404. A build's JSON names every file counted in
 //! `file_progress.extraction.failed`, with the parse outcome. A call site in
-//! CSS — a language that does not extract calls — is an unresolved ledger row
-//! whose reason says so, and `extracts_calls` stays false for CSS and for CFML,
-//! the remaining linked grammar with no call extractor. HCL (since #192) and
-//! HTML (embedded script extraction) now extract calls and serve as controls
-//! beside shell: their call sites are real call sites, not call-blind rows.
-//! Impact and dead on a symbol whose caller file failed to parse name that file
+//! CSS — a language that does not extract calls — is an unresolved ledger
+//! row whose reason says so, and `extracts_calls` stays false for it and for
+//! CFML, the remaining linked grammar with no call extractor. HCL (#192) and
+//! HTML (embedded `<script>` extraction) were once call-blind too; they are now
+//! controls beside shell: their calls are real call sites, not call-blind rows. Impact
+//! and dead on a symbol whose caller file failed to parse name that file
 //! instead of answering with an empty caller list.
 //!
 //! Driven through the installed binary and the store it writes. A partial
@@ -68,7 +68,7 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
     .unwrap();
     std::fs::write(
         root.join("page.html"),
-        "<!DOCTYPE html><html><body><button onclick=\"kept()\">go</button></body></html>\n",
+        "<!DOCTYPE html><html><body><script>missing_html_fn()</script></body></html>\n",
     )
     .unwrap();
     std::fs::write(
@@ -176,16 +176,23 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
             source.ends_with(file) && name == callee && reason.contains("extracts no calls")
         })
     };
-    // HTML now extracts calls from embedded scripts, so it is no longer
-    // call-blind.
+    // Standalone HTML routes `<script>` blocks through the embedded extractor:
+    // script calls are real call sites the resolver ranks like any other, so
+    // HTML reports `extracts_calls == true` and is not charged as call-blind.
     assert_eq!(
         build["resolution_rate"]["by_language"]["html"]["extracts_calls"], true,
         "html extracts calls from embedded scripts: {}",
         build["resolution_rate"]["by_language"]["html"]
     );
     assert!(
-        !blind("page.html", "kept"),
-        "HTML is no longer call-blind: {ledger:?}"
+        ledger
+            .iter()
+            .any(|(source, name, _)| source.ends_with("page.html") && name == "missing_html_fn"),
+        "an HTML embedded script call is still a recorded call site: {ledger:?}"
+    );
+    assert!(
+        !blind("page.html", "missing_html_fn"),
+        "an HTML embedded script call is no longer call-blind: {ledger:?}"
     );
     // #192 gave HCL a call extractor: `file(...)` is a call site the resolver
     // ranks like any other, so it must not be charged as a call-blind row.
@@ -310,7 +317,7 @@ fn hostile_call_blind_inputs_stay_named_and_bounded() {
     std::fs::write(root.join("调用.vb"), "kept()\n").unwrap();
     std::fs::write(root.join("odd name.vb"), "kept()\n").unwrap();
     std::fs::write(root.join("onlyvar.css"), ".a { color: var(--gap); }\n").unwrap();
-    std::fs::write(root.join("click.css"), ".a { background: kept(; }\n").unwrap();
+    std::fs::write(root.join("unclosed.css"), ".a { background: kept(; }\n").unwrap();
     let mut many = String::from(".a {\n");
     for index in 0..30 {
         many.push_str(&format!("  background: url(a{index}.png);\n"));
@@ -395,7 +402,7 @@ fn hostile_call_blind_inputs_stay_named_and_bounded() {
             .any(|(name, reason)| name == callee && reason.contains("extracts no calls"))
     };
     assert!(
-        blind("click.css", "kept"),
+        blind("unclosed.css", "kept"),
         "a call missing its close still counts"
     );
     assert!(

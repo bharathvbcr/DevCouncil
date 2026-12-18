@@ -30,7 +30,7 @@ fn misses(n: usize) -> String {
 }
 
 #[test]
-fn p1_css_is_not_scored_and_does_not_move_the_headline() {
+fn p1_call_blind_css_is_not_scored_and_does_not_move_the_headline() {
     let ex = vec![
         extract_file("lib.py", PY),
         extract_file(

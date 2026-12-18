@@ -379,6 +379,17 @@ fn collect_regions(root: Node, source: &str) -> Located {
         stack.extend(children.into_iter().rev());
     }
 
+    finalize_located(regions, unterminated)
+}
+
+fn collect_text_regions(source: &str) -> Located {
+    let mut regions: Vec<Region> = Vec::new();
+    let mut unterminated: Vec<Span> = Vec::new();
+    scan_script_elements(source, 0, &mut regions, &mut unterminated);
+    finalize_located(regions, unterminated)
+}
+
+fn finalize_located(mut regions: Vec<Region>, mut unterminated: Vec<Span>) -> Located {
     // Document order regardless of how the walk reached them, so two builds of
     // the same file emit identical payloads (R4).
     regions.sort_by_key(|region| (region.content.start_byte, region.content.end_byte));
@@ -2615,33 +2626,7 @@ pub(crate) fn merge_embedded_scripts_from_text(
         return;
     };
 
-    let mut regions: Vec<Region> = Vec::new();
-    let mut unterminated: Vec<Span> = Vec::new();
-    scan_script_elements(source, 0, &mut regions, &mut unterminated);
-
-    regions.sort_by_key(|region| (region.content.start_byte, region.content.end_byte));
-    unterminated.sort_by_key(|span| (span.start_byte, span.end_byte));
-
-    let dropped = regions.len().saturating_sub(MAX_EMBEDDED_REGIONS);
-    let dropped_span = (dropped > 0)
-        .then(|| {
-            let tail = regions.get(MAX_EMBEDDED_REGIONS..)?;
-            let start = tail.first()?.element.start_byte;
-            let end = tail.last()?.element.end_byte;
-            Some(Span {
-                start_byte: start,
-                end_byte: end,
-            })
-        })
-        .flatten();
-    regions.truncate(MAX_EMBEDDED_REGIONS);
-
-    let located = Located {
-        regions,
-        dropped,
-        dropped_span,
-        unterminated,
-    };
+    let located = collect_text_regions(source);
     merge_located_regions(
         extraction,
         located,

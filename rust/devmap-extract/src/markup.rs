@@ -617,6 +617,7 @@ fn is_ident_continue(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || !byte.is_ascii()
 }
 
+#[cfg(feature = "parse")]
 fn record_script_calls(source: &str, collector: &mut Collector) {
     let regions = collector.scan.script_regions.clone();
     for region in regions {
@@ -849,11 +850,6 @@ fn is_event_handler(name: &str) -> bool {
 pub fn scan_markup_text(file_path: &str, source: &str) -> MarkupScan {
     let mut collector = Collector::new(file_path);
     read_markup_text(source, 0, &mut collector);
-    // When `parse` is enabled, standalone HTML `<script>` bodies are parsed
-    // through `crate::embedded::merge_embedded_scripts_from_text` using the
-    // linked JS/TS grammars rather than scanned by regex.
-    #[cfg(not(feature = "parse"))]
-    record_script_calls(source, &mut collector);
     collector.scan
 }
 
