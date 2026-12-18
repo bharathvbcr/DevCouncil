@@ -80,16 +80,18 @@ type IndexResult struct {
 	LexicalUnindexedByClass map[string]LeftOut `json:"lexical_unindexed_by_class"`
 	LexicalUnmatched        int                `json:"lexical_unmatched"`
 	LexicalVocabulary       string             `json:"lexical_vocabulary"`
+	LexicalWindowedFiles    int                `json:"lexical_windowed_files"`
 	LimitReason             string             `json:"limit_reason"`
 	OK                      bool               `json:"ok"`
 	Error                   string             `json:"error,omitempty"`
 	Postings                int                `json:"postings"`
 	SchemaVersion           int                `json:"schema_version"`
+	Segments                int                `json:"segments"`
 	TraversalComplete       bool               `json:"traversal_complete"`
 	WalkErrors              int                `json:"walk_errors"`
 }
 
-// LeftOut: One cause for leaving an admissible file out of the ranked index.
+// LeftOut is generated from $defs.LeftOut.
 type LeftOut struct {
 	Count  int      `json:"count"`
 	Sample []string `json:"sample"`
@@ -125,10 +127,12 @@ type ListResult struct {
 
 // RankedFile: One ranked file.
 type RankedFile struct {
+	Fallback     bool    `json:"fallback"`
 	Path         string  `json:"path"`
 	Score        float64 `json:"score"`
 	Stale        bool    `json:"stale"`
 	TermsPresent int     `json:"terms_present"`
+	Windowed     bool    `json:"windowed"`
 }
 
 // RankedRequest: One ranked search.
@@ -141,26 +145,30 @@ type RankedRequest struct {
 
 // RankedResult: The answer to one `RankedRequest`.
 type RankedResult struct {
-	Complete           bool         `json:"complete"`
-	Count              int          `json:"count"`
-	Files              []RankedFile `json:"files"`
-	FilesIndexed       int          `json:"files_indexed"`
-	FilesSeen          int          `json:"files_seen"`
-	IndexPostings      int          `json:"index_postings"`
-	LexicalLimitReason string       `json:"lexical_limit_reason"`
-	LexicalUnindexed   int          `json:"lexical_unindexed"`
-	Limit              int          `json:"limit"`
-	OK                 bool         `json:"ok"`
-	Error              string       `json:"error,omitempty"`
-	Query              string       `json:"query"`
-	SchemaVersion      int          `json:"schema_version"`
-	StaleFiles         int          `json:"stale_files"`
-	TermsDropped       int          `json:"terms_dropped"`
-	TermsTotal         int          `json:"terms_total"`
-	TermsUnknown       int          `json:"terms_unknown"`
-	Truncated          bool         `json:"truncated"`
-	Vocabulary         string       `json:"vocabulary"`
-	WalkErrors         int          `json:"walk_errors"`
+	Complete             bool         `json:"complete"`
+	Count                int          `json:"count"`
+	FallbackFilesScanned int          `json:"fallback_files_scanned"`
+	FallbackHits         int          `json:"fallback_hits"`
+	FallbackTruncated    bool         `json:"fallback_truncated"`
+	Files                []RankedFile `json:"files"`
+	FilesIndexed         int          `json:"files_indexed"`
+	FilesSeen            int          `json:"files_seen"`
+	IndexPostings        int          `json:"index_postings"`
+	LexicalLimitReason   string       `json:"lexical_limit_reason"`
+	LexicalUnindexed     int          `json:"lexical_unindexed"`
+	Limit                int          `json:"limit"`
+	OK                   bool         `json:"ok"`
+	Error                string       `json:"error,omitempty"`
+	Query                string       `json:"query"`
+	SchemaVersion        int          `json:"schema_version"`
+	StaleFiles           int          `json:"stale_files"`
+	TermsDropped         int          `json:"terms_dropped"`
+	TermsTotal           int          `json:"terms_total"`
+	TermsUnknown         int          `json:"terms_unknown"`
+	Truncated            bool         `json:"truncated"`
+	Vocabulary           string       `json:"vocabulary"`
+	WalkErrors           int          `json:"walk_errors"`
+	WindowedFiles        int          `json:"windowed_files"`
 }
 
 // Request: One search, as the Go execution plane asked for it.

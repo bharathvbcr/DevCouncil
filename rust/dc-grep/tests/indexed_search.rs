@@ -88,9 +88,12 @@ impl Repo {
 
     fn slot(&self) -> PathBuf {
         let cache = self.0.join(".devcouncil/dcgrep");
-        let current: Value =
-            serde_json::from_slice(&fs::read(cache.join("current.json")).unwrap()).unwrap();
-        cache.join(current["slot"].as_str().unwrap())
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(cache.join("manifest.json")).unwrap()).unwrap();
+        let segs = manifest["segments"].as_array().unwrap();
+        cache
+            .join("segments")
+            .join(segs.last().unwrap()["id"].as_str().unwrap())
     }
 }
 
@@ -214,9 +217,12 @@ fn capped_index_covers_only_its_sample_and_searches_every_other_file() {
     assert_eq!(built["limit_reason"], "files");
     assert!(built["files_seen"].as_u64().unwrap() > 2);
     assert_eq!(repo.search("needle")["count"], 10);
-    let (ok, error) = repo.call("index", json!({"max_files":50_001}));
-    assert!(!ok);
-    assert!(error["error"].as_str().unwrap().contains("ceiling"));
+    // max_files > 50_000 is now permitted because indexing uses per-segment
+    // bounds instead of a global 50,000-file truncation ceiling.
+    let (ok, built_big) = repo.call("index", json!({"max_files":50_001}));
+    assert!(ok, "{built_big}");
+    assert_eq!(built_big["files_indexed"], 10);
+    assert_eq!(built_big["traversal_complete"], true);
 }
 
 #[test]
@@ -254,7 +260,7 @@ fn writer_contention_falls_back_without_blocking_or_publishing() {
     let lock = fs::File::options()
         .read(true)
         .write(true)
-        .open(repo.0.join(".devcouncil/dcgrep/cache.lock"))
+        .open(repo.0.join(".devcouncil/dcgrep/writer.lock"))
         .unwrap();
     // The fixture taking the lock is exposed to the same phantom hold as
     // everything else here, and is the one half `build_index` cannot cover:
@@ -289,10 +295,13 @@ fn writer_contention_falls_back_without_blocking_or_publishing() {
     // assertion this replaces could not fail for the blocking it was named
     // for -- an indexer that waited for the lock would have hung inside the
     // unbounded `wait_with_output`, and the check below it would never run.
+    // Readers take per-segment shared leases and never block on writer.lock,
+    // while a competing writer fails fast with busy.
     let (searched, result) = repo.call_within("search", json!({"pattern": "needle"}), UNBLOCKED);
     assert!(searched, "search must succeed: {result}");
     assert_eq!(result["count"], 1);
-    assert_eq!(result["index"]["status"], "scan");
+    #[cfg(unix)]
+    assert_eq!(result["index"]["status"], "used");
     let (ok, failure) = repo.call_within("index", json!({}), UNBLOCKED);
     assert!(!ok);
     assert!(failure["error"].as_str().unwrap().contains("busy"));
@@ -312,10 +321,15 @@ fn repeated_builds_recycle_two_slots_and_preserve_search() {
         repo.index();
         assert_eq!(repo.search(&format!("needle{n}"))["count"], 1);
     }
+    // Cache directory holds only manifest.json, writer.lock, and segments/.
     let entries: Vec<_> = fs::read_dir(repo.0.join(".devcouncil/dcgrep"))
         .unwrap()
         .collect();
-    assert_eq!(entries.len(), 4, "only two slots, pointer, and lock");
+    assert_eq!(
+        entries.len(),
+        3,
+        "only manifest.json, writer.lock, and segments/"
+    );
 }
 
 #[test]
@@ -386,7 +400,7 @@ fn rebuilding_repairs_a_corrupt_pointer_instead_of_requiring_manual_cleanup() {
     let repo = Repo::new();
     repo.write("hit.rs", "needle\n");
     repo.index();
-    repo.write(".devcouncil/dcgrep/current.json", "broken");
+    repo.write(".devcouncil/dcgrep/manifest.json", "broken");
     let fallback = repo.search("needle");
     assert_eq!(fallback["count"], 1);
     assert_eq!(fallback["index"]["status"], "scan");
@@ -395,7 +409,7 @@ fn rebuilding_repairs_a_corrupt_pointer_instead_of_requiring_manual_cleanup() {
         rebuilt["cache_warning"]
             .as_str()
             .unwrap()
-            .contains("pointer")
+            .contains("manifest")
     );
     assert_eq!(repo.search("needle")["count"], 1);
 }

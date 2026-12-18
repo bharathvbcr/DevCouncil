@@ -97,7 +97,12 @@ pub(crate) const MAGIC: [u8; 8] = *b"DCLEX\0\0\x01";
 /// tree it had read. They are in this file, under its integrity stamp, rather
 /// than in the slot's pointer, so the claim cannot be replaced independently of
 /// the postings it describes.
-pub const SCHEMA: u32 = 4;
+/// Went to 5 for segmented multi-index support: `CodeV1` postings store raw
+/// term frequencies (`tf`) instead of pre-normalizing against a single
+/// segment's local `avg_doc_len`, so multi-segment BM25 queries and compaction
+/// can apply exact global `N`, `avg_doc_len`, and `df` across all live
+/// non-tombstoned documents.
+pub const SCHEMA: u32 = 5;
 
 /// Postings kept in one index.
 ///
@@ -137,6 +142,23 @@ pub(crate) const BM25_K1: f32 = 1.2;
 
 /// BM25 length normalisation.
 pub(crate) const BM25_B: f32 = 0.75;
+
+/// Robertson/Sparck-Jones IDF with `1 +` floor so common terms never score
+/// negative. Computed against global live document count across all segments.
+pub(crate) fn bm25_idf(live_docs: usize, df: usize) -> f32 {
+    let n = live_docs as f32;
+    let df = df as f32;
+    (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+}
+
+/// BM25 document term-frequency factor computed against global average document
+/// length.
+pub(crate) fn bm25_doc_factor(tf: f32, doc_len: u32, avg_doc_len: f32) -> f32 {
+    let avg = if avg_doc_len > 0.0 { avg_doc_len } else { 1.0 };
+    let dl = f32::from(u16::try_from(doc_len.min(u32::from(u16::MAX))).unwrap_or(u16::MAX));
+    let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avg));
+    (tf * (BM25_K1 + 1.0)) / (tf + norm)
+}
 
 /// Which term space the ids in an index belong to.
 ///
@@ -180,6 +202,14 @@ impl Vocabulary {
         match self {
             Vocabulary::CodeV1 => "code-v1",
             Vocabulary::WordPiece30522 => "wordpiece-30522",
+        }
+    }
+
+    pub(crate) fn from_str_name(name: &str) -> Option<Self> {
+        match name {
+            "code-v1" => Some(Vocabulary::CodeV1),
+            "wordpiece-30522" => Some(Vocabulary::WordPiece30522),
+            _ => None,
         }
     }
 }
@@ -444,6 +474,7 @@ impl Builder {
         self.bytes
     }
 
+    #[allow(dead_code)]
     pub(crate) fn is_full(&self) -> bool {
         self.limit.is_some()
     }
@@ -531,18 +562,10 @@ impl Builder {
             (total_len as f64 / files as f64) as f32
         };
 
-        if self.vocabulary == Vocabulary::CodeV1 {
-            let avg = if avg_doc_len > 0.0 { avg_doc_len } else { 1.0 };
-            for (_, file_id, weight) in &mut self.raw {
-                let doc_len = f32::from(
-                    u16::try_from(self.doc_lens[*file_id as usize].min(u32::from(u16::MAX)))
-                        .unwrap_or(u16::MAX),
-                );
-                let tf = *weight;
-                let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (doc_len / avg));
-                *weight = (tf * (BM25_K1 + 1.0)) / (tf + norm);
-            }
-        }
+        // Schema 5 stores raw term frequencies for `CodeV1` so multi-segment
+        // fan-out and compaction compute exact BM25 weights against global
+        // live `avg_doc_len` rather than a single segment's local average.
+        // `WordPiece30522` weights pass through untouched.
 
         // Sorted by term, then by file, so the term table is contiguous and a
         // posting list is in ascending file order — which lets a reader stop
@@ -648,9 +671,13 @@ pub(crate) struct Reader {
     query_weights: Vec<f32>,
     /// What the build that wrote this file says about how much of the tree it
     /// read. Carried so a ranking can say whether it ranked all of it.
+    #[allow(dead_code)]
     files_seen: usize,
+    #[allow(dead_code)]
     stopped_by: Option<Limit>,
+    #[allow(dead_code)]
     walk_errors: usize,
+    #[allow(dead_code)]
     unindexed: usize,
 }
 
@@ -1013,11 +1040,13 @@ impl Reader {
         self.files
     }
 
+    #[allow(dead_code)]
     pub(crate) fn postings_len(&self) -> usize {
         self.postings
     }
 
     /// Files the build's walk reached, whether or not they were indexed.
+    #[allow(dead_code)]
     pub(crate) fn files_seen(&self) -> usize {
         self.files_seen
     }
@@ -1025,11 +1054,13 @@ impl Reader {
     /// The ceiling that ended the build short of the tree. `None` means none
     /// did — not that every file was admissible, only that nothing stopped the
     /// walk or filled the index.
+    #[allow(dead_code)]
     pub(crate) fn stopped_by(&self) -> Option<Limit> {
         self.stopped_by
     }
 
     /// Directory entries the build's walk could not read.
+    #[allow(dead_code)]
     pub(crate) fn walk_errors(&self) -> usize {
         self.walk_errors
     }
@@ -1038,6 +1069,7 @@ impl Reader {
     /// document here stands for: unreadable, too large, changed mid-read, over
     /// the per-document term cap, or missing from an imported encoding. Binary
     /// and non-UTF-8 files are not counted; they are not rankable by kind.
+    #[allow(dead_code)]
     pub(crate) fn unindexed(&self) -> usize {
         self.unindexed
     }
@@ -1047,6 +1079,7 @@ impl Reader {
     /// everything it was shown, and no admissible file was left out. A ranking
     /// for which this is false is over part of the tree, and a file missing
     /// from it may be missing because it was never ranked.
+    #[allow(dead_code)]
     pub(crate) fn complete(&self) -> bool {
         self.stopped_by.is_none() && self.walk_errors == 0 && self.unindexed == 0
     }
@@ -1055,6 +1088,34 @@ impl Reader {
         let (start, end) = *self.path_offsets.get(file_id as usize)?;
         // Checked at open; `from_utf8` here only to get a `&str` back.
         std::str::from_utf8(&self.bytes[start..end]).ok()
+    }
+
+    pub(crate) fn doc_len(&self, file_id: u32) -> Option<u32> {
+        let idx = file_id as usize;
+        if idx >= self.files {
+            return None;
+        }
+        Some(u32_at(&self.bytes, HEADER_BYTES as usize + idx * 4))
+    }
+
+    pub(crate) fn iter_terms(&self) -> impl Iterator<Item = (u32, Vec<Posting>)> + '_ {
+        (0..self.terms).map(|slot| {
+            let (term, first, count) = self.term_entry(slot);
+            let postings = (first as usize..first as usize + count as usize)
+                .map(|index| self.posting(index))
+                .collect();
+            (term, postings)
+        })
+    }
+
+    pub(crate) fn vocab_clone(&self) -> Vec<String> {
+        (0..self.vocab_starts.len() as u32)
+            .filter_map(|id| self.token_text(id).map(str::to_string))
+            .collect()
+    }
+
+    pub(crate) fn query_weights(&self) -> &[f32] {
+        &self.query_weights
     }
 
     fn term_entry(&self, slot: usize) -> (u32, u32, u32) {
@@ -1150,10 +1211,9 @@ impl Reader {
     /// The Robertson/Sparck-Jones form, with the `1 +` that keeps it positive:
     /// without it a term present in more than half the corpus scores negative
     /// and *subtracts* from the files that contain it.
+    #[allow(dead_code)]
     pub(crate) fn idf(&self, df: u32) -> f32 {
-        let n = self.files as f32;
-        let df = df as f32;
-        (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+        bm25_idf(self.files, df as usize)
     }
 }
 

@@ -122,33 +122,26 @@ fn a_build_holding_the_lock_is_not_reported_as_a_missing_index() {
     let (ok, reply) = repo.call("index", json!({}));
     assert!(ok, "the index must build: {reply}");
 
-    // Exactly what a running build holds, for as long as it runs.
+    // Holding writer.lock simulates a concurrent build/compaction.
+    // Readers take per-segment shared leases and succeed without blocking or
+    // reporting a missing/busy index.
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(repo.0.join(".devcouncil/dcgrep/cache.lock"))
-        .expect("the lock file exists once an index is published");
+        .open(repo.0.join(".devcouncil/dcgrep/writer.lock"))
+        .expect("the writer lock file exists once an index is published");
     lock.lock().expect("take the writer lock");
 
     let (ok, reply) = repo.call("rank", json!({"query": "json response"}));
-    let error = reply["error"].as_str().unwrap_or("").to_string();
     drop(lock);
 
     assert!(
-        !ok,
-        "a locked index must refuse rather than answer: {reply}"
+        ok,
+        "readers must not block or fail while a writer holds writer.lock: {reply}"
     );
     assert!(
-        !error.contains("no ranked index"),
-        "an index that exists must not be reported missing: {error}"
-    );
-    assert!(
-        !error.contains("build one with"),
-        "advising a build while a build holds the lock is the wrong remedy: {error}"
-    );
-    assert!(
-        error.contains("retry") || error.contains("again"),
-        "the refusal must say the condition clears on its own: {error}"
+        reply["count"].as_u64().unwrap_or(0) >= 1,
+        "reader must serve results from published segments: {reply}"
     );
 }
 
@@ -471,15 +464,15 @@ fn a_tampered_ranked_index_is_refused_by_the_integrity_stamp() {
     let repo = Repo::new();
     corpus(&repo);
     repo.index();
-    // The published slot is named by the pointer; find it rather than guess.
-    let pointer: Value = serde_json::from_str(
-        &fs::read_to_string(repo.0.join(".devcouncil/dcgrep/current.json")).unwrap(),
+    // The published segment is named by the manifest; find it rather than guess.
+    let manifest: Value = serde_json::from_str(
+        &fs::read_to_string(repo.0.join(".devcouncil/dcgrep/manifest.json")).unwrap(),
     )
     .unwrap();
     let slot = repo
         .0
-        .join(".devcouncil/dcgrep")
-        .join(pointer["slot"].as_str().unwrap());
+        .join(".devcouncil/dcgrep/segments")
+        .join(manifest["segments"][0]["id"].as_str().unwrap());
     let path = slot.join("lexical.bin");
     let mut bytes = fs::read(&path).unwrap();
     let len = bytes.len();
@@ -509,12 +502,17 @@ fn a_binary_or_oversized_file_is_absent_from_the_ranking_and_from_its_counts() {
     fs::write(repo.0.join("huge.txt"), fat).unwrap();
 
     let built = repo.index();
+    // Binary is excluded; oversized UTF-8 text is windowed and indexed.
     assert_eq!(
-        built["lexical_files"], 1,
-        "only the readable text file is ranked: {built}"
+        built["lexical_files"], 2,
+        "both the regular and windowed UTF-8 text files are ranked: {built}"
     );
-    let paths = repo.paths(&repo.rank("handler route"));
-    assert_eq!(paths, vec!["text.rs".to_string()]);
+    assert_eq!(built["lexical_windowed_files"], 1, "{built}");
+    let ranked = repo.rank("handler route");
+    let paths = repo.paths(&ranked);
+    assert!(paths.contains(&"text.rs".to_string()), "{ranked}");
+    assert!(paths.contains(&"huge.txt".to_string()), "{ranked}");
+    assert!(!paths.contains(&"blob.bin".to_string()), "{ranked}");
 }
 
 #[test]
@@ -529,14 +527,25 @@ fn rebuilding_after_a_change_reranks_and_clears_staleness() {
             let json = parse_json(response);\n\
          }\n",
     );
-    // Before the rebuild the new content is invisible to the ranking: the
-    // index is a snapshot and says so through `stale`, it does not guess.
-    let before = repo.paths(&repo.rank("parse json response"));
-    assert!(!before.contains(&"src/database.rs".to_string()));
+    // Before the rebuild, streaming fallback finds the edited file on demand
+    // and marks it as both stale and fallback.
+    let before = repo.rank("parse json response");
+    assert!(
+        repo.paths(&before).contains(&"src/database.rs".to_string()),
+        "streaming fallback should surface newly edited matching files: {before}"
+    );
+    let db_before = before["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "src/database.rs")
+        .unwrap();
+    assert_eq!(db_before["fallback"], true, "{before}");
 
     repo.index();
     let after = repo.rank("parse json response");
     assert_eq!(after["stale_files"], 0, "{after}");
+    assert_eq!(after["fallback_hits"].as_u64().unwrap_or(0), 0, "{after}");
     assert!(
         repo.paths(&after).contains(&"src/database.rs".to_string()),
         "a rebuilt index must see the new content: {after}"
