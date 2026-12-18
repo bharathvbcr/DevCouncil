@@ -53,7 +53,8 @@ pub const CACHE_SIGNING_KEY_ENV: &str = "DEVMAP_CACHE_SIGNING_KEY";
 /// from env, never argv, zeroized after use). Required for remote push/pull.
 pub const CACHE_ENCRYPTION_KEY_ENV: &str = "DEVMAP_CACHE_ENCRYPTION_KEY";
 /// Optional environment variable allowing operators to lower or tune the
-/// uncompressed legacy DMC1 / `.tar.gz` payload ceiling within `1..=MAX_UNCOMPRESSED_ARCHIVE_BYTES`.
+/// uncompressed cache payload ceiling within `1..=MAX_UNCOMPRESSED_ARCHIVE_BYTES`
+/// (legacy DMC1 / `.tar.gz`, and DMC2 below its own ceiling).
 pub const CACHE_MAX_UNCOMPRESSED_BYTES_ENV: &str = "DEVMAP_CACHE_MAX_UNCOMPRESSED_BYTES";
 /// Optional environment variable selecting the container format written by
 /// `devmap cache pack` and `devmap cache push` (`dmc1` or `dmc2`; default `dmc2`).
@@ -1722,7 +1723,7 @@ fn pack_store_to_file_inner(
 
     let use_dmc2 = encryption_key.is_some() && format == CacheContainerFormat::Dmc2;
     let max_uncompressed: u64 = if use_dmc2 {
-        MAX_DMC2_UNCOMPRESSED_BYTES
+        resolve_dmc2_max_uncompressed_bytes()?
     } else {
         max_uncompressed_bytes as u64
     };
@@ -1739,7 +1740,7 @@ fn pack_store_to_file_inner(
             .ok_or_else(|| anyhow!("cache payload size overflow"))?;
         ensure!(
             total_bytes <= max_uncompressed,
-            "cache payload ({total_bytes} bytes) exceeds maximum allowed size ({max_uncompressed} bytes)"
+            "cache payload ({total_bytes} bytes) exceeds maximum allowed uncompressed size ({max_uncompressed} bytes)"
         );
         manifest_entries.push(CacheManifestEntry {
             path: archive_path.clone(),
@@ -1825,11 +1826,15 @@ fn pack_store_to_file_inner(
         drop(tar);
         ensure!(
             gz_bytes.len() <= MAX_COMPRESSED_ARCHIVE_BYTES,
-            "compressed cache archive ({} bytes) exceeds maximum allowed size ({MAX_COMPRESSED_ARCHIVE_BYTES} bytes)",
+            "compressed cache archive ({} bytes) exceeds maximum allowed compressed size ({MAX_COMPRESSED_ARCHIVE_BYTES} bytes)",
             gz_bytes.len()
         );
         let archive_bytes = match encryption_key {
-            Some(key) => encrypt_cache_archive(&gz_bytes, key.as_slice(), &repo_root_hash)?,
+            Some(key) => {
+                let encrypted = encrypt_cache_archive(&gz_bytes, key.as_slice(), &repo_root_hash)?;
+                drop(gz_bytes);
+                encrypted
+            }
             None => {
                 ensure!(
                     allow_plaintext,
@@ -1840,11 +1845,12 @@ fn pack_store_to_file_inner(
         };
         ensure!(
             archive_bytes.len() <= MAX_COMPRESSED_ARCHIVE_BYTES,
-            "final cache archive ({} bytes) exceeds maximum allowed size ({MAX_COMPRESSED_ARCHIVE_BYTES} bytes)",
+            "final cache archive ({} bytes) exceeds maximum allowed compressed size ({MAX_COMPRESSED_ARCHIVE_BYTES} bytes)",
             archive_bytes.len()
         );
         let mut hashing = hashing;
         hashing.write_all(&archive_bytes)?;
+        drop(archive_bytes);
         hashing.finish()?
     };
 
@@ -1879,6 +1885,15 @@ fn resolve_max_uncompressed_bytes() -> Result<usize> {
         "{CACHE_MAX_UNCOMPRESSED_BYTES_ENV} ({parsed}) must be in 1..={MAX_UNCOMPRESSED_ARCHIVE_BYTES}"
     );
     Ok(parsed)
+}
+
+/// The DMC2 uncompressed ceiling: [`MAX_DMC2_UNCOMPRESSED_BYTES`], or the lower
+/// [`CACHE_MAX_UNCOMPRESSED_BYTES_ENV`] value when an operator sets one.
+fn resolve_dmc2_max_uncompressed_bytes() -> Result<u64> {
+    if std::env::var_os(CACHE_MAX_UNCOMPRESSED_BYTES_ENV).is_some() {
+        return Ok(resolve_max_uncompressed_bytes()? as u64);
+    }
+    Ok(MAX_DMC2_UNCOMPRESSED_BYTES)
 }
 
 fn manifest_reuse_epoch_matches(
@@ -2100,13 +2115,14 @@ fn unpack_dmc2_reader_into_store<R: Read>(
     let mut manifest_bytes: Option<Vec<u8>> = None;
     let mut staged_entries: BTreeMap<String, StagedPayload> = BTreeMap::new();
     let mut entry_seq = 0usize;
+    let max_uncompressed_bytes = resolve_dmc2_max_uncompressed_bytes()?;
 
     unpack_dmc2_tar_zstd_streaming(
         reader,
         key.as_slice(),
         &aad_repo_hash,
         MAX_DMC2_COMPRESSED_BYTES,
-        MAX_DMC2_UNCOMPRESSED_BYTES,
+        max_uncompressed_bytes,
         |path, size, entry_reader| {
             if path == MANIFEST_ENTRY_NAME {
                 ensure!(
