@@ -3735,9 +3735,10 @@ impl Extraction {
         // live in `calls`, still drop the duplicate.
         let call_site_is_the_reference = self.calls.is_empty()
             && matches!(self.engine, ExtractionEngine::RegexFallback { .. })
-            && !self
+            && (!self
                 .capabilities()
-                .contains(crate::languages::Capability::Calls);
+                .contains(crate::languages::Capability::Calls)
+                || matches!(self.parse_outcome, ParseOutcome::Fallback { .. }));
         durable.references.retain(|reference| {
             // A call-kind reference duplicates an entry in `calls` and carries
             // no extra information — *unless* it records a receiver binding.

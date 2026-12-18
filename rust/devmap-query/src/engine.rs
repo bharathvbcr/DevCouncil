@@ -51,18 +51,20 @@ pub use self::hits::{EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH};
 #[cfg(all(test, feature = "parse"))]
 use self::trace::shortest_path;
 pub(crate) use self::trace::PathSearch;
-/// Tokens one edge costs in an answer's budget; public for callers that cut
-/// an edge list to a budget themselves (`impact --no-tests`).
-pub use self::traversal::EDGE_TOKENS;
 use self::traversal::{
-    bare_callee_name, blast_radius_from_edges, component_note, family_of_path,
+    bare_callee_name, blast_radius_from_edges, component_note, compute_node_depths, family_of_path,
     indexed_traversal_starts, indexed_traversal_starts_batch, indexed_traversed_edges, node_id_of,
     reached_by, refuse_ambiguous_endpoint, sort_traversed_edges_by_hop_depth,
-    symbol_not_indexed_reason, BlastBand, BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE,
-    DEAD_SYMBOL_TOKENS, EXPLORE_DEFINITION_OVERHEAD_TOKENS, MAX_NEAR_MATCH_CANDIDATES,
-    NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
+    stratify_edges_by_depth, symbol_not_indexed_reason, BlastBand, BlastWalk, NamesakeRead,
+    AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS, EXPLORE_DEFINITION_OVERHEAD_TOKENS,
+    MAX_NEAR_MATCH_CANDIDATES, NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges};
+/// Tokens one edge costs in an answer's budget; public for callers that cut
+/// an edge list to a budget themselves (`impact --no-tests`).
+pub use self::traversal::{
+    DepthQuotaConfig, DEFAULT_DEPTH1_QUOTA_DENOMINATOR, DEFAULT_DEPTH1_QUOTA_NUMERATOR, EDGE_TOKENS,
+};
 
 /// Add what the query said about a component to the answer's `note`, after any
 /// note the walk already set.
@@ -1132,6 +1134,8 @@ impl<'a> StoreQueryEngine<'a> {
                         seeds_total: 0,
                         seeds_omitted: 0,
                         total_impacted: 0,
+                        nodes_omitted: 0,
+                        next_cursor: None,
                     },
                 });
             };
@@ -1195,6 +1199,11 @@ impl<'a> StoreQueryEngine<'a> {
     /// Runs one `blast_walk` over all `targets`, then executes
     /// `attach_unresolved_namesakes` and `note_failed_parses` once rather than
     /// once per seed.
+    ///
+    /// Backward-compatible single-page entry point: returns the first page of
+    /// blast bands and populates `blast_radius.next_cursor` when additional
+    /// symbols remain. Call [`Self::impact_layered_many_with_cursor`] to step
+    /// through subsequent pages.
     pub fn impact_layered_many(
         &self,
         targets: &[String],
@@ -1202,8 +1211,29 @@ impl<'a> StoreQueryEngine<'a> {
         min_confidence: f32,
         max_depth: usize,
     ) -> anyhow::Result<LayeredImpact> {
+        self.impact_layered_many_with_cursor(targets, token_budget, min_confidence, max_depth, None)
+    }
+
+    /// Paginated multi-seed inbound layered impact in a single `blast_walk`.
+    ///
+    /// When `cursor` is `Some`, resumes deterministically after
+    /// `(cursor.depth, cursor.after_symbol)` with up to `cursor.page_limit`
+    /// symbols per band (defaulting to `BLAST_LAYER_NODE_SAMPLE = 50`).
+    /// Fails closed if `cursor.page_limit == Some(0)` or if
+    /// `cursor.generation_id` does not match the store's current generation.
+    pub fn impact_layered_many_with_cursor(
+        &self,
+        targets: &[String],
+        token_budget: u32,
+        min_confidence: f32,
+        max_depth: usize,
+        cursor: Option<&BlastBandCursor>,
+    ) -> anyhow::Result<LayeredImpact> {
         self.exit(|| {
             devmap_store::checked_min_confidence(min_confidence)?;
+            if let Some(0) = cursor.and_then(|c| c.page_limit) {
+                anyhow::bail!("blast pagination cursor page_limit must be at least 1");
+            }
             let layer_budget = token_budget / 2;
             let edge_budget = token_budget.saturating_sub(layer_budget);
             let empty_layered = |reason: String| LayeredImpact {
@@ -1217,6 +1247,8 @@ impl<'a> StoreQueryEngine<'a> {
                     seeds_total: 0,
                     seeds_omitted: 0,
                     total_impacted: 0,
+                    nodes_omitted: 0,
+                    next_cursor: None,
                 },
             };
             if targets.is_empty() {
@@ -1229,9 +1261,16 @@ impl<'a> StoreQueryEngine<'a> {
                     "no persisted generation is available".to_string(),
                 ));
             };
+            if let Some(expected_gen) = cursor.and_then(|c| c.generation_id) {
+                if expected_gen != generation {
+                    anyhow::bail!(
+                        "blast pagination cursor generation mismatch: cursor expects generation {expected_gen}, store is at generation {generation}"
+                    );
+                }
+            }
             let walk = self.blast_walk(&index, targets, max_depth, min_confidence)?;
             let seeds = walk.seeds.clone();
-            let mut blast_radius = walk.into_radius(layer_budget);
+            let mut blast_radius = walk.into_radius_paginated(layer_budget, cursor, Some(generation));
             let mut edges = budget_take(Vec::<ResolvedEdge>::new(), edge_budget, |_| EDGE_TOKENS);
             edges.walk_incomplete = blast_radius.layers.walk_incomplete.clone();
             let added = self.attach_unresolved_namesakes_for_starts(
@@ -2875,6 +2914,8 @@ path, or `file::symbol` for both `from` and `to`"
                 seeds_total: 0,
                 seeds_omitted: 0,
                 total_impacted: 0,
+                nodes_omitted: 0,
+                next_cursor: None,
             });
             return Ok((response, bands, deferred_start));
         }
@@ -2897,6 +2938,7 @@ path, or `file::symbol` for both `from` and `to`"
         let (mut traversed, mut access_accounting) =
             indexed_traversed_edges(index, &walk, min_confidence, access_modes, &self.cancel)?;
         sort_traversed_edges_by_hop_depth(&mut traversed, &walk.node_depths, reverse);
+        let node_depths = compute_node_depths(&start, &traversed, reverse);
         // Before the budget, deliberately: a floor applied to the packed slice
         // would report a distribution of whatever happened to fit, and would
         // spend the budget on edges it was about to discard.
@@ -2978,7 +3020,19 @@ path, or `file::symbol` for both `from` and `to`"
             radius.layers.merge_honesty(honesty.clone());
             radius
         });
-        let mut response = budget_take(traversed, req.token_budget, |_| EDGE_TOKENS);
+        let (stratified, omitted_by_depth) = stratify_edges_by_depth(
+            traversed,
+            &node_depths,
+            reverse,
+            max_depth,
+            req.token_budget,
+            EDGE_TOKENS,
+            DepthQuotaConfig::default(),
+        );
+        if !omitted_by_depth.is_empty() {
+            honesty.record_omitted_by_depth(omitted_by_depth);
+        }
+        let mut response = budget_take(stratified, req.token_budget, |_| EDGE_TOKENS);
         response.rungs = Some(rungs);
         if let Some(accounting) = access_accounting.as_mut() {
             accounting.truncated = response.truncated || walk_stop_reason.is_some();
@@ -3192,6 +3246,8 @@ path, or `file::symbol` for both `from` and `to`"
                 seeds_total: 0,
                 seeds_omitted: 0,
                 total_impacted: 0,
+                nodes_omitted: 0,
+                next_cursor: None,
             },
             budget,
             scope: None,
@@ -3504,6 +3560,8 @@ path, or `file::symbol` for both `from` and `to`"
                 seeds_total: 0,
                 seeds_omitted: 0,
                 total_impacted: 0,
+                nodes_omitted: 0,
+                next_cursor: None,
             },
         };
         if self.store.latest_generation_id()?.is_none() {
@@ -6041,6 +6099,8 @@ path, or `file::symbol` for both `from` and `to`"
                         root: root_path,
                         path: String::new(),
                         max_results: crate::hybrid::HYBRID_CANDIDATE_DEPTH,
+                        fallback_max_files: 0,
+                        fallback_max_duration_ms: 0,
                     })
                 }))
             } else {

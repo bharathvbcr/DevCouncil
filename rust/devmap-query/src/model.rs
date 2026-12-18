@@ -950,6 +950,31 @@ pub struct BlastLayer {
     pub dispatch: Vec<String>,
 }
 
+/// Deterministic pagination cursor for stepping through [`BlastRadius`] depth
+/// bands without skipping or duplicating symbols.
+///
+/// Binds pagination to a specific store `generation_id` (when known) so a
+/// generation change between page requests fails closed rather than mixing
+/// snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlastBandCursor {
+    /// 1-based depth band to resume from.
+    pub depth: usize,
+    /// Exclusive lower bound: resume strictly after this symbol within `depth`.
+    /// `None` starts at the beginning of `depth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_symbol: Option<String>,
+    /// Maximum number of symbols to include per band on this page.
+    /// Defaults to `BLAST_LAYER_NODE_SAMPLE` (50) when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_limit: Option<usize>,
+    /// Store generation ID that produced this cursor. When present on an
+    /// incoming cursor and the current store generation differs, paginated
+    /// queries fail closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_id: Option<u32>,
+}
+
 /// What an inbound walk from a set of seeds reaches, banded by distance.
 ///
 /// Distance is the point of the shape: "42 symbols are affected" is far less
@@ -979,6 +1004,16 @@ pub struct BlastRadius {
     pub layers: Response<BlastLayer>,
     /// Distinct nodes reached, excluding the seeds themselves.
     pub total_impacted: u32,
+    /// Exact count of reached symbols remaining beyond this response across all
+    /// depth bands (due to per-band page limit or token budget). Zero, and
+    /// absent from JSON, when no further symbols remain.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub nodes_omitted: u32,
+    /// Deterministic cursor to fetch the next page of blast-band symbols, or
+    /// `None` when no further symbols remain (or when the budget could not fit
+    /// any symbol on this page).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<BlastBandCursor>,
 }
 
 /// An `impact` answer together with how far each reached symbol actually is.

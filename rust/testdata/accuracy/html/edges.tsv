@@ -1,0 +1,14 @@
+# HTML embedded script and external script src fixture.
+# Columns (tab separated): id, construct, caller, callee, kind, level, ledger, note.
+html.inline_call	inline script local call	src/page.html::inlineRunner	src/page.html::inlineLeaf	edge	must		inlineRunner() calls inlineLeaf() in classic <script>
+html.inline_top_call	inline script top-level call	src/page.html	src/page.html::inlineRunner	edge	must		top-level inlineRunner() in classic <script>
+html.module_call_a	module script ES import call	src/page.html::renderPage	src/utils.ts::formatTitle	edge	must		renderPage() calls imported formatTitle from ./utils.ts
+html.module_call_b	module script ES import call	src/page.html::renderPage	src/utils.ts::computeScore	edge	must		renderPage() calls imported computeScore from ./utils.ts
+html.module_top_call	module script top-level call	src/page.html	src/page.html::renderPage	edge	must		top-level renderPage() in module <script>
+html.src_relative	local relative script src import	src/page.html	src/helper.js	import	must		<script src="./helper.js">
+html.src_root_relative	local root-relative script src import	src/page.html	src/boot.ts	import	must		<script type="module" src="/src/boot.ts">
+html.module_import	module script ES import	src/page.html	src/utils.ts	import	must		import from "./utils.ts"
+html.decoy_format	namesake decoy	src/page.html::renderPage	src/decoy.ts::formatTitle	forbid_any_tier	must		decoy.ts is never imported by page.html
+html.decoy_score	namesake decoy	src/page.html::renderPage	src/decoy.ts::computeScore	forbid_any_tier	must		decoy.ts is never imported by page.html
+html.json_block_decoy	non-script JSON block	src/page.html	src/decoy.ts::formatTitle	forbid_any_tier	must		application/json block must not produce calls to decoy.ts
+html.selector_id	DOM selector reference	src/page.html	src/page.html::#stage	edge	must		querySelector("#stage") references id="stage"

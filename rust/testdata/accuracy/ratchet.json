@@ -23,6 +23,12 @@
     "positive_rows": 64,
     "present": 64
   },
+  "html": {
+    "forbid_any_tier_rows": 3,
+    "known_failing": 0,
+    "positive_rows": 9,
+    "present": 9
+  },
   "java": {
     "forbid_any_tier_rows": 1,
     "known_failing": 0,
