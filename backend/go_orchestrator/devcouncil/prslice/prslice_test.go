@@ -613,7 +613,7 @@ func TestAssembleFromRepoWithWarmFakeDevMap(t *testing.T) {
 	script := fmt.Sprintf(`#!/bin/sh
 case "$*" in
   *status*)
-    printf '{"host_contract_version":2,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"/tmp/test.sqlite","generation_id":3,"node_count":5,"edge_count":4,"is_fresh":true,"capabilities":{"explore":true}}\n'
+    printf '{"host_contract_version":3,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"/tmp/test.sqlite","generation_id":3,"node_count":5,"edge_count":4,"is_fresh":true,"capabilities":{"explore":true}}\n'
     ;;
   *blast*)
     printf '{"change":"%s..%s","complete":true,"changed_files":[{"path":"calc.go","status":{"kind":"modified"}}],"seeds":[{"file_path":"calc.go","qualified_name":"calc.go::Add","start_line":3,"end_line":8}],"impacted":[],"tests":[],"unattributed":[],"unavailable":[]}\n'
@@ -673,6 +673,219 @@ func TestAssembleRejectsInvalidOptions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAssemblePopulatesGraphCompletenessAndRendersWarning(t *testing.T) {
+	diffText := strings.Join([]string{
+		"diff --git a/pkg/auth/token.go b/pkg/auth/token.go",
+		"--- a/pkg/auth/token.go",
+		"+++ b/pkg/auth/token.go",
+		"@@ -10,2 +10,3 @@ func Verify(tok string) error {",
+		" \tif tok == \"\" {",
+		"+\t\treturn errors.New(\"empty\")",
+		" \t}",
+	}, "\n")
+
+	t.Run("complete_blast_and_explore_omits_warning", func(t *testing.T) {
+		status := healthyStatus("/tmp/idx/devmap.sqlite", 10)
+		client := &fakeDevMapClient{
+			statuses: []*devmap.Status{status},
+			blast: &devmap.Blast{
+				Change:   testBaseSHA + ".." + testHeadSHA,
+				Complete: true,
+				Seeds: []devmap.BlastSeed{
+					{FilePath: "pkg/auth/token.go", QualifiedName: "pkg/auth/token.go::Verify", StartLine: 10, EndLine: 20},
+				},
+			},
+			exploreHandler: func(_ int, _ devmap.AdvancedQuery) (devmap.AdvancedResult, error) {
+				return devmap.AdvancedResult{
+					Index: status,
+					Data: makeExploreJSON([]map[string]any{
+						{
+							"id":             "pkg/auth/token.go::Verify",
+							"symbol_name":    "Verify",
+							"qualified_name": "pkg/auth/token.go::Verify",
+							"file_path":      "pkg/auth/token.go",
+							"kind":           "function",
+							"span":           []int{10, 20},
+							"source":         "func Verify(tok string) error { return nil }",
+							"callers":        map[string]any{"items": []any{}, "hidden": 0, "truncated": false},
+						},
+					}),
+				}, nil
+			},
+		}
+		slice, err := Assemble(context.Background(), client, Options{
+			BaseSHA:     testBaseSHA,
+			HeadSHA:     testHeadSHA,
+			TokenBudget: 2000,
+		}, devcouncil.DiffResult{OK: true, UnifiedDiff: diffText})
+		if err != nil {
+			t.Fatalf("Assemble: %v", err)
+		}
+		if !slice.GraphCompleteness.Complete || !slice.GraphCompleteness.BlastComplete {
+			t.Fatalf("expected complete GraphCompleteness, got %+v", slice.GraphCompleteness)
+		}
+		if strings.Contains(slice.RenderPrompt(), "Warning: DevMap graph context is incomplete") {
+			t.Fatalf("complete slice should not render incomplete warning:\n%s", slice.RenderPrompt())
+		}
+	})
+
+	t.Run("incomplete_blast_and_explore_signals_populate_metadata_and_warning", func(t *testing.T) {
+		status := healthyStatus("/tmp/idx/devmap.sqlite", 11)
+		client := &fakeDevMapClient{
+			statuses: []*devmap.Status{status},
+			blast: &devmap.Blast{
+				Change:   testBaseSHA + ".." + testHeadSHA,
+				Complete: false,
+				Seeds: []devmap.BlastSeed{
+					{FilePath: "pkg/auth/token.go", QualifiedName: "pkg/auth/token.go::Verify", StartLine: 10, EndLine: 20},
+				},
+				Unavailable: []devmap.BlastUnavailable{
+					{Kind: "partial_coverage"},
+					{Kind: "impact_incomplete"},
+				},
+			},
+			exploreHandler: func(_ int, _ devmap.AdvancedQuery) (devmap.AdvancedResult, error) {
+				payload := map[string]any{
+					"query":    "pkg/auth/token.go::Verify",
+					"limit":    20,
+					"stale":    true,
+					"degraded": []string{"partial_parse"},
+					"definitions": map[string]any{
+						"items": []map[string]any{
+							{
+								"id":             "pkg/auth/token.go::Verify",
+								"symbol_name":    "Verify",
+								"qualified_name": "pkg/auth/token.go::Verify",
+								"file_path":      "pkg/auth/token.go",
+								"kind":           "function",
+								"span":           []int{10, 20},
+								"source":         "func Verify(tok string) error { return nil }",
+								"callers": map[string]any{
+									"items":           []any{},
+									"hidden":          3,
+									"truncated":       true,
+									"walk_incomplete": "depth cap reached",
+								},
+							},
+						},
+						"shown":     1,
+						"total":     1,
+						"hidden":    0,
+						"truncated": false,
+					},
+					"blast_radius": map[string]any{
+						"layers": map[string]any{
+							"items":     []any{},
+							"hidden":    2,
+							"truncated": true,
+						},
+					},
+				}
+				raw, _ := json.Marshal(payload)
+				return devmap.AdvancedResult{Index: status, Data: raw}, nil
+			},
+		}
+		slice, err := Assemble(context.Background(), client, Options{
+			BaseSHA:     testBaseSHA,
+			HeadSHA:     testHeadSHA,
+			TokenBudget: 2000,
+		}, devcouncil.DiffResult{OK: true, UnifiedDiff: diffText})
+		if err != nil {
+			t.Fatalf("Assemble: %v", err)
+		}
+		gc := slice.GraphCompleteness
+		if gc.Complete {
+			t.Fatalf("expected GraphCompleteness.Complete=false, got %+v", gc)
+		}
+		if gc.BlastComplete {
+			t.Fatalf("expected BlastComplete=false, got %+v", gc)
+		}
+		if !gc.ExploreWalkIncomplete || !gc.ExploreTruncated || gc.ExploreHidden != 5 || !gc.ExploreStale {
+			t.Fatalf("unexpected explore completeness flags: %+v", gc)
+		}
+		if len(gc.ExploreDegraded) != 1 || gc.ExploreDegraded[0] != "partial_parse" {
+			t.Fatalf("ExploreDegraded = %v, want [partial_parse]", gc.ExploreDegraded)
+		}
+		if len(gc.BlastSignals) != 2 || gc.BlastSignals[0] != "impact_incomplete" || gc.BlastSignals[1] != "partial_coverage" {
+			t.Fatalf("BlastSignals = %v, want [impact_incomplete partial_coverage]", gc.BlastSignals)
+		}
+
+		// Verify JSON additive serialization round-trip.
+		encoded, err := json.Marshal(slice)
+		if err != nil {
+			t.Fatalf("marshal slice: %v", err)
+		}
+		var decoded Slice
+		if err := json.Unmarshal(encoded, &decoded); err != nil {
+			t.Fatalf("unmarshal slice: %v", err)
+		}
+		if decoded.GraphCompleteness.Complete || decoded.GraphCompleteness.ExploreHidden != 5 {
+			t.Fatalf("round-tripped GraphCompleteness mismatch: %+v", decoded.GraphCompleteness)
+		}
+
+		prompt := slice.RenderPrompt()
+		for _, want := range []string{
+			"Warning: DevMap graph context is incomplete",
+			"blast:impact_incomplete",
+			"blast:partial_coverage",
+			"explore:walk_incomplete",
+			"explore:truncated",
+			"explore:hidden",
+			"explore:stale",
+			"explore:degraded:partial_parse",
+		} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("RenderPrompt missing %q:\n%s", want, prompt)
+			}
+		}
+	})
+
+	t.Run("unexplained_blast_incomplete_and_unattributed_mismatch", func(t *testing.T) {
+		status := healthyStatus("/tmp/idx/devmap.sqlite", 12)
+		for _, tc := range []struct {
+			name   string
+			blast  *devmap.Blast
+			signal string
+		}{
+			{
+				name:   "unexplained_complete_false",
+				blast:  &devmap.Blast{Change: testBaseSHA + ".." + testHeadSHA, Complete: false},
+				signal: "blast:incomplete_unexplained",
+			},
+			{
+				name: "unattributed_mismatch",
+				blast: &devmap.Blast{
+					Change:      testBaseSHA + ".." + testHeadSHA,
+					Complete:    false,
+					Unavailable: []devmap.BlastUnavailable{{Kind: "change_unattributed"}},
+				},
+				signal: "blast:unattributed_mismatch",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				client := &fakeDevMapClient{
+					statuses: []*devmap.Status{status},
+					blast:    tc.blast,
+				}
+				slice, err := Assemble(context.Background(), client, Options{
+					BaseSHA:     testBaseSHA,
+					HeadSHA:     testHeadSHA,
+					TokenBudget: 2000,
+				}, devcouncil.DiffResult{OK: true, UnifiedDiff: diffText})
+				if err != nil {
+					t.Fatalf("Assemble: %v", err)
+				}
+				if slice.GraphCompleteness.Complete || slice.GraphCompleteness.BlastComplete {
+					t.Fatalf("expected incomplete blast, got %+v", slice.GraphCompleteness)
+				}
+				if !strings.Contains(slice.RenderPrompt(), tc.signal) {
+					t.Fatalf("RenderPrompt missing %q:\n%s", tc.signal, slice.RenderPrompt())
+				}
+			})
+		}
+	})
 }
 
 type fakeSliceGrepSearcher struct {
