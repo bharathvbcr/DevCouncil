@@ -149,6 +149,14 @@ fn breaking_check_strict_gates_blocking_and_degraded_runs() {
     let clean_report = parse_single_json(&clean_json_out.stdout);
     assert_eq!(clean_report["verdict"], "pass", "report: {clean_report}");
     assert_eq!(clean_report["blocking_count"], 0);
+    assert!(
+        clean_report["repository"].is_object(),
+        "expected repository envelope on clean breaking-check --json: {clean_report}"
+    );
+    assert!(
+        clean_report["repository"]["root"].is_string(),
+        "expected repository.root on clean breaking-check --json: {clean_report}"
+    );
 
     let clean_human_out = repo.run_devmap(&[
         "breaking-check",
@@ -219,6 +227,14 @@ fn breaking_check_strict_gates_blocking_and_degraded_runs() {
     );
     let strict_report = parse_single_json(&strict_json_out.stdout);
     assert_eq!(strict_report["verdict"], "blocking");
+    assert!(
+        strict_report["repository"].is_object(),
+        "expected repository envelope on strict breaking-check --json: {strict_report}"
+    );
+    assert!(
+        strict_report["repository"]["root"].is_string(),
+        "expected repository.root on strict breaking-check --json: {strict_report}"
+    );
     let stderr_text = String::from_utf8_lossy(&strict_json_out.stderr);
     assert!(
         stderr_text.contains("breaking-check failed") && stderr_text.contains("blocking"),
@@ -289,6 +305,10 @@ fn breaking_check_strict_gates_blocking_and_degraded_runs() {
     );
     let degraded_strict_report = parse_single_json(&degraded_strict_json.stdout);
     assert_eq!(degraded_strict_report["verdict"], "degraded");
+    assert!(
+        degraded_strict_report["repository"].is_object(),
+        "expected repository envelope on degraded strict breaking-check --json: {degraded_strict_report}"
+    );
     let deg_stderr = String::from_utf8_lossy(&degraded_strict_json.stderr);
     assert!(
         deg_stderr.contains("breaking-check failed") && deg_stderr.contains("degraded"),
