@@ -94,12 +94,9 @@ func (c *Client) BreakingCheck(ctx context.Context, base, head string) (*Breakin
 			return nil, fmt.Errorf("breaking-check %s needs a revision, got %q", name, rev)
 		}
 	}
-	out, err := c.invoke(ctx, c.Timeout, nil, "breaking-check", "--base="+base, "--head="+head)
-	if err != nil {
+	var raw json.RawMessage
+	if _, err := c.decode(ctx, &raw, c.Timeout, "breaking-check", "--base="+base, "--head="+head); err != nil {
 		return nil, err
 	}
-	if out.runErr != nil {
-		return nil, out.failure("breaking-check")
-	}
-	return DecodeBreakingCheck(out.stdout)
+	return DecodeBreakingCheck(raw)
 }
