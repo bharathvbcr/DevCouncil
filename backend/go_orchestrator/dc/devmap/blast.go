@@ -326,12 +326,9 @@ func (c *Client) Blast(ctx context.Context, since string) (*Blast, error) {
 	if since == "" || strings.HasPrefix(since, "-") || strings.ContainsAny(since, "\x00\r\n") {
 		return nil, fmt.Errorf("blast --since needs a revision, got %q", since)
 	}
-	out, err := c.invoke(ctx, c.Timeout, nil, "blast", "--since="+since)
-	if err != nil {
+	var raw json.RawMessage
+	if _, err := c.decode(ctx, &raw, c.Timeout, "blast", "--since", since); err != nil {
 		return nil, err
 	}
-	if out.runErr != nil {
-		return nil, out.failure("blast")
-	}
-	return DecodeBlast(out.stdout)
+	return DecodeBlast(raw)
 }

@@ -64,6 +64,9 @@ mcpServers:
       - devmap_workspace_dead
       - devmap_access
       - devmap_writers
+      - devmap_diff_check
+      - devmap_breaking_check
+      - devmap_shape_check
     description: DevMap high-precision 11-tier code intelligence, AST extraction, and graph search
 
   waylode:

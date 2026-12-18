@@ -18,9 +18,11 @@ use std::sync::atomic::{compiler_fence, Ordering};
 use anyhow::{anyhow, bail, ensure, Result};
 use sha2::{Digest, Sha256};
 
-/// Hard ceiling (256 MiB) on legacy DMC1 / `.tar.gz` compressed archive input,
-/// decompressed tar stream, and total extracted payload bytes.
-pub const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
+/// Hard ceiling (512 MiB) on compressed / encrypted `DMC1` wire archives.
+pub const MAX_COMPRESSED_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Hard ceiling (2 GiB) on uncompressed tar streams and extracted payloads.
+pub const MAX_UNCOMPRESSED_ARCHIVE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 /// Default hard ceiling (1 GiB) on compressed streaming DMC2 containers.
 pub const MAX_DMC2_COMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
@@ -39,14 +41,30 @@ pub const CACHE_FORMAT_VERSION: u32 = 1;
 // CRC-32 (IEEE 802.3)
 // ---------------------------------------------------------------------------
 
+const fn make_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0u32;
+    while i < 256 {
+        let mut crc = i;
+        let mut j = 0;
+        while j < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            j += 1;
+        }
+        table[i as usize] = crc;
+        i += 1;
+    }
+    table
+}
+
+static CRC32_TABLE: [u32; 256] = make_crc32_table();
+
 pub(crate) fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     !crc
 }
@@ -719,19 +737,40 @@ fn write_octal(field: &mut [u8], value: u64) -> Result<()> {
     Ok(())
 }
 
-/// Build a deterministic USTAR tar stream from `(path, bytes)` entries.
-pub fn write_tar(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+/// Build a deterministic USTAR tar stream from `(path, bytes)` entries,
+/// failing closed before allocation if the assembled tar stream would exceed
+/// `max_uncompressed_bytes`.
+pub fn write_tar_bounded(
+    entries: &[(String, Vec<u8>)],
+    max_uncompressed_bytes: usize,
+) -> Result<Vec<u8>> {
     let mut sorted: Vec<&(String, Vec<u8>)> = entries.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for (path, data) in sorted {
+    let mut total_tar_bytes = 1024usize; // Two 512-byte zero terminator blocks.
+    for (path, data) in &sorted {
         validate_archive_entry_path(path)?;
         ensure!(
             seen.insert(path.as_str()),
             "duplicate entry path in cache archive: {path:?}"
         );
+        let padded = data
+            .len()
+            .checked_add((512 - (data.len() % 512)) % 512)
+            .ok_or_else(|| anyhow!("tar entry padding overflow"))?;
+        total_tar_bytes = total_tar_bytes
+            .checked_add(512)
+            .and_then(|n| n.checked_add(padded))
+            .ok_or_else(|| anyhow!("packed tar archive size overflow"))?;
+        ensure!(
+            total_tar_bytes <= max_uncompressed_bytes,
+            "packed tar archive ({total_tar_bytes} bytes) exceeds maximum allowed uncompressed size ({max_uncompressed_bytes} bytes)"
+        );
+    }
+
+    let mut out = Vec::with_capacity(total_tar_bytes);
+    for (path, data) in sorted {
         let (prefix, name) = split_ustar_name(path)?;
         let mut header = [0u8; 512];
         header[..name.len()].copy_from_slice(name.as_bytes());
@@ -761,6 +800,13 @@ pub fn write_tar(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
     // Two 512-byte zero blocks terminate the tar archive.
     out.resize(out.len() + 1024, 0);
     Ok(out)
+}
+
+/// Build a deterministic USTAR tar stream from `(path, bytes)` entries under
+/// [`MAX_UNCOMPRESSED_ARCHIVE_BYTES`].
+#[cfg(test)]
+pub fn write_tar(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+    write_tar_bounded(entries, MAX_UNCOMPRESSED_ARCHIVE_BYTES)
 }
 
 fn parse_octal_field(field: &[u8]) -> Result<u64> {
@@ -894,20 +940,20 @@ pub fn read_tar_strict(tar_bytes: &[u8], max_total_bytes: usize) -> Result<Vec<(
 }
 
 /// Pack deterministic `(path, bytes)` entries into a deterministic `.tar.gz`.
+#[cfg(test)]
 pub fn pack_tar_gz(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
-    let tar = write_tar(entries)?;
-    ensure!(
-        tar.len() <= MAX_ARCHIVE_BYTES,
-        "packed tar archive ({} bytes) exceeds maximum allowed size ({MAX_ARCHIVE_BYTES} bytes)",
-        tar.len()
-    );
-    Ok(gzip_compress(&tar))
+    let tar = write_tar_bounded(entries, MAX_UNCOMPRESSED_ARCHIVE_BYTES)?;
+    let gz = gzip_compress(&tar);
+    drop(tar);
+    Ok(gz)
 }
 
 /// Unpack a `.tar.gz` with strict bounds and security validation.
 pub fn unpack_tar_gz_strict(gz_bytes: &[u8], max_bytes: usize) -> Result<Vec<(String, Vec<u8>)>> {
     let tar = gzip_decompress_bounded(gz_bytes, max_bytes)?;
-    read_tar_strict(&tar, max_bytes)
+    let entries = read_tar_strict(&tar, max_bytes)?;
+    drop(tar);
+    Ok(entries)
 }
 
 // ---------------------------------------------------------------------------
@@ -1427,8 +1473,8 @@ pub fn encrypt_cache_archive(
         .checked_add(DMC1_HEADER_LEN + DMC1_TAG_LEN)
         .ok_or_else(|| anyhow!("encrypted cache archive size overflow"))?;
     ensure!(
-        total_len <= MAX_ARCHIVE_BYTES,
-        "encrypted cache archive ({total_len} bytes) exceeds maximum allowed size ({MAX_ARCHIVE_BYTES} bytes)"
+        total_len <= MAX_COMPRESSED_ARCHIVE_BYTES,
+        "encrypted cache archive ({total_len} bytes) exceeds maximum allowed compressed size ({MAX_COMPRESSED_ARCHIVE_BYTES} bytes)"
     );
 
     let subkey = derive_cache_subkey(key_material, repo_root_hash)?;
@@ -2342,7 +2388,7 @@ mod tests {
         let gz2 = gzip_compress(&data);
         assert_eq!(gz1, gz2, "gzip output must be deterministic");
         assert!(gz1.len() < data.len() / 2, "expected LZ77 compression");
-        let decoded = gzip_decompress_bounded(&gz1, MAX_ARCHIVE_BYTES).unwrap();
+        let decoded = gzip_decompress_bounded(&gz1, MAX_UNCOMPRESSED_ARCHIVE_BYTES).unwrap();
         assert_eq!(decoded, data);
     }
 
@@ -2356,30 +2402,30 @@ mod tests {
         // Corrupt CRC-32 byte
         let len = gz.len();
         gz[len - 5] ^= 0xFF;
-        let err = gzip_decompress_bounded(&gz, MAX_ARCHIVE_BYTES).unwrap_err();
+        let err = gzip_decompress_bounded(&gz, MAX_UNCOMPRESSED_ARCHIVE_BYTES).unwrap_err();
         assert!(err.to_string().contains("CRC-32 mismatch"), "{err}");
     }
 
     #[test]
     fn tar_rejects_symlink_hardlink_traversal_and_absolute_paths() {
         let symlink_tar = raw_tar_entry("evil_link", b'2', "/etc/passwd", b"");
-        let err = read_tar_strict(&symlink_tar, MAX_ARCHIVE_BYTES).unwrap_err();
+        let err = read_tar_strict(&symlink_tar, MAX_UNCOMPRESSED_ARCHIVE_BYTES).unwrap_err();
         assert!(err.to_string().contains("symlink"), "{err}");
 
         let hardlink_tar = raw_tar_entry("evil_hard", b'1', "devmap.sqlite", b"");
-        let err = read_tar_strict(&hardlink_tar, MAX_ARCHIVE_BYTES).unwrap_err();
+        let err = read_tar_strict(&hardlink_tar, MAX_UNCOMPRESSED_ARCHIVE_BYTES).unwrap_err();
         assert!(err.to_string().contains("hardlink"), "{err}");
 
         let traversal_tar = raw_tar_entry("../escape.txt", b'0', "", b"pwn");
-        let err = read_tar_strict(&traversal_tar, MAX_ARCHIVE_BYTES).unwrap_err();
+        let err = read_tar_strict(&traversal_tar, MAX_UNCOMPRESSED_ARCHIVE_BYTES).unwrap_err();
         assert!(err.to_string().contains("traversal"), "{err}");
 
         let nested_traversal = raw_tar_entry("a/../../escape.txt", b'0', "", b"pwn");
-        let err = read_tar_strict(&nested_traversal, MAX_ARCHIVE_BYTES).unwrap_err();
+        let err = read_tar_strict(&nested_traversal, MAX_UNCOMPRESSED_ARCHIVE_BYTES).unwrap_err();
         assert!(err.to_string().contains("traversal"), "{err}");
 
         let absolute_tar = raw_tar_entry("/etc/passwd", b'0', "", b"pwn");
-        let err = read_tar_strict(&absolute_tar, MAX_ARCHIVE_BYTES).unwrap_err();
+        let err = read_tar_strict(&absolute_tar, MAX_UNCOMPRESSED_ARCHIVE_BYTES).unwrap_err();
         assert!(err.to_string().contains("absolute"), "{err}");
     }
 
@@ -2396,7 +2442,7 @@ mod tests {
         let gz_a = pack_tar_gz(&a).unwrap();
         let gz_b = pack_tar_gz(&b).unwrap();
         assert_eq!(gz_a, gz_b, "entry ordering must not change archive bytes");
-        let entries = unpack_tar_gz_strict(&gz_a, MAX_ARCHIVE_BYTES).unwrap();
+        let entries = unpack_tar_gz_strict(&gz_a, MAX_UNCOMPRESSED_ARCHIVE_BYTES).unwrap();
         assert_eq!(entries, b);
     }
 
@@ -2504,36 +2550,82 @@ mod tests {
         assert_ne!(c1, c2);
 
         // Decryption restores exact tar.gz bytes.
-        let dec = decrypt_cache_archive(&c1, key, &repo_hash, MAX_ARCHIVE_BYTES).unwrap();
+        let dec =
+            decrypt_cache_archive(&c1, key, &repo_hash, MAX_COMPRESSED_ARCHIVE_BYTES).unwrap();
         assert_eq!(dec, gz);
 
         // Wrong key fails closed.
-        assert!(decrypt_cache_archive(&c1, b"wrong-key", &repo_hash, MAX_ARCHIVE_BYTES).is_err());
+        assert!(
+            decrypt_cache_archive(&c1, b"wrong-key", &repo_hash, MAX_COMPRESSED_ARCHIVE_BYTES)
+                .is_err()
+        );
 
         // Wrong repo_root_hash AAD fails closed.
         let wrong_repo = "b".repeat(64);
-        assert!(decrypt_cache_archive(&c1, key, &wrong_repo, MAX_ARCHIVE_BYTES).is_err());
+        assert!(
+            decrypt_cache_archive(&c1, key, &wrong_repo, MAX_COMPRESSED_ARCHIVE_BYTES).is_err()
+        );
 
         // Tampered ciphertext / tag / nonce / version fail closed.
         let mut bad_ct = c1.clone();
         bad_ct[DMC1_HEADER_LEN] ^= 0x01;
-        assert!(decrypt_cache_archive(&bad_ct, key, &repo_hash, MAX_ARCHIVE_BYTES).is_err());
+        assert!(
+            decrypt_cache_archive(&bad_ct, key, &repo_hash, MAX_COMPRESSED_ARCHIVE_BYTES).is_err()
+        );
 
         let mut bad_tag = c1.clone();
         *bad_tag.last_mut().unwrap() ^= 0x01;
-        assert!(decrypt_cache_archive(&bad_tag, key, &repo_hash, MAX_ARCHIVE_BYTES).is_err());
+        assert!(
+            decrypt_cache_archive(&bad_tag, key, &repo_hash, MAX_COMPRESSED_ARCHIVE_BYTES).is_err()
+        );
 
         let mut bad_nonce = c1.clone();
         bad_nonce[5] ^= 0x01;
-        assert!(decrypt_cache_archive(&bad_nonce, key, &repo_hash, MAX_ARCHIVE_BYTES).is_err());
+        assert!(
+            decrypt_cache_archive(&bad_nonce, key, &repo_hash, MAX_COMPRESSED_ARCHIVE_BYTES)
+                .is_err()
+        );
 
         let mut bad_ver = c1.clone();
         bad_ver[4] = 2;
-        assert!(decrypt_cache_archive(&bad_ver, key, &repo_hash, MAX_ARCHIVE_BYTES).is_err());
+        assert!(
+            decrypt_cache_archive(&bad_ver, key, &repo_hash, MAX_COMPRESSED_ARCHIVE_BYTES).is_err()
+        );
 
         // Plaintext .tar.gz rejected as non-DMC1.
         assert!(!is_dmc1_container(&gz));
-        assert!(decrypt_cache_archive(&gz, key, &repo_hash, MAX_ARCHIVE_BYTES).is_err());
+        assert!(decrypt_cache_archive(&gz, key, &repo_hash, MAX_COMPRESSED_ARCHIVE_BYTES).is_err());
+    }
+
+    #[test]
+    fn write_tar_bounded_fails_closed_before_exceeding_limit() {
+        let entries = vec![("devmap.sqlite".to_string(), vec![0u8; 4096])];
+        let err = write_tar_bounded(&entries, 2048).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("exceeds maximum allowed uncompressed size"),
+            "{err}"
+        );
+        let tar = write_tar_bounded(&entries, 8192).unwrap();
+        assert_eq!(tar.len(), 512 + 4096 + 1024);
+    }
+
+    #[test]
+    fn gzip_bomb_fails_closed_without_allocating_past_uncompressed_bound() {
+        // Compress 1 MiB of zeros into a tiny ~1 KiB gzip bomb.
+        let bomb_gz = gzip_compress(&vec![0u8; 1024 * 1024]);
+        assert!(
+            bomb_gz.len() < 16 * 1024,
+            "expected compact gzip bomb, got {} bytes",
+            bomb_gz.len()
+        );
+        let limit = 64 * 1024;
+        let err = gzip_decompress_bounded(&bomb_gz, limit).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("exceeds maximum allowed size of {limit} bytes")),
+            "{err}"
+        );
     }
 
     #[test]

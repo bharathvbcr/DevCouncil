@@ -1080,8 +1080,13 @@ pub(super) fn collect_site_bindings<'tree>(
                             if lang == "rust" {
                                 if let Some(stated) = binders.binder_type(node, name, scope) {
                                     declared_type = Some(stated);
-                                } else if let Some(hint) = binders.binder_hint(node, name, scope) {
-                                    initializer = Some(hint);
+                                } else {
+                                    if binders.binder_shadows_param(node, name, scope) {
+                                        declared_type = None;
+                                    }
+                                    if let Some(hint) = binders.binder_hint(node, name, scope) {
+                                        initializer = Some(hint);
+                                    }
                                 }
                                 held_by = binders.binder_wrapper(node, name, scope);
                             }
@@ -1090,17 +1095,13 @@ pub(super) fn collect_site_bindings<'tree>(
                                 && declared_type.is_none())
                             .then(|| kotlin_lambda_param_of(scope, source, name))
                             .flatten();
-                            let element_of = (has_js_elements && declared_type.is_none())
-                                .then(|| {
-                                    js_ts_element_of_at(
-                                        node,
-                                        Some(scope),
-                                        source,
-                                        name,
-                                        &mut js_blocks,
-                                    )
-                                })
-                                .flatten();
+                            let element_of = if lang == "rust" && declared_type.is_none() {
+                                binders.binder_element_of(node, name, scope)
+                            } else if has_js_elements && declared_type.is_none() {
+                                js_ts_element_of_at(node, Some(scope), source, name, &mut js_blocks)
+                            } else {
+                                None
+                            };
                             sites.insert(LocalBinding {
                                 start_byte: span.start_byte,
                                 name: name.to_string(),

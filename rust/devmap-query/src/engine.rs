@@ -28,7 +28,9 @@ use self::budget::{
     edges_per_direction, explore_budget, explore_definition_tokens, record_test_hit,
     search_page_size, search_rank_pool_size, unavailable_response, unbuilt_response,
 };
-pub use self::budget::{budget_take, is_test_path, BYTES_PER_TOKEN, SEARCH_PAGE_MAX};
+pub use self::budget::{
+    budget_take, budget_take_with_total, is_test_path, BYTES_PER_TOKEN, SEARCH_PAGE_MAX,
+};
 pub(crate) use self::budget::{
     byte_span_to_line_range, byte_span_to_line_range_in, SEARCH_HIT_OVERHEAD_TOKENS,
 };
@@ -4744,7 +4746,7 @@ path, or `file::symbol` for both `from` and `to`"
         under: Option<&str>,
     ) -> anyhow::Result<GraphIntelReport> {
         self.exit(|| {
-            let Some((_, repo_root, files)) = self.latest_scope_inputs()? else {
+            let Some((gen_id, repo_root, files)) = self.latest_scope_inputs()? else {
                 let reason = "no persisted generation is available";
                 return Ok(GraphIntelReport {
                     god_nodes: unavailable_response(ResolutionAvailability::Unavailable {
@@ -4787,6 +4789,131 @@ path, or `file::symbol` for both `from` and `to`"
                 }
             };
 
+            let want_gods = matches!(kind, None | Some(GraphIntelKind::GodNodes));
+            let want_cycles = matches!(kind, None | Some(GraphIntelKind::CircularImports));
+            let want_hotspots = matches!(kind, None | Some(GraphIntelKind::Hotspots));
+
+            let churn = match kind {
+                Some(GraphIntelKind::GodNodes) => devmap_analyze::FileChurn::unavailable(
+                    "not requested (filtered to god_nodes)",
+                ),
+                Some(GraphIntelKind::CircularImports) => devmap_analyze::FileChurn::unavailable(
+                    "not requested (filtered to circular_imports)",
+                ),
+                None | Some(GraphIntelKind::Hotspots) => match repo_root.as_deref() {
+                    Some(root) => crate::inventory::churn(std::path::Path::new(root)),
+                    None => devmap_analyze::FileChurn::unavailable(
+                        "no repository root was recorded for this generation, so no history was read",
+                    ),
+                },
+            };
+
+            let view = self.view();
+            if view.is_clean_persisted()
+                && view
+                    .persisted_store()
+                    .precomputed_intel_meta(gen_id)?
+                    .is_some()
+            {
+                let persisted = view.persisted_store();
+                self.cancel.check()?;
+                let (god_nodes, god_nodes_total) = if want_gods {
+                    persisted.precomputed_god_nodes(
+                        gen_id,
+                        scope.as_deref(),
+                        Some((token_budget as usize).max(1)),
+                        true,
+                    )?
+                } else {
+                    (Vec::new(), 0)
+                };
+                self.cancel.check()?;
+                let circular_imports: Vec<_> = if want_cycles {
+                    let (cycles, _) = persisted.precomputed_import_cycles(gen_id, None)?;
+                    cycles
+                        .into_iter()
+                        .filter(|cycle| {
+                            scope.as_deref().is_none_or(|s| {
+                                cycle
+                                    .nodes
+                                    .iter()
+                                    .any(|path| devmap_analyze::path_is_under(path, s))
+                            })
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                self.cancel.check()?;
+                let hotspots: Vec<_> = if want_hotspots && churn.computed {
+                    let churn_paths: Vec<&str> = churn
+                        .commits_by_path
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|path| {
+                            !devmap_extract::languages::is_test_path(path)
+                                && scope
+                                    .as_deref()
+                                    .is_none_or(|s| devmap_analyze::path_is_under(path, s))
+                        })
+                        .collect();
+                    let coupling =
+                        persisted.precomputed_file_coupling_for_paths(gen_id, &churn_paths)?;
+                    let (scored, _) = devmap_analyze::score_hotspots_from_coupling(
+                        &churn,
+                        |path| coupling.get(path),
+                        true,
+                        usize::MAX,
+                    );
+                    scored
+                } else {
+                    Vec::new()
+                };
+
+                let (god_budget, cycle_budget, hotspot_budget) = match kind {
+                    Some(GraphIntelKind::GodNodes) => (token_budget, 1, 1),
+                    Some(GraphIntelKind::CircularImports) => (1, token_budget, 1),
+                    Some(GraphIntelKind::Hotspots) => (1, 1, token_budget),
+                    None => {
+                        let active = usize::from(god_nodes_total > 0)
+                            + usize::from(!circular_imports.is_empty())
+                            + usize::from(!hotspots.is_empty());
+                        if active <= 1 {
+                            (token_budget, token_budget, token_budget)
+                        } else {
+                            let share = (token_budget / active as u32).max(1);
+                            let remainder = token_budget.saturating_sub(share * active as u32);
+                            let g = if god_nodes_total == 0 {
+                                1
+                            } else {
+                                share.saturating_add(remainder)
+                            };
+                            let c = if circular_imports.is_empty() { 1 } else { share };
+                            let h = if hotspots.is_empty() { 1 } else { share };
+                            (g, c, h)
+                        }
+                    }
+                };
+
+                return Ok(GraphIntelReport {
+                    god_nodes: budget_take_with_total(
+                        god_nodes,
+                        u32::try_from(god_nodes_total).unwrap_or(u32::MAX),
+                        god_budget,
+                        god_node_tokens,
+                    ),
+                    circular_imports: budget_take(
+                        circular_imports,
+                        cycle_budget,
+                        import_cycle_tokens,
+                    ),
+                    hotspots: budget_take(hotspots, hotspot_budget, hotspot_tokens),
+                    hotspots_computed: churn.computed,
+                    hotspots_unavailable_reason: churn.unavailable_reason,
+                    hotspots_churn_truncated: churn.truncated,
+                });
+            }
+
             let mut edges = Vec::new();
             if let Some((_, index)) = self.generation_edges_with_id()? {
                 for id in 0..index.len() as u32 {
@@ -4805,21 +4932,6 @@ path, or `file::symbol` for both `from` and `to`"
             let (symbol_sizes, _) = self.view().latest_symbol_sizes()?;
             self.cancel.check()?;
 
-            let churn = match kind {
-                Some(GraphIntelKind::GodNodes) => devmap_analyze::FileChurn::unavailable(
-                    "not requested (filtered to god_nodes)",
-                ),
-                Some(GraphIntelKind::CircularImports) => devmap_analyze::FileChurn::unavailable(
-                    "not requested (filtered to circular_imports)",
-                ),
-                None | Some(GraphIntelKind::Hotspots) => match repo_root.as_deref() {
-                    Some(root) => crate::inventory::churn(std::path::Path::new(root)),
-                    None => devmap_analyze::FileChurn::unavailable(
-                        "no repository root was recorded for this generation, so no history was read",
-                    ),
-                },
-            };
-
             let intel = devmap_analyze::graph_intel_with_options(
                 &edges,
                 &churn,
@@ -4827,10 +4939,6 @@ path, or `file::symbol` for both `from` and `to`"
                 &symbol_sizes,
                 devmap_analyze::GraphIntelCaps::UNCAPPED,
             );
-
-            let want_gods = matches!(kind, None | Some(GraphIntelKind::GodNodes));
-            let want_cycles = matches!(kind, None | Some(GraphIntelKind::CircularImports));
-            let want_hotspots = matches!(kind, None | Some(GraphIntelKind::Hotspots));
 
             let god_nodes: Vec<_> = if want_gods {
                 intel
@@ -5056,44 +5164,12 @@ path, or `file::symbol` for both `from` and `to`"
             )?;
             clones.groups.source_freshness = freshness.clone();
 
-            // 3. Extractions + edges for unwired_candidates and graph_intel.
+            // 3. Unwired candidates and graph_intel: use precomputed v44
+            // SQLite summary tables + persisted `generations.analysis_json`
+            // `$.unwired` on clean stores, falling back transparently on
+            // pre-v44 stores, out-of-band `edge_rows` anomalies, or dirty
+            // stacked worktrees.
             self.cancel.check()?;
-            let extractions = view.latest_extractions_cancellable(&self.cancel)?;
-            self.cancel.check()?;
-            let mut edges = Vec::new();
-            if let Some((_, index)) = view.generation_edges_with_id(&self.cancel)? {
-                edges.reserve(index.len());
-                for id in 0..index.len() as u32 {
-                    self.cancel.check_every(id as usize + 1)?;
-                    if !index.admits(id, 0.0) {
-                        continue;
-                    }
-                    edges.push(resolved_edge_from_stored(index.stored_edge(id))?);
-                }
-            }
-            self.cancel.check()?;
-
-            let unwired_scan = devmap_analyze::unwired_candidates(&extractions, &edges);
-            let unwired_total = unwired_scan.paths.len();
-            let unwired_paths: Vec<String> = unwired_scan
-                .paths
-                .into_iter()
-                .filter(|path| in_scope(path))
-                .collect();
-            let mut unwired = UnwiredReport {
-                paths: unwired_paths,
-                total: unwired_total,
-                excluded_coverage_loss: unwired_scan.excluded_coverage_loss,
-                excluded_import_blind: unwired_scan.excluded_import_blind,
-                excluded_not_code: unwired_scan.excluded_not_code,
-                excluded_exempt: unwired_scan.excluded_exempt,
-                incomplete_reason: None,
-            };
-
-            let known_files: std::collections::BTreeSet<&str> = extractions
-                .iter()
-                .map(|ext| ext.file_path.as_str())
-                .collect();
             let churn = if !include_churn {
                 devmap_analyze::FileChurn::unavailable("churn skipped by caller (--no-churn)")
             } else {
@@ -5104,38 +5180,176 @@ path, or `file::symbol` for both `from` and `to`"
                     ),
                 }
             };
-            let intel = devmap_analyze::graph_intel(&edges, &churn, &known_files);
-            let god_nodes_truncated = intel.god_nodes_truncated();
-            let circular_imports_truncated = intel.circular_imports_truncated();
-            let hotspots_truncated = intel.hotspots_truncated();
-            let mut graph_intel = DiagnosticsGraphIntel {
-                god_nodes: intel
-                    .god_nodes
+
+            let precomputed_unwired_and_meta = if view.is_clean_persisted() {
+                let persisted = view.persisted_store();
+                match (
+                    persisted.unwired_for_generation(gen_before)?,
+                    persisted.precomputed_intel_meta(gen_before)?,
+                ) {
+                    (Some(unwired_scan), Some(_meta)) => Some(unwired_scan),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let (mut unwired, mut graph_intel) = if let Some(unwired_scan) =
+                precomputed_unwired_and_meta
+            {
+                let persisted = view.persisted_store();
+                let unwired_total = unwired_scan.paths.len();
+                let unwired_paths: Vec<String> = unwired_scan
+                    .paths
                     .into_iter()
-                    .filter(|node| in_scope(&node.path))
-                    .collect(),
-                god_nodes_total: intel.god_nodes_total,
-                god_nodes_truncated,
-                circular_imports: intel
-                    .circular_imports
+                    .filter(|path| in_scope(path))
+                    .collect();
+                let unwired = UnwiredReport {
+                    paths: unwired_paths,
+                    total: unwired_total,
+                    excluded_coverage_loss: unwired_scan.excluded_coverage_loss,
+                    excluded_import_blind: unwired_scan.excluded_import_blind,
+                    excluded_not_code: unwired_scan.excluded_not_code,
+                    excluded_exempt: unwired_scan.excluded_exempt,
+                    incomplete_reason: None,
+                };
+
+                self.cancel.check()?;
+                let (top_gods, god_nodes_total) = persisted.precomputed_god_nodes(
+                    gen_before,
+                    None,
+                    Some(devmap_analyze::GOD_NODE_CAP),
+                    false,
+                )?;
+                let god_nodes_truncated = god_nodes_total > top_gods.len();
+
+                self.cancel.check()?;
+                let (top_cycles, circular_imports_total) = persisted.precomputed_import_cycles(
+                    gen_before,
+                    Some(devmap_analyze::IMPORT_CYCLE_CAP),
+                )?;
+                let circular_imports_truncated = circular_imports_total > top_cycles.len();
+
+                self.cancel.check()?;
+                let (top_hotspots, hotspots_total) = if churn.computed {
+                    let churn_paths: Vec<&str> = churn
+                        .commits_by_path
+                        .keys()
+                        .map(String::as_str)
+                        .filter(|path| !devmap_extract::languages::is_test_path(path))
+                        .collect();
+                    let coupling =
+                        persisted.precomputed_file_coupling_for_paths(gen_before, &churn_paths)?;
+                    devmap_analyze::score_hotspots_from_coupling(
+                        &churn,
+                        |path| coupling.get(path),
+                        false,
+                        devmap_analyze::HOTSPOT_CAP,
+                    )
+                } else {
+                    (Vec::new(), 0)
+                };
+                let hotspots_truncated = hotspots_total > top_hotspots.len();
+
+                let graph_intel = DiagnosticsGraphIntel {
+                    god_nodes: top_gods
+                        .into_iter()
+                        .filter(|node| in_scope(&node.path))
+                        .collect(),
+                    god_nodes_total,
+                    god_nodes_truncated,
+                    circular_imports: top_cycles
+                        .into_iter()
+                        .filter(|cycle| {
+                            scoped_paths.is_empty() || cycle.nodes.iter().any(|node| in_scope(node))
+                        })
+                        .collect(),
+                    circular_imports_total,
+                    circular_imports_truncated,
+                    hotspots: top_hotspots
+                        .into_iter()
+                        .filter(|spot| in_scope(&spot.path))
+                        .collect(),
+                    hotspots_total,
+                    hotspots_truncated,
+                    hotspots_computed: churn.computed,
+                    hotspots_unavailable_reason: churn.unavailable_reason,
+                    hotspots_churn_truncated: churn.truncated,
+                    incomplete_reason: None,
+                };
+                (unwired, graph_intel)
+            } else {
+                self.cancel.check()?;
+                let extractions = view.latest_extractions_cancellable(&self.cancel)?;
+                self.cancel.check()?;
+                let mut edges = Vec::new();
+                if let Some((_, index)) = view.generation_edges_with_id(&self.cancel)? {
+                    edges.reserve(index.len());
+                    for id in 0..index.len() as u32 {
+                        self.cancel.check_every(id as usize + 1)?;
+                        if !index.admits(id, 0.0) {
+                            continue;
+                        }
+                        edges.push(resolved_edge_from_stored(index.stored_edge(id))?);
+                    }
+                }
+                self.cancel.check()?;
+
+                let unwired_scan = devmap_analyze::unwired_candidates(&extractions, &edges);
+                let unwired_total = unwired_scan.paths.len();
+                let unwired_paths: Vec<String> = unwired_scan
+                    .paths
                     .into_iter()
-                    .filter(|cycle| {
-                        scoped_paths.is_empty() || cycle.nodes.iter().any(|node| in_scope(node))
-                    })
-                    .collect(),
-                circular_imports_total: intel.circular_imports_total,
-                circular_imports_truncated,
-                hotspots: intel
-                    .hotspots
-                    .into_iter()
-                    .filter(|spot| in_scope(&spot.path))
-                    .collect(),
-                hotspots_total: intel.hotspots_total,
-                hotspots_truncated,
-                hotspots_computed: intel.hotspots_computed,
-                hotspots_unavailable_reason: intel.hotspots_unavailable_reason,
-                hotspots_churn_truncated: intel.hotspots_churn_truncated,
-                incomplete_reason: None,
+                    .filter(|path| in_scope(path))
+                    .collect();
+                let unwired = UnwiredReport {
+                    paths: unwired_paths,
+                    total: unwired_total,
+                    excluded_coverage_loss: unwired_scan.excluded_coverage_loss,
+                    excluded_import_blind: unwired_scan.excluded_import_blind,
+                    excluded_not_code: unwired_scan.excluded_not_code,
+                    excluded_exempt: unwired_scan.excluded_exempt,
+                    incomplete_reason: None,
+                };
+
+                let known_files: std::collections::BTreeSet<&str> = extractions
+                    .iter()
+                    .map(|ext| ext.file_path.as_str())
+                    .collect();
+                let intel = devmap_analyze::graph_intel(&edges, &churn, &known_files);
+                let god_nodes_truncated = intel.god_nodes_truncated();
+                let circular_imports_truncated = intel.circular_imports_truncated();
+                let hotspots_truncated = intel.hotspots_truncated();
+                let graph_intel = DiagnosticsGraphIntel {
+                    god_nodes: intel
+                        .god_nodes
+                        .into_iter()
+                        .filter(|node| in_scope(&node.path))
+                        .collect(),
+                    god_nodes_total: intel.god_nodes_total,
+                    god_nodes_truncated,
+                    circular_imports: intel
+                        .circular_imports
+                        .into_iter()
+                        .filter(|cycle| {
+                            scoped_paths.is_empty() || cycle.nodes.iter().any(|node| in_scope(node))
+                        })
+                        .collect(),
+                    circular_imports_total: intel.circular_imports_total,
+                    circular_imports_truncated,
+                    hotspots: intel
+                        .hotspots
+                        .into_iter()
+                        .filter(|spot| in_scope(&spot.path))
+                        .collect(),
+                    hotspots_total: intel.hotspots_total,
+                    hotspots_truncated,
+                    hotspots_computed: intel.hotspots_computed,
+                    hotspots_unavailable_reason: intel.hotspots_unavailable_reason,
+                    hotspots_churn_truncated: intel.hotspots_churn_truncated,
+                    incomplete_reason: None,
+                };
+                (unwired, graph_intel)
             };
 
             // Verify single-generation consistency: if the store advanced while
@@ -6204,8 +6418,30 @@ path, or `file::symbol` for both `from` and `to`"
                         crate::hybrid::lexical_unavailable_caveat(&err),
                     ));
                 }
+                // dc-grep answers a repository with no published `lexical.bin`
+                // from a bounded live scan (`fallback_used`, nothing indexed)
+                // rather than an error. That scan is not the body index this
+                // fusion is calibrated against: it stops at a file and time
+                // budget, and it reads whatever sits in the tree. `ask` keeps
+                // its documented degradation instead: symbol and call-graph
+                // ranking, with the caveat naming the missing index.
+                Ok(lex_resp) if lex_resp.fallback_used && lex_resp.files_indexed == 0 => {
+                    lex_caveat = Some(crate::honesty::HonestyCaveat::note(
+                        crate::honesty::HonestyCategory::SearchScope,
+                        crate::hybrid::lexical_unavailable_caveat(
+                            "no published index for this repository",
+                        ),
+                    ));
+                }
                 Ok(lex_resp) => {
-                    if !lex_resp.files.is_empty() && lex_resp.stale_files == lex_resp.files.len() {
+                    if lex_resp.files_indexed == 0 && lex_resp.fallback_used {
+                        lex_caveat = Some(crate::honesty::HonestyCaveat::note(
+                            crate::honesty::HonestyCategory::SearchScope,
+                            crate::hybrid::lexical_unavailable_caveat("no lexical index built"),
+                        ));
+                    } else if !lex_resp.files.is_empty()
+                        && lex_resp.stale_files == lex_resp.files.len()
+                    {
                         lex_caveat = Some(crate::honesty::HonestyCaveat::coverage_gap(
                             crate::honesty::HonestyCategory::StaleStore,
                             None,

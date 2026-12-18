@@ -565,6 +565,7 @@ name = "devmap-serve"
 version = "0.2.5"
 dependencies = [
  "anyhow",
+ "dc-breaking-check",
  "dc-proc",
  "dc-regress",
  "dc-regress-store",
