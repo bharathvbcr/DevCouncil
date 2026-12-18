@@ -1203,7 +1203,12 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// primitive/slice types untyped). A v136 Rust payload omits those local and
 /// parameter types and stdlib constructor prefixes.
 /// (Pull request #609 stamped 136 on its branch; the wave 17 merge takes 137.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "137";
+/// v138 routes standalone HTML `<script>` blocks through `embedded::merge_embedded_scripts_from_text`
+/// (JS/TS/TSX grammars) and synthesizes `ExtractedImport` records for static
+/// repository-local `<script src="...">` attributes (filtering external URLs,
+/// data URIs, virtual paths, and template interpolations). A v137 HTML payload
+/// omits all embedded script symbols, calls, and `src` imports.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "138";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

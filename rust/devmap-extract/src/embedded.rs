@@ -75,8 +75,8 @@ use tree_sitter::Node;
 
 use crate::languages::{is_svelte_rune, LANGUAGE_SPECS};
 use crate::model::{
-    ExtractedCall, ExtractedReference, Extraction, LocalBinding, ParseOutcome, ReferenceKind, Span,
-    SymbolKind, TextRange,
+    ExtractedCall, ExtractedImport, ExtractedReference, Extraction, LocalBinding, ParseOutcome,
+    ReferenceKind, Span, SymbolKind, TextRange,
 };
 
 /// Most embedded regions read from one file.
@@ -159,6 +159,16 @@ pub(crate) fn permitted_embedded_languages(outer_grammar: &str) -> Vec<&'static 
     {
         for name in spec.embedded {
             if !permitted.contains(name) && is_routable(name) {
+                permitted.push(name);
+            }
+        }
+    }
+    // Standalone HTML has no linked tree-sitter grammar in `LANGUAGE_SPECS`,
+    // but its `<script>` elements are routed through the linked JS/TS/TSX
+    // grammars with JavaScript as the default.
+    if outer_grammar == "html" {
+        for name in ["javascript", "typescript", "tsx"] {
+            if !permitted.contains(&name) && is_routable(name) {
                 permitted.push(name);
             }
         }
@@ -247,6 +257,9 @@ struct Region {
     fixed: Option<&'static str>,
     /// `lang` / `type` evidence read off the region's start tag.
     attributes: Vec<(String, String)>,
+    /// `src` attribute value and its byte span in the outer file, when present
+    /// on a `<script>` start tag.
+    src_attr: Option<(String, Span)>,
 }
 
 /// Everything [`collect_regions`] found, including what it refused to keep.
@@ -281,18 +294,45 @@ fn collect_regions(root: Node, source: &str) -> Located {
     while let Some(node) = stack.pop() {
         match node.kind() {
             "script_element" => {
-                let attributes = child_of_kind(node, "start_tag")
-                    .map(|tag| attributes_of_start_tag(&text_of(tag, source)))
+                let (attributes, src_attr) = child_of_kind(node, "start_tag")
+                    .map(|tag| {
+                        let parsed = attributes_with_spans_of_start_tag(
+                            text_slice(tag, source),
+                            tag.start_byte(),
+                        );
+                        let src_attr = parsed
+                            .iter()
+                            .find(|(name, _, _)| name == "src")
+                            .map(|(_, value, span)| (value.clone(), span.clone()));
+                        let attrs = parsed
+                            .into_iter()
+                            .map(|(name, value, _)| (name, value))
+                            .collect();
+                        (attrs, src_attr)
+                    })
                     .unwrap_or_default();
-                // A `<script src="…" />` with no body has no `raw_text` child
-                // and no bytes to read: nothing was skipped, so nothing is
-                // reported.
+                // A `<script src="…"></script>` with no body has no `raw_text`
+                // child; keep it when it carries a `src` attribute so local
+                // script imports are still synthesized.
                 if let Some(body) = child_of_kind(node, "raw_text") {
                     regions.push(Region {
                         content: span_of(body),
                         element: span_of(node),
                         fixed: None,
                         attributes,
+                        src_attr,
+                    });
+                } else if src_attr.is_some() {
+                    let elem = span_of(node);
+                    regions.push(Region {
+                        content: Span {
+                            start_byte: elem.end_byte,
+                            end_byte: elem.end_byte,
+                        },
+                        element: elem,
+                        fixed: None,
+                        attributes,
+                        src_attr,
                     });
                 }
                 continue;
@@ -306,6 +346,7 @@ fn collect_regions(root: Node, source: &str) -> Located {
                         // the fence carries no attribute to say so.
                         fixed: Some("typescript"),
                         attributes: Vec::new(),
+                        src_attr: None,
                     });
                 }
                 continue;
@@ -317,6 +358,7 @@ fn collect_regions(root: Node, source: &str) -> Located {
                         element: span_of(node),
                         fixed: Some("javascript"),
                         attributes: Vec::new(),
+                        src_attr: None,
                     });
                 }
                 continue;
@@ -2161,7 +2203,17 @@ fn text_of(node: Node, source: &str) -> String {
 /// node whose text is exactly this, and the Liquid scan below has only text to
 /// work with. Names are lowercased; values are returned unquoted and untrimmed
 /// of nothing else.
+#[cfg(test)]
 fn attributes_of_start_tag(tag: &str) -> Vec<(String, String)> {
+    attributes_with_spans_of_start_tag(tag, 0)
+        .into_iter()
+        .map(|(name, value, _)| (name, value))
+        .collect()
+}
+
+/// Attributes of a `<script ...>` start tag together with each attribute's
+/// file-coordinate byte span (`base + attr_start..base + attr_end`).
+fn attributes_with_spans_of_start_tag(tag: &str, base: usize) -> Vec<(String, String, Span)> {
     let bytes = tag.as_bytes();
     let mut attributes = Vec::new();
     // Past `<script`; a tag that does not start that way contributes nothing.
@@ -2200,7 +2252,14 @@ fn attributes_of_start_tag(tag: &str) -> Vec<(String, String)> {
         }
         if bytes.get(after) != Some(&b'=') {
             // A valueless attribute — `setup`, `defer`, `scoped`.
-            attributes.push((name, String::new()));
+            attributes.push((
+                name,
+                String::new(),
+                Span {
+                    start_byte: base + name_start,
+                    end_byte: base + at,
+                },
+            ));
             continue;
         }
         after += 1;
@@ -2209,6 +2268,7 @@ fn attributes_of_start_tag(tag: &str) -> Vec<(String, String)> {
         }
         let value_start;
         let value_end;
+        let attr_end;
         match bytes.get(after) {
             Some(quote @ (b'"' | b'\'')) => {
                 let quote = *quote;
@@ -2218,7 +2278,8 @@ fn attributes_of_start_tag(tag: &str) -> Vec<(String, String)> {
                     end += 1;
                 }
                 value_end = end;
-                at = (end + 1).min(bytes.len());
+                attr_end = (end + 1).min(bytes.len());
+                at = attr_end;
             }
             Some(_) => {
                 value_start = after;
@@ -2230,6 +2291,7 @@ fn attributes_of_start_tag(tag: &str) -> Vec<(String, String)> {
                     end += 1;
                 }
                 value_end = end;
+                attr_end = end;
                 at = end;
             }
             None => break,
@@ -2239,10 +2301,85 @@ fn attributes_of_start_tag(tag: &str) -> Vec<(String, String)> {
             tag.get(value_start..value_end)
                 .unwrap_or_default()
                 .to_string(),
+            Span {
+                start_byte: base + name_start,
+                end_byte: base + attr_end,
+            },
         ));
     }
 
     attributes
+}
+
+/// Normalize a `<script src="...">` attribute value into a static
+/// repository-local module specifier, returning `None` for external URLs,
+/// protocol-relative URLs, data/other URI schemes, template interpolations,
+/// and bundler virtual paths.
+fn normalize_local_script_src(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Protocol-relative URL (`//cdn.example.com/...`).
+    if trimmed.starts_with("//") {
+        return None;
+    }
+    // Reject any URI scheme (`http://`, `https://`, `data:`, `blob:`, `javascript:`, `virtual:`, ...).
+    if has_uri_scheme(trimmed) {
+        return None;
+    }
+    // Reject template-interpolated values (`{{ ... }}`, `${...}`, `<% ... %>`, `{% ... %}`).
+    if trimmed.contains("{{")
+        || trimmed.contains("}}")
+        || trimmed.contains("${")
+        || trimmed.contains("<%")
+        || trimmed.contains("%>")
+        || trimmed.contains("{%")
+        || trimmed.contains("%}")
+    {
+        return None;
+    }
+    // Reject bundler virtual paths (`/@vite/client`, `/@fs/...`, `/@id/...`, NUL-prefixed).
+    if trimmed.starts_with("/@") || trimmed.contains('\0') {
+        return None;
+    }
+    // Strip query string and fragment from local script paths (`./app.js?v=1#top` -> `./app.js`).
+    let without_fragment = trimmed.split('#').next().unwrap_or(trimmed);
+    let path_only = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment)
+        .trim();
+    if path_only.is_empty() {
+        return None;
+    }
+    let normalized = path_only.replace('\\', "/");
+    if normalized.starts_with("./") || normalized.starts_with("../") || normalized.starts_with('/')
+    {
+        Some(normalized)
+    } else {
+        Some(format!("./{normalized}"))
+    }
+}
+
+/// RFC 3986 scheme prefix: ASCII letter followed by `[A-Za-z0-9+.-]*:`.
+fn has_uri_scheme(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() {
+        return false;
+    }
+    for &b in &bytes[1..] {
+        if b == b':' {
+            return true;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+            return false;
+        }
+    }
+    false
 }
 
 /// Locate complete `<script …>…</script>` elements in a run of opaque template
@@ -2270,6 +2407,16 @@ fn scan_script_elements(
     let mut at = 0usize;
 
     while let Some(open) = find_ascii_ci(text, at, OPEN) {
+        // Skip HTML comments (`<!-- ... -->`) appearing before the `<script`
+        // opener so commented-out `<script>` tags are never extracted.
+        if let Some(comment_rel) = text.get(at..open).and_then(|slice| slice.find("<!--")) {
+            let comment_start = at + comment_rel + 4;
+            at = match text.get(comment_start..).and_then(|rest| rest.find("-->")) {
+                Some(end_rel) => comment_start + end_rel + 3,
+                None => break,
+            };
+            continue;
+        }
         let after_name = open + OPEN.len();
         // `<scripting>` is not a script element.
         match bytes.get(after_name) {
@@ -2311,6 +2458,19 @@ fn scan_script_elements(
             break;
         };
 
+        let parsed_attrs = attributes_with_spans_of_start_tag(
+            text.get(open..content_start).unwrap_or_default(),
+            base + open,
+        );
+        let src_attr = parsed_attrs
+            .iter()
+            .find(|(name, _, _)| name == "src")
+            .map(|(_, value, span)| (value.clone(), span.clone()));
+        let attributes = parsed_attrs
+            .into_iter()
+            .map(|(name, value, _)| (name, value))
+            .collect();
+
         regions.push(Region {
             content: Span {
                 start_byte: base + content_start,
@@ -2321,7 +2481,8 @@ fn scan_script_elements(
                 end_byte: base + close_end,
             },
             fixed: None,
-            attributes: attributes_of_start_tag(text.get(open..content_start).unwrap_or_default()),
+            attributes,
+            src_attr,
         });
         at = close_end;
     }
@@ -2424,8 +2585,87 @@ pub(crate) fn merge_embedded_scripts(
     };
 
     let located = collect_regions(root, source);
+    merge_located_regions(
+        extraction,
+        located,
+        source,
+        outer_grammar,
+        &permitted,
+        default,
+        deadline,
+    );
+    absorb_template_expressions(extraction, root, source, default, deadline);
+    reorder_after_merge(extraction);
+}
+
+/// Extract embedded `<script>` blocks and static local `<script src="...">`
+/// imports from a text-scanned markup document (standalone HTML) without a
+/// tree-sitter outer tree, sharing the caller's single per-file `deadline`.
+pub(crate) fn merge_embedded_scripts_from_text(
+    extraction: &mut Extraction,
+    source: &str,
+    outer_grammar: &str,
+    deadline: Instant,
+) {
+    let permitted = permitted_embedded_languages(outer_grammar);
+    let Some(default) = permitted.first().copied() else {
+        return;
+    };
+    let Some(_guard) = DepthGuard::enter() else {
+        return;
+    };
+
+    let mut regions: Vec<Region> = Vec::new();
+    let mut unterminated: Vec<Span> = Vec::new();
+    scan_script_elements(source, 0, &mut regions, &mut unterminated);
+
+    regions.sort_by_key(|region| (region.content.start_byte, region.content.end_byte));
+    unterminated.sort_by_key(|span| (span.start_byte, span.end_byte));
+
+    let dropped = regions.len().saturating_sub(MAX_EMBEDDED_REGIONS);
+    let dropped_span = (dropped > 0)
+        .then(|| {
+            let tail = regions.get(MAX_EMBEDDED_REGIONS..)?;
+            let start = tail.first()?.element.start_byte;
+            let end = tail.last()?.element.end_byte;
+            Some(Span {
+                start_byte: start,
+                end_byte: end,
+            })
+        })
+        .flatten();
+    regions.truncate(MAX_EMBEDDED_REGIONS);
+
+    let located = Located {
+        regions,
+        dropped,
+        dropped_span,
+        unterminated,
+    };
+    merge_located_regions(
+        extraction,
+        located,
+        source,
+        outer_grammar,
+        &permitted,
+        default,
+        deadline,
+    );
+    reorder_after_merge(extraction);
+}
+
+fn merge_located_regions(
+    extraction: &mut Extraction,
+    located: Located,
+    source: &str,
+    outer_grammar: &str,
+    permitted: &[&'static str],
+    default: &'static str,
+    deadline: Instant,
+) {
     let mut unparsed: Vec<TextRange> = Vec::new();
     let mut diagnostics: Vec<String> = Vec::new();
+    let mut parsed_any_script = false;
 
     if located.dropped > 0 {
         diagnostics.push(format!(
@@ -2454,7 +2694,7 @@ pub(crate) fn merge_embedded_scripts(
     }
 
     for region in &located.regions {
-        let language = match choose_language(region, &permitted, default) {
+        let language = match choose_language(region, permitted, default) {
             Choice::Route(language) => language,
             Choice::Skip => continue,
             Choice::Unparsed(reason) => {
@@ -2466,6 +2706,26 @@ pub(crate) fn merge_embedded_scripts(
                 continue;
             }
         };
+
+        // Synthesize an import for static repository-local `<script src="...">`
+        // attributes on non-skipped script tags before the empty-body check.
+        if let Some((raw_src, attr_span)) = &region.src_attr {
+            if let Some(specifier) = normalize_local_script_src(raw_src) {
+                let raw_import = source
+                    .get(attr_span.start_byte..attr_span.end_byte)
+                    .unwrap_or_default()
+                    .to_string();
+                extraction.imports.push(ExtractedImport {
+                    raw_import,
+                    module_specifier: specifier,
+                    imported_names: Vec::new(),
+                    local_names: Vec::new(),
+                    alias: None,
+                    span: attr_span.clone(),
+                    path_load: None,
+                });
+            }
+        }
 
         let Some(text) = source.get(region.content.start_byte..region.content.end_byte) else {
             diagnostics.push(format!(
@@ -2507,8 +2767,11 @@ pub(crate) fn merge_embedded_scripts(
         );
 
         match &inner.parse_outcome {
-            ParseOutcome::Clean => {}
+            ParseOutcome::Clean => {
+                parsed_any_script = true;
+            }
             ParseOutcome::Partial { error_ranges, .. } => {
+                parsed_any_script = true;
                 for range in error_ranges {
                     unparsed.push(TextRange {
                         start_byte: region.content.start_byte.saturating_add(range.start_byte),
@@ -2575,10 +2838,19 @@ pub(crate) fn merge_embedded_scripts(
         }
     }
 
+    // When standalone HTML had embedded `<script>` blocks parsed by a real
+    // tree-sitter grammar, promote `Fallback` to `Clean` before folding any
+    // unparsed ranges so the fabrication rule (`calls` empty on `Fallback`)
+    // holds and partial/failed script regions surface honestly as `Partial`.
+    if outer_grammar == "html"
+        && parsed_any_script
+        && matches!(extraction.parse_outcome, ParseOutcome::Fallback { .. })
+    {
+        extraction.parse_outcome = ParseOutcome::Clean;
+    }
+
     extraction.diagnostics.extend(diagnostics);
     fold_unparsed_ranges(&mut extraction.parse_outcome, unparsed);
-    absorb_template_expressions(extraction, root, source, default, deadline);
-    reorder_after_merge(extraction);
 }
 
 /// Merge one region's extraction into the outer one, shifting every span by

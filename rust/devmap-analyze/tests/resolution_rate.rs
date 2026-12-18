@@ -359,36 +359,34 @@ fn every_capability_bit_reaches_the_per_language_readout() {
 }
 
 const REAL_PY: &str = "def helper():\n    return 1\n\n\ndef main():\n    return helper()\n";
-const HTML_WITH_REFERENCES: &str = "<!doctype html>\n<html>\n<body>\n\
-<label for=\"probe-field\">Probe</label>\n\
-<p id=\"probe-field\" class=\"probe\" data-probe-hook>Probe</p>\n\
-<style>\n.probe { color: red; }\n</style>\n</body>\n</html>\n";
+const CSS_WITH_REFERENCES: &str = ":root { --accent: red; }\n\
+.probe { color: var(--accent); }\n";
 const VENDORED_C: &str = "int add(int a, int b) { return a + b; }\n\
 int twice(int a) { return add(a, a) + missing_external(a); }\n";
 
 /// A call-blind language must not publish a call rate, whatever else resolves.
 ///
-/// HTML has a REFERENCES extractor and no call extractor. Its reference edges
+/// CSS has a REFERENCES extractor and no call extractor. Its reference edges
 /// fill the numerator while nothing could ever have been a call, so it scored a
 /// perfect 1000. It must read as unmeasured, with the sites still visible.
 #[test]
 fn a_call_blind_language_with_resolved_non_call_sites_is_not_measured() {
     let extractions = vec![
         extract_file("lib.py", REAL_PY),
-        extract_file("site/index.html", HTML_WITH_REFERENCES),
+        extract_file("site/app.css", CSS_WITH_REFERENCES),
     ];
     let rate = rate_of(&extractions);
-    let html = rate.by_language.get("html").expect("html row");
-    assert!(!html.extracts_calls, "{html:?}");
+    let css = rate.by_language.get("css").expect("css row");
+    assert!(!css.extracts_calls, "{css:?}");
     assert!(
-        html.resolved_sites > 0,
-        "the fixture must exercise non-call resolutions or the test is vacuous: {html:?}"
+        css.resolved_sites > 0,
+        "the fixture must exercise non-call resolutions or the test is vacuous: {css:?}"
     );
-    assert_eq!(html.net_permille, None, "{html:?}");
-    assert_eq!(html.gross_permille, None, "{html:?}");
+    assert_eq!(css.net_permille, None, "{css:?}");
+    assert_eq!(css.gross_permille, None, "{css:?}");
     assert_eq!(
         rate.call_blind_sites,
-        html.resolved_sites + html.unresolved_sites
+        css.resolved_sites + css.unresolved_sites
     );
 }
 
@@ -416,12 +414,12 @@ fn vendored_sites_are_excluded_from_rows_and_headline_and_counted_apart() {
     assert!(rate.unresolved_sites >= 1, "{rate:?}");
 }
 
-/// The combined corpus: real code, call-blind HTML and vendored C.
+/// The combined corpus: real code, call-blind CSS and vendored C.
 #[test]
 fn the_headline_is_the_real_code_alone() {
     let extractions = vec![
         extract_file("lib.py", REAL_PY),
-        extract_file("site/index.html", HTML_WITH_REFERENCES),
+        extract_file("site/app.css", CSS_WITH_REFERENCES),
         extract_file("third_party/lib/scanner.c", VENDORED_C),
     ];
     let rate = rate_of(&extractions);

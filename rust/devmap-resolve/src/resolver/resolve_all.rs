@@ -160,7 +160,11 @@ use super::*;
 /// `HeritageInterface` classified in type position, so stored Rust edges and
 /// unresolved classes are stale.
 /// (Pull request #609 stamped 26 on its branch; the wave 17 merge takes 27.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "27";
+/// 28: standalone HTML joins `LangFamily::JsTs` and resolves root-relative
+/// `/...` `<script src>` specifiers alongside embedded JS/TS/TSX script calls
+/// and imports (extraction v138), so stored HTML edges and unresolved rows are
+/// stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "28";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
