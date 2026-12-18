@@ -71,6 +71,7 @@ func scratchTree(t *testing.T, v tree) string {
 		"[dist]",
 		"targets = [",
 		`    "x86_64-unknown-linux-gnu",`,
+		`    "aarch64-unknown-linux-gnu",`,
 		`    "aarch64-apple-darwin",`,
 		`    "x86_64-apple-darwin",`,
 		`    "x86_64-pc-windows-msvc",`,
@@ -341,7 +342,8 @@ func TestInspectFailsWhenDistWorkspaceTomlMissesARequiredTarget(t *testing.T) {
 
 func distWorkspaceWithInstallers(installers string) string {
 	return "[workspace]\nmembers = [\"cargo:./rust\"]\n\n[dist]\ntargets = [\n" +
-		"    \"x86_64-unknown-linux-gnu\",\n    \"aarch64-apple-darwin\",\n" +
+		"    \"x86_64-unknown-linux-gnu\",\n    \"aarch64-unknown-linux-gnu\",\n" +
+		"    \"aarch64-apple-darwin\",\n" +
 		"    \"x86_64-apple-darwin\",\n    \"x86_64-pc-windows-msvc\",\n]\n" + installers
 }
 
