@@ -118,6 +118,7 @@ mod min_rung_flag;
 mod missing_index_diagnostics;
 mod outside_index_and_leaf_answers;
 mod over_limit_files_are_listed_not_lost;
+mod package_manifest_parity;
 mod partial_parses_are_a_coverage_bucket;
 mod passive_diagnostics;
 mod paths_answers_about_one_repository;

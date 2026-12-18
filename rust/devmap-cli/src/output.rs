@@ -71,6 +71,18 @@ impl ReadStore {
         }
     }
 
+    /// Resolve the repository root for this opened store. A stacked lane always
+    /// resolves to its own worktree root rather than the donor base store.
+    pub(crate) fn repo_root(
+        &self,
+        fallback: &std::path::Path,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        match self {
+            Self::Plain(store) => crate::commands::routes::repo_root_for(store, fallback),
+            Self::Stacked(stacked) => Ok(stacked.worktree_root().to_path_buf()),
+        }
+    }
+
     /// The store, for a command that reads the whole of it. A lane has none to
     /// give, and answering such a command from its base alone would be silent.
     pub(crate) fn require_plain(self) -> anyhow::Result<Store> {
