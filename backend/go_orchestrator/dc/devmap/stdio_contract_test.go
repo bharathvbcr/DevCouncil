@@ -14,51 +14,51 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
-// contractPath is protocols/devmap/stdio.v2.json, the document that says what
+// contractPath is protocols/devmap/stdio.v3.json, the document that says what
 // devmap's stdout promises this package.
-var contractPath = filepath.Join("..", "..", "..", "..", "protocols", "devmap", "stdio.v2.json")
+var contractPath = filepath.Join("..", "..", "..", "..", "protocols", "devmap", "stdio.v3.json")
 
-// contractType accepts either a single JSON type string (e.g. "string") or a
-// non-empty JSON array of allowed type strings (e.g. ["string", "null"]).
-type contractType []string
+// typeSpec represents either a single JSON type name (e.g. "string") or a
+// union array of JSON type names (e.g. ["string", "null"]).
+type typeSpec []string
 
-func (ct *contractType) UnmarshalJSON(data []byte) error {
+func (ts *typeSpec) UnmarshalJSON(data []byte) error {
 	var single string
 	if err := json.Unmarshal(data, &single); err == nil {
 		if single == "" {
-			return fmt.Errorf("contract type string must not be empty")
+			return fmt.Errorf("empty type name in contract")
 		}
-		*ct = contractType{single}
+		*ts = typeSpec{single}
 		return nil
 	}
-	var multi []string
-	if err := json.Unmarshal(data, &multi); err == nil {
-		if len(multi) == 0 {
-			return fmt.Errorf("contract type array must not be empty")
+	var union []string
+	if err := json.Unmarshal(data, &union); err == nil {
+		if len(union) == 0 {
+			return fmt.Errorf("empty type union in contract")
 		}
-		for _, typ := range multi {
-			if typ == "" {
-				return fmt.Errorf("contract type array contains empty type string")
+		for _, t := range union {
+			if t == "" {
+				return fmt.Errorf("empty type name in contract union")
 			}
 		}
-		*ct = contractType(multi)
+		*ts = typeSpec(union)
 		return nil
 	}
-	return fmt.Errorf("contract type must be a JSON string or non-empty string array, got %s", string(data))
+	return fmt.Errorf("contract type spec must be string or []string, got %s", string(data))
 }
 
-func (ct contractType) matches(actual string) bool {
-	return slices.Contains(ct, actual)
+func (ts typeSpec) matches(actual string) bool {
+	return slices.Contains(ts, actual)
 }
 
-func (ct contractType) String() string {
-	return strings.Join(ct, "|")
+func (ts typeSpec) String() string {
+	return strings.Join(ts, "|")
 }
 
 type contractDoc struct {
-	Required map[string]contractType            `json:"required"`
-	Nested   map[string]map[string]contractType `json:"nested"`
-	Absent   []string                           `json:"absent"`
+	Required map[string]typeSpec            `json:"required"`
+	Nested   map[string]map[string]typeSpec `json:"nested"`
+	Absent   []string                       `json:"absent"`
 }
 
 func loadContract(t *testing.T) (int, map[string]contractDoc) {
@@ -75,7 +75,7 @@ func loadContract(t *testing.T) (int, map[string]contractDoc) {
 		t.Fatal(err)
 	}
 	if len(contract.Documents) == 0 {
-		t.Fatal("protocols/devmap/stdio.v2.json names no documents")
+		t.Fatal("protocols/devmap/stdio.v3.json names no documents")
 	}
 	return contract.HostContractVersion, contract.Documents
 }
@@ -171,7 +171,7 @@ func TestStdioHarnessNeverReachesSeatConfig(t *testing.T) {
 		t.Fatalf("the apply wrote no integrate report (check_ok missing, got %v): %v", ok, doc)
 	}
 	// IntegrateReport names the documents it touched under "path" in each of
-	// these arrays (protocols/devmap/stdio.v2.json, integrate_report). DevMap
+	// these arrays (protocols/devmap/stdio.v3.json, integrate_report). DevMap
 	// reports them canonical, which on Windows is the verbatim `\\?\C:\...`
 	// spelling, so they are read through PlainPath as every reader must.
 	var paths []string
@@ -288,21 +288,47 @@ func makeWritableTree(dir string) {
 // required field or including an absent field is caught by conforms().
 func TestStdioContractConformsDetectsDrift(t *testing.T) {
 	want := contractDoc{
-		Required: map[string]contractType{"generation_id": {"number"}, "unchanged": {"boolean"}},
-		Nested:   map[string]map[string]contractType{"discovery_refusals": {"total": {"number"}}},
-		Absent:   []string{"check_ok"},
+		Required: map[string]typeSpec{
+			"generation_id":   {"number"},
+			"unchanged":       {"boolean"},
+			"walk_incomplete": {"string", "null"},
+		},
+		Nested: map[string]map[string]typeSpec{
+			"discovery_refusals": {"total": {"number"}},
+		},
+		Absent: []string{"check_ok"},
 	}
 	good := map[string]any{
 		"generation_id":      float64(1),
 		"unchanged":          true,
+		"walk_incomplete":    nil,
 		"discovery_refusals": map[string]any{"total": float64(0)},
 	}
 	if problems := conforms(good, want); len(problems) != 0 {
-		t.Fatalf("expected valid doc to conform, got %v", problems)
+		t.Fatalf("expected valid doc with null walk_incomplete to conform, got %v", problems)
+	}
+	goodWithReason := map[string]any{
+		"generation_id":      float64(1),
+		"unchanged":          true,
+		"walk_incomplete":    "depth cap reached",
+		"discovery_refusals": map[string]any{"total": float64(0)},
+	}
+	if problems := conforms(goodWithReason, want); len(problems) != 0 {
+		t.Fatalf("expected valid doc with string walk_incomplete to conform, got %v", problems)
+	}
+	badUnionType := map[string]any{
+		"generation_id":      float64(1),
+		"unchanged":          true,
+		"walk_incomplete":    false,
+		"discovery_refusals": map[string]any{"total": float64(0)},
+	}
+	if problems := conforms(badUnionType, want); len(problems) == 0 {
+		t.Fatal("expected boolean walk_incomplete to fail [string, null] union conforms")
 	}
 
 	missing := map[string]any{
 		"unchanged":          true,
+		"walk_incomplete":    nil,
 		"discovery_refusals": map[string]any{"total": float64(0)},
 	}
 	if problems := conforms(missing, want); len(problems) == 0 {
@@ -312,6 +338,7 @@ func TestStdioContractConformsDetectsDrift(t *testing.T) {
 	retyped := map[string]any{
 		"generation_id":      "1",
 		"unchanged":          true,
+		"walk_incomplete":    nil,
 		"discovery_refusals": map[string]any{"total": float64(0)},
 	}
 	if problems := conforms(retyped, want); len(problems) == 0 {
@@ -321,6 +348,7 @@ func TestStdioContractConformsDetectsDrift(t *testing.T) {
 	forbidden := map[string]any{
 		"generation_id":      float64(1),
 		"unchanged":          true,
+		"walk_incomplete":    nil,
 		"discovery_refusals": map[string]any{"total": float64(0)},
 		"check_ok":           false,
 	}
@@ -329,11 +357,11 @@ func TestStdioContractConformsDetectsDrift(t *testing.T) {
 	}
 
 	statusWant := contractDoc{
-		Required: map[string]contractType{
+		Required: map[string]typeSpec{
 			"host_contract_version": {"number"},
 			"source_freshness":      {"object"},
 		},
-		Nested: map[string]map[string]contractType{
+		Nested: map[string]map[string]typeSpec{
 			"source_freshness": {
 				"fresh":           {"boolean"},
 				"generation_id":   {"number"},
@@ -342,7 +370,7 @@ func TestStdioContractConformsDetectsDrift(t *testing.T) {
 		},
 	}
 	statusGood := map[string]any{
-		"host_contract_version": float64(2),
+		"host_contract_version": float64(3),
 		"source_freshness": map[string]any{
 			"fresh":           true,
 			"generation_id":   float64(1),
@@ -353,14 +381,14 @@ func TestStdioContractConformsDetectsDrift(t *testing.T) {
 		t.Fatalf("expected valid status doc to conform, got %v", problems)
 	}
 	statusBoolFreshness := map[string]any{
-		"host_contract_version": float64(2),
+		"host_contract_version": float64(3),
 		"source_freshness":      true,
 	}
 	if problems := conforms(statusBoolFreshness, statusWant); len(problems) == 0 {
 		t.Fatal("expected v1 boolean source_freshness to fail conforms")
 	}
 	statusMissingNested := map[string]any{
-		"host_contract_version": float64(2),
+		"host_contract_version": float64(3),
 		"source_freshness": map[string]any{
 			"fresh": true,
 		},
@@ -369,7 +397,7 @@ func TestStdioContractConformsDetectsDrift(t *testing.T) {
 		t.Fatal("expected missing nested source_freshness fields to fail conforms")
 	}
 	statusRetypedNested := map[string]any{
-		"host_contract_version": float64(2),
+		"host_contract_version": float64(3),
 		"source_freshness": map[string]any{
 			"fresh":           "yes",
 			"generation_id":   float64(1),
@@ -399,7 +427,7 @@ func TestStdioContractConformsDetectsDrift(t *testing.T) {
 	}
 }
 
-// TestTheLiveStdioContractReplay replays protocols/devmap/stdio.v2.json against
+// TestTheLiveStdioContractReplay replays protocols/devmap/stdio.v3.json against
 // the real binary: every document the contract names is produced by a real
 // command and checked against it, and the error envelope is shown to be
 // distinguishable from a report.
@@ -407,7 +435,7 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	bin := devmapBinary(t)
 	wantHostContractVersion, contract := loadContract(t)
 	if wantHostContractVersion != HostContractVersion {
-		t.Fatalf("protocols/devmap/stdio.v2.json declares host_contract_version=%d, want HostContractVersion=%d",
+		t.Fatalf("protocols/devmap/stdio.v3.json declares host_contract_version=%d, want HostContractVersion=%d",
 			wantHostContractVersion, HostContractVersion)
 	}
 	home := t.TempDir()
@@ -422,11 +450,11 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 		t.Helper()
 		want, ok := contract[name]
 		if !ok {
-			t.Fatalf("protocols/devmap/stdio.v2.json has no %q document", name)
+			t.Fatalf("protocols/devmap/stdio.v3.json has no %q document", name)
 		}
 		replayed[name] = true
 		if problems := conforms(doc, want); len(problems) > 0 {
-			t.Errorf("%s departs from protocols/devmap/stdio.v2.json: %v\n%v", name, problems, doc)
+			t.Errorf("%s departs from protocols/devmap/stdio.v3.json: %v\n%v", name, problems, doc)
 		}
 	}
 
@@ -536,7 +564,7 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	// Guard against unexercised contract documents.
 	for name := range contract {
 		if !replayed[name] {
-			t.Errorf("protocols/devmap/stdio.v2.json defines %q, but TestTheLiveStdioContractReplay did not replay it", name)
+			t.Errorf("protocols/devmap/stdio.v3.json defines %q, but TestTheLiveStdioContractReplay did not replay it", name)
 		}
 	}
 }

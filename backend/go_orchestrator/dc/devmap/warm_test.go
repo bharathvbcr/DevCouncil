@@ -64,10 +64,10 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 		if len(args) >= 2 && args[1] == "status" {
 			appendLine("cli_status")
 			if mode == "unbuilt" {
-				_, _ = fmt.Fprintf(os.Stdout, `{"db_path":%q,"generation_id":0,"node_count":0,"edge_count":0,"is_fresh":false,"host_contract_version":2,"binary_version":"0.2.5-test","schema_version":0,"expected_schema_version":19,"schema_relation":"missing","reader_ready":false,"query_ready":false,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`+"\n", filepath.Join(repoRoot, ".devcouncil/codeintel/devmap.sqlite"))
+				_, _ = fmt.Fprintf(os.Stdout, `{"db_path":%q,"generation_id":0,"node_count":0,"edge_count":0,"is_fresh":false,"host_contract_version":%d,"binary_version":"0.2.5-test","schema_version":0,"expected_schema_version":19,"schema_relation":"missing","reader_ready":false,"query_ready":false,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`+"\n", filepath.Join(repoRoot, ".devcouncil/codeintel/devmap.sqlite"), HostContractVersion)
 				os.Exit(0)
 			}
-			_, _ = fmt.Fprintf(os.Stdout, `{"db_path":%q,"generation_id":3,"node_count":42,"edge_count":19,"is_fresh":true,"host_contract_version":2,"binary_version":"0.2.5-test","schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`+"\n", filepath.Join(repoRoot, "db.sqlite"))
+			_, _ = fmt.Fprintf(os.Stdout, `{"db_path":%q,"generation_id":3,"node_count":42,"edge_count":19,"is_fresh":true,"host_contract_version":%d,"binary_version":"0.2.5-test","schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`+"\n", filepath.Join(repoRoot, "db.sqlite"), HostContractVersion)
 			os.Exit(0)
 		}
 		if len(args) >= 2 && args[1] == "search" {
