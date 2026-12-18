@@ -691,16 +691,21 @@ pub(crate) fn honesty_lines(summary: &devmap_query::HonestySummary, verbose: boo
         };
         return vec![line];
     }
+    let prefix = if summary.has_warnings() {
+        "warning"
+    } else {
+        "note"
+    };
     summary
         .caveats
         .iter()
         .map(|caveat| {
             if verbose {
-                return format!("warning: {}", caveat.message());
+                return format!("{prefix}: {}", caveat.message());
             }
             if let devmap_query::HonestyCaveat::DepthStop { depth, .. } = caveat {
                 return format!(
-                    "warning: stopped at the requested depth {depth}; raise --depth to walk further"
+                    "{prefix}: stopped at the requested depth {depth}; raise --depth to walk further"
                 );
             }
             let raw = caveat.message();
@@ -710,13 +715,13 @@ pub(crate) fn honesty_lines(summary: &devmap_query::HonestySummary, verbose: boo
             if over_len {
                 let head: String = flat.chars().take(WALK_INCOMPLETE_TEXT_CHARS).collect();
                 format!(
-                    "warning: {}… (full detail: --verbose or --json)",
+                    "{prefix}: {}… (full detail: --verbose or --json)",
                     head.trim_end()
                 )
             } else if multiline {
-                format!("warning: {flat} (full detail: --verbose or --json)")
+                format!("{prefix}: {flat} (full detail: --verbose or --json)")
             } else {
-                format!("warning: {flat}")
+                format!("{prefix}: {flat}")
             }
         })
         .collect()
