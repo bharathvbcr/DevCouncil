@@ -6204,6 +6204,21 @@ path, or `file::symbol` for both `from` and `to`"
                         crate::hybrid::lexical_unavailable_caveat(&err),
                     ));
                 }
+                // dc-grep answers a repository with no published `lexical.bin`
+                // from a bounded live scan (`fallback_used`, nothing indexed)
+                // rather than an error. That scan is not the body index this
+                // fusion is calibrated against: it stops at a file and time
+                // budget, and it reads whatever sits in the tree. `ask` keeps
+                // its documented degradation instead: symbol and call-graph
+                // ranking, with the caveat naming the missing index.
+                Ok(lex_resp) if lex_resp.fallback_used && lex_resp.files_indexed == 0 => {
+                    lex_caveat = Some(crate::honesty::HonestyCaveat::note(
+                        crate::honesty::HonestyCategory::SearchScope,
+                        crate::hybrid::lexical_unavailable_caveat(
+                            "no published index for this repository",
+                        ),
+                    ));
+                }
                 Ok(lex_resp) => {
                     if lex_resp.files_indexed == 0 && lex_resp.fallback_used {
                         lex_caveat = Some(crate::honesty::HonestyCaveat::note(
