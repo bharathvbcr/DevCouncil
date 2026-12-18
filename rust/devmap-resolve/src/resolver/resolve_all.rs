@@ -177,7 +177,13 @@ use super::*;
 /// extraction v141's `property_signature` `JS_ELEMENT_SLOT` facts, so stored
 /// JS/TS and Svelte edges and unresolved classes are stale. (Pull request #667
 /// stamped 28 on its branch; its merge after #663 and #664 takes 30.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "30";
+/// 31: Rust `T::default()` locals type through a visible indexed `#[derive(Default)]`
+/// `Struct`/`Enum`, a literal `Self` binding type substitutes the enclosing
+/// `impl`'s declaring type, and Rust `LocalBinding.element_of` (extraction
+/// v142's loop, iterator-closure and Rayon `par_iter*` element links) resolves
+/// through `rust_collection_element_type`, so stored Rust edges and unresolved
+/// classes are stale. (Pull request #672 did not bump; its merge takes 31.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "31";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
