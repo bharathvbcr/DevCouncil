@@ -338,7 +338,19 @@ impl Resolver {
                     .import_binding_at(family, file, scope, receiver)
                     .filter(|_| !self.is_value_import(file, receiver));
                 match module {
-                    Some((module_file, _)) => self.lookup_in_package(module_file, function),
+                    Some((module_file, _)) => {
+                        if family == LangFamily::JsTs {
+                            self.lookup_module_member_from(
+                                family,
+                                file,
+                                super::rust_site_scope::Site::of(0),
+                                module_file,
+                                function,
+                            )
+                        } else {
+                            self.lookup_in_package(module_file, function)
+                        }
+                    }
                     // `Svc.create()`: a static factory on a type this corpus
                     // declares once.
                     None if self.unique_indexed_type(family, receiver) => {

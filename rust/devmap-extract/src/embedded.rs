@@ -163,6 +163,13 @@ pub(crate) fn permitted_embedded_languages(outer_grammar: &str) -> Vec<&'static 
             }
         }
     }
+    if outer_grammar == "html" {
+        for name in ["javascript", "typescript"] {
+            if !permitted.contains(&name) && is_routable(name) {
+                permitted.push(name);
+            }
+        }
+    }
     permitted
 }
 
@@ -337,6 +344,17 @@ fn collect_regions(root: Node, source: &str) -> Located {
         stack.extend(children.into_iter().rev());
     }
 
+    finalize_located(regions, unterminated)
+}
+
+fn collect_text_regions(source: &str) -> Located {
+    let mut regions: Vec<Region> = Vec::new();
+    let mut unterminated: Vec<Span> = Vec::new();
+    scan_script_elements(source, 0, &mut regions, &mut unterminated);
+    finalize_located(regions, unterminated)
+}
+
+fn finalize_located(mut regions: Vec<Region>, mut unterminated: Vec<Span>) -> Located {
     // Document order regardless of how the walk reached them, so two builds of
     // the same file emit identical payloads (R4).
     regions.sort_by_key(|region| (region.content.start_byte, region.content.end_byte));
@@ -2428,6 +2446,57 @@ pub(crate) fn merge_embedded_scripts(
     };
 
     let located = collect_regions(root, source);
+    merge_located_scripts(
+        extraction,
+        located,
+        source,
+        outer_grammar,
+        &permitted,
+        default,
+        deadline,
+    );
+    absorb_template_expressions(extraction, root, source, default, deadline);
+    reorder_after_merge(extraction);
+}
+
+/// Extract text-scanned `<script>` regions of `source` (for grammarless
+/// standalone HTML files) and merge them into `extraction` under `deadline`.
+pub(crate) fn merge_embedded_scripts_text(
+    extraction: &mut Extraction,
+    source: &str,
+    outer_grammar: &str,
+    deadline: Instant,
+) {
+    let permitted = permitted_embedded_languages(outer_grammar);
+    let Some(default) = permitted.first().copied() else {
+        return;
+    };
+    let Some(_guard) = DepthGuard::enter() else {
+        return;
+    };
+
+    let located = collect_text_regions(source);
+    merge_located_scripts(
+        extraction,
+        located,
+        source,
+        outer_grammar,
+        &permitted,
+        default,
+        deadline,
+    );
+    reorder_after_merge(extraction);
+}
+
+fn merge_located_scripts(
+    extraction: &mut Extraction,
+    located: Located,
+    source: &str,
+    outer_grammar: &str,
+    permitted: &[&'static str],
+    default: &'static str,
+    deadline: Instant,
+) {
     let mut unparsed: Vec<TextRange> = Vec::new();
     let mut diagnostics: Vec<String> = Vec::new();
 
@@ -2458,7 +2527,7 @@ pub(crate) fn merge_embedded_scripts(
     }
 
     for region in &located.regions {
-        let language = match choose_language(region, &permitted, default) {
+        let language = match choose_language(region, permitted, default) {
             Choice::Route(language) => language,
             Choice::Skip => continue,
             Choice::Unparsed(reason) => {
@@ -2581,8 +2650,6 @@ pub(crate) fn merge_embedded_scripts(
 
     extraction.diagnostics.extend(diagnostics);
     fold_unparsed_ranges(&mut extraction.parse_outcome, unparsed);
-    absorb_template_expressions(extraction, root, source, default, deadline);
-    reorder_after_merge(extraction);
 }
 
 /// Merge one region's extraction into the outer one, shifting every span by

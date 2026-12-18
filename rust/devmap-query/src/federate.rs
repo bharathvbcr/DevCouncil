@@ -23,6 +23,11 @@ pub const MAX_FEDERATE_LIMIT: usize = 1000;
 /// Maximum transitive re-export hops followed across repositories before
 /// capping the walk and disclosing the cap in `walk_incomplete_reasons`.
 pub const MAX_REEXPORT_HOPS: usize = 8;
+/// Maximum downstream intra-repo caller hops traced from each proven
+/// cross-repo call or reference site.
+pub const MAX_INTRA_REPO_CALL_HOPS: usize = 4;
+/// Maximum transitive intra-repo caller hits emitted per repository.
+const MAX_TRANSITIVE_CALLER_HITS_PER_REPO: usize = 200;
 
 /// One repository entry in a workspace manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +158,8 @@ pub enum FederatedHitKind {
     ImportAndCall,
     /// Sibling repo both imports a defining repo's module/symbol and references it.
     ImportAndReference,
+    /// Downstream intra-repo caller of a proven cross-repo call or reference site.
+    TransitiveCaller,
     /// Sibling repo explicitly imports a defining repo's module or symbol.
     CrossRepoImport,
     /// Sibling repo calls a matching name in a file that imports a module of a
@@ -869,8 +876,12 @@ pub(crate) enum ExtractionsUnread {
     Failed(String),
 }
 
+/// Maximum parallel worker threads used for per-repository workspace operations,
+/// matching `MAX_SYNC_WORKERS` in `workspace_index.rs`.
+const MAX_WORKSPACE_WORKERS: usize = 8;
+
 /// Bounded worker count for parallel per-repository workspace operations:
-/// `min(available_parallelism, 4)` (capped to `item_count`).
+/// `min(available_parallelism, MAX_WORKSPACE_WORKERS)` (capped to `item_count`).
 pub(crate) fn workspace_worker_count(item_count: usize) -> usize {
     if item_count <= 1 {
         return item_count;
@@ -878,7 +889,7 @@ pub(crate) fn workspace_worker_count(item_count: usize) -> usize {
     let avail = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
-    avail.min(4).min(item_count).max(1)
+    avail.min(MAX_WORKSPACE_WORKERS).min(item_count).max(1)
 }
 
 impl OpenedWorkspace {
@@ -975,7 +986,7 @@ impl OpenedWorkspace {
     }
 
     /// Execute `work` across every declared workspace entry in parallel using
-    /// `std::thread::scope` with at most `min(available_parallelism, 4)`
+    /// `std::thread::scope` with at most `min(available_parallelism, MAX_WORKSPACE_WORKERS)`
     /// workers, returning results in deterministic manifest order.
     pub(crate) fn map_entries_parallel<T, F>(&self, work: F) -> Vec<T>
     where
@@ -1361,6 +1372,11 @@ fn bare_symbol_name(target: &str) -> &str {
             return tail;
         }
     }
+    if let Some((_, tail)) = trimmed.rsplit_once('\\') {
+        if !tail.is_empty() {
+            return tail;
+        }
+    }
     trimmed
 }
 
@@ -1515,12 +1531,12 @@ impl ScanFile {
 
 /// One re-export declaration kept for bounded transitive closure.
 #[derive(Debug, Clone)]
-struct ReexportDecl {
-    repo: String,
-    file_path: String,
-    exported_name: String,
-    local_name: Option<String>,
-    module_specifier: String,
+pub(crate) struct ReexportDecl {
+    pub(crate) repo: String,
+    pub(crate) file_path: String,
+    pub(crate) exported_name: String,
+    pub(crate) local_name: Option<String>,
+    pub(crate) module_specifier: String,
 }
 
 /// One resolved reachability node in a transitive re-export closure.
@@ -1665,7 +1681,7 @@ fn resolve_local_reexport_files<'a>(
 
 /// Resolve a re-export's `module_specifier` to candidate `(repo, file_path)` targets
 /// using `ImportProviders` (cross-repo) and local relative resolution (same-repo).
-fn resolve_reexport_targets(
+pub(crate) fn resolve_reexport_targets(
     decl: &ReexportDecl,
     providers: &crate::engine::ImportProviders,
     repo_files: &BTreeMap<String, BTreeSet<String>>,
@@ -1843,6 +1859,213 @@ fn compute_reexport_closure(
     closure
 }
 
+/// Compute bounded transitive re-export closure directly from precomputed
+/// `resolved_reexport_edges` in `workspace_index.sqlite`.
+///
+/// Preserves exact parity with [`compute_reexport_closure`]: follows named,
+/// renamed, and wildcard re-exports up to [`MAX_REEXPORT_HOPS`] with cycle
+/// detection and returns both the [`ReexportClosure`] and the set of resolved
+/// `reexports.id` rowids.
+fn compute_reexport_closure_from_index(
+    seeds: &[(String, String, String)],
+    reader: &crate::workspace_index::WorkspaceIndexReader,
+) -> Result<(ReexportClosure, BTreeSet<i64>)> {
+    let mut closure = ReexportClosure::default();
+    let mut resolved_ids: BTreeSet<i64> = BTreeSet::new();
+    if seeds.is_empty() {
+        return Ok((closure, resolved_ids));
+    }
+
+    let mut visited: BTreeSet<(String, String, String, String, String, String)> = BTreeSet::new();
+    let mut frontier: Vec<ReexportNode> = Vec::new();
+
+    for (repo, file_path, symbol_name) in seeds {
+        let bare = bare_symbol_name(symbol_name).to_string();
+        let key = (
+            repo.clone(),
+            file_path.clone(),
+            bare.clone(),
+            repo.clone(),
+            file_path.clone(),
+            symbol_name.clone(),
+        );
+        if visited.insert(key) {
+            let node = ReexportNode {
+                repo: repo.clone(),
+                file_path: file_path.clone(),
+                exposed_name: bare,
+                hops: 0,
+                origin_repo: repo.clone(),
+                origin_file: file_path.clone(),
+                origin_symbol: symbol_name.clone(),
+                chain: format!("{repo}:{file_path}"),
+            };
+            closure.nodes.push(node.clone());
+            frontier.push(node);
+        }
+    }
+
+    let mut frontier_ancestors: Vec<BTreeSet<(String, String)>> = frontier
+        .iter()
+        .map(|n| {
+            let mut s = BTreeSet::new();
+            s.insert((n.repo.clone(), n.file_path.clone()));
+            s
+        })
+        .collect();
+
+    while !frontier.is_empty() {
+        let mut next_frontier: Vec<ReexportNode> = Vec::new();
+        let mut next_ancestors: Vec<BTreeSet<(String, String)>> = Vec::new();
+
+        for (current, ancestors) in frontier.into_iter().zip(frontier_ancestors) {
+            let edges = reader.resolved_reexport_edges_from(&current.repo, &current.file_path)?;
+            for edge in edges {
+                let exposed_name = if edge.exported_name == "*" {
+                    current.exposed_name.clone()
+                } else {
+                    let source_name = edge
+                        .local_name
+                        .as_deref()
+                        .unwrap_or(edge.exported_name.as_str());
+                    if !name_matches_target(
+                        source_name,
+                        &current.exposed_name,
+                        bare_symbol_name(&current.exposed_name),
+                    ) {
+                        continue;
+                    }
+                    edge.exported_name.clone()
+                };
+
+                resolved_ids.insert(edge.reexport_id);
+
+                let target_loc = (edge.barrel_repo.clone(), edge.barrel_file.clone());
+                if ancestors.contains(&target_loc) {
+                    closure.cycles_detected += 1;
+                    continue;
+                }
+
+                let next_hops = current.hops + 1;
+                if next_hops > MAX_REEXPORT_HOPS {
+                    closure.depth_capped += 1;
+                    continue;
+                }
+
+                let key = (
+                    edge.barrel_repo.clone(),
+                    edge.barrel_file.clone(),
+                    exposed_name.clone(),
+                    current.origin_repo.clone(),
+                    current.origin_file.clone(),
+                    current.origin_symbol.clone(),
+                );
+                if !visited.insert(key) {
+                    continue;
+                }
+
+                let mut child_ancestors = ancestors.clone();
+                child_ancestors.insert(target_loc);
+                let next_node = ReexportNode {
+                    repo: edge.barrel_repo.clone(),
+                    file_path: edge.barrel_file.clone(),
+                    exposed_name,
+                    hops: next_hops,
+                    origin_repo: current.origin_repo.clone(),
+                    origin_file: current.origin_file.clone(),
+                    origin_symbol: current.origin_symbol.clone(),
+                    chain: format!(
+                        "{} -> {}:{}",
+                        current.chain, edge.barrel_repo, edge.barrel_file
+                    ),
+                };
+                closure.nodes.push(next_node.clone());
+                next_frontier.push(next_node);
+                next_ancestors.push(child_ancestors);
+            }
+        }
+
+        frontier = next_frontier;
+        frontier_ancestors = next_ancestors;
+    }
+
+    Ok((closure, resolved_ids))
+}
+
+/// Bounded multi-hop intra-repo caller traversal starting from proven cross-repo
+/// hit enclosing symbols (`seed_callers`: `(enclosing_symbol, seed_confidence)`).
+fn expand_intra_repo_callers(
+    repo_name: &str,
+    seed_callers: &[(String, f32)],
+    mut lookup_callers: impl FnMut(&str) -> Result<Vec<crate::workspace_index::IntraRepoCallEdge>>,
+) -> Result<Vec<FederatedImpactHit>> {
+    if seed_callers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut visited_symbols: BTreeSet<String> = BTreeSet::new();
+    let mut frontier: Vec<(String, String, f32, usize)> = Vec::new();
+    for (sym, conf) in seed_callers {
+        let bare = bare_symbol_name(sym);
+        if bare.is_empty() {
+            continue;
+        }
+        if visited_symbols.insert(bare.to_string()) {
+            frontier.push((sym.clone(), sym.clone(), *conf, 0));
+        }
+    }
+
+    let mut out: Vec<FederatedImpactHit> = Vec::new();
+    while !frontier.is_empty() && out.len() < MAX_TRANSITIVE_CALLER_HITS_PER_REPO {
+        let mut next_frontier: Vec<(String, String, f32, usize)> = Vec::new();
+        for (current_sym, origin_sym, seed_conf, hop) in frontier {
+            if hop >= MAX_INTRA_REPO_CALL_HOPS {
+                continue;
+            }
+            let callee_bare = crate::workspace_index::index_bare_key(&current_sym);
+            if callee_bare.is_empty() {
+                continue;
+            }
+            let edges = lookup_callers(callee_bare)?;
+            let next_hop = hop + 1;
+            let conf = (seed_conf * 0.85_f32.powi(next_hop as i32)).max(0.55);
+            for edge in edges {
+                if out.len() >= MAX_TRANSITIVE_CALLER_HITS_PER_REPO {
+                    break;
+                }
+                let caller_bare = crate::workspace_index::index_bare_key(&edge.caller_symbol);
+                if caller_bare.is_empty() || caller_bare == callee_bare {
+                    continue;
+                }
+                out.push(FederatedImpactHit {
+                    repo: repo_name.to_string(),
+                    file_path: edge.file_path.clone(),
+                    kind: FederatedHitKind::TransitiveCaller,
+                    confidence: conf,
+                    matched_name: edge.callee_bare_name.clone(),
+                    enclosing_symbol: Some(edge.caller_symbol.clone()),
+                    byte_start: edge.start_byte,
+                    byte_end: edge.end_byte,
+                    evidence: format!(
+                        "transitively calls `{}` (hop {next_hop} downstream of cross-repo hit `{origin_sym}`)",
+                        edge.callee_bare_name
+                    ),
+                });
+                if visited_symbols.insert(caller_bare.to_string()) {
+                    next_frontier.push((
+                        edge.caller_symbol,
+                        origin_sym.clone(),
+                        seed_conf,
+                        next_hop,
+                    ));
+                }
+            }
+        }
+        frontier = next_frontier;
+    }
+
+    Ok(out)
+}
+
 /// The local names a file binds the target to through its imports
 /// (`from m import Foo as Bar`, `use m::Foo as Bar`): the same rule step 2
 /// applies when it matches calls, so what [`ScanFile::keep`] keeps is exactly
@@ -1887,6 +2110,7 @@ fn load_cached_scan_files(
     repo_name: &str,
     target: &str,
     bare: &str,
+    extra_exposed_names: &BTreeSet<String>,
     providers: &crate::engine::ImportProviders,
     defining_repo_names: &BTreeSet<String>,
 ) -> Result<Vec<ScanFile>> {
@@ -1895,23 +2119,33 @@ fn load_cached_scan_files(
     let mut files: BTreeMap<String, ScanFile> = BTreeMap::new();
     let mut seen_import_ids: BTreeSet<i64> = BTreeSet::new();
 
-    // 1. Imports that explicitly name `bare` (or have `bare` as module tail).
-    let named_imports = reader.imports_naming_bare(repo_name, bare)?;
-    for item in named_imports {
-        if !seen_import_ids.insert(item.id) {
-            continue;
+    // 1. Imports that explicitly name `bare` (or any renamed re-export exposed name).
+    let mut import_bare_keys: BTreeSet<String> = BTreeSet::new();
+    import_bare_keys.insert(bare.to_string());
+    for extra in extra_exposed_names {
+        let k = index_bare_key(extra);
+        if !k.is_empty() {
+            import_bare_keys.insert(k.to_string());
         }
-        let entry = files
-            .entry(item.file_path.clone())
-            .or_insert_with(|| ScanFile {
-                file_path: item.file_path,
-                language: item.language,
-                imports: Vec::new(),
-                calls: Vec::new(),
-                references: Vec::new(),
-                reexports: Vec::new(),
-            });
-        entry.imports.push(item.import);
+    }
+    for key in &import_bare_keys {
+        let named_imports = reader.imports_naming_bare(repo_name, key)?;
+        for item in named_imports {
+            if !seen_import_ids.insert(item.id) {
+                continue;
+            }
+            let entry = files
+                .entry(item.file_path.clone())
+                .or_insert_with(|| ScanFile {
+                    file_path: item.file_path,
+                    language: item.language,
+                    imports: Vec::new(),
+                    calls: Vec::new(),
+                    references: Vec::new(),
+                    reexports: Vec::new(),
+                });
+            entry.imports.push(item.import);
+        }
     }
 
     // 2. Imports whose module specifier can reach any defining repository.
@@ -1938,8 +2172,7 @@ fn load_cached_scan_files(
 
     // Collect local aliases per file and the distinct bare keys to query in `symbol_refs`.
     let mut file_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut ref_bare_keys: BTreeSet<String> = BTreeSet::new();
-    ref_bare_keys.insert(bare.to_string());
+    let mut ref_bare_keys: BTreeSet<String> = import_bare_keys;
     for (file_path, scan_file) in &files {
         let aliases = target_aliases(&scan_file.imports, target, bare);
         if !aliases.is_empty() {
@@ -1953,7 +2186,7 @@ fn load_cached_scan_files(
         }
     }
 
-    // 3. Calls and non-call references matching `bare` or any discovered alias.
+    // 3. Calls and non-call references matching `bare`, any renamed re-export, or any discovered alias.
     for key in &ref_bare_keys {
         let refs = reader.symbol_refs_by_bare(repo_name, key)?;
         for item in refs {
@@ -1964,6 +2197,9 @@ fn load_cached_scan_files(
                     call,
                 } => {
                     let wanted = name_matches_target(&call.callee_name, target, bare)
+                        || extra_exposed_names.iter().any(|n| {
+                            name_matches_target(&call.callee_name, n, bare_symbol_name(n))
+                        })
                         || file_aliases.get(&file_path).is_some_and(|aliases| {
                             aliases
                                 .iter()
@@ -1988,6 +2224,9 @@ fn load_cached_scan_files(
                     reference,
                 } => {
                     let wanted = name_matches_target(&reference.name, target, bare)
+                        || extra_exposed_names
+                            .iter()
+                            .any(|n| name_matches_target(&reference.name, n, bare_symbol_name(n)))
                         || file_aliases.get(&file_path).is_some_and(|aliases| {
                             aliases
                                 .iter()
@@ -2066,11 +2305,17 @@ pub fn federate_impact_in(
         Live {
             entry: &'a WorkspaceEntry,
             resolved_root: PathBuf,
+            db_path: PathBuf,
+            generation_id: u32,
+            pending_count: usize,
             files: Vec<ScanFile>,
         },
         Cached {
             entry: &'a WorkspaceEntry,
             resolved_root: PathBuf,
+            db_path: PathBuf,
+            generation_id: u32,
+            pending_count: usize,
             dynamic_import_count: usize,
         },
     }
@@ -2084,6 +2329,9 @@ pub fn federate_impact_in(
         },
         Cached {
             resolved_root: PathBuf,
+            db_path: PathBuf,
+            generation_id: u32,
+            pending_count: usize,
             staleness: Option<FederatedDegradedRepo>,
             definitions: Vec<FederatedDefinition>,
             defines_target: bool,
@@ -2091,6 +2339,9 @@ pub fn federate_impact_in(
         },
         Examined {
             resolved_root: PathBuf,
+            db_path: PathBuf,
+            generation_id: u32,
+            pending_count: usize,
             staleness: Option<FederatedDegradedRepo>,
             definitions: Vec<FederatedDefinition>,
             defines_target: bool,
@@ -2156,6 +2407,9 @@ pub fn federate_impact_in(
                         let defines_target = !definitions.is_empty();
                         return ImpactEntryOutcome::Cached {
                             resolved_root: opened.resolved_root.clone(),
+                            db_path: opened.db_path.clone(),
+                            generation_id: opened.latest_generation,
+                            pending_count: opened.pending_count,
                             staleness,
                             definitions,
                             defines_target,
@@ -2277,6 +2531,9 @@ pub fn federate_impact_in(
         let defines_target = !definitions.is_empty();
         ImpactEntryOutcome::Examined {
             resolved_root: opened.resolved_root,
+            db_path: opened.db_path,
+            generation_id: opened.latest_generation,
+            pending_count: opened.pending_count,
             staleness,
             definitions,
             defines_target,
@@ -2313,6 +2570,9 @@ pub fn federate_impact_in(
             }
             ImpactEntryOutcome::Cached {
                 resolved_root,
+                db_path,
+                generation_id,
+                pending_count,
                 staleness,
                 definitions,
                 defines_target,
@@ -2328,11 +2588,17 @@ pub fn federate_impact_in(
                 queried.push(QueriedRepo::Cached {
                     entry,
                     resolved_root,
+                    db_path,
+                    generation_id,
+                    pending_count,
                     dynamic_import_count,
                 });
             }
             ImpactEntryOutcome::Examined {
                 resolved_root,
+                db_path,
+                generation_id,
+                pending_count,
                 staleness,
                 definitions,
                 defines_target,
@@ -2348,6 +2614,9 @@ pub fn federate_impact_in(
                 queried.push(QueriedRepo::Live {
                     entry,
                     resolved_root,
+                    db_path,
+                    generation_id,
+                    pending_count,
                     files,
                 });
             }
@@ -2384,78 +2653,176 @@ pub fn federate_impact_in(
         }),
         &cached_provided,
     );
-    // Build the file index and re-export declarations across all live-queried
-    // repos, then compute bounded transitive re-export closure from
-    // `defining_repos`.
-    let mut repo_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut reexport_decls: Vec<ReexportDecl> = Vec::new();
-    for repo_item in &queried {
-        if let QueriedRepo::Live { entry, files, .. } = repo_item {
-            let file_set = repo_files.entry(entry.spec.name.clone()).or_default();
-            for ext in files {
-                file_set.insert(ext.file_path.clone());
-                for exp in &ext.reexports {
-                    if let Some(specifier) = &exp.module_specifier {
-                        reexport_decls.push(ReexportDecl {
-                            repo: entry.spec.name.clone(),
-                            file_path: ext.file_path.clone(),
-                            exported_name: exp.exported_name.clone(),
-                            local_name: exp.local_name.clone(),
-                            module_specifier: specifier.clone(),
-                        });
-                    }
-                }
+    // Verify workspace-level generation digest: precomputed cross-repo tables
+    // (`resolved_reexport_edges`, `resolved_provider_links`) are used ONLY when
+    // every admitted repository is cached and the exact snapshot set matches.
+    let live_stamp_strings: Vec<(String, String, String, u32, usize)> = queried
+        .iter()
+        .map(|q| match q {
+            QueriedRepo::Live {
+                entry,
+                resolved_root,
+                db_path,
+                generation_id,
+                pending_count,
+                ..
             }
-        }
-    }
-
-    for d in &defining_repos {
-        repo_files
-            .entry(d.repo.clone())
-            .or_default()
-            .insert(d.file_path.clone());
-    }
+            | QueriedRepo::Cached {
+                entry,
+                resolved_root,
+                db_path,
+                generation_id,
+                pending_count,
+                ..
+            } => (
+                entry.spec.name.clone(),
+                resolved_root.display().to_string(),
+                db_path.display().to_string(),
+                *generation_id,
+                *pending_count,
+            ),
+        })
+        .collect();
+    let live_stamp_refs: Vec<(&str, &str, &str, u32, usize)> = live_stamp_strings
+        .iter()
+        .map(|(n, r, d, g, p)| (n.as_str(), r.as_str(), d.as_str(), *g, *p))
+        .collect();
+    let all_repos_cached = !queried.is_empty()
+        && queried
+            .iter()
+            .all(|q| matches!(q, QueriedRepo::Cached { .. }));
+    let use_precomputed = all_repos_cached
+        && repos_unexamined.is_empty()
+        && cache_reader
+            .as_ref()
+            .is_some_and(|reader| reader.workspace_digest_matches(&live_stamp_refs));
 
     let seed_defs: Vec<(String, String, String)> = defining_repos
         .iter()
         .map(|d| (d.repo.clone(), d.file_path.clone(), d.symbol_name.clone()))
         .collect();
-    let closure = compute_reexport_closure(&seed_defs, &reexport_decls, &providers, &repo_files);
+
+    let (closure, skipped_reexports): (ReexportClosure, usize) = if use_precomputed {
+        let reader = cache_reader
+            .as_ref()
+            .expect("precomputed mode requires an open cache reader");
+        let (closure, resolved_ids) = compute_reexport_closure_from_index(&seed_defs, reader)?;
+        let mut unresolved = 0usize;
+        for q in &queried {
+            let repo_name = match q {
+                QueriedRepo::Live { entry, .. } | QueriedRepo::Cached { entry, .. } => {
+                    entry.spec.name.as_str()
+                }
+            };
+            if let Ok(reexports) = reader.relevant_reexports(repo_name, bare) {
+                for (id, exported_name, local_name) in reexports {
+                    if resolved_ids.contains(&id) {
+                        continue;
+                    }
+                    let relevant = exported_name == "*"
+                        || name_matches_target(&exported_name, target, bare)
+                        || local_name
+                            .as_deref()
+                            .is_some_and(|local| name_matches_target(local, target, bare));
+                    if relevant {
+                        unresolved += 1;
+                    }
+                }
+            }
+        }
+        (closure, unresolved)
+    } else {
+        // Fallback: query-time closure across live repos AND stamp-matching cached
+        // repos (whose v3 `reexports` + `repo_files` tables preserve full metadata).
+        let mut repo_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut reexport_decls: Vec<ReexportDecl> = Vec::new();
+        for repo_item in &queried {
+            match repo_item {
+                QueriedRepo::Live { entry, files, .. } => {
+                    let file_set = repo_files.entry(entry.spec.name.clone()).or_default();
+                    for ext in files {
+                        file_set.insert(ext.file_path.clone());
+                        for exp in &ext.reexports {
+                            if let Some(specifier) = &exp.module_specifier {
+                                reexport_decls.push(ReexportDecl {
+                                    repo: entry.spec.name.clone(),
+                                    file_path: ext.file_path.clone(),
+                                    exported_name: exp.exported_name.clone(),
+                                    local_name: exp.local_name.clone(),
+                                    module_specifier: specifier.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+                QueriedRepo::Cached { entry, .. } => {
+                    if let Some(reader) = &cache_reader {
+                        if let Ok(cached_files) = reader.repo_files_for_repo(&entry.spec.name) {
+                            repo_files
+                                .entry(entry.spec.name.clone())
+                                .or_default()
+                                .extend(cached_files);
+                        }
+                        if let Ok(cached_reexports) =
+                            reader.all_reexports_for_repo(&entry.spec.name)
+                        {
+                            reexport_decls.extend(cached_reexports);
+                        }
+                    }
+                }
+            }
+        }
+
+        for d in &defining_repos {
+            repo_files
+                .entry(d.repo.clone())
+                .or_default()
+                .insert(d.file_path.clone());
+        }
+
+        let closure =
+            compute_reexport_closure(&seed_defs, &reexport_decls, &providers, &repo_files);
+        let mut unresolved = 0usize;
+        for (idx, decl) in reexport_decls.iter().enumerate() {
+            if closure.resolved_decls.contains(&idx) {
+                continue;
+            }
+            let relevant = decl.exported_name == "*"
+                || name_matches_target(&decl.exported_name, target, bare)
+                || decl
+                    .local_name
+                    .as_deref()
+                    .is_some_and(|local| name_matches_target(local, target, bare));
+            if relevant {
+                unresolved += 1;
+            }
+        }
+        (closure, unresolved)
+    };
 
     // Every file (hop-0 definition or hop>=1 resolved re-export barrel) that
     // exposes the target symbol, grouped by repository.
     let mut reachable_by_repo: BTreeMap<String, Vec<&ReexportNode>> = BTreeMap::new();
+    let mut extra_exposed_names: BTreeSet<String> = BTreeSet::new();
     for node in &closure.nodes {
         reachable_by_repo
             .entry(node.repo.clone())
             .or_default()
             .push(node);
+        if node.hops > 0 && !name_matches_target(&node.exposed_name, target, bare) {
+            extra_exposed_names.insert(node.exposed_name.clone());
+        }
     }
     let mut reachable_repo_names: BTreeSet<String> = defining_repo_names.clone();
     reachable_repo_names.extend(reachable_by_repo.keys().cloned());
-
-    // Count only re-exports matching the target (or `*`) that were NOT resolved
-    // by the bounded re-export closure (e.g. pointing to an external/unindexed package).
-    let mut skipped_reexports: usize = 0;
-    for (idx, decl) in reexport_decls.iter().enumerate() {
-        if closure.resolved_decls.contains(&idx) {
-            continue;
-        }
-        let relevant = decl.exported_name == "*"
-            || name_matches_target(&decl.exported_name, target, bare)
-            || decl
-                .local_name
-                .as_deref()
-                .is_some_and(|local| name_matches_target(local, target, bare));
-        if relevant {
-            skipped_reexports += 1;
-        }
-    }
 
     // Step 2: Scan sibling repositories for imports, calls, references, and namesakes.
     let mut hits: Vec<FederatedImpactHit> = Vec::new();
     let mut skipped_dynamic_imports: usize = 0;
     let mut suppressed_multi_definer_files: usize = 0;
+    // Track proven cross-repo hit enclosing symbols per repo to seed bounded
+    // multi-hop intra-repo caller traversal.
+    let mut intra_repo_seeds: BTreeMap<String, Vec<(String, f32)>> = BTreeMap::new();
 
     for repo_item in &queried {
         let entry = match repo_item {
@@ -2485,17 +2852,12 @@ pub fn federate_impact_in(
                 let reader = cache_reader
                     .as_ref()
                     .expect("cached repo requires an open cache reader");
-                if let Ok(reexp_names) = reader.reexport_names(&spec.name, bare) {
-                    skipped_reexports += reexp_names
-                        .iter()
-                        .filter(|name| name_matches_target(name, target, bare) || *name == "*")
-                        .count();
-                }
                 cached_files_storage = load_cached_scan_files(
                     reader,
                     &spec.name,
                     target,
                     bare,
+                    &extra_exposed_names,
                     &providers,
                     &reachable_repo_names,
                 )?;
@@ -2529,20 +2891,41 @@ pub fn federate_impact_in(
                     .any(|n| name_matches_target(n, target, bare))
                     || name_matches_target(specifier, target, bare);
 
-                let provisions: Vec<crate::engine::Provision<'_>> = providers
-                    .providers_of(&spec.name, &ext.file_path, specifier)
-                    .into_iter()
-                    .filter(|provision| {
-                        defining_repo_names.contains(provision.repo)
-                            || reachable_by_repo.contains_key(provision.repo)
-                    })
-                    .collect();
+                let owned_provisions: Vec<crate::workspace_index::CachedProvision> =
+                    if use_precomputed {
+                        let reader = cache_reader
+                            .as_ref()
+                            .expect("precomputed mode requires an open cache reader");
+                        reader
+                            .resolved_providers_of(&spec.name, &ext.file_path, specifier)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|provision| {
+                                defining_repo_names.contains(&provision.repo)
+                                    || reachable_by_repo.contains_key(&provision.repo)
+                            })
+                            .collect()
+                    } else {
+                        providers
+                            .providers_of(&spec.name, &ext.file_path, specifier)
+                            .into_iter()
+                            .filter(|provision| {
+                                defining_repo_names.contains(provision.repo)
+                                    || reachable_by_repo.contains_key(provision.repo)
+                            })
+                            .map(|p| crate::workspace_index::CachedProvision {
+                                repo: p.repo.to_string(),
+                                evidence: p.evidence.to_string(),
+                                reach: p.reach,
+                            })
+                            .collect()
+                    };
                 // Prefer an import that reaches a defining file or resolved
                 // re-export barrel over one that only reaches a defining repository.
-                let matched_provider = provisions
+                let matched_provider = owned_provisions
                     .iter()
                     .find_map(|provision| {
-                        let nodes = reachable_by_repo.get(provision.repo)?;
+                        let nodes = reachable_by_repo.get(&provision.repo)?;
                         // Prefer direct (hop 0) over transitive re-export when both match.
                         nodes
                             .iter()
@@ -2551,25 +2934,26 @@ pub fn federate_impact_in(
                             .map(|node| (provision, Some(*node)))
                     })
                     .or_else(|| {
-                        provisions
+                        owned_provisions
                             .iter()
-                            .find(|provision| defining_repo_names.contains(provision.repo))
+                            .find(|provision| defining_repo_names.contains(&provision.repo))
                             .map(|provision| (provision, None))
                     });
 
                 // If importing through a renamed re-export barrel, also recognize
-                // the barrel's exposed name as an explicit symbol import.
+                // the barrel's exposed name as an explicit symbol import and alias.
                 if let Some((_, Some(node))) = matched_provider {
+                    let exposed_bare = bare_symbol_name(&node.exposed_name);
                     if !imports_target_name
-                        && imp.imported_names.iter().any(|n| {
-                            name_matches_target(
-                                n,
-                                &node.exposed_name,
-                                bare_symbol_name(&node.exposed_name),
-                            )
-                        })
+                        && imp
+                            .imported_names
+                            .iter()
+                            .any(|n| name_matches_target(n, &node.exposed_name, exposed_bare))
                     {
                         imports_target_name = true;
+                        if !exposed_bare.is_empty() && exposed_bare != bare {
+                            imported_aliases.push(exposed_bare.to_string());
+                        }
                     }
                 }
 
@@ -2591,8 +2975,8 @@ pub fn federate_impact_in(
                 }
 
                 if let Some((provision, reached_node)) = matched_provider {
-                    let prov_repo = provision.repo;
-                    let ev = provision.evidence;
+                    let prov_repo = provision.repo.as_str();
+                    let ev = provision.evidence.as_str();
                     let reaches_definition = reached_node.is_some();
                     let (detail, tier) = match reached_node {
                         Some(node) if node.hops == 0 => (
@@ -2731,6 +3115,14 @@ pub fn federate_impact_in(
                             ),
                         )
                     };
+                    if kind == FederatedHitKind::ImportAndCall {
+                        if let Some(enclosing) = &call.caller_symbol {
+                            intra_repo_seeds
+                                .entry(spec.name.clone())
+                                .or_default()
+                                .push((enclosing.clone(), confidence));
+                        }
+                    }
                     hits.push(FederatedImpactHit {
                         repo: spec.name.clone(),
                         file_path: ext.file_path.clone(),
@@ -2778,6 +3170,14 @@ pub fn federate_impact_in(
                             ),
                         )
                     };
+                    if kind == FederatedHitKind::ImportAndReference {
+                        if let Some(enclosing) = &reference.enclosing_symbol {
+                            intra_repo_seeds
+                                .entry(spec.name.clone())
+                                .or_default()
+                                .push((enclosing.clone(), confidence));
+                        }
+                    }
                     hits.push(FederatedImpactHit {
                         repo: spec.name.clone(),
                         file_path: ext.file_path.clone(),
@@ -2789,6 +3189,88 @@ pub fn federate_impact_in(
                         byte_end: reference.span.end_byte,
                         evidence,
                     });
+                }
+            }
+        }
+    }
+
+    // Step 2b: Bounded multi-hop intra-repo caller traversal from proven cross-repo
+    // call/reference sites. Uses `intra_repo_call_edges` in `workspace_index.sqlite`
+    // for cached repositories (zero sibling `devmap.sqlite` reads) and falls back
+    // to on-demand store reads only for live repositories that had proven hits.
+    if !intra_repo_seeds.is_empty() {
+        for repo_item in &queried {
+            let entry = match repo_item {
+                QueriedRepo::Live { entry, .. } | QueriedRepo::Cached { entry, .. } => *entry,
+            };
+            let Some(seeds) = intra_repo_seeds.get(&entry.spec.name) else {
+                continue;
+            };
+            match repo_item {
+                QueriedRepo::Cached { .. } => {
+                    if let Some(reader) = &cache_reader {
+                        let extra = expand_intra_repo_callers(&entry.spec.name, seeds, |callee| {
+                            reader.intra_repo_callers(&entry.spec.name, callee)
+                        })?;
+                        hits.extend(extra);
+                    }
+                }
+                QueriedRepo::Live { .. } => {
+                    if let Ok(opened) = workspace.open_entry(entry) {
+                        let mut by_callee: BTreeMap<
+                            String,
+                            Vec<crate::workspace_index::IntraRepoCallEdge>,
+                        > = BTreeMap::new();
+                        let mut seen_edges: BTreeSet<(String, String, String)> = BTreeSet::new();
+                        let mut total_edges = 0usize;
+                        let _ = workspace.visit_extractions(&opened, |ext| {
+                            if total_edges
+                                >= crate::workspace_index::MAX_INTRA_REPO_CALL_EDGES_PER_REPO
+                            {
+                                return;
+                            }
+                            for call in &ext.calls {
+                                if total_edges
+                                    >= crate::workspace_index::MAX_INTRA_REPO_CALL_EDGES_PER_REPO
+                                {
+                                    break;
+                                }
+                                let bare_callee =
+                                    crate::workspace_index::index_bare_key(&call.callee_name);
+                                if bare_callee.is_empty() {
+                                    continue;
+                                }
+                                let Some(caller) = call
+                                    .caller_symbol
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                else {
+                                    continue;
+                                };
+                                if seen_edges.insert((
+                                    caller.to_string(),
+                                    bare_callee.to_string(),
+                                    ext.file_path.clone(),
+                                )) {
+                                    total_edges += 1;
+                                    by_callee.entry(bare_callee.to_string()).or_default().push(
+                                        crate::workspace_index::IntraRepoCallEdge {
+                                            caller_symbol: caller.to_string(),
+                                            callee_bare_name: bare_callee.to_string(),
+                                            file_path: ext.file_path.clone(),
+                                            start_byte: call.span.start_byte,
+                                            end_byte: call.span.end_byte,
+                                        },
+                                    );
+                                }
+                            }
+                        });
+                        let extra = expand_intra_repo_callers(&entry.spec.name, seeds, |callee| {
+                            Ok(by_callee.get(callee).cloned().unwrap_or_default())
+                        })?;
+                        hits.extend(extra);
+                    }
                 }
             }
         }
@@ -3043,8 +3525,9 @@ pub fn federate_clones_in(
 }
 
 /// Group exact, structural, and near code clones (whole symbols and/or
-/// sub-function AST blocks) across an already-opened workspace, opening one
-/// SQLite store at a time and dropping it before opening the next.
+/// sub-function AST blocks) across an already-opened workspace, opening and
+/// filtering stores in parallel with a bounded worker pool and merging in
+/// deterministic manifest order.
 pub fn federate_clones_in_with_options(
     workspace: &OpenedWorkspace,
     options: FederatedCloneOptions,
@@ -3070,70 +3553,145 @@ pub fn federate_clones_in_with_options(
         CloneGranularity::Blocks | CloneGranularity::All
     );
 
-    let mut repos_degraded: Vec<FederatedDegradedRepo> = Vec::new();
-    let mut repos_unexamined: Vec<String> = Vec::new();
-    let mut repos_queried: usize = 0;
-    let mut unsigned_symbols: usize = 0;
-    let mut all_candidates: Vec<CloneCandidate> = Vec::new();
+    enum CloneEntryOutcome {
+        Refused(FederatedDegradedRepo),
+        Failed {
+            repo: String,
+            staleness: Option<FederatedDegradedRepo>,
+            degraded: FederatedDegradedRepo,
+        },
+        Examined {
+            staleness: Option<FederatedDegradedRepo>,
+            signed_symbols: usize,
+            unsigned_symbols: usize,
+            candidates: Vec<CloneCandidate>,
+        },
+    }
 
-    for entry in &workspace.entries {
-        let opened = match workspace.open_entry(entry) {
-            Ok(opened) => opened,
-            Err(refused) => {
-                repos_unexamined.push(refused.repo.clone());
-                repos_degraded.push(refused);
-                continue;
-            }
-        };
-        if let Some(stale_reason) = &opened.staleness_reason {
-            repos_degraded.push(FederatedDegradedRepo {
-                repo: opened.spec.name.clone(),
-                root: opened.resolved_root.display().to_string(),
-                db_path: opened.db_path.display().to_string(),
-                degraded_reason: stale_reason.clone(),
+    let outcomes = workspace.map_entries_parallel(|entry| {
+        if let Some(why) = workspace.bound.spent() {
+            return CloneEntryOutcome::Refused(FederatedDegradedRepo {
+                repo: entry.spec.name.clone(),
+                root: entry.spec.root.display().to_string(),
+                db_path: String::new(),
+                degraded_reason: format!("not examined: {why} before this repository was reached"),
             });
         }
+        let opened = match workspace.open_entry(entry) {
+            Ok(opened) => opened,
+            Err(refused) => return CloneEntryOutcome::Refused(refused),
+        };
+        let staleness =
+            opened
+                .staleness_reason
+                .as_ref()
+                .map(|stale_reason| FederatedDegradedRepo {
+                    repo: opened.spec.name.clone(),
+                    root: opened.resolved_root.display().to_string(),
+                    db_path: opened.db_path.display().to_string(),
+                    degraded_reason: stale_reason.clone(),
+                });
         let (mut candidates, unsigned) = match opened.store.latest_clone_candidates() {
             Ok(pair) => pair,
             Err(err) => {
-                repos_unexamined.push(opened.spec.name.clone());
-                repos_degraded.push(FederatedDegradedRepo {
+                let degraded = FederatedDegradedRepo {
                     repo: opened.spec.name.clone(),
                     root: opened.resolved_root.display().to_string(),
                     db_path: opened.db_path.display().to_string(),
                     degraded_reason: format!("clone candidates could not be read: {err}"),
-                });
-                continue;
+                };
+                return CloneEntryOutcome::Failed {
+                    repo: opened.spec.name.clone(),
+                    staleness,
+                    degraded,
+                };
             }
         };
         if load_blocks {
             match opened.store.latest_clone_block_candidates() {
                 Ok(blocks) => candidates.extend(blocks),
                 Err(err) => {
-                    repos_unexamined.push(opened.spec.name.clone());
-                    repos_degraded.push(FederatedDegradedRepo {
+                    let degraded = FederatedDegradedRepo {
                         repo: opened.spec.name.clone(),
                         root: opened.resolved_root.display().to_string(),
                         db_path: opened.db_path.display().to_string(),
                         degraded_reason: format!("clone block candidates could not be read: {err}"),
-                    });
-                    continue;
+                    };
+                    return CloneEntryOutcome::Failed {
+                        repo: opened.spec.name.clone(),
+                        staleness,
+                        degraded,
+                    };
                 }
             }
         }
-        repos_queried += 1;
-        unsigned_symbols += unsigned;
+        // Explicitly drop the opened store before returning filtered candidates.
+        drop(opened);
+
+        let mut repo_signed_symbols: usize = 0;
+        let mut filtered: Vec<CloneCandidate> = Vec::with_capacity(candidates.len());
         for mut candidate in candidates {
             if !options.include_tests
                 && devmap_extract::languages::is_test_path(&candidate.file_path)
             {
                 continue;
             }
+            if !candidate.is_block {
+                repo_signed_symbols += 1;
+            }
+            if candidate.nodes < options.min_nodes {
+                continue;
+            }
             candidate.repo = Some(entry.spec.name.clone());
-            all_candidates.push(candidate);
+            filtered.push(candidate);
         }
-        // Explicitly drop the opened store before opening the next sibling store.
-        drop(opened);
+        CloneEntryOutcome::Examined {
+            staleness,
+            signed_symbols: repo_signed_symbols,
+            unsigned_symbols: unsigned,
+            candidates: filtered,
+        }
+    });
+
+    let mut repos_degraded: Vec<FederatedDegradedRepo> = Vec::new();
+    let mut repos_unexamined: Vec<String> = Vec::new();
+    let mut repos_queried: usize = 0;
+    let mut total_signed_symbols: usize = 0;
+    let mut unsigned_symbols: usize = 0;
+    let mut all_candidates: Vec<CloneCandidate> = Vec::new();
+
+    for outcome in outcomes {
+        match outcome {
+            CloneEntryOutcome::Refused(refused) => {
+                repos_unexamined.push(refused.repo.clone());
+                repos_degraded.push(refused);
+            }
+            CloneEntryOutcome::Failed {
+                repo,
+                staleness,
+                degraded,
+            } => {
+                if let Some(stale) = staleness {
+                    repos_degraded.push(stale);
+                }
+                repos_unexamined.push(repo);
+                repos_degraded.push(degraded);
+            }
+            CloneEntryOutcome::Examined {
+                staleness,
+                signed_symbols,
+                unsigned_symbols: unsigned,
+                candidates,
+            } => {
+                if let Some(stale) = staleness {
+                    repos_degraded.push(stale);
+                }
+                repos_queried += 1;
+                total_signed_symbols += signed_symbols;
+                unsigned_symbols += unsigned;
+                all_candidates.extend(candidates);
+            }
+        }
     }
 
     let include_near = options.kind.is_none() || options.kind == Some(CloneKind::Near);
@@ -3241,7 +3799,7 @@ pub fn federate_clones_in_with_options(
         repos_unexamined,
         walk_incomplete,
         walk_incomplete_reasons,
-        signed_symbols: summary.signed_symbols,
+        signed_symbols: total_signed_symbols,
         unsigned_symbols: summary.unsigned_symbols,
         truncated,
         total,
@@ -3575,9 +4133,390 @@ fn federate_dead_in_with_limits(
         );
     }
 
+    // Open the materialized workspace index cache strictly read-only if present
+    // and valid; repositories whose live stamp matches reuse cached `Provided`
+    // declarations without walking their directory trees for manifests.
+    let cache_reader =
+        crate::workspace_index::WorkspaceIndexReader::open_read_only(workspace.manifest_path());
+    let cache_lock = std::sync::Mutex::new(cache_reader);
+
+    // Shared atomic ceilings so parallel workers stop buffering supergraph
+    // projections and reading edges as soon as confirmed repositories exceed
+    // `limits.max_nodes` or `limits.max_edges`.
+    let atomic_confirmed_nodes = std::sync::atomic::AtomicUsize::new(0);
+    let atomic_confirmed_edges = std::sync::atomic::AtomicUsize::new(0);
+    let supergraph_ceiling_hit = std::sync::atomic::AtomicBool::new(false);
+
+    enum DeadSupergraphPart {
+        Ready {
+            extractions: Vec<devmap_extract::model::Extraction>,
+            edges: Vec<devmap_resolve::model::ResolvedEdge>,
+        },
+        SkippedCeiling,
+        BudgetStopped(String),
+        EdgeReadFailed(String),
+        EdgeDecodeFailed(String),
+    }
+
+    struct DeadRepoExamined {
+        repo: String,
+        resolved_root: PathBuf,
+        staleness: Option<FederatedDegradedRepo>,
+        cached_provided: Option<crate::engine::workspace::Provided>,
+        gen_counts: Option<(usize, usize)>,
+        repo_symbol_count: usize,
+        skipped_dynamic_imports: usize,
+        scan_files: Vec<DeadScanFile>,
+        file_languages: Vec<(String, String)>,
+        symbol_kinds: Vec<(String, String)>,
+        symbol_kinds_by_file_bare: Vec<(String, String, String)>,
+        exported_seeds: Vec<(String, String)>,
+        candidates: Vec<(String, String, String)>,
+        exempt_rows: Vec<(String, String, Option<String>)>,
+        internal_dead_symbols: Vec<FederatedInternalDeadSymbol>,
+        supergraph: DeadSupergraphPart,
+    }
+
+    enum DeadRepoOutcome {
+        StoppedBeforeOpen {
+            repo: String,
+            root: String,
+            why: &'static str,
+        },
+        Refused {
+            refused: FederatedDegradedRepo,
+            budget_why: Option<&'static str>,
+        },
+        DeadRowsFailed {
+            repo: String,
+            staleness: Option<FederatedDegradedRepo>,
+            degraded: FederatedDegradedRepo,
+        },
+        ExtractionsFailed {
+            repo: String,
+            staleness: Option<FederatedDegradedRepo>,
+            degraded: FederatedDegradedRepo,
+            budget_why: Option<&'static str>,
+        },
+        Examined(Box<DeadRepoExamined>),
+    }
+
+    let outcomes = workspace.map_entries_parallel(|entry| {
+        if let Some(why) = workspace.bound.spent() {
+            return DeadRepoOutcome::StoppedBeforeOpen {
+                repo: entry.spec.name.clone(),
+                root: entry.spec.root.display().to_string(),
+                why,
+            };
+        }
+
+        let opened = match workspace.open_entry(entry) {
+            Ok(opened) => opened,
+            Err(refused) => {
+                return DeadRepoOutcome::Refused {
+                    refused,
+                    budget_why: workspace.bound.spent(),
+                };
+            }
+        };
+
+        let staleness =
+            opened
+                .staleness_reason
+                .as_ref()
+                .map(|stale_reason| FederatedDegradedRepo {
+                    repo: opened.spec.name.clone(),
+                    root: opened.resolved_root.display().to_string(),
+                    db_path: opened.db_path.display().to_string(),
+                    degraded_reason: stale_reason.clone(),
+                });
+
+        // Reuse cached provider metadata from `workspace_index.sqlite` when the
+        // repository's live `(root, db, generation_id, pending_count)` matches.
+        let cached_provided = {
+            let guard = cache_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.as_ref().and_then(|reader| {
+                reader
+                    .repo_stamp_matches(
+                        &entry.spec.name,
+                        &opened.resolved_root,
+                        &opened.db_path,
+                        opened.latest_generation,
+                        opened.pending_count,
+                    )
+                    .and_then(|_| reader.repo_provided(&entry.spec.name))
+            })
+        };
+
+        let collect_candidates = source_repo.is_none_or(|src| entry.spec.name == src);
+        let dead_rows = if collect_candidates {
+            match opened.store.latest_dead_symbols() {
+                Ok(rows) => rows,
+                Err(err) => {
+                    return DeadRepoOutcome::DeadRowsFailed {
+                        repo: opened.spec.name.clone(),
+                        staleness,
+                        degraded: FederatedDegradedRepo {
+                            repo: opened.spec.name.clone(),
+                            root: opened.resolved_root.display().to_string(),
+                            db_path: opened.db_path.display().to_string(),
+                            degraded_reason: format!("dead symbols could not be read: {err}"),
+                        },
+                    };
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        let gen_counts = opened
+            .store
+            .latest_generation_counts(opened.latest_generation)
+            .ok();
+
+        // Check whether supergraph payloads should even be projected for this
+        // repository; if confirmed repos plus this repo's estimate already blow
+        // `limits.max_nodes` or `limits.max_edges`, skip supergraph retention.
+        let mut keep_supergraph = !supergraph_ceiling_hit
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && workspace.bound.spent().is_none();
+        if keep_supergraph {
+            if let Some((node_count, edge_count)) = gen_counts {
+                let est_nodes = atomic_confirmed_nodes
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(node_count);
+                let est_edges = atomic_confirmed_edges
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(edge_count);
+                if est_nodes > limits.max_nodes || est_edges > limits.max_edges {
+                    keep_supergraph = false;
+                }
+            }
+        }
+
+        // Stream extractions one file at a time so full `Vec<Extraction>`
+        // payloads are never held in memory across repositories.
+        let mut repo_symbol_count = 0usize;
+        let mut repo_dynamic_imports = 0usize;
+        let mut scan_files: Vec<DeadScanFile> = Vec::new();
+        let mut repo_file_languages: Vec<(String, String)> = Vec::new();
+        let mut repo_file_lang_map: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut repo_symbol_kinds: Vec<(String, String)> = Vec::new();
+        let mut repo_symbol_kinds_bare: Vec<(String, String, String)> = Vec::new();
+        let mut repo_exported_seeds: Vec<(String, String)> = Vec::new();
+        let mut repo_supergraph_extractions: Vec<devmap_extract::model::Extraction> = Vec::new();
+
+        let visit_res = workspace.visit_extractions(&opened, |ext| {
+            let lang_lower = ext.language.to_ascii_lowercase();
+            repo_file_languages.push((ext.file_path.clone(), lang_lower.clone()));
+            repo_file_lang_map.insert(ext.file_path.clone(), lang_lower);
+
+            for sym in &ext.symbols {
+                if sym.kind != devmap_extract::model::SymbolKind::File {
+                    repo_symbol_count += 1;
+                    let kind_str = sym.kind.as_str().to_string();
+                    repo_symbol_kinds.push((sym.qualified_name.clone(), kind_str.clone()));
+                    repo_symbol_kinds_bare.push((
+                        ext.file_path.clone(),
+                        sym.name.clone(),
+                        kind_str,
+                    ));
+                    if sym.is_exported {
+                        repo_exported_seeds
+                            .push((ext.file_path.clone(), sym.qualified_name.clone()));
+                    }
+                }
+            }
+
+            let (file, dyn_count) = DeadScanFile::from_extraction(&ext);
+            repo_dynamic_imports += dyn_count;
+            scan_files.push(file);
+
+            if keep_supergraph {
+                if supergraph_ceiling_hit.load(std::sync::atomic::Ordering::Relaxed) {
+                    keep_supergraph = false;
+                    repo_supergraph_extractions.clear();
+                } else {
+                    let compact = ext.into_liveness_projection();
+                    repo_supergraph_extractions.push(namespace_extraction_for_supergraph(
+                        &entry.spec.name,
+                        compact,
+                    ));
+                }
+            }
+            // Full `Extraction` is dropped here at the end of each streamed row.
+        });
+
+        if let Err(unread) = visit_res {
+            let (degraded_reason, budget_why) = match unread {
+                ExtractionsUnread::Failed(err) => (
+                    format!("stored extractions could not be decoded: {err}"),
+                    None,
+                ),
+                ExtractionsUnread::Stopped(why) => (
+                    format!("not examined: {why} while its extractions were being read"),
+                    Some(why),
+                ),
+            };
+            return DeadRepoOutcome::ExtractionsFailed {
+                repo: opened.spec.name.clone(),
+                staleness,
+                degraded: FederatedDegradedRepo {
+                    repo: opened.spec.name.clone(),
+                    root: opened.resolved_root.display().to_string(),
+                    db_path: opened.db_path.display().to_string(),
+                    degraded_reason,
+                },
+                budget_why,
+            };
+        }
+
+        // Partition dead_rows into exported candidates, internal dead symbols,
+        // and exempt population inside the worker.
+        let mut repo_candidates: Vec<(String, String, String)> = Vec::new();
+        let mut repo_exempt_rows: Vec<(String, String, Option<String>)> = Vec::new();
+        let mut repo_internal_dead: Vec<FederatedInternalDeadSymbol> = Vec::new();
+        for row in dead_rows {
+            if is_exported_not_examined(&row) {
+                let lang = repo_file_lang_map
+                    .get(&row.file_path)
+                    .cloned()
+                    .unwrap_or_default();
+                repo_exempt_rows.push((row.file_path.clone(), lang, row.exemption_reason.clone()));
+                repo_candidates.push((
+                    row.file_path,
+                    row.symbol_name,
+                    row.exemption_reason.unwrap_or_else(|| {
+                        devmap_analyze::EXPORTED_NOT_EXAMINED_REASON.to_string()
+                    }),
+                ));
+            } else if row.is_exempt {
+                let lang = repo_file_lang_map
+                    .get(&row.file_path)
+                    .cloned()
+                    .unwrap_or_default();
+                repo_exempt_rows.push((row.file_path, lang, row.exemption_reason));
+            } else {
+                repo_internal_dead.push(FederatedInternalDeadSymbol {
+                    repo: entry.spec.name.clone(),
+                    file_path: row.file_path,
+                    symbol_name: row.symbol_name,
+                    confidence: row.confidence,
+                    exemption_reason: row.exemption_reason,
+                    evidence: row.evidence,
+                });
+            }
+        }
+
+        // Update confirmed node count across workers; trip the shared ceiling
+        // flag if confirmed repositories already exceed `limits.max_nodes`.
+        let prev_nodes = atomic_confirmed_nodes
+            .fetch_add(repo_symbol_count, std::sync::atomic::Ordering::Relaxed);
+        if prev_nodes.saturating_add(repo_symbol_count) > limits.max_nodes {
+            supergraph_ceiling_hit.store(true, std::sync::atomic::Ordering::Relaxed);
+            keep_supergraph = false;
+            repo_supergraph_extractions.clear();
+        }
+        if let Some((gen_nodes, gen_edges)) = gen_counts {
+            let cur_edges = atomic_confirmed_edges.load(std::sync::atomic::Ordering::Relaxed);
+            if prev_nodes.saturating_add(gen_nodes) > limits.max_nodes
+                || cur_edges.saturating_add(gen_edges) > limits.max_edges
+            {
+                keep_supergraph = false;
+                repo_supergraph_extractions.clear();
+            }
+        }
+
+        let supergraph = if !keep_supergraph
+            || supergraph_ceiling_hit.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            repo_supergraph_extractions.clear();
+            DeadSupergraphPart::SkippedCeiling
+        } else if let Some(why) = workspace.bound.spent() {
+            repo_supergraph_extractions.clear();
+            DeadSupergraphPart::BudgetStopped(format!(
+                "supergraph assembly stopped early: {why} before reading edges for {}",
+                entry.spec.name
+            ))
+        } else {
+            match opened.store.latest_edges(0.0) {
+                Ok(stored_edges) => {
+                    let edge_len = stored_edges.len();
+                    let prev_edges = atomic_confirmed_edges
+                        .fetch_add(edge_len, std::sync::atomic::Ordering::Relaxed);
+                    if prev_edges.saturating_add(edge_len) > limits.max_edges {
+                        supergraph_ceiling_hit.store(true, std::sync::atomic::Ordering::Relaxed);
+                        repo_supergraph_extractions.clear();
+                        DeadSupergraphPart::SkippedCeiling
+                    } else {
+                        let mut resolved_edges = Vec::with_capacity(edge_len);
+                        let mut decode_err: Option<String> = None;
+                        for stored in stored_edges {
+                            match stored_edge_to_namespaced_resolved(&entry.spec.name, stored) {
+                                Ok(resolved) => resolved_edges.push(resolved),
+                                Err(err) => {
+                                    decode_err = Some(format!(
+                                        "stored edges for {} could not be decoded: {err}",
+                                        entry.spec.name
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(reason) = decode_err {
+                            repo_supergraph_extractions.clear();
+                            DeadSupergraphPart::EdgeDecodeFailed(reason)
+                        } else {
+                            DeadSupergraphPart::Ready {
+                                extractions: repo_supergraph_extractions,
+                                edges: resolved_edges,
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    repo_supergraph_extractions.clear();
+                    DeadSupergraphPart::EdgeReadFailed(format!(
+                        "stored edges for {} could not be read: {err}",
+                        entry.spec.name
+                    ))
+                }
+            }
+        };
+
+        let resolved_root = opened.resolved_root.clone();
+        // Explicitly drop the opened store before returning worker results.
+        drop(opened);
+
+        DeadRepoOutcome::Examined(Box::new(DeadRepoExamined {
+            repo: entry.spec.name.clone(),
+            resolved_root,
+            staleness,
+            cached_provided,
+            gen_counts,
+            repo_symbol_count,
+            skipped_dynamic_imports: repo_dynamic_imports,
+            scan_files,
+            file_languages: repo_file_languages,
+            symbol_kinds: repo_symbol_kinds,
+            symbol_kinds_by_file_bare: repo_symbol_kinds_bare,
+            exported_seeds: repo_exported_seeds,
+            candidates: repo_candidates,
+            exempt_rows: repo_exempt_rows,
+            internal_dead_symbols: repo_internal_dead,
+            supergraph,
+        }))
+    });
+
+    // Merge worker outcomes in deterministic manifest order.
     let mut repos_degraded: Vec<FederatedDegradedRepo> = Vec::new();
     let mut repos_unexamined: Vec<String> = Vec::new();
     let mut queried: Vec<(String, PathBuf, Vec<DeadScanFile>)> = Vec::new();
+    let mut cached_provided_map: BTreeMap<String, crate::engine::workspace::Provided> =
+        BTreeMap::new();
     // Candidate exported-exempt symbols: `(repo, file_path, symbol_name, exemption_reason)`.
     let mut candidates: Vec<(String, String, String, String)> = Vec::new();
     // All exported non-File symbols across queried repos for supergraph call synthesis:
@@ -3604,29 +4543,31 @@ fn federate_dead_in_with_limits(
 
     let mut skipped_dynamic_imports: usize = 0;
 
-    for entry in &workspace.entries {
-        if let Some(why) = workspace.bound.spent() {
-            if supergraph_budget_reason.is_none() {
-                supergraph_budget_reason = Some(format!(
-                    "supergraph assembly stopped early: {why} before all repositories were examined"
-                ));
+    for outcome in outcomes {
+        match outcome {
+            DeadRepoOutcome::StoppedBeforeOpen { repo, root, why } => {
+                if supergraph_budget_reason.is_none() {
+                    supergraph_budget_reason = Some(format!(
+                        "supergraph assembly stopped early: {why} before all repositories were examined"
+                    ));
+                }
+                supergraph_extractions.clear();
+                supergraph_edges.clear();
+                repos_unexamined.push(repo.clone());
+                repos_degraded.push(FederatedDegradedRepo {
+                    repo,
+                    root,
+                    db_path: String::new(),
+                    degraded_reason: format!(
+                        "not examined: {why} before this repository was reached"
+                    ),
+                });
             }
-            supergraph_extractions.clear();
-            supergraph_edges.clear();
-            repos_unexamined.push(entry.spec.name.clone());
-            repos_degraded.push(FederatedDegradedRepo {
-                repo: entry.spec.name.clone(),
-                root: entry.spec.root.display().to_string(),
-                db_path: String::new(),
-                degraded_reason: format!("not examined: {why} before this repository was reached"),
-            });
-            continue;
-        }
-
-        let opened = match workspace.open_entry(entry) {
-            Ok(opened) => opened,
-            Err(refused) => {
-                if let Some(why) = workspace.bound.spent() {
+            DeadRepoOutcome::Refused {
+                refused,
+                budget_why,
+            } => {
+                if let Some(why) = budget_why {
                     if supergraph_budget_reason.is_none() {
                         supergraph_budget_reason = Some(format!(
                             "supergraph assembly stopped early: {why} before all repositories were examined"
@@ -3637,255 +4578,191 @@ fn federate_dead_in_with_limits(
                 }
                 repos_unexamined.push(refused.repo.clone());
                 repos_degraded.push(refused);
-                continue;
             }
-        };
-        if let Some(stale_reason) = &opened.staleness_reason {
-            repos_degraded.push(FederatedDegradedRepo {
-                repo: opened.spec.name.clone(),
-                root: opened.resolved_root.display().to_string(),
-                db_path: opened.db_path.display().to_string(),
-                degraded_reason: stale_reason.clone(),
-            });
-        }
-        let collect_candidates = source_repo.is_none_or(|src| entry.spec.name == src);
-        let dead_rows = if collect_candidates {
-            match opened.store.latest_dead_symbols() {
-                Ok(rows) => rows,
-                Err(err) => {
-                    repos_unexamined.push(opened.spec.name.clone());
-                    repos_degraded.push(FederatedDegradedRepo {
-                        repo: opened.spec.name.clone(),
-                        root: opened.resolved_root.display().to_string(),
-                        db_path: opened.db_path.display().to_string(),
-                        degraded_reason: format!("dead symbols could not be read: {err}"),
-                    });
-                    continue;
+            DeadRepoOutcome::DeadRowsFailed {
+                repo,
+                staleness,
+                degraded,
+            } => {
+                if let Some(stale) = staleness {
+                    repos_degraded.push(stale);
                 }
+                repos_unexamined.push(repo);
+                repos_degraded.push(degraded);
             }
-        } else {
-            Vec::new()
-        };
-
-        // Pre-check generation symbol/edge counts before materializing supergraph
-        // payloads so an oversized workspace refuses early without peaking memory.
-        if supergraph_refused_reason.is_none() && supergraph_budget_reason.is_none() {
-            if let Ok((node_count, edge_count)) = opened
-                .store
-                .latest_generation_counts(opened.latest_generation)
-            {
-                let projected_nodes = supergraph_symbol_count.saturating_add(node_count);
-                let projected_edges = supergraph_edges.len().saturating_add(edge_count);
-                if projected_nodes > limits.max_nodes {
-                    supergraph_refused_reason = Some(format!(
-                        "the merged workspace call graph exceeded {} distinct symbols, so no component scan ran",
-                        limits.max_nodes
-                    ));
-                    supergraph_extractions.clear();
-                    supergraph_edges.clear();
-                } else if projected_edges > limits.max_edges {
-                    supergraph_refused_reason = Some(format!(
-                        "the merged workspace graph exceeded {} edges (memory ceiling), so no component or unwired scan ran",
-                        limits.max_edges
-                    ));
-                    supergraph_extractions.clear();
-                    supergraph_edges.clear();
+            DeadRepoOutcome::ExtractionsFailed {
+                repo,
+                staleness,
+                degraded,
+                budget_why,
+            } => {
+                if let Some(stale) = staleness {
+                    repos_degraded.push(stale);
                 }
-            }
-        }
-
-        let extractions = match workspace.read_extractions(&opened) {
-            Ok(extractions) => extractions,
-            Err(unread) => {
-                let degraded_reason = match unread {
-                    ExtractionsUnread::Failed(err) => {
-                        format!("stored extractions could not be decoded: {err}")
-                    }
-                    ExtractionsUnread::Stopped(why) => {
-                        if supergraph_budget_reason.is_none() {
-                            supergraph_budget_reason = Some(format!(
-                                "supergraph assembly stopped early: {why} while reading extractions"
-                            ));
-                        }
-                        supergraph_extractions.clear();
-                        supergraph_edges.clear();
-                        format!("not examined: {why} while its extractions were being read")
-                    }
-                };
-                repos_unexamined.push(opened.spec.name.clone());
-                repos_degraded.push(FederatedDegradedRepo {
-                    repo: opened.spec.name.clone(),
-                    root: opened.resolved_root.display().to_string(),
-                    db_path: opened.db_path.display().to_string(),
-                    degraded_reason,
-                });
-                continue;
-            }
-        };
-
-        // Record file languages, symbol kinds, and exported seeds from extractions.
-        let mut repo_symbol_count = 0usize;
-        let mut scan_files = Vec::with_capacity(extractions.len());
-        for ext in &extractions {
-            file_languages.insert(
-                (entry.spec.name.clone(), ext.file_path.clone()),
-                ext.language.to_ascii_lowercase(),
-            );
-            for sym in &ext.symbols {
-                if sym.kind != devmap_extract::model::SymbolKind::File {
-                    repo_symbol_count += 1;
-                    let kind_str = sym.kind.as_str().to_string();
-                    symbol_kinds.insert(
-                        (entry.spec.name.clone(), sym.qualified_name.clone()),
-                        kind_str.clone(),
-                    );
-                    symbol_kinds_by_file_bare.insert(
-                        (
-                            entry.spec.name.clone(),
-                            ext.file_path.clone(),
-                            sym.name.clone(),
-                        ),
-                        kind_str,
-                    );
-                    if sym.is_exported {
-                        all_exported_seeds.push((
-                            entry.spec.name.clone(),
-                            ext.file_path.clone(),
-                            sym.qualified_name.clone(),
+                if let Some(why) = budget_why {
+                    if supergraph_budget_reason.is_none() {
+                        supergraph_budget_reason = Some(format!(
+                            "supergraph assembly stopped early: {why} while reading extractions"
                         ));
                     }
+                    supergraph_extractions.clear();
+                    supergraph_edges.clear();
                 }
+                repos_unexamined.push(repo);
+                repos_degraded.push(degraded);
             }
-            let (file, dyn_count) = DeadScanFile::from_extraction(ext);
-            skipped_dynamic_imports += dyn_count;
-            scan_files.push(file);
-        }
+            DeadRepoOutcome::Examined(examined) => {
+                let DeadRepoExamined {
+                    repo,
+                    resolved_root,
+                    staleness,
+                    cached_provided,
+                    gen_counts,
+                    repo_symbol_count,
+                    skipped_dynamic_imports: repo_dyn,
+                    scan_files,
+                    file_languages: repo_file_langs,
+                    symbol_kinds: repo_sym_kinds,
+                    symbol_kinds_by_file_bare: repo_sym_kinds_bare,
+                    exported_seeds,
+                    candidates: repo_candidates,
+                    exempt_rows: repo_exempt,
+                    internal_dead_symbols: repo_internal,
+                    supergraph,
+                } = *examined;
+                if let Some(stale) = staleness {
+                    repos_degraded.push(stale);
+                }
+                if let Some(provided) = cached_provided {
+                    cached_provided_map.insert(repo.clone(), provided);
+                }
+                skipped_dynamic_imports += repo_dyn;
+                for (fp, lang) in repo_file_langs {
+                    file_languages.insert((repo.clone(), fp), lang);
+                }
+                for (qname, kind_str) in repo_sym_kinds {
+                    symbol_kinds.insert((repo.clone(), qname), kind_str);
+                }
+                for (fp, bare_name, kind_str) in repo_sym_kinds_bare {
+                    symbol_kinds_by_file_bare.insert((repo.clone(), fp, bare_name), kind_str);
+                }
+                for (fp, qname) in exported_seeds {
+                    all_exported_seeds.push((repo.clone(), fp, qname));
+                }
+                for (fp, sym_name, reason) in repo_candidates {
+                    candidates.push((repo.clone(), fp, sym_name, reason));
+                }
+                for (fp, lang, reason) in repo_exempt {
+                    exempt_rows.push((repo.clone(), fp, lang, reason));
+                }
+                internal_dead_symbols.extend(repo_internal);
 
-        // Partition dead_rows into exported candidates, internal dead symbols, and exempt population.
-        for row in dead_rows {
-            if is_exported_not_examined(&row) {
-                let lang = file_languages
-                    .get(&(entry.spec.name.clone(), row.file_path.clone()))
-                    .cloned()
-                    .unwrap_or_default();
-                exempt_rows.push((
-                    entry.spec.name.clone(),
-                    row.file_path.clone(),
-                    lang,
-                    row.exemption_reason.clone(),
-                ));
-                candidates.push((
-                    entry.spec.name.clone(),
-                    row.file_path,
-                    row.symbol_name,
-                    row.exemption_reason.unwrap_or_else(|| {
-                        devmap_analyze::EXPORTED_NOT_EXAMINED_REASON.to_string()
-                    }),
-                ));
-            } else if row.is_exempt {
-                let lang = file_languages
-                    .get(&(entry.spec.name.clone(), row.file_path.clone()))
-                    .cloned()
-                    .unwrap_or_default();
-                exempt_rows.push((
-                    entry.spec.name.clone(),
-                    row.file_path,
-                    lang,
-                    row.exemption_reason,
-                ));
-            } else {
-                internal_dead_symbols.push(FederatedInternalDeadSymbol {
-                    repo: entry.spec.name.clone(),
-                    file_path: row.file_path,
-                    symbol_name: row.symbol_name,
-                    confidence: row.confidence,
-                    exemption_reason: row.exemption_reason,
-                    evidence: row.evidence,
-                });
-            }
-        }
-
-        // Accumulate into the ephemeral workspace supergraph while within caps and budget.
-        if supergraph_refused_reason.is_none() && supergraph_budget_reason.is_none() {
-            supergraph_symbol_count = supergraph_symbol_count.saturating_add(repo_symbol_count);
-            if supergraph_symbol_count > limits.max_nodes {
-                supergraph_refused_reason = Some(format!(
-                    "the merged workspace call graph exceeded {} distinct symbols, so no component scan ran",
-                    limits.max_nodes
-                ));
-                supergraph_extractions.clear();
-                supergraph_edges.clear();
-            } else if let Some(why) = workspace.bound.spent() {
-                supergraph_budget_reason = Some(format!(
-                    "supergraph assembly stopped early: {why} before reading edges for {}",
-                    entry.spec.name
-                ));
-                supergraph_extractions.clear();
-                supergraph_edges.clear();
-            } else {
-                match opened.store.latest_edges(0.0) {
-                    Ok(stored_edges) => {
-                        if supergraph_edges.len().saturating_add(stored_edges.len())
-                            > limits.max_edges
-                        {
+                // Pre-check generation symbol/edge counts in deterministic manifest order.
+                if supergraph_refused_reason.is_none() && supergraph_budget_reason.is_none() {
+                    if let Some((node_count, edge_count)) = gen_counts {
+                        let projected_nodes = supergraph_symbol_count.saturating_add(node_count);
+                        let projected_edges = supergraph_edges.len().saturating_add(edge_count);
+                        if projected_nodes > limits.max_nodes {
+                            supergraph_refused_reason = Some(format!(
+                                "the merged workspace call graph exceeded {} distinct symbols, so no component scan ran",
+                                limits.max_nodes
+                            ));
+                            supergraph_extractions.clear();
+                            supergraph_edges.clear();
+                        } else if projected_edges > limits.max_edges {
                             supergraph_refused_reason = Some(format!(
                                 "the merged workspace graph exceeded {} edges (memory ceiling), so no component or unwired scan ran",
                                 limits.max_edges
                             ));
                             supergraph_extractions.clear();
                             supergraph_edges.clear();
-                        } else {
-                            let mut edge_decode_ok = true;
-                            for stored in stored_edges {
-                                match stored_edge_to_namespaced_resolved(&entry.spec.name, stored) {
-                                    Ok(resolved) => supergraph_edges.push(resolved),
-                                    Err(err) => {
-                                        supergraph_refused_reason = Some(format!(
-                                            "stored edges for {} could not be decoded: {err}",
-                                            entry.spec.name
-                                        ));
-                                        supergraph_extractions.clear();
-                                        supergraph_edges.clear();
-                                        edge_decode_ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if edge_decode_ok {
-                                for ext in extractions {
-                                    supergraph_extractions.push(
-                                        namespace_extraction_for_supergraph(&entry.spec.name, ext),
-                                    );
-                                }
-                            }
                         }
                     }
-                    Err(err) => {
+                }
+
+                // Accumulate compact supergraph payloads in deterministic manifest order.
+                if supergraph_refused_reason.is_none() && supergraph_budget_reason.is_none() {
+                    supergraph_symbol_count =
+                        supergraph_symbol_count.saturating_add(repo_symbol_count);
+                    if supergraph_symbol_count > limits.max_nodes {
                         supergraph_refused_reason = Some(format!(
-                            "stored edges for {} could not be read: {err}",
-                            entry.spec.name
+                            "the merged workspace call graph exceeded {} distinct symbols, so no component scan ran",
+                            limits.max_nodes
                         ));
                         supergraph_extractions.clear();
                         supergraph_edges.clear();
+                    } else {
+                        match supergraph {
+                            DeadSupergraphPart::Ready { extractions, edges } => {
+                                if supergraph_edges.len().saturating_add(edges.len())
+                                    > limits.max_edges
+                                {
+                                    supergraph_refused_reason = Some(format!(
+                                        "the merged workspace graph exceeded {} edges (memory ceiling), so no component or unwired scan ran",
+                                        limits.max_edges
+                                    ));
+                                    supergraph_extractions.clear();
+                                    supergraph_edges.clear();
+                                } else {
+                                    supergraph_edges.extend(edges);
+                                    supergraph_extractions.extend(extractions);
+                                }
+                            }
+                            DeadSupergraphPart::SkippedCeiling => {
+                                let total_nodes = atomic_confirmed_nodes
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                supergraph_refused_reason = Some(
+                                    if total_nodes > limits.max_nodes {
+                                        format!(
+                                        "the merged workspace call graph exceeded {} distinct symbols, so no component scan ran",
+                                        limits.max_nodes
+                                    )
+                                    } else {
+                                        format!(
+                                        "the merged workspace graph exceeded {} edges (memory ceiling), so no component or unwired scan ran",
+                                        limits.max_edges
+                                    )
+                                    },
+                                );
+                                supergraph_extractions.clear();
+                                supergraph_edges.clear();
+                            }
+                            DeadSupergraphPart::BudgetStopped(reason) => {
+                                supergraph_budget_reason = Some(reason);
+                                supergraph_extractions.clear();
+                                supergraph_edges.clear();
+                            }
+                            DeadSupergraphPart::EdgeReadFailed(reason)
+                            | DeadSupergraphPart::EdgeDecodeFailed(reason) => {
+                                supergraph_refused_reason = Some(reason);
+                                supergraph_extractions.clear();
+                                supergraph_edges.clear();
+                            }
+                        }
                     }
                 }
+
+                queried.push((repo, resolved_root, scan_files));
             }
         }
-
-        queried.push((
-            entry.spec.name.clone(),
-            opened.resolved_root.clone(),
-            scan_files,
-        ));
-        // Explicitly drop the opened store before opening the next sibling store.
-        drop(opened);
     }
 
     let repos_queried = queried.len();
-    let providers = crate::engine::ImportProviders::collect(
+    let cached_provided_refs: BTreeMap<&str, crate::engine::workspace::Provided> =
+        cached_provided_map
+            .into_iter()
+            .filter_map(|(name, provided)| {
+                queried
+                    .iter()
+                    .find(|(qname, _, _)| qname == &name)
+                    .map(|(qname, _, _)| (qname.as_str(), provided))
+            })
+            .collect();
+    let providers = crate::engine::ImportProviders::collect_with_cache(
         queried
             .iter()
             .map(|(name, root, _)| (name.as_str(), root.as_path())),
+        &cached_provided_refs,
     );
 
     let mut repo_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
