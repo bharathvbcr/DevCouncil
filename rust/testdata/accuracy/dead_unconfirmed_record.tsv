@@ -16,6 +16,8 @@
 # references resolved top-level declarations in the same package (`Registry.kt::Registry`,
 # pull request #603), and from 20 (1) to 19 (0) after guarding name_is_shadowed_by_local on
 # receiver_expr.is_none(), recovering HomeScreen -> MainViewModel.state (pull request #604).
+# 2026-12-18: typescript rose from 84 rows (3 false positives) to 86 (3) when the html fixture
+# (pull request #664) added two exported, never-imported namesakes in src/decoy.ts.
 # language	rows	false_positive
 c	3	0
 cpp	2	0
@@ -30,4 +32,4 @@ ruby	2	0
 rust	5	0
 swift	9	0
 tsx	16	1
-typescript	84	3
+typescript	86	3

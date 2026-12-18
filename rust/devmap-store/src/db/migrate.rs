@@ -14,7 +14,7 @@ use crate::schema::{
     MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34, MIGRATION_V34_TO_V35, MIGRATION_V35_TO_V36,
     MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
     MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41,
-    MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43, MIGRATION_V43_TO_V44, MIGRATION_V4_TO_V5,
+    MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43, MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45, MIGRATION_V4_TO_V5,
     MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
     MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
     SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
@@ -557,11 +557,18 @@ impl Store {
         Ok(())
     }
 
-    /// The v44 rung: create `ask_body_fts` ([`MIGRATION_V43_TO_V44`]), refresh
-    /// `ask_fts` with whole-plus-split tokens, and backfill bounded per-symbol
-    /// body tokens into `ask_body_fts` one payload at a time.
+    /// The v44 rung: create precomputed graph-intelligence summary tables
+    /// ([`MIGRATION_V43_TO_V44`]).
     fn migrate_to_v44(conn: &Connection) -> Result<()> {
         conn.execute_batch(MIGRATION_V43_TO_V44)?;
+        Ok(())
+    }
+
+    /// The v45 rung: create `ask_body_fts` ([`MIGRATION_V44_TO_V45`]), refresh
+    /// `ask_fts` with whole-plus-split tokens, and backfill bounded per-symbol
+    /// body tokens into `ask_body_fts` one payload at a time.
+    fn migrate_to_v45(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V44_TO_V45)?;
         Self::backfill_ask_fts(conn)?;
         Self::backfill_ask_body_fts(conn)?;
         Ok(())
@@ -1273,6 +1280,7 @@ impl Store {
             Self::migrate_to_v42(tx)?;
             Self::migrate_to_v43(tx)?;
             Self::migrate_to_v44(tx)?;
+            Self::migrate_to_v45(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1770,6 +1778,11 @@ impl Store {
             Self::migrate_to_v44(conn)?;
             conn.execute("PRAGMA user_version = 44", [])?;
             version = 44;
+        }
+        if version == 44 {
+            Self::migrate_to_v45(conn)?;
+            conn.execute("PRAGMA user_version = 45", [])?;
+            version = 45;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

@@ -2195,6 +2195,31 @@ struct UnresolvedTuple<'a> {
     receiver: Option<std::borrow::Cow<'a, str>>,
 }
 
+/// Row counts recorded in `generation_intel_meta` for a committed v44 generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrecomputedIntelMeta {
+    pub god_nodes_total: usize,
+    pub import_cycles_total: usize,
+    pub file_coupling_total: usize,
+}
+
+/// Lightweight node projection returned by SQLite-pushed Cypher queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CypherNodeRow {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+}
+
+/// Lightweight edge projection returned by SQLite-pushed Cypher queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CypherEdgeRow {
+    pub a: CypherNodeRow,
+    pub rel_edge_kind: String,
+    pub b: CypherNodeRow,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredFile {
     pub path: String,
@@ -3336,6 +3361,44 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "callee_name",
             "sites_json",
             "overflow_count",
+        ],
+    ),
+    (
+        "generation_intel_meta",
+        &[
+            "generation_id",
+            "god_nodes_total",
+            "import_cycles_total",
+            "file_coupling_total",
+        ],
+    ),
+    (
+        "generation_god_nodes",
+        &[
+            "generation_id",
+            "file_id",
+            "id",
+            "degree",
+            "fan_in",
+            "fan_out",
+            "body_nodes",
+            "byte_span",
+        ],
+    ),
+    (
+        "generation_import_cycles",
+        &["generation_id", "ordinal", "length", "nodes_json"],
+    ),
+    (
+        "generation_file_coupling",
+        &[
+            "generation_id",
+            "path",
+            "fan_in",
+            "call_fan_in",
+            "symbol_count",
+            "total_body_nodes",
+            "total_symbol_bytes",
         ],
     ),
     (
