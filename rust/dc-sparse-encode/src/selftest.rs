@@ -200,6 +200,11 @@ fn end_to_end() -> Result<(), String> {
     let built = build_index(&IndexRequest {
         root: repo.clone(),
         max_files: 0,
+        max_input_bytes: 0,
+        max_duration_secs: 0,
+        max_cache_file_bytes: 0,
+        max_file_bytes: 0,
+        max_terms_per_document: 0,
         sparse: Some(out.clone()),
     })?;
     if !built.ok {
@@ -233,6 +238,8 @@ fn end_to_end() -> Result<(), String> {
         root: repo.clone(),
         path: String::new(),
         max_results: 0,
+        fallback_max_files: 0,
+        fallback_max_duration_ms: 0,
     })?;
     let paths: Vec<&str> = ranked.files.iter().map(|hit| hit.path.as_str()).collect();
     if paths != ["src/alpha.rs", "src/beta.rs"] {
@@ -246,6 +253,11 @@ fn end_to_end() -> Result<(), String> {
     match build_index(&IndexRequest {
         root: repo.clone(),
         max_files: 0,
+        max_input_bytes: 0,
+        max_duration_secs: 0,
+        max_cache_file_bytes: 0,
+        max_file_bytes: 0,
+        max_terms_per_document: 0,
         sparse: Some(out),
     }) {
         Err(err) if err.contains("disagrees") => {
