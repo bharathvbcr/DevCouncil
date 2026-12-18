@@ -87,10 +87,18 @@ pub(crate) fn term_id(term: &str) -> u32 {
 /// Returns `true` when the whole text was tokenised and `false` when the cap
 /// stopped it, so the caller can count a partially indexed document rather
 /// than publish it as complete.
-pub(crate) fn terms_of(text: &str, mut emit: impl FnMut(&str)) -> bool {
+pub(crate) fn terms_of(text: &str, emit: impl FnMut(&str)) -> bool {
+    terms_of_with_cap(text, MAX_TERMS_PER_DOCUMENT, emit)
+}
+
+/// Calls `emit` with every term in `text`, in order, at most `max_terms` times.
+///
+/// Returns `true` when the whole text was tokenised and `false` when the cap
+/// stopped it.
+pub(crate) fn terms_of_with_cap(text: &str, max_terms: usize, mut emit: impl FnMut(&str)) -> bool {
     let mut emitted = 0usize;
     let mut push = |term: &str, emitted: &mut usize| -> bool {
-        if *emitted >= MAX_TERMS_PER_DOCUMENT {
+        if *emitted >= max_terms {
             return false;
         }
         if term.len() > MAX_TERM_BYTES || term.chars().count() < MIN_TERM_CHARS {

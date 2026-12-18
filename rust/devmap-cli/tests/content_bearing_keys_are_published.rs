@@ -622,7 +622,11 @@ fn a_secret_path_preview_withholds_was_and_an_ordinary_one_does_not() {
 fn status_publishes_content_bearing_keys_and_path_keys() {
     let root = fixture();
     let status = json(&root, &["status"]);
-    assert_eq!(status["host_contract_version"], 2, "{status}");
+    assert_eq!(
+        status["host_contract_version"],
+        devmap_query::contract::HOST_CONTRACT_VERSION,
+        "{status}"
+    );
     let published_content: Vec<&str> = status["content_bearing_keys"]
         .as_array()
         .expect("content_bearing_keys array in status")

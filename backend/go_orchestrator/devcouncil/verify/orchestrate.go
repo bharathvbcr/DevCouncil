@@ -277,10 +277,25 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	gaps = append(gaps, commandGaps...)
 	meta.Commands = commandRecords
 
+	var devMapEnvelopes []devmap.DevMapCompletenessEnvelope
 	if in.DevMapCone != nil {
 		cone := VerifyDevMapCone(taskID, *in.DevMapCone)
 		gaps = append(gaps, cone.Gaps...)
 		meta.DegradedReasons = append(meta.DegradedReasons, cone.DegradedReasons...)
+		coneEnv := in.DevMapCone.CompletenessEnvelope
+		if coneEnv.SchemaVersion == 0 {
+			coneEnv = devmap.DevMapCompletenessEnvelope{
+				SchemaVersion:  devmap.CompletenessEnvelopeSchemaVersion,
+				Complete:       !in.DevMapCone.WalkIncomplete && !in.DevMapCone.Truncated && len(in.DevMapCone.PartialParseFiles) == 0,
+				WalkIncomplete: in.DevMapCone.WalkIncomplete || len(in.DevMapCone.PartialParseFiles) > 0,
+				Truncated:      in.DevMapCone.Truncated,
+			}
+			if len(cone.DegradedReasons) > 0 {
+				coneEnv.DegradedReasons = append([]string(nil), cone.DegradedReasons...)
+			}
+			coneEnv.Normalize()
+		}
+		devMapEnvelopes = append(devMapEnvelopes, coneEnv)
 	}
 
 	// Unified, diff-scoped DevMap structural diagnostics: evaluates a
@@ -300,6 +315,7 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		if !verificationSkippedWithOrigin(meta.GateMode, meta.GateOrigin) {
 			report := structEval.Report
 			meta.Structural = &report
+			devMapEnvelopes = append(devMapEnvelopes, devmap.CompletenessEnvelopeFromDiagnostics(in.DevMapDiagnostics, in.DevMapDiagnosticsErr))
 		}
 	} else if in.DevMap != nil {
 		scopedFiles := in.ChangedFiles
@@ -316,6 +332,10 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 				meta.DegradedReasons = append(meta.DegradedReasons, structReport.DegradedReasons...)
 			}
 		}
+	}
+	if len(devMapEnvelopes) > 0 {
+		mergedEnv := devmap.MergeCompletenessEnvelopes(devMapEnvelopes...)
+		meta.CompletenessEnvelope = &mergedEnv
 	}
 
 	// Each claimed acceptance criterion, dispatched on its verification
@@ -449,6 +469,9 @@ type runMeta struct {
 	DegradedReasons []string
 	// Structural holds optional DevMap structural diagnostics summary metadata.
 	Structural *StructuralReport
+	// CompletenessEnvelope holds the merged DevMapCompletenessEnvelope from
+	// DevMap cone and diagnostics checks for observation serialization.
+	CompletenessEnvelope *devmap.DevMapCompletenessEnvelope
 	// Commands is what each verification command did, for the stored run.
 	Commands   []CommandRecord
 	StartedAt  time.Time
@@ -634,6 +657,7 @@ func ToMCP(taskID string, gaps []Gap, meta runMeta) MCPResult {
 		RigorSkippedReason:    meta.RigorSkippedReason,
 		DegradedReasons:       reasons,
 		Structural:            meta.Structural,
+		CompletenessEnvelope:  meta.CompletenessEnvelope,
 		BlockingGaps:          blockingGaps,
 		NextActions:           blocking,
 		AdvisoryActions:       advisory,
@@ -677,6 +701,7 @@ func ToCLITask(taskID string, gaps []Gap, meta runMeta) TaskCLIResult {
 		RigorSkippedReason:    meta.RigorSkippedReason,
 		DegradedReasons:       reasons,
 		Structural:            meta.Structural,
+		CompletenessEnvelope:  meta.CompletenessEnvelope,
 		GapCount:              len(gaps),
 		BlockingGapCount:      blockingCount,
 		Gaps:                  gaps,
@@ -1177,7 +1202,7 @@ func Persist(ctx context.Context, client *store.Client, taskID string, gaps []Ga
 	if rigorApplied == nil {
 		rigorApplied = []string{}
 	}
-	env, err := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"gate_mode":               meta.GateMode,
 		"difficulty":              meta.Difficulty,
 		"diff_empty":              meta.DiffEmpty,
@@ -1203,7 +1228,12 @@ func Persist(ctx context.Context, client *store.Client, taskID string, gaps []Ga
 		"structural":         meta.Structural,
 		"gap_count":          len(stored),
 		"blocking_gap_count": blocking,
-	})
+	}
+	if meta.CompletenessEnvelope != nil {
+		payload["devmap_completeness"] = meta.CompletenessEnvelope
+		payload["observation_facts"] = ObservationFacts(meta)
+	}
+	env, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("run-record: %w", err)
 	}

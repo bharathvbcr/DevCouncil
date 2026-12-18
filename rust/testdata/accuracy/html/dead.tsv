@@ -1,0 +1,11 @@
+# Dead-code truth for HTML accuracy fixture, read by devmap-analyze/tests/accuracy_fixtures.rs.
+# verdict<TAB>symbol_id<TAB>why
+live	src/page.html::inlineRunner	called from top-level inline script
+live	src/page.html::inlineLeaf	called from inlineRunner
+live	src/page.html::renderPage	called from top-level module script
+exempt	src/page.html::unusedInlineHelper	HTML uses LivenessUnit::Data so page-local script symbols are not reported dead
+live	src/utils.ts::formatTitle	called from module script in page.html
+live	src/utils.ts::computeScore	called from module script in page.html
+truly_dead	src/utils.ts::unusedUtility	unexported helper, never called
+exported_unreferenced	src/decoy.ts::formatTitle	never imported; decoy namesake
+exported_unreferenced	src/decoy.ts::computeScore	never imported; decoy namesake

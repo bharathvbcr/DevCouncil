@@ -445,12 +445,17 @@ fn check_invariants(
             {
                 return Err(failure);
             }
-            // The fabrication rule. `Failed` means nothing parsed the file and
-            // `Fallback` means a line scanner matched names in it; neither tier
-            // saw a call expression, so a call edge here was invented, and
-            // nothing downstream can tell it from a parsed one.
+            // The fabrication rule. `Failed` and `Skipped` mean nothing parsed
+            // the file, and `Fallback` means a line/markup scanner matched names
+            // in it; neither tier saw a call expression, so a call edge here was
+            // invented, and nothing downstream can tell it from a parsed one.
+            // Standalone HTML is the one Fallback format whose `<script>` blocks
+            // are parsed by tree-sitter JS/TS, so its Fallback outcome may carry
+            // real embedded-script calls (never Failed or Skipped).
+            let allows_embedded_fallback_calls = extraction.language == "html"
+                && matches!(extraction.parse_outcome, ParseOutcome::Fallback { .. });
             if let Some(failure) = stateful_fuzz::check(
-                extraction.calls.is_empty(),
+                extraction.calls.is_empty() || allows_embedded_fallback_calls,
                 "zero_fabricated_calls",
                 action,
                 format!(
