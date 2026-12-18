@@ -289,7 +289,8 @@ func runPRGatePreviews(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			workerClient := devmap.New(dm.Binary, dm.Root)
+			workerClient := dm.WarmSession()
+			defer workerClient.Close()
 			workerClient.Timeout = perFileTimeout
 			for idx := range jobs {
 				p := targets[idx]

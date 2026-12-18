@@ -55,6 +55,10 @@ pub const ASK_NEIGHBORHOOD_MAX_DEPTH: usize = 3;
 /// personalized PageRank so dense graphs remain bounded.
 pub const ASK_NEIGHBORHOOD_MAX_NODES: usize = 4_096;
 
+/// Maximum number of non-seed call-graph neighbors promoted by personalized
+/// PageRank into the ranked candidate set.
+pub const ASK_MAX_PROMOTED_NEIGHBORS: usize = 64;
+
 /// Relative transition weight for reverse (inbound caller) edges in
 /// bidirectional personalized PageRank compared to outbound callee edges (1.0).
 ///
@@ -612,11 +616,13 @@ pub(crate) fn implementation_first(
 /// strong match ranked 400th is still a weak answer.
 pub const ASK_COVERAGE_HEAD: usize = 10;
 
-/// Line carried when seeds matched but every call edge among them sat below
-/// the confidence floor.
+/// Line carried when seeds matched lexically but every call edge touching
+/// them sat below the confidence floor, so call-graph re-ranking was skipped
+/// and lexical BM25 matches are returned instead.
 pub fn confidence_withheld_reason() -> String {
-    "matches were withheld for confidence rather than absent: every call edge \
-     among the seeds sits below the confidence floor"
+    "call-graph re-ranking was skipped for confidence: every call edge \
+     among the seeds sits below the confidence floor; returning lexical \
+     BM25 matches"
         .to_string()
 }
 

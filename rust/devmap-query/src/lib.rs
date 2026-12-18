@@ -136,20 +136,24 @@ pub use engine::{
     MAX_TOKEN_BUDGET, MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
 };
 pub use escape::{html_escape, render_symbol_label};
-pub use evidence::{EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit};
+pub use evidence::{
+    EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit, RankedEvidenceFile,
+    EVIDENCE_MAX_RANKED_FILES,
+};
 pub use federate::{
     federate_clones, federate_clones_in, federate_clones_in_with_options,
     federate_clones_with_options, federate_clones_with_opts, federate_dead, federate_dead_filtered,
     federate_dead_in, federate_dead_in_filtered, federate_dead_with_opts,
     federate_dead_with_opts_filtered, federate_impact, federate_impact_in,
-    federate_impact_with_opts, federate_status, federate_status_in, federate_status_with_opts,
-    FederateOptions, FederatedCloneGroup, FederatedCloneMember, FederatedCloneOptions,
-    FederatedCloneReport, FederatedConsumerKind, FederatedDeadConsumer, FederatedDeadFilter,
-    FederatedDeadReport, FederatedDefinition, FederatedDegradedRepo, FederatedExportLiveness,
-    FederatedExportedSymbol, FederatedHitKind, FederatedImpactHit, FederatedImpactReport,
-    FederatedInternalDeadSymbol, FederatedRepoSpec, FederatedRepoStatus, FederatedStatusReport,
-    FederatedWorkspaceManifest, Freshness, OpenedWorkspace, RootConfinement, WorkspaceBound,
-    DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT, MAX_REEXPORT_HOPS,
+    federate_impact_in_with_hops, federate_impact_with_opts, federate_status, federate_status_in,
+    federate_status_with_opts, FederateOptions, FederatedCloneGroup, FederatedCloneMember,
+    FederatedCloneOptions, FederatedCloneReport, FederatedConsumerKind, FederatedDeadConsumer,
+    FederatedDeadFilter, FederatedDeadReport, FederatedDefinition, FederatedDegradedRepo,
+    FederatedExportLiveness, FederatedExportedSymbol, FederatedHitKind, FederatedImpactHit,
+    FederatedImpactReport, FederatedInternalDeadSymbol, FederatedRepoSpec, FederatedRepoStatus,
+    FederatedStatusReport, FederatedWorkspaceManifest, Freshness, OpenedWorkspace, RootConfinement,
+    WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT, MAX_INTRA_REPO_EXPANSION_NODES,
+    MAX_INTRA_REPO_HOPS, MAX_REEXPORT_HOPS,
 };
 pub use honesty::{HonestyCategory, HonestyCaveat, HonestySeverity, HonestySummary};
 pub use hybrid::{

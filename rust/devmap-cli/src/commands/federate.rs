@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use devmap_query::{
-    federate_clones_with_options, federate_dead_with_opts_filtered, federate_impact_in,
+    federate_clones_with_options, federate_dead_with_opts_filtered, federate_impact_in_with_hops,
     federate_status_in, parse_clone_granularity, parse_clone_kind, workspace::workspace_path,
     FederateOptions, FederatedCloneOptions, FederatedDeadFilter, Freshness, OpenedWorkspace,
     DEFAULT_FEDERATE_LIMIT,
@@ -55,6 +55,9 @@ pub(crate) enum FederateAction {
         /// Walk each repository's working tree to verify freshness before querying.
         #[arg(long, default_value_t = false)]
         check_freshness: bool,
+        /// Opt-in intra-repo caller expansion hops inside sibling repositories (default 0, max 4).
+        #[arg(long, default_value_t = 0)]
+        intra_repo_hops: usize,
     },
     /// Detect exact, structural, and near duplicate code across sibling repositories in a workspace.
     Clones {
@@ -208,6 +211,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             limit,
             allow_external_roots,
             check_freshness,
+            intra_repo_hops,
         } => {
             let (ws_path, registry_owner) = resolve_workspace_path(cli, workspace.as_ref());
             let opts = FederateOptions {
@@ -220,7 +224,13 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 Freshness::GenerationOnly
             };
             let opened = OpenedWorkspace::from_manifest(&ws_path, &opts, freshness)?;
-            let report = federate_impact_in(&opened, symbol, source_repo.as_deref(), *limit)?;
+            let report = federate_impact_in_with_hops(
+                &opened,
+                symbol,
+                source_repo.as_deref(),
+                *limit,
+                *intra_repo_hops,
+            )?;
             if cli.json {
                 emit_json(cli, &serde_json::to_value(&report)?)?;
             } else {

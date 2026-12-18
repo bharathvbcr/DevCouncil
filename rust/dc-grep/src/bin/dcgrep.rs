@@ -14,8 +14,8 @@ use std::io::Read;
 use std::process::ExitCode;
 
 use dc_grep::{
-    HealthCapabilities, HealthLimits, HealthResponse, IDENTITY, IndexRequest, ListRequest,
-    RankedRequest, Request, SCHEMA_VERSION,
+    CompactRequest, HealthCapabilities, HealthLimits, HealthResponse, IDENTITY, IndexRequest,
+    ListRequest, RankedRequest, Request, SCHEMA_VERSION,
 };
 use dc_proc::cli::{collect_args, is_version_arg, version_object};
 
@@ -50,6 +50,7 @@ Commands:
   search     Search repository files (reads one JSON Request on stdin; default)
   files      List searchable files (reads one JSON ListRequest on stdin)
   index      Build or refresh the search index (reads one JSON IndexRequest on stdin)
+  compact    Compact segmented index and reclaim tombstoned space (reads one JSON CompactRequest on stdin)
   rank       Rank files by query relevance (reads one JSON RankedRequest on stdin)
   health     Report binary identity, schema version, limits, and capabilities
   version    Print build version JSON (--version, -V, -v, version)
@@ -113,9 +114,10 @@ fn run() -> Result<String, String> {
         Some("search") | None => search(),
         Some("files") => list(),
         Some("index") => index(),
+        Some("compact") => compact(),
         Some("rank") => rank(),
         Some(other) => Err(format!(
-            "unknown command {other:?} (search, files, index, rank, health, --help, -h, help, --version, -V, -v, version)"
+            "unknown command {other:?} (search, files, index, compact, rank, health, --help, -h, help, --version, -V, -v, version)"
         )),
     }
 }
@@ -203,6 +205,15 @@ fn index() -> Result<String, String> {
     let request: IndexRequest = serde_json::from_str(&raw)
         .map_err(|err| format!("request is not valid JSON for this schema: {err}"))?;
     let response = dc_grep::build_index(&request)?;
+    serde_json::to_string(&response)
+        .map_err(|err| format!("result could not be rendered as JSON: {err}"))
+}
+
+fn compact() -> Result<String, String> {
+    let raw = read_request()?;
+    let request: CompactRequest = serde_json::from_str(&raw)
+        .map_err(|err| format!("request is not valid JSON for this schema: {err}"))?;
+    let response = dc_grep::compact_index(&request)?;
     serde_json::to_string(&response)
         .map_err(|err| format!("result could not be rendered as JSON: {err}"))
 }

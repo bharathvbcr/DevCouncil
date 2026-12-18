@@ -81,6 +81,73 @@ pub(crate) fn term_id(term: &str) -> u32 {
     hash
 }
 
+/// Maximum windows tokenized from a single large document.
+///
+/// Each window emits up to `MAX_TERMS_PER_DOCUMENT` terms, so a large source or
+/// schema file can contribute up to `MAX_WINDOWS_PER_FILE * MAX_TERMS_PER_DOCUMENT`
+/// terms with explicit `windowed` provenance rather than being dropped at the
+/// single-window ceiling.
+pub(crate) const MAX_WINDOWS_PER_FILE: usize = 64;
+
+/// Result of windowed tokenization over a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WindowedResult {
+    /// True if all text was tokenized without hitting the upper window cap.
+    pub(crate) complete: bool,
+    /// True if the document exceeded a single window (`MAX_TERMS_PER_DOCUMENT`).
+    pub(crate) windowed: bool,
+}
+
+/// Calls `emit` with every term in `text`, in order, across up to `max_windows`
+/// windows of `MAX_TERMS_PER_DOCUMENT` terms each.
+pub(crate) fn terms_of_windowed(
+    text: &str,
+    max_windows: usize,
+    mut emit: impl FnMut(&str),
+) -> WindowedResult {
+    let cap = MAX_TERMS_PER_DOCUMENT.saturating_mul(max_windows.max(1));
+    let mut emitted = 0usize;
+    let mut push = |term: &str, emitted: &mut usize| -> bool {
+        if *emitted >= cap {
+            return false;
+        }
+        if term.len() > MAX_TERM_BYTES || term.chars().count() < MIN_TERM_CHARS {
+            return true;
+        }
+        emit(term);
+        *emitted += 1;
+        true
+    };
+
+    for run in text.split(|c: char| !c.is_alphanumeric()) {
+        if run.is_empty() {
+            continue;
+        }
+        if !push(&fold(run), &mut emitted) {
+            return WindowedResult {
+                complete: false,
+                windowed: true,
+            };
+        }
+        let mut stopped = false;
+        split_identifier(run, |part| {
+            if !stopped && !push(&fold(part), &mut emitted) {
+                stopped = true;
+            }
+        });
+        if stopped {
+            return WindowedResult {
+                complete: false,
+                windowed: true,
+            };
+        }
+    }
+    WindowedResult {
+        complete: true,
+        windowed: emitted > MAX_TERMS_PER_DOCUMENT,
+    }
+}
+
 /// Calls `emit` with every term in `text`, in order, at most
 /// `MAX_TERMS_PER_DOCUMENT` times.
 ///
