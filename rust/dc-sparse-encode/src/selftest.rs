@@ -200,11 +200,6 @@ fn end_to_end() -> Result<(), String> {
     let built = build_index(&IndexRequest {
         root: repo.clone(),
         max_files: 0,
-        max_input_bytes: 0,
-        max_duration_secs: 0,
-        max_cache_file_bytes: 0,
-        max_file_bytes: 0,
-        max_terms_per_document: 0,
         sparse: Some(out.clone()),
         ..Default::default()
     })?;
@@ -254,11 +249,6 @@ fn end_to_end() -> Result<(), String> {
     match build_index(&IndexRequest {
         root: repo.clone(),
         max_files: 0,
-        max_input_bytes: 0,
-        max_duration_secs: 0,
-        max_cache_file_bytes: 0,
-        max_file_bytes: 0,
-        max_terms_per_document: 0,
         sparse: Some(out),
         ..Default::default()
     }) {

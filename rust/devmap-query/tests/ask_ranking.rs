@@ -978,13 +978,6 @@ fn runtime_hybrid_fusion_surfaces_body_text_honors_scope_and_degrades_when_lexic
     // 2. Build dc-grep's `lexical.bin` index for `tmp`.
     let index_resp = dc_grep::build_index(&dc_grep::IndexRequest {
         root: PathBuf::from(&tmp),
-        max_files: 0,
-        max_input_bytes: 0,
-        max_duration_secs: 0,
-        max_cache_file_bytes: 0,
-        max_file_bytes: 0,
-        max_terms_per_document: 0,
-        sparse: None,
         ..Default::default()
     })
     .expect("dc_grep::build_index");
