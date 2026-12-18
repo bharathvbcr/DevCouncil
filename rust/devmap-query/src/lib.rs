@@ -125,7 +125,10 @@ pub use engine::{
     MAX_TOKEN_BUDGET, MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
 };
 pub use escape::{html_escape, render_symbol_label};
-pub use evidence::{EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit};
+pub use evidence::{
+    EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit, RankedEvidenceFile,
+    EVIDENCE_MAX_RANKED_FILES,
+};
 pub use federate::{
     federate_clones, federate_clones_in, federate_clones_in_with_options,
     federate_clones_with_options, federate_clones_with_opts, federate_dead, federate_dead_filtered,

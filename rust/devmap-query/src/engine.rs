@@ -5473,7 +5473,7 @@ path, or `file::symbol` for both `from` and `to`"
     ) -> anyhow::Result<crate::evidence::EvidencePack> {
         self.exit(|| {
             let test_budget = token_budget / EVIDENCE_TEST_BUDGET_SHARE;
-            let (response, qualified, resolved) = self.ask_ranked(
+            let (response, qualified, ranked_files, resolved) = self.ask_ranked(
                 query,
                 token_budget - test_budget,
                 min_confidence,
@@ -5527,6 +5527,7 @@ path, or `file::symbol` for both `from` and `to`"
                 related_tests,
                 &self.cancel,
             )?;
+            pack.ranked_files = ranked_files;
             pack.coverage_gap = devmap_analyze::combine_reasons(coverage_gap, callee_gap);
             if let Some(scope) = pack.scope.as_mut() {
                 scope.related_tests_outside_scope = outside_scope;
@@ -5645,6 +5646,7 @@ path, or `file::symbol` for both `from` and `to`"
     ) -> anyhow::Result<(
         Response<SymbolHit>,
         Vec<String>,
+        Vec<crate::evidence::RankedEvidenceFile>,
         Option<crate::scope::ResolvedScope>,
     )> {
         self.cancel.check()?;
@@ -5665,6 +5667,7 @@ path, or `file::symbol` for both `from` and `to`"
                     unavailable_response(ResolutionAvailability::Unavailable {
                         reason: "no persisted generation is available".to_string(),
                     }),
+                    Vec::new(),
                     Vec::new(),
                     None,
                 ));
@@ -5708,6 +5711,7 @@ path, or `file::symbol` for both `from` and `to`"
                     reason: "no persisted generation is available".to_string(),
                 }),
                 Vec::new(),
+                Vec::new(),
                 None,
             ));
         };
@@ -5717,7 +5721,7 @@ path, or `file::symbol` for both `from` and `to`"
             r.report.corpus_symbols = page.corpus_symbols;
         }
 
-        let (mut response, qualified) = self.ask_ranked_over(
+        let (mut response, qualified, ranked_files) = self.ask_ranked_over(
             query,
             token_budget,
             min_confidence,
@@ -5727,12 +5731,12 @@ path, or `file::symbol` for both `from` and `to`"
             resolved.as_ref(),
         )?;
         response.scope = resolved.as_ref().map(|resolved| resolved.report.clone());
-        Ok((response, qualified, resolved))
+        Ok((response, qualified, ranked_files, resolved))
     }
 
-    /// [`Self::ask_ranked`] over `ask_fts` BM25 candidates — bypassing both
-    /// `latest_extractions_until` and `SemanticIndex::build`.
-    #[allow(clippy::too_many_arguments)]
+    /// [`Self::ask_ranked`] over `ask_fts` + `ask_body_fts` BM25 candidates —
+    /// bypassing both `latest_extractions_until` and `SemanticIndex::build`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn ask_ranked_over(
         &self,
         query: &str,
@@ -5742,7 +5746,11 @@ path, or `file::symbol` for both `from` and `to`"
         page: devmap_store::AskFtsPage,
         probe_terms: &[String],
         scope: Option<&crate::scope::ResolvedScope>,
-    ) -> anyhow::Result<(Response<SymbolHit>, Vec<String>)> {
+    ) -> anyhow::Result<(
+        Response<SymbolHit>,
+        Vec<String>,
+        Vec<crate::evidence::RankedEvidenceFile>,
+    )> {
         let coverage_gap = search_coverage_gap(analysis_status_gap(page.analysis.as_ref()));
         if page.scoped_symbols == 0 || query.trim().is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
@@ -5757,7 +5765,7 @@ path, or `file::symbol` for both `from` and `to`"
             if !query.trim().is_empty() {
                 response.recovery = Some(crate::recovery::ask_empty_hint(query.trim()));
             }
-            return Ok((response, Vec::new()));
+            return Ok((response, Vec::new(), Vec::new()));
         }
 
         self.cancel.check()?;
@@ -5781,9 +5789,10 @@ path, or `file::symbol` for both `from` and `to`"
             if !query.trim().is_empty() {
                 response.recovery = Some(crate::recovery::ask_empty_hint(query.trim()));
             }
-            return Ok((response, Vec::new()));
+            return Ok((response, Vec::new(), Vec::new()));
         }
 
+        let generation = page.generation;
         let total_matches = page.total_matches;
         let repo_root = page.repo_root;
 
@@ -5808,6 +5817,7 @@ path, or `file::symbol` for both `from` and `to`"
                         &cand.name_tokens,
                         &cand.qualified_name_tokens,
                         &cand.docstring_tokens,
+                        &cand.body_tokens,
                     ] {
                         for tok in col.split_whitespace() {
                             doc_terms.insert(tok);
@@ -5836,16 +5846,26 @@ path, or `file::symbol` for both `from` and `to`"
             scored.push((pos, cand.score));
         }
 
-        // The evidence shape puts implementation ahead of tests on both paths
+        // The evidence shape puts implementation ahead of tests on all paths
         // below (`crate::ask::implementation_first`); plain `ask` keeps score
         // order and needs no test set.
         let test_symbols = match shape {
             crate::ask::AskShape::Evidence => Some(self.latest_test_entry_symbols()?),
             crate::ask::AskShape::Hits => None,
         };
-        let shaped = |ordered: Vec<(usize, f32)>| match &test_symbols {
-            Some(tests) => crate::ask::implementation_first(&symbols, ordered, tests),
+        let shape_order = |syms: &[StoredSymbol], ordered: Vec<(usize, f32)>| match &test_symbols {
+            Some(tests) => crate::ask::implementation_first(syms, ordered, tests),
             None => ordered,
+        };
+        let ranked_files_for = |syms: &[StoredSymbol], ordered: &[(usize, f32)]| match &test_symbols
+        {
+            Some(tests) => crate::evidence::build_ranked_files(
+                syms,
+                ordered,
+                tests,
+                crate::evidence::EVIDENCE_MAX_RANKED_FILES,
+            ),
+            None => Vec::new(),
         };
 
         let seed_positions: Vec<usize> = scored.iter().map(|(position, _)| *position).collect();
@@ -5857,8 +5877,9 @@ path, or `file::symbol` for both `from` and `to`"
         let Some(edges) = self.generation_edges()? else {
             // Seeds matched, but there is no edge index to re-rank over. Surface
             // the BM25 order rather than inventing a graph walk.
-            let ordered = shaped(scored);
-            return self.ask_hits_from_seeds(
+            let ordered = shape_order(&symbols, scored);
+            let ranked_files = ranked_files_for(&symbols, &ordered);
+            let (response, qualified) = self.ask_hits_from_seeds(
                 &symbols,
                 &ordered,
                 total_matches,
@@ -5867,7 +5888,8 @@ path, or `file::symbol` for both `from` and `to`"
                 coverage_gap,
                 coverage_note,
                 shape.fold_aware(),
-            );
+            )?;
+            return Ok((response, qualified, ranked_files));
         };
 
         let (nodes, outbound, any_call_touched_seed, admitted_call_touched_seed) =
@@ -5880,12 +5902,27 @@ path, or `file::symbol` for both `from` and `to`"
             )?;
 
         if any_call_touched_seed && !admitted_call_touched_seed {
-            let mut response = budget_take(Vec::new(), token_budget, |_| 0);
-            response.walk_incomplete = devmap_analyze::combine_reasons(
-                coverage_gap,
+            // Every call edge touching the lexical seeds sits below the
+            // confidence floor. Skip call-graph re-ranking and return the
+            // lexical BM25 matches with an explicit honesty caveat rather
+            // than withholding all results.
+            let ordered = shape_order(&symbols, scored);
+            let ranked_files = ranked_files_for(&symbols, &ordered);
+            let fallback_gap = devmap_analyze::combine_reasons(
+                coverage_note,
                 Some(crate::ask::confidence_withheld_reason()),
             );
-            return Ok((response, Vec::new()));
+            let (response, qualified) = self.ask_hits_from_seeds(
+                &symbols,
+                &ordered,
+                total_matches,
+                repo_root.as_deref(),
+                token_budget,
+                coverage_gap,
+                fallback_gap,
+                shape.fold_aware(),
+            )?;
+            return Ok((response, qualified, ranked_files));
         }
 
         let mut personalization = vec![0.0; nodes.len()];
@@ -5902,7 +5939,7 @@ path, or `file::symbol` for both `from` and `to`"
         }
 
         let ranks = crate::ask::personalized_pagerank(&outbound, &personalization, &self.cancel)?;
-        // Each side normalised to the best seed, then blended — see
+        // Each side normalised to its maximum, then blended — see
         // `ASK_LEXICAL_WEIGHT`. A zero maximum means that side separates
         // nothing, and it contributes nothing rather than dividing by zero.
         let graph: Vec<f32> = seed_positions
@@ -5923,7 +5960,7 @@ path, or `file::symbol` for both `from` and `to`"
             .iter()
             .map(|(_, score)| *score)
             .fold(0.0f32, f32::max);
-        let max_graph = graph.iter().copied().fold(0.0f32, f32::max);
+        let max_graph = ranks.iter().copied().fold(0.0f32, f32::max);
         let mut ordered: Vec<(usize, f32)> = scored
             .iter()
             .zip(&graph)
@@ -5933,14 +5970,97 @@ path, or `file::symbol` for both `from` and `to`"
                 (position, blended)
             })
             .collect();
+
+        // Promote top non-seed call-graph neighbors that received positive PPR
+        // mass so deterministic callers and callees of lexical seeds can
+        // surface even when they share no lexical tokens with the query.
+        if max_graph > 0.0 {
+            let seed_name_set: std::collections::HashSet<&str> = symbols
+                .iter()
+                .map(|sym| sym.qualified_name.as_str())
+                .collect();
+            let mut neighbor_ranks: Vec<(&str, f32)> = nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, name)| {
+                    let rank = ranks[idx];
+                    if rank > 0.0 && !seed_name_set.contains(name.as_str()) {
+                        Some((name.as_str(), rank))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            neighbor_ranks.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(b.0))
+            });
+            neighbor_ranks.truncate(crate::ask::ASK_MAX_PROMOTED_NEIGHBORS);
+
+            if !neighbor_ranks.is_empty() {
+                let promoted_names: Vec<String> = neighbor_ranks
+                    .iter()
+                    .map(|(name, _)| (*name).to_string())
+                    .collect();
+                let resolved_neighbors = if let Some(stacked) =
+                    self.stacked.filter(|s| s.has_delta_changes())
+                {
+                    stacked.symbols_by_qualified_names_in_generation(generation, &promoted_names)?
+                } else {
+                    self.store
+                        .symbols_by_qualified_names_in_generation(generation, &promoted_names)?
+                };
+                let mut by_qname: std::collections::HashMap<String, Vec<StoredSymbol>> =
+                    std::collections::HashMap::new();
+                for sym in resolved_neighbors {
+                    if scope.is_some_and(|s| !s.contains(&sym.path)) {
+                        continue;
+                    }
+                    if let Some(tests) = &test_symbols {
+                        if is_test_path(&sym.path) || tests.contains(&sym.qualified_name) {
+                            continue;
+                        }
+                    }
+                    by_qname
+                        .entry(sym.qualified_name.clone())
+                        .or_default()
+                        .push(sym);
+                }
+                for (name, rank) in neighbor_ranks {
+                    if let Some(mut syms) = by_qname.remove(name) {
+                        syms.sort_by(|a, b| {
+                            a.path
+                                .cmp(&b.path)
+                                .then_with(|| a.span_start.cmp(&b.span_start))
+                        });
+                        let blended =
+                            (1.0 - crate::ask::ASK_LEXICAL_WEIGHT) * normalise(rank, max_graph);
+                        for sym in syms {
+                            let pos = symbols.len();
+                            symbols.push(sym);
+                            ordered.push((pos, blended));
+                        }
+                    }
+                }
+            }
+        }
+
         ordered.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
+                .then_with(|| symbols[a.0].path.cmp(&symbols[b.0].path))
+                .then_with(|| {
+                    symbols[a.0]
+                        .qualified_name
+                        .cmp(&symbols[b.0].qualified_name)
+                })
+                .then_with(|| a.0.cmp(&b.0))
         });
-        let ordered = shaped(ordered);
+        let ordered = shape_order(&symbols, ordered);
+        let ranked_files = ranked_files_for(&symbols, &ordered);
 
-        self.ask_hits_from_seeds(
+        let (response, qualified) = self.ask_hits_from_seeds(
             &symbols,
             &ordered,
             total_matches,
@@ -5949,7 +6069,8 @@ path, or `file::symbol` for both `from` and `to`"
             coverage_gap,
             coverage_note,
             shape.fold_aware(),
-        )
+        )?;
+        Ok((response, qualified, ranked_files))
     }
 
     #[allow(clippy::too_many_arguments)]

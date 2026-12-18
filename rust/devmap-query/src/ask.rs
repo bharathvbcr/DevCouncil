@@ -55,6 +55,10 @@ pub const ASK_NEIGHBORHOOD_MAX_DEPTH: usize = 3;
 /// personalized PageRank so dense graphs remain bounded.
 pub const ASK_NEIGHBORHOOD_MAX_NODES: usize = 4_096;
 
+/// Maximum number of non-seed call-graph neighbors promoted by personalized
+/// PageRank into the ranked candidate set.
+pub const ASK_MAX_PROMOTED_NEIGHBORS: usize = 64;
+
 /// The words a plain-language question is phrased in, which name nothing in a
 /// code base. Dropped from an `ask` query before scoring, so "where does the
 /// Go backend decode …" seeds on what it asks about rather than on every
@@ -165,10 +169,15 @@ pub fn call_adjacency(
     (outbound, any_call_touched_seed, admitted_call_touched_seed)
 }
 
-/// Build call-edge adjacency only over the directed call-graph neighborhood
+/// Build bidirectional call-edge adjacency over the call-graph neighborhood
 /// reachable from `seed_names` (up to [`ASK_NEIGHBORHOOD_MAX_DEPTH`] hops and
 /// [`ASK_NEIGHBORHOOD_MAX_NODES`] nodes), rather than scanning every edge in
 /// the repository.
+///
+/// Both outbound (`seed -> callee`) and inbound (`caller -> seed`) `Calls`
+/// edges admitted at `min_confidence` within `scope` are traversed and added
+/// symmetrically so personalized PageRank mass flows to both callers and
+/// callees.
 ///
 /// Returns `(nodes, outbound, any_call_touched_seed, admitted_call_touched_seed)`.
 #[allow(clippy::type_complexity)]
@@ -201,8 +210,8 @@ pub fn call_neighborhood_adjacency(
             queue.push_back((idx, 0));
         }
         // Check both outgoing and incoming Calls edges touching this seed so
-        // `any_call_touched_seed` / `admitted_call_touched_seed` match the
-        // whole-graph withholding contract.
+        // `any_call_touched_seed` / `admitted_call_touched_seed` detect when
+        // every touching edge sits below the confidence floor.
         for &id in index
             .from_source_symbol(seed)
             .iter()
@@ -231,6 +240,27 @@ pub fn call_neighborhood_adjacency(
             continue;
         }
         let from_name = nodes[from_idx].clone();
+        // Traverse both outbound (callees) and inbound (callers) edges so PPR
+        // mass propagates bidirectionally across the local call graph.
+        let mut connect_neighbor = |neighbor_name: &str| {
+            let to_idx = if let Some(&existing) = node_rank.get(neighbor_name) {
+                existing
+            } else if nodes.len() < ASK_NEIGHBORHOOD_MAX_NODES {
+                let idx = nodes.len();
+                nodes.push(neighbor_name.to_string());
+                node_rank.insert(neighbor_name.to_string(), idx);
+                outbound.push(Vec::new());
+                queue.push_back((idx, depth + 1));
+                idx
+            } else {
+                return;
+            };
+            if from_idx != to_idx {
+                outbound[from_idx].push(to_idx);
+                outbound[to_idx].push(from_idx);
+            }
+        };
+
         for &id in index.from_source_symbol(&from_name) {
             if index.kind(id) != EdgeKind::Calls
                 || !index.admits(id, min_confidence)
@@ -238,22 +268,16 @@ pub fn call_neighborhood_adjacency(
             {
                 continue;
             }
-            let target = index.target_symbol(id);
-            let to_idx = if let Some(&existing) = node_rank.get(target) {
-                existing
-            } else if nodes.len() < ASK_NEIGHBORHOOD_MAX_NODES {
-                let idx = nodes.len();
-                nodes.push(target.to_string());
-                node_rank.insert(target.to_string(), idx);
-                outbound.push(Vec::new());
-                queue.push_back((idx, depth + 1));
-                idx
-            } else {
+            connect_neighbor(index.target_symbol(id));
+        }
+        for &id in index.into_target_symbol(&from_name) {
+            if index.kind(id) != EdgeKind::Calls
+                || !index.admits(id, min_confidence)
+                || !edge_in_scope(id)
+            {
                 continue;
-            };
-            if from_idx != to_idx {
-                outbound[from_idx].push(to_idx);
             }
+            connect_neighbor(index.source_symbol(id));
         }
     }
 
@@ -386,11 +410,13 @@ pub(crate) fn implementation_first(
 /// strong match ranked 400th is still a weak answer.
 pub const ASK_COVERAGE_HEAD: usize = 10;
 
-/// Line carried when seeds matched but every call edge among them sat below
-/// the confidence floor.
+/// Line carried when seeds matched lexically but every call edge touching
+/// them sat below the confidence floor, so call-graph re-ranking was skipped
+/// and lexical BM25 matches are returned instead.
 pub fn confidence_withheld_reason() -> String {
-    "matches were withheld for confidence rather than absent: every call edge \
-     among the seeds sits below the confidence floor"
+    "call-graph re-ranking was skipped for confidence: every call edge \
+     among the seeds sits below the confidence floor; returning lexical \
+     BM25 matches"
         .to_string()
 }
 

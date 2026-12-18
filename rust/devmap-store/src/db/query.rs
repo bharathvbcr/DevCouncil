@@ -4,8 +4,9 @@ use super::{
     lock_conn, refusal, sqlite_limit, stored_symbol_from_row, AskFtsCandidate, AskFtsOptions,
     AskFtsPage, CallersPage, DeadFilter, DeadPage, EdgeSide, FileEdges, GenerationKindStats,
     IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, SearchNarrowing, SearchPage, Store,
-    StoredEdge, StoredFile, StoredLiteral, StoredSymbol, StoredSymbolDefinition, ASK_FTS_ORD_SQL,
-    ASK_FTS_PAYLOAD_SQL, FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
+    StoredEdge, StoredFile, StoredLiteral, StoredSymbol, StoredSymbolDefinition,
+    ASK_BODY_FTS_ORD_SQL, ASK_BODY_FTS_PAYLOAD_SQL, ASK_FTS_ORD_SQL, ASK_FTS_PAYLOAD_SQL,
+    FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use devmap_analyze::bloat::SymbolSizeRecord;
@@ -3518,10 +3519,10 @@ impl Store {
         opts: AskFtsOptions<'_>,
     ) -> Result<Option<AskFtsPage>> {
         use crate::ask_fts::{
-            bm25_score_columns, build_ask_match_query, build_ask_names_only_match_query,
+            bm25_score_columns_with_body, build_ask_match_query, build_ask_names_only_match_query,
             build_single_term_match_query, build_single_term_names_only_match_query,
-            positive_bm25_score, ASK_FTS_BM25_WEIGHT_DOCSTRING, ASK_FTS_BM25_WEIGHT_NAME,
-            ASK_FTS_BM25_WEIGHT_QUALIFIED_NAME,
+            positive_bm25_score, ASK_FTS_BM25_WEIGHT_BODY, ASK_FTS_BM25_WEIGHT_DOCSTRING,
+            ASK_FTS_BM25_WEIGHT_NAME, ASK_FTS_BM25_WEIGHT_QUALIFIED_NAME,
         };
         use std::collections::HashMap;
 
@@ -3661,16 +3662,33 @@ impl Store {
             let mut present_terms = BTreeSet::new();
             let mut doc_freqs: HashMap<String, f64> = HashMap::new();
             let mut avg_doc_len = 12.0f64;
+            let use_body_fts = !names_only && Self::has_ask_body_fts(&snapshot)?;
+            let body_match_query = if use_body_fts {
+                build_ask_match_query(query_terms)
+            } else {
+                None
+            };
 
             if let Some(paths) = allowed_paths {
-                // Scoped path: stream matching ask_fts rows in the generation,
-                // filter to `paths` (and `allowed_kinds` if set), compute scoped
-                // document frequencies so IDF reflects the scoped corpus, then
-                // score with BM25.
+                // Scoped path: stream matching ask_fts (and ask_body_fts when
+                // enabled) rows in the generation, filter to `paths` (and
+                // `allowed_kinds` if set), compute scoped document frequencies
+                // so IDF reflects the scoped corpus, then score with BM25.
+                let body_col_select = if use_body_fts {
+                    "COALESCE(ask_body_fts.body, '')"
+                } else {
+                    "''"
+                };
+                let body_left_join = if use_body_fts {
+                    "LEFT JOIN ask_body_fts ON ask_body_fts.rowid = ask_fts.rowid"
+                } else {
+                    ""
+                };
                 let mut stmt = snapshot.prepare(&format!(
-                    "SELECT n.name, n.qualified_name, n.kind, p.path,
+                    "SELECT ask_fts.rowid, n.name, n.qualified_name, n.kind, p.path,
                             n.span_start, n.span_end, n.is_exported, fp.content_hash,
-                            ask_fts.name, ask_fts.qualified_name, ask_fts.docstring
+                            ask_fts.name, ask_fts.qualified_name, ask_fts.docstring,
+                            {body_col_select}
                        FROM ask_fts
                        CROSS JOIN file_rows r
                          ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
@@ -3681,6 +3699,7 @@ impl Store {
                         AND n.ord_in_file = {ASK_FTS_ORD_SQL}
                        JOIN file_payloads fp ON fp.payload_id = r.payload_id
                        JOIN paths p ON p.id = r.file_id
+                       {body_left_join}
                       WHERE ask_fts MATCH ?2
                       ORDER BY ask_fts.rowid ASC"
                 ))?;
@@ -3694,47 +3713,30 @@ impl Store {
                 unique_probe_terms.sort_unstable();
                 unique_probe_terms.dedup();
 
-                let mut in_scope_rows: Vec<(StoredSymbol, String, String, String)> = Vec::new();
+                let mut seen_rowids: HashSet<i64> = HashSet::new();
+                let mut in_scope_rows: Vec<(StoredSymbol, String, String, String, String)> =
+                    Vec::new();
                 let mut total_matches: u32 = 0;
                 let mut total_tokens: u64 = 0;
+                let retain_cap = limit.saturating_mul(8).max(4096);
 
-                let mut rows = stmt.query(params![generation, match_query])?;
-                while let Some(row) = rows.next()? {
-                    let path: String = row.get(3)?;
-                    if !paths.contains(&path) {
-                        continue;
+                let mut ingest_row = |rowid: i64,
+                                      symbol: StoredSymbol,
+                                      name_tokens: String,
+                                      qualified_name_tokens: String,
+                                      docstring_tokens: String,
+                                      body_tokens: String| {
+                    if !seen_rowids.insert(rowid) {
+                        return;
                     }
-                    let kind: String = row.get(2)?;
-                    if let Some(kinds) = allowed_kinds {
-                        if !kinds.contains(&kind) {
-                            continue;
-                        }
-                    }
-                    let name: String = row.get(0)?;
-                    let (span_start, span_end) =
-                        checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
-                    let symbol = StoredSymbol {
-                        name,
-                        qualified_name: row.get(1)?,
-                        kind,
-                        path,
-                        span_start,
-                        span_end,
-                        is_exported: row.get::<_, i64>(6)? != 0,
-                        content_hash: row.get::<_, i64>(7)? as u64,
-                    };
-                    let name_tokens: String = row.get(8)?;
-                    let qualified_name_tokens: String = row.get(9)?;
-                    let docstring_tokens: String = if names_only {
-                        String::new()
-                    } else {
-                        row.get(10)?
-                    };
-
                     total_matches = total_matches.saturating_add(1);
-                    let mut doc_term_set: std::collections::HashSet<&str> =
-                        std::collections::HashSet::new();
-                    for col in [&name_tokens, &qualified_name_tokens, &docstring_tokens] {
+                    let mut doc_term_set: HashSet<&str> = HashSet::new();
+                    for col in [
+                        &name_tokens,
+                        &qualified_name_tokens,
+                        &docstring_tokens,
+                        &body_tokens,
+                    ] {
                         for tok in col.split_whitespace() {
                             total_tokens = total_tokens.saturating_add(1);
                             doc_term_set.insert(tok);
@@ -3750,19 +3752,125 @@ impl Store {
                             present_terms.insert(term.to_string());
                         }
                     }
-                    // Cap retained in-scope candidates before final BM25 sort
-                    // to keep heap bounded even under a very broad scope.
-                    if in_scope_rows.len() < limit.saturating_mul(8).max(4096) {
+                    if in_scope_rows.len() < retain_cap {
                         in_scope_rows.push((
                             symbol,
                             name_tokens,
                             qualified_name_tokens,
                             docstring_tokens,
+                            body_tokens,
                         ));
                     }
+                };
+
+                let mut rows = stmt.query(params![generation, match_query])?;
+                while let Some(row) = rows.next()? {
+                    let path: String = row.get(4)?;
+                    if !paths.contains(&path) {
+                        continue;
+                    }
+                    let kind: String = row.get(3)?;
+                    if let Some(kinds) = allowed_kinds {
+                        if !kinds.contains(&kind) {
+                            continue;
+                        }
+                    }
+                    let rowid: i64 = row.get(0)?;
+                    let name: String = row.get(1)?;
+                    let (span_start, span_end) =
+                        checked_span(&path, &name, row.get(5)?, row.get(6)?)?;
+                    let symbol = StoredSymbol {
+                        name,
+                        qualified_name: row.get(2)?,
+                        kind,
+                        path,
+                        span_start,
+                        span_end,
+                        is_exported: row.get::<_, i64>(7)? != 0,
+                        content_hash: row.get::<_, i64>(8)? as u64,
+                    };
+                    let name_tokens: String = row.get(9)?;
+                    let qualified_name_tokens: String = row.get(10)?;
+                    let docstring_tokens: String = if names_only {
+                        String::new()
+                    } else {
+                        row.get(11)?
+                    };
+                    let body_tokens: String = if use_body_fts {
+                        row.get(12)?
+                    } else {
+                        String::new()
+                    };
+                    ingest_row(
+                        rowid,
+                        symbol,
+                        name_tokens,
+                        qualified_name_tokens,
+                        docstring_tokens,
+                        body_tokens,
+                    );
                 }
                 drop(rows);
                 drop(stmt);
+
+                if let Some(ref body_q) = body_match_query {
+                    let mut body_stmt = snapshot.prepare(&format!(
+                        "SELECT ask_body_fts.rowid, n.name, n.qualified_name, n.kind, p.path,
+                                n.span_start, n.span_end, n.is_exported, fp.content_hash,
+                                COALESCE(ask_fts.name, ''),
+                                COALESCE(ask_fts.qualified_name, ''),
+                                COALESCE(ask_fts.docstring, ''),
+                                ask_body_fts.body
+                           FROM ask_body_fts
+                           CROSS JOIN file_rows r
+                             ON r.payload_id = {ASK_BODY_FTS_PAYLOAD_SQL}
+                            AND ?1 >= r.valid_from
+                            AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                           JOIN payload_nodes n
+                             ON n.payload_id = {ASK_BODY_FTS_PAYLOAD_SQL}
+                            AND n.ord_in_file = {ASK_BODY_FTS_ORD_SQL}
+                           JOIN file_payloads fp ON fp.payload_id = r.payload_id
+                           JOIN paths p ON p.id = r.file_id
+                           LEFT JOIN ask_fts ON ask_fts.rowid = ask_body_fts.rowid
+                          WHERE ask_body_fts MATCH ?2
+                          ORDER BY ask_body_fts.rowid ASC"
+                    ))?;
+                    let mut body_rows = body_stmt.query(params![generation, body_q])?;
+                    while let Some(row) = body_rows.next()? {
+                        let path: String = row.get(4)?;
+                        if !paths.contains(&path) {
+                            continue;
+                        }
+                        let kind: String = row.get(3)?;
+                        if let Some(kinds) = allowed_kinds {
+                            if !kinds.contains(&kind) {
+                                continue;
+                            }
+                        }
+                        let rowid: i64 = row.get(0)?;
+                        let name: String = row.get(1)?;
+                        let (span_start, span_end) =
+                            checked_span(&path, &name, row.get(5)?, row.get(6)?)?;
+                        let symbol = StoredSymbol {
+                            name,
+                            qualified_name: row.get(2)?,
+                            kind,
+                            path,
+                            span_start,
+                            span_end,
+                            is_exported: row.get::<_, i64>(7)? != 0,
+                            content_hash: row.get::<_, i64>(8)? as u64,
+                        };
+                        ingest_row(
+                            rowid,
+                            symbol,
+                            row.get(9)?,
+                            row.get(10)?,
+                            row.get(11)?,
+                            row.get(12)?,
+                        );
+                    }
+                }
 
                 if total_matches > 0 {
                     avg_doc_len = (total_tokens as f64 / f64::from(total_matches)).max(1.0);
@@ -3783,6 +3891,23 @@ impl Store {
                            JOIN paths p ON p.id = r.file_id
                           WHERE ask_fts MATCH ?2"
                     ))?;
+                    let mut body_probe_stmt = if use_body_fts {
+                        Some(snapshot.prepare(&format!(
+                            "SELECT p.path, n.kind
+                               FROM ask_body_fts
+                               CROSS JOIN file_rows r
+                                 ON r.payload_id = {ASK_BODY_FTS_PAYLOAD_SQL}
+                                AND ?1 >= r.valid_from
+                                AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                               JOIN payload_nodes n
+                                 ON n.payload_id = {ASK_BODY_FTS_PAYLOAD_SQL}
+                                AND n.ord_in_file = {ASK_BODY_FTS_ORD_SQL}
+                               JOIN paths p ON p.id = r.file_id
+                              WHERE ask_body_fts MATCH ?2"
+                        ))?)
+                    } else {
+                        None
+                    };
                     for &term in &unique_probe_terms {
                         if present_terms.contains(term) {
                             continue;
@@ -3798,6 +3923,21 @@ impl Store {
                                 }
                             }
                         }
+                        if !present_terms.contains(term) {
+                            if let (Some(ref mut bstmt), Some(single_q)) =
+                                (&mut body_probe_stmt, build_single_term_match_query(term))
+                            {
+                                let mut probe_rows = bstmt.query(params![generation, single_q])?;
+                                while let Some(prow) = probe_rows.next()? {
+                                    let p: String = prow.get(0)?;
+                                    let k: String = prow.get(1)?;
+                                    if paths.contains(&p) && kinds.contains(&k) {
+                                        present_terms.insert(term.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                 } else {
                     let mut probe_stmt = snapshot.prepare(&format!(
@@ -3810,6 +3950,20 @@ impl Store {
                            JOIN paths p ON p.id = r.file_id
                           WHERE ask_fts MATCH ?2"
                     ))?;
+                    let mut body_probe_stmt = if use_body_fts {
+                        Some(snapshot.prepare(&format!(
+                            "SELECT p.path
+                               FROM ask_body_fts
+                               CROSS JOIN file_rows r
+                                 ON r.payload_id = {ASK_BODY_FTS_PAYLOAD_SQL}
+                                AND ?1 >= r.valid_from
+                                AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                               JOIN paths p ON p.id = r.file_id
+                              WHERE ask_body_fts MATCH ?2"
+                        ))?)
+                    } else {
+                        None
+                    };
                     for &term in &unique_probe_terms {
                         if present_terms.contains(term) {
                             continue;
@@ -3824,40 +3978,55 @@ impl Store {
                                 }
                             }
                         }
+                        if !present_terms.contains(term) {
+                            if let (Some(ref mut bstmt), Some(single_q)) =
+                                (&mut body_probe_stmt, build_single_term_match_query(term))
+                            {
+                                let mut probe_rows = bstmt.query(params![generation, single_q])?;
+                                while let Some(prow) = probe_rows.next()? {
+                                    let p: String = prow.get(0)?;
+                                    if paths.contains(&p) {
+                                        present_terms.insert(term.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
                 let mut candidates: Vec<AskFtsCandidate> = in_scope_rows
                     .into_iter()
-                    .enumerate()
                     .map(
-                        |(idx, (symbol, name_tokens, qualified_name_tokens, docstring_tokens))| {
-                            let score = bm25_score_columns(
+                        |(
+                            symbol,
+                            name_tokens,
+                            qualified_name_tokens,
+                            docstring_tokens,
+                            body_tokens,
+                        )| {
+                            let score = bm25_score_columns_with_body(
                                 query_terms,
                                 &name_tokens,
                                 &qualified_name_tokens,
                                 &docstring_tokens,
+                                &body_tokens,
                                 f64::from(scoped_symbols),
                                 avg_doc_len,
                                 &doc_freqs,
                                 names_only,
                             );
-                            (
-                                idx,
-                                AskFtsCandidate {
-                                    symbol,
-                                    score,
-                                    name_tokens,
-                                    qualified_name_tokens,
-                                    docstring_tokens,
-                                },
-                            )
+                            AskFtsCandidate {
+                                symbol,
+                                score,
+                                name_tokens,
+                                qualified_name_tokens,
+                                docstring_tokens,
+                                body_tokens,
+                            }
                         },
                     )
-                    .filter(|(_, c)| c.score > 0.0)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .map(|(_, c)| c)
+                    .filter(|c| c.score > 0.0)
                     .collect();
 
                 candidates.sort_by(|a, b| {
@@ -3885,8 +4054,10 @@ impl Store {
                 });
             }
 
-            // Unscoped path: let SQLite FTS5 evaluate `bm25()` and return the
-            // top `limit` candidates directly (optionally filtered by `allowed_kinds`).
+            // Unscoped path: let SQLite FTS5 evaluate `bm25()` on `ask_fts`
+            // (name=2.0, qualified_name=1.0, docstring=1.0) and, when not in
+            // names-only mode, `ask_body_fts` (body=0.5), then merge by rowid
+            // so symbol-name matches stay above noisy body-only matches.
             let sorted_kinds: Option<Vec<&str>> = allowed_kinds.map(|kinds| {
                 let mut list: Vec<&str> = kinds.iter().map(String::as_str).collect();
                 list.sort_unstable();
@@ -3912,6 +4083,15 @@ impl Store {
             } else {
                 String::new()
             };
+            let body_kind_join = if sorted_kinds.is_some() {
+                format!(
+                    " JOIN payload_nodes n
+                         ON n.payload_id = {ASK_BODY_FTS_PAYLOAD_SQL}
+                        AND n.ord_in_file = {ASK_BODY_FTS_ORD_SQL}"
+                )
+            } else {
+                String::new()
+            };
 
             let doc_weight = if names_only {
                 0.0
@@ -3919,11 +4099,22 @@ impl Store {
                 ASK_FTS_BM25_WEIGHT_DOCSTRING
             };
             let main_kind_clause = kind_clause_from(7);
+            let body_col_select = if use_body_fts {
+                "COALESCE(ask_body_fts.body, '')"
+            } else {
+                "''"
+            };
+            let body_left_join = if use_body_fts {
+                "LEFT JOIN ask_body_fts ON ask_body_fts.rowid = ask_fts.rowid"
+            } else {
+                ""
+            };
             let mut stmt = snapshot.prepare(&format!(
-                "SELECT n.name, n.qualified_name, n.kind, p.path,
+                "SELECT ask_fts.rowid, n.name, n.qualified_name, n.kind, p.path,
                         n.span_start, n.span_end, n.is_exported, fp.content_hash,
                         bm25(ask_fts, ?3, ?4, ?5) AS rank,
-                        ask_fts.name, ask_fts.qualified_name, ask_fts.docstring
+                        ask_fts.name, ask_fts.qualified_name, ask_fts.docstring,
+                        {body_col_select}
                    FROM ask_fts
                    CROSS JOIN file_rows r
                      ON r.payload_id = {ASK_FTS_PAYLOAD_SQL}
@@ -3934,6 +4125,7 @@ impl Store {
                     AND n.ord_in_file = {ASK_FTS_ORD_SQL}
                    JOIN file_payloads fp ON fp.payload_id = r.payload_id
                    JOIN paths p ON p.id = r.file_id
+                   {body_left_join}
                   WHERE ask_fts MATCH ?2{main_kind_clause}
                   ORDER BY rank ASC, ask_fts.rowid ASC
                   LIMIT ?6"
@@ -3954,58 +4146,172 @@ impl Store {
             let rows = stmt.query_map(
                 params_from_iter(main_params.iter().map(|p| p.as_ref())),
                 |row| {
-                    let name: String = row.get(0)?;
-                    let path: String = row.get(3)?;
+                    let rowid: i64 = row.get(0)?;
+                    let name: String = row.get(1)?;
+                    let path: String = row.get(4)?;
                     let (span_start, span_end) =
-                        checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
-                    let raw_bm25: f64 = row.get(8)?;
-                    Ok(AskFtsCandidate {
-                        symbol: StoredSymbol {
-                            name,
-                            qualified_name: row.get(1)?,
-                            kind: row.get(2)?,
-                            path,
-                            span_start,
-                            span_end,
-                            is_exported: row.get::<_, i64>(6)? != 0,
-                            content_hash: row.get::<_, i64>(7)? as u64,
+                        checked_span(&path, &name, row.get(5)?, row.get(6)?)?;
+                    let raw_bm25: f64 = row.get(9)?;
+                    Ok((
+                        rowid,
+                        AskFtsCandidate {
+                            symbol: StoredSymbol {
+                                name,
+                                qualified_name: row.get(2)?,
+                                kind: row.get(3)?,
+                                path,
+                                span_start,
+                                span_end,
+                                is_exported: row.get::<_, i64>(7)? != 0,
+                                content_hash: row.get::<_, i64>(8)? as u64,
+                            },
+                            score: positive_bm25_score(raw_bm25),
+                            name_tokens: row.get(10)?,
+                            qualified_name_tokens: row.get(11)?,
+                            docstring_tokens: if names_only {
+                                String::new()
+                            } else {
+                                row.get(12)?
+                            },
+                            body_tokens: if use_body_fts {
+                                row.get(13)?
+                            } else {
+                                String::new()
+                            },
                         },
-                        score: positive_bm25_score(raw_bm25),
-                        name_tokens: row.get(9)?,
-                        qualified_name_tokens: row.get(10)?,
-                        docstring_tokens: if names_only {
-                            String::new()
-                        } else {
-                            row.get(11)?
-                        },
-                    })
+                    ))
                 },
             )?;
-            let mut candidates = Vec::new();
-            let mut token_sum: u64 = 0;
+            let mut by_rowid: HashMap<i64, AskFtsCandidate> = HashMap::new();
+            let mut ask_fts_hit_count: usize = 0;
             for r in rows {
-                let c = r?;
+                let (rowid, cand) = r?;
+                ask_fts_hit_count += 1;
+                by_rowid.insert(rowid, cand);
+            }
+            drop(stmt);
+
+            let mut body_fts_hit_count: usize = 0;
+            if let Some(ref body_q) = body_match_query {
+                let body_kind_clause = kind_clause_from(5);
+                let mut body_stmt = snapshot.prepare(&format!(
+                    "SELECT ask_body_fts.rowid, n.name, n.qualified_name, n.kind, p.path,
+                            n.span_start, n.span_end, n.is_exported, fp.content_hash,
+                            bm25(ask_body_fts, ?3) AS rank,
+                            COALESCE(ask_fts.name, ''),
+                            COALESCE(ask_fts.qualified_name, ''),
+                            COALESCE(ask_fts.docstring, ''),
+                            ask_body_fts.body
+                       FROM ask_body_fts
+                       CROSS JOIN file_rows r
+                         ON r.payload_id = {ASK_BODY_FTS_PAYLOAD_SQL}
+                        AND ?1 >= r.valid_from
+                        AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                       JOIN payload_nodes n
+                         ON n.payload_id = {ASK_BODY_FTS_PAYLOAD_SQL}
+                        AND n.ord_in_file = {ASK_BODY_FTS_ORD_SQL}
+                       JOIN file_payloads fp ON fp.payload_id = r.payload_id
+                       JOIN paths p ON p.id = r.file_id
+                       LEFT JOIN ask_fts ON ask_fts.rowid = ask_body_fts.rowid
+                      WHERE ask_body_fts MATCH ?2{body_kind_clause}
+                      ORDER BY rank ASC, ask_body_fts.rowid ASC
+                      LIMIT ?4"
+                ))?;
+                let mut body_params: Vec<Box<dyn ToSql>> = vec![
+                    Box::new(i64::from(generation)),
+                    Box::new(body_q.clone()),
+                    Box::new(ASK_FTS_BM25_WEIGHT_BODY),
+                    Box::new(sqlite_limit(limit)),
+                ];
+                if let Some(ref list) = sorted_kinds {
+                    for &k in list {
+                        body_params.push(Box::new(k.to_string()));
+                    }
+                }
+                let body_rows = body_stmt.query_map(
+                    params_from_iter(body_params.iter().map(|p| p.as_ref())),
+                    |row| {
+                        let rowid: i64 = row.get(0)?;
+                        let name: String = row.get(1)?;
+                        let path: String = row.get(4)?;
+                        let (span_start, span_end) =
+                            checked_span(&path, &name, row.get(5)?, row.get(6)?)?;
+                        let raw_bm25: f64 = row.get(9)?;
+                        Ok((
+                            rowid,
+                            AskFtsCandidate {
+                                symbol: StoredSymbol {
+                                    name,
+                                    qualified_name: row.get(2)?,
+                                    kind: row.get(3)?,
+                                    path,
+                                    span_start,
+                                    span_end,
+                                    is_exported: row.get::<_, i64>(7)? != 0,
+                                    content_hash: row.get::<_, i64>(8)? as u64,
+                                },
+                                score: positive_bm25_score(raw_bm25),
+                                name_tokens: row.get(10)?,
+                                qualified_name_tokens: row.get(11)?,
+                                docstring_tokens: row.get(12)?,
+                                body_tokens: row.get(13)?,
+                            },
+                        ))
+                    },
+                )?;
+                for r in body_rows {
+                    let (rowid, cand) = r?;
+                    body_fts_hit_count += 1;
+                    if let Some(existing) = by_rowid.get_mut(&rowid) {
+                        existing.score += cand.score;
+                        if existing.body_tokens.is_empty() {
+                            existing.body_tokens = cand.body_tokens;
+                        }
+                    } else {
+                        by_rowid.insert(rowid, cand);
+                    }
+                }
+            }
+
+            let mut candidates: Vec<AskFtsCandidate> = by_rowid.into_values().collect();
+            candidates.sort_by(|a, b| {
+                b.score
+                    .partial_cmp(&a.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.symbol.path.cmp(&b.symbol.path))
+                    .then_with(|| a.symbol.qualified_name.cmp(&b.symbol.qualified_name))
+            });
+            let merged_count = candidates.len();
+            if candidates.len() > limit {
+                candidates.truncate(limit);
+            }
+
+            let mut token_sum: u64 = 0;
+            for c in &candidates {
                 let doc_count = if names_only {
                     0
                 } else {
                     c.docstring_tokens.split_whitespace().count()
                 };
+                let body_count = if use_body_fts {
+                    c.body_tokens.split_whitespace().count()
+                } else {
+                    0
+                };
                 token_sum = token_sum.saturating_add(
                     (c.name_tokens.split_whitespace().count()
                         + c.qualified_name_tokens.split_whitespace().count()
-                        + doc_count) as u64,
+                        + doc_count
+                        + body_count) as u64,
                 );
-                candidates.push(c);
             }
-            drop(stmt);
-
             if !candidates.is_empty() {
                 avg_doc_len = (token_sum as f64 / candidates.len() as f64).max(1.0);
             }
 
             let aux_kind_clause = kind_clause_from(3);
-            let total_matches = if candidates.len() < limit {
-                u32::try_from(candidates.len()).unwrap_or(u32::MAX)
+            let total_matches = if ask_fts_hit_count < limit && body_fts_hit_count < limit {
+                u32::try_from(merged_count).unwrap_or(u32::MAX)
             } else {
                 let mut count_params: Vec<Box<dyn ToSql>> = vec![
                     Box::new(i64::from(generation)),
@@ -4016,7 +4322,7 @@ impl Store {
                         count_params.push(Box::new(k.to_string()));
                     }
                 }
-                let count: i64 = snapshot.query_row(
+                let ask_count: i64 = snapshot.query_row(
                     &format!(
                         "SELECT COUNT(*)
                            FROM ask_fts
@@ -4030,7 +4336,33 @@ impl Store {
                     params_from_iter(count_params.iter().map(|p| p.as_ref())),
                     |row| row.get(0),
                 )?;
-                u32::try_from(count).unwrap_or(u32::MAX)
+                let body_count: i64 = if let Some(ref body_q) = body_match_query {
+                    let mut bcount_params: Vec<Box<dyn ToSql>> =
+                        vec![Box::new(i64::from(generation)), Box::new(body_q.clone())];
+                    if let Some(ref list) = sorted_kinds {
+                        for &k in list {
+                            bcount_params.push(Box::new(k.to_string()));
+                        }
+                    }
+                    snapshot.query_row(
+                        &format!(
+                            "SELECT COUNT(*)
+                               FROM ask_body_fts
+                               CROSS JOIN file_rows r
+                                 ON r.payload_id = {ASK_BODY_FTS_PAYLOAD_SQL}
+                                AND ?1 >= r.valid_from
+                                AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                              {body_kind_join}
+                              WHERE ask_body_fts MATCH ?2{aux_kind_clause}"
+                        ),
+                        params_from_iter(bcount_params.iter().map(|p| p.as_ref())),
+                        |row| row.get(0),
+                    )?
+                } else {
+                    0
+                };
+                u32::try_from(ask_count.max(body_count).max(merged_count as i64))
+                    .unwrap_or(u32::MAX)
             };
 
             // Fast term-presence probes for `coverage_note`.
@@ -4045,6 +4377,21 @@ impl Store {
                   WHERE ask_fts MATCH ?2{aux_kind_clause}
                   LIMIT 1"
             ))?;
+            let mut body_probe_stmt = if use_body_fts {
+                Some(snapshot.prepare(&format!(
+                    "SELECT 1
+                       FROM ask_body_fts
+                       CROSS JOIN file_rows r
+                         ON r.payload_id = {ASK_BODY_FTS_PAYLOAD_SQL}
+                        AND ?1 >= r.valid_from
+                        AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                      {body_kind_join}
+                      WHERE ask_body_fts MATCH ?2{aux_kind_clause}
+                      LIMIT 1"
+                ))?)
+            } else {
+                None
+            };
             let mut seen_probes = BTreeSet::new();
             for term in coverage_probe_terms {
                 if !seen_probes.insert(term.as_str()) {
@@ -4066,10 +4413,32 @@ impl Store {
                         .optional()?;
                     if found.is_some() {
                         present_terms.insert(term.clone());
+                        continue;
+                    }
+                }
+                if let (Some(ref mut bstmt), Some(single_q)) =
+                    (&mut body_probe_stmt, build_single_term_match_query(term))
+                {
+                    let mut probe_params: Vec<Box<dyn ToSql>> =
+                        vec![Box::new(i64::from(generation)), Box::new(single_q)];
+                    if let Some(ref list) = sorted_kinds {
+                        for &k in list {
+                            probe_params.push(Box::new(k.to_string()));
+                        }
+                    }
+                    let found: Option<i64> = bstmt
+                        .query_row(
+                            params_from_iter(probe_params.iter().map(|p| p.as_ref())),
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if found.is_some() {
+                        present_terms.insert(term.clone());
                     }
                 }
             }
             drop(probe_stmt);
+            drop(body_probe_stmt);
 
             if need_bm25_stats {
                 let mut df_stmt = snapshot.prepare(&format!(
@@ -4082,11 +4451,26 @@ impl Store {
                       {kind_join}
                       WHERE ask_fts MATCH ?2{aux_kind_clause}"
                 ))?;
+                let mut body_df_stmt = if use_body_fts {
+                    Some(snapshot.prepare(&format!(
+                        "SELECT COUNT(*)
+                           FROM ask_body_fts
+                           CROSS JOIN file_rows r
+                             ON r.payload_id = {ASK_BODY_FTS_PAYLOAD_SQL}
+                            AND ?1 >= r.valid_from
+                            AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                          {body_kind_join}
+                          WHERE ask_body_fts MATCH ?2{aux_kind_clause}"
+                    ))?)
+                } else {
+                    None
+                };
                 let mut seen_df = BTreeSet::new();
                 for term in query_terms {
                     if !seen_df.insert(term.as_str()) {
                         continue;
                     }
+                    let mut df_total: i64 = 0;
                     if let Some(single_q) = single_term_query(term) {
                         let mut df_params: Vec<Box<dyn ToSql>> =
                             vec![Box::new(i64::from(generation)), Box::new(single_q)];
@@ -4095,12 +4479,28 @@ impl Store {
                                 df_params.push(Box::new(k.to_string()));
                             }
                         }
-                        let df: i64 = df_stmt.query_row(
+                        df_total = df_stmt.query_row(
                             params_from_iter(df_params.iter().map(|p| p.as_ref())),
                             |row| row.get(0),
                         )?;
-                        doc_freqs.insert(term.clone(), (df as f64).max(0.0));
                     }
+                    if let (Some(ref mut bstmt), Some(single_q)) =
+                        (&mut body_df_stmt, build_single_term_match_query(term))
+                    {
+                        let mut df_params: Vec<Box<dyn ToSql>> =
+                            vec![Box::new(i64::from(generation)), Box::new(single_q)];
+                        if let Some(ref list) = sorted_kinds {
+                            for &k in list {
+                                df_params.push(Box::new(k.to_string()));
+                            }
+                        }
+                        let body_df: i64 = bstmt.query_row(
+                            params_from_iter(df_params.iter().map(|p| p.as_ref())),
+                            |row| row.get(0),
+                        )?;
+                        df_total = df_total.max(body_df);
+                    }
+                    doc_freqs.insert(term.clone(), (df_total as f64).max(0.0));
                 }
             }
 
@@ -4121,6 +4521,68 @@ impl Store {
         read()
             .map_err(|error| Self::fts_verdict(&snapshot, error))
             .map(Some)
+    }
+
+    /// Look up `StoredSymbol` rows in a specific `generation` whose
+    /// `qualified_name` is in `qualified_names`. Used to materialize promoted
+    /// non-seed neighbors discovered by bidirectional PPR in `devmap ask`.
+    pub fn symbols_by_qualified_names_in_generation(
+        &self,
+        generation: u32,
+        qualified_names: &[String],
+    ) -> Result<Vec<StoredSymbol>> {
+        if qualified_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = lock_conn(&self.conn)?;
+        let mut out: Vec<StoredSymbol> = Vec::new();
+        // Chunk `IN (...)` to stay well below SQLite's bind parameter limit.
+        const CHUNK: usize = 200;
+        for chunk in qualified_names.chunks(CHUNK) {
+            let placeholders: String = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT n.name, n.qualified_name, n.kind, p.path,
+                        n.span_start, n.span_end, n.is_exported, fp.content_hash
+                   FROM file_rows r
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                   JOIN file_payloads fp ON fp.payload_id = r.payload_id
+                   JOIN paths p ON p.id = r.file_id
+                  WHERE r.valid_from <= ?1
+                    AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                    AND n.qualified_name IN ({placeholders})
+                  ORDER BY p.path ASC, n.qualified_name ASC, n.span_start ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut bind: Vec<Box<dyn ToSql>> = Vec::with_capacity(chunk.len() + 1);
+            bind.push(Box::new(i64::from(generation)));
+            for q in chunk {
+                bind.push(Box::new(q.clone()));
+            }
+            let rows =
+                stmt.query_map(params_from_iter(bind.iter().map(|p| p.as_ref())), |row| {
+                    let name: String = row.get(0)?;
+                    let path: String = row.get(3)?;
+                    let (span_start, span_end) =
+                        checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
+                    Ok(StoredSymbol {
+                        name,
+                        qualified_name: row.get(1)?,
+                        kind: row.get(2)?,
+                        path,
+                        span_start,
+                        span_end,
+                        is_exported: row.get::<_, i64>(6)? != 0,
+                        content_hash: row.get::<_, i64>(7)? as u64,
+                    })
+                })?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
     }
 
     /// All symbol nodes of the latest generation from `payload_nodes` without

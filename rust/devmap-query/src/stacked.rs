@@ -3249,7 +3249,8 @@ impl StackedStore {
         opts: devmap_store::AskFtsOptions<'_>,
     ) -> Result<Option<devmap_store::AskFtsPage>> {
         use devmap_store::ask_fts::{
-            bm25_score_columns, tokenize_for_fts, MAX_ASK_FTS_DOCSTRING_TOKENS,
+            bm25_score_columns_with_body, extract_symbol_body_tokens, tokenize_for_fts,
+            MAX_ASK_FTS_DOCSTRING_TOKENS,
         };
 
         let allowed_paths = opts.allowed_paths;
@@ -3302,6 +3303,20 @@ impl StackedStore {
             if allowed_paths.is_some_and(|paths| !paths.contains(path)) {
                 continue;
             }
+            let file_source = if names_only {
+                None
+            } else {
+                ext.source_code
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| std::fs::read_to_string(self.worktree_root.join(path)).ok())
+            };
+
+            let has_non_file_symbols = ext
+                .symbols
+                .iter()
+                .any(|s| s.kind != devmap_extract::model::SymbolKind::File);
 
             for sym in &ext.symbols {
                 if allowed_kinds.is_some_and(|kinds| !kinds.contains(sym.kind.as_str())) {
@@ -3319,11 +3334,28 @@ impl StackedStore {
                         .map(|doc| tokenize_for_fts(doc, Some(MAX_ASK_FTS_DOCSTRING_TOKENS)))
                         .unwrap_or_default()
                 };
+                let body_tokens = if names_only
+                    || (sym.kind == devmap_extract::model::SymbolKind::File && has_non_file_symbols)
+                {
+                    String::new()
+                } else {
+                    file_source
+                        .as_deref()
+                        .map(|src| {
+                            extract_symbol_body_tokens(src, sym.span.start_byte, sym.span.end_byte)
+                        })
+                        .unwrap_or_default()
+                };
 
                 // Record any coverage probe terms present in delta symbols.
                 if !coverage_probe_terms.is_empty() {
                     let mut term_set: HashSet<&str> = HashSet::new();
-                    for col in [&name_tokens, &qualified_name_tokens, &docstring_tokens] {
+                    for col in [
+                        &name_tokens,
+                        &qualified_name_tokens,
+                        &docstring_tokens,
+                        &body_tokens,
+                    ] {
                         for tok in col.split_whitespace() {
                             term_set.insert(tok);
                         }
@@ -3335,11 +3367,12 @@ impl StackedStore {
                     }
                 }
 
-                let score = bm25_score_columns(
+                let score = bm25_score_columns_with_body(
                     query_terms,
                     &name_tokens,
                     &qualified_name_tokens,
                     &docstring_tokens,
+                    &body_tokens,
                     total_docs,
                     avg_doc_len,
                     &page.doc_freqs,
@@ -3362,6 +3395,7 @@ impl StackedStore {
                         name_tokens,
                         qualified_name_tokens,
                         docstring_tokens,
+                        body_tokens,
                     });
                 }
             }
@@ -3387,6 +3421,53 @@ impl StackedStore {
         page.scoped_symbols = page.scoped_symbols.saturating_add(delta_scoped_symbols);
         page.repo_root = Some(self.worktree_root.to_string_lossy().into_owned());
         Ok(Some(page))
+    }
+
+    pub(crate) fn symbols_by_qualified_names_in_generation(
+        &self,
+        generation: u32,
+        qualified_names: &[String],
+    ) -> Result<Vec<StoredSymbol>> {
+        if qualified_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wanted: HashSet<&str> = qualified_names.iter().map(String::as_str).collect();
+        let mut out = self
+            .base
+            .symbols_by_qualified_names_in_generation(generation, qualified_names)?;
+        out.retain(|sym| {
+            let p = Path::new(&sym.path);
+            !self.overlay.is_file_tombstoned(p)
+                && !self.overlay.modified_files.contains_key(p)
+                && !self.overlay.is_symbol_tombstoned(&sym.qualified_name)
+        });
+        let mut dirty_paths: Vec<&String> = self.overlay.added_extractions.keys().collect();
+        dirty_paths.sort();
+        for path in dirty_paths {
+            let Some(ext) = self.overlay.added_extractions.get(path) else {
+                continue;
+            };
+            for sym in &ext.symbols {
+                if wanted.contains(sym.qualified_name.as_str()) {
+                    out.push(StoredSymbol {
+                        name: sym.name.clone(),
+                        qualified_name: sym.qualified_name.clone(),
+                        kind: sym.kind.as_str().to_string(),
+                        path: path.clone(),
+                        span_start: sym.span.start_byte,
+                        span_end: sym.span.end_byte,
+                        is_exported: sym.is_exported,
+                        content_hash: ext.content_hash,
+                    });
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+        });
+        Ok(out)
     }
 
     pub fn latest_test_entry_symbols(&self) -> Result<HashSet<String>> {

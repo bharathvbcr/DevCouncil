@@ -226,10 +226,11 @@ fn the_schema_gate_names_every_relation_the_current_schema_creates() {
         .expect("relations");
     let missing: Vec<&String> = actual
         .iter()
-        // FTS5 owns shadow tables beneath `nodes_fts` and `ask_fts`; their existence
-        // follows from the virtual tables and is not this schema's to declare.
+        // FTS5 owns shadow tables beneath `nodes_fts`, `ask_fts`, and `ask_body_fts`;
+        // their existence follows from the virtual tables and is not this schema's to declare.
         .filter(|name| !name.starts_with("nodes_fts_") || *name == "nodes_fts_map")
         .filter(|name| !name.starts_with("ask_fts_"))
+        .filter(|name| !name.starts_with("ask_body_fts_"))
         .filter(|name| !required.contains(name.as_str()))
         // Named, with the reason, beside REQUIRED_SCHEMA — never silently.
         .filter(|name| !crate::db::OPTIONAL_RELATIONS.contains(&name.as_str()))
@@ -1118,7 +1119,7 @@ fn incremental_generation_commit_keeps_wal_unchanged() {
 fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchanged() {
     use devmap_analyze::{AnalysisSummary, DeadSymbolReport, TestReachability};
 
-    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 42);
+    const { assert!(crate::schema::CURRENT_SCHEMA_VERSION >= 42) };
     assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
 
     let store = Store::open_in_memory().expect("store");
@@ -1193,4 +1194,215 @@ fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchan
         .expect("tests::builder");
     assert_eq!(builder.test_reachability, None);
     assert_eq!(builder.test_caller_count, None);
+}
+
+#[cfg(feature = "parse")]
+#[test]
+fn v42_migrates_to_v43_backfills_ask_body_fts_and_preserves_min_reader_30() {
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 43);
+    assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
+
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-v42-to-v43-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let src_path = dir.join("config.py");
+    let source = "def load_settings():\n    cfg = 'clouds.yaml'\n    return cfg\n";
+    std::fs::write(&src_path, source).expect("write source");
+    let db_path = dir.join("devmap.sqlite");
+
+    let extraction = devmap_extract::extract_file("config.py", source);
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(std::slice::from_ref(&extraction));
+    let resolution = resolver
+        .resolve_all(std::slice::from_ref(&extraction))
+        .expect("resolve");
+    let analysis = devmap_analyze::analyze(std::slice::from_ref(&extraction), &resolution);
+
+    {
+        let store = Store::open(&db_path).expect("open store");
+        store
+            .save_generation_with_opts(
+                &[extraction],
+                &resolution,
+                &analysis,
+                crate::GenerationWriteOpts {
+                    repo_root: Some(dir.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .expect("save generation");
+    }
+
+    // Simulate a schema v42 store by dropping `ask_body_fts` and downgrading `user_version`.
+    {
+        let raw = rusqlite::Connection::open(&db_path).expect("raw conn");
+        raw.execute_batch("DROP TABLE ask_body_fts; PRAGMA user_version = 42;")
+            .expect("downgrade to v42");
+    }
+
+    // Reopening migrates v42 -> v43 and backfills `ask_body_fts` from disk.
+    let migrated = Store::open(&db_path).expect("migrate v42 -> v43");
+    {
+        let conn = lock_conn(&migrated.conn).expect("conn");
+        let uv: i32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("user_version");
+        assert_eq!(uv, 43);
+        let floor: i32 = conn
+            .query_row(
+                "SELECT min_reader_schema FROM reader_compat WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("reader_compat");
+        assert_eq!(floor, 30);
+        let integrity = Store::check_full_text_index_integrity(&conn).expect("integrity");
+        assert!(integrity.is_none(), "integrity detail: {integrity:?}");
+    }
+
+    // Querying for the literal `clouds.yaml` now finds `load_settings` via `ask_body_fts`.
+    let terms = crate::ask_fts::tokenize("clouds.yaml");
+    let page = migrated
+        .ask_fts_candidates(&terms, &terms, 20, crate::AskFtsOptions::default())
+        .expect("ask_fts_candidates")
+        .expect("generation");
+    assert!(
+        page.candidates
+            .iter()
+            .any(|c| c.symbol.name == "load_settings"),
+        "migrated ask_body_fts must find literal token clouds.yaml: {:?}",
+        page.candidates
+    );
+
+    drop(migrated);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "parse")]
+#[test]
+fn ask_body_fts_repair_prune_and_incremental_edit_keep_payloads_clean() {
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-body-fts-maint-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let db_path = dir.join("devmap.sqlite");
+    let a_v1 = "def alpha():\n    return 'old_alpha_sentinel'\n";
+    let a_v2 = "def alpha():\n    return 'new_alpha_sentinel'\n";
+    let b_src = "def beta():\n    return 'unchanged_beta_sentinel'\n";
+    std::fs::write(dir.join("a.py"), a_v1).expect("write a v1");
+    std::fs::write(dir.join("b.py"), b_src).expect("write b");
+
+    let save = |store: &Store, a_text: &str, b_text: &str| {
+        let exts = vec![
+            devmap_extract::extract_file("a.py", a_text),
+            devmap_extract::extract_file("b.py", b_text),
+        ];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).expect("resolve");
+        let ana = devmap_analyze::analyze(&exts, &res);
+        store
+            .save_generation_with_opts(
+                &exts,
+                &res,
+                &ana,
+                crate::GenerationWriteOpts {
+                    repo_root: Some(dir.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .expect("save")
+    };
+
+    let store = Store::open(&db_path).expect("open store");
+    let _g1 = save(&store, a_v1, b_src);
+
+    let beta_payload_before: i64 = {
+        let conn = lock_conn(&store.conn).expect("conn");
+        conn.query_row(
+            "SELECT r.payload_id FROM file_rows r JOIN paths p ON p.id = r.file_id
+              WHERE p.path = 'b.py' AND r.valid_to IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .expect("beta payload before")
+    };
+
+    // Incremental single-file edit: only `a.py` changes.
+    std::fs::write(dir.join("a.py"), a_v2).expect("write a v2");
+    let _g2 = save(&store, a_v2, b_src);
+
+    let beta_payload_after: i64 = {
+        let conn = lock_conn(&store.conn).expect("conn");
+        conn.query_row(
+            "SELECT r.payload_id FROM file_rows r JOIN paths p ON p.id = r.file_id
+              WHERE p.path = 'b.py' AND r.valid_to IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .expect("beta payload after")
+    };
+    assert_eq!(
+        beta_payload_before, beta_payload_after,
+        "unchanged file must reuse its payload_id and leave ask_body_fts untouched"
+    );
+
+    // Prune generation 1 and verify zero orphaned rows in ask_body_fts.
+    store.prune_generations_keeping(1, &[]).expect("prune");
+    {
+        let conn = lock_conn(&store.conn).expect("conn");
+        let orphans: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ask_body_fts
+                  WHERE (rowid >> 24) NOT IN (SELECT payload_id FROM file_payloads)",
+                [],
+                |row| row.get(0),
+            )
+            .expect("orphan count");
+        assert_eq!(
+            orphans, 0,
+            "pruning must leave zero orphaned ask_body_fts rows"
+        );
+        let old_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ask_body_fts WHERE ask_body_fts MATCH '\"old\"'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("old hits");
+        assert_eq!(old_hits, 0, "pruned payload tokens must be gone");
+    }
+
+    // Maintenance rebuild (`repair_fts`) preserves ask_body_fts integrity and searchability.
+    store.repair_fts().expect("repair_fts");
+    {
+        let conn = lock_conn(&store.conn).expect("conn");
+        assert!(Store::check_full_text_index_integrity(&conn)
+            .expect("integrity")
+            .is_none());
+    }
+    let terms = crate::ask_fts::tokenize("new_alpha_sentinel");
+    let page = store
+        .ask_fts_candidates(&terms, &terms, 10, crate::AskFtsOptions::default())
+        .expect("query")
+        .expect("generation");
+    assert!(
+        page.candidates.iter().any(|c| c.symbol.name == "alpha"),
+        "repaired ask_body_fts must still find updated body token: {:?}",
+        page.candidates
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }
