@@ -1976,10 +1976,10 @@ fn new_fn_decl(lang: MicroLang, name: &str, delta: i32) -> String {
 
 fn module_level_line(lang: MicroLang, banner: &str) -> String {
     match lang {
-        MicroLang::Rust => format!("// {banner}\n"),
-        MicroLang::TypeScript => format!("// {banner}\n"),
-        MicroLang::Go => format!("// {banner}\n"),
-        MicroLang::Python => format!("# {banner}\n"),
+        MicroLang::Rust => format!("#![doc = \"{banner}\"]\n"),
+        MicroLang::TypeScript => format!("void \"{banner}\";\n"),
+        MicroLang::Go => format!("import _ \"{}\"\n", banner.replace(' ', "_")),
+        MicroLang::Python => format!("\"{banner}\"\n"),
     }
 }
 

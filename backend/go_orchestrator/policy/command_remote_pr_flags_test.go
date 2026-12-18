@@ -66,3 +66,76 @@ func TestRemotePrMutationIsFoundPastFlagsRedirectionsAndComputedWords(t *testing
 		}
 	}
 }
+
+func TestRemotePrMutationGhApiEndpointAndMethodHardening(t *testing.T) {
+	gate := CommandGate{HardRules: true}
+	task := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"gh *"}}
+
+	blocked := []string{
+		// Full GraphQL URLs, GHE api/graphql paths, query strings, and `-- graphql`.
+		`gh api https://api.github.com/graphql -f query='mutation { mergePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api https://ghe.example.com/api/graphql -f query='mutation { closePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api api/graphql -f query='mutation { mergePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api graphql?foo=1 -f query='mutation { mergePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api 'graphql?foo=1' -f query='mutation { mergePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api -f query='mutation { mergePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }' -- graphql`,
+		`gh api https://api.github.com/graphql --input body.json`,
+		`gh api --input body.json -- https://api.github.com/graphql`,
+		// Shell-computed endpoints and ANSI-C quoted endpoints.
+		`gh api -X PUT "$EP"`,
+		`gh api "$EP" -f state=closed`,
+		`gh api -X PUT "repos/o/r/${RES}/1/merge"`,
+		`gh api "$FLAG" repos/o/r/pulls/1/merge`,
+		`gh api -- "$FLAG" repos/o/r/pulls/1/merge`,
+		`gh api $'graphql' -f query='mutation { mergePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api $'graphql' --input body.json`,
+		// All four shell-computed -X / --method forms.
+		`gh api -X "$M" repos/o/r/pulls/1/merge`,
+		`gh api --method "$M" repos/o/r/pulls/1/merge`,
+		`gh api --method="$M" repos/o/r/pulls/1/merge`,
+		`gh api -X"$M" repos/o/r/pulls/1/merge`,
+		`gh api -X $'PUT' repos/o/r/pulls/1/merge`,
+		`gh api --method=$'PUT' repos/o/r/pulls/1/merge`,
+	}
+
+	for _, cmd := range blocked {
+		d := gate.EvaluateCommand(cmd, task)
+		if !d.Blocked() || d.Rule != RuleCommandRemotePrMutation {
+			t.Errorf("%q must be refused under %s, got %+v", cmd, RuleCommandRemotePrMutation, d)
+		}
+	}
+
+	allowed := []string{
+		`gh api repos/o/r/pulls/5`,
+		`gh api -X GET repos/o/r/pulls/5`,
+		`gh api "repos/o/r/pulls/$PR"`,
+		`gh api graphql -f query='query { viewer { login } }'`,
+		`gh api https://api.github.com/graphql -f query='query { viewer { login } }'`,
+		`gh api https://ghe.example.com/api/graphql -f query='query { viewer { login } }'`,
+		`gh api -f query='query { viewer { login } }' -- graphql`,
+	}
+
+	for _, cmd := range allowed {
+		if d := gate.EvaluateCommand(cmd, task); d.Blocked() {
+			t.Errorf("%q does not mutate a pull request and must stay allowed, got %+v", cmd, d)
+		}
+	}
+
+	// Query strings and fragments on /merge endpoints must still classify as
+	// Action: "merge" with the concrete PR Number so approval ticket head_oid
+	// and action checks stay enforced.
+	for _, cmd := range []string{
+		`gh api -X PUT repos/o/r/pulls/1/merge?foo=1`,
+		`gh api -X PUT 'repos/o/r/pulls/1/merge?foo=1#frag'`,
+		`gh api -X PUT https://api.github.com/repos/o/r/pulls/1/merge?foo=1`,
+		`gh api -X "$M" repos/o/r/pulls/1/merge?foo=1`,
+	} {
+		m, ok := ParseRemotePrMutation(cmd)
+		if !ok {
+			t.Fatalf("ParseRemotePrMutation(%q) = false, want true", cmd)
+		}
+		if m.Action != "merge" || m.Number != 1 {
+			t.Errorf("ParseRemotePrMutation(%q) = {Action:%q, Number:%d}, want {Action:\"merge\", Number:1}", cmd, m.Action, m.Number)
+		}
+	}
+}

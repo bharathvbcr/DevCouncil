@@ -976,22 +976,132 @@ fn text_renderers_report_empty_freshness_and_walk_incomplete() {
     }
 }
 
-/// Pin `devmap --json` stdout against `protocols/devmap/stdio.v1.json`, the
+fn json_type_name(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+        serde_json::Value::Null => "null",
+    }
+}
+
+fn allowed_type_names(expected: &serde_json::Value) -> Vec<&str> {
+    match expected {
+        serde_json::Value::String(s) => {
+            assert!(!s.is_empty(), "contract type string must not be empty");
+            vec![s.as_str()]
+        }
+        serde_json::Value::Array(arr) => {
+            assert!(!arr.is_empty(), "contract type array must not be empty");
+            arr.iter()
+                .map(|v| {
+                    let s = v.as_str().unwrap_or_else(|| {
+                        panic!("contract type array must contain strings, got {v}")
+                    });
+                    assert!(!s.is_empty(), "contract type array contains empty string");
+                    s
+                })
+                .collect()
+        }
+        other => panic!("contract type must be a string or string array, got {other}"),
+    }
+}
+
+fn stdio_contract_problems(
+    doc: &serde_json::Value,
+    spec: &serde_json::Value,
+    name: &str,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Some(required) = spec.get("required").and_then(|v| v.as_object()) {
+        for (field, expected_type) in required {
+            let allowed = allowed_type_names(expected_type);
+            match doc.get(field) {
+                None => problems.push(format!("{name}: missing required field `{field}`")),
+                Some(value) => {
+                    let actual = json_type_name(value);
+                    if !allowed.contains(&actual) {
+                        problems.push(format!(
+                            "{name}.{field} is {actual}, want {}",
+                            allowed.join("|")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(nested) = spec.get("nested").and_then(|v| v.as_object()) {
+        for (field, inner_spec) in nested {
+            let obj = doc.get(field).and_then(|v| v.as_object());
+            let inner = inner_spec
+                .as_object()
+                .unwrap_or_else(|| panic!("{name}.nested.{field} must be an object"));
+            for (inner_field, expected_type) in inner {
+                let allowed = allowed_type_names(expected_type);
+                match obj.and_then(|m| m.get(inner_field)) {
+                    None => problems.push(format!(
+                        "{name}.{field}.{inner_field}: missing nested field"
+                    )),
+                    Some(value) => {
+                        let actual = json_type_name(value);
+                        if !allowed.contains(&actual) {
+                            problems.push(format!(
+                                "{name}.{field}.{inner_field} is {actual}, want {}",
+                                allowed.join("|")
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(absent) = spec.get("absent").and_then(|v| v.as_array()) {
+        for key in absent {
+            let key = key.as_str().expect("absent entries must be strings");
+            if doc.get(key).is_some() {
+                problems.push(format!("{name}: must not carry `{key}`"));
+            }
+        }
+    }
+    problems
+}
+
+/// Pin `devmap --json` stdout against `protocols/devmap/stdio.v2.json`, the
 /// shared wire contract consumed by `backend/go_orchestrator/dc/devmap`.
 #[test]
-fn devmap_json_satisfies_stdio_v1_contract() {
+fn devmap_json_satisfies_stdio_v2_contract() {
     let contract_path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../protocols/devmap/stdio.v1.json"
+        "/../../protocols/devmap/stdio.v2.json"
     );
     let raw = std::fs::read_to_string(contract_path)
         .unwrap_or_else(|e| panic!("read {contract_path}: {e}"));
     let contract: serde_json::Value =
         serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {contract_path}: {e}"));
-    assert_eq!(contract["contract"], "devmap-stdio/v1");
+    assert_eq!(contract["contract"], "devmap-stdio/v2");
+    assert_eq!(contract["host_contract_version"], 2);
+
+    let assert_conforms = |name: &str, doc: &serde_json::Value| {
+        let spec = &contract["documents"][name];
+        assert!(
+            spec.is_object(),
+            "stdio.v2.json missing document spec `{name}`"
+        );
+        let problems = stdio_contract_problems(doc, spec, name);
+        assert!(
+            problems.is_empty(),
+            "{name} departs from stdio.v2.json: {problems:?}\ndoc: {doc}"
+        );
+    };
 
     let root = fixture("stdio-contract");
-    std::fs::write(root.join("app.py"), "def run():\n    return 1\n").unwrap();
+    std::fs::write(
+        root.join("app.py"),
+        "COUNTER = 0\n\ndef run():\n    global COUNTER\n    COUNTER += 1\n    return COUNTER\n",
+    )
+    .unwrap();
 
     let build_out = run(&root, &["--json", "build", "."]);
     assert!(
@@ -1000,43 +1110,67 @@ fn devmap_json_satisfies_stdio_v1_contract() {
         String::from_utf8_lossy(&build_out.stderr)
     );
     let build_doc = one_json_line(&build_out, "stdio contract build_result");
-    let required = contract["documents"]["build_result"]["required"]
-        .as_object()
-        .expect("build_result.required must be an object");
-    for (field, expected_type) in required {
-        let value = build_doc
-            .get(field)
-            .unwrap_or_else(|| panic!("build_result missing required field {field}: {build_doc}"));
-        let actual_type = match value {
-            serde_json::Value::String(_) => "string",
-            serde_json::Value::Number(_) => "number",
-            serde_json::Value::Bool(_) => "boolean",
-            serde_json::Value::Array(_) => "array",
-            serde_json::Value::Object(_) => "object",
-            serde_json::Value::Null => "null",
-        };
-        assert_eq!(
-            actual_type,
-            expected_type.as_str().unwrap(),
-            "build_result.{field} type mismatch: {build_doc}"
+    assert_conforms("build_result", &build_doc);
+
+    let access_out = run(
+        &root,
+        &[
+            "--json", "access", "--depth", "2", "--budget", "2000", "--limit", "50", "COUNTER",
+        ],
+    );
+    assert!(
+        access_out.status.success(),
+        "access failed: {}",
+        String::from_utf8_lossy(&access_out.stderr)
+    );
+    let access_doc = one_json_line(&access_out, "stdio contract access_result");
+    assert_conforms("access_result", &access_doc);
+
+    let writers_out = run(
+        &root,
+        &[
+            "--json", "writers", "--depth", "2", "--budget", "2000", "--limit", "50", "COUNTER",
+        ],
+    );
+    assert!(
+        writers_out.status.success(),
+        "writers failed: {}",
+        String::from_utf8_lossy(&writers_out.stderr)
+    );
+    let writers_doc = one_json_line(&writers_out, "stdio contract writers_result");
+    assert_conforms("writers_result", &writers_doc);
+
+    // Verify union-type validation catches boolean or missing `walk_incomplete`.
+    for (name, sample) in [
+        ("access_result", &access_doc),
+        ("writers_result", &writers_doc),
+    ] {
+        let spec = &contract["documents"][name];
+        let mut with_bool = sample.clone();
+        with_bool["walk_incomplete"] = serde_json::Value::Bool(false);
+        assert!(
+            !stdio_contract_problems(&with_bool, spec, name).is_empty(),
+            "{name} validator must reject boolean walk_incomplete"
+        );
+        let mut without_field = sample.clone();
+        without_field
+            .as_object_mut()
+            .unwrap()
+            .remove("walk_incomplete");
+        assert!(
+            !stdio_contract_problems(&without_field, spec, name).is_empty(),
+            "{name} validator must reject missing walk_incomplete"
+        );
+        let mut with_reason = sample.clone();
+        with_reason["walk_incomplete"] = serde_json::Value::String("stopped at depth 2".into());
+        assert!(
+            stdio_contract_problems(&with_reason, spec, name).is_empty(),
+            "{name} validator must accept string walk_incomplete"
         );
     }
 
     let err_out = run(&root, &["--json", "build", "does-not-exist"]);
     assert!(!err_out.status.success(), "missing root must fail");
     let err_doc = one_json_line(&err_out, "stdio contract error_envelope");
-    assert!(
-        err_doc.get("error").and_then(|v| v.as_str()).is_some(),
-        "error_envelope must carry string `error`: {err_doc}"
-    );
-    for absent in contract["documents"]["error_envelope"]["absent"]
-        .as_array()
-        .expect("error_envelope.absent must be an array")
-    {
-        let key = absent.as_str().unwrap();
-        assert!(
-            err_doc.get(key).is_none(),
-            "error_envelope must not carry `{key}`: {err_doc}"
-        );
-    }
+    assert_conforms("error_envelope", &err_doc);
 }
