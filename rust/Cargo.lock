@@ -440,6 +440,7 @@ dependencies = [
  "clap",
  "dc-breaking-check",
  "dc-evidence",
+ "dc-grep",
  "dc-redact",
  "dc-regress",
  "dc-regress-store",
@@ -565,6 +566,7 @@ name = "devmap-serve"
 version = "0.2.5"
 dependencies = [
  "anyhow",
+ "dc-grep",
  "dc-proc",
  "dc-regress",
  "dc-regress-store",

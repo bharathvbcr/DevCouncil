@@ -67,10 +67,14 @@ mod index;
 mod lexical;
 #[cfg(any(test, feature = "schema"))]
 pub mod schema;
-pub use index::{CACHE_SCHEMA, IndexRequest, IndexResponse, LeftOut, SearchIndex, build_index};
+pub use index::{
+    BUILD_CANCELLED_ERROR, CACHE_SCHEMA, INDEX_FILES, IndexRequest, IndexResponse, LeftOut,
+    PublishedSnapshot, SearchIndex, build_index, build_index_cancellable, install_published_slot,
+    snapshot_published_slot, validate_staged_slot,
+};
 pub use lexical::{
-    RankedHit, RankedRequest, RankedResponse, ranked_engines, ranked_search, ranked_vocabularies,
-    wordpiece_ids,
+    RankedHit, RankedRequest, RankedResponse, SEARCH_CANCELLED_ERROR, ranked_engines,
+    ranked_search, ranked_search_cancellable, ranked_vocabularies, wordpiece_ids,
 };
 
 /// The on-disk schema version of the ranked lexical index (`lexical.bin`).

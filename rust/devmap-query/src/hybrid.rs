@@ -277,6 +277,41 @@ pub fn lexical_stale_caveat() -> String {
         .to_string()
 }
 
+/// Honesty caveat attached when `lexical.bin` is missing and `dc-grep` falls
+/// back to bounded live disk scoring.
+pub fn lexical_fallback_caveat(files_scored: usize, truncated: bool) -> String {
+    if truncated {
+        format!(
+            "lexical body index (lexical.bin) is missing; bounded live fallback scored \
+             {files_scored} file(s) and was truncated before covering the repository"
+        )
+    } else {
+        format!(
+            "lexical body index (lexical.bin) is missing; results used live disk fallback \
+             ({files_scored} file(s) scored)"
+        )
+    }
+}
+
+/// Honesty caveat attached when `lexical.bin` exists but live fallback scoring
+/// was truncated or the index itself is incomplete.
+pub fn lexical_incomplete_caveat(fallback_truncated: bool, limit_reason: Option<&str>) -> String {
+    if fallback_truncated {
+        "lexical body index (lexical.bin) live fallback was truncated before rescoring all \
+         changed or unindexed files; some recent edits may be missing"
+            .to_string()
+    } else if let Some(reason) = limit_reason {
+        format!(
+            "lexical body index (lexical.bin) is incomplete (stopped by {reason}); some files \
+             may be absent from lexical ranking"
+        )
+    } else {
+        "lexical body index (lexical.bin) is incomplete; some files may be absent from lexical \
+         ranking"
+            .to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

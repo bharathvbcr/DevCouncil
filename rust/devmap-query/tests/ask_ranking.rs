@@ -978,8 +978,7 @@ fn runtime_hybrid_fusion_surfaces_body_text_honors_scope_and_degrades_when_lexic
     // 2. Build dc-grep's `lexical.bin` index for `tmp`.
     let index_resp = dc_grep::build_index(&dc_grep::IndexRequest {
         root: PathBuf::from(&tmp),
-        max_files: 0,
-        sparse: None,
+        ..Default::default()
     })
     .expect("dc_grep::build_index");
     assert!(index_resp.ok, "{index_resp:?}");
@@ -1037,6 +1036,65 @@ fn runtime_hybrid_fusion_surfaces_body_text_honors_scope_and_degrades_when_lexic
     assert!(
         scoped_out.items.is_empty(),
         "python body-text hit must be filtered out by --language rust scope: {scoped_out:?}"
+    );
+
+    // 6. Editing an indexed file on disk is live-rescored by dc-grep and retained by `ask`
+    //    (not dropped as unrescored stale).
+    fs::write(
+        tmp.join("src/client.py"),
+        "def handle_request():\n    msg = \"freshly_edited_live_rescore_sentinel\"\n    return msg\n",
+    )
+    .unwrap();
+    let edited_hit = engine
+        .ask(
+            "freshly_edited_live_rescore_sentinel",
+            10_000,
+            ASK_DEFAULT_MIN_CONFIDENCE,
+        )
+        .unwrap();
+    assert!(
+        edited_hit
+            .items
+            .iter()
+            .any(|h| h.file_path == "src/client.py"),
+        "live-rescored edited file must be retained by hybrid ask: {edited_hit:?}"
+    );
+
+    // 7. Partial/incomplete lexical index emits an explicit honesty caveat.
+    let partial_resp = dc_grep::build_index(&dc_grep::IndexRequest {
+        root: PathBuf::from(&tmp),
+        max_files: 1,
+        ..Default::default()
+    })
+    .expect("partial build_index");
+    assert!(!partial_resp.traversal_complete);
+    let partial_ask = engine
+        .ask(
+            "freshly_edited_live_rescore_sentinel",
+            10_000,
+            ASK_DEFAULT_MIN_CONFIDENCE,
+        )
+        .unwrap();
+    let partial_caveat = partial_ask.walk_incomplete.as_deref().unwrap_or("");
+    assert!(
+        partial_caveat.contains("lexical.bin") && partial_caveat.contains("incomplete"),
+        "incomplete lexical.bin must attach an honesty caveat: {partial_caveat:?}"
+    );
+
+    // 8. Cooperative cancellation stops `ask` promptly and returns QueryCancelled.
+    let cancel = devmap_query::Cancel::new();
+    cancel.cancel();
+    let cancelled_engine = StoreQueryEngine::new(&store).with_cancel(cancel);
+    let cancelled_res = cancelled_engine.ask(
+        "freshly_edited_live_rescore_sentinel",
+        10_000,
+        ASK_DEFAULT_MIN_CONFIDENCE,
+    );
+    assert!(
+        cancelled_res
+            .as_ref()
+            .is_err_and(|err| err.is::<devmap_query::QueryCancelled>()),
+        "cancelled ask must return QueryCancelled: {cancelled_res:?}"
     );
 
     let _ = fs::remove_dir_all(&tmp);

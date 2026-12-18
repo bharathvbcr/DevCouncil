@@ -337,6 +337,15 @@ pub struct Daemon {
     artifact_token: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
     /// Background artifact refreshes started after edit drains settled.
     artifact_refreshes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Optional dedicated debounce window for background lexical index refreshes.
+    /// When `None`, reuses [`Self::freshness_settle`].
+    lexical_settle: Option<Duration>,
+    /// The token of the background lexical index refresh in flight, completely
+    /// separate from `artifact_token` so consumer artifacts never wait on
+    /// `dc_grep::build_index_cancellable`.
+    lexical_token: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+    /// Background lexical index refreshes started after edit drains settled.
+    lexical_refreshes: Arc<std::sync::atomic::AtomicUsize>,
     /// Opt-in language-server enrichment config for live drains. `None` (the
     /// default) keeps drains strictly syntax-only.
     lsp_config: Option<LspEnrichmentConfig>,
@@ -346,6 +355,10 @@ pub struct Daemon {
     /// Runs at the top of every background artifact refresh, on its thread.
     #[cfg(test)]
     artifact_probe: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs at the top of every background lexical refresh, on its thread,
+    /// receiving that worker's cooperative cancel flag.
+    #[cfg(test)]
+    lexical_probe: Option<LexicalProbe>,
     #[cfg(test)]
     connect_time_probe: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Stands in for the process's write counter, so a test can state what a
@@ -354,6 +367,9 @@ pub struct Daemon {
     #[cfg(test)]
     write_meter: Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>,
 }
+
+#[cfg(test)]
+type LexicalProbe = Arc<dyn Fn(&std::sync::atomic::AtomicBool) + Send + Sync>;
 
 /// What one drain established about git HEAD, from one reading of it.
 ///
@@ -580,11 +596,16 @@ impl Daemon {
             cache_push_debounce: crate::cache_sync::DEFAULT_CACHE_PUSH_DEBOUNCE,
             artifact_token: Arc::new(std::sync::Mutex::new(None)),
             artifact_refreshes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            lexical_settle: None,
+            lexical_token: Arc::new(std::sync::Mutex::new(None)),
+            lexical_refreshes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             lsp_config: None,
             #[cfg(test)]
             freshness_probe: None,
             #[cfg(test)]
             artifact_probe: None,
+            #[cfg(test)]
+            lexical_probe: None,
             #[cfg(test)]
             connect_time_probe: None,
             #[cfg(test)]
@@ -635,6 +656,31 @@ impl Daemon {
     pub fn artifact_refreshes(&self) -> usize {
         self.artifact_refreshes
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Settled background lexical index refreshes this daemon has started.
+    pub fn lexical_refreshes(&self) -> usize {
+        self.lexical_refreshes
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Override the debounce window for background lexical index refreshes.
+    pub fn with_lexical_settle(mut self, settle: Duration) -> Self {
+        self.lexical_settle = Some(settle);
+        self
+    }
+
+    fn lexical_settle_delay(&self) -> Duration {
+        self.lexical_settle.unwrap_or(self.freshness_settle)
+    }
+
+    #[cfg(test)]
+    fn with_lexical_probe<F>(mut self, probe: F) -> Self
+    where
+        F: Fn(&std::sync::atomic::AtomicBool) + Send + Sync + 'static,
+    {
+        self.lexical_probe = Some(Arc::new(probe));
+        self
     }
 
     /// Logical bytes this process has written so far, or `None` where the
@@ -704,21 +750,25 @@ impl Daemon {
         self.stop_walks();
     }
 
-    /// Trip the shutdown flag, any walk in flight, and any artifact refresh in
-    /// flight. Shutdown is sticky: work begun afterwards starts already
-    /// cancelled.
+    /// Trip the shutdown flag, any walk in flight, any artifact refresh in
+    /// flight, and any background lexical refresh in flight. Shutdown is
+    /// sticky: work begun afterwards starts already cancelled.
     fn stop_walks(&self) {
         let token = self.walk_token.lock().unwrap_or_else(|e| e.into_inner());
         let artifact = self
             .artifact_token
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let lexical = self.lexical_token.lock().unwrap_or_else(|e| e.into_inner());
         self.walk_cancel
             .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(token) = token.as_ref() {
             token.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         if let Some(token) = artifact.as_ref() {
+            token.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some(token) = lexical.as_ref() {
             token.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -775,6 +825,27 @@ impl Daemon {
             .artifact_token
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        if let Some(token) = current.as_ref() {
+            token.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A fresh cancel token for a background lexical index refresh about to
+    /// start, pre-tripped when shutdown has already been requested.
+    fn begin_lexical_token(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        let mut current = self.lexical_token.lock().unwrap_or_else(|e| e.into_inner());
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(
+            self.walk_cancel.load(std::sync::atomic::Ordering::SeqCst)
+                || self.build_cancel.is_cancelled(),
+        ));
+        *current = Some(Arc::clone(&token));
+        token
+    }
+
+    /// Stop the background lexical refresh in flight as soon as new edits
+    /// queue. Leaves the shutdown flag and artifact refresh token alone.
+    fn cancel_lexical_for_drain(&self) {
+        let current = self.lexical_token.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(token) = current.as_ref() {
             token.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -2342,6 +2413,31 @@ impl Daemon {
         Ok(Some(outcome))
     }
 
+    /// Refresh `.devcouncil/dcgrep/<slot>/lexical.bin` asynchronously on a
+    /// dedicated blocking worker, completely separate from
+    /// [`Self::refresh_artifacts_with`] and [`Self::drain_pending_batch`].
+    fn refresh_lexical_with(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<dc_grep::IndexResponse, String> {
+        self.lexical_refreshes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        if let Some(probe) = &self.lexical_probe {
+            probe(cancel);
+        }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(dc_grep::BUILD_CANCELLED_ERROR.to_string());
+        }
+        dc_grep::build_index_cancellable(
+            &dc_grep::IndexRequest {
+                root: self.root.clone(),
+                ..Default::default()
+            },
+            cancel,
+        )
+    }
+
     /// Whether a freshness walk started now would be wasted: an edit is queued
     /// in the store, or the watcher holds one it has not queued yet. Either way
     /// the walk's verdict would be discarded (`status` refuses to certify over a
@@ -2657,6 +2753,11 @@ impl Daemon {
             tokio::task::JoinHandle<anyhow::Result<Option<devmap_query::ConsumerArtifactOutcome>>>,
         > = None;
         let mut artifact_token: Option<Arc<std::sync::atomic::AtomicBool>> = None;
+        let mut lexical_due: Option<tokio::time::Instant> = None;
+        let mut lexical_refresh: Option<
+            tokio::task::JoinHandle<Result<dc_grep::IndexResponse, String>>,
+        > = None;
+        let mut lexical_token: Option<Arc<std::sync::atomic::AtomicBool>> = None;
         // An untouched activity record means no consumer ever spoke to this
         // daemon — idle time runs from loop start, not from zero. That is the
         // orphan case: spawned, used once, client died, nothing left to ask.
@@ -2806,6 +2907,42 @@ impl Daemon {
                         ),
                         Err(error) => warn!(
                             "post-drain artifact refresh task failed: {error}"
+                        ),
+                    }
+                }
+                joined = async {
+                    match lexical_refresh.as_mut() {
+                        Some(refresh) => refresh.await,
+                        None => std::future::pending().await,
+                    }
+                }, if lexical_refresh.is_some() => {
+                    lexical_refresh = None;
+                    let drain_cancelled = lexical_token.take().is_some_and(|token| {
+                        token.load(std::sync::atomic::Ordering::SeqCst)
+                    });
+                    match joined {
+                        Ok(Ok(resp)) => {
+                            tracing::debug!(
+                                "post-drain lexical refresh indexed {} file(s) ({} reused)",
+                                resp.files_indexed,
+                                resp.files_reused
+                            );
+                        }
+                        Ok(Err(_))
+                            if self.walk_cancel.load(std::sync::atomic::Ordering::SeqCst)
+                                || self.build_cancel.is_cancelled() => {}
+                        Ok(Err(ref error))
+                            if drain_cancelled && error == dc_grep::BUILD_CANCELLED_ERROR =>
+                        {
+                            lexical_due.get_or_insert(
+                                tokio::time::Instant::now() + self.lexical_settle_delay(),
+                            );
+                        }
+                        Ok(Err(error)) => warn!(
+                            "post-drain lexical refresh failed; store remains current: {error}"
+                        ),
+                        Err(error) => warn!(
+                            "post-drain lexical refresh task failed: {error}"
                         ),
                     }
                 }
@@ -3031,6 +3168,26 @@ impl Daemon {
                             }
                         }
                     }
+                    if lexical_refresh.is_some() && self.freshness_walk_blocked() {
+                        self.cancel_lexical_for_drain();
+                    } else if lexical_refresh.is_none() {
+                        if let Some(due) = lexical_due {
+                            let now = tokio::time::Instant::now();
+                            if now >= due {
+                                if self.freshness_walk_blocked() {
+                                    lexical_due = Some(now + self.lexical_settle_delay());
+                                } else {
+                                    lexical_due = None;
+                                    let worker = self.clone();
+                                    let token = self.begin_lexical_token();
+                                    lexical_token = Some(Arc::clone(&token));
+                                    lexical_refresh = Some(tokio::task::spawn_blocking(move || {
+                                        worker.refresh_lexical_with(&token)
+                                    }));
+                                }
+                            }
+                        }
+                    }
                     if tokio::time::Instant::now() < next_attempt {
                         continue;
                     }
@@ -3043,6 +3200,9 @@ impl Daemon {
                     }
                     if artifact_refresh.is_some() && self.freshness_walk_blocked() {
                         self.cancel_artifact_for_drain();
+                    }
+                    if lexical_refresh.is_some() && self.freshness_walk_blocked() {
+                        self.cancel_lexical_for_drain();
                     }
                     let written_before = self.written_bytes();
                     let drain_started = std::time::Instant::now();
@@ -3166,6 +3326,8 @@ impl Daemon {
                             let settle_at = tokio::time::Instant::now() + self.freshness_settle;
                             verdict_due = Some(settle_at);
                             artifact_due = Some(settle_at);
+                            lexical_due =
+                                Some(tokio::time::Instant::now() + self.lexical_settle_delay());
                             cache_push_due =
                                 Some(tokio::time::Instant::now() + self.cache_push_debounce);
                         }
@@ -3201,6 +3363,7 @@ impl Daemon {
         self.stop_walks();
         drop(verdict_walk);
         drop(artifact_refresh);
+        drop(lexical_refresh);
 
         match exit {
             // The IPC future has already completed, so `UnixIpcServer::drop`
@@ -9055,6 +9218,165 @@ mod tests {
         assert!(
             (1..=3).contains(&refreshes),
             "burst edits should coalesce artifact refreshes rather than run once per edit (ran {refreshes})"
+        );
+    }
+
+    /// Background lexical refreshes run independently of `refresh_artifacts_with`:
+    /// a slow lexical refresh must never delay `repo_map.json`, new edits must
+    /// cancel an in-flight lexical refresh promptly, and once edits settle a
+    /// fresh `lexical.bin` is published.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lexical_worker_is_nonblocking_cancels_on_edits_and_publishes_when_settled() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-lexical-worker-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("seed.py"),
+            "def seed_fn():\n    return \"seed_body_v1\"\n",
+        )
+        .unwrap();
+        let db = devmap_extract::paths::store_path(&root);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = Store::open(&db).unwrap();
+        let ipc_path = root.join(".devmap").join("daemon.sock");
+
+        let first_lexical_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let first_lexical_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_clone = Arc::clone(&first_lexical_entered);
+        let cancelled_clone = Arc::clone(&first_lexical_cancelled);
+
+        let daemon = Daemon::new(store, root.clone())
+            .with_ipc_path(ipc_path)
+            .with_store_path(db.clone())
+            .with_idle_poll(Duration::from_millis(20))
+            .with_freshness_settle(Duration::from_millis(80))
+            .with_lexical_settle(Duration::from_millis(80))
+            .with_max_idle(None)
+            .with_lexical_probe(move |cancel| {
+                // Only block the very first lexical refresh to simulate a slow
+                // lexical build while verifying artifact refresh completes
+                // without waiting and a subsequent edit cancels it.
+                if !entered_clone.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while !cancel.load(std::sync::atomic::Ordering::SeqCst)
+                        && std::time::Instant::now() < deadline
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        cancelled_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            });
+
+        let store = Arc::clone(&daemon.store);
+        let task = tokio::spawn({
+            let daemon = daemon.clone();
+            async move { daemon.run_loop().await }
+        });
+        daemon.wait_until_serving().await;
+        wait_for_drained_generation(&store).await;
+
+        // 1. Trigger an initial edit so both artifact_refresh and lexical_refresh fire.
+        let edit1 = root.join("mod_a.py");
+        fs::write(
+            &edit1,
+            "def mod_a():\n    return \"initial_lexical_token\"\n",
+        )
+        .unwrap();
+        store
+            .enqueue_pending_paths(&[edit1.display().to_string()])
+            .unwrap();
+
+        // Wait until the slow lexical refresh is in flight AND verify that
+        // `refresh_artifacts_with` (`repo_map.json`) completes without waiting!
+        let artifacts_done_while_lexical_blocked =
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let lex_started =
+                        first_lexical_entered.load(std::sync::atomic::Ordering::SeqCst);
+                    let map_ready = fs::read_to_string(devmap_extract::paths::repo_map_path(&root))
+                        .is_ok_and(|t| t.contains("mod_a.py"));
+                    if lex_started && map_ready && daemon.artifact_refreshes() >= 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await;
+        assert!(
+            artifacts_done_while_lexical_blocked.is_ok(),
+            "artifact refresh must complete without waiting on a slow lexical refresh"
+        );
+        assert!(
+            !first_lexical_cancelled.load(std::sync::atomic::Ordering::SeqCst),
+            "lexical refresh should still be blocked in probe before second edit arrives"
+        );
+
+        // 2. Enqueue a new edit while the first lexical refresh is in flight;
+        //    this must cancel the in-flight lexical worker promptly.
+        let edit2 = root.join("mod_b.py");
+        fs::write(
+            &edit2,
+            "def mod_b():\n    return \"settled_lexical_body_sentinel\"\n",
+        )
+        .unwrap();
+        store
+            .enqueue_pending_paths(&[edit2.display().to_string()])
+            .unwrap();
+
+        let cancelled_ok = tokio::time::timeout(Duration::from_secs(10), async {
+            while !first_lexical_cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        assert!(
+            cancelled_ok.is_ok(),
+            "in-flight lexical refresh must be cancelled promptly when new edits arrive"
+        );
+
+        // 3. Once edits settle, a fresh lexical.bin is published and serves
+        //    `settled_lexical_body_sentinel` with `fallback_used == false`.
+        let published_ok = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if let Ok(resp) = dc_grep::ranked_search(&dc_grep::RankedRequest {
+                    query: "settled_lexical_body_sentinel".to_string(),
+                    root: root.clone(),
+                    path: String::new(),
+                    max_results: 10,
+                    fallback_max_files: 0,
+                    fallback_max_duration_ms: 0,
+                }) {
+                    if !resp.fallback_used && resp.files.iter().any(|h| h.path == "mod_b.py") {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+
+        let refreshes = daemon.lexical_refreshes();
+        daemon.request_shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(15), task).await;
+        let _ = fs::remove_dir_all(&root);
+
+        assert!(
+            published_ok.is_ok(),
+            "daemon must publish a fresh lexical.bin once edits settle (refreshes={refreshes})"
+        );
+        assert!(
+            refreshes >= 2,
+            "expected cancelled initial refresh plus settled refresh (ran {refreshes})"
         );
     }
 

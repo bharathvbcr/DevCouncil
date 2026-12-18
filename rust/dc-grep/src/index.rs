@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, Metadata, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -103,7 +104,11 @@ const MAX_INDEX_POSTINGS: usize = {
     };
     (MAX_CACHE_FILE_BYTES / entry) as usize
 };
-const INDEX_FILES: &[&str] = &[
+/// Error string returned when [`build_index_cancellable`] stops early because
+/// its cooperative cancellation flag was tripped.
+pub const BUILD_CANCELLED_ERROR: &str = "index build cancelled";
+
+pub const INDEX_FILES: &[&str] = &[
     "index.bin",
     "lookup.bin",
     "files.bin",
@@ -650,10 +655,239 @@ pub(crate) enum Candidate {
     Search,
 }
 
+/// A consistent, reader-locked snapshot of the active published `.devcouncil/dcgrep/` slot.
+///
+/// Holding this value keeps the shared slot reader lock active so concurrent
+/// `build_index` runs cannot recycle the snapshotted slot while its files are
+/// being packaged into a cache archive.
+pub struct PublishedSnapshot {
+    pub current_json: Vec<u8>,
+    pub slot_files: Vec<(String, PathBuf)>,
+    _lock: File,
+}
+
+/// Opens the active published slot under a shared reader lock and returns
+/// `current.json` plus the paths to every file in [`INDEX_FILES`].
+pub fn snapshot_published_slot(root: &Path) -> Result<PublishedSnapshot, String> {
+    let (canonical_root, _) = resolve_roots(root, "")?;
+    let published = Published::open(&canonical_root).map_err(OpenFault::message)?;
+    let pointer = canonical_root.join(".devcouncil/dcgrep/current.json");
+    let current_json = read_bounded(&pointer, 4096)?;
+    let slot_files = INDEX_FILES
+        .iter()
+        .map(|&name| (name.to_string(), published.slot.join(name)))
+        .collect();
+    Ok(PublishedSnapshot {
+        current_json,
+        slot_files,
+        _lock: published.lock,
+    })
+}
+
+fn parse_and_validate_staged_current(current_json: &[u8]) -> Result<Current, String> {
+    if current_json.len() > 4096 {
+        return Err("dcgrep/current.json exceeds 4096-byte limit".into());
+    }
+    let current: Current = serde_json::from_slice(current_json)
+        .map_err(|err| format!("invalid current.json: {err}"))?;
+    if current.schema != CACHE_SCHEMA || !matches!(current.slot.as_str(), "slot-a" | "slot-b") {
+        return Err("cache identity or schema differs; rebuild with dcgrep index".into());
+    }
+    if current.max_cache_file_bytes == 0 || current.max_cache_file_bytes > HARD_MAX_CACHE_FILE_BYTES
+    {
+        return Err("cache file byte ceiling is invalid; rebuild with dcgrep index".into());
+    }
+    if current.max_file_bytes == 0 || current.max_file_bytes > crate::MAX_FILE_BYTES_CEILING {
+        return Err("cache per-file byte ceiling is invalid; rebuild with dcgrep index".into());
+    }
+    if current.max_terms_per_document == 0
+        || current.max_terms_per_document > HARD_MAX_TERMS_PER_DOCUMENT
+    {
+        return Err("cache per-document term ceiling is invalid; rebuild with dcgrep index".into());
+    }
+    Ok(current)
+}
+
+/// Validates staged `dcgrep/` cache files before any live store or slot is
+/// modified: checks `current.json` schema/limits, ensures every [`INDEX_FILES`]
+/// entry is present and within `max_cache_file_bytes`, and verifies `lexical.bin`
+/// opens cleanly.
+pub fn validate_staged_slot(
+    current_json: &[u8],
+    slot_files: &BTreeMap<String, PathBuf>,
+) -> Result<(), String> {
+    let current = parse_and_validate_staged_current(current_json)?;
+    if slot_files.len() != INDEX_FILES.len() {
+        return Err(format!(
+            "dcgrep slot expected {} index files, got {}",
+            INDEX_FILES.len(),
+            slot_files.len()
+        ));
+    }
+    for &name in INDEX_FILES {
+        let path = slot_files
+            .get(name)
+            .ok_or_else(|| format!("dcgrep slot is missing required file {name}"))?;
+        bounded_regular_file(path, current.max_cache_file_bytes)?;
+    }
+    let lexical_path = slot_files
+        .get("lexical.bin")
+        .ok_or_else(|| "dcgrep slot is missing lexical.bin".to_string())?;
+    let lexical_bytes = read_bounded(lexical_path, current.max_cache_file_bytes)?;
+    lexical::store::Reader::open(lexical_bytes)
+        .map_err(|err| format!("staged lexical.bin failed validation: {err}"))?;
+    Ok(())
+}
+
+/// Atomically installs a validated `dcgrep/` snapshot into the inactive slot
+/// of `<root>/.devcouncil/dcgrep/`, preserving dual-slot reader locking,
+/// rewriting `current.json` to the local canonical root, and verifying the
+/// published slot via `Published::open`.
+pub fn install_published_slot(
+    root: &Path,
+    current_json: &[u8],
+    slot_files: &BTreeMap<String, PathBuf>,
+) -> Result<(), String> {
+    let current = parse_and_validate_staged_current(current_json)?;
+    validate_staged_slot(current_json, slot_files)?;
+    let (canonical_root, _) = resolve_roots(root, "")?;
+    if !canonical_root.is_dir() {
+        return Err("index root must be a directory".into());
+    }
+    let cache = cache_directory(&canonical_root, true)?;
+    let _build_lock = open_cache_writer(&cache.join("build.lock"), true)?;
+    acquire_writer_lock(&_build_lock)?;
+    let pointer = cache.join("current.json");
+    let previous = if pointer.try_exists().map_err(error)? {
+        read_json::<Current>(&pointer, 4096).ok()
+    } else {
+        None
+    };
+    let slot_name = if previous.as_ref().is_some_and(|p| p.slot == "slot-a") {
+        "slot-b"
+    } else {
+        "slot-a"
+    };
+    let _slot_lock = open_cache_writer(&slot_lock_path(&cache, slot_name), true)?;
+    acquire_writer_lock(&_slot_lock)?;
+    let slot = cache.join(slot_name);
+    if slot.try_exists().map_err(error)? {
+        require_directory(&slot)?;
+        fs::remove_dir_all(&slot).map_err(error)?;
+    }
+    fs::create_dir(&slot).map_err(error)?;
+
+    let install_result = (|| -> Result<(), String> {
+        for &name in INDEX_FILES {
+            let src = slot_files
+                .get(name)
+                .ok_or_else(|| format!("dcgrep slot is missing required file {name}"))?;
+            let bytes = read_bounded(src, current.max_cache_file_bytes)?;
+            let mut dst = File::create_new(slot.join(name)).map_err(error)?;
+            dst.write_all(&bytes).map_err(error)?;
+            dst.sync_all().map_err(error)?;
+        }
+
+        // Validate lexical.bin, trigram index, and filestamps.json in the
+        // inactive slot BEFORE flipping `current.json`.
+        let lexical_bytes = read_bounded(&slot.join("lexical.bin"), current.max_cache_file_bytes)?;
+        let _lexical_reader = lexical::store::Reader::open(lexical_bytes)
+            .map_err(|err| format!("unpacked lexical.bin failed validation: {err}"))?;
+        let check = IndexReader::open(&slot).map_err(error)?;
+        check.validate_lookup()?;
+        if check.num_files() != current.files_indexed {
+            return Err("unpacked index file count does not match current.json".into());
+        }
+        drop(check);
+        let _evidence = tgrep_core::meta::read_file_evidence(&slot)
+            .map_err(|err| format!("unpacked filestamps.json is unreadable: {err}"))?;
+
+        // Seal local integrity stamps for the newly written slot files.
+        let mut integrity = FileEvidence::default();
+        for &name in INDEX_FILES {
+            let version = file_version(&bounded_regular_file(
+                &slot.join(name),
+                current.max_cache_file_bytes,
+            )?);
+            integrity.insert_verified(name.into(), version.stamp().clone(), None, Some(version));
+        }
+        fs::create_dir(slot.join("integrity")).map_err(error)?;
+        tgrep_core::meta::write_file_evidence(&integrity, &slot.join("integrity"))
+            .map_err(error)?;
+        open_cache_writer(&slot.join("integrity/filestamps.json"), false)?
+            .sync_all()
+            .map_err(error)?;
+
+        let new_current = Current {
+            schema: CACHE_SCHEMA,
+            root: canonical_root.clone(),
+            slot: slot_name.into(),
+            files_indexed: current.files_indexed,
+            max_cache_file_bytes: current.max_cache_file_bytes,
+            max_file_bytes: current.max_file_bytes,
+            max_terms_per_document: current.max_terms_per_document,
+        };
+        validate_current(&new_current, &canonical_root).map_err(OpenFault::message)?;
+
+        let pending = cache.join("current.tmp");
+        match fs::remove_file(&pending) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(error(err)),
+        }
+        let mut publish = File::create_new(&pending).map_err(error)?;
+        publish
+            .write_all(&serde_json::to_vec(&new_current).map_err(error)?)
+            .map_err(error)?;
+        publish.sync_all().map_err(error)?;
+        drop(publish);
+        fs::rename(pending, &pointer).map_err(error)?;
+        Ok(())
+    })();
+
+    if let Err(err) = install_result {
+        let _ = fs::remove_dir_all(&slot);
+        return Err(err);
+    }
+
+    drop(_slot_lock);
+    drop(_build_lock);
+
+    // Final end-to-end check through the exact `Published::open` path readers use.
+    Published::open(&canonical_root).map_err(OpenFault::message)?;
+    Ok(())
+}
+
 /// Build a bounded snapshot with tgrep's extractor and on-disk writer. Using
 /// the existing safe walker/open boundary avoids introducing a second file
 /// admission policy or a library read that follows replacement symlinks.
 pub fn build_index(request: &IndexRequest) -> Result<IndexResponse, String> {
+    build_index_inner(request, None)
+}
+
+/// Cooperative-cancellation variant of [`build_index`].
+///
+/// When `cancel` becomes `true`, the build aborts promptly and returns
+/// `Err(BUILD_CANCELLED_ERROR.to_string())` without flipping `current.json`,
+/// leaving any previously published slot intact for concurrent readers.
+pub fn build_index_cancellable(
+    request: &IndexRequest,
+    cancel: &AtomicBool,
+) -> Result<IndexResponse, String> {
+    build_index_inner(request, Some(cancel))
+}
+
+fn is_build_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn build_index_inner(
+    request: &IndexRequest,
+    cancel: Option<&AtomicBool>,
+) -> Result<IndexResponse, String> {
+    if is_build_cancelled(cancel) {
+        return Err(BUILD_CANCELLED_ERROR.to_string());
+    }
     if request.max_files > HARD_MAX_INDEX_FILES {
         return Err(format!(
             "max_files exceeds the {HARD_MAX_INDEX_FILES}-file index ceiling"
@@ -720,7 +954,7 @@ pub fn build_index(request: &IndexRequest) -> Result<IndexResponse, String> {
         lexical::store::MAX_POSTINGS,
         lexical::store::HARD_MAX_POSTINGS,
     );
-    build_with_limits(
+    build_with_limits_inner(
         request,
         max_files,
         max_postings,
@@ -730,6 +964,7 @@ pub fn build_index(request: &IndexRequest) -> Result<IndexResponse, String> {
         max_duration,
         max_file_bytes,
         max_terms_per_document,
+        cancel,
     )
 }
 
@@ -891,6 +1126,7 @@ fn load_trigrams_by_file(reader: &IndexReader) -> Option<Vec<Vec<(u32, u8, u8)>>
 /// `lexical_bytes` bound the ranked one, by posting count and by the size of the
 /// file it would write. None of the three ends another index, and only
 /// `max_files`, `max_bytes` and `max_duration` end the walk.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build_with_limits(
     request: &IndexRequest,
@@ -903,6 +1139,36 @@ fn build_with_limits(
     max_file_bytes: u64,
     max_terms_per_document: usize,
 ) -> Result<IndexResponse, String> {
+    build_with_limits_inner(
+        request,
+        max_files,
+        max_postings,
+        lexical_postings,
+        lexical_bytes,
+        max_bytes,
+        max_duration,
+        max_file_bytes,
+        max_terms_per_document,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_with_limits_inner(
+    request: &IndexRequest,
+    max_files: usize,
+    max_postings: usize,
+    lexical_postings: usize,
+    lexical_bytes: u64,
+    max_bytes: u64,
+    max_duration: Duration,
+    max_file_bytes: u64,
+    max_terms_per_document: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<IndexResponse, String> {
+    if is_build_cancelled(cancel) {
+        return Err(BUILD_CANCELLED_ERROR.to_string());
+    }
     let (root, _) = resolve_roots(&request.root, "")?;
     if !root.is_dir() {
         return Err("index root must be a directory".into());
@@ -948,6 +1214,9 @@ fn build_with_limits(
     } else {
         None
     };
+    if is_build_cancelled(cancel) {
+        return Err(BUILD_CANCELLED_ERROR.to_string());
+    }
     let slot = cache.join(slot_name);
     if slot.try_exists().map_err(error)? {
         require_directory(&slot)?;
@@ -1028,6 +1297,9 @@ fn build_with_limits(
     // over a subset does not look different from a ranking over the whole.
     let mut lexical_used: usize = 0;
     for entry in build_walker(&root, &root, true, false)?.build() {
+        if is_build_cancelled(cancel) {
+            return Err(BUILD_CANCELLED_ERROR.to_string());
+        }
         if started.elapsed() >= max_duration {
             walk_ended(
                 lexical::store::Limit::Duration,
@@ -1309,6 +1581,9 @@ fn build_with_limits(
     response.files_indexed = paths.len();
     response.files_unindexed = response.files_seen - paths.len();
     response.traversal_complete = response.limit_reason.is_none();
+    if is_build_cancelled(cancel) {
+        return Err(BUILD_CANCELLED_ERROR.to_string());
+    }
     tgrep_core::builder::write_index_from_snapshot(
         &root,
         &slot,

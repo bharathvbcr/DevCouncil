@@ -44,6 +44,7 @@ pub(crate) mod wordpiece;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -112,6 +113,10 @@ pub const MAX_QUERY_BYTES: usize = 1_024;
 /// number of list walks. Terms past this are reported, never dropped quietly.
 pub const MAX_QUERY_TERMS: usize = 64;
 
+/// Error string returned when [`ranked_search_cancellable`] stops early because
+/// its cooperative cancellation flag was tripped.
+pub const SEARCH_CANCELLED_ERROR: &str = "ranked search cancelled";
+
 /// Default maximum files live-scored during fallback when an index is missing,
 /// partial, or has stale/new files.
 pub const DEFAULT_FALLBACK_MAX_FILES: usize = 5_000;
@@ -167,6 +172,10 @@ pub struct RankedHit {
     /// caller quoting it without reading it first would be quoting history.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stale: bool,
+    /// `true` when this stale indexed file was rescored live from current disk
+    /// bytes during this query (in-process metadata; omitted from wire schema).
+    #[serde(skip)]
+    pub live_rescored: bool,
 }
 
 /// The answer to one `RankedRequest`.
@@ -257,6 +266,31 @@ pub struct RankedResponse {
 /// the whole reason this crate exists is that a caller told the second when it
 /// means the first will act on it.
 pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> {
+    ranked_search_inner(request, None)
+}
+
+/// Runs one ranked search with cooperative cancellation.
+///
+/// When `cancel` is set to `true`, live fallback walks and scoring stop
+/// promptly and return `Err(SEARCH_CANCELLED_ERROR.to_string())`.
+pub fn ranked_search_cancellable(
+    request: &RankedRequest,
+    cancel: &AtomicBool,
+) -> Result<RankedResponse, String> {
+    ranked_search_inner(request, Some(cancel))
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn ranked_search_inner(
+    request: &RankedRequest,
+    cancel: Option<&AtomicBool>,
+) -> Result<RankedResponse, String> {
+    if is_cancelled(cancel) {
+        return Err(SEARCH_CANCELLED_ERROR.to_string());
+    }
     if request.query.trim().is_empty() {
         return Err("query is required".to_string());
     }
@@ -299,6 +333,7 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
                 limit,
                 fallback_max_files,
                 fallback_max_duration,
+                cancel,
             );
         }
         Err(OpenFault::Busy(message)) => return Err(message),
@@ -381,6 +416,7 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
                 score,
                 terms_present,
                 stale,
+                live_rescored: false,
             });
         }
 
@@ -433,6 +469,9 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
 
     if let Ok(builder) = build_walker(&root, &root, true, false) {
         for entry in builder.build() {
+            if is_cancelled(cancel) {
+                return Err(SEARCH_CANCELLED_ERROR.to_string());
+            }
             let Ok(entry) = entry else {
                 continue;
             };
@@ -481,6 +520,7 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
                         doc_len,
                         query_tfs,
                         stale: true,
+                        live_rescored: true,
                     });
                 }
             } else {
@@ -503,6 +543,7 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
                         doc_len,
                         query_tfs,
                         stale: false,
+                        live_rescored: false,
                     });
                 }
             }
@@ -570,9 +611,16 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
         }
     }
 
-    // Scope, then rank. `Option<bool>` is `Some(stale)` for live-scored hits
-    // and `None` for indexed hits (whose staleness is checked via `is_stale`).
-    let mut ranked: Vec<(String, f32, usize, Option<bool>)> = Vec::new();
+    // Scope, then rank. `known_stale` is `Some((stale, live_rescored))`
+    // for live-scored hits and `None` for indexed hits (whose staleness is
+    // checked via `is_stale`).
+    struct RankedCandidate {
+        path: String,
+        score: f32,
+        terms_present: usize,
+        known_stale: Option<(bool, bool)>,
+    }
+    let mut ranked: Vec<RankedCandidate> = Vec::new();
     for (file_id, (score, present)) in indexed_scores {
         let Some(path) = reader.path(file_id) else {
             continue;
@@ -584,7 +632,12 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
             continue;
         }
         if score > 0.0 {
-            ranked.push((path.to_string(), score, present, None));
+            ranked.push(RankedCandidate {
+                path: path.to_string(),
+                score,
+                terms_present: present,
+                known_stale: None,
+            });
         }
     }
     for (doc, (score, present)) in live_docs.into_iter().zip(live_scores) {
@@ -595,26 +648,38 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
             continue;
         }
         if score > 0.0 {
-            ranked.push((doc.path, score, present, Some(doc.stale)));
+            ranked.push(RankedCandidate {
+                path: doc.path,
+                score,
+                terms_present: present,
+                known_stale: Some((doc.stale, doc.live_rescored)),
+            });
         }
     }
 
     // Descending by score, then ascending by path.
     ranked.sort_unstable_by(|a, b| {
-        b.1.partial_cmp(&a.1)
+        b.score
+            .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.path.cmp(&b.path))
     });
     let truncated = ranked.len() > limit;
     ranked.truncate(limit);
 
     let mut stale_files = 0usize;
     let mut files = Vec::with_capacity(ranked.len());
-    for (path, score, terms_present, known_stale) in ranked {
-        let stale = match known_stale {
-            Some(stale) => stale,
+    for candidate in ranked {
+        let RankedCandidate {
+            path,
+            score,
+            terms_present,
+            known_stale,
+        } = candidate;
+        let (stale, live_rescored) = match known_stale {
+            Some((stale, live_rescored)) => (stale, live_rescored),
             None => match is_stale(&root, &path, &evidence) {
-                Some(stale) => stale,
+                Some(stale) => (stale, false),
                 None => continue,
             },
         };
@@ -626,6 +691,7 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
             score,
             terms_present,
             stale,
+            live_rescored,
         });
     }
 
@@ -662,6 +728,7 @@ struct LiveDoc {
     /// Sorted by `term_id` for fast lookup.
     query_tfs: Vec<(u32, f32)>,
     stale: bool,
+    live_rescored: bool,
 }
 
 impl LiveDoc {
@@ -767,7 +834,11 @@ fn ranked_search_live_only(
     limit: usize,
     fallback_max_files: usize,
     fallback_max_duration: Duration,
+    cancel: Option<&AtomicBool>,
 ) -> Result<RankedResponse, String> {
+    if is_cancelled(cancel) {
+        return Err(SEARCH_CANCELLED_ERROR.to_string());
+    }
     let (ordered, terms_total, terms_dropped) = parse_code_v1_query(&request.query)?;
     let query_term_set: HashSet<u32> = ordered.iter().map(|(term, _)| *term).collect();
 
@@ -779,6 +850,9 @@ fn ranked_search_live_only(
     let mut fallback_truncated = false;
 
     for entry in build_walker(root, root, true, false)?.build() {
+        if is_cancelled(cancel) {
+            return Err(SEARCH_CANCELLED_ERROR.to_string());
+        }
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => {
@@ -815,6 +889,7 @@ fn ranked_search_live_only(
                 doc_len,
                 query_tfs,
                 stale: false,
+                live_rescored: false,
             });
         }
     }
@@ -880,6 +955,7 @@ fn ranked_search_live_only(
             score,
             terms_present,
             stale: false,
+            live_rescored: false,
         })
         .collect();
 

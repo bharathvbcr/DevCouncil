@@ -114,6 +114,8 @@ const MANIFEST_ENTRY_NAME: &str = "manifest.json";
 const DB_ENTRY_NAME: &str = "devmap.sqlite";
 const CSR_ENTRY_NAME: &str = "devmap.sqlite.csr";
 const ARTIFACTS_ENTRY_NAME: &str = "devmap.sqlite.artifacts.json";
+const DCGREP_PREFIX: &str = "dcgrep/";
+const DCGREP_CURRENT_ENTRY: &str = "dcgrep/current.json";
 const CACHE_STATE_FILE: &str = "cache_state.json";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -140,6 +142,10 @@ pub(crate) enum CacheAction {
         /// By default literals are stripped so possible secrets in source literals are never exported.
         #[arg(long, default_value_t = false)]
         include_literals: bool,
+        /// Include the active `.devcouncil/dcgrep/` lexical index snapshot (`current.json` and index files).
+        /// Requires encrypted DMC2 (or explicit `--allow-plaintext` for local offline archives) to honor C9.
+        #[arg(long, default_value_t = false)]
+        include_lexical: bool,
         /// Allow writing an unencrypted local-only `.tar.gz` when `DEVMAP_CACHE_ENCRYPTION_KEY` is unset.
         #[arg(long, default_value_t = false)]
         allow_plaintext: bool,
@@ -767,6 +773,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
             out,
             repo_hash,
             include_literals,
+            include_lexical,
             allow_plaintext,
             format,
         } => {
@@ -786,6 +793,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
                 &db_path,
                 &repo_root_hash,
                 *include_literals,
+                *include_lexical,
                 enc_key.as_ref(),
                 *allow_plaintext,
                 container_format,
@@ -809,6 +817,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
                 "repo_root_hash": manifest.repo_root_hash,
                 "git_head": manifest.git_head,
                 "literals_stripped": !include_literals,
+                "lexical_included": *include_lexical,
                 "entries": manifest.to_json_value()["entries"],
             });
             if cli.json {
@@ -1545,6 +1554,7 @@ fn pack_store_to_bytes_inner(
         db_path,
         repo_root_hash,
         include_literals,
+        false,
         encryption_key,
         allow_plaintext,
         format,
@@ -1565,6 +1575,7 @@ fn pack_store_to_file_inner(
     db_path: &Path,
     repo_root_hash: &str,
     include_literals: bool,
+    include_lexical: bool,
     encryption_key: Option<&SecretBytes>,
     allow_plaintext: bool,
     format: CacheContainerFormat,
@@ -1574,6 +1585,12 @@ fn pack_store_to_file_inner(
     if encryption_key.is_none() && !allow_plaintext {
         bail!(
             "{CACHE_ENCRYPTION_KEY_ENV} environment variable is required to encrypt cache archives (pass --allow-plaintext only for local offline archives)"
+        );
+    }
+    if include_lexical && encryption_key.is_some() && format != CacheContainerFormat::Dmc2 {
+        bail!(
+            "--include-lexical requires encrypted DMC2 container format (got {}); lexical.bin contains body-text tokens",
+            format.as_str()
         );
     }
     let db_meta = std::fs::symlink_metadata(db_path).with_context(|| {
@@ -1665,6 +1682,23 @@ fn pack_store_to_file_inner(
         }
     }
 
+    // Optional lexical index snapshot (`.devcouncil/dcgrep/`), gated on
+    // explicit `--include-lexical` opt-in and held under dc-grep's shared slot
+    // reader lock until the archive finishes writing.
+    let _lexical_snapshot = if include_lexical {
+        let snapshot = dc_grep::snapshot_published_slot(root).map_err(|err| {
+            anyhow!(
+                "cannot snapshot lexical index for --include-lexical: {err} — run `devmap build` first"
+            )
+        })?;
+        for (name, disk_path) in &snapshot.slot_files {
+            payload_files.push((format!("{DCGREP_PREFIX}{name}"), disk_path.clone()));
+        }
+        Some(snapshot)
+    } else {
+        None
+    };
+
     let use_dmc2 = encryption_key.is_some() && format == CacheContainerFormat::Dmc2;
     let max_uncompressed: u64 = if use_dmc2 {
         MAX_DMC2_UNCOMPRESSED_BYTES
@@ -1674,9 +1708,30 @@ fn pack_store_to_file_inner(
 
     payload_files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut total_bytes = 0u64;
-    let mut manifest_entries = Vec::with_capacity(payload_files.len());
+    let mut manifest_entries =
+        Vec::with_capacity(payload_files.len() + usize::from(_lexical_snapshot.is_some()));
     let mut sized_sources: Vec<(String, PackEntrySource)> =
-        Vec::with_capacity(payload_files.len() + 1);
+        Vec::with_capacity(payload_files.len() + 2);
+    if let Some(snapshot) = &_lexical_snapshot {
+        let size = snapshot.current_json.len() as u64;
+        let sha256 = sha256_hex(&snapshot.current_json);
+        total_bytes = total_bytes
+            .checked_add(size)
+            .ok_or_else(|| anyhow!("cache payload size overflow"))?;
+        ensure!(
+            total_bytes <= max_uncompressed,
+            "cache payload ({total_bytes} bytes) exceeds maximum allowed size ({max_uncompressed} bytes)"
+        );
+        manifest_entries.push(CacheManifestEntry {
+            path: DCGREP_CURRENT_ENTRY.to_string(),
+            size,
+            sha256,
+        });
+        sized_sources.push((
+            DCGREP_CURRENT_ENTRY.to_string(),
+            PackEntrySource::Bytes(snapshot.current_json.clone()),
+        ));
+    }
     for (archive_path, disk_path) in payload_files {
         let (size, sha256) = sha256_file_streaming(&disk_path)?;
         total_bytes = total_bytes
@@ -1699,6 +1754,7 @@ fn pack_store_to_file_inner(
             },
         ));
     }
+    manifest_entries.sort_by(|a, b| a.path.cmp(&b.path));
 
     let mut manifest = CacheManifest {
         format_version: CACHE_FORMAT_VERSION,
@@ -1801,6 +1857,12 @@ fn pack_store_to_file_inner(
 fn is_allowed_payload_path(path: &str) -> bool {
     if matches!(path, DB_ENTRY_NAME | CSR_ENTRY_NAME | ARTIFACTS_ENTRY_NAME) {
         return true;
+    }
+    if let Some(rest) = path.strip_prefix(DCGREP_PREFIX) {
+        if rest == "current.json" {
+            return true;
+        }
+        return !rest.contains('/') && dc_grep::INDEX_FILES.contains(&rest);
     }
     if let Some((dir, file)) = path.split_once('/') {
         if !file.contains('/') && !file.is_empty() {
@@ -2194,6 +2256,61 @@ fn verify_and_install_staged_store(
     let staged_csr = verified_payloads.remove(CSR_ENTRY_NAME);
     let staged_artifacts = verified_payloads.remove(ARTIFACTS_ENTRY_NAME);
 
+    // Partition and pre-validate any optional `dcgrep/` lexical index entries
+    // BEFORE mutating the live SQLite store so corrupt or symlinked lexical
+    // payloads fail closed without leaving a half-installed cache.
+    let mut staged_dcgrep_current: Option<PathBuf> = None;
+    let mut staged_dcgrep_files: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let dcgrep_keys: Vec<String> = verified_payloads
+        .keys()
+        .filter(|k| k.starts_with(DCGREP_PREFIX))
+        .cloned()
+        .collect();
+    for key in dcgrep_keys {
+        let staged_path = verified_payloads
+            .remove(&key)
+            .expect("key came from verified_payloads");
+        if key == DCGREP_CURRENT_ENTRY {
+            staged_dcgrep_current = Some(staged_path);
+        } else if let Some(name) = key.strip_prefix(DCGREP_PREFIX) {
+            staged_dcgrep_files.insert(name.to_string(), staged_path);
+        }
+    }
+    let validated_dcgrep: Option<(Vec<u8>, BTreeMap<String, PathBuf>)> = if staged_dcgrep_current
+        .is_some()
+        || !staged_dcgrep_files.is_empty()
+    {
+        let current_path = staged_dcgrep_current.ok_or_else(|| {
+            anyhow!("cache archive contains dcgrep/ entries but is missing {DCGREP_CURRENT_ENTRY}")
+        })?;
+        let current_meta = std::fs::symlink_metadata(&current_path)?;
+        ensure!(
+            !current_meta.file_type().is_symlink()
+                && current_meta.is_file()
+                && current_meta.len() <= 4096,
+            "invalid {DCGREP_CURRENT_ENTRY} in cache archive"
+        );
+        let current_json = std::fs::read(&current_path)?;
+        dc_grep::validate_staged_slot(&current_json, &staged_dcgrep_files)
+            .map_err(|err| anyhow!("staged dcgrep/ lexical index failed validation: {err}"))?;
+        // Refuse symlinked `.devcouncil` or `.devcouncil/dcgrep` target directories
+        // before touching the live store.
+        let mut dcgrep_dir = root.to_path_buf();
+        for part in [".devcouncil", "dcgrep"] {
+            dcgrep_dir.push(part);
+            if let Ok(m) = std::fs::symlink_metadata(&dcgrep_dir) {
+                ensure!(
+                    !m.file_type().is_symlink() && m.is_dir(),
+                    "refusing symlinked lexical cache directory {}",
+                    dcgrep_dir.display()
+                );
+            }
+        }
+        Some((current_json, staged_dcgrep_files))
+    } else {
+        None
+    };
+
     // Acquire store writer lock before replacing live store files.
     let _writer_lock = Store::lock_writer_at(db_path, Store::WRITER_LOCK_WAIT)?;
     for suffix in SQLITE_SIDECARS {
@@ -2250,6 +2367,11 @@ fn verify_and_install_staged_store(
             }
             move_or_copy_file_atomic(&staged_src, &target_file)?;
         }
+    }
+
+    if let Some((current_json, dcgrep_files)) = validated_dcgrep {
+        dc_grep::install_published_slot(root, &current_json, &dcgrep_files)
+            .map_err(|err| anyhow!("failed to atomically install unpacked lexical index: {err}"))?;
     }
 
     Ok(manifest)
@@ -2348,6 +2470,7 @@ pub fn push_cache_opts_with_format(
         db_path,
         &repo_root_hash,
         include_literals,
+        false,
         Some(&enc_key),
         false,
         format,
@@ -5152,6 +5275,7 @@ mod tests {
             &src_db,
             &repo_hash,
             false,
+            false,
             Some(&enc_key),
             false,
             CacheContainerFormat::Dmc2,
@@ -5357,5 +5481,250 @@ mod tests {
             .position(|a| a == "--data-binary")
             .expect("--data-binary must be present");
         assert_eq!(as_strings[data_idx + 1], "@/tmp/archive.dmc2");
+    }
+
+    #[test]
+    fn pack_and_unpack_with_include_lexical_restores_zero_fallback_ask() {
+        let _env = CacheEnvGuard::set(TEST_CACHE_KEY_B64);
+        let repo = scratch_dir("lexical-cache-rt");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let py_src =
+            "def handle_cache_request():\n    return \"cache_lexical_roundtrip_sentinel\"\n";
+        std::fs::write(repo.join("src/client.py"), py_src).unwrap();
+
+        let db = devmap_extract::paths::store_path(&repo);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = Store::open(&db).unwrap();
+        let extraction = devmap_extract::extract_file("src/client.py", py_src);
+        let resolved = devmap_resolve::Resolver::new()
+            .resolve_all(std::slice::from_ref(&extraction))
+            .unwrap();
+        let analysis = devmap_analyze::analyze(std::slice::from_ref(&extraction), &resolved);
+        store
+            .save_generation_with_opts(
+                &[extraction],
+                &resolved,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(repo.to_string_lossy().into_owned()),
+                    ..devmap_store::GenerationWriteOpts::default()
+                },
+            )
+            .unwrap();
+        drop(store);
+
+        let idx_resp = dc_grep::build_index(&dc_grep::IndexRequest {
+            root: repo.clone(),
+            ..Default::default()
+        })
+        .expect("dc_grep::build_index");
+        assert!(idx_resp.ok);
+
+        let repo_hash = resolve_repo_hash(&repo, None).unwrap();
+        let enc_key = require_cache_encryption_key().unwrap();
+        let archive_path = scratch_dir("lexical-cache-out").join("bundle.dmc2");
+        let (packed_manifest, _, _) = pack_store_to_file_inner(
+            &repo,
+            &db,
+            &repo_hash,
+            false,
+            true,
+            Some(&enc_key),
+            false,
+            CacheContainerFormat::Dmc2,
+            &archive_path,
+        )
+        .expect("pack --include-lexical must succeed with DMC2 encryption");
+        assert!(
+            packed_manifest
+                .entries
+                .iter()
+                .any(|e| e.path == "dcgrep/lexical.bin"),
+            "manifest must include dcgrep/lexical.bin: {:?}",
+            packed_manifest.entries
+        );
+        assert!(
+            packed_manifest
+                .entries
+                .iter()
+                .any(|e| e.path == "dcgrep/current.json"),
+            "manifest must include dcgrep/current.json"
+        );
+
+        // Simulate a clean checkout hydration by wiping both `.devmap` and `.devcouncil/dcgrep`.
+        std::fs::remove_dir_all(repo.join(".devmap")).unwrap();
+        std::fs::remove_dir_all(repo.join(".devcouncil")).unwrap();
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+
+        let archive_bytes = std::fs::read(&archive_path).unwrap();
+        let unpacked = unpack_bytes_into_store_opts(
+            &repo,
+            &db,
+            &archive_bytes,
+            &UnpackOptions {
+                expected_repo_hash: Some(repo_hash),
+                allow_foreign_repo: false,
+                require_git_head: false,
+                allow_plaintext: false,
+            },
+        )
+        .expect("unpack with dcgrep/ lexical slot must succeed");
+        assert_eq!(unpacked.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(repo.join(".devcouncil/dcgrep/current.json").is_file());
+
+        // Verify dc-grep serves hits directly from the unpacked lexical.bin with fallback_used == false.
+        let ranked = dc_grep::ranked_search(&dc_grep::RankedRequest {
+            query: "cache_lexical_roundtrip_sentinel".to_string(),
+            root: repo.clone(),
+            path: String::new(),
+            max_results: 10,
+            fallback_max_files: 0,
+            fallback_max_duration_ms: 0,
+        })
+        .expect("ranked_search after unpack");
+        assert!(
+            !ranked.fallback_used,
+            "hydrated clean checkout must serve lexical.bin with fallback_used == false: {ranked:?}"
+        );
+        assert!(
+            ranked.files.iter().any(|h| h.path == "src/client.py"),
+            "ranked_search must find body-text hit: {ranked:?}"
+        );
+
+        // Verify `devmap ask` serves the body-text hit from the hydrated store + lexical.bin.
+        let reopened = Store::open_existing(&db).unwrap().unwrap();
+        let engine = devmap_query::StoreQueryEngine::new(&reopened);
+        let ask_resp = engine
+            .ask(
+                "cache_lexical_roundtrip_sentinel",
+                10_000,
+                devmap_query::ASK_DEFAULT_MIN_CONFIDENCE,
+            )
+            .expect("devmap ask after unpack");
+        assert!(
+            ask_resp
+                .items
+                .iter()
+                .any(|h| h.file_path == "src/client.py"),
+            "devmap ask must surface body-text hit from unpacked lexical.bin: {ask_resp:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(archive_path.parent().unwrap());
+    }
+
+    #[test]
+    fn include_lexical_security_guardrails_fail_closed() {
+        let _env = CacheEnvGuard::unset();
+        let (src_repo, src_db) = build_indexed_repo("lexical-sec-src");
+        let idx_resp = dc_grep::build_index(&dc_grep::IndexRequest {
+            root: src_repo.clone(),
+            ..Default::default()
+        })
+        .expect("dc_grep::build_index");
+        assert!(idx_resp.ok);
+
+        let repo_hash = resolve_repo_hash(&src_repo, None).unwrap();
+        let out = src_repo.join("out.dmc2");
+
+        // 1. `--include-lexical` fails closed when encryption is missing without `--allow-plaintext`.
+        let err = pack_store_to_file_inner(
+            &src_repo,
+            &src_db,
+            &repo_hash,
+            false,
+            true,
+            None,
+            false,
+            CacheContainerFormat::Dmc2,
+            &out,
+        )
+        .expect_err("pack --include-lexical without encryption or --allow-plaintext must fail");
+        assert!(
+            err.to_string().contains(CACHE_ENCRYPTION_KEY_ENV),
+            "unexpected error: {err}"
+        );
+
+        // 2. `--include-lexical` refuses legacy DMC1 when encryption is enabled (requires DMC2).
+        drop(_env);
+        let _enc_env = CacheEnvGuard::set(TEST_CACHE_KEY_B64);
+        let enc_key = require_cache_encryption_key().unwrap();
+        let err_dmc1 = pack_store_to_file_inner(
+            &src_repo,
+            &src_db,
+            &repo_hash,
+            false,
+            true,
+            Some(&enc_key),
+            false,
+            CacheContainerFormat::Dmc1,
+            &out,
+        )
+        .expect_err("pack --include-lexical with DMC1 must fail");
+        assert!(
+            err_dmc1.to_string().contains("DMC2"),
+            "unexpected DMC1 error: {err_dmc1}"
+        );
+
+        // 3. `is_allowed_payload_path` rejects out-of-bounds or unexpected `dcgrep/` paths.
+        assert!(is_allowed_payload_path("dcgrep/current.json"));
+        assert!(is_allowed_payload_path("dcgrep/lexical.bin"));
+        assert!(!is_allowed_payload_path("dcgrep/../evil"));
+        assert!(!is_allowed_payload_path("dcgrep/slot-a/lexical.bin"));
+        assert!(!is_allowed_payload_path("dcgrep/unexpected.bin"));
+        assert!(!is_allowed_payload_path("dcgrep/"));
+
+        // 4. Unpack rejects a symlinked target `.devcouncil/dcgrep` directory on disk.
+        #[cfg(unix)]
+        {
+            let archive_path = scratch_dir("lexical-sec-out").join("bundle.dmc2");
+            pack_store_to_file_inner(
+                &src_repo,
+                &src_db,
+                &repo_hash,
+                false,
+                true,
+                Some(&enc_key),
+                false,
+                CacheContainerFormat::Dmc2,
+                &archive_path,
+            )
+            .unwrap();
+            let archive_bytes = std::fs::read(&archive_path).unwrap();
+
+            let dst_repo = scratch_dir("lexical-sec-symlink-dst");
+            let dst_db = devmap_extract::paths::store_path(&dst_repo);
+            std::fs::create_dir_all(dst_db.parent().unwrap()).unwrap();
+            let escape_dir = scratch_dir("lexical-sec-escape");
+            std::fs::create_dir_all(dst_repo.join(".devcouncil")).unwrap();
+            std::os::unix::fs::symlink(&escape_dir, dst_repo.join(".devcouncil/dcgrep")).unwrap();
+
+            let sym_err = unpack_bytes_into_store_opts(
+                &dst_repo,
+                &dst_db,
+                &archive_bytes,
+                &UnpackOptions {
+                    expected_repo_hash: Some(repo_hash.clone()),
+                    allow_foreign_repo: false,
+                    require_git_head: false,
+                    allow_plaintext: false,
+                },
+            )
+            .expect_err("unpack must reject symlinked .devcouncil/dcgrep");
+            assert!(
+                sym_err.to_string().contains("symlink"),
+                "expected symlink refusal, got: {sym_err}"
+            );
+            assert!(
+                !dst_db.exists(),
+                "failed lexical security check must not install devmap.sqlite"
+            );
+
+            let _ = std::fs::remove_dir_all(&dst_repo);
+            let _ = std::fs::remove_dir_all(&escape_dir);
+            let _ = std::fs::remove_dir_all(archive_path.parent().unwrap());
+        }
+
+        let _ = std::fs::remove_dir_all(&src_repo);
     }
 }

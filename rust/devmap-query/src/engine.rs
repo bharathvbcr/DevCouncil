@@ -5701,16 +5701,22 @@ path, or `file::symbol` for both `from` and `to`"
         };
 
         let (lex_result, page_opt) = std::thread::scope(|thread_scope| {
+            let cancel_flag = self.cancel.flag();
             let lex_handle = if run_lexical {
                 let root_path = PathBuf::from(hybrid_root.as_deref().unwrap_or_default());
                 let query_owned = query.to_string();
                 Some(thread_scope.spawn(move || {
-                    dc_grep::ranked_search(&dc_grep::RankedRequest {
-                        query: query_owned,
-                        root: root_path,
-                        path: String::new(),
-                        max_results: crate::hybrid::HYBRID_CANDIDATE_DEPTH,
-                    })
+                    dc_grep::ranked_search_cancellable(
+                        &dc_grep::RankedRequest {
+                            query: query_owned,
+                            root: root_path,
+                            path: String::new(),
+                            max_results: crate::hybrid::HYBRID_CANDIDATE_DEPTH,
+                            fallback_max_files: 0,
+                            fallback_max_duration_ms: 0,
+                        },
+                        cancel_flag,
+                    )
                 }))
             } else {
                 None
@@ -5814,7 +5820,12 @@ path, or `file::symbol` for both `from` and `to`"
                     ));
                 }
                 Ok(lex_resp) => {
-                    if !lex_resp.files.is_empty() && lex_resp.stale_files == lex_resp.files.len() {
+                    let unrescored_stale = lex_resp
+                        .files
+                        .iter()
+                        .filter(|hit| hit.stale && !hit.live_rescored)
+                        .count();
+                    if !lex_resp.files.is_empty() && unrescored_stale == lex_resp.files.len() {
                         lex_caveat = Some(crate::honesty::HonestyCaveat::coverage_gap(
                             crate::honesty::HonestyCategory::StaleStore,
                             None,
@@ -5822,7 +5833,7 @@ path, or `file::symbol` for both `from` and `to`"
                         ));
                     } else {
                         for hit in lex_resp.files {
-                            if hit.stale {
+                            if hit.stale && !hit.live_rescored {
                                 continue;
                             }
                             if !lexical_path_in_scope(&hit.path, symbol_scope, scope) {
@@ -5831,6 +5842,35 @@ path, or `file::symbol` for both `from` and `to`"
                             lex_files.push(crate::hybrid::ScoredPath::with_score(
                                 hit.path,
                                 f64::from(hit.score),
+                            ));
+                        }
+                        if lex_resp.files_indexed == 0 && lex_resp.fallback_used {
+                            lex_caveat = Some(if lex_resp.fallback_truncated {
+                                crate::honesty::HonestyCaveat::coverage_gap(
+                                    crate::honesty::HonestyCategory::CoverageGap,
+                                    None,
+                                    crate::hybrid::lexical_fallback_caveat(
+                                        lex_resp.fallback_files_scored,
+                                        true,
+                                    ),
+                                )
+                            } else {
+                                crate::honesty::HonestyCaveat::note(
+                                    crate::honesty::HonestyCategory::SearchScope,
+                                    crate::hybrid::lexical_fallback_caveat(
+                                        lex_resp.fallback_files_scored,
+                                        false,
+                                    ),
+                                )
+                            });
+                        } else if lex_resp.fallback_truncated || !lex_resp.complete {
+                            lex_caveat = Some(crate::honesty::HonestyCaveat::coverage_gap(
+                                crate::honesty::HonestyCategory::CoverageGap,
+                                None,
+                                crate::hybrid::lexical_incomplete_caveat(
+                                    lex_resp.fallback_truncated,
+                                    lex_resp.lexical_limit_reason,
+                                ),
                             ));
                         }
                     }

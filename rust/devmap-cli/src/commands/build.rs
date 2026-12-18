@@ -117,6 +117,10 @@ pub(crate) struct Args {
     /// Maximum unresolved files opened per `--lsp` server (default: 256).
     #[arg(long, value_name = "N", requires = "lsp")]
     pub(crate) lsp_max_files: Option<usize>,
+    /// Skip building or updating the `.devcouncil/dcgrep/<slot>/lexical.bin`
+    /// lexical body index after committing the SQLite generation.
+    #[arg(long, default_value_t = false)]
+    pub(crate) no_lexical_index: bool,
     /// Start this linked worktree's store from its main checkout's, then
     /// build incrementally. Only when this worktree has no store; the path
     /// must be the worktree's registered main checkout. See `commands::seed`.
@@ -221,6 +225,7 @@ impl Args {
             lsp_timeout: None,
             lsp_memory_mb: None,
             lsp_max_files: None,
+            no_lexical_index: false,
             seed_from: None,
             stamps: StampFlags::default(),
             inventory: InventoryFlags::default(),
@@ -288,6 +293,7 @@ fn run_build(
         lsp_timeout,
         lsp_memory_mb,
         lsp_max_files,
+        no_lexical_index,
         seed_from,
         stamps,
         inventory,
@@ -706,6 +712,9 @@ fn run_build(
             } else {
                 store
             };
+            if !*no_lexical_index && !path.join(".devcouncil/dcgrep/current.json").is_file() {
+                build_lexical_index_best_effort(path, progress);
+            }
             // The artifacts, from the generation this build just
             // proved current. On this path the stamp almost always
             // holds, so nothing is read out of the store and nothing is
@@ -1357,6 +1366,9 @@ fn run_build(
     } else {
         store
     };
+    if !*no_lexical_index {
+        build_lexical_index_best_effort(path, progress);
+    }
     if emit_artifacts {
         progress.stage(5, "writing consumer artifacts");
     }
@@ -1757,6 +1769,33 @@ fn build_manifest_payload(
         json: payload,
         outcome,
     }))
+}
+
+/// Builds or incrementally updates `.devcouncil/dcgrep/<slot>/lexical.bin`
+/// after the SQLite generation is committed.
+fn build_lexical_index_best_effort(path: &std::path::Path, progress: &ProgressReporter) {
+    let outcome = progress.timed("lexical_index", || {
+        Ok::<_, anyhow::Error>(dc_grep::build_index(&dc_grep::IndexRequest {
+            root: path.to_path_buf(),
+            ..Default::default()
+        }))
+    });
+    match outcome {
+        Ok(Ok(resp)) => {
+            tracing::debug!(
+                "lexical index built: {} files indexed ({} reused), {} lexical files",
+                resp.files_indexed,
+                resp.files_reused,
+                resp.lexical_files
+            );
+        }
+        Ok(Err(err)) => {
+            tracing::warn!("lexical index build skipped/failed: {err}");
+        }
+        Err(err) => {
+            tracing::warn!("lexical index timing wrapper failed: {err}");
+        }
+    }
 }
 
 fn split_csv(raw: &Option<String>) -> Vec<String> {
@@ -2186,5 +2225,92 @@ mod tests {
             vec!["only.py".to_string()],
             "a single entry with no comma must survive"
         );
+    }
+
+    #[test]
+    fn build_creates_lexical_index_by_default_and_respects_no_lexical_index_flag() {
+        use clap::Parser;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let base = std::env::temp_dir().join(format!(
+            "devmap-build-lexical-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_opt_out = base.join("opt-out");
+        let repo_default = base.join("default");
+        std::fs::create_dir_all(&repo_opt_out).unwrap();
+        std::fs::create_dir_all(&repo_default).unwrap();
+        let src =
+            "pub fn build_lexical_sentinel() -> &'static str {\n    \"build_body_token\"\n}\n";
+        std::fs::write(repo_opt_out.join("lib.rs"), src).unwrap();
+        std::fs::write(repo_default.join("lib.rs"), src).unwrap();
+
+        let reporter = ProgressReporter::new(crate::cli::ProgressMode::Never, false, false);
+
+        // 1. `--no-lexical-index` skips `.devcouncil/dcgrep/`.
+        let cli_opt_out = crate::cli::Cli::parse_from([
+            "devmap",
+            "build",
+            "--no-lexical-index",
+            repo_opt_out.to_str().unwrap(),
+        ]);
+        let crate::cli::Commands::Build(ref build_args) = cli_opt_out.command else {
+            panic!("expected Build command");
+        };
+        assert!(build_args.no_lexical_index);
+        run_build(
+            &BuildRequest {
+                cli: &cli_opt_out,
+                args: build_args,
+                emit_output: false,
+            },
+            Some(&reporter),
+        )
+        .expect("build --no-lexical-index");
+        assert!(
+            !repo_opt_out
+                .join(".devcouncil/dcgrep/current.json")
+                .exists(),
+            "--no-lexical-index must not create .devcouncil/dcgrep/current.json"
+        );
+
+        // 2. Default `devmap build` creates `.devcouncil/dcgrep/<slot>/lexical.bin`.
+        let cli_default =
+            crate::cli::Cli::parse_from(["devmap", "build", repo_default.to_str().unwrap()]);
+        let crate::cli::Commands::Build(ref build_args) = cli_default.command else {
+            panic!("expected Build command");
+        };
+        assert!(!build_args.no_lexical_index);
+        run_build(
+            &BuildRequest {
+                cli: &cli_default,
+                args: build_args,
+                emit_output: false,
+            },
+            Some(&reporter),
+        )
+        .expect("default devmap build");
+        let pointer_path = repo_default.join(".devcouncil/dcgrep/current.json");
+        assert!(
+            pointer_path.is_file(),
+            "default devmap build must create .devcouncil/dcgrep/current.json"
+        );
+        let pointer: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&pointer_path).unwrap()).unwrap();
+        let slot = pointer["slot"].as_str().expect("slot in current.json");
+        assert!(
+            repo_default
+                .join(".devcouncil/dcgrep")
+                .join(slot)
+                .join("lexical.bin")
+                .is_file(),
+            "default devmap build must create .devcouncil/dcgrep/{slot}/lexical.bin"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
