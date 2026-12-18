@@ -3691,6 +3691,37 @@ impl Store {
                 }
                 (files, sym_names)
             };
+            {
+                let live_sym_refs: std::collections::HashSet<&str> =
+                    live_symbol_names.iter().map(String::as_str).collect();
+                let scoped_buckets = crate::scoped_attribution::build_scoped_attribution_buckets(
+                    &resolution.unresolved,
+                    &live_sym_refs,
+                    opts.package_manifests.as_ref(),
+                );
+                if !scoped_buckets.is_empty() {
+                    let mut insert_bucket = tx.prepare(
+                        "INSERT OR REPLACE INTO generation_scoped_attribution_buckets
+                         (generation_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )?;
+                    for (key, bucket) in &scoped_buckets {
+                        let sites_json = serde_json::to_string(&bucket.sites).map_err(|err| {
+                            refusal(format!(
+                                "could not encode scoped attribution bucket sites: {err}"
+                            ))
+                        })?;
+                        insert_bucket.execute(params![
+                            gen_id,
+                            key.scope_kind.as_str(),
+                            key.scope_id,
+                            key.callee_name,
+                            sites_json,
+                            i64::from(bucket.overflow_count),
+                        ])?;
+                    }
+                }
+            }
             let unresolved_inputs: Vec<crate::summary_snapshot::SummaryUnresolvedInput<'_>> =
                 resolution
                     .unresolved

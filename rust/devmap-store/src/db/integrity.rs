@@ -71,7 +71,7 @@ impl Store {
         "ask_fts_config",
     ];
 
-    /// The five FTS5 shadow tables backing `ask_body_fts` (schema v43), the
+    /// The five FTS5 shadow tables backing `ask_body_fts` (schema v44), the
     /// bounded symbol body-token BM25 seeding index. Checked and rebuilt
     /// alongside `nodes_fts` and `ask_fts` when present.
     pub(super) const ASK_BODY_FTS_SHADOW_TABLES: [&str; 5] = [
@@ -95,7 +95,7 @@ impl Store {
             .is_some())
     }
 
-    /// Whether `conn`'s schema has the `ask_body_fts` index (schema v43 and later).
+    /// Whether `conn`'s schema has the `ask_body_fts` index (schema v44 and later).
     pub(super) fn has_ask_body_fts(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
         use rusqlite::OptionalExtension;
         Ok(conn

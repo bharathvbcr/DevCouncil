@@ -189,8 +189,10 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
-        // MIGRATION_V42_TO_V43: `ask_body_fts` virtual table.
-        43 => "DROP TABLE IF EXISTS ask_body_fts;",
+        // MIGRATION_V43_TO_V44: `ask_body_fts` virtual table.
+        44 => "DROP TABLE IF EXISTS ask_body_fts;",
+        // MIGRATION_V42_TO_V43: `generation_scoped_attribution_buckets`.
+        43 => "DROP TABLE generation_scoped_attribution_buckets;",
         // MIGRATION_V41_TO_V42: `generation_dead_symbols` test-reachability columns.
         42 => {
             "ALTER TABLE generation_dead_symbols DROP COLUMN test_caller_count;
