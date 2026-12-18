@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   buildSignedDevmapManifest,
   canonicalSidecarManifestPayload,
   DEVMAP_TARGETS,
+  parseSigningKey,
   readSchemaVersions,
 } from "./generate-sidecar-manifest.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const GOLDEN_PATH = path.join(REPO_ROOT, "protocols", "sidecar-manifest", "golden.v1.json");
 
 test("buildSignedDevmapManifest covers all 5 targets, embeds schemas, and verifies Ed25519 signature", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "dc-manifest-test-"));
@@ -47,3 +52,40 @@ test("buildSignedDevmapManifest covers all 5 targets, embeds schemas, and verifi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("canonical golden fixture matches 6-line payload bytes, Ed25519 signatures, and DEVMAP_TARGETS", () => {
+  const golden = JSON.parse(readFileSync(GOLDEN_PATH, "utf8"));
+  assert.equal(golden.schema_version, 1);
+
+  const privateKey = parseSigningKey(golden.test_keypair.seed_hex);
+  const publicKey = crypto.createPublicKey(privateKey);
+  const spki = publicKey.export({ format: "der", type: "spki" });
+  assert.equal(spki.subarray(spki.length - 32).toString("hex"), golden.test_keypair.public_key_hex);
+
+  for (const key of ["devmap", "manvi"]) {
+    const entry = golden[key];
+    const payload = canonicalSidecarManifestPayload(entry.manifest);
+    assert.equal(payload.toString("utf8"), entry.canonical_payload);
+    assert.equal(
+      crypto.createHash("sha256").update(payload).digest("hex"),
+      entry.canonical_payload_sha256,
+    );
+    const sig = Buffer.from(entry.manifest.signature, "base64");
+    assert.equal(sig.length, 64);
+    assert.equal(crypto.verify(null, payload, publicKey, sig), true);
+    assert.equal(crypto.sign(null, payload, privateKey).toString("base64"), entry.manifest.signature);
+
+    // Tampering with workbench_schema invalidates the signature.
+    const tampered = { ...entry.manifest, workbench_schema: entry.manifest.workbench_schema + 1 };
+    assert.equal(crypto.verify(null, canonicalSidecarManifestPayload(tampered), publicKey, sig), false);
+  }
+
+  // Verify golden devmap targets & formats align with DEVMAP_TARGETS (including Windows .zip).
+  assert.deepEqual(
+    golden.devmap.manifest.assets.map((a) => ({ target: a.target, assetName: a.asset_name, format: a.format })),
+    DEVMAP_TARGETS,
+  );
+  // Verify golden manvi excludes Windows and uses Linux -musl raw targets.
+  assert.ok(golden.manvi.manifest.assets.every((a) => !a.target.includes("windows") && a.format === "raw"));
+});
+
