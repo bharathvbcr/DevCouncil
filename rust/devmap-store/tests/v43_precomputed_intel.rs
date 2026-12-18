@@ -246,11 +246,12 @@ fn v42_store_migrates_cleanly_to_v43() {
             .save_generation(&extractions, &resolution, &analysis)
             .unwrap();
     }
-    // Simulate a v43 store by dropping the four v44 tables and stamping user_version = 43.
+    // Simulate a v43 store by dropping the v45 `ask_body_fts` table and the four v44 tables, then stamping user_version = 43.
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch(
-            "DROP TABLE generation_intel_meta;
+            "DROP TABLE IF EXISTS ask_body_fts;
+             DROP TABLE generation_intel_meta;
              DROP TABLE generation_god_nodes;
              DROP TABLE generation_import_cycles;
              DROP TABLE generation_file_coupling;

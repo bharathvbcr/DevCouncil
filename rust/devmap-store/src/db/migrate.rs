@@ -583,6 +583,10 @@ impl Store {
     /// the source file is unavailable (for example, an in-memory or moved
     /// store), falls back to tokenizing `payload_literals` inside each symbol's
     /// byte span.
+    ///
+    /// Secret-path files (`devmap_extract::secret::is_secret_path`) are skipped
+    /// unconditionally so body tokens from credential files are never read from
+    /// disk or stored in `ask_body_fts`.
     pub(super) fn backfill_ask_body_fts(conn: &Connection) -> Result<()> {
         use crate::ask_fts::{
             extract_symbol_body_tokens, tokenize_for_fts, MAX_ASK_FTS_BODY_TOKENS,
@@ -654,6 +658,11 @@ impl Store {
         )?;
 
         for (payload_id, rel_path) in payloads {
+            // Secret-path files keep structure (symbols/calls/edges) but must
+            // never contribute body tokens to `ask_body_fts`.
+            if devmap_extract::secret::is_secret_path(&rel_path) {
+                continue;
+            }
             let nodes: Vec<(usize, usize, usize, String)> = {
                 let rows = nodes_stmt.query_map(params![payload_id], |row| {
                     Ok((
