@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -176,6 +177,9 @@ func TestDecodePRGateBundle_RejectsBadSchemaAndMalformedStages(t *testing.T) {
 }
 
 func TestClientPRGateBundle_UnsupportedFallbackDetection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake requires unix")
+	}
 	dir := t.TempDir()
 	fakeBin := filepath.Join(dir, "devmap")
 	script := "#!/bin/sh\necho \"error: unrecognized subcommand 'prgate-bundle'\" >&2\nexit 2\n"
