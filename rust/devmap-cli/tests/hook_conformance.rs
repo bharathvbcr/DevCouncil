@@ -2164,6 +2164,95 @@ fn skeleton_cli_empty_file_is_not_not_in_index() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn skeleton_cli_warns_on_broken_file_and_omits_warning_on_clean_file() {
+    let root = scratch("skeleton-incomplete");
+    std::fs::write(root.join("clean.rs"), "pub fn good() -> i32 { 42 }\n").unwrap();
+    std::fs::write(
+        root.join("broken.rs"),
+        "pub fn good() -> i32 { 1 }\npub fn broken( { {{{ let x = ;\n",
+    )
+    .unwrap();
+    assert!(Command::new(DEVMAP)
+        .args(["--json", "build", "."])
+        .current_dir(&root)
+        .status()
+        .unwrap()
+        .success());
+
+    // Broken file: JSON must include walk_incomplete.
+    let broken_json_out = Command::new(DEVMAP)
+        .args(["--json", "skeleton", "broken.rs"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        broken_json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&broken_json_out.stderr)
+    );
+    let broken_json: serde_json::Value = serde_json::from_slice(&broken_json_out.stdout).unwrap();
+    let incomplete = broken_json["walk_incomplete"]
+        .as_str()
+        .expect("broken file JSON skeleton must include walk_incomplete");
+    assert!(
+        incomplete.contains("partial parse"),
+        "expected partial parse reason, got: {broken_json}"
+    );
+
+    // Broken file: text output must include warning line.
+    let broken_text_out = Command::new(DEVMAP)
+        .args(["skeleton", "broken.rs"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        broken_text_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&broken_text_out.stderr)
+    );
+    let broken_text = String::from_utf8_lossy(&broken_text_out.stdout);
+    assert!(
+        broken_text.contains("warning:") && broken_text.contains("partial parse"),
+        "expected warning in CLI text output, got:\n{broken_text}"
+    );
+
+    // Clean file: JSON omits walk_incomplete, text output has no warning.
+    let clean_json_out = Command::new(DEVMAP)
+        .args(["--json", "skeleton", "clean.rs"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        clean_json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean_json_out.stderr)
+    );
+    let clean_json: serde_json::Value = serde_json::from_slice(&clean_json_out.stdout).unwrap();
+    assert!(
+        clean_json.get("walk_incomplete").is_none(),
+        "clean file must omit walk_incomplete: {clean_json}"
+    );
+
+    let clean_text_out = Command::new(DEVMAP)
+        .args(["skeleton", "clean.rs"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        clean_text_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean_text_out.stderr)
+    );
+    let clean_text = String::from_utf8_lossy(&clean_text_out.stdout);
+    assert!(
+        !clean_text.contains("warning:"),
+        "clean file text skeleton should not emit a warning:\n{clean_text}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Write-hook blast adversarial cases: never exit 2; name why the list is short.
 #[test]
 fn post_tool_use_blast_names_why_the_list_is_short() {
@@ -2198,7 +2287,9 @@ fn post_tool_use_blast_names_why_the_list_is_short() {
         assert!(
             outside.stdout.contains("unattributed")
                 || outside.stdout.contains("complete: false")
-                || outside.stdout.contains("pre-edit"),
+                || outside.stdout.contains("pre-edit")
+                || (outside.stdout.contains("DevMap blast skipped:")
+                    && outside.stdout.contains("budget")),
             "outside-span edit must name incompleteness: {}",
             outside.stdout
         );

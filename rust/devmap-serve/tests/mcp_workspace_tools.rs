@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use devmap_serve::mcp::{handle_line, StoreSlot};
 use serde_json::{json, Value};
-use workspace_fixture::Fixture;
+use workspace_fixture::{Fixture, PolyrepoFixture};
 
 async fn call(tool: &str, arguments: Value) -> Value {
     // Any slot: `repo_path` selects the repository, and the store at its
@@ -540,4 +540,220 @@ async fn workspace_dead_returns_unified_supergraph_fields_and_applies_filters() 
     )
     .await;
     assert_eq!(bad["isError"], json!(true), "{bad}");
+}
+
+fn polyrepo(label: &str) -> PolyrepoFixture {
+    PolyrepoFixture::new(label).expect("git is required for polyrepo fixture")
+}
+
+async fn assert_all_five_workspace_tools_succeed(
+    slot: &Arc<StoreSlot>,
+    poly: &PolyrepoFixture,
+    extra_args: Value,
+    expected_resolved_from: &str,
+) {
+    let root = poly.root.display().to_string();
+    let app = poly.app.display().to_string();
+    let lib = poly.lib.display().to_string();
+
+    let merge = |mut base: Value| -> Value {
+        if let (Some(dst), Some(src)) = (base.as_object_mut(), extra_args.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        base
+    };
+
+    let search = call_on(
+        slot,
+        "devmap_workspace_search",
+        merge(json!({"query": "shared_helper"})),
+    )
+    .await;
+    let search = ok(&search);
+    assert_eq!(search["registry_root"], json!(root), "{search}");
+    assert_eq!(search["repository"]["root"], json!(root), "{search}");
+    assert!(
+        search["repository"]["store"].is_null(),
+        "store-free polyrepo must report store: null: {search}"
+    );
+    assert_eq!(
+        search["repository"]["resolved_from"],
+        json!(expected_resolved_from),
+        "{search}"
+    );
+    assert_eq!(search["repos_queried"], json!(2), "{search}");
+    let from_lib = search["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["repo"] == "lib")
+        .unwrap_or_else(|| panic!("no hit from lib: {search}"));
+    assert_eq!(from_lib["repository"]["root"], json!(lib), "{search}");
+
+    let links = call_on(slot, "devmap_workspace_links", merge(json!({}))).await;
+    let links = ok(&links);
+    assert_eq!(links["repository"]["root"], json!(root), "{links}");
+    assert!(links["repository"]["store"].is_null(), "{links}");
+    let import = links["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|link| link["from_repo"] == "app" && link["to_repo"] == "lib")
+        .unwrap_or_else(|| panic!("no app -> lib import: {links}"));
+    assert_eq!(import["from_repository"]["root"], json!(app));
+    assert_eq!(import["to_repository"]["root"], json!(lib));
+
+    let impact = call_on(
+        slot,
+        "devmap_federate_impact",
+        merge(json!({"symbol": "shared_helper"})),
+    )
+    .await;
+    let impact = ok(&impact);
+    assert_eq!(impact["repository"]["root"], json!(root), "{impact}");
+    assert!(impact["repository"]["store"].is_null(), "{impact}");
+    assert_eq!(impact["complete"], json!(true), "{impact}");
+
+    let clones = call_on(slot, "devmap_workspace_clones", merge(json!({}))).await;
+    let clones = ok(&clones);
+    assert_eq!(clones["repository"]["root"], json!(root), "{clones}");
+    assert!(clones["repository"]["store"].is_null(), "{clones}");
+    assert_eq!(clones["repos_total"], json!(2), "{clones}");
+
+    let dead = call_on(slot, "devmap_workspace_dead", merge(json!({}))).await;
+    let dead = ok(&dead);
+    assert_eq!(dead["repository"]["root"], json!(root), "{dead}");
+    assert!(dead["repository"]["store"].is_null(), "{dead}");
+    assert_eq!(dead["repos_total"], json!(2), "{dead}");
+}
+
+#[tokio::test]
+async fn unindexed_polyrepo_explicit_repo_path_runs_all_workspace_tools_and_logs_session() {
+    let poly = polyrepo("explicit-repo-path");
+    let slot = Arc::new(StoreSlot::resolving(None, std::env::temp_dir(), None));
+    let root = poly.root.display().to_string();
+
+    assert_all_five_workspace_tools_succeed(&slot, &poly, json!({"repo_path": root}), "repo_path")
+        .await;
+
+    // Telemetry must land under `<polyrepo>/.devmap/sessions/live.jsonl` without creating a SQLite store.
+    assert!(
+        !devmap_extract::paths::store_path(&poly.root).exists(),
+        "workspace calls must never create a root SQLite store"
+    );
+    let live_log = poly.root.join(".devmap/sessions/live.jsonl");
+    assert!(
+        live_log.is_file(),
+        "expected store-free workspace telemetry at {}",
+        live_log.display()
+    );
+
+    // Single-repository tools must still reject the unindexed polyrepo root.
+    let single = call_on(
+        &slot,
+        "devmap_search",
+        json!({"repo_path": root, "query": "shared_helper"}),
+    )
+    .await;
+    assert_eq!(
+        single["isError"],
+        json!(true),
+        "single-repo tool must not fall back to workspace root: {single}"
+    );
+}
+
+#[tokio::test]
+async fn unindexed_polyrepo_implicit_mcp_roots_runs_all_workspace_tools() {
+    let poly = polyrepo("implicit-mcp-roots");
+    let slot = Arc::new(StoreSlot::resolving(None, std::env::temp_dir(), None));
+    // Mixed IDE session: polyrepo container (workspace registry only) + indexed child `app`.
+    slot.set_mcp_roots(vec![poly.root.clone(), poly.app.clone()]);
+
+    assert_all_five_workspace_tools_succeed(&slot, &poly, json!({}), "mcp_roots").await;
+
+    // Single-repo `devmap_status` resolves the unique indexed repo `app` and distinguishes
+    // `candidate_roots` (indexed repos) from `workspace_roots` (workspace registries).
+    let status = call_on(&slot, "devmap_status", json!({})).await;
+    let status = ok(&status);
+    assert_eq!(
+        status["repository"]["root"],
+        json!(poly.app.display().to_string()),
+        "{status}"
+    );
+    assert!(
+        status["repository"]["store"].is_string(),
+        "store-backed status must keep string store path: {status}"
+    );
+    let candidate_roots = status["candidate_roots"]
+        .as_array()
+        .expect("candidate_roots");
+    assert!(
+        candidate_roots
+            .iter()
+            .any(|v| v.as_str() == Some(poly.app.to_str().unwrap())),
+        "candidate_roots must include indexed app: {status}"
+    );
+    assert!(
+        candidate_roots
+            .iter()
+            .all(|v| v.as_str() != Some(poly.root.to_str().unwrap())),
+        "candidate_roots must not include unindexed polyrepo: {status}"
+    );
+    let workspace_roots = status["workspace_roots"]
+        .as_array()
+        .expect("workspace_roots must be reported when workspace registries exist");
+    assert!(
+        workspace_roots
+            .iter()
+            .any(|v| v.as_str() == Some(poly.root.to_str().unwrap())),
+        "workspace_roots must include polyrepo container: {status}"
+    );
+}
+
+#[tokio::test]
+async fn unindexed_polyrepo_implicit_client_cwd_runs_all_workspace_tools() {
+    let poly = polyrepo("implicit-client-cwd");
+    let slot = Arc::new(StoreSlot::resolving(None, poly.root.clone(), None));
+
+    assert_all_five_workspace_tools_succeed(&slot, &poly, json!({}), "cwd").await;
+}
+
+#[tokio::test]
+async fn unindexed_polyrepo_pinned_root_requires_workspace_tools_opt_in() {
+    let poly = polyrepo("pinned-polyrepo");
+
+    // Pinned without --workspace-tools must still refuse with refused_by_pin.
+    let pinned_refused = Arc::new(StoreSlot::resolving(
+        None,
+        poly.root.clone(),
+        Some(poly.root.clone()),
+    ));
+    let refused = call_on(
+        &pinned_refused,
+        "devmap_workspace_search",
+        json!({"query": "shared_helper"}),
+    )
+    .await;
+    assert_eq!(refused["isError"], json!(true), "{refused}");
+    let text = refused["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("refused_by_pin") && text.contains("--workspace-tools"),
+        "expected pin refusal naming --workspace-tools: {text}"
+    );
+
+    // Pinned with --workspace-tools succeeds with implicit root and with explicit matching repo_path.
+    let pinned_opted = Arc::new(
+        StoreSlot::resolving(None, poly.root.clone(), Some(poly.root.clone()))
+            .with_workspace_tools(true),
+    );
+    assert_all_five_workspace_tools_succeed(&pinned_opted, &poly, json!({}), "root").await;
+    assert_all_five_workspace_tools_succeed(
+        &pinned_opted,
+        &poly,
+        json!({"repo_path": poly.root.display().to_string()}),
+        "repo_path",
+    )
+    .await;
 }

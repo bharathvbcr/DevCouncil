@@ -122,44 +122,80 @@ fn a_build_holding_the_lock_is_not_reported_as_a_missing_index() {
     let (ok, reply) = repo.call("index", json!({}));
     assert!(ok, "the index must build: {reply}");
 
-    // Holding writer.lock simulates a concurrent build/compaction.
-    // Readers take per-segment shared leases and succeed without blocking or
-    // reporting a missing/busy index.
-    let lock = fs::OpenOptions::new()
+    // Holding `writer.lock` (a running build/compaction) does NOT block readers
+    // of published segments.
+    let build_lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(repo.0.join(".devcouncil/dcgrep/writer.lock"))
-        .expect("the writer lock file exists once an index is published");
-    lock.lock().expect("take the writer lock");
-
-    let (ok, reply) = repo.call("rank", json!({"query": "json response"}));
-    drop(lock);
-
+        .expect("writer.lock exists once an index is published");
+    build_lock.lock().expect("take writer.lock");
+    let (ok, during_build) = repo.call("rank", json!({"query": "json response"}));
     assert!(
         ok,
-        "readers must not block or fail while a writer holds writer.lock: {reply}"
+        "a running build holding writer.lock must not block rank: {during_build}"
     );
     assert!(
-        reply["count"].as_u64().unwrap_or(0) >= 1,
-        "reader must serve results from published segments: {reply}"
+        during_build["count"].as_u64().unwrap_or(0) >= 1,
+        "reader must serve results from published segments: {during_build}"
+    );
+    drop(build_lock);
+
+    // Holding an active segment's lock exclusively still reports transient busy
+    // (retry) rather than "no ranked index".
+    let manifest: Value = serde_json::from_str(
+        &fs::read_to_string(repo.0.join(".devcouncil/dcgrep/manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let active_seg = manifest["segments"][0]["id"].as_str().unwrap();
+    let seg_lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(repo.0.join(format!(
+            ".devcouncil/dcgrep/segments/{active_seg}/segment.lock"
+        )))
+        .expect("the active segment lock file exists");
+    seg_lock.lock().expect("take the active segment lock");
+
+    let (ok, reply) = repo.call("rank", json!({"query": "json response"}));
+    let error = reply["error"].as_str().unwrap_or("").to_string();
+    drop(seg_lock);
+
+    assert!(
+        !ok,
+        "a locked active segment must refuse rather than answer: {reply}"
+    );
+    assert!(
+        !error.contains("no ranked index"),
+        "an index that exists must not be reported missing: {error}"
+    );
+    assert!(
+        !error.contains("build one with"),
+        "advising a build while a segment is locked is the wrong remedy: {error}"
+    );
+    assert!(
+        error.contains("retry") || error.contains("again"),
+        "the refusal must say the condition clears on its own: {error}"
     );
 }
 
 #[test]
-fn a_repository_with_no_index_is_refused_rather_than_answered_empty() {
+fn a_repository_with_no_index_falls_back_to_live_scoring_with_provenance() {
     let repo = Repo::new();
     corpus(&repo);
     let (ok, reply) = repo.call("rank", json!({"query": "json response"}));
-    assert!(!ok, "must not succeed: {reply}");
-    let error = reply["error"].as_str().expect("an error");
-    assert!(error.contains("no ranked index"), "{error}");
-    assert!(
-        error.contains("dcgrep index"),
-        "the refusal must name the remedy: {error}"
-    );
-    assert!(
-        reply.get("files").is_none(),
-        "a refusal must not carry a result list: {reply}"
+    assert!(ok, "missing index should fall back live: {reply}");
+    assert_eq!(reply["vocabulary"], "code-v1", "{reply}");
+    assert_eq!(reply["files_indexed"], 0, "{reply}");
+    assert_eq!(reply["complete"], false, "{reply}");
+    assert_eq!(reply["fallback_used"], true, "{reply}");
+    assert_eq!(reply["fallback_files_scored"], 4, "{reply}");
+    assert_eq!(reply["stale_files_rescored"], 0, "{reply}");
+    let paths = repo.paths(&reply);
+    assert_eq!(
+        paths.first().map(String::as_str),
+        Some("src/json_parser.rs"),
+        "{reply}"
     );
 }
 
@@ -527,13 +563,16 @@ fn rebuilding_after_a_change_reranks_and_clears_staleness() {
             let json = parse_json(response);\n\
          }\n",
     );
-    // Before the rebuild, streaming fallback finds the edited file on demand
-    // and marks it as both stale and fallback.
+    // Before the rebuild, streaming fallback rescores the modified file
+    // immediately and reports explicit staleness and fallback provenance.
     let before = repo.rank("parse json response");
     assert!(
         repo.paths(&before).contains(&"src/database.rs".to_string()),
-        "streaming fallback should surface newly edited matching files: {before}"
+        "streaming fallback must score modified files immediately: {before}"
     );
+    assert_eq!(before["fallback_used"], true, "{before}");
+    assert_eq!(before["stale_files_rescored"], 1, "{before}");
+    assert_eq!(before["stale_files"], 1, "{before}");
     let db_before = before["files"]
         .as_array()
         .unwrap()
@@ -546,6 +585,8 @@ fn rebuilding_after_a_change_reranks_and_clears_staleness() {
     let after = repo.rank("parse json response");
     assert_eq!(after["stale_files"], 0, "{after}");
     assert_eq!(after["fallback_hits"].as_u64().unwrap_or(0), 0, "{after}");
+    assert_eq!(after["fallback_used"], false, "{after}");
+    assert_eq!(after["stale_files_rescored"], 0, "{after}");
     assert!(
         repo.paths(&after).contains(&"src/database.rs".to_string()),
         "a rebuilt index must see the new content: {after}"

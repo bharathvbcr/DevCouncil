@@ -59,9 +59,14 @@ type Match struct {
 
 // IndexRequest is generated from $defs.IndexRequest.
 type IndexRequest struct {
-	MaxFiles int    `json:"max_files,omitempty"`
-	Root     string `json:"root"`
-	Sparse   string `json:"sparse,omitempty"`
+	MaxCacheFileBytes   int    `json:"max_cache_file_bytes,omitempty"`
+	MaxDurationSecs     int    `json:"max_duration_secs,omitempty"`
+	MaxFileBytes        uint64 `json:"max_file_bytes,omitempty"`
+	MaxFiles            int    `json:"max_files,omitempty"`
+	MaxInputBytes       int    `json:"max_input_bytes,omitempty"`
+	MaxTermsPerDocument int    `json:"max_terms_per_document,omitempty"`
+	Root                string `json:"root"`
+	Sparse              string `json:"sparse,omitempty"`
 }
 
 // IndexResult is generated from $defs.IndexResponse.
@@ -69,6 +74,7 @@ type IndexResult struct {
 	CacheWarning            string             `json:"cache_warning"`
 	Engine                  string             `json:"engine"`
 	FilesIndexed            int                `json:"files_indexed"`
+	FilesReused             int                `json:"files_reused"`
 	FilesSeen               int                `json:"files_seen"`
 	FilesUnindexed          int                `json:"files_unindexed"`
 	InputBytes              int64              `json:"input_bytes"`
@@ -137,10 +143,12 @@ type RankedFile struct {
 
 // RankedRequest: One ranked search.
 type RankedRequest struct {
-	MaxResults int    `json:"max_results,omitempty"`
-	Path       string `json:"path,omitempty"`
-	Query      string `json:"query"`
-	Root       string `json:"root"`
+	FallbackMaxDurationMs int    `json:"fallback_max_duration_ms,omitempty"`
+	FallbackMaxFiles      int    `json:"fallback_max_files,omitempty"`
+	MaxResults            int    `json:"max_results,omitempty"`
+	Path                  string `json:"path,omitempty"`
+	Query                 string `json:"query"`
+	Root                  string `json:"root"`
 }
 
 // RankedResult: The answer to one `RankedRequest`.
@@ -148,8 +156,10 @@ type RankedResult struct {
 	Complete             bool         `json:"complete"`
 	Count                int          `json:"count"`
 	FallbackFilesScanned int          `json:"fallback_files_scanned"`
+	FallbackFilesScored  int          `json:"fallback_files_scored"`
 	FallbackHits         int          `json:"fallback_hits"`
 	FallbackTruncated    bool         `json:"fallback_truncated"`
+	FallbackUsed         bool         `json:"fallback_used"`
 	Files                []RankedFile `json:"files"`
 	FilesIndexed         int          `json:"files_indexed"`
 	FilesSeen            int          `json:"files_seen"`
@@ -162,6 +172,7 @@ type RankedResult struct {
 	Query                string       `json:"query"`
 	SchemaVersion        int          `json:"schema_version"`
 	StaleFiles           int          `json:"stale_files"`
+	StaleFilesRescored   int          `json:"stale_files_rescored"`
 	TermsDropped         int          `json:"terms_dropped"`
 	TermsTotal           int          `json:"terms_total"`
 	TermsUnknown         int          `json:"terms_unknown"`

@@ -180,9 +180,44 @@
     "IndexRequest": {
       "additionalProperties": false,
       "properties": {
+        "max_cache_file_bytes": {
+          "default": 0,
+          "description": "Optional per-segment cache file byte budget. Zero uses the default (64 MiB); hard ceiling is 1 GiB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_duration_secs": {
+          "default": 0,
+          "description": "Optional build duration budget in seconds. Zero uses no global duration cap; hard ceiling is 3,600s.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_file_bytes": {
+          "default": 0,
+          "description": "Optional per-file byte limit for standard single-window indexing. Zero uses the default (2 MiB); hard ceiling is 64 MiB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "max_files": {
           "default": 0,
-          "description": "Optional file budget. Zero indexes the full repository across bounded segments.",
+          "description": "Optional file budget. Zero indexes the full repository across bounded segments; hard ceiling is 1,000,000.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_input_bytes": {
+          "default": 0,
+          "description": "Optional total input byte budget. Zero indexes across bounded segments; hard ceiling is 4 GiB.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_terms_per_document": {
+          "default": 0,
+          "description": "Optional per-document term limit before windowed tokenization. Zero uses the default (20,000); hard ceiling is 500,000.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -216,6 +251,12 @@
           "type": "string"
         },
         "files_indexed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files_reused": {
+          "description": "Unchanged files reused directly from existing segments during an\nincremental delta build without re-reading or re-tokenising from disk.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -512,6 +553,20 @@
     "RankedRequest": {
       "description": "One ranked search.",
       "properties": {
+        "fallback_max_duration_ms": {
+          "default": 0,
+          "description": "Optional time budget in milliseconds for live fallback scoring. Zero uses the default (2,000ms).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fallback_max_files": {
+          "default": 0,
+          "description": "Optional cap on files live-scored during fallback. Zero uses the default (5,000).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "max_results": {
           "default": 0,
           "description": "How many files to return before reporting truncation.",
@@ -556,6 +611,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "fallback_files_scored": {
+          "description": "Number of files scored live from disk during this query (including\nstale files rescored and newly created or unindexed files).",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "fallback_hits": {
           "description": "Returned hits scored via streaming fallback rather than indexed segments.",
           "format": "uint",
@@ -563,7 +624,11 @@
           "type": "integer"
         },
         "fallback_truncated": {
-          "description": "True when streaming fallback hit its per-query file, byte, or duration bound.",
+          "description": "Set when live fallback stopped early because its file, byte, or time budget\nwas reached.",
+          "type": "boolean"
+        },
+        "fallback_used": {
+          "description": "Whether live fallback scoring ran to cover missing, partial, stale, or\nnewly created files (only for `code-v1`, never `wordpiece-30522`).",
           "type": "boolean"
         },
         "files": {
@@ -622,6 +687,12 @@
           "minimum": 0,
           "type": "integer"
         },
+        "stale_files_rescored": {
+          "description": "Number of indexed files whose disk version changed and were rescored\nlive from disk during this query.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "terms_dropped": {
           "format": "uint",
           "minimum": 0,
@@ -672,7 +743,10 @@
         "terms_unknown",
         "terms_total",
         "terms_dropped",
-        "stale_files"
+        "stale_files",
+        "fallback_used",
+        "fallback_files_scored",
+        "stale_files_rescored"
       ],
       "type": "object"
     },

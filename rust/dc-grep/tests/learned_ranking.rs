@@ -291,16 +291,18 @@ fn a_tokeniser_that_disagrees_with_the_model_refuses_the_build() {
     assert!(error.contains("disagrees with the model"), "{error}");
     assert!(error.contains("not published"), "{error}");
 
-    // And nothing was published: the ranked tier still refuses for want of an
-    // index rather than answering from a half-written one.
-    let (ok, ranked) = repo.call("rank", json!({ "query": "parse" }));
-    assert!(!ok, "{ranked}");
+    // And nothing was published: no manifest.json exists, so `rank` runs live
+    // code-v1 fallback with `files_indexed: 0` rather than answering from a
+    // half-written wordpiece-30522 segment.
     assert!(
-        ranked["error"]
-            .as_str()
-            .is_some_and(|e| e.contains("no ranked index")),
-        "{ranked}"
+        !repo.0.join(".devcouncil/dcgrep/manifest.json").exists(),
+        "a refused build must not publish manifest.json"
     );
+    let (ok, ranked) = repo.call("rank", json!({ "query": "parse" }));
+    assert!(ok, "{ranked}");
+    assert_eq!(ranked["vocabulary"], "code-v1", "{ranked}");
+    assert_eq!(ranked["files_indexed"], 0, "{ranked}");
+    assert_eq!(ranked["fallback_used"], true, "{ranked}");
 }
 
 #[test]

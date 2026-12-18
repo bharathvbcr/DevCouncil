@@ -20,11 +20,14 @@ use tgrep_core::reader::IndexReader;
 use crate::lexical;
 use crate::{DEFAULT_MAX_FILE_BYTES, build_walker, open_for_search, resolve_roots, slashed};
 
-// Bumped to 5 for segmented immutable directories (`segments/seg-{ulid}/`)
-// referenced by an atomically swapped `manifest.json` and Schema 5 raw-tf
+// Bumped to 5 on main for configurable budgets, per-slot locks, and incremental
+// reuse.
+//
+// Bumped to 6 for segmented immutable directories (`segments/seg-{ulid}/`)
+// referenced by an atomically swapped `manifest.json` and Schema 6 raw-tf
 // `lexical.bin`. Older monolithic `current.json` / `slot-a` / `slot-b` caches
 // are refused early with an actionable rebuild message.
-pub const CACHE_SCHEMA: u32 = 5;
+pub const CACHE_SCHEMA: u32 = 6;
 
 const _: () = assert!(
     CACHE_SCHEMA >= crate::lexical::store::SCHEMA,
@@ -34,7 +37,12 @@ const _: () = assert!(
 
 #[cfg(test)]
 const MAX_INDEX_DURATION: Duration = Duration::from_secs(30);
+const HARD_MAX_INDEX_FILES: usize = 1_000_000;
+const HARD_MAX_INDEX_INPUT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const HARD_MAX_INDEX_DURATION_SECS: u64 = 3_600;
 const MAX_CACHE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const HARD_MAX_CACHE_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const HARD_MAX_TERMS_PER_DOCUMENT: usize = 500_000;
 
 /// Maximum file size admitted for windowed lexical tokenization (32 MiB).
 pub(crate) const MAX_WINDOWED_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -73,14 +81,29 @@ const INDEX_FILES: &[&str] = &[
     "lexical.bin",
 ];
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct IndexRequest {
     pub root: PathBuf,
-    /// Optional file budget. Zero indexes the full repository across bounded segments.
+    /// Optional file budget. Zero indexes the full repository across bounded segments; hard ceiling is 1,000,000.
     #[serde(default)]
     pub max_files: usize,
+    /// Optional total input byte budget. Zero indexes across bounded segments; hard ceiling is 4 GiB.
+    #[serde(default)]
+    pub max_input_bytes: u64,
+    /// Optional build duration budget in seconds. Zero uses no global duration cap; hard ceiling is 3,600s.
+    #[serde(default)]
+    pub max_duration_secs: u64,
+    /// Optional per-segment cache file byte budget. Zero uses the default (64 MiB); hard ceiling is 1 GiB.
+    #[serde(default)]
+    pub max_cache_file_bytes: u64,
+    /// Optional per-file byte limit for standard single-window indexing. Zero uses the default (2 MiB); hard ceiling is 64 MiB.
+    #[serde(default)]
+    pub max_file_bytes: u64,
+    /// Optional per-document term limit before windowed tokenization. Zero uses the default (20,000); hard ceiling is 500,000.
+    #[serde(default)]
+    pub max_terms_per_document: usize,
     /// Output of a learned sparse encoder, run offline against this repository.
     /// Absent means the ranked index is built from this crate's own tokeniser
     /// and BM25.
@@ -114,6 +137,10 @@ pub struct IndexResponse {
     pub lexical_model: Option<String>,
     #[serde(skip_serializing_if = "is_zero")]
     pub lexical_unmatched: usize,
+    /// Unchanged files reused directly from existing segments during an
+    /// incremental delta build without re-reading or re-tokenising from disk.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub files_reused: usize,
     /// Files indexed via windowed tokenization (exceeding `DEFAULT_MAX_FILE_BYTES`
     /// or `MAX_TERMS_PER_DOCUMENT`).
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -204,6 +231,18 @@ pub(crate) struct SegmentMeta {
     pub(crate) windowed_paths: Vec<String>,
 }
 
+fn default_max_cache_file_bytes() -> u64 {
+    MAX_CACHE_FILE_BYTES
+}
+
+fn default_max_file_bytes() -> u64 {
+    DEFAULT_MAX_FILE_BYTES
+}
+
+fn default_max_terms_per_document() -> usize {
+    lexical::token::MAX_TERMS_PER_DOCUMENT
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Manifest {
@@ -223,6 +262,12 @@ pub(crate) struct Manifest {
     pub(crate) limit_reason: Option<String>,
     #[serde(default)]
     pub(crate) lexical_limit_reason: Option<String>,
+    #[serde(default = "default_max_cache_file_bytes")]
+    pub(crate) max_cache_file_bytes: u64,
+    #[serde(default = "default_max_file_bytes")]
+    pub(crate) max_file_bytes: u64,
+    #[serde(default = "default_max_terms_per_document")]
+    pub(crate) max_terms_per_document: usize,
     pub(crate) segments: Vec<SegmentMeta>,
 }
 
@@ -283,19 +328,22 @@ pub(crate) struct Candidates {
 
 /// Why a published index could not be opened.
 pub(crate) enum OpenFault {
-    /// Kept for structured error handling; readers using per-segment shared
-    /// leases do not block behind writers or compactors.
-    #[allow(dead_code)]
+    /// No published index exists yet (`.devcouncil/dcgrep` or `manifest.json` absent).
+    Missing(String),
+    /// A segment lock is held exclusively (reclamation/compaction). Nothing is
+    /// wrong and the condition clears on retry.
     Busy(String),
-    /// No index, a schema that this build cannot read, mixed vocabularies, or
-    /// an artifact that failed its integrity check.
+    /// A schema that this build cannot read, mixed vocabularies, or an artifact
+    /// that failed its integrity check.
     Unusable(String),
 }
 
 impl OpenFault {
     pub(crate) fn message(self) -> String {
         match self {
-            OpenFault::Busy(message) | OpenFault::Unusable(message) => message,
+            OpenFault::Missing(message)
+            | OpenFault::Busy(message)
+            | OpenFault::Unusable(message) => message,
         }
     }
 }
@@ -314,7 +362,7 @@ pub(crate) struct Published {
 
 impl Published {
     pub(crate) fn open(root: &Path) -> Result<Self, OpenFault> {
-        let cache = cache_directory(root, false).map_err(OpenFault::Unusable)?;
+        let cache = cache_directory_for_read(root)?;
         let manifest_path = cache.join("manifest.json");
         let segments_root = cache.join("segments");
 
@@ -335,13 +383,17 @@ impl Published {
                         "cache identity or schema differs; rebuild with dcgrep index".into(),
                     ));
                 }
-                return Err(OpenFault::Unusable(
+                return Err(OpenFault::Missing(
                     "manifest.json does not exist; rebuild with dcgrep index".into(),
                 ));
             }
             let manifest: Manifest =
                 read_json(&manifest_path, MAX_CACHE_FILE_BYTES).map_err(OpenFault::Unusable)?;
-            if manifest.schema != CACHE_SCHEMA || manifest.root != root {
+            if manifest.schema != CACHE_SCHEMA
+                || manifest.root != root
+                || manifest.max_cache_file_bytes == 0
+                || manifest.max_cache_file_bytes > HARD_MAX_CACHE_FILE_BYTES
+            {
                 return Err(OpenFault::Unusable(
                     "cache identity or schema differs; rebuild with dcgrep index".into(),
                 ));
@@ -393,7 +445,7 @@ impl Published {
                         break;
                     }
                     Err(TryLockError::WouldBlock) => {
-                        return Err(OpenFault::Unusable(format!(
+                        return Err(OpenFault::Busy(format!(
                             "segment {} is being reclaimed; retry the query",
                             seg_meta.id
                         )));
@@ -404,7 +456,8 @@ impl Published {
                         )));
                     }
                 }
-                verify_segment_integrity(&seg_dir).map_err(OpenFault::Unusable)?;
+                verify_segment_integrity(&seg_dir, manifest.max_cache_file_bytes)
+                    .map_err(OpenFault::Unusable)?;
                 opened_segments.push(PublishedSegment {
                     _lock: lock,
                     dir: seg_dir,
@@ -426,14 +479,15 @@ impl Published {
     }
 }
 
-fn verify_segment_integrity(seg_dir: &Path) -> Result<(), String> {
+fn verify_segment_integrity(seg_dir: &Path, max_cache_file_bytes: u64) -> Result<(), String> {
     require_directory(seg_dir)?;
     require_directory(&seg_dir.join("integrity"))?;
     bounded_regular_file(&seg_dir.join("integrity/filestamps.json"), 16 * 1024)?;
     let integrity =
         tgrep_core::meta::read_file_evidence(&seg_dir.join("integrity")).map_err(error)?;
+    let limit = max_cache_file_bytes.max(MAX_CACHE_FILE_BYTES);
     for name in INDEX_FILES {
-        let metadata = bounded_regular_file(&seg_dir.join(name), MAX_CACHE_FILE_BYTES)?;
+        let metadata = bounded_regular_file(&seg_dir.join(name), limit)?;
         if integrity.version(name) != Some(&file_version(&metadata)) {
             return Err(format!(
                 "{name} changed after publication; rebuild with dcgrep index"
@@ -577,19 +631,90 @@ pub(crate) enum Candidate {
 
 /// Build or incrementally update the segmented search index.
 pub fn build_index(request: &IndexRequest) -> Result<IndexResponse, String> {
+    if request.max_files > HARD_MAX_INDEX_FILES {
+        return Err(format!(
+            "max_files exceeds the {HARD_MAX_INDEX_FILES}-file index ceiling"
+        ));
+    }
+    if request.max_input_bytes > HARD_MAX_INDEX_INPUT_BYTES {
+        return Err(format!(
+            "max_input_bytes exceeds the {HARD_MAX_INDEX_INPUT_BYTES}-byte index ceiling"
+        ));
+    }
+    if request.max_duration_secs > HARD_MAX_INDEX_DURATION_SECS {
+        return Err(format!(
+            "max_duration_secs exceeds the {HARD_MAX_INDEX_DURATION_SECS}-second index ceiling"
+        ));
+    }
+    if request.max_cache_file_bytes > HARD_MAX_CACHE_FILE_BYTES {
+        return Err(format!(
+            "max_cache_file_bytes exceeds the {HARD_MAX_CACHE_FILE_BYTES}-byte index ceiling"
+        ));
+    }
+    if request.max_file_bytes > crate::MAX_FILE_BYTES_CEILING {
+        return Err(format!(
+            "max_file_bytes exceeds the {}-byte index ceiling",
+            crate::MAX_FILE_BYTES_CEILING
+        ));
+    }
+    if request.max_terms_per_document > HARD_MAX_TERMS_PER_DOCUMENT {
+        return Err(format!(
+            "max_terms_per_document exceeds the {HARD_MAX_TERMS_PER_DOCUMENT}-term index ceiling"
+        ));
+    }
     let max_files = if request.max_files == 0 {
         usize::MAX
     } else {
         request.max_files
     };
-    build_with_limits(
+    let max_input_bytes = if request.max_input_bytes == 0 {
+        u64::MAX
+    } else {
+        request.max_input_bytes
+    };
+    let max_duration = if request.max_duration_secs == 0 {
+        Duration::MAX
+    } else {
+        Duration::from_secs(request.max_duration_secs)
+    };
+    let max_cache_file_bytes = if request.max_cache_file_bytes == 0 {
+        MAX_CACHE_FILE_BYTES
+    } else {
+        request.max_cache_file_bytes
+    };
+    let max_file_bytes = if request.max_file_bytes == 0 {
+        DEFAULT_MAX_FILE_BYTES
+    } else {
+        request.max_file_bytes
+    };
+    let max_terms_per_document = if request.max_terms_per_document == 0 {
+        lexical::token::MAX_TERMS_PER_DOCUMENT
+    } else {
+        request.max_terms_per_document
+    };
+    let max_postings = if request.max_cache_file_bytes == 0 {
+        MAX_INDEX_POSTINGS
+    } else {
+        (max_cache_file_bytes / TRIGRAM_LOOKUP_BYTES) as usize
+    };
+    let lexical_postings = if request.max_cache_file_bytes == 0 {
+        lexical::store::MAX_POSTINGS
+    } else {
+        ((max_cache_file_bytes / 16) as usize).clamp(
+            lexical::store::MAX_POSTINGS,
+            lexical::store::HARD_MAX_POSTINGS,
+        )
+    };
+    build_with_all_limits(
         request,
         max_files,
-        MAX_INDEX_POSTINGS,
-        lexical::store::MAX_POSTINGS,
-        lexical::store::MAX_FILE_BYTES,
-        u64::MAX,
-        Duration::MAX,
+        max_postings,
+        lexical_postings,
+        max_cache_file_bytes,
+        max_input_bytes,
+        max_duration,
+        max_file_bytes,
+        max_terms_per_document,
     )
 }
 
@@ -608,13 +733,19 @@ pub fn compact_index(request: &CompactRequest) -> Result<CompactResponse, String
     if manifest.schema != CACHE_SCHEMA || manifest.root != root {
         return Err("cache identity or schema differs; rebuild with dcgrep index".into());
     }
+    let max_cache_file_bytes = manifest.max_cache_file_bytes.max(MAX_CACHE_FILE_BYTES);
+    let max_postings = (max_cache_file_bytes / TRIGRAM_LOOKUP_BYTES) as usize;
+    let lexical_postings = ((max_cache_file_bytes / 16) as usize).clamp(
+        lexical::store::MAX_POSTINGS,
+        lexical::store::HARD_MAX_POSTINGS,
+    );
     compact_manifest_locked(
         &root,
         &cache,
         &manifest,
-        MAX_INDEX_POSTINGS,
-        lexical::store::MAX_POSTINGS,
-        lexical::store::MAX_FILE_BYTES,
+        max_postings,
+        lexical_postings,
+        max_cache_file_bytes,
     )
 }
 
@@ -785,6 +916,7 @@ struct SegmentBuilder {
     windowed_paths: Vec<String>,
     tombstones: Vec<String>,
     max_trigram_postings: usize,
+    max_cache_file_bytes: u64,
 }
 
 impl SegmentBuilder {
@@ -815,6 +947,7 @@ impl SegmentBuilder {
             windowed_paths: Vec::new(),
             tombstones: Vec::new(),
             max_trigram_postings,
+            max_cache_file_bytes: max_lexical_bytes.max(MAX_CACHE_FILE_BYTES),
         })
     }
 
@@ -888,7 +1021,7 @@ impl SegmentBuilder {
             file.sync_all().map_err(error)?;
             let version = file_version(&bounded_regular_file(
                 &seg_dir.join(name),
-                MAX_CACHE_FILE_BYTES,
+                self.max_cache_file_bytes,
             )?);
             integrity.insert_verified((*name).into(), version.stamp().clone(), None, Some(version));
         }
@@ -930,7 +1063,7 @@ fn load_live_state_from_manifest(
 
     for seg in &manifest.segments {
         let seg_dir = segments_root.join(&seg.id);
-        verify_segment_integrity(&seg_dir)?;
+        verify_segment_integrity(&seg_dir, manifest.max_cache_file_bytes)?;
         let ev = tgrep_core::meta::read_file_evidence(&seg_dir).map_err(error)?;
         let idx_reader = IndexReader::open(&seg_dir).map_err(error)?;
         for tomb in &seg.tombstones {
@@ -1013,6 +1146,7 @@ fn gc_unreferenced_segments(cache: &Path, active: &Manifest) -> usize {
     reclaimed
 }
 
+#[cfg(test)]
 fn build_with_limits(
     request: &IndexRequest,
     max_files: usize,
@@ -1021,6 +1155,31 @@ fn build_with_limits(
     lexical_bytes: u64,
     max_bytes: u64,
     max_duration: Duration,
+) -> Result<IndexResponse, String> {
+    build_with_all_limits(
+        request,
+        max_files,
+        max_postings,
+        lexical_postings,
+        lexical_bytes,
+        max_bytes,
+        max_duration,
+        DEFAULT_MAX_FILE_BYTES,
+        lexical::token::MAX_TERMS_PER_DOCUMENT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_with_all_limits(
+    request: &IndexRequest,
+    max_files: usize,
+    max_postings: usize,
+    lexical_postings: usize,
+    lexical_bytes: u64,
+    max_bytes: u64,
+    max_duration: Duration,
+    max_file_bytes: u64,
+    max_terms_per_document: usize,
 ) -> Result<IndexResponse, String> {
     let (root, _) = resolve_roots(&request.root, "")?;
     if !root.is_dir() {
@@ -1071,9 +1230,13 @@ fn build_with_limits(
         && max_files == usize::MAX
         && max_bytes == u64::MAX
         && max_duration == Duration::MAX
-        && previous_manifest
-            .as_ref()
-            .is_some_and(|m| m.vocabulary == vocabulary.as_str() && !m.segments.is_empty());
+        && previous_manifest.as_ref().is_some_and(|m| {
+            m.vocabulary == vocabulary.as_str()
+                && !m.segments.is_empty()
+                && m.max_cache_file_bytes == lexical_bytes
+                && m.max_file_bytes == max_file_bytes
+                && m.max_terms_per_document == max_terms_per_document
+        });
 
     let (base_manifest, live_versions, live_trigram_paths, live_windowed) = if can_delta {
         let prev = previous_manifest.as_ref().unwrap();
@@ -1117,6 +1280,7 @@ fn build_with_limits(
         lexical_vocabulary: vocabulary.as_str(),
         lexical_model: encoded.as_ref().map(|e| e.model.clone()),
         lexical_unmatched: 0,
+        files_reused: 0,
         lexical_windowed_files: 0,
         segments: 0,
     };
@@ -1225,13 +1389,13 @@ fn build_with_limits(
             }
         }
 
-        // Handle oversized files (>= DEFAULT_MAX_FILE_BYTES) via windowed
+        // Handle oversized files (>= max_file_bytes) via windowed
         // tokenization for CodeV1 when admitted as UTF-8 text.
-        if metadata.len() >= DEFAULT_MAX_FILE_BYTES {
+        if metadata.len() >= max_file_bytes {
             if !oversized_is_text(&file) {
                 continue;
             }
-            if encoded.is_some() || metadata.len() > MAX_WINDOWED_FILE_BYTES {
+            if encoded.is_some() || metadata.len() > MAX_WINDOWED_FILE_BYTES.max(max_file_bytes) {
                 response.left_out("oversized_text", &path);
                 continue;
             }
@@ -1338,9 +1502,9 @@ fn build_with_limits(
             break;
         }
         let mut bytes = Vec::new();
-        let read = (&file).take(DEFAULT_MAX_FILE_BYTES).read_to_end(&mut bytes);
+        let read = (&file).take(max_file_bytes).read_to_end(&mut bytes);
         response.input_bytes = response.input_bytes.saturating_add(bytes.len() as u64);
-        if bytes.len() as u64 >= DEFAULT_MAX_FILE_BYTES || response.input_bytes > max_bytes {
+        if bytes.len() as u64 >= max_file_bytes || response.input_bytes > max_bytes {
             walk_ended(
                 lexical::store::Limit::InputBytes,
                 trigram_full,
@@ -1422,24 +1586,65 @@ fn build_with_limits(
                 None => {
                     lexical_terms.clear();
                     let mut total_terms: u32 = 0;
-                    let res = lexical::token::terms_of_windowed(
-                        text,
-                        lexical::token::MAX_WINDOWS_PER_FILE,
-                        |term| {
-                            *lexical_terms
-                                .entry(lexical::token::term_id(term))
-                                .or_insert(0.0) += 1.0;
-                            total_terms = total_terms.saturating_add(1);
-                        },
-                    );
-                    if res.complete {
-                        was_windowed = res.windowed;
-                        let weights: Vec<(u32, f32)> =
-                            lexical_terms.iter().map(|(id, tf)| (*id, *tf)).collect();
-                        Some((total_terms, weights))
+                    if max_terms_per_document > lexical::token::MAX_TERMS_PER_DOCUMENT {
+                        let complete = lexical::token::terms_of_with_cap(
+                            text,
+                            max_terms_per_document,
+                            |term| {
+                                *lexical_terms
+                                    .entry(lexical::token::term_id(term))
+                                    .or_insert(0.0) += 1.0;
+                                total_terms = total_terms.saturating_add(1);
+                            },
+                        );
+                        if complete {
+                            was_windowed = false;
+                            let weights: Vec<(u32, f32)> =
+                                lexical_terms.iter().map(|(id, tf)| (*id, *tf)).collect();
+                            Some((total_terms, weights))
+                        } else {
+                            lexical_terms.clear();
+                            total_terms = 0;
+                            let res = lexical::token::terms_of_windowed(
+                                text,
+                                lexical::token::MAX_WINDOWS_PER_FILE,
+                                |term| {
+                                    *lexical_terms
+                                        .entry(lexical::token::term_id(term))
+                                        .or_insert(0.0) += 1.0;
+                                    total_terms = total_terms.saturating_add(1);
+                                },
+                            );
+                            if res.complete {
+                                was_windowed = res.windowed;
+                                let weights: Vec<(u32, f32)> =
+                                    lexical_terms.iter().map(|(id, tf)| (*id, *tf)).collect();
+                                Some((total_terms, weights))
+                            } else {
+                                response.left_out("term_cap", &path);
+                                None
+                            }
+                        }
                     } else {
-                        response.left_out("term_cap", &path);
-                        None
+                        let res = lexical::token::terms_of_windowed(
+                            text,
+                            lexical::token::MAX_WINDOWS_PER_FILE,
+                            |term| {
+                                *lexical_terms
+                                    .entry(lexical::token::term_id(term))
+                                    .or_insert(0.0) += 1.0;
+                                total_terms = total_terms.saturating_add(1);
+                            },
+                        );
+                        if res.complete {
+                            was_windowed = res.windowed;
+                            let weights: Vec<(u32, f32)> =
+                                lexical_terms.iter().map(|(id, tf)| (*id, *tf)).collect();
+                            Some((total_terms, weights))
+                        } else {
+                            response.left_out("term_cap", &path);
+                            None
+                        }
                     }
                 }
             };
@@ -1585,6 +1790,11 @@ fn build_with_limits(
 
     response.files_indexed = live_trigram_total;
     response.files_unindexed = response.files_seen.saturating_sub(live_trigram_total);
+    response.files_reused = if is_delta {
+        unchanged_lexical.max(unchanged_trigram)
+    } else {
+        0
+    };
     response.traversal_complete = response.limit_reason.is_none();
     response.lexical_files = live_lexical_total;
     response.lexical_postings = if is_delta {
@@ -1611,6 +1821,9 @@ fn build_with_limits(
         lexical_windowed_files: response.lexical_windowed_files,
         limit_reason: response.limit_reason.map(str::to_string),
         lexical_limit_reason: response.lexical_limit_reason.map(str::to_string),
+        max_cache_file_bytes: lexical_bytes,
+        max_file_bytes,
+        max_terms_per_document,
         segments: all_segments,
     };
 
@@ -1623,8 +1836,8 @@ fn build_with_limits(
         && (is_delta || has_tombstones))
         || (manifest.segments.len() > MAX_LIVE_SEGMENTS && (is_delta || has_tombstones));
     if should_auto_compact
-        && max_postings == MAX_INDEX_POSTINGS
-        && lexical_postings == lexical::store::MAX_POSTINGS
+        && max_postings >= MAX_INDEX_POSTINGS
+        && lexical_postings >= lexical::store::MAX_POSTINGS
     {
         if let Ok(compacted) = compact_manifest_locked(
             &root,
@@ -1656,12 +1869,14 @@ fn read_segment_trigrams(
     seg_dir: &Path,
     remap: &HashMap<u32, u32>,
     out: &mut HashMap<u32, Vec<PostingEntry>>,
+    max_cache_file_bytes: u64,
 ) -> Result<usize, String> {
     if remap.is_empty() {
         return Ok(0);
     }
-    let lookup_bytes = read_bounded(&seg_dir.join("lookup.bin"), MAX_CACHE_FILE_BYTES)?;
-    let postings_bytes = read_bounded(&seg_dir.join("index.bin"), MAX_CACHE_FILE_BYTES)?;
+    let limit = max_cache_file_bytes.max(MAX_CACHE_FILE_BYTES);
+    let lookup_bytes = read_bounded(&seg_dir.join("lookup.bin"), limit)?;
+    let postings_bytes = read_bounded(&seg_dir.join("index.bin"), limit)?;
     if lookup_bytes.is_empty() || postings_bytes.is_empty() {
         return Ok(0);
     }
@@ -1735,8 +1950,11 @@ fn compact_manifest_locked(
             ));
         }
         let seg_dir = segments_root.join(&seg.id);
-        verify_segment_integrity(&seg_dir)?;
-        let lex_bytes = read_bounded(&seg_dir.join("lexical.bin"), lexical::store::MAX_FILE_BYTES)?;
+        let read_limit = max_lexical_bytes
+            .max(manifest.max_cache_file_bytes)
+            .max(MAX_CACHE_FILE_BYTES);
+        verify_segment_integrity(&seg_dir, read_limit)?;
+        let lex_bytes = read_bounded(&seg_dir.join("lexical.bin"), read_limit)?;
         let lex_reader = lexical::store::Reader::open(lex_bytes)?;
         if lex_reader.vocabulary() != vocabulary {
             return Err(format!(
@@ -1826,7 +2044,12 @@ fn compact_manifest_locked(
             }
         }
         let mut seg_tri: HashMap<u32, Vec<PostingEntry>> = HashMap::new();
-        read_segment_trigrams(seg_dir, &remap, &mut seg_tri)?;
+        read_segment_trigrams(
+            seg_dir,
+            &remap,
+            &mut seg_tri,
+            max_lexical_bytes.max(manifest.max_cache_file_bytes),
+        )?;
         for (hash, entries) in seg_tri {
             for entry in entries {
                 doc_trigrams.entry(entry.file_id).or_default().push((
@@ -1993,6 +2216,9 @@ fn compact_manifest_locked(
         lexical_windowed_files: live_windowed.len(),
         limit_reason: manifest.limit_reason.clone(),
         lexical_limit_reason: manifest.lexical_limit_reason.clone(),
+        max_cache_file_bytes: manifest.max_cache_file_bytes,
+        max_file_bytes: manifest.max_file_bytes,
+        max_terms_per_document: manifest.max_terms_per_document,
         segments: new_segments,
     };
 
@@ -2062,6 +2288,27 @@ fn require_directory(path: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn cache_directory_for_read(root: &Path) -> Result<PathBuf, OpenFault> {
+    let mut path = root.to_path_buf();
+    for part in [".devcouncil", "dcgrep"] {
+        path.push(part);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(OpenFault::Missing(error(err)));
+            }
+            Err(err) => return Err(OpenFault::Unusable(error(err))),
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(OpenFault::Unusable(format!(
+                "cache path must be a real directory: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(path)
 }
 
 fn cache_directory(root: &Path, create: bool) -> Result<PathBuf, String> {
@@ -2153,8 +2400,7 @@ mod tests {
         fs::write(root.join("hit.rs"), "needle\n").unwrap();
         let request = IndexRequest {
             root: root.clone(),
-            max_files: 0,
-            sparse: None,
+            ..Default::default()
         };
         for (postings, bytes, duration, reason) in [
             (0, 100, MAX_INDEX_DURATION, "postings"),
@@ -2233,8 +2479,7 @@ mod tests {
         twelve_files(&root);
         let request = IndexRequest {
             root: root.clone(),
-            max_files: 0,
-            sparse: None,
+            ..Default::default()
         };
         // Room for roughly three files' trigrams, and nowhere near twelve.
         let built = build_with_limits(
@@ -2276,8 +2521,7 @@ mod tests {
         twelve_files(&root);
         let request = IndexRequest {
             root: root.clone(),
-            max_files: 0,
-            sparse: None,
+            ..Default::default()
         };
         let built = build_with_limits(
             &request,
@@ -2339,8 +2583,7 @@ mod tests {
         twelve_files(&root);
         let request = IndexRequest {
             root: root.clone(),
-            max_files: 0,
-            sparse: None,
+            ..Default::default()
         };
         build_with_limits(
             &request,
@@ -2373,8 +2616,7 @@ mod tests {
         twelve_files(&root);
         let request = IndexRequest {
             root: root.clone(),
-            max_files: 0,
-            sparse: None,
+            ..Default::default()
         };
         // Postings for about four of the twelve one-word-per-file documents per
         // segment: rollover splits them across multiple segments instead of
@@ -2423,8 +2665,7 @@ mod tests {
             twelve_files(&root);
             let request = IndexRequest {
                 root: root.clone(),
-                max_files: 0,
-                sparse: None,
+                ..Default::default()
             };
             let built = build_with_limits(
                 &request,
@@ -2465,8 +2706,7 @@ mod tests {
         twelve_files(&root);
         let request = IndexRequest {
             root: root.clone(),
-            max_files: 0,
-            sparse: None,
+            ..Default::default()
         };
         let built = build_with_limits(
             &request,
@@ -2529,8 +2769,7 @@ mod tests {
         fs::set_permissions(dir.join("locked.txt"), fs::Permissions::from_mode(0o000)).unwrap();
         let request = IndexRequest {
             root: dir.clone(),
-            max_files: 0,
-            sparse: None,
+            ..Default::default()
         };
         let built = build_with_limits(
             &request,
@@ -2617,8 +2856,7 @@ mod tests {
         twelve_files(&root);
         let request = IndexRequest {
             root: root.clone(),
-            max_files: 0,
-            sparse: None,
+            ..Default::default()
         };
         build_with_limits(
             &request,
@@ -2707,8 +2945,7 @@ mod tests {
         twelve_files(&root);
         let request = IndexRequest {
             root: root.clone(),
-            max_files: 0,
-            sparse: None,
+            ..Default::default()
         };
         let built = build_with_limits(
             &request,
@@ -2813,8 +3050,7 @@ mod tests {
         fs::write(root.join("kept.rs"), "fn alpaca() { alpaca alpaca }\n").unwrap();
         super::build_index(&IndexRequest {
             root: root.clone(),
-            max_files: 0,
-            sparse: None,
+            ..Default::default()
         })
         .unwrap();
         let before = rank(&root, "alpaca");
@@ -2848,8 +3084,7 @@ mod tests {
         fs::write(root.join("hit.rs"), "needle\n").unwrap();
         super::build_index(&IndexRequest {
             root: root.clone(),
-            max_files: 0,
-            sparse: None,
+            ..Default::default()
         })
         .unwrap();
         let slot = published_slot(&root);
