@@ -36,7 +36,7 @@ for arg in "$@"; do
   case "$arg" in
     status)
       cat <<'JSON'
-{"db_path":"/tmp/codeintel.db","generation_id":4,"node_count":42,"edge_count":15,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":1,"expected_schema_version":1,"host_contract_version":2,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true},"coverage_gaps":{"partial_parse":["pkg/broken.go"]}}
+{"db_path":"/tmp/codeintel.db","generation_id":4,"node_count":42,"edge_count":15,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":1,"expected_schema_version":1,"host_contract_version":3,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true},"coverage_gaps":{"partial_parse":["pkg/broken.go"]}}
 JSON
       exit 0
       ;;
@@ -132,7 +132,7 @@ func TestCollectDevMapConeFailsClosedOnMissingBinaryOrStaleIndex(t *testing.T) {
 for arg in "$@"; do
   case "$arg" in
     status)
-      echo '{"db_path":"/tmp/codeintel.db","generation_id":2,"node_count":10,"edge_count":4,"pending_count":0,"quarantined_count":0,"is_fresh":false,"host_contract_version":2,"reader_ready":true,"query_ready":true,"capabilities":{}}'
+      echo '{"db_path":"/tmp/codeintel.db","generation_id":2,"node_count":10,"edge_count":4,"pending_count":0,"quarantined_count":0,"is_fresh":false,"host_contract_version":3,"reader_ready":true,"query_ready":true,"capabilities":{}}'
       exit 0
       ;;
   esac

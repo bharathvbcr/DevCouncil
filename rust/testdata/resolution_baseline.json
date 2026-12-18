@@ -19,6 +19,11 @@
     "accuracy/go-rootpkg": {
       "go": 1000
     },
+    "accuracy/html": {
+      "html": 1000,
+      "javascript": null,
+      "typescript": 1000
+    },
     "accuracy/java": {
       "java": 1000
     },

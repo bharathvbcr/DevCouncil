@@ -201,6 +201,7 @@ fn end_to_end() -> Result<(), String> {
         root: repo.clone(),
         max_files: 0,
         sparse: Some(out.clone()),
+        ..Default::default()
     })?;
     if !built.ok {
         return Err(format!("index build returned ok: false ({built:?})"));
@@ -233,6 +234,8 @@ fn end_to_end() -> Result<(), String> {
         root: repo.clone(),
         path: String::new(),
         max_results: 0,
+        fallback_max_files: 0,
+        fallback_max_duration_ms: 0,
     })?;
     let paths: Vec<&str> = ranked.files.iter().map(|hit| hit.path.as_str()).collect();
     if paths != ["src/alpha.rs", "src/beta.rs"] {
@@ -247,6 +250,7 @@ fn end_to_end() -> Result<(), String> {
         root: repo.clone(),
         max_files: 0,
         sparse: Some(out),
+        ..Default::default()
     }) {
         Err(err) if err.contains("disagrees") => {
             println!("  ok    a tokenizer disagreement refuses the build");

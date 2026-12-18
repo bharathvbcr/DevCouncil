@@ -172,7 +172,7 @@ fn language_of(path: &str) -> &'static str {
     }
 }
 
-const SCORED: [&str; 13] = [
+const SCORED: [&str; 14] = [
     "go",
     "rust",
     "typescript",
@@ -186,6 +186,7 @@ const SCORED: [&str; 13] = [
     "cpp",
     "php",
     "ruby",
+    "html",
 ];
 
 /// The language a row is scored under: the caller's, unless the caller is in a
@@ -721,7 +722,10 @@ fn unmeasured_fixture_gates(lang: &str, s: &LangScore) -> Vec<String> {
             "{lang}: precision at >= 0.9 is unmeasured (no HIGH edge from a labelled caller)"
         ));
     }
-    if s.dead_truly_dead == 0 {
+    if s.dead_truly_dead == 0
+        && devmap_extract::languages::liveness_unit_for_language(lang)
+            != devmap_extract::languages::LivenessUnit::Data
+    {
         out.push(format!(
             "{lang}: dead code is unmeasured (no truly_dead row in any dead.tsv)"
         ));
