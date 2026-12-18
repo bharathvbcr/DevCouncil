@@ -20,7 +20,7 @@ use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETE
 use crate::binary_identity::{executable_identity, should_retire_for_new_binary};
 #[cfg(unix)]
 use crate::repo_scope::StoreFileIdentity;
-use crate::watcher::{start_file_watcher_observed_excluding, WatchBacklog};
+use crate::watcher::{start_file_watcher_configured, WatchBacklog};
 
 const STABLE_READ_ATTEMPTS: usize = 3;
 
@@ -340,6 +340,12 @@ pub struct Daemon {
     /// Opt-in language-server enrichment config for live drains. `None` (the
     /// default) keeps drains strictly syntax-only.
     lsp_config: Option<LspEnrichmentConfig>,
+    /// Explicit watcher mode override (`None` defers to `DEVMAP_WATCH_MODE` and
+    /// defaults to [`crate::watcher::WatchMode::Auto`]).
+    watch_mode: Option<crate::watcher::WatchMode>,
+    /// Explicit per-daemon watch-descriptor cap (`None` defers to
+    /// `DEVMAP_MAX_WATCH_DIRS` and the Linux default budget).
+    max_watch_dirs: Option<usize>,
     /// Runs at the top of every walk, on the walk's thread.
     #[cfg(test)]
     freshness_probe: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -581,6 +587,8 @@ impl Daemon {
             artifact_token: Arc::new(std::sync::Mutex::new(None)),
             artifact_refreshes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             lsp_config: None,
+            watch_mode: None,
+            max_watch_dirs: None,
             #[cfg(test)]
             freshness_probe: None,
             #[cfg(test)]
@@ -865,6 +873,58 @@ impl Daemon {
     pub fn with_lsp_config(mut self, config: Option<LspEnrichmentConfig>) -> Self {
         self.lsp_config = config;
         self
+    }
+
+    /// Override the watcher mode. `None` defers to `DEVMAP_WATCH_MODE` and
+    /// defaults to [`crate::watcher::WatchMode::Auto`].
+    pub fn with_watch_mode(mut self, mode: Option<crate::watcher::WatchMode>) -> Self {
+        self.watch_mode = mode;
+        self
+    }
+
+    /// Override the per-daemon watch-descriptor budget. `None` defers to
+    /// `DEVMAP_MAX_WATCH_DIRS` and the safe Linux default budget.
+    pub fn with_max_watch_dirs(mut self, max_watch_dirs: Option<usize>) -> Self {
+        self.max_watch_dirs = max_watch_dirs;
+        self
+    }
+
+    fn resolved_watch_config(&self) -> crate::watcher::WatchConfig {
+        let mode = match self.watch_mode {
+            Some(explicit) => explicit,
+            None => match std::env::var("DEVMAP_WATCH_MODE") {
+                Ok(raw) => match raw.parse::<crate::watcher::WatchMode>() {
+                    Ok(parsed) => parsed,
+                    Err(err) => {
+                        warn!(
+                            "DEVMAP_WATCH_MODE={raw:?} is invalid ({err}); using the default auto mode"
+                        );
+                        crate::watcher::WatchMode::Auto
+                    }
+                },
+                Err(_) => crate::watcher::WatchMode::Auto,
+            },
+        };
+        let max_watch_dirs = match self.max_watch_dirs {
+            Some(explicit) => Some(explicit),
+            None => match std::env::var("DEVMAP_MAX_WATCH_DIRS") {
+                Ok(raw) => match raw.trim().parse::<usize>() {
+                    Ok(n) if n > 0 => Some(n),
+                    _ => {
+                        warn!(
+                            "DEVMAP_MAX_WATCH_DIRS={raw:?} is not a positive integer; \
+                             using the default watch-directory budget"
+                        );
+                        None
+                    }
+                },
+                Err(_) => None,
+            },
+        };
+        crate::watcher::WatchConfig {
+            mode,
+            max_watch_dirs,
+        }
     }
 
     fn resolved_max_idle(&self) -> Option<Duration> {
@@ -2466,7 +2526,9 @@ impl Daemon {
         ));
         let callback_own_artifacts = Arc::clone(&own_artifacts);
         let watch_backlog = self.watch_backlog.clone();
-        let _watcher = start_file_watcher_observed_excluding(
+        let watch_config = self.resolved_watch_config();
+        let watcher_health = Arc::clone(&state.watcher_health);
+        let _watcher = start_file_watcher_configured(
             root,
             move |paths| {
                 let paths: Vec<String> = paths
@@ -2495,6 +2557,8 @@ impl Daemon {
             },
             watch_backlog,
             move |path| own_artifacts.matches(path),
+            watch_config,
+            watcher_health,
         )?;
         // From here an edit the watcher sees queues a path and ends the
         // store's remembered freshness verdict, so verdicts remembered now are

@@ -5710,6 +5710,8 @@ path, or `file::symbol` for both `from` and `to`"
                         root: root_path,
                         path: String::new(),
                         max_results: crate::hybrid::HYBRID_CANDIDATE_DEPTH,
+                        fallback_max_files: 0,
+                        fallback_max_duration_ms: 0,
                     })
                 }))
             } else {

@@ -255,6 +255,8 @@ pub struct ServeState {
     pub owner_root: Option<std::path::PathBuf>,
     /// In-memory background cache sync coordinator state and ephemeral credentials.
     pub cache_sync: Arc<crate::cache_sync::CacheSyncState>,
+    /// Live health snapshot of the daemon's file watcher.
+    pub watcher_health: Arc<crate::watcher::WatcherHealthState>,
     retire_requested: std::sync::atomic::AtomicBool,
     retire_notify: Arc<tokio::sync::Notify>,
 }
@@ -267,6 +269,7 @@ impl Default for ServeState {
             identity: ServeIdentity::default(),
             owner_root: None,
             cache_sync: Arc::new(crate::cache_sync::CacheSyncState::default()),
+            watcher_health: Arc::new(crate::watcher::WatcherHealthState::default()),
             retire_requested: std::sync::atomic::AtomicBool::new(false),
             retire_notify: Arc::new(tokio::sync::Notify::new()),
         }
@@ -281,6 +284,7 @@ impl ServeState {
             identity,
             owner_root: None,
             cache_sync: Arc::new(crate::cache_sync::CacheSyncState::default()),
+            watcher_health: Arc::new(crate::watcher::WatcherHealthState::default()),
             retire_requested: std::sync::atomic::AtomicBool::new(false),
             retire_notify,
         }
@@ -4452,6 +4456,11 @@ where
                                         serde_json::to_value(state.cache_sync.snapshot())
                                     {
                                         map.insert("cache_sync".into(), sync_val);
+                                    }
+                                    if let Ok(watcher_val) =
+                                        serde_json::to_value(state.watcher_health.snapshot())
+                                    {
+                                        map.insert("watcher".into(), watcher_val);
                                     }
                                 }
                             }

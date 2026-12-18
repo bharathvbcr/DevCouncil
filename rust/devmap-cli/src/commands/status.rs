@@ -636,6 +636,37 @@ fn render_status_text(payload: &serde_json::Value) -> String {
         lines.push("search_index: damaged".to_string());
     }
 
+    if let Some(watcher) = payload
+        .get("watcher")
+        .and_then(serde_json::Value::as_object)
+    {
+        let mode = sanitize_terminal_text(
+            watcher
+                .get("mode")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown"),
+        );
+        let watched = watcher
+            .get("watched_dirs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let budget = match watcher
+            .get("max_watch_dirs")
+            .and_then(serde_json::Value::as_u64)
+        {
+            Some(max) => format!("watched_dirs={watched}/{max}"),
+            None => format!("watched_dirs={watched}"),
+        };
+        let reason = watcher
+            .get("degraded_reason")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| format!(" — {}", capped_sanitized(r, 200)))
+            .unwrap_or_default();
+        lines.push(format!("watcher: {mode} ({budget}){reason}"));
+    }
+
     if let Some(reason) = payload["degraded_reason"]
         .as_str()
         .map(str::trim)

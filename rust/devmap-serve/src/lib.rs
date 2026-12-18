@@ -24,7 +24,9 @@ pub use protocol::{
     PROTOCOL_VERSION,
 };
 pub use root_resolve::{rebuild_required_reason, RootResolveInput};
-pub use watcher::start_file_watcher;
+pub use watcher::{
+    start_file_watcher, WatchConfig, WatchMode, WatcherHealthSnapshot, WatcherHealthState,
+};
 
 /// Lock `mutex`, recovering it if an earlier holder panicked.
 ///

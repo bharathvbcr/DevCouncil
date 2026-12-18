@@ -1,12 +1,13 @@
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Sender};
-use std::sync::Arc;
 #[cfg(target_os = "macos")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tracing::{debug, info, warn};
 
@@ -642,18 +643,141 @@ impl WatchBacklog {
     }
 }
 
+/// Configured watcher strategy for `devmap serve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WatchMode {
+    /// Use native OS file watching (pruned non-recursive on Linux) with
+    /// automatic fallback to read-only metadata polling on watch-limit
+    /// exhaustion (`ENOSPC`/`EMFILE`), budget overflow, or macOS fseventsd
+    /// degradation.
+    #[default]
+    Auto,
+    /// Require native OS file watching; fail fast on watch startup errors or
+    /// explicit budget exhaustion instead of falling back to polling.
+    Native,
+    /// Skip OS file watching entirely and use read-only `PathPolicy`-aware
+    /// metadata polling (`FallbackState`) immediately.
+    Poll,
+}
+
+impl WatchMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Native => "native",
+            Self::Poll => "poll",
+        }
+    }
+}
+
+impl std::fmt::Display for WatchMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for WatchMode {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "native" => Ok(Self::Native),
+            "poll" => Ok(Self::Poll),
+            other => Err(format!(
+                "invalid watch mode {other:?}; expected one of: auto, native, poll"
+            )),
+        }
+    }
+}
+
+/// Runtime configuration for the daemon file watcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WatchConfig {
+    pub mode: WatchMode,
+    /// Optional explicit per-daemon watch-descriptor cap. When `None` on Linux
+    /// in [`WatchMode::Auto`], a safe default is derived from
+    /// `fs.inotify.max_user_watches`.
+    pub max_watch_dirs: Option<usize>,
+}
+
+/// Point-in-time health snapshot of the daemon's file watcher, attached to IPC
+/// `status` responses under `"watcher"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatcherHealthSnapshot {
+    /// Active watcher mode: `"native"` or `"poll"`.
+    pub mode: String,
+    /// Number of directories currently registered with the OS watcher (0 in poll mode).
+    pub watched_dirs: usize,
+    /// Effective per-daemon watch-descriptor budget (`null` when unbounded).
+    pub max_watch_dirs: Option<usize>,
+    /// Reason polling fallback is active, or `null` when healthy native watching is active.
+    pub degraded_reason: Option<String>,
+}
+
+impl Default for WatcherHealthSnapshot {
+    fn default() -> Self {
+        Self {
+            mode: "native".to_string(),
+            watched_dirs: 0,
+            max_watch_dirs: None,
+            degraded_reason: None,
+        }
+    }
+}
+
+/// Thread-safe live watcher health state shared between the watcher loop and
+/// the daemon IPC `status` handler.
+#[derive(Debug, Default)]
+pub struct WatcherHealthState {
+    inner: Mutex<WatcherHealthSnapshot>,
+}
+
+impl WatcherHealthState {
+    pub fn snapshot(&self) -> WatcherHealthSnapshot {
+        crate::lock_recover(&self.inner).clone()
+    }
+
+    pub fn set_native(&self, watched_dirs: usize, max_watch_dirs: Option<usize>) {
+        let mut guard = crate::lock_recover(&self.inner);
+        guard.mode = "native".to_string();
+        guard.watched_dirs = watched_dirs;
+        guard.max_watch_dirs = max_watch_dirs;
+        guard.degraded_reason = None;
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn set_watched_dirs(&self, watched_dirs: usize) {
+        let mut guard = crate::lock_recover(&self.inner);
+        guard.watched_dirs = watched_dirs;
+    }
+
+    pub fn set_poll(&self, max_watch_dirs: Option<usize>, reason: impl Into<String>) {
+        let mut guard = crate::lock_recover(&self.inner);
+        guard.mode = "poll".to_string();
+        guard.watched_dirs = 0;
+        guard.max_watch_dirs = max_watch_dirs;
+        guard.degraded_reason = Some(reason.into());
+    }
+}
+
 pub struct WatcherHandle {
-    watcher: Option<RecommendedWatcher>,
+    watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
     stop: Option<Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    health: Arc<WatcherHealthState>,
 }
 
 impl WatcherHandle {
+    pub fn health(&self) -> WatcherHealthSnapshot {
+        self.health.snapshot()
+    }
+
     fn stop_and_join(&mut self) -> anyhow::Result<()> {
         // Request provider shutdown before asking the consumer to flush.
         // notify's Linux/Windows drops do not join their worker, so dropping
         // this handle is not itself proof that the callbacks have stopped.
-        self.watcher.take();
+        crate::lock_recover(&self.watcher).take();
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -1601,6 +1725,12 @@ fn run_watch_loop<F: Fn(Vec<String>)>(
         debounce,
         FallbackState::disabled(),
         IgnoreVerdictCache::default(),
+        Arc::new(Mutex::new(None)),
+        true,
+        WatchConfig::default(),
+        Arc::new(WatcherHealthState::default()),
+        #[cfg(target_os = "linux")]
+        None,
         callback,
     );
 }
@@ -1615,8 +1745,15 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
     debounce: Duration,
     mut fallback: FallbackState,
     mut ignore_cache: IgnoreVerdictCache,
+    watcher_slot: Arc<Mutex<Option<RecommendedWatcher>>>,
+    mut watcher_active: bool,
+    watch_config: WatchConfig,
+    health: Arc<WatcherHealthState>,
+    #[cfg(target_os = "linux")] mut linux_tracker: Option<LinuxWatchTracker>,
     callback: F,
 ) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = (&watcher_slot, watch_config);
     let mut buffer = DebounceBuffer::new(debounce, whole_tree_rescan(root));
     let mut stop_requested = false;
 
@@ -1626,84 +1763,72 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
             // bounded raw queue can still contain events the debounce has not
             // seen, including a coverage-loss notice. Drain that queue before
             // flushing; a stop signal must not jump ahead of accepted edits.
-            for event in rx.try_iter().take(WATCH_QUEUE_CAPACITY) {
-                let admitted = match event {
-                    Ok(event) => watch_event_paths(root, event, &mut ignore_cache)
-                        .filter_queue(|queue| fallback.filter_admitted(root, queue)),
-                    Err(error) => WatchPaths::queued(watch_error_paths(root, &error)),
-                };
-                buffer.absorb(admitted, Instant::now());
+            if watcher_active {
+                for event in rx.try_iter().take(WATCH_QUEUE_CAPACITY) {
+                    let admitted = match event {
+                        Ok(event) => watch_event_paths(root, event, &mut ignore_cache)
+                            .filter_queue(|queue| fallback.filter_admitted(root, queue)),
+                        Err(error) => WatchPaths::queued(watch_error_paths(root, &error)),
+                    };
+                    buffer.absorb(admitted, Instant::now());
+                }
             }
             if overflowed.swap(false, Ordering::Relaxed) {
                 buffer.push(whole_tree_rescan(root), Instant::now());
             }
             // Hand over what is buffered before the thread goes away.
-            //
-            // The debounce holds an observed edit in memory for `DEBOUNCE`, and
-            // the store's pending queue is the only place that edit is ever
-            // written down. Breaking straight out took the buffer with it — and
-            // the daemon's own exit line says the opposite: "pending work stays
-            // queued in the store". Measured with the release binary, a file
-            // edited and `SIGTERM` 500 ms later left `gen=1 pending=0
-            // is_fresh=true` and the new symbol absent from the index. The next
-            // daemon's connect-time sweep re-finds it by content hash, so this
-            // is a window and not a permanent loss; it is a window in which
-            // every reader is told the index is current, and nothing has to
-            // start a daemon to be told that.
             if let Some(paths) =
                 release_batch(root, buffer.flush(), &mut ignore_cache, &mut buffer, true)
             {
                 callback(paths);
             }
 
-            // The callback owns the sole raw-event sender. Disconnection,
-            // unlike the watcher's destructor returning, proves that no late
-            // backend callback can arrive. Flush already observed work first
-            // so waiting for a slow backend does not delay its durable record.
-            let deadline = Instant::now() + WATCH_SHUTDOWN_GRACE;
-            let quiesced = loop {
-                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                    break false;
-                };
-                match rx.recv_timeout(remaining) {
-                    Ok(event) => {
-                        let admitted = match event {
-                            Ok(event) => watch_event_paths(root, event, &mut ignore_cache)
-                                .filter_queue(|queue| fallback.filter_admitted(root, queue)),
-                            Err(error) => WatchPaths::queued(watch_error_paths(root, &error)),
-                        };
-                        buffer.absorb(admitted, Instant::now());
+            if watcher_active {
+                // The callback owns the sole raw-event sender. Disconnection,
+                // unlike the watcher's destructor returning, proves that no late
+                // backend callback can arrive. Flush already observed work first
+                // so waiting for a slow backend does not delay its durable record.
+                let deadline = Instant::now() + WATCH_SHUTDOWN_GRACE;
+                let quiesced = loop {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        break false;
+                    };
+                    match rx.recv_timeout(remaining) {
+                        Ok(event) => {
+                            let admitted = match event {
+                                Ok(event) => watch_event_paths(root, event, &mut ignore_cache)
+                                    .filter_queue(|queue| fallback.filter_admitted(root, queue)),
+                                Err(error) => WatchPaths::queued(watch_error_paths(root, &error)),
+                            };
+                            buffer.absorb(admitted, Instant::now());
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break true,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break false,
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break true,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break false,
+                };
+                if !quiesced {
+                    warn!(
+                        "watcher callbacks did not stop within {WATCH_SHUTDOWN_GRACE:?}; \
+                         queueing a whole-tree rescan because final event coverage is unknown"
+                    );
+                    buffer.push(whole_tree_rescan(root), Instant::now());
                 }
-            };
-            if !quiesced {
-                warn!(
-                    "watcher callbacks did not stop within {WATCH_SHUTDOWN_GRACE:?}; \
-                     queueing a whole-tree rescan because final event coverage is unknown"
-                );
-                buffer.push(whole_tree_rescan(root), Instant::now());
-            }
-            // A callback may have refused an event after the first drain but
-            // before dropping its sender. Disconnection covers that refusal too.
-            if overflowed.swap(false, Ordering::Relaxed) {
-                buffer.push(whole_tree_rescan(root), Instant::now());
-            }
-            if let Some(paths) =
-                release_batch(root, buffer.flush(), &mut ignore_cache, &mut buffer, true)
-            {
-                callback(paths);
+                // A callback may have refused an event after the first drain but
+                // before dropping its sender. Disconnection covers that refusal too.
+                if overflowed.swap(false, Ordering::Relaxed) {
+                    buffer.push(whole_tree_rescan(root), Instant::now());
+                }
+                if let Some(paths) =
+                    release_batch(root, buffer.flush(), &mut ignore_cache, &mut buffer, true)
+                {
+                    callback(paths);
+                }
             }
             break;
         }
         // Deliver matured batches on the event path too: a tree under
         // continuous churn never lets `recv_timeout` expire, so a flush
         // evaluated only on silence would never run again.
-        // A refused event is answered before anything else: the rescan it
-        // asks for supersedes whatever individual paths are queued behind
-        // it, and delaying it would let the batch flush as though the queue
-        // had never overflowed.
         if overflowed.swap(false, Ordering::Relaxed) {
             warn!(
                 "watcher event queue overflowed ({WATCH_QUEUE_CAPACITY} events); \
@@ -1728,7 +1853,10 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
         backlog.buffer_changed(&buffer);
 
         #[cfg(target_os = "macos")]
-        if !fallback.force && fallback.last_canary_check.elapsed() >= FSEVENTS_CANARY_TTL {
+        if watcher_active
+            && !fallback.force
+            && fallback.last_canary_check.elapsed() >= FSEVENTS_CANARY_TTL
+        {
             fallback.last_canary_check = Instant::now();
             let now_degraded = fseventsd_is_degraded();
             if now_degraded && !fallback.enabled {
@@ -1741,6 +1869,10 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
                         fallback.snapshot = Some(snap);
                         fallback.next_scan_at =
                             Instant::now() + adaptive_fallback_interval(scan_dur);
+                        health.set_poll(
+                            health.snapshot().max_watch_dirs,
+                            "fseventsd canary timed out; using metadata polling",
+                        );
                         // Cover any edits the OS watcher may have dropped while
                         // degrading between startup and this canary timeout.
                         buffer.push(whole_tree_rescan(root), Instant::now());
@@ -1760,6 +1892,8 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
             } else if !now_degraded && fallback.enabled {
                 fallback.enabled = false;
                 fallback.snapshot = None;
+                let prev = health.snapshot();
+                health.set_native(prev.watched_dirs.max(1), prev.max_watch_dirs);
                 info!(
                     "fseventsd canary recovered; disengaged metadata fallback watcher for {root:?}"
                 );
@@ -1832,6 +1966,30 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
             wait_budget = wait_budget.min(debounce.max(Duration::from_millis(10)));
         }
 
+        if !watcher_active {
+            match stop_rx.recv_timeout(wait_budget) {
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    stop_requested = true;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(paths) = release_batch(
+                        root,
+                        buffer.take_ready(Instant::now()),
+                        &mut ignore_cache,
+                        &mut buffer,
+                        false,
+                    ) {
+                        if crate::diag::enabled() {
+                            crate::diag::event("t2b_flush", &format!("{paths:?}"));
+                        }
+                        callback(paths);
+                    }
+                    backlog.buffer_changed(&buffer);
+                }
+            }
+            continue;
+        }
+
         match rx.recv_timeout(wait_budget) {
             Ok(Ok(event)) => {
                 let diag_desc = if crate::diag::enabled() {
@@ -1839,6 +1997,20 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
                 } else {
                     String::new()
                 };
+                #[cfg(target_os = "linux")]
+                let dynamic_event = if linux_tracker.is_some()
+                    && (matches!(
+                        event.kind,
+                        EventKind::Create(_)
+                            | EventKind::Remove(_)
+                            | EventKind::Modify(ModifyKind::Name(_))
+                    ) || event.paths.iter().any(|p| is_ignore_rule_file(p)))
+                {
+                    Some((event.kind, event.paths.clone()))
+                } else {
+                    None
+                };
+
                 let admitted = watch_event_paths(root, event, &mut ignore_cache)
                     .filter_queue(|queue| fallback.filter_admitted(root, queue));
                 if crate::diag::enabled() {
@@ -1849,8 +2021,82 @@ fn run_watch_loop_with_fallback<F: Fn(Vec<String>)>(
                 }
                 buffer.absorb(admitted, Instant::now());
                 backlog.event_consumed(&buffer);
+
+                #[cfg(target_os = "linux")]
+                if let (Some(tracker), Some((kind, paths))) =
+                    (linux_tracker.as_mut(), dynamic_event)
+                {
+                    let update_res = {
+                        let mut guard = crate::lock_recover(&watcher_slot);
+                        if let Some(watcher) = guard.as_mut() {
+                            tracker.handle_event(
+                                root,
+                                kind,
+                                &paths,
+                                &mut ignore_cache,
+                                watcher,
+                                &health,
+                            )
+                        } else {
+                            Ok(())
+                        }
+                    };
+                    if let Err(reason) = update_res {
+                        if watch_config.mode == WatchMode::Auto {
+                            warn!(
+                                "{reason}; releasing native watches and switching to metadata polling for {root:?}"
+                            );
+                            crate::lock_recover(&watcher_slot).take();
+                            watcher_active = false;
+                            linux_tracker = None;
+                            let scan_start = Instant::now();
+                            let policy = ignore_cache.path_policy(root).clone();
+                            let snap = MetadataSnapshot::capture(
+                                root,
+                                &policy,
+                                &stop_rx,
+                                &mut stop_requested,
+                            );
+                            let scan_dur = scan_start.elapsed();
+                            fallback.enabled = true;
+                            fallback.snapshot = snap;
+                            fallback.next_scan_at =
+                                Instant::now() + adaptive_fallback_interval(scan_dur);
+                            health.set_poll(health.snapshot().max_watch_dirs, reason);
+                            buffer.push(whole_tree_rescan(root), Instant::now());
+                            backlog.buffer_changed(&buffer);
+                        } else {
+                            warn!(
+                                "{reason} (strict native mode; queueing whole-tree rescan for {root:?})"
+                            );
+                            buffer.push(whole_tree_rescan(root), Instant::now());
+                            backlog.buffer_changed(&buffer);
+                        }
+                    }
+                }
             }
             Ok(Err(error)) => {
+                #[cfg(target_os = "linux")]
+                if watch_config.mode == WatchMode::Auto && is_watch_limit_error(&error) {
+                    let reason = format!(
+                        "OS watch limit reached during watching ({error}); using metadata polling"
+                    );
+                    warn!(
+                        "{reason}; releasing native watches and switching to metadata polling for {root:?}"
+                    );
+                    crate::lock_recover(&watcher_slot).take();
+                    watcher_active = false;
+                    linux_tracker = None;
+                    let scan_start = Instant::now();
+                    let policy = ignore_cache.path_policy(root).clone();
+                    let snap =
+                        MetadataSnapshot::capture(root, &policy, &stop_rx, &mut stop_requested);
+                    let scan_dur = scan_start.elapsed();
+                    fallback.enabled = true;
+                    fallback.snapshot = snap;
+                    fallback.next_scan_at = Instant::now() + adaptive_fallback_interval(scan_dur);
+                    health.set_poll(health.snapshot().max_watch_dirs, reason);
+                }
                 let admitted = WatchPaths::queued(watch_error_paths(root, &error));
                 buffer.absorb(admitted, Instant::now());
                 backlog.event_consumed(&buffer);
@@ -1922,6 +2168,30 @@ pub(crate) fn start_file_watcher_observed_excluding<
     backlog: WatchBacklog,
     is_excluded: E,
 ) -> anyhow::Result<WatcherHandle> {
+    start_file_watcher_configured(
+        root_path,
+        callback,
+        backlog,
+        is_excluded,
+        WatchConfig::default(),
+        Arc::new(WatcherHealthState::default()),
+    )
+}
+
+/// [`start_file_watcher_observed_excluding`] with explicit [`WatchConfig`] and
+/// shared [`WatcherHealthState`].
+pub(crate) fn start_file_watcher_configured<
+    P: AsRef<Path>,
+    F: Fn(Vec<String>) + Send + 'static,
+    E: Fn(&Path) -> bool + Send + 'static,
+>(
+    root_path: P,
+    callback: F,
+    backlog: WatchBacklog,
+    is_excluded: E,
+    watch_config: WatchConfig,
+    health: Arc<WatcherHealthState>,
+) -> anyhow::Result<WatcherHandle> {
     start_file_watcher_inner(
         root_path,
         callback,
@@ -1930,6 +2200,8 @@ pub(crate) fn start_file_watcher_observed_excluding<
         false,
         false,
         is_excluded,
+        watch_config,
+        health,
     )
 }
 
@@ -1949,9 +2221,437 @@ fn start_file_watcher_with_test_mode<P: AsRef<Path>, F: Fn(Vec<String>) + Send +
         silence_os_events,
         force_fallback,
         |_| false,
+        WatchConfig::default(),
+        Arc::new(WatcherHealthState::default()),
     )
 }
 
+const DEFAULT_LINUX_WATCH_BUDGET_CAP: usize = 65_536;
+const DEFAULT_LINUX_WATCH_BUDGET_FALLBACK: usize = 16_384;
+
+/// Compute a safe per-daemon Linux watch-descriptor budget from
+/// `fs.inotify.max_user_watches` (25% of host quota, capped at 65,536).
+fn compute_linux_default_watch_budget(limits: &WatchLimits) -> usize {
+    match limits.max_user_watches {
+        Some(0) => 0,
+        Some(max_watches) => usize::try_from(max_watches / 4)
+            .unwrap_or(usize::MAX)
+            .clamp(1, DEFAULT_LINUX_WATCH_BUDGET_CAP),
+        None => DEFAULT_LINUX_WATCH_BUDGET_FALLBACK,
+    }
+}
+
+fn effective_max_watch_dirs(config: WatchConfig, limits: &WatchLimits) -> Option<usize> {
+    if let Some(explicit) = config.max_watch_dirs {
+        return Some(explicit);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if config.mode == WatchMode::Auto {
+            Some(compute_linux_default_watch_budget(limits))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (config, limits);
+        None
+    }
+}
+
+fn is_watch_limit_error(error: &notify::Error) -> bool {
+    const EMFILE: i32 = 24;
+    const ENOSPC: i32 = 28;
+    match &error.kind {
+        notify::ErrorKind::MaxFilesWatch => true,
+        notify::ErrorKind::Io(io) => matches!(io.raw_os_error(), Some(EMFILE | ENOSPC)),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_not_found_watch_error(error: &notify::Error) -> bool {
+    matches!(
+        &error.kind,
+        notify::ErrorKind::PathNotFound
+            | notify::ErrorKind::Io(_) if matches!(&error.kind, notify::ErrorKind::PathNotFound)
+                || matches!(&error.kind, notify::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
+    )
+}
+
+#[cfg(target_os = "linux")]
+enum LinuxWatchInitError {
+    BudgetExceeded { attempted: usize, limit: usize },
+    WatchError { path: PathBuf, error: notify::Error },
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxWatchTracker {
+    watched: BTreeSet<PathBuf>,
+    git_ref_roots: BTreeSet<PathBuf>,
+    max_watch_dirs: Option<usize>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxWatchTracker {
+    fn collect_repo_dirs(
+        root: &Path,
+        start: &Path,
+        policy: &PathPolicy,
+        limit: Option<usize>,
+        out: &mut BTreeSet<PathBuf>,
+    ) -> Result<(), usize> {
+        let walk_root = root.to_path_buf();
+        let walk_start = start.to_path_buf();
+        let dir_policy = policy.clone();
+        let walker = walk_builder_with_entry_filter(start, move |entry| {
+            let path = entry.path();
+            if path == walk_root || path == walk_start {
+                return true;
+            }
+            if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| STATE_DIR_NAMES.contains(&name))
+                {
+                    return false;
+                }
+                if let Ok(rel) = path.strip_prefix(&walk_root) {
+                    if let Ok(key) = repo_relative_key(&rel.to_string_lossy()) {
+                        if dir_policy.evaluate_dir(&key).is_some() {
+                            return false;
+                        }
+                    }
+                }
+                if is_cache_directory(path).unwrap_or(false) {
+                    return false;
+                }
+            }
+            true
+        })
+        .build();
+
+        for result in walker {
+            let Ok(entry) = result else {
+                continue;
+            };
+            if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                continue;
+            }
+            out.insert(entry.into_path());
+            if let Some(cap) = limit {
+                if out.len() > cap {
+                    return Err(out.len());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_dir_tree_plain(
+        start: &Path,
+        limit: Option<usize>,
+        out: &mut BTreeSet<PathBuf>,
+    ) -> Result<(), usize> {
+        if !start.is_dir() {
+            return Ok(());
+        }
+        let mut stack = vec![start.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            out.insert(dir.clone());
+            if let Some(cap) = limit {
+                if out.len() > cap {
+                    return Err(out.len());
+                }
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    stack.push(entry.path());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_git_metadata_dirs(
+        root: &Path,
+        limit: Option<usize>,
+        out: &mut BTreeSet<PathBuf>,
+        ref_roots: &mut BTreeSet<PathBuf>,
+    ) -> Result<(), usize> {
+        match git_metadata(root) {
+            Ok(Some(metadata)) => {
+                // Watch only narrow Git metadata surfaces (HEAD, packed-refs,
+                // refs/**, info/exclude) — never `.git/objects`.
+                for shallow in [
+                    metadata.git_dir.clone(),
+                    metadata.common_dir.clone(),
+                    metadata.common_dir.join("info"),
+                ] {
+                    if shallow.is_dir() {
+                        out.insert(shallow);
+                        if let Some(cap) = limit {
+                            if out.len() > cap {
+                                return Err(out.len());
+                            }
+                        }
+                    }
+                }
+                for refs_dir in [
+                    metadata.common_dir.join("refs"),
+                    metadata.git_dir.join("refs"),
+                ] {
+                    if refs_dir.is_dir() {
+                        ref_roots.insert(refs_dir.clone());
+                        Self::collect_dir_tree_plain(&refs_dir, limit, out)?;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                warn!(
+                    "cannot resolve Git metadata for {root:?}: {error}; watching {root:?} without gitdir watches"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_all_desired(
+        root: &Path,
+        policy: &PathPolicy,
+        limit: Option<usize>,
+    ) -> Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>), usize> {
+        let mut desired = BTreeSet::new();
+        let mut ref_roots = BTreeSet::new();
+        Self::collect_repo_dirs(root, root, policy, limit, &mut desired)?;
+        Self::collect_git_metadata_dirs(root, limit, &mut desired, &mut ref_roots)?;
+        Ok((desired, ref_roots))
+    }
+
+    fn register_initial(
+        root: &Path,
+        policy: &PathPolicy,
+        max_watch_dirs: Option<usize>,
+        watcher: &mut RecommendedWatcher,
+    ) -> Result<Self, LinuxWatchInitError> {
+        let (desired, git_ref_roots) = Self::collect_all_desired(root, policy, max_watch_dirs)
+            .map_err(|attempted| LinuxWatchInitError::BudgetExceeded {
+                attempted,
+                limit: max_watch_dirs.unwrap_or(0),
+            })?;
+        let mut watched = BTreeSet::new();
+        for dir in desired {
+            match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    watched.insert(dir);
+                }
+                Err(error) if is_not_found_watch_error(&error) => continue,
+                Err(error) => {
+                    return Err(LinuxWatchInitError::WatchError { path: dir, error });
+                }
+            }
+        }
+        Ok(Self {
+            watched,
+            git_ref_roots,
+            max_watch_dirs,
+        })
+    }
+
+    fn dir_is_watchable_under_root(
+        root: &Path,
+        dir: &Path,
+        ignore_cache: &mut IgnoreVerdictCache,
+    ) -> bool {
+        let Ok(rel) = dir.strip_prefix(root) else {
+            return false;
+        };
+        if rel.as_os_str().is_empty() {
+            return true;
+        }
+        for component in rel.components() {
+            if let std::path::Component::Normal(name) = component {
+                if name
+                    .to_str()
+                    .is_some_and(|s| STATE_DIR_NAMES.contains(&s) || s == ".git" || s == ".jj")
+                {
+                    return false;
+                }
+            }
+        }
+        if let Ok(key) = repo_relative_key(&rel.to_string_lossy()) {
+            if ignore_cache.path_policy(root).evaluate_dir(&key).is_some() {
+                return false;
+            }
+        }
+        if is_cache_directory(dir).unwrap_or(false) {
+            return false;
+        }
+        if matches!(
+            ignore_cache.check_with(root, dir, true, SiblingChurn::Tolerated),
+            Ok(Some(true))
+        ) {
+            return false;
+        }
+        true
+    }
+
+    fn watch_new_dirs(
+        &mut self,
+        candidates: BTreeSet<PathBuf>,
+        watcher: &mut RecommendedWatcher,
+    ) -> Result<(), String> {
+        for dir in candidates {
+            if self.watched.contains(&dir) {
+                continue;
+            }
+            if let Some(limit) = self.max_watch_dirs {
+                if self.watched.len() + 1 > limit {
+                    return Err(format!(
+                        "watch directory budget exceeded ({} > {limit}); using metadata polling",
+                        self.watched.len() + 1
+                    ));
+                }
+            }
+            match watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    self.watched.insert(dir);
+                }
+                Err(error) if is_not_found_watch_error(&error) => continue,
+                Err(error) if is_watch_limit_error(&error) => {
+                    return Err(format!(
+                        "OS watch limit reached while watching {}: {error}; using metadata polling",
+                        dir.display()
+                    ));
+                }
+                Err(error) => {
+                    warn!("failed to watch new directory {}: {error}", dir.display());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_event(
+        &mut self,
+        root: &Path,
+        kind: EventKind,
+        paths: &[PathBuf],
+        ignore_cache: &mut IgnoreVerdictCache,
+        watcher: &mut RecommendedWatcher,
+        health: &WatcherHealthState,
+    ) -> Result<(), String> {
+        let mut changed = false;
+
+        if matches!(
+            kind,
+            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+        ) {
+            for path in paths {
+                if !path.exists() {
+                    let removed: Vec<PathBuf> = self
+                        .watched
+                        .iter()
+                        .filter(|p| *p == path || p.starts_with(path))
+                        .cloned()
+                        .collect();
+                    for dead in removed {
+                        let _ = watcher.unwatch(&dead);
+                        self.watched.remove(&dead);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if matches!(
+            kind,
+            EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
+        ) {
+            for path in paths {
+                if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+                    continue;
+                }
+                let under_git_refs = self.git_ref_roots.iter().any(|r| path.starts_with(r));
+                let mut candidates = BTreeSet::new();
+                if under_git_refs {
+                    let remaining = self
+                        .max_watch_dirs
+                        .map(|cap| cap.saturating_sub(self.watched.len()));
+                    if let Err(over) =
+                        Self::collect_dir_tree_plain(path, remaining, &mut candidates)
+                    {
+                        return Err(format!(
+                            "watch directory budget exceeded ({} > {}); using metadata polling",
+                            self.watched.len() + over,
+                            self.max_watch_dirs.unwrap_or(0)
+                        ));
+                    }
+                } else if path.starts_with(root)
+                    && Self::dir_is_watchable_under_root(root, path, ignore_cache)
+                {
+                    let policy = ignore_cache.path_policy(root).clone();
+                    let remaining = self
+                        .max_watch_dirs
+                        .map(|cap| cap.saturating_sub(self.watched.len()));
+                    if let Err(over) =
+                        Self::collect_repo_dirs(root, path, &policy, remaining, &mut candidates)
+                    {
+                        return Err(format!(
+                            "watch directory budget exceeded ({} > {}); using metadata polling",
+                            self.watched.len() + over,
+                            self.max_watch_dirs.unwrap_or(0)
+                        ));
+                    }
+                }
+                if !candidates.is_empty() {
+                    self.watch_new_dirs(candidates, watcher)?;
+                    changed = true;
+                }
+            }
+        }
+
+        if paths.iter().any(|p| is_ignore_rule_file(p)) {
+            let policy = ignore_cache.path_policy(root).clone();
+            match Self::collect_all_desired(root, &policy, self.max_watch_dirs) {
+                Ok((desired, ref_roots)) => {
+                    self.git_ref_roots = ref_roots;
+                    let stale: Vec<PathBuf> = self.watched.difference(&desired).cloned().collect();
+                    for dir in stale {
+                        let _ = watcher.unwatch(&dir);
+                        self.watched.remove(&dir);
+                        changed = true;
+                    }
+                    let additions: BTreeSet<PathBuf> =
+                        desired.difference(&self.watched).cloned().collect();
+                    if !additions.is_empty() {
+                        self.watch_new_dirs(additions, watcher)?;
+                        changed = true;
+                    }
+                }
+                Err(attempted) => {
+                    return Err(format!(
+                        "watch directory budget exceeded after ignore-rule update ({attempted} > {}); using metadata polling",
+                        self.max_watch_dirs.unwrap_or(0)
+                    ));
+                }
+            }
+        }
+
+        if changed {
+            health.set_watched_dirs(self.watched.len());
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn start_file_watcher_inner<
     P: AsRef<Path>,
     F: Fn(Vec<String>) + Send + 'static,
@@ -1964,18 +2664,58 @@ fn start_file_watcher_inner<
     silence_os_events: bool,
     force_fallback: bool,
     is_excluded: E,
+    watch_config: WatchConfig,
+    health: Arc<WatcherHealthState>,
 ) -> anyhow::Result<WatcherHandle> {
     let root = root_path.as_ref().canonicalize()?;
+    let limits = read_watch_limits();
+    let max_watch_dirs = effective_max_watch_dirs(watch_config, &limits);
     let (tx, rx) = sync_channel(WATCH_QUEUE_CAPACITY);
     let (stop_tx, stop_rx) = channel();
     // Set when the queue refuses an event. Read and cleared by the loop, which
-    // answers it with a rescan. An event that cannot be queued is lost
-    // coverage, and lost coverage must not be indistinguishable from a quiet
-    // tree — the same rule K-A3 applies to the kernel's own drop notice.
+    // answers it with a rescan.
     let overflowed = Arc::new(AtomicBool::new(false));
+
+    // Poll mode skips `RecommendedWatcher::new` completely and starts directly
+    // in `FallbackState` metadata polling.
+    if watch_config.mode == WatchMode::Poll {
+        let reason = "polling mode configured (watch_mode=poll)".to_string();
+        health.set_poll(max_watch_dirs, reason);
+        let fallback = FallbackState::initial(&root, true, None);
+        let watcher_slot = Arc::new(Mutex::new(None));
+        let loop_watcher = Arc::clone(&watcher_slot);
+        let loop_health = Arc::clone(&health);
+        let loop_backlog = backlog.clone();
+        let thread = std::thread::spawn(move || {
+            run_watch_loop_with_fallback(
+                &root,
+                rx,
+                stop_rx,
+                &overflowed,
+                &loop_backlog,
+                debounce,
+                fallback,
+                IgnoreVerdictCache::default(),
+                loop_watcher,
+                false,
+                watch_config,
+                loop_health,
+                #[cfg(target_os = "linux")]
+                None,
+                callback,
+            );
+        });
+        return Ok(WatcherHandle {
+            watcher: watcher_slot,
+            stop: Some(stop_tx),
+            thread: Some(thread),
+            health,
+        });
+    }
+
     let overflow_writer = Arc::clone(&overflowed);
     let offer_backlog = backlog.clone();
-    let mut watcher = RecommendedWatcher::new(
+    let watcher_result = RecommendedWatcher::new(
         move |event: notify::Result<notify::Event>| {
             if silence_os_events {
                 return;
@@ -1994,53 +2734,170 @@ fn start_file_watcher_inner<
             offer_watch_event(&tx, &overflow_writer, &offer_backlog, event);
         },
         Config::default(),
-    )
-    .map_err(|error| {
-        explain_watch_error(error, "start a file watcher", &root, &read_watch_limits())
-    })?;
-    watcher
-        .watch(&root, RecursiveMode::Recursive)
-        .map_err(|error| explain_watch_error(error, "watch", &root, &read_watch_limits()))?;
-    match git_metadata(&root) {
-        Ok(Some(metadata)) => {
-            // Linked worktrees keep HEAD and shared refs/excludes outside the source
-            // root. Watch only metadata surfaces, never shared object storage.
-            let mut watched = BTreeSet::new();
-            for (path, recursive) in [
-                (metadata.git_dir, false),
-                (metadata.common_dir.clone(), false),
-                (metadata.common_dir.join("refs"), true),
-                (metadata.common_dir.join("info"), true),
-            ] {
-                if !path.starts_with(&root) && path.exists() && watched.insert(path.clone()) {
-                    watcher
-                        .watch(
-                            &path,
-                            if recursive {
-                                RecursiveMode::Recursive
-                            } else {
-                                RecursiveMode::NonRecursive
-                            },
-                        )
-                        .map_err(|error| {
-                            explain_watch_error(error, "watch", &path, &read_watch_limits())
-                        })?;
+    );
+
+    let mut watcher_opt: Option<RecommendedWatcher> = match watcher_result {
+        Ok(w) => Some(w),
+        Err(error) => {
+            if watch_config.mode == WatchMode::Auto && is_watch_limit_error(&error) {
+                let explained = explain_watch_error(error, "start a file watcher", &root, &limits);
+                warn!("{explained}; falling back to read-only metadata polling");
+                health.set_poll(
+                    max_watch_dirs,
+                    format!("OS watch limit reached at startup ({explained})"),
+                );
+                None
+            } else {
+                return Err(explain_watch_error(
+                    error,
+                    "start a file watcher",
+                    &root,
+                    &limits,
+                ));
+            }
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    let mut linux_tracker: Option<LinuxWatchTracker> = None;
+
+    if let Some(ref mut watcher) = watcher_opt {
+        #[cfg(target_os = "linux")]
+        {
+            let policy = PathPolicy::for_root(&root);
+            match LinuxWatchTracker::register_initial(&root, &policy, max_watch_dirs, watcher) {
+                Ok(tracker) => {
+                    health.set_native(tracker.watched.len(), max_watch_dirs);
+                    linux_tracker = Some(tracker);
+                }
+                Err(LinuxWatchInitError::BudgetExceeded { attempted, limit }) => {
+                    let reason = format!(
+                        "watch directory budget exceeded ({attempted} > {limit}); using metadata polling"
+                    );
+                    if watch_config.mode == WatchMode::Auto {
+                        warn!("{reason} for {root:?}");
+                        watcher_opt = None;
+                        health.set_poll(max_watch_dirs, reason);
+                    } else {
+                        return Err(anyhow::anyhow!(
+                            "watch directory budget exceeded for {} ({attempted} > {limit}) in strict native watch mode",
+                            root.display()
+                        ));
+                    }
+                }
+                Err(LinuxWatchInitError::WatchError { path, error }) => {
+                    if watch_config.mode == WatchMode::Auto && is_watch_limit_error(&error) {
+                        let explained = explain_watch_error(error, "watch", &path, &limits);
+                        warn!("{explained}; falling back to read-only metadata polling");
+                        watcher_opt = None;
+                        health.set_poll(
+                            max_watch_dirs,
+                            format!("OS watch limit reached ({explained})"),
+                        );
+                    } else {
+                        return Err(explain_watch_error(error, "watch", &path, &limits));
+                    }
                 }
             }
         }
-        Ok(None) => {}
-        Err(error) => {
-            warn!(
-                "cannot resolve Git metadata for {root:?}: {error}; watching {root:?} without external gitdir watches"
-            );
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut watched_count = 0usize;
+            let mut fell_back = false;
+            if let Err(error) = watcher.watch(&root, RecursiveMode::Recursive) {
+                if watch_config.mode == WatchMode::Auto && is_watch_limit_error(&error) {
+                    let explained = explain_watch_error(error, "watch", &root, &limits);
+                    warn!("{explained}; falling back to read-only metadata polling");
+                    fell_back = true;
+                    health.set_poll(
+                        max_watch_dirs,
+                        format!("OS watch limit reached ({explained})"),
+                    );
+                } else {
+                    return Err(explain_watch_error(error, "watch", &root, &limits));
+                }
+            } else {
+                watched_count += 1;
+            }
+            if !fell_back {
+                match git_metadata(&root) {
+                    Ok(Some(metadata)) => {
+                        // Linked worktrees keep HEAD and shared refs/excludes outside the source
+                        // root. Watch only metadata surfaces, never shared object storage.
+                        let mut watched = BTreeSet::new();
+                        for (path, recursive) in [
+                            (metadata.git_dir, false),
+                            (metadata.common_dir.clone(), false),
+                            (metadata.common_dir.join("refs"), true),
+                            (metadata.common_dir.join("info"), true),
+                        ] {
+                            if !path.starts_with(&root)
+                                && path.exists()
+                                && watched.insert(path.clone())
+                            {
+                                if let Err(error) = watcher.watch(
+                                    &path,
+                                    if recursive {
+                                        RecursiveMode::Recursive
+                                    } else {
+                                        RecursiveMode::NonRecursive
+                                    },
+                                ) {
+                                    if watch_config.mode == WatchMode::Auto
+                                        && is_watch_limit_error(&error)
+                                    {
+                                        let explained =
+                                            explain_watch_error(error, "watch", &path, &limits);
+                                        warn!(
+                                            "{explained}; falling back to read-only metadata polling"
+                                        );
+                                        fell_back = true;
+                                        health.set_poll(
+                                            max_watch_dirs,
+                                            format!("OS watch limit reached ({explained})"),
+                                        );
+                                        break;
+                                    }
+                                    return Err(explain_watch_error(
+                                        error, "watch", &path, &limits,
+                                    ));
+                                }
+                                watched_count += 1;
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(
+                            "cannot resolve Git metadata for {root:?}: {error}; watching {root:?} without external gitdir watches"
+                        );
+                    }
+                }
+            }
+            if fell_back {
+                watcher_opt = None;
+            } else {
+                health.set_native(watched_count, max_watch_dirs);
+            }
         }
     }
 
+    let watcher_active = watcher_opt.is_some();
     // Capture the baseline metadata snapshot before returning when fallback is
     // engaged so edits arriving immediately after start_file_watcher returns are
     // strictly newer than the baseline.
-    let fallback = FallbackState::initial(&root, force_fallback, None);
+    let fallback = FallbackState::initial(&root, force_fallback || !watcher_active, None);
+    if fallback.enabled && watcher_active {
+        health.set_poll(
+            max_watch_dirs,
+            "metadata polling fallback engaged at startup",
+        );
+    }
 
+    let watcher_slot = Arc::new(Mutex::new(watcher_opt));
+    let loop_watcher = Arc::clone(&watcher_slot);
+    let loop_health = Arc::clone(&health);
     let loop_backlog = backlog.clone();
     let thread = std::thread::spawn(move || {
         run_watch_loop_with_fallback(
@@ -2052,14 +2909,21 @@ fn start_file_watcher_inner<
             debounce,
             fallback,
             IgnoreVerdictCache::default(),
+            loop_watcher,
+            watcher_active,
+            watch_config,
+            loop_health,
+            #[cfg(target_os = "linux")]
+            linux_tracker,
             callback,
         );
     });
 
     Ok(WatcherHandle {
-        watcher: Some(watcher),
+        watcher: watcher_slot,
         stop: Some(stop_tx),
         thread: Some(thread),
+        health,
     })
 }
 
@@ -3323,6 +4187,12 @@ mod tests {
                     verdict,
                     ..IgnoreVerdictCache::default()
                 },
+                Arc::new(Mutex::new(None)),
+                true,
+                WatchConfig::default(),
+                Arc::new(WatcherHealthState::default()),
+                #[cfg(target_os = "linux")]
+                None,
                 move |paths| {
                     let _ = batches_tx.send(paths);
                 },
@@ -4635,6 +5505,330 @@ mod git_head_tests {
             &|paths| paths.iter().any(|p| p == GIT_HEAD_SENTINEL),
             "git ref move",
         );
+
+        handle.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod watcher_mode_and_budget_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-watch-mode-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn watch_mode_from_str_parses_valid_and_rejects_invalid() {
+        assert_eq!("auto".parse::<WatchMode>().unwrap(), WatchMode::Auto);
+        assert_eq!("NATIVE".parse::<WatchMode>().unwrap(), WatchMode::Native);
+        assert_eq!("  poll ".parse::<WatchMode>().unwrap(), WatchMode::Poll);
+        assert!("bogus".parse::<WatchMode>().is_err());
+        assert!("".parse::<WatchMode>().is_err());
+    }
+
+    #[test]
+    fn compute_linux_default_watch_budget_scales_with_inotify_limit() {
+        assert_eq!(
+            compute_linux_default_watch_budget(&WatchLimits {
+                max_user_watches: Some(0),
+                ..Default::default()
+            }),
+            0
+        );
+        assert_eq!(
+            compute_linux_default_watch_budget(&WatchLimits {
+                max_user_watches: Some(8_192),
+                ..Default::default()
+            }),
+            2_048
+        );
+        assert_eq!(
+            compute_linux_default_watch_budget(&WatchLimits {
+                max_user_watches: Some(65_536),
+                ..Default::default()
+            }),
+            16_384
+        );
+        assert_eq!(
+            compute_linux_default_watch_budget(&WatchLimits {
+                max_user_watches: Some(524_288),
+                ..Default::default()
+            }),
+            DEFAULT_LINUX_WATCH_BUDGET_CAP
+        );
+        assert_eq!(
+            compute_linux_default_watch_budget(&WatchLimits::default()),
+            DEFAULT_LINUX_WATCH_BUDGET_FALLBACK
+        );
+    }
+
+    #[test]
+    fn is_watch_limit_error_matches_enospc_and_emfile() {
+        assert!(is_watch_limit_error(&notify::Error::new(
+            notify::ErrorKind::MaxFilesWatch
+        )));
+        assert!(is_watch_limit_error(&notify::Error::io(
+            std::io::Error::from_raw_os_error(24)
+        )));
+        assert!(is_watch_limit_error(&notify::Error::io(
+            std::io::Error::from_raw_os_error(28)
+        )));
+        assert!(!is_watch_limit_error(&notify::Error::io(
+            std::io::Error::from_raw_os_error(2)
+        )));
+    }
+
+    #[test]
+    fn poll_mode_detects_edits_without_native_watcher_and_reports_health() {
+        let root = make_temp_dir("poll-mode");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.py"), "def v1():\n    return 1\n").unwrap();
+
+        let (tx, rx) = channel();
+        let health = Arc::new(WatcherHealthState::default());
+        let handle = start_file_watcher_inner(
+            &root,
+            move |paths| {
+                let _ = tx.send(paths);
+            },
+            WatchBacklog::default(),
+            Duration::from_millis(50),
+            false,
+            false,
+            |_| false,
+            WatchConfig {
+                mode: WatchMode::Poll,
+                max_watch_dirs: Some(42),
+            },
+            Arc::clone(&health),
+        )
+        .expect("poll mode should start without OS watcher");
+
+        // Poll mode must not instantiate a RecommendedWatcher.
+        assert!(crate::lock_recover(&handle.watcher).is_none());
+        let snap = handle.health();
+        assert_eq!(snap.mode, "poll");
+        assert_eq!(snap.watched_dirs, 0);
+        assert_eq!(snap.max_watch_dirs, Some(42));
+        assert!(snap
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("poll")));
+
+        std::fs::write(root.join("src/app.py"), "def v2():\n    return 2\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut saw_edit = false;
+        while Instant::now() < deadline {
+            if let Ok(batch) = rx.recv_timeout(Duration::from_millis(100)) {
+                if batch.iter().any(|p| p.ends_with("app.py")) {
+                    saw_edit = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_edit, "poll mode did not deliver edit to src/app.py");
+
+        handle.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pruned_registration_skips_ignored_dirs_and_git_objects() {
+        let root = make_temp_dir("linux-pruned");
+        std::fs::create_dir_all(root.join("src/pkg")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules/leftpad/nested")).unwrap();
+        std::fs::create_dir_all(root.join("target/debug/deps")).unwrap();
+        std::fs::create_dir_all(root.join(".git/objects/ab")).unwrap();
+        std::fs::create_dir_all(root.join(".git/refs/heads")).unwrap();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(root.join("src/pkg/mod.rs"), "pub fn a() {}\n").unwrap();
+
+        let policy = PathPolicy::for_root(&root);
+        let (desired, _ref_roots) =
+            LinuxWatchTracker::collect_all_desired(&root, &policy, None).unwrap();
+
+        assert!(desired.contains(&root));
+        assert!(desired.contains(&root.join("src")));
+        assert!(desired.contains(&root.join("src/pkg")));
+        assert!(desired.contains(&root.join(".git")));
+        assert!(desired.contains(&root.join(".git/refs")));
+        assert!(desired.contains(&root.join(".git/refs/heads")));
+        assert!(desired.contains(&root.join(".git/info")));
+
+        assert!(!desired.contains(&root.join("node_modules")));
+        assert!(!desired.contains(&root.join("node_modules/leftpad")));
+        assert!(!desired.contains(&root.join("target")));
+        assert!(!desired.contains(&root.join("target/debug")));
+        assert!(!desired.contains(&root.join(".git/objects")));
+        assert!(!desired.contains(&root.join(".git/objects/ab")));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_budget_exceeded_falls_back_in_auto_and_fails_in_native() {
+        let root = make_temp_dir("linux-budget");
+        for i in 0..5 {
+            std::fs::create_dir_all(root.join(format!("dir_{i}"))).unwrap();
+        }
+        std::fs::write(root.join("dir_0/a.py"), "x = 1\n").unwrap();
+
+        // Strict native mode must fail fast when explicit budget is exceeded.
+        let native_err = start_file_watcher_inner(
+            &root,
+            |_| {},
+            WatchBacklog::default(),
+            Duration::from_millis(50),
+            false,
+            false,
+            |_| false,
+            WatchConfig {
+                mode: WatchMode::Native,
+                max_watch_dirs: Some(2),
+            },
+            Arc::new(WatcherHealthState::default()),
+        );
+        assert!(
+            native_err.is_err(),
+            "native mode should fail when explicit budget is exceeded"
+        );
+
+        // Auto mode must switch cleanly to polling and detect edits.
+        let (tx, rx) = channel();
+        let health = Arc::new(WatcherHealthState::default());
+        let handle = start_file_watcher_inner(
+            &root,
+            move |paths| {
+                let _ = tx.send(paths);
+            },
+            WatchBacklog::default(),
+            Duration::from_millis(50),
+            false,
+            false,
+            |_| false,
+            WatchConfig {
+                mode: WatchMode::Auto,
+                max_watch_dirs: Some(2),
+            },
+            Arc::clone(&health),
+        )
+        .expect("auto mode should fall back to polling on budget overflow");
+
+        let snap = handle.health();
+        assert_eq!(snap.mode, "poll");
+        assert_eq!(snap.watched_dirs, 0);
+        assert_eq!(snap.max_watch_dirs, Some(2));
+        assert!(snap
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("budget exceeded")));
+        assert!(crate::lock_recover(&handle.watcher).is_none());
+
+        std::fs::write(root.join("dir_0/a.py"), "x = 2\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut saw_edit = false;
+        while Instant::now() < deadline {
+            if let Ok(batch) = rx.recv_timeout(Duration::from_millis(100)) {
+                if batch.iter().any(|p| p.ends_with("a.py")) {
+                    saw_edit = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_edit, "polling fallback did not detect edit");
+
+        handle.shutdown().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_dynamic_dir_creation_tracks_count_and_falls_back_on_budget_overflow() {
+        let root = make_temp_dir("linux-dynamic-budget");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.py"), "x = 1\n").unwrap();
+
+        let (tx, rx) = channel();
+        let health = Arc::new(WatcherHealthState::default());
+        // Initial dirs: root + src = 2; cap = 3 allows 1 dynamic dir, 2nd triggers fallback.
+        let handle = start_file_watcher_inner(
+            &root,
+            move |paths| {
+                let _ = tx.send(paths);
+            },
+            WatchBacklog::default(),
+            Duration::from_millis(50),
+            false,
+            false,
+            |_| false,
+            WatchConfig {
+                mode: WatchMode::Auto,
+                max_watch_dirs: Some(3),
+            },
+            Arc::clone(&health),
+        )
+        .expect("watcher should start within budget");
+
+        let snap0 = handle.health();
+        assert_eq!(snap0.mode, "native");
+        assert_eq!(snap0.watched_dirs, 2);
+        assert_eq!(snap0.max_watch_dirs, Some(3));
+        assert!(snap0.degraded_reason.is_none());
+
+        // Create 1st dynamic directory -> watched_dirs becomes 3 (still native).
+        std::fs::create_dir_all(root.join("src/sub1")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && handle.health().watched_dirs < 3 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(handle.health().mode, "native");
+        assert_eq!(handle.health().watched_dirs, 3);
+
+        // Create 2nd dynamic directory -> exceeds cap of 3 -> switches to poll mode.
+        std::fs::create_dir_all(root.join("src/sub2")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && handle.health().mode != "poll" {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let snap2 = handle.health();
+        assert_eq!(snap2.mode, "poll");
+        assert_eq!(snap2.watched_dirs, 0);
+        assert!(snap2
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("budget exceeded")));
+
+        // Verify edits inside sub2 are still detected in polling mode.
+        std::fs::write(root.join("src/sub2/b.py"), "y = 1\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut saw_sub2 = false;
+        while Instant::now() < deadline {
+            if let Ok(batch) = rx.recv_timeout(Duration::from_millis(100)) {
+                if batch
+                    .iter()
+                    .any(|p| p.ends_with("b.py") || p == &root.to_string_lossy())
+                {
+                    saw_sub2 = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_sub2, "fallback polling did not detect write in sub2");
 
         handle.shutdown().unwrap();
         std::fs::remove_dir_all(root).unwrap();

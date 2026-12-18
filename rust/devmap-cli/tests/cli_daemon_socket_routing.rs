@@ -223,11 +223,28 @@ fn daemon_routed_commands_match_no_daemon_output_for_all_seven_read_commands() {
         );
 
         let is_json = args.contains(&"--json");
+        let is_status = args.first() == Some(&"status");
         if is_json {
-            let routed_json: serde_json::Value =
+            let mut routed_json: serde_json::Value =
                 serde_json::from_slice(&routed.stdout).expect("routed stdout json");
             let direct_json: serde_json::Value =
                 serde_json::from_slice(&direct.stdout).expect("direct stdout json");
+            if is_status {
+                // Live daemon status includes structured `watcher` health;
+                // `--no-daemon` omits daemon-only watcher fields.
+                let watcher = routed_json
+                    .as_object_mut()
+                    .and_then(|map| map.remove("watcher"))
+                    .expect("daemon-routed status --json must include watcher health");
+                assert!(
+                    watcher.get("mode").and_then(|v| v.as_str()).is_some(),
+                    "watcher.mode must be present: {watcher}"
+                );
+                assert!(
+                    direct_json.get("watcher").is_none(),
+                    "--no-daemon status --json must omit watcher health"
+                );
+            }
             assert_eq!(
                 normalize_volatile_json(routed_json),
                 normalize_volatile_json(direct_json),
@@ -235,12 +252,38 @@ fn daemon_routed_commands_match_no_daemon_output_for_all_seven_read_commands() {
                 args
             );
         } else {
-            assert_eq!(
-                String::from_utf8_lossy(&routed.stdout),
-                String::from_utf8_lossy(&direct.stdout),
-                "text parity mismatch for {:?}",
-                args
-            );
+            let routed_text = String::from_utf8_lossy(&routed.stdout);
+            let direct_text = String::from_utf8_lossy(&direct.stdout);
+            if is_status {
+                assert!(
+                    routed_text
+                        .lines()
+                        .any(|line| line.starts_with("watcher: ")),
+                    "daemon-routed status text must include watcher line: {routed_text}"
+                );
+                assert!(
+                    !direct_text
+                        .lines()
+                        .any(|line| line.starts_with("watcher: ")),
+                    "--no-daemon status text must omit watcher line: {direct_text}"
+                );
+                let routed_without_watcher: Vec<&str> = routed_text
+                    .lines()
+                    .filter(|line| !line.starts_with("watcher: "))
+                    .collect();
+                let direct_lines: Vec<&str> = direct_text.lines().collect();
+                assert_eq!(
+                    routed_without_watcher, direct_lines,
+                    "text parity mismatch for {:?}",
+                    args
+                );
+            } else {
+                assert_eq!(
+                    routed_text, direct_text,
+                    "text parity mismatch for {:?}",
+                    args
+                );
+            }
         }
     }
 }

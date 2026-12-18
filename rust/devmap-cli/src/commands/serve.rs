@@ -1,10 +1,38 @@
 use std::path::PathBuf;
 
-use devmap_serve::{default_ipc_path_for, Daemon, ShutdownSignals};
+use devmap_serve::{default_ipc_path_for, Daemon, ShutdownSignals, WatchMode};
 use devmap_store::Store;
 
 use crate::cli::{root_parser, Cli};
 use crate::output::{emit_json, ensure_parent};
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CliWatchMode {
+    Auto,
+    Native,
+    Poll,
+}
+
+impl From<CliWatchMode> for WatchMode {
+    fn from(mode: CliWatchMode) -> Self {
+        match mode {
+            CliWatchMode::Auto => Self::Auto,
+            CliWatchMode::Native => Self::Native,
+            CliWatchMode::Poll => Self::Poll,
+        }
+    }
+}
+
+fn parse_positive_usize(raw: &str) -> Result<usize, String> {
+    let value = raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("{raw:?} is not a positive integer"))?;
+    if value == 0 {
+        return Err("must be a positive integer (>= 1)".to_string());
+    }
+    Ok(value)
+}
 
 #[derive(clap::Args)]
 #[group(id = "Serve")]
@@ -36,6 +64,13 @@ pub(crate) struct Args {
     /// Maximum unresolved files opened per `--lsp` server during a drain (default: 256).
     #[arg(long, value_name = "N", requires = "lsp")]
     pub(crate) lsp_max_files: Option<usize>,
+    /// File watcher mode (`auto`, `native`, or `poll`). Overrides `DEVMAP_WATCH_MODE`.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub(crate) watch_mode: Option<CliWatchMode>,
+    /// Maximum number of directories registered with the OS watcher before
+    /// falling back to metadata polling (Linux). Overrides `DEVMAP_MAX_WATCH_DIRS`.
+    #[arg(long, value_name = "N", value_parser = parse_positive_usize)]
+    pub(crate) max_watch_dirs: Option<usize>,
 }
 
 /// How often a start that is waiting on a seed's writer lock says so.
@@ -142,6 +177,8 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         lsp_timeout,
         lsp_memory_mb,
         lsp_max_files,
+        watch_mode,
+        max_watch_dirs,
     } = args;
     // Canonicalize once, here: the daemon's watcher, reconcile sweep
     // and path-containment guards each canonicalized independently
@@ -218,7 +255,9 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         // removed inode until its idle bound expires half an hour later.
         .with_store_path(cli.db())
         .with_ipc_path(ipc_path)
-        .with_lsp_config(lsp_config);
+        .with_lsp_config(lsp_config)
+        .with_watch_mode(watch_mode.map(Into::into))
+        .with_max_watch_dirs(*max_watch_dirs);
     daemon.run_loop().await?;
     Ok(())
 }
