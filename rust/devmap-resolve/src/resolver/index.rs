@@ -1707,6 +1707,39 @@ impl Resolver {
                 self.external_imports
                     .insert(ext.file_path.clone(), file_external);
             }
+            if ext.language == "rust" {
+                if let Some(manifest) = devmap_extract::gomod::owning_rust_crate(
+                    &self.rust_manifest_crates,
+                    &ext.file_path,
+                ) {
+                    if let Some(dep_roots) = self.rust_crate_dep_roots.get(&manifest.dir) {
+                        for dep in &manifest.dependencies {
+                            if dep.unresolved_inherited
+                                || dep.name.is_empty()
+                                || manifest.dependencies.iter().any(|other| {
+                                    other.name == dep.name && other.unresolved_inherited
+                                })
+                                || manifest.names.iter().any(|own| own == &dep.name)
+                                || file_local_roots.contains(&dep.name)
+                                || dep
+                                    .path
+                                    .as_ref()
+                                    .and_then(|p| Self::normalize_rel(&p.base, &p.path))
+                                    .is_some_and(|target_dir| {
+                                        self.rust_manifest_crates
+                                            .iter()
+                                            .any(|m| m.dir == target_dir)
+                                    })
+                            {
+                                continue;
+                            }
+                            if matches!(dep_roots.get(&dep.name), Some(None)) {
+                                file_external_roots.insert(dep.name.clone());
+                            }
+                        }
+                    }
+                }
+            }
             if !file_external_roots.is_empty() {
                 self.external_module_roots
                     .insert(ext.file_path.clone(), file_external_roots);
