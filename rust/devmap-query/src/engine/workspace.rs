@@ -1351,6 +1351,7 @@ fn settled(path: &std::path::Path) -> std::path::PathBuf {
 
 impl ImportProviders {
     /// Read what each `(name, root)` declares. Nothing here opens a store.
+    #[cfg(test)]
     pub(crate) fn collect<'a>(
         repos: impl IntoIterator<Item = (&'a str, &'a std::path::Path)>,
     ) -> Self {
