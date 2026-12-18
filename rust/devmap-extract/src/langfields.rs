@@ -136,6 +136,26 @@ pub(crate) fn extract_field_type(
             None => return None,
         }
     };
+    // A Rust collection field (`Vec<T>`, `VecDeque<T>`, `HashSet<T>`,
+    // `BTreeSet<T>`, `&[T]`, `[T; N]`, through `&`/`Arc`/`Rc`/`Box`) records
+    // its element type in its own slot (`model::RUST_ELEMENT_SLOT`) before the
+    // nominal-type early return below so slice/array fields are covered too.
+    if lang == "rust" {
+        if let Some(ty_node) = node.child_by_field_name("type") {
+            let raw_ty = get_node_text(ty_node, source);
+            if let Some(elem) = crate::rustsig::peel_collection_element(&raw_ty) {
+                references.push(ExtractedReference {
+                    name: elem.to_string(),
+                    kind: ReferenceKind::Type,
+                    span: node_span(node),
+                    enclosing_symbol: Some(enclosing.clone()),
+                    assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_ELEMENT_SLOT)),
+                    receiver_expr: None,
+                    access_mode: None,
+                });
+            }
+        }
+    }
     // Both halves are gated on the type resolving, which is the original Go
     // arm's shape and not an accident of it: a package qualifier with no type
     // beside it says a field came from somewhere without saying what it is, and
