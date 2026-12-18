@@ -1995,6 +1995,256 @@ impl Store {
         Ok(Some(decoded))
     }
 
+    /// Load and cache the precomputed [`crate::scoped_attribution::ScopedAttributionIndex`]
+    /// for `generation`.
+    ///
+    /// Returns `Ok(None)` when `generation` does not exist (pruned mid-query),
+    /// when `generation_scoped_attribution_buckets` is absent (pre-v43 store),
+    /// or when `generation` has no persisted bucket rows (e.g. an unmigrated
+    /// v42 generation or a clean generation with zero unattributed sites) — in
+    /// all such cases callers fall back deterministically to
+    /// [`Self::unattributed_sites_naming`].
+    pub fn scoped_attribution_index(
+        &self,
+        generation: u32,
+    ) -> Result<Option<std::sync::Arc<crate::scoped_attribution::ScopedAttributionIndex>>> {
+        if let Ok(cache) = self.scoped_attribution_cache.lock() {
+            if let Some((cached_gen, index)) = cache.as_ref() {
+                if *cached_gen == generation {
+                    let conn = lock_conn(&self.conn)?;
+                    let exists: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM generations WHERE id = ?1)",
+                        params![generation],
+                        |row| row.get(0),
+                    )?;
+                    if exists {
+                        return Ok(Some(std::sync::Arc::clone(index)));
+                    }
+                    drop(conn);
+                    drop(cache);
+                    if let Ok(mut cache) = self.scoped_attribution_cache.lock() {
+                        *cache = None;
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+
+        let loaded = {
+            let conn = lock_conn(&self.conn)?;
+            let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+                return Ok(None);
+            };
+            if !Self::relation_is_table(&snapshot, "generation_scoped_attribution_buckets")? {
+                return Ok(None);
+            }
+            let mut stmt = snapshot.prepare(
+                "SELECT scope_kind, scope_id, callee_name, sites_json, overflow_count
+                   FROM generation_scoped_attribution_buckets
+                  WHERE generation_id = ?1",
+            )?;
+            let mut rows = stmt.query(params![generation])?;
+            let mut buckets = std::collections::HashMap::new();
+            while let Some(row) = rows.next()? {
+                let kind_str: String = row.get(0)?;
+                let Some(scope_kind) =
+                    crate::scoped_attribution::AttributionScopeKind::parse(&kind_str)
+                else {
+                    continue;
+                };
+                let scope_id: String = row.get(1)?;
+                let callee_name: String = row.get(2)?;
+                let sites_json: String = row.get(3)?;
+                let overflow_count: i64 = row.get(4)?;
+                let sites: Vec<crate::scoped_attribution::ScopedAttributionSite> =
+                    match serde_json::from_str(&sites_json) {
+                        Ok(parsed) => parsed,
+                        Err(_) => return Ok(None),
+                    };
+                buckets.insert(
+                    crate::scoped_attribution::ScopedBucketKey {
+                        scope_kind,
+                        scope_id,
+                        callee_name,
+                    },
+                    crate::scoped_attribution::ScopedAttributionBucket {
+                        sites,
+                        overflow_count: u32::try_from(overflow_count.max(0)).unwrap_or(u32::MAX),
+                    },
+                );
+            }
+            if buckets.is_empty() {
+                return Ok(None);
+            }
+            std::sync::Arc::new(crate::scoped_attribution::ScopedAttributionIndex::new(
+                generation, buckets,
+            ))
+        };
+
+        if let Ok(mut cache) = self.scoped_attribution_cache.lock() {
+            *cache = Some((generation, std::sync::Arc::clone(&loaded)));
+        }
+        Ok(Some(loaded))
+    }
+
+    /// Batch-probe specific `(scope_kind, scope_id, callee_name)` buckets at
+    /// `generation`. Returns `Ok(None)` when `generation` is absent, the v43
+    /// table does not exist, or `generation` has no v43 bucket rows at all.
+    pub fn scoped_attribution_buckets(
+        &self,
+        generation: u32,
+        keys: &[crate::scoped_attribution::ScopedBucketKey],
+    ) -> Result<
+        Option<
+            std::collections::BTreeMap<
+                crate::scoped_attribution::ScopedBucketKey,
+                crate::scoped_attribution::ScopedAttributionBucket,
+            >,
+        >,
+    > {
+        let Some(index) = self.scoped_attribution_index(generation)? else {
+            return Ok(None);
+        };
+        let mut out = std::collections::BTreeMap::new();
+        for key in keys {
+            if let Some(bucket) = index.get(key.scope_kind, &key.scope_id, &key.callee_name) {
+                out.insert(key.clone(), bucket.clone());
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Batch-lookup `is_exported` for a set of symbol `qualified_name`s at
+    /// `generation`. Returns `Ok(None)` if `generation` was pruned.
+    ///
+    /// If a symbol name appears multiple times at `generation`, `true` wins
+    /// (fail-closed: any exported definition requires exported-scope probing).
+    pub fn symbol_export_status_at_generation(
+        &self,
+        generation: u32,
+        qualified_names: &[String],
+    ) -> Result<Option<std::collections::HashMap<String, bool>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        let mut out = std::collections::HashMap::new();
+        if qualified_names.is_empty() {
+            return Ok(Some(out));
+        }
+        let gen_i64 = i64::from(generation);
+        let latest_id: Option<i64> =
+            snapshot.query_row("SELECT MAX(id) FROM generations", [], |row| row.get(0))?;
+        let is_latest = latest_id == Some(gen_i64);
+        let validity = if is_latest {
+            "r.valid_from <= ? AND r.valid_to IS NULL"
+        } else {
+            "r.valid_from <= ? AND (r.valid_to IS NULL OR r.valid_to > ?)"
+        };
+        let unique: Vec<&str> = {
+            let mut seen = std::collections::BTreeSet::new();
+            qualified_names
+                .iter()
+                .map(String::as_str)
+                .filter(|s| seen.insert(*s))
+                .collect()
+        };
+        for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT n.qualified_name, MAX(n.is_exported)
+                   FROM file_rows r
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE {validity}
+                    AND n.qualified_name IN ({placeholders})
+                  GROUP BY n.qualified_name"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+            values.push(rusqlite::types::Value::Integer(gen_i64));
+            if !is_latest {
+                values.push(rusqlite::types::Value::Integer(gen_i64));
+            }
+            values.extend(
+                chunk
+                    .iter()
+                    .map(|name| rusqlite::types::Value::Text((*name).to_string())),
+            );
+            let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+            while let Some(row) = rows.next()? {
+                let qn: String = row.get(0)?;
+                let exported: i64 = row.get(1)?;
+                out.insert(qn, exported != 0);
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Batch-lookup source files that have an `Imports` edge targeting any of
+    /// `target_files` at `generation`. Returns `Ok(None)` if `generation` was pruned.
+    pub fn importing_files_for_targets(
+        &self,
+        generation: u32,
+        target_files: &[String],
+    ) -> Result<Option<std::collections::HashMap<String, BTreeSet<String>>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        let mut out: std::collections::HashMap<String, BTreeSet<String>> =
+            std::collections::HashMap::new();
+        if target_files.is_empty() {
+            return Ok(Some(out));
+        }
+        let gen_i64 = i64::from(generation);
+        let latest_id: Option<i64> =
+            snapshot.query_row("SELECT MAX(id) FROM generations", [], |row| row.get(0))?;
+        let is_latest = latest_id == Some(gen_i64);
+        let validity = if is_latest {
+            "e.valid_from <= ? AND e.valid_to IS NULL"
+        } else {
+            "e.valid_from <= ? AND (e.valid_to IS NULL OR e.valid_to > ?)"
+        };
+        let unique: Vec<&str> = {
+            let mut seen = BTreeSet::new();
+            target_files
+                .iter()
+                .map(String::as_str)
+                .filter(|s| seen.insert(*s))
+                .collect()
+        };
+        for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT DISTINCT tp.path, sp.path
+                   FROM edge_rows e
+                   JOIN paths sp ON sp.id = e.source_file_id
+                   JOIN paths tp ON tp.id = e.target_file_id
+                  WHERE {validity}
+                    AND e.edge_kind = 'Imports'
+                    AND tp.path IN ({placeholders})"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+            values.push(rusqlite::types::Value::Integer(gen_i64));
+            if !is_latest {
+                values.push(rusqlite::types::Value::Integer(gen_i64));
+            }
+            values.extend(
+                chunk
+                    .iter()
+                    .map(|p| rusqlite::types::Value::Text((*p).to_string())),
+            );
+            let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+            while let Some(row) = rows.next()? {
+                let target_file: String = row.get(0)?;
+                let source_file: String = row.get(1)?;
+                out.entry(target_file).or_default().insert(source_file);
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// Refuse a decoded edge snapshot that names a file with no `paths` row.
     fn refuse_snapshot_files_missing_from_paths(
         snapshot: &Connection,

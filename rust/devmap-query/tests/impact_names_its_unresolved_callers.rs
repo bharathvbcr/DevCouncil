@@ -143,7 +143,7 @@ fn a_checked_absence_is_an_empty_list_and_adds_no_warning() {
 
 #[test]
 fn another_languages_namesake_is_counted_not_listed() {
-    let go = "package pay\n\ntype bookA struct{}\nfunc (bookA) settle() {}\ntype bookB struct{}\nfunc (bookB) settle() {}\n\nfunc drain(x any) {\n\tv := load(x)\n\tv.Settle()\n\tv.settle()\n}\n";
+    let go = "package pay\n\ntype WorkerA struct{}\nfunc (WorkerA) settle() {}\ntype WorkerB struct{}\nfunc (WorkerB) settle() {}\n\nfunc drain(x any) {\n\tv := load(x)\n\tv.Settle()\n\tv.settle()\n}\n";
     let store = store_of(&[
         ("ledger.py", LEDGER.to_string()),
         ("untyped.py", UNTYPED.to_string()),
