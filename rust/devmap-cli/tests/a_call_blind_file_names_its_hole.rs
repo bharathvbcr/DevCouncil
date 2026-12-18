@@ -1,11 +1,11 @@
 //! ft-37dcb404. A build's JSON names every file counted in
 //! `file_progress.extraction.failed`, with the parse outcome. A call site in
-//! HTML or CSS — languages that do not extract calls — is an unresolved ledger
-//! row whose reason says so, and `extracts_calls` stays false for them and for
-//! CFML, the remaining linked grammar with no call extractor. HCL was one of
-//! these until #192 gave it a call extractor; it is now the control beside
-//! shell: its function calls are real call sites, not call-blind rows. Impact
-//! and dead on a symbol whose caller file failed to parse name that file
+//! CSS — a language that does not extract calls — is an unresolved ledger row
+//! whose reason says so, and `extracts_calls` stays false for CSS and for CFML,
+//! the remaining linked grammar with no call extractor. HCL (since #192) and
+//! HTML (embedded script extraction) now extract calls and serve as controls
+//! beside shell: their call sites are real call sites, not call-blind rows.
+//! Impact and dead on a symbol whose caller file failed to parse name that file
 //! instead of answering with an empty caller list.
 //!
 //! Driven through the installed binary and the store it writes. A partial
@@ -151,7 +151,7 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
         );
     }
 
-    for language in ["html", "css", "cfml"] {
+    for language in ["css", "cfml"] {
         let row = &build["resolution_rate"]["by_language"][language];
         assert_eq!(
             row["extracts_calls"], false,
@@ -176,9 +176,16 @@ fn a_failed_parse_is_named_and_a_call_blind_site_is_a_ledger_row() {
             source.ends_with(file) && name == callee && reason.contains("extracts no calls")
         })
     };
+    // HTML now extracts calls from embedded scripts, so it is no longer
+    // call-blind.
+    assert_eq!(
+        build["resolution_rate"]["by_language"]["html"]["extracts_calls"], true,
+        "html extracts calls from embedded scripts: {}",
+        build["resolution_rate"]["by_language"]["html"]
+    );
     assert!(
-        blind("page.html", "kept"),
-        "an HTML event-handler call must be a ledger row: {ledger:?}"
+        !blind("page.html", "kept"),
+        "HTML is no longer call-blind: {ledger:?}"
     );
     // #192 gave HCL a call extractor: `file(...)` is a call site the resolver
     // ranks like any other, so it must not be charged as a call-blind row.
@@ -303,11 +310,7 @@ fn hostile_call_blind_inputs_stay_named_and_bounded() {
     std::fs::write(root.join("调用.vb"), "kept()\n").unwrap();
     std::fs::write(root.join("odd name.vb"), "kept()\n").unwrap();
     std::fs::write(root.join("onlyvar.css"), ".a { color: var(--gap); }\n").unwrap();
-    std::fs::write(
-        root.join("click.html"),
-        "<button onclick=\"kept(\">go</button>\n",
-    )
-    .unwrap();
+    std::fs::write(root.join("click.css"), ".a { background: kept(; }\n").unwrap();
     let mut many = String::from(".a {\n");
     for index in 0..30 {
         many.push_str(&format!("  background: url(a{index}.png);\n"));
@@ -324,11 +327,7 @@ fn hostile_call_blind_inputs_stay_named_and_bounded() {
         "resource \"aws_s3_bucket\" \"b\" {\n  bucket = aws_s3_bucket.b.id\n}\n",
     )
     .unwrap();
-    std::fs::write(
-        root.join("uni.html"),
-        "<button onclick=\"名前()\">go</button>\n",
-    )
-    .unwrap();
+    std::fs::write(root.join("uni.css"), ".a { background: 名前(); }\n").unwrap();
     std::fs::write(root.join("run.sh"), "kept\n").unwrap();
     let mut capped_css = String::new();
     for index in 0..8_001 {
@@ -396,11 +395,11 @@ fn hostile_call_blind_inputs_stay_named_and_bounded() {
             .any(|(name, reason)| name == callee && reason.contains("extracts no calls"))
     };
     assert!(
-        blind("click.html", "kept"),
+        blind("click.css", "kept"),
         "a call missing its close still counts"
     );
     assert!(
-        blind("uni.html", "名前"),
+        blind("uni.css", "名前"),
         "a non-ascii callee is still a call"
     );
     assert!(
