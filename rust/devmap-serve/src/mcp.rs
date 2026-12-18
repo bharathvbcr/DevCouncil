@@ -3800,8 +3800,9 @@ Candidate list to verify, not a delete list.",
                     "description": "`fresh` is null: no working tree was walked, so an edit \
         since a repository's last build with no watcher running is not seen. `reason` says so."},
                 "queued_ms": {"type": "integer",
-                    "description": "Time spent waiting for another workspace call in this \
-        server (one runs at a time). It comes out of the call's time budget."}
+                    "description": "Time spent waiting on the workspace fast query lane. It comes out of the call's time budget."},
+                "queue_lane": {"type": "string", "enum": ["fast", "heavy"],
+                    "description": "Concurrency lane that served this call (`fast` for search/links/impact, `heavy` for clones/dead)."}
             },
             "required": ["items", "shown", "total", "truncated", "registry_root",
                          "root_confinement", "unavailable", "all_repos_examined", "complete"],
@@ -3845,8 +3846,9 @@ Candidate list to verify, not a delete list.",
                     "description": "`fresh` is null: no working tree was walked, so an edit \
         since a repository's last build with no watcher running is not seen. `reason` says so."},
                 "queued_ms": {"type": "integer",
-                    "description": "Time spent waiting for another workspace call in this \
-        server (one runs at a time). It comes out of the call's time budget."}
+                    "description": "Time spent waiting on the workspace fast query lane. It comes out of the call's time budget."},
+                "queue_lane": {"type": "string", "enum": ["fast", "heavy"],
+                    "description": "Concurrency lane that served this call (`fast` for search/links/impact, `heavy` for clones/dead)."}
             },
             "required": ["links", "shown", "total", "truncated", "registry_root",
                          "root_confinement", "unavailable", "all_repos_examined", "complete"],
@@ -4015,8 +4017,9 @@ Candidate list to verify, not a delete list.",
                     "description": "`fresh` is null: no working tree was walked, so an edit \
         since a repository's last build with no watcher running is not seen. `reason` says so."},
                 "queued_ms": {"type": "integer",
-                    "description": "Time spent waiting for another workspace call in this \
-        server (one runs at a time). It comes out of the call's time budget."}
+                    "description": "Time spent waiting on the workspace fast query lane. It comes out of the call's time budget."},
+                "queue_lane": {"type": "string", "enum": ["fast", "heavy"],
+                    "description": "Concurrency lane that served this call (`fast` for search/links/impact, `heavy` for clones/dead)."}
             },
             "required": ["hits", "shown", "total", "truncated",
                          "registry_root", "root_confinement", "unavailable",
@@ -4044,7 +4047,10 @@ Candidate list to verify, not a delete list.",
                 "unavailable": {"type": "array"},
                 "complete": {"type": "boolean"},
                 "source_freshness": {"type": "object"},
-                "queued_ms": {"type": "integer"}
+                "queued_ms": {"type": "integer",
+                    "description": "Time spent waiting on the workspace heavy scan lane. It comes out of the call's time budget."},
+                "queue_lane": {"type": "string", "enum": ["fast", "heavy"],
+                    "description": "Concurrency lane that served this call (`fast` for search/links/impact, `heavy` for clones/dead)."}
             },
             "required": ["groups", "signed_symbols", "unsigned_symbols", "shown", "total",
                          "truncated", "walk_incomplete", "walk_incomplete_reasons",
@@ -4096,7 +4102,10 @@ Candidate list to verify, not a delete list.",
                 "unavailable": {"type": "array"},
                 "complete": {"type": "boolean"},
                 "source_freshness": {"type": "object"},
-                "queued_ms": {"type": "integer"}
+                "queued_ms": {"type": "integer",
+                    "description": "Time spent waiting on the workspace heavy scan lane. It comes out of the call's time budget."},
+                "queue_lane": {"type": "string", "enum": ["fast", "heavy"],
+                    "description": "Concurrency lane that served this call (`fast` for search/links/impact, `heavy` for clones/dead)."}
             },
             "required": ["unused_exports", "active_exports", "examined_exports",
                          "confirmed_dead_count", "unverified_unused_count", "active_count",
