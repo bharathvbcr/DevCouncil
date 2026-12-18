@@ -163,6 +163,8 @@ func QualifyBlastWithPolicyAndMap(blast *devmap.Blast, blastErr error, headSHA s
 
 	// Classify blast completeness signals using the shared fail-closed policy.
 	cls := blast.ClassifyCompleteness()
+	env := devmap.CompletenessEnvelopeFromBlastClassification(blast.Complete, cls)
+	q.CompletenessEnvelope = &env
 	if cls.UnattributedMismatch {
 		q.Error = true
 		q.ErrorCode = BlastErrUnattributedMismatch

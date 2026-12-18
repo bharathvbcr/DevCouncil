@@ -510,3 +510,180 @@ reason = "UI must not depend on storage"
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn arch_check_strict_fails_closed_on_unbuilt_store() {
+    let root = temp_root("strict-unbuilt");
+    let db = root.join("index.sqlite");
+    // Initialize an empty store with schema tables but no persisted generation.
+    {
+        let _store = devmap_store::Store::open(&db).expect("open empty store");
+    }
+
+    // Non-strict mode still exits 0 and emits the full JSON report.
+    let non_strict = run_devmap(&root, &db, &["--json", "arch-check"]);
+    assert!(
+        non_strict.status.success(),
+        "non-strict arch-check on unbuilt store must exit 0: stderr={}",
+        String::from_utf8_lossy(&non_strict.stderr)
+    );
+    let non_strict_report: Value = serde_json::from_slice(&non_strict.stdout).unwrap_or_else(|e| {
+        panic!(
+            "invalid JSON: {e}: {}",
+            String::from_utf8_lossy(&non_strict.stdout)
+        )
+    });
+    assert_eq!(non_strict_report["available"], Value::Bool(false));
+    assert_eq!(non_strict_report["passed"], Value::Bool(false));
+    assert_eq!(non_strict_report["index_state"], "unbuilt");
+
+    // Strict JSON mode must exit 1, emit exactly one valid JSON object on stdout,
+    // and report the unbuilt index note on stderr.
+    let strict_json = run_devmap(&root, &db, &["--json", "arch-check", "--strict"]);
+    assert_eq!(
+        strict_json.status.code(),
+        Some(1),
+        "strict arch-check on unbuilt store must exit 1: stdout={} stderr={}",
+        String::from_utf8_lossy(&strict_json.stdout),
+        String::from_utf8_lossy(&strict_json.stderr)
+    );
+    let strict_report: Value = serde_json::from_slice(&strict_json.stdout).unwrap_or_else(|e| {
+        panic!(
+            "strict JSON stdout must be a single valid JSON object: {e}: {}",
+            String::from_utf8_lossy(&strict_json.stdout)
+        )
+    });
+    assert_eq!(strict_report["available"], Value::Bool(false));
+    assert_eq!(strict_report["passed"], Value::Bool(false));
+    assert_eq!(strict_report["index_state"], "unbuilt");
+    let stderr = String::from_utf8_lossy(&strict_json.stderr);
+    assert!(
+        stderr.contains("no generation is persisted"),
+        "expected unbuilt index note on stderr, got: {stderr}"
+    );
+
+    // Strict human mode must also exit 1 and report the unbuilt index note.
+    let strict_human = run_devmap(&root, &db, &["arch-check", "--strict"]);
+    assert_eq!(
+        strict_human.status.code(),
+        Some(1),
+        "strict human arch-check on unbuilt store must exit 1: stdout={} stderr={}",
+        String::from_utf8_lossy(&strict_human.stdout),
+        String::from_utf8_lossy(&strict_human.stderr)
+    );
+    let human_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&strict_human.stdout),
+        String::from_utf8_lossy(&strict_human.stderr)
+    );
+    assert!(
+        human_combined.contains("arch-check failed")
+            && human_combined.contains("no generation is persisted"),
+        "expected unbuilt index failure message in human output, got: {human_combined}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn arch_check_strict_fails_closed_on_missing_since_generation() {
+    let root = temp_root("strict-missing-since");
+    let db = root.join("index.sqlite");
+
+    fs::create_dir_all(root.join("pkg/a")).unwrap();
+    fs::write(root.join("pkg/a/mod.py"), "def ok():\n    return 1\n").unwrap();
+    build(&root, &db);
+
+    // Built clean index passes --strict without --since and with retained --since 1.
+    let pass_plain = run_devmap(&root, &db, &["--json", "arch-check", "--strict"]);
+    assert!(
+        pass_plain.status.success(),
+        "strict arch-check on clean built store must pass: stderr={}",
+        String::from_utf8_lossy(&pass_plain.stderr)
+    );
+    let pass_since = run_devmap(
+        &root,
+        &db,
+        &["--json", "arch-check", "--strict", "--since", "1"],
+    );
+    assert!(
+        pass_since.status.success(),
+        "strict arch-check with retained --since 1 must pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&pass_since.stdout),
+        String::from_utf8_lossy(&pass_since.stderr)
+    );
+    let pass_since_report: Value = serde_json::from_slice(&pass_since.stdout).unwrap();
+    assert_eq!(pass_since_report["passed"], Value::Bool(true));
+    assert_eq!(pass_since_report["diff"]["available"], Value::Bool(true));
+
+    // Non-strict mode with missing --since still exits 0 and emits the full report
+    // with available=true, passed=false, and diff.available=false.
+    let non_strict = run_devmap(&root, &db, &["--json", "arch-check", "--since", "999"]);
+    assert!(
+        non_strict.status.success(),
+        "non-strict arch-check with missing --since must exit 0: stderr={}",
+        String::from_utf8_lossy(&non_strict.stderr)
+    );
+    let non_strict_report: Value = serde_json::from_slice(&non_strict.stdout).unwrap();
+    assert_eq!(non_strict_report["available"], Value::Bool(true));
+    assert_eq!(non_strict_report["passed"], Value::Bool(false));
+    assert_eq!(non_strict_report["diff"]["available"], Value::Bool(false));
+    assert!(
+        non_strict_report["diff"]["unavailable_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("999") && r.contains("not retained")),
+        "expected unavailable_reason for missing gen 999: {non_strict_report}"
+    );
+
+    // Strict JSON mode with missing --since must exit 1, emit a single valid JSON object
+    // on stdout, and report the unavailable --since reason on stderr.
+    let strict_json = run_devmap(
+        &root,
+        &db,
+        &["--json", "arch-check", "--strict", "--since", "999"],
+    );
+    assert_eq!(
+        strict_json.status.code(),
+        Some(1),
+        "strict arch-check with missing --since must exit 1: stdout={} stderr={}",
+        String::from_utf8_lossy(&strict_json.stdout),
+        String::from_utf8_lossy(&strict_json.stderr)
+    );
+    let strict_report: Value = serde_json::from_slice(&strict_json.stdout).unwrap_or_else(|e| {
+        panic!(
+            "strict JSON stdout must be a single valid JSON object: {e}: {}",
+            String::from_utf8_lossy(&strict_json.stdout)
+        )
+    });
+    assert_eq!(strict_report["available"], Value::Bool(true));
+    assert_eq!(strict_report["passed"], Value::Bool(false));
+    assert_eq!(strict_report["diff"]["available"], Value::Bool(false));
+    let stderr = String::from_utf8_lossy(&strict_json.stderr);
+    assert!(
+        stderr.contains("999") && stderr.contains("not retained"),
+        "expected unavailable --since reason on stderr, got: {stderr}"
+    );
+
+    // Strict human mode with missing --since must also exit 1 and report the reason.
+    let strict_human = run_devmap(&root, &db, &["arch-check", "--strict", "--since", "999"]);
+    assert_eq!(
+        strict_human.status.code(),
+        Some(1),
+        "strict human arch-check with missing --since must exit 1: stdout={} stderr={}",
+        String::from_utf8_lossy(&strict_human.stdout),
+        String::from_utf8_lossy(&strict_human.stderr)
+    );
+    let human_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&strict_human.stdout),
+        String::from_utf8_lossy(&strict_human.stderr)
+    );
+    assert!(
+        human_combined.contains("arch-check failed")
+            && human_combined.contains("999")
+            && human_combined.contains("not retained"),
+        "expected unavailable --since failure message in human output, got: {human_combined}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

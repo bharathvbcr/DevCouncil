@@ -79,6 +79,12 @@ pub enum HonestyCaveat {
         count: Option<usize>,
         message: String,
     },
+    /// Non-warning operational note (for example, an optional auxiliary index
+    /// such as `lexical.bin` was not built so standalone ranking was used).
+    Note {
+        category: HonestyCategory,
+        message: String,
+    },
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -88,7 +94,7 @@ fn is_zero(value: &usize) -> bool {
 impl HonestyCaveat {
     pub fn severity(&self) -> HonestySeverity {
         match self {
-            Self::DepthStop { .. } => HonestySeverity::Note,
+            Self::DepthStop { .. } | Self::Note { .. } => HonestySeverity::Note,
             Self::WalkCap { .. } | Self::CallBlind { .. } | Self::CoverageGap { .. } => {
                 HonestySeverity::Warning
             }
@@ -98,7 +104,9 @@ impl HonestyCaveat {
     pub fn category(&self) -> HonestyCategory {
         match self {
             Self::DepthStop { .. } => HonestyCategory::DepthLimit,
-            Self::WalkCap { category, .. } | Self::CoverageGap { category, .. } => *category,
+            Self::WalkCap { category, .. }
+            | Self::CoverageGap { category, .. }
+            | Self::Note { category, .. } => *category,
             Self::CallBlind { .. } => HonestyCategory::CallBlind,
         }
     }
@@ -110,6 +118,7 @@ impl HonestyCaveat {
             Self::CallBlind {
                 count, unchecked, ..
             } => count.or_else(|| (*unchecked > 0).then_some(*unchecked)),
+            Self::Note { .. } => None,
         }
     }
 
@@ -118,7 +127,8 @@ impl HonestyCaveat {
             Self::DepthStop { message, .. }
             | Self::WalkCap { message, .. }
             | Self::CallBlind { message, .. }
-            | Self::CoverageGap { message, .. } => message,
+            | Self::CoverageGap { message, .. }
+            | Self::Note { message, .. } => message,
         }
     }
 
@@ -130,6 +140,13 @@ impl HonestyCaveat {
         Self::CoverageGap {
             category,
             count,
+            message: message.into(),
+        }
+    }
+
+    pub fn note(category: HonestyCategory, message: impl Into<String>) -> Self {
+        Self::Note {
+            category,
             message: message.into(),
         }
     }

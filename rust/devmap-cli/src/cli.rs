@@ -319,6 +319,15 @@ impl Cli {
                 "preview",
                 &["--budget", "--min-confidence", "--max-json-bytes"],
             ),
+            Commands::PrgateBundle(_) => spec(
+                "prgate-bundle",
+                &[
+                    "--depth",
+                    "--diagnostics-budget",
+                    "--access-max-seeds",
+                    "--max-json-bytes",
+                ],
+            ),
             Commands::Access(_) => spec(
                 "access",
                 &["--depth", "--budget", "--limit", "--max-json-bytes"],
@@ -904,6 +913,10 @@ pub(crate) enum Commands {
     /// added, removed and re-declared, plus the calls from other files that a
     /// removal or re-declaration would break.
     Preview(commands::preview::Args),
+    /// Run all PR gate analyses (blast, diff-check, breaking-check, diagnostics,
+    /// previews, shape-check, and batched access provenance) in one pinned store session.
+    #[command(name = "prgate-bundle")]
+    PrgateBundle(commands::prgate_bundle::Args),
     /// Read and write access provenance for a symbol, field, or file.
     Access(commands::access::Args),
     /// Writer set for a symbol, field, global, or file.
@@ -1511,6 +1524,32 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_budget(*budget)?;
             check_confidence(*min_confidence)
         }
+        Commands::PrgateBundle(commands::prgate_bundle::Args {
+            since,
+            depth,
+            diagnostics_budget,
+            preview_max_file_bytes,
+            ..
+        }) => {
+            if since.trim().is_empty() {
+                return Err(
+                    "--since must name a revision: an empty one asks about the whole \
+                     history rather than a pull request range"
+                        .to_string(),
+                );
+            }
+            check_depth(*depth as usize)?;
+            check_budget(*diagnostics_budget)?;
+            if *preview_max_file_bytes == 0
+                || *preview_max_file_bytes > devmap_extract::MAX_SOURCE_BYTES
+            {
+                return Err(format!(
+                    "--preview-max-file-bytes must be between 1 and {}, got {preview_max_file_bytes}",
+                    devmap_extract::MAX_SOURCE_BYTES
+                ));
+            }
+            Ok(())
+        }
         Commands::Access(commands::access::Args {
             depth,
             budget,
@@ -1724,6 +1763,7 @@ impl Commands {
             Commands::ArchCheck(_) => "arch_check",
             Commands::Affected(_) => "affected",
             Commands::Preview(_) => "preview",
+            Commands::PrgateBundle(_) => "prgate_bundle",
             Commands::Access(_) => "access",
             Commands::Writers(_) => "writers",
             Commands::Clones(_) => "clones",

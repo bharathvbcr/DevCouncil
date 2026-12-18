@@ -1739,7 +1739,7 @@ pub(super) fn extract_treesitter_before_deadline(
         }
     }
 
-    unavailable_extraction(path, lang, source)
+    unavailable_extraction(path, lang, source, deadline)
 }
 
 /// Grammar false-errors on a lone `&` in JSX text (valid TSX; still open
