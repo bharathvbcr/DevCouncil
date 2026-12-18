@@ -346,3 +346,81 @@ fn the_generic_bucket_never_admits_a_resolution() {
         );
     }
 }
+
+#[test]
+fn standalone_html_resolves_module_imports_and_calls_to_jsts_siblings() {
+    assert_eq!(
+        LangFamily::from_lang("html"),
+        LangFamily::JsTs,
+        "standalone HTML must map to LangFamily::JsTs"
+    );
+
+    let resolved = resolve(&[
+        (
+            "harness/index.html",
+            r#"<!doctype html>
+<html>
+  <body>
+    <div id="term"></div>
+    <script type="module">
+      import { renderTerminal } from './terminal.ts';
+      renderTerminal();
+    </script>
+  </body>
+</html>
+"#,
+        ),
+        (
+            "harness/terminal.ts",
+            "export function renderTerminal(): void {}\n",
+        ),
+        (
+            "contracts/Vault.sol",
+            "contract Vault { function renderTerminal() public {} }\n",
+        ),
+    ]);
+
+    let has_import_edge = resolved.edges.iter().any(|edge| {
+        edge.edge_kind == EdgeKind::Imports
+            && edge.source_file == "harness/index.html"
+            && edge.target_file == "harness/terminal.ts"
+    });
+    assert!(
+        has_import_edge,
+        "expected Imports edge from harness/index.html to harness/terminal.ts, got {:?}",
+        resolved.edges
+    );
+
+    let has_call_edge = resolved.edges.iter().any(|edge| {
+        edge.edge_kind == EdgeKind::Calls
+            && edge.source_file == "harness/index.html"
+            && edge.target_file == "harness/terminal.ts"
+            && edge.target_symbol.contains("renderTerminal")
+    });
+    assert!(
+        has_call_edge,
+        "expected Calls edge from harness/index.html to harness/terminal.ts::renderTerminal, got {:?}",
+        resolved.edges
+    );
+
+    let crossed_to_sol = resolved.edges.iter().any(|edge| {
+        edge.source_file == "harness/index.html" && edge.target_file == "contracts/Vault.sol"
+    });
+    assert!(
+        !crossed_to_sol,
+        "HTML script call must not resolve to Solidity sibling"
+    );
+
+    let html_call_blind = resolved.unresolved.iter().any(|u| {
+        u.source_file == "harness/index.html"
+            && matches!(
+                u.resolution.as_ref(),
+                devmap_resolve::Resolution::Unresolved { reason } if reason.contains("extracts no calls")
+            )
+    });
+    assert!(
+        !html_call_blind,
+        "HTML must not emit '`html` extracts no calls' unresolved rows, got {:?}",
+        resolved.unresolved
+    );
+}

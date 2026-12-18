@@ -39,6 +39,10 @@ const EXEMPT: &[(&str, &str)] = &[
         "context-pack",
         "experimental: refuses unless DEVMAP_EXP_CONTEXT_PACK=1, which the stress harness does not set",
     ),
+    (
+        "prgate-bundle",
+        "composite JSON-only PR-gate bundle driven by devcouncil pr-gate with --since",
+    ),
     ("help", "clap's own help"),
 ];
 

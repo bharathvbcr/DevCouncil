@@ -766,6 +766,15 @@ pub struct Resolver {
     /// `::`), which is what keeps a local variable sharing a crate's name out
     /// of reach — a binding cannot contain `::`.
     external_module_roots: TrackedMap<String, BTreeSet<String>>,
+    /// Per-file external crate roots seeded from the owning Cargo manifest's
+    /// declared external dependencies (excluding reserved stdlib roots `std`,
+    /// `core`, and `alloc`, workspace members, own library names, and
+    /// `unresolved_inherited` entries).
+    rust_cargo_external_roots: TrackedMap<String, BTreeSet<String>>,
+    /// Every Rust method name declared in `type_methods` across the corpus,
+    /// used to guard chained external-crate classification against masking
+    /// repo-local extension traits or impl methods.
+    rust_declared_method_names: TrackedSet<String>,
     /// The repo-relative half of the above. A path rooted here is an index gap,
     /// never `External`.
     local_module_roots: TrackedMap<String, BTreeSet<String>>,
@@ -1239,6 +1248,8 @@ impl Resolver {
             external_imports: TrackedMap::new(TableId::ExternalImports),
             unindexed_local_imports: TrackedMap::new(TableId::UnindexedLocalImports),
             external_module_roots: TrackedMap::new(TableId::ExternalModuleRoots),
+            rust_cargo_external_roots: TrackedMap::new(TableId::RustCargoExternalRoots),
+            rust_declared_method_names: TrackedSet::new(TableId::RustDeclaredMethodNames),
             local_module_roots: TrackedMap::new(TableId::LocalModuleRoots),
             qualified_names: TrackedMap::new(TableId::QualifiedNames),
             shared_identities: TrackedSet::new(TableId::SharedIdentities),
@@ -1418,6 +1429,8 @@ impl Resolver {
         self.external_imports.write_fingerprints(&mut out);
         self.unindexed_local_imports.write_fingerprints(&mut out);
         self.external_module_roots.write_fingerprints(&mut out);
+        self.rust_cargo_external_roots.write_fingerprints(&mut out);
+        self.rust_declared_method_names.write_fingerprints(&mut out);
         self.local_module_roots.write_fingerprints(&mut out);
         self.qualified_names.write_fingerprints(&mut out);
         self.shared_identities.write_fingerprints(&mut out);

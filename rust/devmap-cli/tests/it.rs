@@ -118,11 +118,13 @@ mod min_rung_flag;
 mod missing_index_diagnostics;
 mod outside_index_and_leaf_answers;
 mod over_limit_files_are_listed_not_lost;
+mod package_manifest_parity;
 mod partial_parses_are_a_coverage_bucket;
 mod passive_diagnostics;
 mod paths_answers_about_one_repository;
 mod paths_answers_without_opening_a_store;
 mod phase1_status_doctor_mcp;
+mod prgate_bundle_cli;
 // Both of its tests read Linux `/proc`; on other targets it would compile to
 // nothing but unused helpers.
 mod merge_queue_plan_cli;
