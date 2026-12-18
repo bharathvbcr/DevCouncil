@@ -469,14 +469,28 @@ fn absorb_template_expressions(
                     let EachHeader {
                         collection,
                         parameter,
+                        has_as,
                     } = split_each_header(start, source);
-                    let (names, key) = match parameter {
+                    let collection_path = has_as
+                        .then(|| {
+                            collection
+                                .as_ref()
+                                .and_then(|(expr, _)| each_collection_path(&expr.body))
+                        })
+                        .flatten();
+                    let (names, key, each_item) = match parameter {
                         Some((raw, offset)) => {
                             let (list, key) = split_each_parameter_str(&raw, offset);
+                            let item_ident = collection_path
+                                .as_ref()
+                                .and_then(|_| each_simple_item_identifier(&list));
                             let names = walk.bind_list(extraction, &list, offset, at, true);
-                            (names, key)
+                            let each_item = item_ident
+                                .filter(|ident| names.iter().any(|n| n == ident))
+                                .zip(collection_path);
+                            (names, key, each_item)
                         }
-                        None => (Vec::new(), None),
+                        None => (Vec::new(), None, None),
                     };
                     if let Some((expr, span)) = collection {
                         take_expression(expr, span, extraction, &mut walk, at);
@@ -490,6 +504,9 @@ fn absorb_template_expressions(
                         &mut stack,
                         &["each_start"],
                     );
+                    if let Some((item_name, coll)) = each_item {
+                        walk.scopes.bind(inside, item_name, Bound::EachItem(coll));
+                    }
                     if let Some(key) = key {
                         // The key is read in the block's own scope.
                         let span = Span {
@@ -624,8 +641,10 @@ fn absorb_template_expressions(
 /// What a template binds a name to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Bound {
-    /// A value the block opened: an `{#each}` item, a `{@const}`, a `let:`.
+    /// A value the block opened: an `{#each}` index/destructured binding, a `{@const}`, a `let:`.
     Local,
+    /// A single-identifier `{#each expr as item}` item bound to `expr`.
+    EachItem(String),
     /// A `{#snippet}` of the block, under the name the file declares it by
     /// (`name`, or `name#2` for the second snippet of one name).
     Snippet(String),
@@ -917,7 +936,7 @@ fn take_expression(
         if svelte {
             match walk.scopes.lookup(at, &name) {
                 // The block's own value: nothing outside it is named.
-                Some(Bound::Local) => return,
+                Some(Bound::Local | Bound::EachItem(_)) => return,
                 // `{row}` or `prop={row}` naming a snippet hands it over; it is
                 // not called here. It is a reference to the snippet.
                 Some(Bound::Snippet(declared)) => {
@@ -1296,18 +1315,31 @@ fn apply_template_scope(inner: &mut Extraction, scopes: &Scopes, at: usize) {
     if scopes.is_empty() {
         return;
     }
-    let mut local: Vec<(usize, String)> = Vec::new();
+    let mut local: Vec<(usize, String, Option<String>)> = Vec::new();
     for call in &mut inner.calls {
         match call.receiver_expr.as_deref() {
             None => match scopes.lookup(at, &call.callee_name) {
-                Some(Bound::Local) => local.push((call.span.start_byte, call.callee_name.clone())),
+                Some(Bound::Local) => {
+                    local.push((call.span.start_byte, call.callee_name.clone(), None))
+                }
+                Some(Bound::EachItem(coll)) => local.push((
+                    call.span.start_byte,
+                    call.callee_name.clone(),
+                    Some(coll.clone()),
+                )),
                 Some(Bound::Snippet(declared)) => call.callee_name.clone_from(declared),
                 None => {}
             },
             Some(receiver) => {
                 let root = root_identifier(receiver);
-                if matches!(scopes.lookup(at, root), Some(Bound::Local)) {
-                    local.push((call.span.start_byte, root.to_string()));
+                match scopes.lookup(at, root) {
+                    Some(Bound::Local) => {
+                        local.push((call.span.start_byte, root.to_string(), None))
+                    }
+                    Some(Bound::EachItem(coll)) => {
+                        local.push((call.span.start_byte, root.to_string(), Some(coll.clone())))
+                    }
+                    Some(Bound::Snippet(_)) | None => {}
                 }
             }
         }
@@ -1322,31 +1354,48 @@ fn apply_template_scope(inner: &mut Extraction, scopes: &Scopes, at: usize) {
         match reference.receiver_expr.as_deref() {
             None => match scopes.lookup(at, &reference.name) {
                 Some(Bound::Local) => {
-                    local.push((reference.span.start_byte, reference.name.clone()))
+                    local.push((reference.span.start_byte, reference.name.clone(), None))
                 }
+                Some(Bound::EachItem(coll)) => local.push((
+                    reference.span.start_byte,
+                    reference.name.clone(),
+                    Some(coll.clone()),
+                )),
                 Some(Bound::Snippet(declared)) => reference.name.clone_from(declared),
                 None => {}
             },
             Some(receiver) => {
                 let root = root_identifier(receiver);
-                if matches!(scopes.lookup(at, root), Some(Bound::Local)) {
-                    local.push((reference.span.start_byte, root.to_string()));
+                match scopes.lookup(at, root) {
+                    Some(Bound::Local) => {
+                        local.push((reference.span.start_byte, root.to_string(), None))
+                    }
+                    Some(Bound::EachItem(coll)) => local.push((
+                        reference.span.start_byte,
+                        root.to_string(),
+                        Some(coll.clone()),
+                    )),
+                    Some(Bound::Snippet(_)) | None => {}
                 }
             }
         }
     }
     inner
         .local_bindings
-        .extend(local.into_iter().map(|(start_byte, name)| LocalBinding {
-            start_byte,
-            name,
-            scope: None,
-            declared_type: None,
-            initializer: None,
-            held_by: None,
-            element_of: None,
-            lambda_param_of: None,
-        }));
+        .extend(
+            local
+                .into_iter()
+                .map(|(start_byte, name, element_of)| LocalBinding {
+                    start_byte,
+                    name,
+                    scope: None,
+                    declared_type: None,
+                    initializer: None,
+                    held_by: None,
+                    element_of,
+                    lambda_param_of: None,
+                }),
+        );
 }
 
 /// The identifier an expression starts with: `item` for `item.sub[0]`.
@@ -1772,6 +1821,32 @@ fn trimmed_expression(text: &str, base: usize) -> Option<(JsExpr, Span)> {
 struct EachHeader {
     collection: Option<(JsExpr, Span)>,
     parameter: Option<(String, usize)>,
+    has_as: bool,
+}
+
+/// If `expr` is a simple identifier or dot-separated member path (`rows`,
+/// `tabState.tabs`, `$repoStore.recentRepos`), return it trimmed for
+/// `LocalBinding.element_of`.
+fn each_collection_path(expr: &str) -> Option<String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.split('.').all(is_identifier) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// If the item half of an `{#each expr as PATTERN, INDEX}` parameter list is a
+/// single bare identifier (not a destructuring pattern), return it.
+fn each_simple_item_identifier(list: &str) -> Option<String> {
+    let item_part = match top_level(list).into_iter().find(|&(_, c)| c == ',') {
+        Some((comma_at, _)) => &list[..comma_at],
+        None => list,
+    };
+    lone_js_identifier(item_part)
 }
 
 /// The collection expression and optional parameter clause of `{#each ...}`.
@@ -1789,9 +1864,11 @@ fn split_each_header(start: Node, source: &str) -> EachHeader {
         let parameter = start
             .child_by_field_name("parameter")
             .map(|node| (text_of(node, source), node.start_byte()));
+        let has_as = parameter.is_some();
         return EachHeader {
             collection,
             parameter,
+            has_as,
         };
     };
     let base = tag.end_byte();
@@ -1805,6 +1882,7 @@ fn split_each_header(start: Node, source: &str) -> EachHeader {
         return EachHeader {
             collection: None,
             parameter: None,
+            has_as: false,
         };
     };
     let top = top_level(header);
@@ -1830,6 +1908,7 @@ fn split_each_header(start: Node, source: &str) -> EachHeader {
                 param_raw[trimmed_lead..].to_string(),
                 base + at + 2 + trimmed_lead,
             )),
+            has_as: true,
         };
     }
     // Svelte 5 `{#each expression, index}` (no `as`): a top-level comma splits
@@ -1843,11 +1922,13 @@ fn split_each_header(start: Node, source: &str) -> EachHeader {
                 param_raw[trimmed_lead..].to_string(),
                 base + comma_at + 1 + trimmed_lead,
             )),
+            has_as: false,
         };
     }
     EachHeader {
         collection: trimmed_expression(header, base),
         parameter: None,
+        has_as: false,
     }
 }
 

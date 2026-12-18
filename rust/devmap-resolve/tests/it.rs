@@ -259,6 +259,8 @@ mod semantic_scope_and_identity;
 #[cfg(feature = "parse")]
 mod shell_source_resolves;
 #[cfg(feature = "parse")]
+mod svelte5_runes_each_and_ts_alias_fields;
+#[cfg(feature = "parse")]
 mod svelte_store_resolution;
 #[cfg(feature = "parse")]
 mod swift_close_attack;

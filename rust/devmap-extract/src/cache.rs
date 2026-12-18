@@ -1203,7 +1203,15 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// primitive/slice types untyped). A v136 Rust payload omits those local and
 /// parameter types and stdlib constructor prefixes.
 /// (Pull request #609 stamped 136 on its branch; the wave 17 merge takes 137.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "137";
+/// v138 adds Svelte 5 typed rune extraction (`$state<T>`, `$state.raw<T>`,
+/// `$derived<T>`), transparent rune wrapper unwrapping (`$state`, `$state.raw`,
+/// `$derived`, `untrack`), general typed `$props()` object destructuring,
+/// `{#each}` `LocalBinding.element_of` propagation, and TypeScript
+/// `type_alias_declaration` `object_type` field symbols, `FieldType` entries,
+/// and `JS_ELEMENT_SLOT` collection element bindings. A v137 payload omits
+/// these Svelte 5 rune/`{#each}`/`$props()` facts and TypeScript object type
+/// alias fields.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "138";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

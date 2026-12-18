@@ -1274,6 +1274,9 @@ pub(super) fn binding_initializers(
         let Some(shape) = reference.initializer_shape(calls) else {
             continue;
         };
+        if ts_is_transparent_svelte_rune_shape(&shape) {
+            continue;
+        }
         let extent_end = calls
             .iter()
             .filter(|call| {
@@ -2651,7 +2654,7 @@ pub(super) fn python_self_names_an_instance(assignment: Node, source: &str) -> b
 
 pub(super) fn assignment_binding(mut node: Node, source: &str) -> Option<String> {
     let origin = node;
-    for _ in 0..4 {
+    for _ in 0..6 {
         // The child of `node` this climb came up through: `origin` is in
         // exactly that child's subtree and no other.
         let came_from = node;
@@ -3082,14 +3085,30 @@ fn ts_climb_type_annotation<'a>(node: Node<'a>, source: &str) -> Option<(Node<'a
                 current = parent;
             }
             "type_arguments" => {
-                let generic = bounded_parent(parent).filter(|p| p.kind() == "generic_type")?;
-                let head = generic
-                    .child_by_field_name("name")
-                    .or_else(|| generic.named_child(0))?;
-                if get_node_text(head, source) != "Readonly" || parent.named_child_count() != 1 {
+                if parent.named_child_count() != 1 {
                     return None;
                 }
-                current = generic;
+                let holder = bounded_parent(parent)?;
+                if holder.kind() == "generic_type" {
+                    let head = holder
+                        .child_by_field_name("name")
+                        .or_else(|| holder.named_child(0))?;
+                    if get_node_text(head, source) != "Readonly" {
+                        return None;
+                    }
+                    current = holder;
+                } else if holder.kind() == "call_expression"
+                    && holder
+                        .child_by_field_name("type_arguments")
+                        .is_some_and(|ta| ta.id() == parent.id())
+                    && holder
+                        .child_by_field_name("function")
+                        .is_some_and(|f| ts_is_svelte_typed_rune_callee(f, source))
+                {
+                    current = holder;
+                } else {
+                    return None;
+                }
             }
             "variable_declarator"
             | "required_parameter"
@@ -3103,18 +3122,158 @@ fn ts_climb_type_annotation<'a>(node: Node<'a>, source: &str) -> Option<(Node<'a
     None
 }
 
+/// Whether `shape` is a transparent Svelte 5 rune wrapper whose inner argument
+/// carries the real initializer call (`$state(fn())`, `$state.raw(fn())`,
+/// `$derived(fn())`, `untrack(fn())`).
+fn ts_is_transparent_svelte_rune_shape(shape: &str) -> bool {
+    matches!(shape, "$state" | "$state.raw" | "$derived" | "untrack")
+}
+
+/// Whether `callee` is a Svelte 5 typed rune (`$state`, `$state.raw`, or `$derived`).
+pub(super) fn ts_is_svelte_typed_rune_callee(callee: Node, source: &str) -> bool {
+    match callee.kind() {
+        "identifier" => matches!(
+            get_node_text(callee, source).as_str(),
+            "$state" | "$derived"
+        ),
+        "member_expression" => {
+            let obj = callee.child_by_field_name("object");
+            let prop = callee.child_by_field_name("property");
+            matches!(
+                (obj, prop),
+                (Some(o), Some(p))
+                    if o.kind() == "identifier"
+                        && p.kind() == "property_identifier"
+                        && get_node_text(o, source) == "$state"
+                        && get_node_text(p, source) == "raw"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Whether `callee` is a transparent Svelte 5 rune wrapper (`$state`,
+/// `$state.raw`, `$derived`, or `untrack`).
+fn ts_is_svelte_transparent_rune_callee(callee: Node, source: &str) -> bool {
+    ts_is_svelte_typed_rune_callee(callee, source)
+        || (callee.kind() == "identifier" && get_node_text(callee, source) == "untrack")
+}
+
+/// The single type argument `T` of a typed Svelte 5 rune initializer
+/// (`$state<T>(...)`, `$state.raw<T>(...)`, `$derived<T>(...)`).
+pub(super) fn ts_svelte_typed_rune_type_arg<'a>(
+    mut node: Node<'a>,
+    source: &str,
+) -> Option<Node<'a>> {
+    for _ in 0..4 {
+        if node.kind() == "parenthesized_expression" {
+            node = node.named_child(0)?;
+        } else {
+            break;
+        }
+    }
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let callee = node.child_by_field_name("function")?;
+    if !ts_is_svelte_typed_rune_callee(callee, source) {
+        return None;
+    }
+    let type_args = node.child_by_field_name("type_arguments")?;
+    if type_args.named_child_count() != 1 {
+        return None;
+    }
+    type_args.named_child(0)
+}
+
+/// Unwrap transparent Svelte 5 rune wrappers (`$state(x)`, `$state.raw(x)`,
+/// `$derived(x)`, `untrack(x)`) around an initializer expression.
+pub(super) fn ts_unwrap_svelte_rune_call<'a>(mut node: Node<'a>, source: &str) -> Node<'a> {
+    for _ in 0..4 {
+        if node.kind() == "parenthesized_expression" {
+            if let Some(inner) = node.named_child(0) {
+                node = inner;
+                continue;
+            }
+            break;
+        }
+        if node.kind() == "call_expression" {
+            if let Some(callee) = node.child_by_field_name("function") {
+                if ts_is_svelte_transparent_rune_callee(callee, source) {
+                    if let Some(args) = node.child_by_field_name("arguments") {
+                        if args.named_child_count() == 1 {
+                            if let Some(arg) = args.named_child(0) {
+                                if arg.kind() != "spread_element" {
+                                    node = arg;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    }
+    node
+}
+
+/// Extract the single nominal type identifier from a TypeScript type annotation
+/// (`Foo`, `Foo | null`, `Readonly<Foo>`, `Map<K, V>` -> `Map`), refusing
+/// arrays, primitives, multi-nominal unions, tuples, and function types.
+pub(super) fn ts_nominal_type_identifier(mut node: Node, source: &str) -> Option<String> {
+    for _ in 0..8 {
+        match node.kind() {
+            "type_annotation" | "parenthesized_type" | "readonly_type" => {
+                node = node.named_child(0)?;
+            }
+            "union_type" => {
+                node = ts_single_non_nullish_union_member(node, source)?;
+            }
+            "generic_type" => {
+                let head = node
+                    .child_by_field_name("name")
+                    .or_else(|| node.named_child(0))?;
+                let head_name = get_node_text(head, source);
+                if head_name == "Readonly" {
+                    let args = node.child_by_field_name("type_arguments")?;
+                    if args.named_child_count() != 1 {
+                        return None;
+                    }
+                    node = args.named_child(0)?;
+                    continue;
+                }
+                return is_user_ident(&head_name).then_some(head_name);
+            }
+            "type_identifier" => {
+                let name = get_node_text(node, source);
+                return is_user_ident(&name).then_some(name);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// The local variable a TypeScript `variable_declarator` type annotation types:
 /// `const x: Service = ...`, `let x: Service | null = null`,
-/// `const x: Readonly<Service> = ...`, `const m: Map<K, V> = ...`.
+/// `const x: Readonly<Service> = ...`, `const m: Map<K, V> = ...`,
+/// or a Svelte 5 typed rune initializer (`let x = $state<Service>(...)`,
+/// `let x = $state.raw<Service>(...)`, `const x = $derived<Service | null>(...)`).
 pub(super) fn ts_var_bound_from_type(node: Node, source: &str) -> Option<String> {
     let (parent, type_child) = ts_climb_type_annotation(node, source)?;
     if parent.kind() != "variable_declarator" || js_node_in_anonymous_callable(parent, source) {
         return None;
     }
-    if !parent
+    let from_annotation = parent
         .child_by_field_name("type")
-        .is_some_and(|ty| ty.id() == type_child.id())
-    {
+        .is_some_and(|ty| ty.id() == type_child.id());
+    let from_svelte_rune = parent.child_by_field_name("type").is_none()
+        && type_child.kind() == "call_expression"
+        && parent
+            .child_by_field_name("value")
+            .is_some_and(|val| val.id() == type_child.id());
+    if !from_annotation && !from_svelte_rune {
         return None;
     }
     let name_node = parent

@@ -191,6 +191,19 @@ impl Resolver {
                     reassigned = true;
                     break;
                 }
+                if reference.kind == ReferenceKind::Call
+                    && family == LangFamily::JsTs
+                    && reference
+                        .initializer_shape(&ext.calls)
+                        .is_some_and(|shape| {
+                            matches!(
+                                shape.as_str(),
+                                "$state" | "$state.raw" | "$derived" | "untrack"
+                            )
+                        })
+                {
+                    continue;
+                }
                 match earliest {
                     Some((start, _)) if reference.span.start_byte > start => {}
                     Some((start, _)) if reference.span.start_byte == start => tied = true,

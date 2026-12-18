@@ -160,7 +160,13 @@ use super::*;
 /// `HeritageInterface` classified in type position, so stored Rust edges and
 /// unresolved classes are stale.
 /// (Pull request #609 stamped 26 on its branch; the wave 17 merge takes 27.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "27";
+/// 28: unwraps transparent Svelte 5 rune wrappers (`$state`, `$state.raw`,
+/// `$derived`, `untrack`) when indexing module-scope factory initializers and
+/// extends `jsts_collection_element_type` to resolve dotted member collection
+/// expressions (e.g. `tabState.tabs`, `$repoStore.recentRepos`) against
+/// extraction v138's `property_signature` `JS_ELEMENT_SLOT` facts, so stored
+/// JS/TS and Svelte edges and unresolved classes are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "28";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
