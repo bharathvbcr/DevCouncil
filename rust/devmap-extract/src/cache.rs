@@ -1203,7 +1203,15 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// primitive/slice types untyped). A v136 Rust payload omits those local and
 /// parameter types and stdlib constructor prefixes.
 /// (Pull request #609 stamped 136 on its branch; the wave 17 merge takes 137.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "137";
+/// v138 skips bare in-scope Rust generic type parameters (`function_item`,
+/// `function_signature_item`, `impl_item`, `struct_item`, `enum_item`,
+/// `union_item`, `trait_item`, `type_item`) in `maybe_push_name_reference_inner`
+/// and `function_item` `param_type_bindings`, and stops inserting Rust type
+/// parameter names into value-level `scope_locals`. A v137 Rust payload still
+/// carries those generic `ReferenceKind::Type` entries and type-parameter
+/// `scope_locals` rows, which would remain in warm caches as `LocalBinding`
+/// noise without a bump.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "138";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

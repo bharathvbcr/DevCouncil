@@ -35,6 +35,22 @@ inputs:
     description: "Optional path to Go coverprofile (mode: set/count/atomic) or LCOV coverage file for diff coverage verification"
     required: false
     default: ""
+  enforce-coverage:
+    description: "Require diff coverage measurement and block on uncovered added lines (true|false; never read from untrusted PR tree)"
+    required: false
+    default: "false"
+  min-coverage-ratio:
+    description: "Minimum added-line coverage ratio in [0.0, 1.0] when enforce-coverage is true (never read from untrusted PR tree)"
+    required: false
+    default: "0.0"
+  strict-unattributed:
+    description: "Promote outside_every_symbol blast notices to degraded checks (true|false; never read from untrusted PR tree)"
+    required: false
+    default: "false"
+  full-suite-verified:
+    description: "Optional trusted CI 40-hex commit SHA verified by full test suite fallback (must match head-sha; never read from untrusted PR tree)"
+    required: false
+    default: ""
   base-sha:
     description: "PR base commit SHA (40-hex; defaults to pull_request.base.sha)"
     required: false
@@ -225,6 +241,10 @@ runs:
         REPO_DIR: ${{ inputs.repo }}
         DCREDACT_IN: ${{ inputs.dcredact }}
         COVERAGE_IN: ${{ inputs.coverage }}
+        ENFORCE_COVERAGE: ${{ inputs.enforce-coverage }}
+        MIN_COVERAGE_RATIO: ${{ inputs.min-coverage-ratio }}
+        STRICT_UNATTRIBUTED: ${{ inputs.strict-unattributed }}
+        FULL_SUITE_VERIFIED: ${{ inputs.full-suite-verified }}
         BASE_SHA: ${{ inputs.base-sha }}
         HEAD_SHA: ${{ inputs.head-sha }}
         BUILD_INDEX: ${{ inputs.build-index }}
@@ -252,6 +272,10 @@ runs:
           --bin-dir "$BIN_DIR" \
           --dcredact "$DCREDACT_IN" \
           --coverage "$COVERAGE_IN" \
+          --enforce-coverage "$ENFORCE_COVERAGE" \
+          --min-coverage-ratio "$MIN_COVERAGE_RATIO" \
+          --strict-unattributed "$STRICT_UNATTRIBUTED" \
+          --full-suite-verified "$FULL_SUITE_VERIFIED" \
           --base "$BASE_SHA" \
           --head "$HEAD_SHA" \
           --build-index "$BUILD_INDEX" \
