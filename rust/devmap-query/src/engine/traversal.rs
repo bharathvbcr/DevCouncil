@@ -179,6 +179,38 @@ pub(super) fn indexed_traversed_edges(
     Ok(crate::access::narrow(edges, access_modes))
 }
 
+/// Sort traversed edges by shortest hop depth from the traversal starts,
+/// breaking ties by `(confidence DESC, source_file ASC, target_file ASC, source_symbol ASC)`.
+///
+/// For reverse (`impact`) walks, an edge's hop depth is one past the shortest
+/// distance to its `target_symbol` (so direct callers of a depth-0 seed sit at
+/// hop 1). For forward (`trace`) walks, it is one past the shortest distance to
+/// its `source_symbol` (so direct callees of a depth-0 seed sit at hop 1).
+pub(super) fn sort_traversed_edges_by_hop_depth(
+    edges: &mut [ResolvedEdge],
+    node_depths: &BTreeMap<String, usize>,
+    reverse: bool,
+) {
+    let hop_depth = |edge: &ResolvedEdge| -> usize {
+        let from = if reverse {
+            edge.target_symbol.as_str()
+        } else {
+            edge.source_symbol.as_str()
+        };
+        node_depths
+            .get(from)
+            .map_or(usize::MAX, |depth| depth.saturating_add(1))
+    };
+    edges.sort_by(|a, b| {
+        hop_depth(a)
+            .cmp(&hop_depth(b))
+            .then_with(|| b.confidence.0.total_cmp(&a.confidence.0))
+            .then_with(|| a.source_file.cmp(&b.source_file))
+            .then_with(|| a.target_file.cmp(&b.target_file))
+            .then_with(|| a.source_symbol.cmp(&b.source_symbol))
+    });
+}
+
 /// Traversal starts, found through the index rather than by scanning.
 ///
 /// For path and `file::symbol` queries this is identical to the
