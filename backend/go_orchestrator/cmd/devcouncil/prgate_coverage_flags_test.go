@@ -1,6 +1,7 @@
 package main
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -63,93 +64,89 @@ func TestParseEnforceCoverageTriState(t *testing.T) {
 	}
 }
 
-func TestPRGateActionRejectsInvalidCoverageAndParityFlags(t *testing.T) {
-	base := "1111111111111111111111111111111111111111"
-	head := "2222222222222222222222222222222222222222"
-	repo := t.TempDir()
+func TestPRGateActionRejectsInvalidEnforcementFlags(t *testing.T) {
+	validBase := strings.Repeat("1", 40)
+	validHead := strings.Repeat("2", 40)
+	repoDir := t.TempDir()
 
-	runWith := func(extra ...string) (int, string) {
+	baseArgs := func(extra ...string) []string {
 		args := []string{
 			"--mode", "enforce",
-			"--repo", repo,
-			"--base", base,
-			"--head", head,
+			"--repo", repoDir,
+			"--base", validBase,
+			"--head", validHead,
 		}
-		args = append(args, extra...)
-		stderr, restoreErr := swapStderr(t)
-		code := runPRGateAction(args)
-		restoreErr()
-		return code, stderr.String()
+		return append(args, extra...)
 	}
 
-	for _, bad := range []string{"", "yes", "1", "AUTO", "True"} {
-		code, errOut := runWith("--enforce-coverage", bad)
-		if code != prgate.ExitUsage {
-			t.Fatalf("--enforce-coverage=%q: exit=%d, want %d (stderr=%s)", bad, code, prgate.ExitUsage, errOut)
-		}
-		if !strings.Contains(errOut, "::error::") {
-			t.Fatalf("--enforce-coverage=%q: expected workflow error annotation, got %q", bad, errOut)
-		}
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "enforce-coverage yes", args: baseArgs("--enforce-coverage", "yes"), want: "enforce-coverage"},
+		{name: "enforce-coverage 1", args: baseArgs("--enforce-coverage", "1"), want: "enforce-coverage"},
+		{name: "enforce-coverage TRUE", args: baseArgs("--enforce-coverage", "TRUE"), want: "enforce-coverage"},
+		{name: "enforce-coverage True", args: baseArgs("--enforce-coverage", "True"), want: "enforce-coverage"},
+		{name: "enforce-coverage AUTO", args: baseArgs("--enforce-coverage", "AUTO"), want: "enforce-coverage"},
+		{name: "enforce-coverage empty", args: baseArgs("--enforce-coverage", ""), want: "enforce-coverage"},
+		{name: "advisory enforce-coverage bogus", args: []string{"--mode", "advisory", "--repo", repoDir, "--base", validBase, "--head", validHead, "--enforce-coverage", "bogus"}, want: "enforce-coverage"},
+		{name: "strict-unattributed yes", args: baseArgs("--strict-unattributed", "yes"), want: "strict-unattributed"},
+		{name: "strict-unattributed 0", args: baseArgs("--strict-unattributed", "0"), want: "strict-unattributed"},
+		{name: "strict-unattributed 1", args: baseArgs("--strict-unattributed", "1"), want: "strict-unattributed"},
+		{name: "strict-unattributed FALSE", args: baseArgs("--strict-unattributed", "FALSE"), want: "strict-unattributed"},
+		{name: "strict-unattributed TRUE", args: baseArgs("--strict-unattributed", "TRUE"), want: "strict-unattributed"},
+		{name: "strict-unattributed empty", args: baseArgs("--strict-unattributed", ""), want: "strict-unattributed"},
+		{name: "min-coverage-ratio negative", args: baseArgs("--min-coverage-ratio", "-0.1"), want: "min-coverage-ratio"},
+		{name: "min-coverage-ratio above 1", args: baseArgs("--min-coverage-ratio", "1.5"), want: "min-coverage-ratio"},
+		{name: "min-coverage-ratio NaN", args: baseArgs("--min-coverage-ratio", "NaN"), want: "min-coverage-ratio"},
+		{name: "min-coverage-ratio Inf", args: baseArgs("--min-coverage-ratio", "Inf"), want: "min-coverage-ratio"},
+		{name: "min-coverage-ratio +Inf", args: baseArgs("--min-coverage-ratio", "+Inf"), want: "min-coverage-ratio"},
+		{name: "min-coverage-ratio -Inf", args: baseArgs("--min-coverage-ratio", "-Inf"), want: "min-coverage-ratio"},
+		{name: "min-coverage-ratio non-numeric", args: baseArgs("--min-coverage-ratio", "abc"), want: "min-coverage-ratio"},
+		{name: "min-coverage-ratio empty", args: baseArgs("--min-coverage-ratio", ""), want: "min-coverage-ratio"},
+		{name: "full-suite-verified malformed", args: baseArgs("--full-suite-verified", "not-a-sha"), want: "full-suite-verified"},
+		{name: "full-suite-verified short", args: baseArgs("--full-suite-verified", "1234567890"), want: "full-suite-verified"},
+		{name: "full-suite-verified uppercase", args: baseArgs("--full-suite-verified", strings.Repeat("A", 40)), want: "full-suite-verified"},
 	}
 
-	for _, bad := range []string{"", "-0.1", "1.5", "NaN", "Inf", "-Inf", "abc"} {
-		code, errOut := runWith("--min-coverage-ratio", bad)
-		if code != prgate.ExitUsage {
-			t.Fatalf("--min-coverage-ratio=%q: exit=%d, want %d (stderr=%s)", bad, code, prgate.ExitUsage, errOut)
-		}
-		if !strings.Contains(errOut, "::error::") {
-			t.Fatalf("--min-coverage-ratio=%q: expected workflow error annotation, got %q", bad, errOut)
-		}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stderr, restoreErr := swapStderr(t)
+			code := runPRGateAction(tc.args)
+			restoreErr()
+			if code != prgate.ExitUsage {
+				t.Fatalf("expected ExitUsage (%d), got %d\nstderr=%s", prgate.ExitUsage, code, stderr.String())
+			}
+			errOut := stderr.String()
+			if !strings.Contains(errOut, "::error::") || !strings.Contains(errOut, tc.want) {
+				t.Fatalf("expected workflow error mentioning %q on stderr, got: %s", tc.want, errOut)
+			}
+		})
 	}
+}
 
-	for _, bad := range []string{"", "yes", "1", "TRUE"} {
-		code, errOut := runWith("--strict-unattributed", bad)
-		if code != prgate.ExitUsage {
-			t.Fatalf("--strict-unattributed=%q: exit=%d, want %d (stderr=%s)", bad, code, prgate.ExitUsage, errOut)
-		}
-		if !strings.Contains(errOut, "::error::") {
-			t.Fatalf("--strict-unattributed=%q: expected workflow error annotation, got %q", bad, errOut)
-		}
-	}
-
-	for _, bad := range []string{"not-a-sha", "1234", strings.Repeat("A", 40)} {
-		code, errOut := runWith("--full-suite-verified", bad)
-		if code != prgate.ExitUsage {
-			t.Fatalf("--full-suite-verified=%q: exit=%d, want %d (stderr=%s)", bad, code, prgate.ExitUsage, errOut)
-		}
-		if !strings.Contains(errOut, "::error::") {
-			t.Fatalf("--full-suite-verified=%q: expected workflow error annotation, got %q", bad, errOut)
-		}
-	}
-
-	// In advisory mode, invalid --enforce-coverage and --full-suite-verified still exit 64.
-	stderrAdv, restoreAdv := swapStderr(t)
-	codeAdv := runPRGateAction([]string{
-		"--mode", "advisory",
-		"--repo", repo,
-		"--base", base,
-		"--head", head,
-		"--enforce-coverage", "bogus",
-	})
-	restoreAdv()
-	if codeAdv != prgate.ExitUsage || !strings.Contains(stderrAdv.String(), "::error::") {
-		t.Fatalf("advisory invalid --enforce-coverage: exit=%d stderr=%q", codeAdv, stderrAdv.String())
-	}
-
-	// In off mode, non-SHA --full-suite-verified is not rejected (matches base/head off-mode handling).
-	t.Setenv("GITHUB_OUTPUT", "")
+func TestPRGateActionModeOffSkipsFullSuiteVerifiedSHAValidation(t *testing.T) {
+	repoDir := t.TempDir()
+	outDir := t.TempDir()
+	t.Setenv("GITHUB_OUTPUT", filepath.Join(t.TempDir(), "gh_out.txt"))
 	t.Setenv("GITHUB_STEP_SUMMARY", "")
-	_, restoreOffOut := swapStdout(t)
-	stderrOff, restoreOffErr := swapStderr(t)
-	codeOff := runPRGateAction([]string{
+
+	_, restoreOut := swapStdout(t)
+	stderr, restoreErr := swapStderr(t)
+	code := runPRGateAction([]string{
 		"--mode", "off",
-		"--repo", repo,
-		"--out-dir", t.TempDir(),
+		"--repo", repoDir,
+		"--workspace", repoDir,
+		"--out-dir", outDir,
+		"--post-comment", "false",
+		"--post-status", "false",
 		"--full-suite-verified", "not-a-sha",
 	})
-	restoreOffErr()
-	restoreOffOut()
-	if codeOff != prgate.ExitPass {
-		t.Fatalf("mode=off with non-SHA --full-suite-verified: exit=%d want 0 (stderr=%s)", codeOff, stderrOff.String())
+	restoreErr()
+	restoreOut()
+
+	if code != prgate.ExitPass {
+		t.Fatalf("expected mode=off to skip SHA validation and exit 0, got %d\nstderr=%s", code, stderr.String())
 	}
 }

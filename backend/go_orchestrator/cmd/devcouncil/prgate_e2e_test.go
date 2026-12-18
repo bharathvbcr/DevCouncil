@@ -1780,6 +1780,15 @@ func TestPRGateE2EActionCoverageEnforcementModes(t *testing.T) {
 	if rep1.Outcome != prgate.OutcomeFailure {
 		t.Fatalf("enforce + coverage + default(auto) outcome=%q want failure", rep1.Outcome)
 	}
+	foundBlockingCov := false
+	for _, f := range rep1.Findings {
+		if f.GapType == "diff_not_exercised" && f.Blocking && f.Path == "app.go" {
+			foundBlockingCov = true
+		}
+	}
+	if !foundBlockingCov {
+		t.Fatalf("expected blocking diff_not_exercised finding with default(auto), got %+v", rep1.Findings)
+	}
 
 	// 2. Explicit --enforce-coverage auto with mode=enforce + --coverage blocks uncovered lines (exit 1).
 	code2, _, out2 := runAction("--mode", "enforce", "--coverage", covFile, "--enforce-coverage", "auto")
@@ -1794,6 +1803,15 @@ func TestPRGateE2EActionCoverageEnforcementModes(t *testing.T) {
 	}
 	if rep3.Outcome != prgate.OutcomeSuccess {
 		t.Fatalf("enforce + coverage + false outcome=%q want success", rep3.Outcome)
+	}
+	foundAdvisoryCov := false
+	for _, f := range rep3.Findings {
+		if f.GapType == "diff_not_exercised" && !f.Blocking && f.Path == "app.go" {
+			foundAdvisoryCov = true
+		}
+	}
+	if !foundAdvisoryCov {
+		t.Fatalf("expected non-blocking diff_not_exercised finding with --enforce-coverage false, got %+v", rep3.Findings)
 	}
 
 	// 4. --mode advisory + --coverage + --enforce-coverage auto does not block (exit 0).
@@ -1930,12 +1948,33 @@ esac
 		t.Fatalf("action --strict-unattributed true exit=%d want 2", code1)
 	}
 
-	// 2. impact_incomplete with --full-suite-verified <head> passes (exit 0) with fallback applied.
+	// 2. impact_incomplete without --full-suite-verified fails closed (exit 2), with --full-suite-verified <head> passes (exit 0),
+	//    and with a mismatched --full-suite-verified SHA fails closed (exit 2).
 	truncBlast := `{"change":"` + base + `..` + head + `","complete":false,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[{"file_path":"app.go","qualified_name":"app.go::Run","start_line":1,"end_line":3}],"impacted":[],"tests":[],"unattributed":[],"unavailable":[{"kind":"impact_incomplete","depth":3,"reached":250}]}`
 	truncBinDir := makeActionBinDir(truncBlast)
-	outDir2 := t.TempDir()
 	t.Setenv("GITHUB_OUTPUT", "")
 	t.Setenv("GITHUB_STEP_SUMMARY", "")
+	_, restoreOut2a := swapStdout(t)
+	_, restoreErr2a := swapStderr(t)
+	code2a := dispatch([]string{
+		"pr-gate", "action",
+		"--mode", "enforce",
+		"--repo", repo,
+		"--workspace", repo,
+		"--bin-dir", truncBinDir,
+		"--base", base,
+		"--head", head,
+		"--out-dir", t.TempDir(),
+		"--post-comment", "false",
+		"--post-status", "false",
+	})
+	restoreErr2a()
+	restoreOut2a()
+	if code2a != prgate.ExitError {
+		t.Fatalf("action impact_incomplete without --full-suite-verified exit=%d want 2", code2a)
+	}
+
+	outDir2 := t.TempDir()
 	_, restoreOut2 := swapStdout(t)
 	_, restoreErr2 := swapStderr(t)
 	code2 := dispatch([]string{
@@ -1962,5 +2001,26 @@ esac
 	}
 	if !rep2.FullSuiteVerified || rep2.FullSuiteFallback != prgate.FullSuiteFallbackApplied {
 		t.Fatalf("expected FullSuiteFallbackApplied, got %+v", rep2)
+	}
+
+	_, restoreOut2b := swapStdout(t)
+	_, restoreErr2b := swapStderr(t)
+	code2b := dispatch([]string{
+		"pr-gate", "action",
+		"--mode", "enforce",
+		"--repo", repo,
+		"--workspace", repo,
+		"--bin-dir", truncBinDir,
+		"--base", base,
+		"--head", head,
+		"--out-dir", t.TempDir(),
+		"--full-suite-verified", strings.Repeat("a", 40),
+		"--post-comment", "false",
+		"--post-status", "false",
+	})
+	restoreErr2b()
+	restoreOut2b()
+	if code2b != prgate.ExitError {
+		t.Fatalf("action impact_incomplete with mismatched --full-suite-verified exit=%d want 2", code2b)
 	}
 }

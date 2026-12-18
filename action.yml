@@ -36,19 +36,19 @@ inputs:
     required: false
     default: ""
   enforce-coverage:
-    description: "Diff coverage enforcement mode: auto (enforce when mode=enforce and coverage is set), true (always enforce and fail closed if unmeasured), or false (informational only)"
+    description: "Diff coverage enforcement mode: auto (enforce when mode=enforce and coverage is set), true (always enforce and fail closed if unmeasured), or false (informational only; never read from untrusted PR tree)"
     required: false
     default: "auto"
   min-coverage-ratio:
-    description: "Minimum added-line coverage ratio in [0.0, 1.0] when diff coverage enforcement is enabled"
+    description: "Minimum added-line coverage ratio in [0.0, 1.0] when diff coverage enforcement is enabled (never read from untrusted PR tree)"
     required: false
     default: "0.0"
   strict-unattributed:
-    description: "Promote outside_every_symbol blast notices to degraded checks (true or false)"
+    description: "Promote outside_every_symbol blast notices to degraded checks (true|false; never read from untrusted PR tree)"
     required: false
     default: "false"
   full-suite-verified:
-    description: "Trusted CI 40-hex commit SHA verified by full test suite fallback (must match head-sha; never read from untrusted PR tree)"
+    description: "Optional trusted CI 40-hex commit SHA verified by full test suite fallback (must match head-sha; never read from untrusted PR tree)"
     required: false
     default: ""
   base-sha:
