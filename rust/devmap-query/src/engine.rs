@@ -2172,17 +2172,18 @@ path, or `file::symbol` for both `from` and `to`"
         targets: &[String],
         starts: &[(String, String)],
     ) -> anyhow::Result<NamesakeRead> {
-        // name → the families of the starts that carry it; empty = unknown.
-        let mut wanted: BTreeMap<String, BTreeSet<LangFamily>> = BTreeMap::new();
+        // name → (families of the starts that carry it, concrete (symbol, file) pairs).
+        type NamesakeStartInfo = (BTreeSet<LangFamily>, Vec<(String, String)>);
+        type WantedNamesake = (String, BTreeSet<LangFamily>, Vec<(String, String)>);
+        let mut wanted: BTreeMap<String, NamesakeStartInfo> = BTreeMap::new();
         for (symbol, file) in starts {
             if !symbol.contains("::") {
                 continue; // a file node: it is not called by name
             }
             if let Some(name) = bare_callee_name(symbol) {
-                wanted
-                    .entry(name.to_string())
-                    .or_default()
-                    .insert(family_of_path(file));
+                let entry = wanted.entry(name.to_string()).or_default();
+                entry.0.insert(family_of_path(file));
+                entry.1.push((symbol.clone(), file.clone()));
             }
         }
         if wanted.is_empty() {
@@ -2203,7 +2204,11 @@ path, or `file::symbol` for both `from` and `to`"
                     | crate::query_match::StartQuery::Nothing => (None, BTreeSet::new()),
                 };
                 if let Some(name) = name {
-                    wanted.entry(name.to_string()).or_default().extend(families);
+                    wanted
+                        .entry(name.to_string())
+                        .or_default()
+                        .0
+                        .extend(families);
                 }
             }
             if wanted.is_empty() {
@@ -2211,13 +2216,227 @@ path, or `file::symbol` for both `from` and `to`"
             }
         }
         let names_not_checked = wanted.len().saturating_sub(MAX_NAMESAKE_NAMES);
-        let wanted: Vec<(String, BTreeSet<LangFamily>)> =
-            wanted.into_iter().take(MAX_NAMESAKE_NAMES).collect();
-        let names: Vec<String> = wanted.iter().map(|(name, _)| name.clone()).collect();
+        let wanted: Vec<WantedNamesake> = wanted
+            .into_iter()
+            .take(MAX_NAMESAKE_NAMES)
+            .map(|(name, (families, sym_files))| (name, families, sym_files))
+            .collect();
+        let names: Vec<String> = wanted.iter().map(|(name, _, _)| name.clone()).collect();
         self.cancel.check()?;
-        let Some(mut found) =
-            self.store
-                .unresolved_sites_naming(generation, &names, MAX_NAMESAKE_SITES_PER_NAME)?
+
+        let has_concrete_starts = wanted.iter().any(|(_, _, sf)| !sf.is_empty());
+        if has_concrete_starts {
+            if let Some(scoped_index) = self.store.scoped_attribution_index(generation)? {
+                let mut sym_names = Vec::new();
+                let mut target_files = Vec::new();
+                for (_, _, sym_files) in &wanted {
+                    for (sym, file) in sym_files {
+                        sym_names.push(sym.clone());
+                        target_files.push(file.clone());
+                    }
+                }
+                let manifests = self.store.package_manifests_for_generation(generation)?;
+                let Some(export_map) = self
+                    .store
+                    .symbol_export_status_at_generation(generation, &sym_names)?
+                else {
+                    return Ok(NamesakeRead::GenerationGone);
+                };
+                let Some(importers) = self
+                    .store
+                    .importing_files_for_targets(generation, &target_files)?
+                else {
+                    return Ok(NamesakeRead::GenerationGone);
+                };
+
+                let mut scopes_by_name: BTreeMap<
+                    String,
+                    BTreeSet<(devmap_store::AttributionScopeKind, String)>,
+                > = BTreeMap::new();
+                let mut overflow_names: Vec<String> = Vec::new();
+                let mut bucket_sites_by_name: BTreeMap<
+                    String,
+                    Vec<devmap_store::ScopedAttributionSite>,
+                > = BTreeMap::new();
+
+                for (name, _, sym_files) in &wanted {
+                    let mut allowed = BTreeSet::new();
+                    for (sym, file) in sym_files {
+                        let is_exported = export_map.get(sym.as_str()).copied().unwrap_or(true);
+                        allowed.extend(gaps::allowed_scopes_for_symbol(
+                            file,
+                            is_exported,
+                            &manifests,
+                            &importers,
+                        ));
+                    }
+                    let mut seen = BTreeSet::new();
+                    let mut sites = Vec::new();
+                    let mut has_overflow = false;
+                    for (scope_kind, scope_id) in &allowed {
+                        let Some(bucket) = scoped_index.get(*scope_kind, scope_id, name) else {
+                            continue;
+                        };
+                        if bucket.is_truncated() {
+                            has_overflow = true;
+                        }
+                        for site in &bucket.sites {
+                            if seen.insert((
+                                site.source_file.clone(),
+                                site.source_symbol.clone(),
+                                site.receiver.clone(),
+                                site.classification.clone(),
+                            )) {
+                                sites.push(site.clone());
+                            }
+                        }
+                    }
+                    if has_overflow {
+                        overflow_names.push(name.clone());
+                    } else {
+                        bucket_sites_by_name.insert(name.clone(), sites);
+                    }
+                    scopes_by_name.insert(name.clone(), allowed);
+                }
+
+                let mut overflow_found = if overflow_names.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    let Some(found) = self.store.unattributed_sites_naming(
+                        generation,
+                        &overflow_names,
+                        MAX_NAMESAKE_SITES_PER_NAME,
+                    )?
+                    else {
+                        return Ok(NamesakeRead::GenerationGone);
+                    };
+                    found
+                };
+
+                let mut namesakes = UnresolvedNamesakes {
+                    generation_id: generation,
+                    names_not_checked,
+                    ..UnresolvedNamesakes::default()
+                };
+                for (name, families, _) in wanted {
+                    let allowed = scopes_by_name.get(&name);
+                    if let Some((rows, truncated)) = overflow_found.remove(&name) {
+                        namesakes.truncated |= truncated;
+                        for row in rows {
+                            if let Some(stacked) = self.stacked {
+                                let src = Path::new(&row.source_file);
+                                if stacked.overlay().is_file_tombstoned(src)
+                                    || stacked.overlay().modified_files.contains_key(src)
+                                {
+                                    continue;
+                                }
+                            }
+                            if let Some(allowed) = allowed {
+                                if !gaps::site_in_allowed_scopes(
+                                    &row.source_file,
+                                    &manifests,
+                                    allowed,
+                                ) {
+                                    if !families.is_empty() {
+                                        let site_family = family_of_path(&row.source_file);
+                                        if !families
+                                            .iter()
+                                            .any(|target| site_family.admits(*target))
+                                        {
+                                            namesakes.other_language_sites += 1;
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            let withheld = devmap_extract::secret::is_secret_path(&row.source_file)
+                                .then(|| devmap_extract::secret::WITHHELD_SECRET_PATH.to_string());
+                            let receiver = match (&withheld, row.receiver) {
+                                (Some(_), Some(_)) => Some(String::new()),
+                                (_, receiver) => receiver,
+                            };
+                            namesakes.sites.push(UnresolvedSite {
+                                source_file: row.source_file,
+                                source_symbol: row.source_symbol,
+                                callee_name: name.clone(),
+                                receiver,
+                                classification: row.classification,
+                                withheld,
+                            });
+                        }
+                    } else if let Some(sites) = bucket_sites_by_name.remove(&name) {
+                        for site in sites {
+                            if let Some(stacked) = self.stacked {
+                                let src = Path::new(&site.source_file);
+                                if stacked.overlay().is_file_tombstoned(src)
+                                    || stacked.overlay().modified_files.contains_key(src)
+                                {
+                                    continue;
+                                }
+                            }
+                            let withheld = devmap_extract::secret::is_secret_path(
+                                &site.source_file,
+                            )
+                            .then(|| devmap_extract::secret::WITHHELD_SECRET_PATH.to_string());
+                            let receiver = match (&withheld, site.receiver) {
+                                (Some(_), Some(_)) => Some(String::new()),
+                                (_, receiver) => receiver,
+                            };
+                            namesakes.sites.push(UnresolvedSite {
+                                source_file: site.source_file,
+                                source_symbol: site.source_symbol,
+                                callee_name: name.clone(),
+                                receiver,
+                                classification: site.classification,
+                                withheld,
+                            });
+                        }
+                        if !families.is_empty() {
+                            for (key, bucket) in scoped_index.outer_buckets_for_callee(&name) {
+                                if allowed.is_some_and(|a| {
+                                    a.contains(&(key.scope_kind, key.scope_id.clone()))
+                                }) {
+                                    continue;
+                                }
+                                let mut non_admitted = 0usize;
+                                for site in &bucket.sites {
+                                    if let Some(stacked) = self.stacked {
+                                        let src = Path::new(&site.source_file);
+                                        if stacked.overlay().is_file_tombstoned(src)
+                                            || stacked.overlay().modified_files.contains_key(src)
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                    let site_family = family_of_path(&site.source_file);
+                                    if !families.iter().any(|target| site_family.admits(*target)) {
+                                        non_admitted += 1;
+                                    }
+                                }
+                                if non_admitted > 0 {
+                                    namesakes.other_language_sites += non_admitted;
+                                    if key.scope_kind == devmap_store::AttributionScopeKind::Lang {
+                                        namesakes.other_language_sites +=
+                                            bucket.overflow_count as usize;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    namesakes.names.push(name);
+                }
+                return Ok(NamesakeRead::Read(namesakes));
+            }
+        }
+
+        // Deterministic fallback for pre-v43 generations, generations without
+        // v43 bucket rows, or start-less queries: read only unattributed sites
+        // (never explained classes) with fail-closed LangFamily scoping.
+        let Some(mut found) = self.store.unattributed_sites_naming(
+            generation,
+            &names,
+            MAX_NAMESAKE_SITES_PER_NAME,
+        )?
         else {
             return Ok(NamesakeRead::GenerationGone);
         };
@@ -2226,7 +2445,7 @@ path, or `file::symbol` for both `from` and `to`"
             names_not_checked,
             ..UnresolvedNamesakes::default()
         };
-        for (name, families) in wanted {
+        for (name, families, _) in wanted {
             let (rows, truncated) = found.remove(&name).unwrap_or_default();
             namesakes.truncated |= truncated;
             for row in rows {
