@@ -3399,7 +3399,7 @@ Candidate list to verify, not a delete list.",
                 "total": {"type": "integer"},
                 "truncated": {"type": "boolean"},
                 "walk_incomplete": {"type": ["string", "null"],
-                    "description": "Present only when the producer stopped early — distinct from budget truncation."},
+                    "description": "Present when the outline may be incomplete due to partial parses, failed/fallback/skipped parses, declaration gaps, or early stops — distinct from budget truncation."},
                 "recovery": recovery_schema()
             },
             "required": ["index_state", "source_freshness", "file", "presence", "items", "shown", "hidden", "total", "truncated"],
