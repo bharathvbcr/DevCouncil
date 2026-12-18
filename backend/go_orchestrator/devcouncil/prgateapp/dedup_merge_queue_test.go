@@ -545,8 +545,13 @@ func TestGraphQLBatchedMergeQueueExcludesAllQueuedPRsAndSucceeds(t *testing.T) {
 		APIBase:    ghSrv.URL,
 		Now:        func() time.Time { return time.Unix(1_700_000_000, 0) },
 	}
+	fakeDevMap := filepath.Join(t.TempDir(), "fake-devmap")
+	if err := os.WriteFile(fakeDevMap, []byte("#!/bin/sh\nprintf '{\"status\":\"clean\",\"verified\":true,\"csr_graph_available\":true,\"has_conflicts\":false,\"targets_requested\":2,\"targets_analyzed\":2}'\n"), 0o755); err != nil {
+		t.Fatalf("write fake devmap: %v", err)
+	}
 	cliRunner := &CLIRunner{
 		DevCouncilBin: writeFakeDevCouncil(t),
+		DevMapBin:     fakeDevMap,
 		Timeout:       30 * time.Second,
 	}
 	srv := NewServer(ServerConfig{
@@ -1187,8 +1192,13 @@ func TestStaleSiblingBranchUsesOwnMergeBaseWithZeroFalseConflicts(t *testing.T) 
 		orphanHeadSHA := fx.commitFile("orphan.go", "package orphan\n", "orphan commit")
 		fx.pushAll()
 
+		fakeDevMap := filepath.Join(t.TempDir(), "fake-devmap")
+		if err := os.WriteFile(fakeDevMap, []byte("#!/bin/sh\nprintf '{\"status\":\"clean\",\"verified\":true,\"csr_graph_available\":true,\"has_conflicts\":false,\"targets_requested\":2,\"targets_analyzed\":2}'\n"), 0o755); err != nil {
+			t.Fatalf("write fake devmap: %v", err)
+		}
 		runner := &CLIRunner{
 			DevCouncilBin:     writeFakeDevCouncil(t),
+			DevMapBin:         fakeDevMap,
 			Timeout:           30 * time.Second,
 			InitialFetchDepth: 3,
 			MaxFetchDepth:     50,
@@ -1345,10 +1355,13 @@ func TestWebhookCheckRunsPublishMergeQueuePlanForPullRequestAndMergeGroup(t *tes
 			waitIdle(t, srv)
 
 			completed := gh.allCompletedCheckRuns()
-			for _, wantName := range []string{CheckRunName, VerifyCheckRunName, DedupCheckRunName} {
+			for _, wantName := range []string{CheckRunName, VerifyCheckRunName} {
 				if completed[wantName].Conclusion != "success" {
 					t.Fatalf("%s conclusion=%q, want success", wantName, completed[wantName].Conclusion)
 				}
+			}
+			if completed[DedupCheckRunName].Conclusion != "failure" {
+				t.Fatalf("%s conclusion=%q, want failure on conflicting merge-queue plan", DedupCheckRunName, completed[DedupCheckRunName].Conclusion)
 			}
 			summary := completed[DedupCheckRunName].Output.Summary
 			for _, want := range []string{
@@ -1382,6 +1395,9 @@ func TestWebhookCheckRunsPublishMergeQueuePlanForPullRequestAndMergeGroup(t *tes
 			DegradedReason: "CSR graph sidecar unavailable",
 		},
 	})
+	if degradedCR.Conclusion != "failure" {
+		t.Fatalf("expected degraded planner to conclude failure, got %q", degradedCR.Conclusion)
+	}
 	if !strings.Contains(degradedCR.Output.Summary, "`degraded` (verified: `false`)") {
 		t.Fatalf("expected degraded planner banner in summary, got:\n%s", degradedCR.Output.Summary)
 	}
