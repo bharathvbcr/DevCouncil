@@ -16,7 +16,7 @@
 //!   lock.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,13 +25,17 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::Subcommand;
 use devmap_extract::paths::{csr_path_for_store, state_dir};
+use devmap_resolve::resolver::{resolution_reuse_dir_name, RESOLUTION_REUSE_EPOCH};
 use devmap_store::seed::{self, SQLITE_SIDECARS};
 use devmap_store::{current_git_head, Store, CURRENT_SCHEMA_VERSION};
+use sha2::{Digest, Sha256};
 
 use crate::cache_archive::{
     decrypt_cache_archive, encrypt_cache_archive, gzip_compress, hmac_sha256_raw,
-    is_dmc1_container, unpack_tar_gz_strict, validate_archive_entry_path, write_tar_bounded,
-    zeroize_bytes, SecretBytes, CACHE_FORMAT_VERSION, MAX_COMPRESSED_ARCHIVE_BYTES,
+    is_dmc1_container, is_dmc2_container, is_encrypted_container, unpack_dmc2_tar_zstd_streaming,
+    unpack_tar_gz_strict, validate_archive_entry_path, write_tar_bounded, zeroize_bytes,
+    Dmc2TarZstdWriter, SecretBytes, CACHE_FORMAT_VERSION, DMC2_DEFAULT_CHUNK_SIZE,
+    MAX_COMPRESSED_ARCHIVE_BYTES, MAX_DMC2_COMPRESSED_BYTES, MAX_DMC2_UNCOMPRESSED_BYTES,
     MAX_UNCOMPRESSED_ARCHIVE_BYTES,
 };
 use crate::cli::{root_parser, Cli};
@@ -49,8 +53,51 @@ pub const CACHE_SIGNING_KEY_ENV: &str = "DEVMAP_CACHE_SIGNING_KEY";
 /// from env, never argv, zeroized after use). Required for remote push/pull.
 pub const CACHE_ENCRYPTION_KEY_ENV: &str = "DEVMAP_CACHE_ENCRYPTION_KEY";
 /// Optional environment variable allowing operators to lower or tune the
-/// uncompressed cache payload ceiling within `1..=MAX_UNCOMPRESSED_ARCHIVE_BYTES`.
+/// uncompressed legacy DMC1 / `.tar.gz` payload ceiling within `1..=MAX_UNCOMPRESSED_ARCHIVE_BYTES`.
 pub const CACHE_MAX_UNCOMPRESSED_BYTES_ENV: &str = "DEVMAP_CACHE_MAX_UNCOMPRESSED_BYTES";
+/// Optional environment variable selecting the container format written by
+/// `devmap cache pack` and `devmap cache push` (`dmc1` or `dmc2`; default `dmc2`).
+pub const CACHE_FORMAT_ENV: &str = "DEVMAP_CACHE_FORMAT";
+
+/// Encrypted container format written by `devmap cache pack` / `push`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CacheContainerFormat {
+    Dmc1,
+    Dmc2,
+}
+
+impl CacheContainerFormat {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dmc1 => "dmc1",
+            Self::Dmc2 => "dmc2",
+        }
+    }
+}
+
+fn resolve_cache_container_format(
+    explicit: Option<CacheContainerFormat>,
+) -> Result<CacheContainerFormat> {
+    if let Some(fmt) = explicit {
+        return Ok(fmt);
+    }
+    match std::env::var(CACHE_FORMAT_ENV) {
+        Err(std::env::VarError::NotPresent) => Ok(CacheContainerFormat::Dmc2),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("{CACHE_FORMAT_ENV} must be valid UTF-8")
+        }
+        Ok(raw) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            match trimmed.as_str() {
+                "" | "dmc2" => Ok(CacheContainerFormat::Dmc2),
+                "dmc1" => Ok(CacheContainerFormat::Dmc1),
+                other => bail!(
+                    "unsupported {CACHE_FORMAT_ENV} value {other:?} (expected \"dmc1\" or \"dmc2\")"
+                ),
+            }
+        }
+    }
+}
 
 /// Scope for remote relay cache bundles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -85,10 +132,10 @@ pub(crate) struct Args {
 
 #[derive(Subcommand)]
 pub(crate) enum CacheAction {
-    /// Pack the local store and CSR/extract-cache sidecars into an encrypted DMC1
+    /// Pack the local store and CSR/extract-cache sidecars into an encrypted DMC2/DMC1
     /// (or local `--allow-plaintext` `.tar.gz`) archive.
     Pack {
-        /// Destination archive path (.tar.gz / .dmc1).
+        /// Destination archive path (.dmc2 / .dmc1 / .tar.gz).
         #[arg(long, value_parser = root_parser())]
         out: PathBuf,
         /// Optional explicit 64-hex repository hash (defaults to SHA-256 of canonical repo root).
@@ -101,6 +148,10 @@ pub(crate) enum CacheAction {
         /// Allow writing an unencrypted local-only `.tar.gz` when `DEVMAP_CACHE_ENCRYPTION_KEY` is unset.
         #[arg(long, default_value_t = false)]
         allow_plaintext: bool,
+        /// Encrypted container format (`dmc2` streaming zstd+chunked AEAD, or legacy `dmc1`).
+        /// Falls back to DEVMAP_CACHE_FORMAT (default: dmc2).
+        #[arg(long, value_enum)]
+        format: Option<CacheContainerFormat>,
     },
     /// Verify and atomically unpack an encrypted DMC1 (or `--allow-plaintext` `.tar.gz`)
     /// cache archive into this repository's store.
@@ -145,6 +196,10 @@ pub(crate) enum CacheAction {
         /// Explicitly opt in to uploading indexed string literals in plaintext (stripped by default).
         #[arg(long, default_value_t = false)]
         include_literals: bool,
+        /// Encrypted container format (`dmc2` streaming zstd+chunked AEAD, or legacy `dmc1`).
+        /// Falls back to DEVMAP_CACHE_FORMAT (default: dmc2).
+        #[arg(long, value_enum)]
+        format: Option<CacheContainerFormat>,
     },
     /// Pull, verify SHA-256, and atomically unpack a cache bundle via GitPulse Relay.
     Pull {
@@ -728,24 +783,40 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
             repo_hash,
             include_literals,
             allow_plaintext,
+            format,
         } => {
             let repo_root_hash = resolve_repo_hash(&root, repo_hash.as_deref())?;
-            let (archive_bytes, manifest, archive_sha256) = pack_store_to_bytes_with_policy(
+            let container_format = resolve_cache_container_format(*format)?;
+            let enc_key = read_optional_cache_encryption_key()?;
+            ensure_parent(out)?;
+            let parent = out.parent().unwrap_or_else(|| Path::new("."));
+            let name = out
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("cache.dmc2");
+            let tmp_out = parent.join(format!(".{name}.tmp-{}", next_unique_suffix()));
+            let _tmp_guard = FileCleanupGuard(tmp_out.clone());
+            let (manifest, archive_bytes_len, archive_sha256) = pack_store_to_file_inner(
                 &root,
                 &db_path,
                 &repo_root_hash,
                 *include_literals,
+                enc_key.as_ref(),
                 *allow_plaintext,
+                container_format,
+                &tmp_out,
             )?;
-            let encrypted = is_dmc1_container(&archive_bytes);
-            ensure_parent(out)?;
-            write_file_atomic(out, &archive_bytes)?;
+            let magic = read_magic4(&tmp_out)?;
+            let encrypted = is_encrypted_container(&magic);
+            std::fs::rename(&tmp_out, out)
+                .with_context(|| format!("cannot place {} atomically", out.display()))?;
             let payload = serde_json::json!({
                 "action": "pack",
                 "out": out,
-                "bytes": archive_bytes.len(),
+                "bytes": archive_bytes_len,
                 "sha256": archive_sha256,
                 "encrypted": encrypted,
+                "container_format": if is_dmc2_container(&magic) { "dmc2" } else if is_dmc1_container(&magic) { "dmc1" } else { "plaintext" },
                 "schema_version": manifest.schema_version,
                 "format_version": manifest.format_version,
                 "resolution_reuse_epoch": manifest.resolution_reuse_epoch,
@@ -761,7 +832,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
                 outln!(
                     "packed {} ({} bytes, sha256 {}, encrypted={}, {} entries, schema {})",
                     out.display(),
-                    archive_bytes.len(),
+                    archive_bytes_len,
                     &archive_sha256[..12],
                     encrypted,
                     manifest.entries.len(),
@@ -783,28 +854,34 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
                 "cache archive {} is not a regular file",
                 input.display()
             );
+            let magic = read_magic4(input)?;
+            let encrypted = is_encrypted_container(&magic);
+            let max_input = if is_dmc2_container(&magic) {
+                MAX_DMC2_COMPRESSED_BYTES
+            } else {
+                MAX_COMPRESSED_ARCHIVE_BYTES as u64
+            };
             ensure!(
-                meta.len() <= MAX_COMPRESSED_ARCHIVE_BYTES as u64,
-                "cache archive {} ({} bytes) exceeds maximum allowed compressed size of {} bytes",
+                meta.len() <= max_input,
+                "cache archive {} ({} bytes) exceeds maximum allowed size of {} bytes",
                 input.display(),
                 meta.len(),
-                MAX_COMPRESSED_ARCHIVE_BYTES
+                max_input
             );
             let expected_repo_hash = Some(resolve_repo_hash(&root, repo_hash.as_deref())?);
-            let archive_bytes = std::fs::read(input)
-                .with_context(|| format!("cannot read cache archive {}", input.display()))?;
-            let encrypted = is_dmc1_container(&archive_bytes);
-            let archive_sha256 = sha256_hex(&archive_bytes);
-            let manifest = unpack_bytes_into_store_opts(
+            let (_, archive_sha256) = sha256_file_streaming(input)?;
+            let enc_key = read_optional_cache_encryption_key()?;
+            let manifest = unpack_file_into_store_inner(
                 &root,
                 &db_path,
-                &archive_bytes,
+                input,
                 &UnpackOptions {
                     expected_repo_hash,
                     allow_foreign_repo: *allow_foreign_repo,
                     require_git_head: *require_git_head,
                     allow_plaintext: *allow_plaintext,
                 },
+                enc_key.as_ref(),
             )?;
             let local_head = current_git_head(&root).unwrap_or_default();
             let git_head_matches = !local_head.is_empty() && local_head == manifest.git_head;
@@ -915,11 +992,13 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
             space_id,
             repo_hash,
             include_literals,
+            format,
         } => {
             let token = read_relay_token()?;
             let resolved_relay_url = resolve_relay_url(relay_url.as_deref())?;
             let repo_root_hash = resolve_repo_hash(&root, repo_hash.as_deref())?;
-            let report = push_cache_opts(
+            let container_format = resolve_cache_container_format(*format)?;
+            let report = push_cache_opts_with_format(
                 &root,
                 &db_path,
                 &resolved_relay_url,
@@ -928,6 +1007,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
                 &repo_root_hash,
                 &token,
                 *include_literals,
+                container_format,
             )?;
             let payload = serde_json::json!({
                 "action": "push",
@@ -1310,11 +1390,158 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Validate a `resolution-reuse-*` directory name under the state directory.
+///
+/// Accepts both legacy numeric directories (`resolution-reuse-<digits>`) and
+/// format-qualified directories (`resolution-reuse-<digits>-<format>`, the
+/// format being lowercase ASCII letters and digits),
+/// matching `devmap_resolve::resolver::resolution_reuse_dir_name()`.
+pub(crate) fn is_valid_reuse_dir_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("resolution-reuse-") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    match rest.split_once('-') {
+        None => rest.bytes().all(|b| b.is_ascii_digit()),
+        Some((epoch, fmt)) => {
+            !epoch.is_empty()
+                && epoch.bytes().all(|b| b.is_ascii_digit())
+                && !fmt.is_empty()
+                && fmt
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        }
+    }
+}
+
+struct HashingWriter<W: Write> {
+    inner: W,
+    hasher: Sha256,
+    bytes_written: u64,
+}
+
+impl<W: Write> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes_written: 0,
+        }
+    }
+
+    fn finish(mut self) -> io::Result<(W, u64, String)> {
+        self.inner.flush()?;
+        let digest = format!("{:x}", self.hasher.finalize());
+        Ok((self.inner, self.bytes_written, digest))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.bytes_written = self.bytes_written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn sha256_file_streaming(path: &Path) -> Result<(u64, String)> {
+    let mut f = std::fs::File::open(path)
+        .with_context(|| format!("cannot open {} for SHA-256", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((total, format!("{:x}", hasher.finalize())))
+}
+
+fn read_magic4(path: &Path) -> Result<[u8; 4]> {
+    let mut f = std::fs::File::open(path)
+        .with_context(|| format!("cannot open {} to inspect container header", path.display()))?;
+    let mut magic = [0u8; 4];
+    let mut got = 0usize;
+    while got < 4 {
+        match f.read(&mut magic[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(magic)
+}
+
+fn open_private_new_file(path: &Path) -> Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .with_context(|| format!("cannot create private staging file {}", path.display()))
+}
+
+fn create_private_stage_dir(parent: &Path, prefix: &str) -> Result<PathBuf> {
+    let dir = parent.join(format!(".{prefix}-{}", next_unique_suffix()));
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir)
+        .with_context(|| format!("cannot create private staging directory {}", dir.display()))?;
+    Ok(dir)
+}
+
+fn move_or_copy_file_atomic(src: &Path, target: &Path) -> Result<()> {
+    if std::fs::rename(src, target).is_ok() {
+        return Ok(());
+    }
+    // Cross-device fallback: stream-copy into a private sibling temp file and rename.
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cache.bin");
+    let tmp = parent.join(format!(".{name}.tmp-{}", next_unique_suffix()));
+    let _guard = FileCleanupGuard(tmp.clone());
+    {
+        let mut reader = std::fs::File::open(src)?;
+        let mut writer = open_private_new_file(&tmp)?;
+        io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+    }
+    std::fs::rename(&tmp, target)
+        .with_context(|| format!("cannot place {} atomically", target.display()))?;
+    let _ = std::fs::remove_file(src);
+    Ok(())
+}
+
 /// Pack a repository's SQLite store, CSR sidecar, and extract/resolution caches
-/// into an authenticated encrypted `DMC1` container (or plaintext `.tar.gz` only
+/// into an authenticated encrypted `DMC2` / `DMC1` container (or plaintext `.tar.gz` only
 /// when `allow_plaintext` is true and `DEVMAP_CACHE_ENCRYPTION_KEY` is unset).
 /// Strips source string literals by default (pass `include_literals = true` to retain them).
-/// Test-only shorthand; the `cache` command calls [`pack_store_to_bytes_with_policy`].
+/// Test-only shorthand; the `cache` command calls [`pack_store_to_file_inner`].
 #[cfg(test)]
 pub fn pack_store_to_bytes(
     root: &Path,
@@ -1342,6 +1569,7 @@ pub fn pack_store_to_bytes_with_policy(
     allow_plaintext: bool,
 ) -> Result<(Vec<u8>, CacheManifest, String)> {
     let enc_key = read_optional_cache_encryption_key()?;
+    let format = resolve_cache_container_format(None)?;
     pack_store_to_bytes_inner(
         root,
         db_path,
@@ -1349,6 +1577,7 @@ pub fn pack_store_to_bytes_with_policy(
         include_literals,
         enc_key.as_ref(),
         allow_plaintext,
+        format,
     )
 }
 
@@ -1359,7 +1588,41 @@ fn pack_store_to_bytes_inner(
     include_literals: bool,
     encryption_key: Option<&SecretBytes>,
     allow_plaintext: bool,
+    format: CacheContainerFormat,
 ) -> Result<(Vec<u8>, CacheManifest, String)> {
+    let tmp_dir = create_private_temp_dir()?;
+    let _cleanup = DirCleanupGuard(tmp_dir.clone());
+    let dest = tmp_dir.join("archive.bin");
+    let (manifest, _bytes_len, archive_sha256) = pack_store_to_file_inner(
+        root,
+        db_path,
+        repo_root_hash,
+        include_literals,
+        encryption_key,
+        allow_plaintext,
+        format,
+        &dest,
+    )?;
+    let archive_bytes = std::fs::read(&dest)?;
+    Ok((archive_bytes, manifest, archive_sha256))
+}
+
+enum PackEntrySource {
+    Bytes(Vec<u8>),
+    File { path: PathBuf, size: u64 },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_store_to_file_inner(
+    root: &Path,
+    db_path: &Path,
+    repo_root_hash: &str,
+    include_literals: bool,
+    encryption_key: Option<&SecretBytes>,
+    allow_plaintext: bool,
+    format: CacheContainerFormat,
+    dest_path: &Path,
+) -> Result<(CacheManifest, u64, String)> {
     let repo_root_hash = validate_hex64(repo_root_hash, "repo_root_hash")?;
     if encryption_key.is_none() && !allow_plaintext {
         bail!(
@@ -1386,7 +1649,7 @@ fn pack_store_to_bytes_inner(
         .with_context(|| format!("failed to snapshot store {}", db_path.display()))?;
 
     // Strip indexed string literals by default (C9) so raw source strings /
-    // possible secrets are not exported into plaintext remote cache bundles.
+    // possible secrets are not exported into remote cache bundles.
     if !include_literals {
         seed::strip_staged_literals(&staged_db)?;
     }
@@ -1399,17 +1662,14 @@ fn pack_store_to_bytes_inner(
         let _ = opened.status(&staged_db.display().to_string())?;
     }
 
-    let mut payload_entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let db_bytes = std::fs::read(&staged_db)
-        .with_context(|| format!("cannot read staged snapshot {}", staged_db.display()))?;
-    payload_entries.push((DB_ENTRY_NAME.to_string(), db_bytes));
+    let mut payload_files: Vec<(String, PathBuf)> = Vec::new();
+    payload_files.push((DB_ENTRY_NAME.to_string(), staged_db.clone()));
 
     // Optional CSR sidecar (regular file only, never follow symlinks).
     let csr_path = csr_path_for_store(db_path);
     if let Ok(meta) = std::fs::symlink_metadata(&csr_path) {
         if meta.is_file() && !meta.file_type().is_symlink() {
-            let bytes = std::fs::read(&csr_path)?;
-            payload_entries.push((CSR_ENTRY_NAME.to_string(), bytes));
+            payload_files.push((CSR_ENTRY_NAME.to_string(), csr_path));
         }
     }
 
@@ -1417,8 +1677,7 @@ fn pack_store_to_bytes_inner(
     let artifacts_path = seed::sidecar(db_path, ".artifacts.json");
     if let Ok(meta) = std::fs::symlink_metadata(&artifacts_path) {
         if meta.is_file() && !meta.file_type().is_symlink() {
-            let bytes = std::fs::read(&artifacts_path)?;
-            payload_entries.push((ARTIFACTS_ENTRY_NAME.to_string(), bytes));
+            payload_files.push((ARTIFACTS_ENTRY_NAME.to_string(), artifacts_path));
         }
     }
 
@@ -1456,38 +1715,52 @@ fn pack_store_to_bytes_inner(
                     }
                 }
                 child_files.sort_by(|a, b| a.0.cmp(&b.0));
-                for (rel, fpath) in child_files {
-                    let bytes = std::fs::read(&fpath)?;
-                    payload_entries.push((rel, bytes));
-                }
+                payload_files.extend(child_files);
             }
         }
     }
 
-    payload_entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut total_bytes = 0usize;
-    let mut manifest_entries = Vec::with_capacity(payload_entries.len());
-    for (path, data) in &payload_entries {
+    let use_dmc2 = encryption_key.is_some() && format == CacheContainerFormat::Dmc2;
+    let max_uncompressed: u64 = if use_dmc2 {
+        MAX_DMC2_UNCOMPRESSED_BYTES
+    } else {
+        max_uncompressed_bytes as u64
+    };
+
+    payload_files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut total_bytes = 0u64;
+    let mut manifest_entries = Vec::with_capacity(payload_files.len());
+    let mut sized_sources: Vec<(String, PackEntrySource)> =
+        Vec::with_capacity(payload_files.len() + 1);
+    for (archive_path, disk_path) in payload_files {
+        let (size, sha256) = sha256_file_streaming(&disk_path)?;
         total_bytes = total_bytes
-            .checked_add(data.len())
+            .checked_add(size)
             .ok_or_else(|| anyhow!("cache payload size overflow"))?;
         ensure!(
-            total_bytes <= max_uncompressed_bytes,
-            "cache payload ({total_bytes} bytes) exceeds maximum allowed uncompressed size ({max_uncompressed_bytes} bytes)"
+            total_bytes <= max_uncompressed,
+            "cache payload ({total_bytes} bytes) exceeds maximum allowed size ({max_uncompressed} bytes)"
         );
         manifest_entries.push(CacheManifestEntry {
-            path: path.clone(),
-            size: data.len() as u64,
-            sha256: sha256_hex(data),
+            path: archive_path.clone(),
+            size,
+            sha256,
         });
+        sized_sources.push((
+            archive_path,
+            PackEntrySource::File {
+                path: disk_path,
+                size,
+            },
+        ));
     }
 
     let mut manifest = CacheManifest {
         format_version: CACHE_FORMAT_VERSION,
         schema_version: CURRENT_SCHEMA_VERSION,
         extraction_schema_version: devmap_extract::cache::EXTRACTION_SCHEMA_VERSION.to_string(),
-        resolution_reuse_epoch: Some(devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH.to_string()),
-        resolution_reuse_dir: Some(devmap_resolve::resolver::resolution_reuse_dir_name()),
+        resolution_reuse_epoch: Some(RESOLUTION_REUSE_EPOCH.to_string()),
+        resolution_reuse_dir: Some(resolution_reuse_dir_name()),
         repo_root_hash: repo_root_hash.clone(),
         git_head: current_git_head(root).unwrap_or_default(),
         entries: manifest_entries,
@@ -1502,40 +1775,85 @@ fn pack_store_to_bytes_inner(
     }
 
     let manifest_bytes = serde_json::to_vec_pretty(&manifest.to_json_value())?;
-    let mut all_entries = Vec::with_capacity(payload_entries.len() + 1);
-    all_entries.push((MANIFEST_ENTRY_NAME.to_string(), manifest_bytes));
-    all_entries.extend(payload_entries);
+    sized_sources.push((
+        MANIFEST_ENTRY_NAME.to_string(),
+        PackEntrySource::Bytes(manifest_bytes),
+    ));
+    // Deterministic tar entry ordering across all entries including manifest.json.
+    sized_sources.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let tar = write_tar_bounded(&all_entries, max_uncompressed_bytes)?;
-    drop(all_entries);
-    let gz_bytes = gzip_compress(&tar);
-    drop(tar);
-    ensure!(
-        gz_bytes.len() <= MAX_COMPRESSED_ARCHIVE_BYTES,
-        "compressed cache archive ({} bytes) exceeds maximum allowed compressed size ({MAX_COMPRESSED_ARCHIVE_BYTES} bytes)",
-        gz_bytes.len()
-    );
-    let archive_bytes = match encryption_key {
-        Some(key) => {
-            let encrypted = encrypt_cache_archive(&gz_bytes, key.as_slice(), &repo_root_hash)?;
-            drop(gz_bytes);
-            encrypted
+    let out_file = open_private_new_file(dest_path)?;
+    let hashing = HashingWriter::new(BufWriter::new(out_file));
+
+    let (buf_writer, archive_bytes_len, archive_sha256) = if use_dmc2 {
+        let key = encryption_key.expect("checked above");
+        let mut writer = Dmc2TarZstdWriter::new(
+            hashing,
+            key.as_slice(),
+            &repo_root_hash,
+            DMC2_DEFAULT_CHUNK_SIZE,
+            MAX_DMC2_COMPRESSED_BYTES,
+        )?;
+        for (archive_path, source) in &sized_sources {
+            match source {
+                PackEntrySource::Bytes(data) => {
+                    writer.write_entry_bytes(archive_path, data)?;
+                }
+                PackEntrySource::File { path, size } => {
+                    let mut f = std::fs::File::open(path)
+                        .with_context(|| format!("cannot open {} for packing", path.display()))?;
+                    writer.write_entry_from_reader(archive_path, *size, &mut f)?;
+                }
+            }
         }
-        None => {
-            ensure!(
-                allow_plaintext,
-                "{CACHE_ENCRYPTION_KEY_ENV} is not set; refusing unencrypted cache archive"
-            );
-            gz_bytes
+        let hashing = writer.finish()?;
+        hashing.finish()?
+    } else {
+        // Legacy DMC1 or local `--allow-plaintext` `.tar.gz` path.
+        let mut all_entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(sized_sources.len());
+        for (archive_path, source) in sized_sources {
+            let bytes = match source {
+                PackEntrySource::Bytes(data) => data,
+                PackEntrySource::File { path, .. } => std::fs::read(&path)
+                    .with_context(|| format!("cannot read {} for packing", path.display()))?,
+            };
+            all_entries.push((archive_path, bytes));
         }
+        let tar = write_tar_bounded(&all_entries, max_uncompressed_bytes)?;
+        drop(all_entries);
+        let gz_bytes = gzip_compress(&tar);
+        drop(tar);
+        ensure!(
+            gz_bytes.len() <= MAX_COMPRESSED_ARCHIVE_BYTES,
+            "compressed cache archive ({} bytes) exceeds maximum allowed size ({MAX_COMPRESSED_ARCHIVE_BYTES} bytes)",
+            gz_bytes.len()
+        );
+        let archive_bytes = match encryption_key {
+            Some(key) => encrypt_cache_archive(&gz_bytes, key.as_slice(), &repo_root_hash)?,
+            None => {
+                ensure!(
+                    allow_plaintext,
+                    "{CACHE_ENCRYPTION_KEY_ENV} is not set; refusing unencrypted cache archive"
+                );
+                gz_bytes
+            }
+        };
+        ensure!(
+            archive_bytes.len() <= MAX_COMPRESSED_ARCHIVE_BYTES,
+            "final cache archive ({} bytes) exceeds maximum allowed size ({MAX_COMPRESSED_ARCHIVE_BYTES} bytes)",
+            archive_bytes.len()
+        );
+        let mut hashing = hashing;
+        hashing.write_all(&archive_bytes)?;
+        hashing.finish()?
     };
-    ensure!(
-        archive_bytes.len() <= MAX_COMPRESSED_ARCHIVE_BYTES,
-        "final cache archive ({} bytes) exceeds maximum allowed compressed size ({MAX_COMPRESSED_ARCHIVE_BYTES} bytes)",
-        archive_bytes.len()
-    );
-    let archive_sha256 = sha256_hex(&archive_bytes);
-    Ok((archive_bytes, manifest, archive_sha256))
+
+    let file = buf_writer
+        .into_inner()
+        .map_err(|e| anyhow!("failed to flush cache archive writer: {}", e.error()))?;
+    file.sync_all()?;
+
+    Ok((manifest, archive_bytes_len, archive_sha256))
 }
 
 fn resolve_max_uncompressed_bytes() -> Result<usize> {
@@ -1575,31 +1893,6 @@ fn manifest_reuse_epoch_matches(
             .is_none_or(|dir| dir == local_dir)
 }
 
-/// Validates a `resolution-reuse-*` state directory name.
-///
-/// Accepts legacy `resolution-reuse-<digits>` and current
-/// `resolution-reuse-<digits>-<format>` where `<digits>` is one or more ASCII
-/// digits and `<format>` is one or more lowercase ASCII alphanumeric characters.
-fn is_valid_reuse_dir_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("resolution-reuse-") else {
-        return false;
-    };
-    if rest.is_empty() {
-        return false;
-    }
-    match rest.split_once('-') {
-        None => rest.bytes().all(|b| b.is_ascii_digit()),
-        Some((digits, format)) => {
-            !digits.is_empty()
-                && digits.bytes().all(|b| b.is_ascii_digit())
-                && !format.is_empty()
-                && format
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        }
-    }
-}
-
 fn is_allowed_payload_path(path: &str) -> bool {
     if matches!(path, DB_ENTRY_NAME | CSR_ENTRY_NAME | ARTIFACTS_ENTRY_NAME) {
         return true;
@@ -1612,9 +1905,16 @@ fn is_allowed_payload_path(path: &str) -> bool {
     false
 }
 
-/// Strictly verify E2EE (`DMC1` unless `opts.allow_plaintext`), provenance
+struct StagedPayload {
+    path: PathBuf,
+    size: u64,
+    sha256: String,
+}
+
+/// Strictly verify E2EE (`DMC2`/`DMC1` unless `opts.allow_plaintext`), provenance
 /// (`repo_root_hash`, optional `git_head`), SQLite defensive `PRAGMA quick_check(1)`
 /// + `cell_size_check`, and atomically unpack a cache archive into `db_path`.
+#[cfg(test)]
 pub fn unpack_bytes_into_store_opts(
     root: &Path,
     db_path: &Path,
@@ -1632,6 +1932,17 @@ fn unpack_bytes_into_store_inner(
     opts: &UnpackOptions,
     encryption_key: Option<&SecretBytes>,
 ) -> Result<CacheManifest> {
+    if is_dmc2_container(archive_bytes) {
+        return unpack_dmc2_reader_into_store(
+            root,
+            db_path,
+            io::Cursor::new(archive_bytes),
+            archive_bytes.len() as u64,
+            opts,
+            encryption_key,
+        );
+    }
+
     let max_uncompressed_bytes = resolve_max_uncompressed_bytes()?;
     ensure!(
         archive_bytes.len() <= MAX_COMPRESSED_ARCHIVE_BYTES,
@@ -1661,7 +1972,7 @@ fn unpack_bytes_into_store_inner(
     } else {
         ensure!(
             opts.allow_plaintext,
-            "refusing unencrypted cache archive (missing DMC1 header); set {CACHE_ENCRYPTION_KEY_ENV} or pass --allow-plaintext for local offline archives"
+            "refusing unencrypted cache archive (missing DMC1/DMC2 header); set {CACHE_ENCRYPTION_KEY_ENV} or pass --allow-plaintext for local offline archives"
         );
         unpack_tar_gz_strict(archive_bytes, max_uncompressed_bytes)?
     };
@@ -1676,7 +1987,195 @@ fn unpack_bytes_into_store_inner(
     let manifest_bytes = map
         .remove(MANIFEST_ENTRY_NAME)
         .ok_or_else(|| anyhow!("cache archive is missing required {MANIFEST_ENTRY_NAME}"))?;
-    let manifest = CacheManifest::from_json_slice(&manifest_bytes)?;
+
+    ensure_parent(db_path)?;
+    if let Ok(meta) = std::fs::symlink_metadata(db_path) {
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "refusing to unpack onto symlinked store path {}",
+            db_path.display()
+        );
+    }
+
+    let stage_parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let stage_dir = create_private_stage_dir(stage_parent, "cache-unpack")?;
+    let _stage_cleanup = DirCleanupGuard(stage_dir.clone());
+
+    let mut staged_entries: BTreeMap<String, StagedPayload> = BTreeMap::new();
+    for (idx, (path, data)) in map.into_iter().enumerate() {
+        let staged_path = stage_dir.join(format!("entry-{idx}.bin"));
+        let mut f = open_private_new_file(&staged_path)?;
+        f.write_all(&data)?;
+        f.sync_all()?;
+        let sha256 = sha256_hex(&data);
+        staged_entries.insert(
+            path,
+            StagedPayload {
+                path: staged_path,
+                size: data.len() as u64,
+                sha256,
+            },
+        );
+    }
+
+    verify_and_install_staged_store(root, db_path, &manifest_bytes, staged_entries, opts)
+}
+
+fn unpack_file_into_store_inner(
+    root: &Path,
+    db_path: &Path,
+    archive_path: &Path,
+    opts: &UnpackOptions,
+    encryption_key: Option<&SecretBytes>,
+) -> Result<CacheManifest> {
+    let meta = std::fs::symlink_metadata(archive_path)
+        .with_context(|| format!("cannot inspect cache archive {}", archive_path.display()))?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "cache archive {} is not a regular file",
+        archive_path.display()
+    );
+    let magic = read_magic4(archive_path)?;
+    if is_dmc2_container(&magic) {
+        let file = std::fs::File::open(archive_path)
+            .with_context(|| format!("cannot open cache archive {}", archive_path.display()))?;
+        return unpack_dmc2_reader_into_store(
+            root,
+            db_path,
+            BufReader::new(file),
+            meta.len(),
+            opts,
+            encryption_key,
+        );
+    }
+    ensure!(
+        meta.len() <= MAX_COMPRESSED_ARCHIVE_BYTES as u64,
+        "cache archive {} ({} bytes) exceeds maximum allowed size of {} bytes",
+        archive_path.display(),
+        meta.len(),
+        MAX_COMPRESSED_ARCHIVE_BYTES
+    );
+    let archive_bytes = std::fs::read(archive_path)
+        .with_context(|| format!("cannot read cache archive {}", archive_path.display()))?;
+    unpack_bytes_into_store_inner(root, db_path, &archive_bytes, opts, encryption_key)
+}
+
+fn unpack_dmc2_reader_into_store<R: Read>(
+    root: &Path,
+    db_path: &Path,
+    reader: R,
+    compressed_len: u64,
+    opts: &UnpackOptions,
+    encryption_key: Option<&SecretBytes>,
+) -> Result<CacheManifest> {
+    ensure!(
+        compressed_len <= MAX_DMC2_COMPRESSED_BYTES,
+        "encrypted DMC2 cache archive ({compressed_len} bytes) exceeds maximum allowed size ({MAX_DMC2_COMPRESSED_BYTES} bytes)"
+    );
+    let key = encryption_key.ok_or_else(|| {
+        anyhow!(
+            "{CACHE_ENCRYPTION_KEY_ENV} environment variable is required to decrypt DMC2 cache archive"
+        )
+    })?;
+    let aad_repo_hash = opts
+        .expected_repo_hash
+        .as_deref()
+        .ok_or_else(|| anyhow!("repo_root_hash is required to authenticate DMC2 cache archive"))?;
+    let aad_repo_hash = validate_hex64(aad_repo_hash, "expected_repo_hash")?;
+
+    ensure_parent(db_path)?;
+    if let Ok(meta) = std::fs::symlink_metadata(db_path) {
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "refusing to unpack onto symlinked store path {}",
+            db_path.display()
+        );
+    }
+
+    let stage_parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let stage_dir = create_private_stage_dir(stage_parent, "cache-unpack")?;
+    let _stage_cleanup = DirCleanupGuard(stage_dir.clone());
+
+    const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+    let mut manifest_bytes: Option<Vec<u8>> = None;
+    let mut staged_entries: BTreeMap<String, StagedPayload> = BTreeMap::new();
+    let mut entry_seq = 0usize;
+
+    unpack_dmc2_tar_zstd_streaming(
+        reader,
+        key.as_slice(),
+        &aad_repo_hash,
+        MAX_DMC2_COMPRESSED_BYTES,
+        MAX_DMC2_UNCOMPRESSED_BYTES,
+        |path, size, entry_reader| {
+            if path == MANIFEST_ENTRY_NAME {
+                ensure!(
+                    manifest_bytes.is_none(),
+                    "duplicate entry {MANIFEST_ENTRY_NAME:?} in cache archive"
+                );
+                ensure!(
+                    size <= MAX_MANIFEST_BYTES,
+                    "cache manifest ({size} bytes) exceeds maximum allowed size ({MAX_MANIFEST_BYTES} bytes)"
+                );
+                let mut buf = Vec::with_capacity(size as usize);
+                entry_reader.read_to_end(&mut buf)?;
+                ensure!(
+                    buf.len() as u64 == size,
+                    "truncated {MANIFEST_ENTRY_NAME} entry in cache archive"
+                );
+                manifest_bytes = Some(buf);
+                return Ok(());
+            }
+
+            ensure!(
+                is_allowed_payload_path(path),
+                "refusing unexpected file path {path:?} in cache archive"
+            );
+            let staged_path = stage_dir.join(format!("entry-{entry_seq}.bin"));
+            entry_seq += 1;
+            let file = open_private_new_file(&staged_path)?;
+            let mut hashing = HashingWriter::new(BufWriter::new(file));
+            let copied = io::copy(entry_reader, &mut hashing)?;
+            ensure!(
+                copied == size,
+                "truncated tar entry payload for {path:?}: expected {size} bytes, got {copied}"
+            );
+            let (buf_writer, written, sha256) = hashing.finish()?;
+            let file = buf_writer
+                .into_inner()
+                .map_err(|e| anyhow!("failed to flush staged file: {}", e.error()))?;
+            file.sync_all()?;
+            ensure!(
+                staged_entries
+                    .insert(
+                        path.to_string(),
+                        StagedPayload {
+                            path: staged_path,
+                            size: written,
+                            sha256,
+                        },
+                    )
+                    .is_none(),
+                "duplicate entry {path:?} in cache archive"
+            );
+            Ok(())
+        },
+    )?;
+
+    let manifest_bytes = manifest_bytes
+        .ok_or_else(|| anyhow!("cache archive is missing required {MANIFEST_ENTRY_NAME}"))?;
+
+    verify_and_install_staged_store(root, db_path, &manifest_bytes, staged_entries, opts)
+}
+
+fn verify_and_install_staged_store(
+    root: &Path,
+    db_path: &Path,
+    manifest_bytes: &[u8],
+    mut staged_entries: BTreeMap<String, StagedPayload>,
+    opts: &UnpackOptions,
+) -> Result<CacheManifest> {
+    let manifest = CacheManifest::from_json_slice(manifest_bytes)?;
 
     ensure!(
         manifest.format_version == CACHE_FORMAT_VERSION,
@@ -1733,7 +2232,7 @@ fn unpack_bytes_into_store_inner(
 
     // Verify every declared entry exists, is allowed, matches size and SHA-256,
     // and that zero undeclared files exist in the archive.
-    let mut verified_payloads: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut verified_payloads: BTreeMap<String, PathBuf> = BTreeMap::new();
     for entry in &manifest.entries {
         validate_archive_entry_path(&entry.path)?;
         ensure!(
@@ -1742,64 +2241,38 @@ fn unpack_bytes_into_store_inner(
             entry.path
         );
         let expected_hex = validate_hex64(&entry.sha256, "manifest entry sha256")?;
-        let data = map
+        let staged = staged_entries
             .remove(&entry.path)
             .ok_or_else(|| anyhow!("cache archive missing declared entry {:?}", entry.path))?;
         ensure!(
-            data.len() as u64 == entry.size,
+            staged.size == entry.size,
             "size mismatch for {:?}: manifest declared {}, archive holds {}",
             entry.path,
             entry.size,
-            data.len()
-        );
-        let actual_hex = sha256_hex(&data);
-        ensure!(
-            actual_hex == expected_hex,
-            "SHA-256 digest mismatch for {:?}: expected {expected_hex}, got {actual_hex}",
-            entry.path
+            staged.size
         );
         ensure!(
-            verified_payloads.insert(entry.path.clone(), data).is_none(),
+            staged.sha256 == expected_hex,
+            "SHA-256 digest mismatch for {:?}: expected {expected_hex}, got {}",
+            entry.path,
+            staged.sha256
+        );
+        ensure!(
+            verified_payloads
+                .insert(entry.path.clone(), staged.path)
+                .is_none(),
             "duplicate entry {:?} in cache manifest",
             entry.path
         );
     }
 
-    if let Some((extra, _)) = map.into_iter().next() {
+    if let Some((extra, _)) = staged_entries.into_iter().next() {
         bail!("refusing undeclared extra file {extra:?} in cache archive");
     }
 
-    let db_bytes = verified_payloads
+    let staged_db = verified_payloads
         .remove(DB_ENTRY_NAME)
         .ok_or_else(|| anyhow!("cache manifest is missing required {DB_ENTRY_NAME} entry"))?;
-
-    ensure_parent(db_path)?;
-    // Refuse if target store or its parent is a symlink.
-    if let Ok(meta) = std::fs::symlink_metadata(db_path) {
-        ensure!(
-            !meta.file_type().is_symlink(),
-            "refusing to unpack onto symlinked store path {}",
-            db_path.display()
-        );
-    }
-
-    let stage_dir = db_path
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!(".cache-unpack-{}", next_unique_suffix()));
-    std::fs::create_dir_all(&stage_dir)?;
-    let _stage_cleanup = DirCleanupGuard(stage_dir.clone());
-
-    let staged_db = stage_dir.join(DB_ENTRY_NAME);
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged_db)?;
-        f.write_all(&db_bytes)?;
-        f.sync_all()?;
-    }
-    drop(db_bytes);
 
     // Verify staged SQLite integrity under SQLITE_DBCONFIG_DEFENSIVE +
     // PRAGMA trusted_schema = OFF + cell_size_check = ON + quick_check(1) (C8),
@@ -1813,21 +2286,8 @@ fn unpack_bytes_into_store_inner(
     seed::rebind_staged(&staged_db, root)
         .context("failed to rebind unpacked cache store to local repository root")?;
 
-    // Optional CSR & artifacts staged beside DB.
-    let staged_csr = if let Some(csr_bytes) = verified_payloads.remove(CSR_ENTRY_NAME) {
-        let p = stage_dir.join(CSR_ENTRY_NAME);
-        std::fs::write(&p, &csr_bytes)?;
-        Some(p)
-    } else {
-        None
-    };
-    let staged_artifacts = if let Some(art_bytes) = verified_payloads.remove(ARTIFACTS_ENTRY_NAME) {
-        let p = stage_dir.join(ARTIFACTS_ENTRY_NAME);
-        std::fs::write(&p, &art_bytes)?;
-        Some(p)
-    } else {
-        None
-    };
+    let staged_csr = verified_payloads.remove(CSR_ENTRY_NAME);
+    let staged_artifacts = verified_payloads.remove(ARTIFACTS_ENTRY_NAME);
 
     // Acquire store writer lock before replacing live store files.
     let _writer_lock = Store::lock_writer_at(db_path, Store::WRITER_LOCK_WAIT)?;
@@ -1863,7 +2323,7 @@ fn unpack_bytes_into_store_inner(
 
     // Place any resolution-reuse-* cache files safely under state_dir(root).
     let sdir = state_dir(root);
-    for (rel, bytes) in verified_payloads {
+    for (rel, staged_src) in verified_payloads {
         if let Some((dir_name, file_name)) = rel.split_once('/') {
             let target_dir = sdir.join(dir_name);
             if let Ok(m) = std::fs::symlink_metadata(&target_dir) {
@@ -1883,7 +2343,7 @@ fn unpack_bytes_into_store_inner(
                     target_file.display()
                 );
             }
-            write_file_atomic(&target_file, &bytes)?;
+            move_or_copy_file_atomic(&staged_src, &target_file)?;
         }
     }
 
@@ -1928,6 +2388,7 @@ pub fn push_cache(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn push_cache_opts(
     root: &Path,
@@ -1939,6 +2400,32 @@ pub fn push_cache_opts(
     bearer_token: &str,
     include_literals: bool,
 ) -> Result<PushReport> {
+    let format = resolve_cache_container_format(None)?;
+    push_cache_opts_with_format(
+        root,
+        db_path,
+        relay_url,
+        scope,
+        space_id,
+        repo_root_hash,
+        bearer_token,
+        include_literals,
+        format,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn push_cache_opts_with_format(
+    root: &Path,
+    db_path: &Path,
+    relay_url: &str,
+    scope: Option<CacheScope>,
+    space_id: Option<&str>,
+    repo_root_hash: &str,
+    bearer_token: &str,
+    include_literals: bool,
+    format: CacheContainerFormat,
+) -> Result<PushReport> {
     let enc_key = require_cache_encryption_key()?;
     let token = validate_relay_token(bearer_token)?;
     let base = validate_relay_base_url(relay_url, "--relay-url")?;
@@ -1947,17 +2434,24 @@ pub fn push_cache_opts(
     let (resolved_scope, resolved_space_id) = resolve_scope_and_space_id(scope, space_id)?;
     let scope_str = resolved_scope.as_str().to_string();
 
-    let (archive_bytes, manifest, archive_sha256) = pack_store_to_bytes_inner(
+    let tmp_dir = create_private_temp_dir()?;
+    let _tmp_cleanup = DirCleanupGuard(tmp_dir.clone());
+    let archive_path = tmp_dir.join(format!("upload.{}", format.as_str()));
+
+    let (manifest, archive_bytes_len, archive_sha256) = pack_store_to_file_inner(
         root,
         db_path,
         &repo_root_hash,
         include_literals,
         Some(&enc_key),
         false,
+        format,
+        &archive_path,
     )?;
+    let magic = read_magic4(&archive_path)?;
     ensure!(
-        is_dmc1_container(&archive_bytes),
-        "refusing to push unencrypted cache archive (missing DMC1 header)"
+        is_encrypted_container(&magic),
+        "refusing to push unencrypted cache archive (missing DMC1/DMC2 header)"
     );
     let req = PresignRequest {
         scope: scope_str.clone(),
@@ -1966,7 +2460,7 @@ pub fn push_cache_opts(
         schema_version: manifest.schema_version,
         digest: Some(archive_sha256.clone()),
         action: "upload".to_string(),
-        bytes: Some(archive_bytes.len() as u64),
+        bytes: Some(archive_bytes_len),
     };
     let presign_url = format!("{base}/v1/devmap-cache/presign");
     let presign = request_presign(&presign_url, &token, &req)?;
@@ -1985,15 +2479,9 @@ pub fn push_cache_opts(
         .collect();
     headers
         .entry("Content-Type".to_string())
-        .or_insert_with(|| "application/gzip".to_string());
-    let (status, resp_body) = http_request(
-        "PUT",
-        &upload_url,
-        &headers,
-        None,
-        Some(&archive_bytes),
-        64 * 1024,
-    )?;
+        .or_insert_with(|| "application/octet-stream".to_string());
+    let (status, resp_body) =
+        http_upload_file("PUT", &upload_url, &headers, None, &archive_path, 64 * 1024)?;
     ensure!(
         (200..300).contains(&status),
         "cache upload failed with HTTP {status}: {}",
@@ -2008,7 +2496,7 @@ pub fn push_cache_opts(
         schema_version: manifest.schema_version,
         digest: archive_sha256.clone(),
         head_sha: head_sha.clone(),
-        bytes: archive_bytes.len() as u64,
+        bytes: archive_bytes_len,
         key: presign.key.unwrap_or_default(),
     };
     let latest_url = format!("{base}/v1/devmap-cache/latest");
@@ -2034,7 +2522,7 @@ pub fn push_cache_opts(
         } else {
             published.head_sha
         },
-        bytes: archive_bytes.len(),
+        bytes: usize::try_from(archive_bytes_len).unwrap_or(usize::MAX),
         entries: manifest.entries.len(),
         key: published.key,
         updated_at: published.updated_at,
@@ -2143,31 +2631,40 @@ pub fn pull_cache_opts(
         .into_iter()
         .filter(|(k, _)| !is_forbidden_relay_header(k))
         .collect();
-    let (status, archive_bytes) = http_request(
+    let tmp_dir = create_private_temp_dir()?;
+    let _tmp_cleanup = DirCleanupGuard(tmp_dir.clone());
+    let download_path = tmp_dir.join("download.dmc");
+
+    let (status, _downloaded_bytes, actual_digest) = http_download_to_file(
         "GET",
         &download_url,
         &safe_headers,
         None,
-        None,
-        MAX_COMPRESSED_ARCHIVE_BYTES,
+        &download_path,
+        MAX_DMC2_COMPRESSED_BYTES,
     )?;
-    ensure!(
-        (200..300).contains(&status),
-        "cache download failed with HTTP {status}: {}",
-        sanitize_error_snippet(&archive_bytes)
-    );
-    let actual_digest = sha256_hex(&archive_bytes);
+    if !(200..300).contains(&status) {
+        let mut snippet = Vec::new();
+        if let Ok(f) = std::fs::File::open(&download_path) {
+            let _ = f.take(4096).read_to_end(&mut snippet);
+        }
+        bail!(
+            "cache download failed with HTTP {status}: {}",
+            sanitize_error_snippet(&snippet)
+        );
+    }
     ensure!(
         actual_digest == requested_digest,
         "downloaded cache SHA-256 mismatch: expected {requested_digest}, got {actual_digest}"
     );
+    let magic = read_magic4(&download_path)?;
     ensure!(
-        is_dmc1_container(&archive_bytes),
-        "refusing unencrypted remote cache payload (must start with DMC1)"
+        is_encrypted_container(&magic),
+        "refusing unencrypted remote cache payload (must start with DMC1 or DMC2)"
     );
 
     let manifest =
-        unpack_bytes_into_store_inner(root, db_path, &archive_bytes, unpack_opts, Some(&enc_key))?;
+        unpack_file_into_store_inner(root, db_path, &download_path, unpack_opts, Some(&enc_key))?;
     let _ = write_local_cache_state(
         root,
         &LocalCacheState {
@@ -2334,8 +2831,8 @@ fn fetch_latest(
         latest.schema_version
     );
     ensure!(
-        latest.bytes > 0 && latest.bytes <= MAX_COMPRESSED_ARCHIVE_BYTES as u64,
-        "relay latest response bytes ({}) out of allowed range (1..={MAX_COMPRESSED_ARCHIVE_BYTES})",
+        latest.bytes > 0 && latest.bytes <= MAX_DMC2_COMPRESSED_BYTES,
+        "relay latest response bytes ({}) out of allowed range (1..={MAX_DMC2_COMPRESSED_BYTES})",
         latest.bytes
     );
     Ok(latest)
@@ -2418,6 +2915,372 @@ fn sanitize_error_snippet(bytes: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 // Minimal zero-dependency HTTP/1.1 (loopback) + curl-config (HTTPS) transport
 // ---------------------------------------------------------------------------
+
+/// Transfer timeout aligned with `CACHE_SYNC_CHILD_BOUNDS` (600 seconds in
+/// `devmap-serve/src/cache_sync.rs`) so multi-GiB uploads/downloads complete.
+const CURL_MAX_TIME_SECS: u64 = 600;
+
+fn http_upload_file(
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    bearer_token: Option<&str>,
+    body_path: &Path,
+    max_response_bytes: usize,
+) -> Result<(u16, Vec<u8>)> {
+    if url.starts_with("http://") {
+        http_loopback_upload_file(
+            method,
+            url,
+            headers,
+            bearer_token,
+            body_path,
+            max_response_bytes,
+        )
+    } else if url.starts_with("https://") {
+        let tmp_dir = create_private_temp_dir()?;
+        let _cleanup = DirCleanupGuard(tmp_dir.clone());
+        let resp_path = tmp_dir.join("resp.bin");
+        let status = https_curl_transfer(
+            method,
+            url,
+            headers,
+            bearer_token,
+            Some(body_path),
+            &resp_path,
+            max_response_bytes as u64,
+        )?;
+        let resp_bytes = std::fs::read(&resp_path)?;
+        Ok((status, resp_bytes))
+    } else {
+        bail!(
+            "unsupported URL scheme in {:?}",
+            redact_url_for_display(url)
+        )
+    }
+}
+
+fn http_download_to_file(
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    bearer_token: Option<&str>,
+    dest_path: &Path,
+    max_response_bytes: u64,
+) -> Result<(u16, u64, String)> {
+    if url.starts_with("http://") {
+        http_loopback_download_to_file(
+            method,
+            url,
+            headers,
+            bearer_token,
+            dest_path,
+            max_response_bytes,
+        )
+    } else if url.starts_with("https://") {
+        let status = https_curl_transfer(
+            method,
+            url,
+            headers,
+            bearer_token,
+            None,
+            dest_path,
+            max_response_bytes,
+        )?;
+        let meta = std::fs::metadata(dest_path)?;
+        ensure!(
+            meta.len() <= max_response_bytes,
+            "HTTPS response ({} bytes) exceeds maximum allowed size ({max_response_bytes} bytes)",
+            meta.len()
+        );
+        if (200..300).contains(&status) {
+            let (len, digest) = sha256_file_streaming(dest_path)?;
+            Ok((status, len, digest))
+        } else {
+            Ok((status, meta.len(), String::new()))
+        }
+    } else {
+        bail!(
+            "unsupported URL scheme in {:?}",
+            redact_url_for_display(url)
+        )
+    }
+}
+
+fn http_loopback_connect(url: &str) -> Result<(TcpStream, String, String)> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow!("expected http:// URL"))?;
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let connect_addr = if authority.contains(':') && !authority.ends_with(']') {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+    let stream = TcpStream::connect(&connect_addr)
+        .with_context(|| format!("failed to connect to {connect_addr}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(CURL_MAX_TIME_SECS)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(CURL_MAX_TIME_SECS)))?;
+    Ok((stream, authority.to_string(), path_and_query.to_string()))
+}
+
+fn write_http_request_head(
+    stream: &mut TcpStream,
+    method: &str,
+    authority: &str,
+    path_and_query: &str,
+    headers: &BTreeMap<String, String>,
+    bearer_token: Option<&str>,
+    content_length: Option<u64>,
+) -> Result<()> {
+    let mut req =
+        format!("{method} {path_and_query} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n");
+    if let Some(len) = content_length {
+        req.push_str(&format!("Content-Length: {len}\r\n"));
+    }
+    if let Some(tok) = bearer_token {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    for (k, v) in headers {
+        ensure!(
+            !k.bytes().any(|b| b == b'\r' || b == b'\n')
+                && !v.bytes().any(|b| b == b'\r' || b == b'\n'),
+            "invalid HTTP header"
+        );
+        if !is_forbidden_relay_header(k) {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes())?;
+    Ok(())
+}
+
+fn http_loopback_upload_file(
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    bearer_token: Option<&str>,
+    body_path: &Path,
+    max_response_bytes: usize,
+) -> Result<(u16, Vec<u8>)> {
+    let body_meta = std::fs::metadata(body_path)?;
+    let (mut stream, authority, path_and_query) = http_loopback_connect(url)?;
+    write_http_request_head(
+        &mut stream,
+        method,
+        &authority,
+        &path_and_query,
+        headers,
+        bearer_token,
+        Some(body_meta.len()),
+    )?;
+    if body_meta.len() > 0 {
+        let mut f = std::fs::File::open(body_path)?;
+        io::copy(&mut f, &mut stream)?;
+    }
+    stream.flush()?;
+
+    let max_wire = max_response_bytes.saturating_add(64 * 1024);
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = stream.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ensure!(
+            raw.len().saturating_add(n) <= max_wire,
+            "HTTP response exceeds maximum allowed size of {max_response_bytes} bytes"
+        );
+        raw.extend_from_slice(&buf[..n]);
+    }
+    parse_http_response_bytes(&raw, max_response_bytes)
+}
+
+fn read_http_response_head<R: Read>(reader: &mut R) -> Result<(u16, bool, Vec<u8>)> {
+    const MAX_HDR: usize = 64 * 1024;
+    let mut head = Vec::new();
+    let mut buf = [0u8; 4096];
+    let hdr_end = loop {
+        if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            bail!("malformed HTTP response (missing header terminator)");
+        }
+        ensure!(
+            head.len().saturating_add(n) <= MAX_HDR,
+            "HTTP response headers exceed {MAX_HDR} bytes"
+        );
+        head.extend_from_slice(&buf[..n]);
+    };
+    let hdr_text = std::str::from_utf8(&head[..hdr_end])
+        .map_err(|_| anyhow!("non-UTF-8 HTTP response headers"))?;
+    let mut lines = hdr_text.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| anyhow!("empty HTTP status line"))?;
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| anyhow!("malformed HTTP status line {status_line:?}"))?
+        .parse()
+        .context("invalid HTTP status code")?;
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+    let leftover = head[hdr_end + 4..].to_vec();
+    Ok((status_code, is_chunked, leftover))
+}
+
+fn stream_chunked_body_to_writer<R: io::BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    max_bytes: u64,
+) -> Result<u64> {
+    let mut total = 0u64;
+    let mut line = String::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        ensure!(n > 0, "truncated chunked response");
+        let size_str = line.trim().split(';').next().unwrap_or("").trim();
+        let size = u64::from_str_radix(size_str, 16)
+            .with_context(|| format!("invalid chunk size {size_str:?}"))?;
+        if size == 0 {
+            break;
+        }
+        total = total
+            .checked_add(size)
+            .ok_or_else(|| anyhow!("chunked HTTP response size overflow"))?;
+        ensure!(
+            total <= max_bytes,
+            "chunked HTTP response exceeds maximum allowed size ({max_bytes} bytes)"
+        );
+        let mut remaining = size;
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            let r = reader.read(&mut buf[..want])?;
+            ensure!(r > 0, "truncated chunk payload");
+            writer.write_all(&buf[..r])?;
+            remaining -= r as u64;
+        }
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?;
+    }
+    Ok(total)
+}
+
+fn http_loopback_download_to_file(
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    bearer_token: Option<&str>,
+    dest_path: &Path,
+    max_response_bytes: u64,
+) -> Result<(u16, u64, String)> {
+    let (mut stream, authority, path_and_query) = http_loopback_connect(url)?;
+    write_http_request_head(
+        &mut stream,
+        method,
+        &authority,
+        &path_and_query,
+        headers,
+        bearer_token,
+        None,
+    )?;
+    stream.flush()?;
+
+    let (status_code, is_chunked, leftover) = read_http_response_head(&mut stream)?;
+    let out_file = open_private_new_file(dest_path)?;
+    let mut hashing = HashingWriter::new(BufWriter::new(out_file));
+    let mut combined = io::Cursor::new(leftover).chain(stream);
+
+    if is_chunked {
+        let mut buf_reader = BufReader::new(combined);
+        stream_chunked_body_to_writer(&mut buf_reader, &mut hashing, max_response_bytes)?;
+    } else {
+        let mut total = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = combined.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total
+                .checked_add(n as u64)
+                .ok_or_else(|| anyhow!("HTTP response size overflow"))?;
+            ensure!(
+                total <= max_response_bytes,
+                "HTTP response body ({total} bytes) exceeds maximum allowed size ({max_response_bytes} bytes)"
+            );
+            hashing.write_all(&buf[..n])?;
+        }
+    }
+
+    let (buf_writer, written, digest) = hashing.finish()?;
+    let file = buf_writer
+        .into_inner()
+        .map_err(|e| anyhow!("failed to flush downloaded cache file: {}", e.error()))?;
+    file.sync_all()?;
+    Ok((status_code, written, digest))
+}
+
+fn parse_http_response_bytes(raw: &[u8], max_response_bytes: usize) -> Result<(u16, Vec<u8>)> {
+    let hdr_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| anyhow!("malformed HTTP response (missing header terminator)"))?;
+    let hdr_text = std::str::from_utf8(&raw[..hdr_end])
+        .map_err(|_| anyhow!("non-UTF-8 HTTP response headers"))?;
+    let mut lines = hdr_text.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| anyhow!("empty HTTP status line"))?;
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| anyhow!("malformed HTTP status line {status_line:?}"))?
+        .parse()
+        .context("invalid HTTP status code")?;
+
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+
+    let body_raw = &raw[hdr_end + 4..];
+    let decoded = if is_chunked {
+        decode_chunked(body_raw, max_response_bytes)?
+    } else {
+        ensure!(
+            body_raw.len() <= max_response_bytes,
+            "HTTP response body ({} bytes) exceeds maximum allowed size ({max_response_bytes} bytes)",
+            body_raw.len()
+        );
+        body_raw.to_vec()
+    };
+    Ok((status_code, decoded))
+}
 
 fn http_request(
     method: &str,
@@ -2610,7 +3473,7 @@ fn resolve_trusted_curl_binary() -> Result<PathBuf> {
 
 fn build_hardened_curl_args(
     method: &str,
-    max_response_bytes: usize,
+    max_response_bytes: u64,
     cfg_path: &Path,
     resp_path: &Path,
     body_path: Option<&Path>,
@@ -2629,7 +3492,7 @@ fn build_hardened_curl_args(
         "--silent".into(),
         "--show-error".into(),
         "--max-time".into(),
-        "60".into(),
+        CURL_MAX_TIME_SECS.to_string().into(),
         "--max-filesize".into(),
         max_response_bytes.to_string().into(),
         "-X".into(),
@@ -2673,14 +3536,17 @@ fn create_private_temp_dir() -> Result<PathBuf> {
 /// HTTPS transport via `curl` with `-q` (no ~/.curlrc), `--globoff`,
 /// `--max-redirs 0`, `--proto =https`, trusted absolute curl path, and
 /// URL + credentials passed strictly in a mode-0600 `--config` file (never in argv).
-fn https_curl_request(
+/// Streams request body directly from `body_path` (`--data-binary @<path>`) and
+/// writes response body directly to `resp_path` (`-o <path>`).
+fn https_curl_transfer(
     method: &str,
     url: &str,
     headers: &BTreeMap<String, String>,
     bearer_token: Option<&str>,
-    body: Option<&[u8]>,
-    max_response_bytes: usize,
-) -> Result<(u16, Vec<u8>)> {
+    body_path: Option<&Path>,
+    resp_path: &Path,
+    max_response_bytes: u64,
+) -> Result<u16> {
     ensure!(
         !url.bytes()
             .any(|b| b <= 0x20 || b == 0x7f || b == b'"' || b == b'\\'),
@@ -2691,8 +3557,6 @@ fn https_curl_request(
     let _cleanup = DirCleanupGuard(tmp_dir.clone());
 
     let cfg_path = tmp_dir.join("curl.cfg");
-    let resp_path = tmp_dir.join("resp.bin");
-    let body_path = tmp_dir.join("req.bin");
 
     let mut cfg_contents = format!("url = \"{url}\"\n");
     if let Some(tok) = bearer_token {
@@ -2715,15 +3579,8 @@ fn https_curl_request(
     }
     write_private_file(&cfg_path, cfg_contents.as_bytes())?;
 
-    let body_arg = if let Some(payload) = body {
-        write_private_file(&body_path, payload)?;
-        Some(body_path.as_path())
-    } else {
-        None
-    };
-
     let args =
-        build_hardened_curl_args(method, max_response_bytes, &cfg_path, &resp_path, body_arg);
+        build_hardened_curl_args(method, max_response_bytes, &cfg_path, resp_path, body_path);
     let output = std::process::Command::new(&curl_bin)
         .args(&args)
         .output()
@@ -2742,12 +3599,42 @@ fn https_curl_request(
     let status: u16 = status_text
         .parse()
         .with_context(|| format!("unexpected curl HTTP status output {status_text:?}"))?;
-    let resp_meta = std::fs::metadata(&resp_path)?;
+    let resp_meta = std::fs::metadata(resp_path)?;
     ensure!(
-        resp_meta.len() <= max_response_bytes as u64,
+        resp_meta.len() <= max_response_bytes,
         "HTTPS response ({} bytes) exceeds maximum allowed size ({max_response_bytes} bytes)",
         resp_meta.len()
     );
+    Ok(status)
+}
+
+fn https_curl_request(
+    method: &str,
+    url: &str,
+    headers: &BTreeMap<String, String>,
+    bearer_token: Option<&str>,
+    body: Option<&[u8]>,
+    max_response_bytes: usize,
+) -> Result<(u16, Vec<u8>)> {
+    let tmp_dir = create_private_temp_dir()?;
+    let _cleanup = DirCleanupGuard(tmp_dir.clone());
+    let resp_path = tmp_dir.join("resp.bin");
+    let body_path = tmp_dir.join("req.bin");
+    let body_arg = if let Some(payload) = body {
+        write_private_file(&body_path, payload)?;
+        Some(body_path.as_path())
+    } else {
+        None
+    };
+    let status = https_curl_transfer(
+        method,
+        url,
+        headers,
+        bearer_token,
+        body_arg,
+        &resp_path,
+        max_response_bytes as u64,
+    )?;
     let resp_bytes = std::fs::read(&resp_path)?;
     Ok((status, resp_bytes))
 }
@@ -2845,19 +3732,27 @@ mod tests {
         let dst_db = devmap_extract::paths::store_path(&dst_repo);
 
         let repo_hash = resolve_repo_hash(&src_repo, None).unwrap();
-        let (dmc1, manifest, digest) = pack_store_to_bytes(&src_repo, &src_db, &repo_hash).unwrap();
+        let (dmc2, manifest, digest) = pack_store_to_bytes(&src_repo, &src_db, &repo_hash).unwrap();
         assert!(
-            is_dmc1_container(&dmc1),
-            "packed archive must be encrypted DMC1 when key is set"
+            is_dmc2_container(&dmc2),
+            "packed archive must be encrypted DMC2 by default when key is set"
         );
         assert_eq!(manifest.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(manifest.format_version, CACHE_FORMAT_VERSION);
+        assert_eq!(
+            manifest.resolution_reuse_epoch.as_deref(),
+            Some(RESOLUTION_REUSE_EPOCH)
+        );
+        assert_eq!(
+            manifest.resolution_reuse_dir.as_deref(),
+            Some(resolution_reuse_dir_name().as_str())
+        );
         assert_eq!(digest.len(), 64);
 
         let unpacked = unpack_bytes_into_store_opts(
             &dst_repo,
             &dst_db,
-            &dmc1,
+            &dmc2,
             &UnpackOptions {
                 expected_repo_hash: Some(repo_hash.clone()),
                 allow_foreign_repo: false,
@@ -3198,8 +4093,8 @@ mod tests {
             let guard = blobs.lock().unwrap();
             let uploaded = guard.get(&pushed.digest).unwrap();
             assert!(
-                is_dmc1_container(uploaded),
-                "uploaded remote cache blob must be encrypted DMC1 container"
+                is_dmc2_container(uploaded),
+                "uploaded remote cache blob must be encrypted DMC2 container by default"
             );
         }
 
@@ -3884,10 +4779,8 @@ mod tests {
             format_version: CACHE_FORMAT_VERSION,
             schema_version: CURRENT_SCHEMA_VERSION,
             extraction_schema_version: devmap_extract::cache::EXTRACTION_SCHEMA_VERSION.to_string(),
-            resolution_reuse_epoch: Some(
-                devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH.to_string(),
-            ),
-            resolution_reuse_dir: Some(devmap_resolve::resolver::resolution_reuse_dir_name()),
+            resolution_reuse_epoch: None,
+            resolution_reuse_dir: None,
             repo_root_hash: "a".repeat(64),
             git_head: "deadbeef".to_string(),
             entries: vec![CacheManifestEntry {
@@ -4145,7 +5038,7 @@ mod tests {
             let (enc, _, _) =
                 pack_store_to_bytes_with_policy(&src_repo, &src_db, &repo_hash, false, true)
                     .unwrap();
-            assert!(is_dmc1_container(&enc));
+            assert!(is_dmc2_container(&enc));
             enc
         };
 
@@ -4296,6 +5189,269 @@ mod tests {
             bad.iter().all(|&b| b == 0),
             "raw buffer must be zeroized on error"
         );
+    }
+
+    #[test]
+    fn reuse_dir_name_validator_accepts_numeric_and_format_qualified_and_rejects_malformed() {
+        let current = resolution_reuse_dir_name();
+        assert!(is_valid_reuse_dir_name(&current), "must accept {current}");
+        assert!(is_valid_reuse_dir_name("resolution-reuse-27-zst2"));
+        assert!(is_valid_reuse_dir_name("resolution-reuse-27-zst"));
+        assert!(is_valid_reuse_dir_name("resolution-reuse-27"));
+        assert!(is_valid_reuse_dir_name("resolution-reuse-1"));
+
+        assert!(!is_valid_reuse_dir_name("resolution-reuse-"));
+        assert!(!is_valid_reuse_dir_name("resolution-reuse-27-"));
+        assert!(!is_valid_reuse_dir_name("resolution-reuse-abc"));
+        assert!(!is_valid_reuse_dir_name("resolution-reuse-abc-zst2"));
+        assert!(!is_valid_reuse_dir_name("resolution-reuse-27-zst2-extra"));
+        assert!(!is_valid_reuse_dir_name("resolution-reuse-27-../escape"));
+        assert!(!is_valid_reuse_dir_name("other-dir-27-zst2"));
+
+        assert!(is_allowed_payload_path(&format!(
+            "{current}/generation.json"
+        )));
+        assert!(is_allowed_payload_path(
+            "resolution-reuse-27-zst2/abc.json.zst"
+        ));
+        assert!(is_allowed_payload_path("resolution-reuse-27/abc.json"));
+        assert!(!is_allowed_payload_path(
+            "resolution-reuse-27-zst2/sub/nested.json"
+        ));
+        assert!(!is_allowed_payload_path("resolution-reuse-bad/file.json"));
+    }
+
+    #[test]
+    fn dmc2_streaming_roundtrip_preserves_resolution_reuse_27_zst2_and_manifest_hmac() {
+        let _env = CacheEnvGuard::set(TEST_CACHE_KEY_B64);
+        let prev_sign = std::env::var_os(CACHE_SIGNING_KEY_ENV);
+        std::env::set_var(CACHE_SIGNING_KEY_ENV, "team-hmac-secret-27");
+
+        let (src_repo, src_db) = build_indexed_repo("dmc2-reuse-src");
+        let dst_repo = scratch_dir("dmc2-reuse-dst");
+        let dst_db = devmap_extract::paths::store_path(&dst_repo);
+
+        let reuse_dir = resolution_reuse_dir_name();
+        let src_reuse = state_dir(&src_repo).join(&reuse_dir);
+        std::fs::create_dir_all(&src_reuse).unwrap();
+        let gen_payload = br#"{"generation":1,"epoch":"27"}"#;
+        let blob_payload = b"compressed-reuse-blob-bytes-for-zst2";
+        std::fs::write(src_reuse.join("generation.json"), gen_payload).unwrap();
+        std::fs::write(src_reuse.join("deadbeef.json.zst"), blob_payload).unwrap();
+
+        let repo_hash = resolve_repo_hash(&src_repo, None).unwrap();
+        let archive_path = src_repo.join("bundle.dmc2");
+        let enc_key = require_cache_encryption_key().unwrap();
+        let (packed_manifest, packed_bytes, packed_sha) = pack_store_to_file_inner(
+            &src_repo,
+            &src_db,
+            &repo_hash,
+            false,
+            Some(&enc_key),
+            false,
+            CacheContainerFormat::Dmc2,
+            &archive_path,
+        )
+        .unwrap();
+
+        assert!(packed_bytes > 0);
+        assert_eq!(packed_sha.len(), 64);
+        assert!(is_dmc2_container(&read_magic4(&archive_path).unwrap()));
+        assert_eq!(
+            packed_manifest.resolution_reuse_epoch.as_deref(),
+            Some(RESOLUTION_REUSE_EPOCH)
+        );
+        assert_eq!(
+            packed_manifest.resolution_reuse_dir.as_deref(),
+            Some(reuse_dir.as_str())
+        );
+        assert!(
+            packed_manifest.manifest_hmac.is_some(),
+            "manifest_hmac must be populated when signing key is set"
+        );
+        assert!(packed_manifest
+            .entries
+            .iter()
+            .any(|e| e.path == format!("{reuse_dir}/generation.json")));
+        assert!(packed_manifest
+            .entries
+            .iter()
+            .any(|e| e.path == format!("{reuse_dir}/deadbeef.json.zst")));
+
+        // Verify tampering with resolution_reuse_epoch invalidates manifest_hmac.
+        let mut tampered_manifest = packed_manifest.clone();
+        tampered_manifest.resolution_reuse_epoch = Some("999".to_string());
+        let expected_mac = hmac_sha256_hex(
+            b"team-hmac-secret-27",
+            &tampered_manifest.canonical_unsigned_bytes().unwrap(),
+        );
+        assert_ne!(
+            packed_manifest.manifest_hmac.as_deref(),
+            Some(expected_mac.as_str())
+        );
+
+        let unpacked = unpack_file_into_store_inner(
+            &dst_repo,
+            &dst_db,
+            &archive_path,
+            &UnpackOptions {
+                expected_repo_hash: Some(repo_hash),
+                allow_foreign_repo: false,
+                require_git_head: false,
+                allow_plaintext: false,
+            },
+            Some(&enc_key),
+        )
+        .unwrap();
+        assert_eq!(
+            unpacked.resolution_reuse_epoch.as_deref(),
+            Some(RESOLUTION_REUSE_EPOCH)
+        );
+        assert_eq!(
+            unpacked.resolution_reuse_dir.as_deref(),
+            Some(reuse_dir.as_str())
+        );
+
+        let dst_reuse = state_dir(&dst_repo).join(&reuse_dir);
+        assert_eq!(
+            std::fs::read(dst_reuse.join("generation.json")).unwrap(),
+            gen_payload
+        );
+        assert_eq!(
+            std::fs::read(dst_reuse.join("deadbeef.json.zst")).unwrap(),
+            blob_payload
+        );
+
+        match prev_sign {
+            Some(v) => std::env::set_var(CACHE_SIGNING_KEY_ENV, v),
+            None => std::env::remove_var(CACHE_SIGNING_KEY_ENV),
+        }
+        let _ = std::fs::remove_dir_all(&src_repo);
+        let _ = std::fs::remove_dir_all(&dst_repo);
+    }
+
+    #[test]
+    fn dmc1_legacy_format_toggle_and_mixed_dmc1_dmc2_unpack_compatibility() {
+        let _env = CacheEnvGuard::set(TEST_CACHE_KEY_B64);
+        let prev_fmt = std::env::var_os(CACHE_FORMAT_ENV);
+        let (src_repo, src_db) = build_indexed_repo("mixed-fmt-src");
+        let dst_dmc1_repo = scratch_dir("mixed-fmt-dst-dmc1");
+        let dst_dmc1_db = devmap_extract::paths::store_path(&dst_dmc1_repo);
+        let dst_dmc2_repo = scratch_dir("mixed-fmt-dst-dmc2");
+        let dst_dmc2_db = devmap_extract::paths::store_path(&dst_dmc2_repo);
+
+        let repo_hash = resolve_repo_hash(&src_repo, None).unwrap();
+
+        // 1. DEVMAP_CACHE_FORMAT=dmc1 writes a legacy DMC1 .tar.gz container.
+        std::env::set_var(CACHE_FORMAT_ENV, "dmc1");
+        let (dmc1_bytes, _, _) = pack_store_to_bytes(&src_repo, &src_db, &repo_hash).unwrap();
+        assert!(is_dmc1_container(&dmc1_bytes));
+        assert!(!is_dmc2_container(&dmc1_bytes));
+
+        // 2. DEVMAP_CACHE_FORMAT=dmc2 writes a streaming DMC2 .tar.zst container.
+        std::env::set_var(CACHE_FORMAT_ENV, "dmc2");
+        let (dmc2_bytes, _, _) = pack_store_to_bytes(&src_repo, &src_db, &repo_hash).unwrap();
+        assert!(is_dmc2_container(&dmc2_bytes));
+        assert!(!is_dmc1_container(&dmc2_bytes));
+
+        // 3. Invalid DEVMAP_CACHE_FORMAT fails closed.
+        std::env::set_var(CACHE_FORMAT_ENV, "dmc99");
+        assert!(resolve_cache_container_format(None).is_err());
+
+        match prev_fmt {
+            Some(v) => std::env::set_var(CACHE_FORMAT_ENV, v),
+            None => std::env::remove_var(CACHE_FORMAT_ENV),
+        }
+
+        let opts = UnpackOptions {
+            expected_repo_hash: Some(repo_hash),
+            allow_foreign_repo: false,
+            require_git_head: false,
+            allow_plaintext: false,
+        };
+
+        // 4. Updated client unpacks BOTH DMC1 and DMC2 seamlessly.
+        let m1 =
+            unpack_bytes_into_store_opts(&dst_dmc1_repo, &dst_dmc1_db, &dmc1_bytes, &opts).unwrap();
+        let m2 =
+            unpack_bytes_into_store_opts(&dst_dmc2_repo, &dst_dmc2_db, &dmc2_bytes, &opts).unwrap();
+        assert_eq!(m1.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(m2.schema_version, CURRENT_SCHEMA_VERSION);
+        assert!(dst_dmc1_db.is_file());
+        assert!(dst_dmc2_db.is_file());
+
+        let _ = std::fs::remove_dir_all(&src_repo);
+        let _ = std::fs::remove_dir_all(&dst_dmc1_repo);
+        let _ = std::fs::remove_dir_all(&dst_dmc2_repo);
+    }
+
+    #[test]
+    fn dmc2_tampered_or_truncated_archive_fails_closed_without_replacing_live_store() {
+        let _env = CacheEnvGuard::set(TEST_CACHE_KEY_B64);
+        let (src_repo, src_db) = build_indexed_repo("dmc2-fail-closed-src");
+        let (dst_repo, dst_db) = build_indexed_repo("dmc2-fail-closed-dst");
+        let original_dst_sha = sha256_file_streaming(&dst_db).unwrap().1;
+
+        let repo_hash = resolve_repo_hash(&src_repo, None).unwrap();
+        let (dmc2, _, _) = pack_store_to_bytes(&src_repo, &src_db, &repo_hash).unwrap();
+        assert!(is_dmc2_container(&dmc2));
+
+        let opts = UnpackOptions {
+            expected_repo_hash: Some(repo_hash.clone()),
+            allow_foreign_repo: false,
+            require_git_head: false,
+            allow_plaintext: false,
+        };
+
+        // 1. Truncated final chunk fails closed and leaves live store untouched.
+        let truncated = &dmc2[..dmc2.len() - 8];
+        assert!(unpack_bytes_into_store_opts(&dst_repo, &dst_db, truncated, &opts).is_err());
+        assert_eq!(sha256_file_streaming(&dst_db).unwrap().1, original_dst_sha);
+
+        // 2. Tampered ciphertext fails closed and leaves live store untouched.
+        let mut tampered = dmc2.clone();
+        let mid = tampered.len() / 2;
+        tampered[mid] ^= 0xFF;
+        assert!(unpack_bytes_into_store_opts(&dst_repo, &dst_db, &tampered, &opts).is_err());
+        assert_eq!(sha256_file_streaming(&dst_db).unwrap().1, original_dst_sha);
+
+        // 3. Mismatched repo_root_hash fails closed and leaves live store untouched.
+        let wrong_opts = UnpackOptions {
+            expected_repo_hash: Some("f".repeat(64)),
+            allow_foreign_repo: true,
+            require_git_head: false,
+            allow_plaintext: false,
+        };
+        assert!(unpack_bytes_into_store_opts(&dst_repo, &dst_db, &dmc2, &wrong_opts).is_err());
+        assert_eq!(sha256_file_streaming(&dst_db).unwrap().1, original_dst_sha);
+
+        let _ = std::fs::remove_dir_all(&src_repo);
+        let _ = std::fs::remove_dir_all(&dst_repo);
+    }
+
+    #[test]
+    fn curl_args_use_600s_timeout_and_stream_data_binary_file() {
+        let args = build_hardened_curl_args(
+            "PUT",
+            MAX_DMC2_COMPRESSED_BYTES,
+            Path::new("/tmp/c.cfg"),
+            Path::new("/tmp/resp.bin"),
+            Some(Path::new("/tmp/archive.dmc2")),
+        );
+        let as_strings: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let max_time_idx = as_strings
+            .iter()
+            .position(|a| a == "--max-time")
+            .expect("--max-time must be present");
+        assert_eq!(as_strings[max_time_idx + 1], "600");
+        let data_idx = as_strings
+            .iter()
+            .position(|a| a == "--data-binary")
+            .expect("--data-binary must be present");
+        assert_eq!(as_strings[data_idx + 1], "@/tmp/archive.dmc2");
     }
 
     struct ScopedEnvVar {
@@ -4661,6 +5817,8 @@ mod tests {
     #[test]
     fn max_uncompressed_bytes_env_tuning_and_fail_closed() {
         let _env = CacheEnvGuard::set(TEST_CACHE_KEY_B64);
+        // The DMC1 limits are what this test covers; DMC2 has its own ceilings.
+        let _fmt = ScopedEnvVar::set(CACHE_FORMAT_ENV, "dmc1");
         let (src_repo, src_db) = build_indexed_repo("env-cap-src");
         let dst_repo = scratch_dir("env-cap-dst");
         let dst_db = devmap_extract::paths::store_path(&dst_repo);
@@ -4724,6 +5882,8 @@ mod tests {
     #[test]
     fn decoupled_limits_allow_uncompressed_payload_over_256mib_within_caps() {
         let _env = CacheEnvGuard::set(TEST_CACHE_KEY_B64);
+        // The DMC1 limits are what this test covers; DMC2 has its own ceilings.
+        let _fmt = ScopedEnvVar::set(CACHE_FORMAT_ENV, "dmc1");
         let _cap = ScopedEnvVar::unset(CACHE_MAX_UNCOMPRESSED_BYTES_ENV);
 
         let (src_repo, src_db) = build_indexed_repo("over-256mib-src");

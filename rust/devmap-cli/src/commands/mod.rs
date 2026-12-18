@@ -49,6 +49,7 @@ pub(crate) mod neighbors;
 pub(crate) mod paths;
 pub(crate) mod pdg;
 pub(crate) mod preview;
+pub(crate) mod prgate_bundle;
 pub(crate) mod repair;
 pub(crate) mod routes;
 pub(crate) mod savings;
@@ -133,6 +134,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::ArchCheck(args) => arch_check::run(cli, args),
         Commands::Affected(args) => affected::run(cli, args),
         Commands::Preview(args) => preview::run(cli, args),
+        Commands::PrgateBundle(args) => prgate_bundle::run(cli, args),
         Commands::Access(args) => access::run(cli, args),
         Commands::Writers(args) => writers::run(cli, args),
         Commands::Workspace(args) => workspace::run(cli, args),

@@ -34,7 +34,11 @@ use crate::{DEFAULT_MAX_FILE_BYTES, build_walker, open_for_search, resolve_roots
 // Bumped to 4 with `lexical::store::SCHEMA`, which gained the coverage fields
 // `rank` reports. The pointer is checked first, so a cache written by the
 // previous build is refused here with the remedy, not by `Reader::open`.
-pub const CACHE_SCHEMA: u32 = 4;
+//
+// Bumped to 5 with `lexical::store::SCHEMA` when per-slot reader leases,
+// incremental reuse, and configurable cache/file budget metadata joined
+// `current.json`.
+pub const CACHE_SCHEMA: u32 = 5;
 
 // The slot's number must never fall behind the ranked index's.
 //
@@ -57,9 +61,14 @@ const _: () = assert!(
 );
 
 const MAX_INDEX_FILES: usize = 50_000;
+const HARD_MAX_INDEX_FILES: usize = 1_000_000;
 const MAX_INDEX_INPUT_BYTES: u64 = 128 * 1024 * 1024;
+const HARD_MAX_INDEX_INPUT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_INDEX_DURATION: Duration = Duration::from_secs(30);
+const HARD_MAX_INDEX_DURATION_SECS: u64 = 3_600;
 const MAX_CACHE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const HARD_MAX_CACHE_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const HARD_MAX_TERMS_PER_DOCUMENT: usize = 500_000;
 
 /// Bytes one posting takes in `index.bin`: `file_id` (4) + `loc_mask` (1) +
 /// `next_mask` (1). tgrep keeps its own constant crate-private, so this one is
@@ -85,6 +94,7 @@ const TRIGRAM_LOOKUP_BYTES: u64 = 16;
 /// This was 2,000,000, picked by eye, and it is the number that ended the walk
 /// after 1,234 files on a `git archive` snapshot of this repository at
 /// `dbd0193a`, which holds 2,716 the walk reaches.
+#[cfg(test)]
 const MAX_INDEX_POSTINGS: usize = {
     let entry = if TRIGRAM_POSTING_BYTES > TRIGRAM_LOOKUP_BYTES {
         TRIGRAM_POSTING_BYTES
@@ -105,14 +115,29 @@ const INDEX_FILES: &[&str] = &[
     "lexical.bin",
 ];
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct IndexRequest {
     pub root: PathBuf,
-    /// Optional smaller file budget. Zero uses the built-in ceiling.
+    /// Optional file budget. Zero uses the default (50,000); hard ceiling is 1,000,000.
     #[serde(default)]
     pub max_files: usize,
+    /// Optional total input byte budget. Zero uses the default (128 MiB); hard ceiling is 4 GiB.
+    #[serde(default)]
+    pub max_input_bytes: u64,
+    /// Optional build duration budget in seconds. Zero uses the default (30s); hard ceiling is 3,600s.
+    #[serde(default)]
+    pub max_duration_secs: u64,
+    /// Optional per-cache-file byte budget. Zero uses the default (64 MiB); hard ceiling is 1 GiB.
+    #[serde(default)]
+    pub max_cache_file_bytes: u64,
+    /// Optional per-file byte limit. Zero uses the default (2 MiB); hard ceiling is 64 MiB.
+    #[serde(default)]
+    pub max_file_bytes: u64,
+    /// Optional per-document term limit. Zero uses the default (20,000); hard ceiling is 500,000.
+    #[serde(default)]
+    pub max_terms_per_document: usize,
     /// Output of a learned sparse encoder, run offline against this
     /// repository. Absent means the ranked index is built from this crate's
     /// own tokeniser and BM25, which needs no model and no Python.
@@ -190,6 +215,10 @@ pub struct IndexResponse {
     /// ranking is simply missing files nobody asked about.
     #[serde(skip_serializing_if = "is_zero")]
     pub lexical_unmatched: usize,
+    /// Unchanged files reused directly from the active slot during an
+    /// incremental rebuild without re-reading or re-tokenising from disk.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub files_reused: usize,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -253,6 +282,9 @@ struct Current {
     root: PathBuf,
     slot: String,
     files_indexed: usize,
+    max_cache_file_bytes: u64,
+    max_file_bytes: u64,
+    max_terms_per_document: usize,
 }
 
 /// The reader lock keeps an inactive slot from being recycled while a search
@@ -280,18 +312,22 @@ pub(crate) struct Candidates {
 /// holding the lock. Typed rather than sniffed from the message, because the
 /// caller that has to tell them apart is the one that phrases them.
 pub(crate) enum OpenFault {
-    /// A builder holds the lock. Nothing is wrong and nothing needs doing; the
-    /// condition clears when that build publishes.
+    /// No published index exists yet (`.devcouncil/dcgrep` or `current.json` absent).
+    Missing(String),
+    /// A builder holds the slot lock. Nothing is wrong and nothing needs doing;
+    /// the condition clears when that build publishes.
     Busy(String),
-    /// No index, a schema that this build cannot read, or an artifact that
-    /// failed its integrity check. None of these clear on their own.
+    /// A schema that this build cannot read, or an artifact that failed its
+    /// integrity check. None of these clear on their own.
     Unusable(String),
 }
 
 impl OpenFault {
     pub(crate) fn message(self) -> String {
         match self {
-            OpenFault::Busy(message) | OpenFault::Unusable(message) => message,
+            OpenFault::Missing(message)
+            | OpenFault::Busy(message)
+            | OpenFault::Unusable(message) => message,
         }
     }
 }
@@ -302,24 +338,18 @@ pub(crate) struct Published {
     pub(crate) lock: File,
     pub(crate) slot: PathBuf,
     pub(crate) files_indexed: usize,
+    pub(crate) max_cache_file_bytes: u64,
+    pub(crate) max_file_bytes: u64,
+    pub(crate) max_terms_per_document: usize,
 }
+
+const SLOT_OPEN_RETRIES: usize = 16;
 
 impl Published {
     pub(crate) fn open(root: &Path) -> Result<Self, OpenFault> {
-        let cache = cache_directory(root, false).map_err(OpenFault::Unusable)?;
-        let lock = open_for_search(&cache.join("cache.lock"))
-            .map_err(|err| OpenFault::Unusable(error(err)))?;
-        acquire_reader_lock(&lock)?;
-        let current: Current =
-            read_json(&cache.join("current.json"), 4096).map_err(OpenFault::Unusable)?;
-        if current.schema != CACHE_SCHEMA
-            || current.root != root
-            || !matches!(current.slot.as_str(), "slot-a" | "slot-b")
-        {
-            return Err(OpenFault::Unusable(
-                "cache identity or schema differs; rebuild with dcgrep index".into(),
-            ));
-        }
+        let cache = cache_directory_for_read(root)?;
+        let pointer = cache.join("current.json");
+        let (lock, current) = acquire_published_slot(&cache, &pointer, root)?;
         let slot = cache.join(&current.slot);
         require_directory(&slot).map_err(OpenFault::Unusable)?;
         require_directory(&slot.join("integrity")).map_err(OpenFault::Unusable)?;
@@ -330,7 +360,7 @@ impl Published {
         // Detect replaced, truncated, or edited artifacts before interpreting
         // their postings. The snapshots themselves are immutable while locked.
         for name in INDEX_FILES {
-            let metadata = bounded_regular_file(&slot.join(name), MAX_CACHE_FILE_BYTES)
+            let metadata = bounded_regular_file(&slot.join(name), current.max_cache_file_bytes)
                 .map_err(OpenFault::Unusable)?;
             if integrity.version(name) != Some(&file_version(&metadata)) {
                 return Err(OpenFault::Unusable(format!(
@@ -342,8 +372,143 @@ impl Published {
             lock,
             slot,
             files_indexed: current.files_indexed,
+            max_cache_file_bytes: current.max_cache_file_bytes,
+            max_file_bytes: current.max_file_bytes,
+            max_terms_per_document: current.max_terms_per_document,
         })
     }
+}
+
+fn validate_current(current: &Current, root: &Path) -> Result<(), OpenFault> {
+    if current.schema != CACHE_SCHEMA
+        || current.root != root
+        || !matches!(current.slot.as_str(), "slot-a" | "slot-b")
+    {
+        return Err(OpenFault::Unusable(
+            "cache identity or schema differs; rebuild with dcgrep index".into(),
+        ));
+    }
+    if current.max_cache_file_bytes == 0 || current.max_cache_file_bytes > HARD_MAX_CACHE_FILE_BYTES
+    {
+        return Err(OpenFault::Unusable(
+            "cache file byte ceiling is invalid; rebuild with dcgrep index".into(),
+        ));
+    }
+    if current.max_file_bytes == 0 || current.max_file_bytes > crate::MAX_FILE_BYTES_CEILING {
+        return Err(OpenFault::Unusable(
+            "cache per-file byte ceiling is invalid; rebuild with dcgrep index".into(),
+        ));
+    }
+    if current.max_terms_per_document == 0
+        || current.max_terms_per_document > HARD_MAX_TERMS_PER_DOCUMENT
+    {
+        return Err(OpenFault::Unusable(
+            "cache per-document term ceiling is invalid; rebuild with dcgrep index".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn read_current_for_open(pointer: &Path, root: &Path) -> Result<Current, OpenFault> {
+    match pointer.try_exists() {
+        Ok(false) => {
+            return Err(OpenFault::Missing(
+                "no published index pointer found".into(),
+            ));
+        }
+        Ok(true) => {}
+        Err(err) => return Err(OpenFault::Unusable(error(err))),
+    }
+    let current: Current = read_json(pointer, 4096).map_err(|err| {
+        if let Ok(raw) = read_bounded(pointer, 4096)
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
+            && val.get("schema").and_then(|s| s.as_u64()) != Some(u64::from(CACHE_SCHEMA))
+        {
+            return OpenFault::Unusable(
+                "cache identity or schema differs; rebuild with dcgrep index".into(),
+            );
+        }
+        OpenFault::Unusable(err)
+    })?;
+    validate_current(&current, root)?;
+    Ok(current)
+}
+
+fn slot_lock_path(cache: &Path, slot_name: &str) -> PathBuf {
+    cache.join(format!("{slot_name}.lock"))
+}
+
+enum SlotLockOutcome {
+    Acquired,
+    SlotFlipped,
+}
+
+fn acquire_slot_reader_lock(
+    lock: &File,
+    pointer: &Path,
+    expected_slot: &str,
+    root: &Path,
+) -> Result<SlotLockOutcome, OpenFault> {
+    let deadline = Instant::now() + WRITER_LOCK_SETTLES;
+    loop {
+        match lock.try_lock_shared() {
+            Ok(()) => return Ok(SlotLockOutcome::Acquired),
+            Err(TryLockError::Error(err)) => {
+                return Err(OpenFault::Unusable(format!(
+                    "the index lock could not be taken: {err}"
+                )));
+            }
+            Err(TryLockError::WouldBlock) => {
+                // If a writer flipped `current.json` to the other slot and
+                // began recycling `expected_slot`, switch to the newly active
+                // slot immediately rather than waiting out the build.
+                if let Ok(latest) = read_current_for_open(pointer, root)
+                    && latest.slot != expected_slot
+                {
+                    return Ok(SlotLockOutcome::SlotFlipped);
+                }
+                if Instant::now() >= deadline {
+                    return Err(OpenFault::Busy(
+                        "a build is publishing this repository's index; \
+                         retry the query in a moment"
+                            .into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+}
+
+fn acquire_published_slot(
+    cache: &Path,
+    pointer: &Path,
+    root: &Path,
+) -> Result<(File, Current), OpenFault> {
+    for _ in 0..SLOT_OPEN_RETRIES {
+        let current = read_current_for_open(pointer, root)?;
+        let lock = open_for_search(&slot_lock_path(cache, &current.slot))
+            .map_err(|err| OpenFault::Unusable(error(err)))?;
+        match acquire_slot_reader_lock(&lock, pointer, &current.slot, root)? {
+            SlotLockOutcome::SlotFlipped => {
+                drop(lock);
+                continue;
+            }
+            SlotLockOutcome::Acquired => {}
+        }
+        // Re-verify `current.json` after taking the shared lease to close the
+        // window where a writer flipped the pointer and started recycling this
+        // slot between our initial read and our lock acquisition.
+        let rechecked = read_current_for_open(pointer, root)?;
+        if rechecked.slot != current.slot {
+            drop(lock);
+            continue;
+        }
+        return Ok((lock, rechecked));
+    }
+    Err(OpenFault::Busy(
+        "a build is publishing this repository's index; retry the query in a moment".into(),
+    ))
 }
 
 impl Candidates {
@@ -396,6 +561,7 @@ impl Candidates {
             lock,
             slot,
             files_indexed,
+            ..
         } = Published::open(root).map_err(OpenFault::message)?;
         let reader = IndexReader::open(&slot).map_err(error)?;
         reader.validate_lookup()?;
@@ -488,9 +654,35 @@ pub(crate) enum Candidate {
 /// the existing safe walker/open boundary avoids introducing a second file
 /// admission policy or a library read that follows replacement symlinks.
 pub fn build_index(request: &IndexRequest) -> Result<IndexResponse, String> {
-    if request.max_files > MAX_INDEX_FILES {
+    if request.max_files > HARD_MAX_INDEX_FILES {
         return Err(format!(
-            "max_files exceeds the {MAX_INDEX_FILES}-file index ceiling"
+            "max_files exceeds the {HARD_MAX_INDEX_FILES}-file index ceiling"
+        ));
+    }
+    if request.max_input_bytes > HARD_MAX_INDEX_INPUT_BYTES {
+        return Err(format!(
+            "max_input_bytes exceeds the {HARD_MAX_INDEX_INPUT_BYTES}-byte index ceiling"
+        ));
+    }
+    if request.max_duration_secs > HARD_MAX_INDEX_DURATION_SECS {
+        return Err(format!(
+            "max_duration_secs exceeds the {HARD_MAX_INDEX_DURATION_SECS}-second index ceiling"
+        ));
+    }
+    if request.max_cache_file_bytes > HARD_MAX_CACHE_FILE_BYTES {
+        return Err(format!(
+            "max_cache_file_bytes exceeds the {HARD_MAX_CACHE_FILE_BYTES}-byte index ceiling"
+        ));
+    }
+    if request.max_file_bytes > crate::MAX_FILE_BYTES_CEILING {
+        return Err(format!(
+            "max_file_bytes exceeds the {}-byte index ceiling",
+            crate::MAX_FILE_BYTES_CEILING
+        ));
+    }
+    if request.max_terms_per_document > HARD_MAX_TERMS_PER_DOCUMENT {
+        return Err(format!(
+            "max_terms_per_document exceeds the {HARD_MAX_TERMS_PER_DOCUMENT}-term index ceiling"
         ));
     }
     let max_files = if request.max_files == 0 {
@@ -498,14 +690,46 @@ pub fn build_index(request: &IndexRequest) -> Result<IndexResponse, String> {
     } else {
         request.max_files
     };
+    let max_input_bytes = if request.max_input_bytes == 0 {
+        MAX_INDEX_INPUT_BYTES
+    } else {
+        request.max_input_bytes
+    };
+    let max_duration = if request.max_duration_secs == 0 {
+        MAX_INDEX_DURATION
+    } else {
+        Duration::from_secs(request.max_duration_secs)
+    };
+    let max_cache_file_bytes = if request.max_cache_file_bytes == 0 {
+        MAX_CACHE_FILE_BYTES
+    } else {
+        request.max_cache_file_bytes
+    };
+    let max_file_bytes = if request.max_file_bytes == 0 {
+        DEFAULT_MAX_FILE_BYTES
+    } else {
+        request.max_file_bytes
+    };
+    let max_terms_per_document = if request.max_terms_per_document == 0 {
+        lexical::token::MAX_TERMS_PER_DOCUMENT
+    } else {
+        request.max_terms_per_document
+    };
+    let max_postings = (max_cache_file_bytes / TRIGRAM_LOOKUP_BYTES) as usize;
+    let lexical_postings = ((max_cache_file_bytes / 16) as usize).clamp(
+        lexical::store::MAX_POSTINGS,
+        lexical::store::HARD_MAX_POSTINGS,
+    );
     build_with_limits(
         request,
         max_files,
-        MAX_INDEX_POSTINGS,
-        lexical::store::MAX_POSTINGS,
-        lexical::store::MAX_FILE_BYTES,
-        MAX_INDEX_INPUT_BYTES,
-        MAX_INDEX_DURATION,
+        max_postings,
+        lexical_postings,
+        max_cache_file_bytes,
+        max_input_bytes,
+        max_duration,
+        max_file_bytes,
+        max_terms_per_document,
     )
 }
 
@@ -524,7 +748,7 @@ const OVERSIZED_PROBE_BYTES: u64 = 8 * 1024;
 /// The one owner of it, applied to a whole file on the admitted path and to a
 /// prefix of an oversized one (`truncated`), where a character cut off by the
 /// end of the prefix is not evidence of anything.
-fn is_admitted_text(bytes: &[u8], truncated: bool) -> bool {
+pub(crate) fn is_admitted_text(bytes: &[u8], truncated: bool) -> bool {
     if bytes.contains(&0) || bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
         return false;
     }
@@ -567,11 +791,107 @@ fn walk_ended(
     }
 }
 
+/// Cached postings and lexical entries loaded from the active slot so an
+/// incremental rebuild can reuse unchanged files without re-reading or
+/// re-tokenising them from disk.
+struct IncrementalCache {
+    evidence: FileEvidence,
+    /// Maps path -> old trigram file_id (if the file was in the trigram index).
+    trigram_ids: HashMap<String, usize>,
+    /// Per old trigram file_id: `(trigram_hash, loc_mask, next_mask)`.
+    trigrams_by_file: Vec<Vec<(u32, u8, u8)>>,
+    /// Maps path -> old lexical file_id (if the file was in `lexical.bin`).
+    lexical_ids: HashMap<String, usize>,
+    /// Per old lexical file_id: `Some((doc_len, Vec<(term_id, tf)>))` when exact
+    /// integer `tf` was recovered, or `None` if the file must be re-read.
+    lexical_docs: Vec<Option<lexical::store::ExtractedDoc>>,
+}
+
+impl IncrementalCache {
+    fn try_load(cache: &Path, prev: &Current, root: &Path) -> Option<Self> {
+        if validate_current(prev, root).is_err() {
+            return None;
+        }
+        let prev_slot = cache.join(&prev.slot);
+        // Take a brief shared lease on the active slot while reading its
+        // immutable files. `build.lock` already prevents another writer from
+        // touching it, and taking the shared lock preserves the locking
+        // protocol uniformly.
+        let lock = open_for_search(&slot_lock_path(cache, &prev.slot)).ok()?;
+        lock.try_lock_shared().ok()?;
+        require_directory(&prev_slot).ok()?;
+        require_directory(&prev_slot.join("integrity")).ok()?;
+        let integrity = tgrep_core::meta::read_file_evidence(&prev_slot.join("integrity")).ok()?;
+        for name in INDEX_FILES {
+            let metadata =
+                bounded_regular_file(&prev_slot.join(name), prev.max_cache_file_bytes).ok()?;
+            if integrity.version(name) != Some(&file_version(&metadata)) {
+                return None;
+            }
+        }
+        let evidence = tgrep_core::meta::read_file_evidence(&prev_slot).ok()?;
+        let lexical_bytes =
+            read_bounded(&prev_slot.join("lexical.bin"), prev.max_cache_file_bytes).ok()?;
+        let lexical_reader = lexical::store::Reader::open(lexical_bytes).ok()?;
+        if lexical_reader.vocabulary() != lexical::store::Vocabulary::CodeV1 {
+            return None;
+        }
+        let mut lexical_ids = HashMap::with_capacity(lexical_reader.files());
+        for fid in 0..lexical_reader.files() {
+            if let Some(p) = lexical_reader.path(fid as u32) {
+                lexical_ids.insert(p.to_string(), fid);
+            }
+        }
+        let lexical_docs = lexical_reader.extract_code_v1_docs();
+
+        let trigram_reader = IndexReader::open(&prev_slot).ok()?;
+        let num_trigram_files = trigram_reader.num_files();
+        let mut trigram_ids = HashMap::with_capacity(num_trigram_files);
+        for (fid, p) in trigram_reader.all_paths().iter().enumerate() {
+            trigram_ids.insert(p.clone(), fid);
+        }
+        let trigrams_by_file = load_trigrams_by_file(&trigram_reader)?;
+        drop(trigram_reader);
+        drop(lock);
+        Some(IncrementalCache {
+            evidence,
+            trigram_ids,
+            trigrams_by_file,
+            lexical_ids,
+            lexical_docs,
+        })
+    }
+}
+
+/// Reads all trigram postings from an open `IndexReader` in one linear pass and
+/// groups them by `file_id`, so unchanged files can be copied directly into a
+/// new slot without re-reading source files or re-extracting trigrams.
+fn load_trigrams_by_file(reader: &IndexReader) -> Option<Vec<Vec<(u32, u8, u8)>>> {
+    let num_files = reader.num_files();
+    let mut by_file = vec![Vec::new(); num_files];
+    let posting_entry_size = TRIGRAM_POSTING_BYTES as usize;
+    for i in 0..reader.num_trigrams() {
+        let (hash, raw) = reader.nth_trigram_raw(i)?;
+        if !raw.len().is_multiple_of(posting_entry_size) {
+            return None;
+        }
+        for entry in raw.chunks_exact(posting_entry_size) {
+            let file_id = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]) as usize;
+            if file_id >= num_files {
+                return None;
+            }
+            by_file[file_id].push((hash, entry[4], entry[5]));
+        }
+    }
+    Some(by_file)
+}
+
 /// The ceilings are parameters so a test can make each one bite on a handful of
 /// files. `max_postings` bounds the trigram index; `lexical_postings` and
 /// `lexical_bytes` bound the ranked one, by posting count and by the size of the
 /// file it would write. None of the three ends another index, and only
 /// `max_files`, `max_bytes` and `max_duration` end the walk.
+#[allow(clippy::too_many_arguments)]
 fn build_with_limits(
     request: &IndexRequest,
     max_files: usize,
@@ -580,6 +900,8 @@ fn build_with_limits(
     lexical_bytes: u64,
     max_bytes: u64,
     max_duration: Duration,
+    max_file_bytes: u64,
+    max_terms_per_document: usize,
 ) -> Result<IndexResponse, String> {
     let (root, _) = resolve_roots(&request.root, "")?;
     if !root.is_dir() {
@@ -594,8 +916,10 @@ fn build_with_limits(
         None => None,
     };
     let cache = cache_directory(&root, true)?;
-    let lock = open_cache_writer(&cache.join("cache.lock"), true)?;
-    acquire_writer_lock(&lock)?;
+    // Serialize concurrent builds with `build.lock`, leaving readers of the
+    // currently published slot completely unblocked.
+    let _build_lock = open_cache_writer(&cache.join("build.lock"), true)?;
+    acquire_writer_lock(&_build_lock)?;
     let pointer = cache.join("current.json");
     let (previous, cache_warning) = if pointer.try_exists().map_err(error)? {
         match read_json::<Current>(&pointer, 4096) {
@@ -612,6 +936,17 @@ fn build_with_limits(
         "slot-b"
     } else {
         "slot-a"
+    };
+    // Lock ONLY the inactive slot exclusively so readers of the active slot
+    // keep running lock-free throughout the rebuild.
+    let _slot_lock = open_cache_writer(&slot_lock_path(&cache, slot_name), true)?;
+    acquire_writer_lock(&_slot_lock)?;
+    let incremental = if encoded.is_none() {
+        previous
+            .as_ref()
+            .and_then(|prev| IncrementalCache::try_load(&cache, prev, &root))
+    } else {
+        None
     };
     let slot = cache.join(slot_name);
     if slot.try_exists().map_err(error)? {
@@ -650,6 +985,7 @@ fn build_with_limits(
         },
         lexical_model: encoded.as_ref().map(|encoded| encoded.model.clone()),
         lexical_unmatched: 0,
+        files_reused: 0,
     };
     // Built from the same bytes, on the same pass. A separate walk would read
     // every file twice and — the part that actually bites — could disagree
@@ -743,9 +1079,7 @@ fn build_with_limits(
             }
         };
         let metadata = match file.metadata() {
-            Ok(metadata) if metadata.is_file() && metadata.len() < DEFAULT_MAX_FILE_BYTES => {
-                metadata
-            }
+            Ok(metadata) if metadata.is_file() && metadata.len() < max_file_bytes => metadata,
             Ok(metadata) if metadata.is_file() => {
                 // Over the read bound, so in neither index, as before. The one
                 // question left is whether that leaves the ranking short of
@@ -777,10 +1111,72 @@ fn build_with_limits(
             response.left_out("untrusted_version", &path);
             continue;
         }
+        // Incremental reuse: if the active slot holds verified entries for this
+        // exact file version, reuse both its lexical terms and trigram postings
+        // directly without reading or re-tokenising the file from disk.
+        if let Some(prev_cache) = incremental.as_ref()
+            && prev_cache.evidence.version(&path) == Some(&before)
+            && let Some(&old_lex_id) = prev_cache.lexical_ids.get(&path)
+            && let Some((doc_len, ref weights)) = prev_cache.lexical_docs[old_lex_id]
+            && (doc_len as usize) <= max_terms_per_document
+            && (trigram_full || prev_cache.trigram_ids.contains_key(&path))
+        {
+            if paths.len().max(lexical.documents()) >= max_files {
+                walk_ended(
+                    lexical::store::Limit::Files,
+                    trigram_full,
+                    &mut response,
+                    &mut walk_stop,
+                );
+                break;
+            }
+            response.input_bytes += metadata.len();
+            let mut ranked = false;
+            if !lexical.is_full() {
+                ranked = lexical.add(path.clone(), doc_len, weights);
+            }
+            response.files_reused += 1;
+            let reused_trigrams = (!trigram_full)
+                .then(|| prev_cache.trigram_ids.get(&path).copied())
+                .flatten()
+                .map(|old_tid| &prev_cache.trigrams_by_file[old_tid]);
+            match reused_trigrams {
+                Some(trigrams)
+                    if response.postings.saturating_add(trigrams.len()) <= max_postings =>
+                {
+                    let file_id = u32::try_from(paths.len()).map_err(error)?;
+                    response.postings += trigrams.len();
+                    for &(hash, loc_mask, next_mask) in trigrams {
+                        inverted.entry(hash).or_default().push(PostingEntry {
+                            file_id,
+                            loc_mask,
+                            next_mask,
+                        });
+                    }
+                    evidence.insert_verified(
+                        path.clone(),
+                        before.stamp().clone(),
+                        None,
+                        Some(before),
+                    );
+                    paths.push(path);
+                }
+                overflow => {
+                    if overflow.is_some() {
+                        response.limit_reason = Some("postings");
+                        trigram_full = true;
+                    }
+                    if ranked {
+                        evidence.insert_verified(path, before.stamp().clone(), None, Some(before));
+                    }
+                }
+            }
+            continue;
+        }
         let mut bytes = Vec::new();
-        let read = (&file).take(DEFAULT_MAX_FILE_BYTES).read_to_end(&mut bytes);
+        let read = (&file).take(max_file_bytes).read_to_end(&mut bytes);
         response.input_bytes += bytes.len() as u64;
-        if bytes.len() as u64 >= DEFAULT_MAX_FILE_BYTES || response.input_bytes > max_bytes {
+        if bytes.len() as u64 >= max_file_bytes || response.input_bytes > max_bytes {
             walk_ended(
                 lexical::store::Limit::InputBytes,
                 trigram_full,
@@ -857,12 +1253,13 @@ fn build_with_limits(
                 None => {
                     lexical_terms.clear();
                     let mut total_terms: u32 = 0;
-                    let whole = lexical::token::terms_of(text, |term| {
-                        *lexical_terms
-                            .entry(lexical::token::term_id(term))
-                            .or_insert(0.0) += 1.0;
-                        total_terms = total_terms.saturating_add(1);
-                    });
+                    let whole =
+                        lexical::token::terms_of_with_cap(text, max_terms_per_document, |term| {
+                            *lexical_terms
+                                .entry(lexical::token::term_id(term))
+                                .or_insert(0.0) += 1.0;
+                            total_terms = total_terms.saturating_add(1);
+                        });
                     if whole {
                         let weights: Vec<(u32, f32)> =
                             lexical_terms.iter().map(|(id, tf)| (*id, *tf)).collect();
@@ -967,12 +1364,13 @@ fn build_with_limits(
     }
     drop(check);
     let mut integrity = FileEvidence::default();
+    let effective_cache_limit = lexical_bytes.max(MAX_CACHE_FILE_BYTES);
     for name in INDEX_FILES {
         let file = open_cache_writer(&slot.join(name), false)?;
         file.sync_all().map_err(error)?;
         let version = file_version(&bounded_regular_file(
             &slot.join(name),
-            MAX_CACHE_FILE_BYTES,
+            effective_cache_limit,
         )?);
         integrity.insert_verified((*name).into(), version.stamp().clone(), None, Some(version));
     }
@@ -993,6 +1391,9 @@ fn build_with_limits(
         root,
         slot: slot_name.into(),
         files_indexed: paths.len(),
+        max_cache_file_bytes: effective_cache_limit,
+        max_file_bytes,
+        max_terms_per_document,
     };
     publish
         .write_all(&serde_json::to_vec(&current).map_err(error)?)
@@ -1080,30 +1481,6 @@ fn acquire_writer_lock(lock: &File) -> Result<(), String> {
 /// unavailable here and no amount of waiting changes it — and it must not be
 /// reported as a running build, because that would tell a caller to wait for
 /// something that is never going to happen.
-fn acquire_reader_lock(lock: &File) -> Result<(), OpenFault> {
-    let deadline = Instant::now() + WRITER_LOCK_SETTLES;
-    loop {
-        match lock.try_lock_shared() {
-            Ok(()) => return Ok(()),
-            Err(TryLockError::Error(err)) => {
-                return Err(OpenFault::Unusable(format!(
-                    "the index lock could not be taken: {err}"
-                )));
-            }
-            Err(TryLockError::WouldBlock) => {
-                if Instant::now() >= deadline {
-                    return Err(OpenFault::Busy(
-                        "a build is publishing this repository's index; \
-                         retry the query in a moment"
-                            .into(),
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-    }
-}
-
 fn error(err: impl std::fmt::Display) -> String {
     err.to_string()
 }
@@ -1117,6 +1494,31 @@ fn require_directory(path: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn cache_directory_for_read(root: &Path) -> Result<PathBuf, OpenFault> {
+    let mut path = root.to_path_buf();
+    for part in [".devcouncil", "dcgrep"] {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                    return Err(OpenFault::Unusable(format!(
+                        "cache path must be a real directory: {}",
+                        path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(OpenFault::Missing(format!(
+                    "no index cache directory at {}",
+                    path.display()
+                )));
+            }
+            Err(err) => return Err(OpenFault::Unusable(error(err))),
+        }
+    }
+    Ok(path)
 }
 
 fn cache_directory(root: &Path, create: bool) -> Result<PathBuf, String> {
@@ -1184,15 +1586,46 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{IndexRequest, MAX_INDEX_DURATION, build_with_limits};
+    use super::{IndexRequest, MAX_INDEX_DURATION};
+    use crate::DEFAULT_MAX_FILE_BYTES;
     use crate::lexical::store::MAX_FILE_BYTES as LEXICAL_BYTES;
     use crate::lexical::store::MAX_POSTINGS as LEXICAL_POSTINGS;
+    use crate::lexical::token::MAX_TERMS_PER_DOCUMENT;
 
     // The CACHE_SCHEMA/store::SCHEMA ordering was asserted here. It is a fact
     // about two constants, so it now sits beside them as a `const` assertion
     // and fails the build rather than a test run.
     use std::fs;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn req(root: std::path::PathBuf) -> IndexRequest {
+        IndexRequest {
+            root,
+            ..Default::default()
+        }
+    }
+
+    fn build_with_limits(
+        request: &IndexRequest,
+        max_files: usize,
+        max_postings: usize,
+        lexical_postings: usize,
+        lexical_bytes: u64,
+        max_bytes: u64,
+        max_duration: Duration,
+    ) -> Result<super::IndexResponse, String> {
+        super::build_with_limits(
+            request,
+            max_files,
+            max_postings,
+            lexical_postings,
+            lexical_bytes,
+            max_bytes,
+            max_duration,
+            DEFAULT_MAX_FILE_BYTES,
+            MAX_TERMS_PER_DOCUMENT,
+        )
+    }
 
     #[test]
     fn resource_caps_publish_partial_evidence_without_hiding_unindexed_matches() {
@@ -1206,11 +1639,7 @@ mod tests {
         ));
         fs::create_dir(&root).unwrap();
         fs::write(root.join("hit.rs"), "needle\n").unwrap();
-        let request = IndexRequest {
-            root: root.clone(),
-            max_files: 0,
-            sparse: None,
-        };
+        let request = req(root.clone());
         for (postings, bytes, duration, reason) in [
             (0, 100, MAX_INDEX_DURATION, "postings"),
             (100, 0, MAX_INDEX_DURATION, "input_bytes"),
@@ -1286,11 +1715,7 @@ mod tests {
     fn the_trigram_ceiling_does_not_stop_the_ranked_index() {
         let root = scratch("decoupled");
         twelve_files(&root);
-        let request = IndexRequest {
-            root: root.clone(),
-            max_files: 0,
-            sparse: None,
-        };
+        let request = req(root.clone());
         // Room for roughly three files' trigrams, and nowhere near twelve.
         let built = build_with_limits(
             &request,
@@ -1331,11 +1756,7 @@ mod tests {
     fn search_still_finds_a_match_in_a_file_past_the_trigram_ceiling() {
         let root = scratch("search-past");
         twelve_files(&root);
-        let request = IndexRequest {
-            root: root.clone(),
-            max_files: 0,
-            sparse: None,
-        };
+        let request = req(root.clone());
         let built = build_with_limits(
             &request,
             100,
@@ -1393,11 +1814,7 @@ mod tests {
     fn a_ranked_file_past_the_trigram_ceiling_is_still_called_stale_when_edited() {
         let root = scratch("stale-past");
         twelve_files(&root);
-        let request = IndexRequest {
-            root: root.clone(),
-            max_files: 0,
-            sparse: None,
-        };
+        let request = req(root.clone());
         build_with_limits(
             &request,
             100,
@@ -1427,11 +1844,7 @@ mod tests {
     fn a_ranking_over_a_partial_index_says_so_and_names_the_ceiling() {
         let root = scratch("partial");
         twelve_files(&root);
-        let request = IndexRequest {
-            root: root.clone(),
-            max_files: 0,
-            sparse: None,
-        };
+        let request = req(root.clone());
         // Postings for about four of the twelve one-word-per-file documents.
         let built = build_with_limits(
             &request,
@@ -1470,11 +1883,17 @@ mod tests {
                 "{word}: {reply:?}"
             );
             assert!(reply.files_indexed < reply.files_seen, "{word}: {reply:?}");
+            assert!(reply.fallback_used, "{word}: {reply:?}");
+            assert_eq!(
+                reply.fallback_files_scored,
+                12 - built.lexical_files,
+                "{word}: {reply:?}"
+            );
             ranked_somewhere += reply.count;
         }
-        // And the words in files past the ceiling find nothing — which is the
-        // silent wrong answer `complete: false` exists to explain.
-        assert_eq!(ranked_somewhere, built.lexical_files);
+        // Live fallback scores the unindexed files past the ceiling so all 12
+        // words are found while `complete: false` and fallback provenance stay explicit.
+        assert_eq!(ranked_somewhere, 12);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1489,11 +1908,7 @@ mod tests {
         ] {
             let root = scratch("walk-stop");
             twelve_files(&root);
-            let request = IndexRequest {
-                root: root.clone(),
-                max_files: 0,
-                sparse: None,
-            };
+            let request = req(root.clone());
             let built = build_with_limits(
                 &request,
                 max_files,
@@ -1527,11 +1942,7 @@ mod tests {
     fn the_file_budget_bounds_the_ranked_index_after_the_trigram_index_fills() {
         let root = scratch("budget-after-full");
         twelve_files(&root);
-        let request = IndexRequest {
-            root: root.clone(),
-            max_files: 0,
-            sparse: None,
-        };
+        let request = req(root.clone());
         let built = build_with_limits(
             &request,
             6,
@@ -1587,11 +1998,7 @@ mod tests {
             terms.push(' ');
         }
         fs::write(dir.join("many.txt"), terms).unwrap();
-        let request = IndexRequest {
-            root: dir.clone(),
-            max_files: 0,
-            sparse: None,
-        };
+        let request = req(dir.clone());
         let built = build_with_limits(
             &request,
             100,
@@ -1673,11 +2080,7 @@ mod tests {
     fn a_cache_from_the_previous_schema_is_refused_with_the_remedy() {
         let root = scratch("old-schema");
         twelve_files(&root);
-        let request = IndexRequest {
-            root: root.clone(),
-            max_files: 0,
-            sparse: None,
-        };
+        let request = req(root.clone());
         build_with_limits(
             &request,
             100,
@@ -1750,11 +2153,7 @@ mod tests {
         // The entry sizes against a real build.
         let root = scratch("sizes");
         twelve_files(&root);
-        let request = IndexRequest {
-            root: root.clone(),
-            max_files: 0,
-            sparse: None,
-        };
+        let request = req(root.clone());
         let built = build_with_limits(
             &request,
             100,
@@ -1862,12 +2261,7 @@ mod tests {
     fn a_published_escaping_path_is_not_ranked() {
         let root = scratch("rank-escape");
         fs::write(root.join("kept.rs"), "fn alpaca() { alpaca alpaca }\n").unwrap();
-        super::build_index(&IndexRequest {
-            root: root.clone(),
-            max_files: 0,
-            sparse: None,
-        })
-        .unwrap();
+        super::build_index(&req(root.clone())).unwrap();
         let before = rank(&root, "alpaca");
         assert_eq!(before.files.len(), 1);
         assert_eq!(before.files[0].path, "kept.rs");
@@ -1897,12 +2291,7 @@ mod tests {
     fn a_files_bin_path_outside_the_root_cannot_exclude_a_real_source() {
         let root = scratch("files-bin");
         fs::write(root.join("hit.rs"), "needle\n").unwrap();
-        super::build_index(&IndexRequest {
-            root: root.clone(),
-            max_files: 0,
-            sparse: None,
-        })
-        .unwrap();
+        super::build_index(&req(root.clone())).unwrap();
         let slot = published_slot(&root);
         let mut bytes = fs::read(slot.join("files.bin")).unwrap();
         replace_once(&mut bytes, b"hit.rs", b"../a.b");

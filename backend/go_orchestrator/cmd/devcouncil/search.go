@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/exec"
 	"regexp"
 	"strconv"
@@ -22,6 +23,8 @@ type UnifiedMatch struct {
 	SymbolName string  `json:"symbol_name,omitempty"`
 	Kind       string  `json:"kind,omitempty"`
 	Score      float64 `json:"score,omitempty"`
+	SpanStart  int     `json:"span_start,omitempty"`
+	SpanEnd    int     `json:"span_end,omitempty"`
 }
 
 // UnifiedSearchResult represents the canonical search response envelope.
@@ -87,8 +90,18 @@ func runSearch(args []string) int {
 			}
 			root = r
 		case "-h", "--help":
-			console.Errorln("usage: devcouncil search QUERY [--type symbol|structural|literal|regex] [--path DIR] [--max N] [--json]")
+			console.Errorln("usage: devcouncil search QUERY [--type symbol|structural|ast|literal|regex] [--path DIR] [--max N] [--json]")
 			return 0
+		case "--":
+			i++
+			for ; i < len(args); i++ {
+				if query == "" {
+					query = args[i]
+				} else {
+					console.Errorf("unexpected argument: %s\n", args[i])
+					return 2
+				}
+			}
 		default:
 			if strings.HasPrefix(args[i], "-") {
 				console.Errorf("unknown flag: %s\n", args[i])
@@ -131,7 +144,7 @@ func runSearch(args []string) int {
 	switch routing {
 	case "symbol":
 		// Route to devmap search
-		res, devmapErr := routeDevmapSymbol(ctx, resolvedRoot, query, maxResults)
+		res, devmapErr := routeDevmapSymbol(ctx, resolvedRoot, query, searchPath, maxResults)
 		if devmapErr == nil && len(res.Matches) > 0 {
 			return outputSearchResult(res, jsonOut)
 		}
@@ -162,7 +175,7 @@ func runSearch(args []string) int {
 		return outputSearchResult(res, jsonOut)
 
 	case "structural", "ast":
-		res, astErr := routeDevmapAst(ctx, resolvedRoot, query, maxResults)
+		res, astErr := routeDevmapAst(ctx, resolvedRoot, query, searchPath, maxResults)
 		if astErr != nil {
 			console.Errorf("devmap structural search: %v\n", astErr)
 			return 1
@@ -170,26 +183,42 @@ func runSearch(args []string) int {
 		return outputSearchResult(res, jsonOut)
 
 	default:
-		console.Errorf("unsupported search type: %q (expected symbol, structural, literal, regex)\n", routing)
+		console.Errorf("unsupported search type: %q (expected symbol, structural, ast, literal, regex)\n", routing)
 		return 2
 	}
 }
 
-func routeDevmapSymbol(ctx context.Context, root, query string, maxResults int) (UnifiedSearchResult, error) {
+func pathSlice(searchPath string) []string {
+	if searchPath == "" {
+		return nil
+	}
+	return []string{searchPath}
+}
+
+func routeDevmapSymbol(ctx context.Context, root, query, searchPath string, maxResults int) (UnifiedSearchResult, error) {
 	bin, err := resolveDevmap(root)
 	if err != nil {
 		return UnifiedSearchResult{}, err
 	}
 	client := devmap.New(bin, root)
-	client.Budget = maxResults
 
-	rawRes, err := client.Search(ctx, query)
+	rawRes, err := client.SearchWithOptions(ctx, query, devmap.SearchOptions{
+		Paths: pathSlice(searchPath),
+	})
 	if err != nil {
 		return UnifiedSearchResult{}, err
 	}
 
-	matches := make([]UnifiedMatch, 0, len(rawRes.Items))
-	for _, sym := range rawRes.Items {
+	total := len(rawRes.Items) + rawRes.Hidden
+	items := rawRes.Items
+	capped := false
+	if maxResults > 0 && len(items) > maxResults {
+		items = items[:maxResults]
+		capped = true
+	}
+
+	matches := make([]UnifiedMatch, 0, len(items))
+	for _, sym := range items {
 		matches = append(matches, UnifiedMatch{
 			Path:       sym.FilePath,
 			SymbolName: sym.Name,
@@ -204,36 +233,47 @@ func routeDevmapSymbol(ctx context.Context, root, query string, maxResults int) 
 		Query:       query,
 		RoutingType: "symbol",
 		EngineUsed:  "devmap",
-		Total:       len(matches) + rawRes.Hidden,
+		Total:       total,
 		Shown:       len(matches),
-		Truncated:   rawRes.Hidden > 0,
+		Truncated:   rawRes.Hidden > 0 || capped,
 		Matches:     matches,
 	}, nil
 }
 
-func routeDevmapAst(ctx context.Context, root, query string, maxResults int) (UnifiedSearchResult, error) {
+func routeDevmapAst(ctx context.Context, root, query, searchPath string, maxResults int) (UnifiedSearchResult, error) {
 	bin, err := resolveDevmap(root)
 	if err != nil {
 		return UnifiedSearchResult{}, err
 	}
 	client := devmap.New(bin, root)
-	client.Budget = maxResults
 
-	// Run structural query using devmap client
-	rawRes, err := client.Search(ctx, query)
+	rawRes, err := client.Ast(ctx, query, devmap.AstOptions{
+		Paths: pathSlice(searchPath),
+		Limit: maxResults,
+	})
 	if err != nil {
 		return UnifiedSearchResult{}, err
 	}
 
-	matches := make([]UnifiedMatch, 0, len(rawRes.Items))
-	for _, sym := range rawRes.Items {
+	matches := make([]UnifiedMatch, 0, len(rawRes.Matches))
+	for _, sym := range rawRes.Matches {
+		span := ""
+		if sym.SpanStart > 0 || sym.SpanEnd > 0 {
+			span = fmt.Sprintf("%d-%d", sym.SpanStart, sym.SpanEnd)
+		}
 		matches = append(matches, UnifiedMatch{
-			Path:       sym.FilePath,
+			Path:       sym.Path,
 			SymbolName: sym.Name,
 			Kind:       sym.Kind,
-			Score:      sym.Score,
-			Line:       sym.SourceSpan,
+			Line:       span,
+			SpanStart:  sym.SpanStart,
+			SpanEnd:    sym.SpanEnd,
 		})
+	}
+
+	shown := rawRes.Shown
+	if shown == 0 && len(matches) > 0 {
+		shown = len(matches)
 	}
 
 	return UnifiedSearchResult{
@@ -241,9 +281,9 @@ func routeDevmapAst(ctx context.Context, root, query string, maxResults int) (Un
 		Query:       query,
 		RoutingType: "structural",
 		EngineUsed:  "devmap",
-		Total:       len(matches) + rawRes.Hidden,
-		Shown:       len(matches),
-		Truncated:   rawRes.Hidden > 0,
+		Total:       rawRes.Total,
+		Shown:       shown,
+		Truncated:   rawRes.Truncated,
 		Matches:     matches,
 	}, nil
 }

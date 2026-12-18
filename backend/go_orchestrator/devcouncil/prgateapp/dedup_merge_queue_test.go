@@ -545,8 +545,10 @@ func TestGraphQLBatchedMergeQueueExcludesAllQueuedPRsAndSucceeds(t *testing.T) {
 		APIBase:    ghSrv.URL,
 		Now:        func() time.Time { return time.Unix(1_700_000_000, 0) },
 	}
+	fakeDevMap := writeFakeStage4DevMap(t)
 	cliRunner := &CLIRunner{
 		DevCouncilBin: writeFakeDevCouncil(t),
+		DevMapBin:     fakeDevMap,
 		Timeout:       30 * time.Second,
 	}
 	srv := NewServer(ServerConfig{
@@ -1187,8 +1189,10 @@ func TestStaleSiblingBranchUsesOwnMergeBaseWithZeroFalseConflicts(t *testing.T) 
 		orphanHeadSHA := fx.commitFile("orphan.go", "package orphan\n", "orphan commit")
 		fx.pushAll()
 
+		fakeDevMap := writeFakeStage4DevMap(t)
 		runner := &CLIRunner{
 			DevCouncilBin:     writeFakeDevCouncil(t),
+			DevMapBin:         fakeDevMap,
 			Timeout:           30 * time.Second,
 			InitialFetchDepth: 3,
 			MaxFetchDepth:     50,
@@ -1345,10 +1349,13 @@ func TestWebhookCheckRunsPublishMergeQueuePlanForPullRequestAndMergeGroup(t *tes
 			waitIdle(t, srv)
 
 			completed := gh.allCompletedCheckRuns()
-			for _, wantName := range []string{CheckRunName, VerifyCheckRunName, DedupCheckRunName} {
+			for _, wantName := range []string{CheckRunName, VerifyCheckRunName} {
 				if completed[wantName].Conclusion != "success" {
 					t.Fatalf("%s conclusion=%q, want success", wantName, completed[wantName].Conclusion)
 				}
+			}
+			if completed[DedupCheckRunName].Conclusion != "failure" {
+				t.Fatalf("%s conclusion=%q, want failure on conflicting merge-queue plan", DedupCheckRunName, completed[DedupCheckRunName].Conclusion)
 			}
 			summary := completed[DedupCheckRunName].Output.Summary
 			for _, want := range []string{
@@ -1382,7 +1389,44 @@ func TestWebhookCheckRunsPublishMergeQueuePlanForPullRequestAndMergeGroup(t *tes
 			DegradedReason: "CSR graph sidecar unavailable",
 		},
 	})
+	if degradedCR.Conclusion != "failure" {
+		t.Fatalf("expected degraded planner to conclude failure, got %q", degradedCR.Conclusion)
+	}
 	if !strings.Contains(degradedCR.Output.Summary, "`degraded` (verified: `false`)") {
 		t.Fatalf("expected degraded planner banner in summary, got:\n%s", degradedCR.Output.Summary)
 	}
+}
+
+// writeFakeStage4DevMap writes a devmap stand-in that answers each command
+// Stage 4 runs against the base worktree: the client's capability probe
+// (`manifest --help` must name --graph-output), `build` (an unchanged build
+// reports no counts, so no status read-back follows) and `merge-queue-plan`,
+// which reports a clean, verified plan. A stub that printed the plan for
+// every command failed the probe, so the base index build degraded and the
+// degraded plan blocked as a collision.
+func writeFakeStage4DevMap(t *testing.T) string {
+	t.Helper()
+	const script = `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    merge-queue-plan)
+      printf '%s' '{"status":"clean","verified":true,"csr_graph_available":true,"has_conflicts":false,"targets_requested":2,"targets_analyzed":2}'
+      exit 0 ;;
+    build)
+      printf '{}'
+      exit 0 ;;
+    --help)
+      echo 'Usage: devmap manifest [OPTIONS]'
+      echo '      --graph-output <PATH>'
+      exit 0 ;;
+  esac
+done
+echo "fake devmap: unexpected command: $*" >&2
+exit 2
+`
+	path := filepath.Join(t.TempDir(), "fake-devmap")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake devmap: %v", err)
+	}
+	return path
 }

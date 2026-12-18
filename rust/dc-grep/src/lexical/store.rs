@@ -97,17 +97,22 @@ pub(crate) const MAGIC: [u8; 8] = *b"DCLEX\0\0\x01";
 /// tree it had read. They are in this file, under its integrity stamp, rather
 /// than in the slot's pointer, so the claim cannot be replaced independently of
 /// the postings it describes.
-pub const SCHEMA: u32 = 4;
+/// Went to 5 alongside `CACHE_SCHEMA` when configurable budgets, per-slot
+/// reader locks, and incremental rebuild support were added.
+pub const SCHEMA: u32 = 5;
 
-/// Postings kept in one index.
+/// Default postings kept in one index.
 ///
-/// A count cap and the reader's sanity bound on a claimed posting count — not
-/// a bound on the file. Postings are eight bytes each, but the file also holds
-/// twelve bytes per *distinct* term and a path per document, and a corpus whose
-/// terms are mostly distinct reaches 80 MB at this many postings, over
-/// `MAX_FILE_BYTES`. The bound on the file is the builder's byte budget, which
-/// counts exactly what `finish` will write and stops at `Limit::Bytes`.
+/// A count cap and default budget — not a bound on the file. Postings are eight
+/// bytes each, but the file also holds twelve bytes per *distinct* term and a
+/// path per document, and a corpus whose terms are mostly distinct reaches
+/// 80 MB at this many postings, over `MAX_FILE_BYTES`. The bound on the file is
+/// the builder's byte budget, which counts exactly what `finish` will write and
+/// stops at `Limit::Bytes`.
 pub(crate) const MAX_POSTINGS: usize = 4_000_000;
+
+/// Hard safety ceiling on postings when operators configure higher budgets.
+pub(crate) const HARD_MAX_POSTINGS: usize = 64_000_000;
 
 /// Vocabulary entries kept in one index.
 ///
@@ -118,14 +123,17 @@ pub(crate) const MAX_VOCAB: usize = 100_000;
 /// Longest single vocabulary token, in bytes.
 pub(crate) const MAX_VOCAB_TOKEN_BYTES: usize = 64;
 
-/// Largest `lexical.bin` this will read, and the budget the builder holds
-/// itself to.
+/// Default largest `lexical.bin` this will read, and the default budget the
+/// builder holds itself to.
 ///
-/// The writer cannot exceed it: `Builder::add` refuses the document that would
-/// carry the file past it, with `Limit::Bytes`. The reader enforces it anyway,
-/// because the file on disk is input and the process that wrote it is not
-/// necessarily the process reading it.
+/// The writer cannot exceed its configured byte ceiling: `Builder::add` refuses
+/// the document that would carry the file past it, with `Limit::Bytes`.
+#[cfg(test)]
 pub(crate) const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Hard safety ceiling on `lexical.bin` size when operators configure higher
+/// `max_cache_file_bytes`.
+pub(crate) const HARD_MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Fixed bytes at the front of the file: magic, then the eleven u32/f32 header
 /// fields. `Reader::open` reads exactly this many before anything else, and a
@@ -307,9 +315,9 @@ impl Builder {
             vocab: Vec::new(),
             query_weights: Vec::new(),
             limit: None,
-            ceiling: ceiling.min(MAX_POSTINGS),
+            ceiling: ceiling.min(HARD_MAX_POSTINGS),
             bytes: HEADER_BYTES,
-            byte_ceiling: byte_ceiling.min(MAX_FILE_BYTES),
+            byte_ceiling: byte_ceiling.min(HARD_MAX_FILE_BYTES),
             terms: HashSet::new(),
             files_seen: 0,
             walk_stop: None,
@@ -532,15 +540,8 @@ impl Builder {
         };
 
         if self.vocabulary == Vocabulary::CodeV1 {
-            let avg = if avg_doc_len > 0.0 { avg_doc_len } else { 1.0 };
             for (_, file_id, weight) in &mut self.raw {
-                let doc_len = f32::from(
-                    u16::try_from(self.doc_lens[*file_id as usize].min(u32::from(u16::MAX)))
-                        .unwrap_or(u16::MAX),
-                );
-                let tf = *weight;
-                let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (doc_len / avg));
-                *weight = (tf * (BM25_K1 + 1.0)) / (tf + norm);
+                *weight = bm25_doc_weight(*weight, self.doc_lens[*file_id as usize], avg_doc_len);
             }
         }
 
@@ -632,6 +633,8 @@ pub(crate) struct Reader {
     files: usize,
     terms: usize,
     postings: usize,
+    avg_doc_len: f32,
+    doc_lens_at: usize,
     term_table_at: usize,
     postings_at: usize,
     path_offsets: Vec<(usize, usize)>,
@@ -671,6 +674,9 @@ impl fmt::Debug for Reader {
     }
 }
 
+/// Reconstructed `(doc_len, Vec<(term_id, tf)>)` for a single `CodeV1` document.
+pub(crate) type ExtractedDoc = (u32, Vec<(u32, f32)>);
+
 impl Reader {
     /// Validates and adopts `bytes`.
     ///
@@ -704,17 +710,13 @@ impl Reader {
         let files = u32_at(&bytes, 16) as usize;
         let terms = u32_at(&bytes, 20) as usize;
         let postings = u32_at(&bytes, 24) as usize;
-        // Validated and not retained. It is part of the format because a
-        // re-scorer would need it, but nothing in this build reads it back and
-        // a field carried for a caller that does not exist is a field that
-        // rots. The check stays: a non-finite average is a corrupt header.
         let avg_doc_len = f32_at(&bytes, 28);
         if !avg_doc_len.is_finite() || avg_doc_len < 0.0 {
             return Err("lexical index carries a non-finite average document length".into());
         }
-        if postings > MAX_POSTINGS {
+        if postings > HARD_MAX_POSTINGS {
             return Err(format!(
-                "lexical index claims {postings} postings, over the {MAX_POSTINGS} ceiling"
+                "lexical index claims {postings} postings, over the {HARD_MAX_POSTINGS} ceiling"
             ));
         }
         let vocab_size = u32_at(&bytes, 32) as usize;
@@ -914,6 +916,8 @@ impl Reader {
             files,
             terms,
             postings,
+            avg_doc_len,
+            doc_lens_at,
             term_table_at,
             postings_at,
             path_offsets,
@@ -1145,16 +1149,85 @@ impl Reader {
         None
     }
 
+    /// Average document length across indexed documents.
+    pub(crate) fn avg_doc_len(&self) -> f32 {
+        self.avg_doc_len
+    }
+
+    /// Reconstructs per-document `(doc_len, Vec<(term_id, tf)>)` from a `CodeV1`
+    /// index so incremental rebuilds can reuse unchanged files without reading
+    /// or re-tokenising them from disk.
+    ///
+    /// Returns `None` for any document whose stored BM25 weight is too close to
+    /// saturation (`tf > 2000`) for exact integer `tf` recovery in `f32`, so
+    /// the caller transparently re-reads that file to preserve bit-identical
+    /// scores.
+    pub(crate) fn extract_code_v1_docs(&self) -> Vec<Option<ExtractedDoc>> {
+        if self.vocabulary != Vocabulary::CodeV1 {
+            return vec![None; self.files];
+        }
+        let avg = if self.avg_doc_len > 0.0 {
+            f64::from(self.avg_doc_len)
+        } else {
+            1.0
+        };
+        let mut docs: Vec<Option<ExtractedDoc>> = (0..self.files)
+            .map(|id| Some((u32_at(&self.bytes, self.doc_lens_at + id * 4), Vec::new())))
+            .collect();
+        for slot in 0..self.terms {
+            let (term, first, count) = self.term_entry(slot);
+            for index in first as usize..(first as usize + count as usize) {
+                let posting = self.posting(index);
+                let fid = posting.file_id as usize;
+                let Some((doc_len, ref mut weights)) = docs[fid] else {
+                    continue;
+                };
+                let dl = f64::from(doc_len.min(u32::from(u16::MAX)));
+                let norm =
+                    f64::from(BM25_K1) * (1.0 - f64::from(BM25_B) + f64::from(BM25_B) * (dl / avg));
+                let denom = (f64::from(BM25_K1) + 1.0) - f64::from(posting.weight);
+                if denom <= 1e-4 {
+                    docs[fid] = None;
+                    continue;
+                }
+                let tf_f64 = (f64::from(posting.weight) * norm) / denom;
+                if !tf_f64.is_finite() || tf_f64 < 0.5 || tf_f64 > 2_000.0 {
+                    docs[fid] = None;
+                    continue;
+                }
+                let tf = tf_f64.round().max(1.0) as f32;
+                weights.push((term, tf));
+            }
+        }
+        docs
+    }
+
     /// Inverse document frequency for a term with `df` documents.
     ///
     /// The Robertson/Sparck-Jones form, with the `1 +` that keeps it positive:
     /// without it a term present in more than half the corpus scores negative
     /// and *subtracts* from the files that contain it.
+    #[cfg(test)]
     pub(crate) fn idf(&self, df: u32) -> f32 {
-        let n = self.files as f32;
-        let df = df as f32;
-        (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+        bm25_idf(df, self.files)
     }
+}
+
+/// BM25 document factor for `CodeV1`, shared by `Builder::finish` and live
+/// fallback scoring so indexed and live-scored documents use identical math.
+pub(crate) fn bm25_doc_weight(tf: f32, doc_len: u32, avg_doc_len: f32) -> f32 {
+    let avg = if avg_doc_len > 0.0 { avg_doc_len } else { 1.0 };
+    let dl = f32::from(u16::try_from(doc_len.min(u32::from(u16::MAX))).unwrap_or(u16::MAX));
+    let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avg));
+    (tf * (BM25_K1 + 1.0)) / (tf + norm)
+}
+
+/// Robertson/Sparck-Jones IDF with `+ 1.0` floor, shared by `Reader::idf` and
+/// live fallback scoring.
+pub(crate) fn bm25_idf(df: u32, corpus_files: usize) -> f32 {
+    let n = corpus_files as f32;
+    let df = df as f32;
+    (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {

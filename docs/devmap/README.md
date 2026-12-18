@@ -71,13 +71,13 @@ flowchart TD
     end
 
     subgraph Storage["4. Canonical Store (devmap-store)"]
-        SQLiteStore[("devmap.sqlite<br/>(Schema 42: Compressed Payloads, Nodes, Edges, Evidence, Gaps)")]
+        SQLiteStore[("devmap.sqlite<br/>(Schema 43: Compressed Payloads, Nodes, Edges, Evidence, Gaps)")]
         ManifestExports["Artifact Exports<br/>(repo_map.json, code_graph.json, AGENTS.md)"]
     end
 
     subgraph Serving["5. Query & Consumer Interfaces"]
         QueryEngine["devmap-query (Composed Graph Queries)"]
-        CLI["devmap CLI (65 subcommands: explore, impact, affected, dead, blast, suspects, ...)"]
+        CLI["devmap CLI (66 subcommands: explore, impact, affected, dead, blast, suspects, ...)"]
         Daemon["devmap serve (Warm Background Watcher)"]
         MCP["devmap mcp (35-Tool Repository-Aware Stdio MCP)"]
     end

@@ -3735,9 +3735,10 @@ impl Extraction {
         // live in `calls`, still drop the duplicate.
         let call_site_is_the_reference = self.calls.is_empty()
             && matches!(self.engine, ExtractionEngine::RegexFallback { .. })
-            && !self
+            && (!self
                 .capabilities()
-                .contains(crate::languages::Capability::Calls);
+                .contains(crate::languages::Capability::Calls)
+                || matches!(self.parse_outcome, ParseOutcome::Fallback { .. }));
         durable.references.retain(|reference| {
             // A call-kind reference duplicates an entry in `calls` and carries
             // no extra information — *unless* it records a receiver binding.
@@ -3762,6 +3763,116 @@ impl Extraction {
         // older than the rule.
         crate::secret::withhold_secret_values(&mut durable);
         durable
+    }
+
+    /// Project this extraction down to the compact subset of fields read by
+    /// `devmap-analyze` liveness, dead-cluster, and unwired-file passes,
+    /// releasing all heavy resolver/call/literal/AST-signature/language-fact
+    /// allocations immediately.
+    pub fn into_liveness_projection(self) -> Self {
+        let is_go = self.language == "go";
+        let is_c_family = matches!(self.language.as_str(), "c" | "cpp" | "objc" | "cuda");
+        let symbols = self
+            .symbols
+            .into_iter()
+            .map(|mut sym| {
+                sym.docstring = None;
+                sym.body_signature = None;
+                sym.declaration_hash = None;
+                sym.return_type = None;
+                sym.php_namespace = None;
+                sym
+            })
+            .collect();
+        let imports = self
+            .imports
+            .into_iter()
+            .map(|mut imp| {
+                imp.raw_import = String::new();
+                imp.path_load = None;
+                imp
+            })
+            .collect();
+        let exports = if is_c_family {
+            self.exports
+        } else {
+            Vec::new()
+        };
+        let mut references = self.references;
+        references.retain(|r| {
+            matches!(
+                r.kind,
+                ReferenceKind::Heritage | ReferenceKind::HeritageInterface
+            ) || (is_go
+                && (matches!(r.kind, ReferenceKind::Type | ReferenceKind::TypeQualifier)
+                    || (r.kind == ReferenceKind::Name && r.receiver_expr.is_none())))
+        });
+        references.shrink_to_fit();
+
+        Self {
+            file_path: self.file_path,
+            language: self.language,
+            content_hash: self.content_hash,
+            engine: self.engine,
+            parse_outcome: self.parse_outcome,
+            symbols,
+            imports,
+            calls: Vec::new(),
+            exports,
+            references,
+            diagnostics: Vec::new(),
+            routes: Vec::new(),
+            wiring: self.wiring,
+            go_package: self.go_package,
+            jvm_package: self.jvm_package,
+            scope_receivers: Vec::new(),
+            kotlin_lambda_spans: Vec::new(),
+            kotlin_fn_facts: Vec::new(),
+            kotlin_call_type_args: Vec::new(),
+            cpp_template_fn_facts: Vec::new(),
+            cpp_call_type_args: Vec::new(),
+            svelte_store_payloads: Vec::new(),
+            swift_type_aliases: Vec::new(),
+            go_build_constrained: self.go_build_constrained,
+            go_interface_methods: self.go_interface_methods,
+            go_method_params: self.go_method_params,
+            go_member_names: None,
+            go_facts: None,
+            scope_locals: Vec::new(),
+            rust_inline_modules: Vec::new(),
+            rust_scope_facts: None,
+            rust_deref_targets: Vec::new(),
+            rust_blanket_impl_params: Vec::new(),
+            rust_implicit_calls: Vec::new(),
+            rust_try_conversions: Vec::new(),
+            local_bindings: Vec::new(),
+            source_code: None,
+            literals: Vec::new(),
+            js_objects: Vec::new(),
+            jvm_decls: Vec::new(),
+            package_scopes: Vec::new(),
+            local_extents: Vec::new(),
+            decl_gaps: Vec::new(),
+            recovered_decl_ranges: Vec::new(),
+            dynamic_dispatch: Vec::new(),
+            tu_private_statics: Vec::new(),
+            java_facts: None,
+            cpp_usings: Vec::new(),
+            cpp_namespace_scopes: Vec::new(),
+            cpp_using_extracted: false,
+            csharp_usings: Vec::new(),
+            csharp_namespace_scopes: Vec::new(),
+            csharp_using_extracted: false,
+            py_facts: None,
+            csharp_project_root: None,
+            php_uses: Vec::new(),
+            php_namespace_scopes: Vec::new(),
+            clone_blocks: Vec::new(),
+            process_invocations: Vec::new(),
+            go_binary_hints: Vec::new(),
+            embedded_assets: Vec::new(),
+            http_client_calls: Vec::new(),
+        }
     }
 }
 
@@ -4420,5 +4531,87 @@ mod go_interface_exemption_tests {
             }),
             "call-kind references without a binding are still dropped"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "parse")]
+    fn into_liveness_projection_drops_heavy_payloads_and_preserves_liveness_fields() {
+        let mut extraction = base_extraction();
+        extraction.symbols.clear();
+        extraction.references.clear();
+        extraction.source_code = Some("package main\nfunc alpha() {}\n".to_string());
+        extraction.diagnostics.push("diag".to_string());
+        extraction.calls.push(ExtractedCall {
+            caller_symbol: Some("main.go::alpha".to_string()),
+            callee_name: "beta".to_string(),
+            receiver_expr: None,
+            receiver_chain: None,
+            span: Span {
+                start_byte: 0,
+                end_byte: 4,
+            },
+        });
+        extraction.symbols.push(ExtractedSymbol {
+            name: "alpha".to_string(),
+            qualified_name: "main.go::alpha".to_string(),
+            kind: SymbolKind::Function,
+            span: Span {
+                start_byte: 0,
+                end_byte: 10,
+            },
+            is_exported: true,
+            docstring: Some("doc".to_string()),
+            signature: Some("func alpha()".to_string()),
+            parent_symbol: None,
+            body_signature: Some(BodySignature {
+                exact: 1,
+                structural: 2,
+                nodes: 10,
+                sketch: None,
+            }),
+            declaration_hash: Some(42),
+            return_type: Some("int".to_string()),
+            php_namespace: None,
+            is_test_scoped: false,
+        });
+        extraction.references.push(ExtractedReference {
+            name: "Base".to_string(),
+            kind: ReferenceKind::Heritage,
+            span: Span {
+                start_byte: 0,
+                end_byte: 4,
+            },
+            enclosing_symbol: Some("main.go::Sub".to_string()),
+            assigned_to: None,
+            receiver_expr: None,
+            access_mode: None,
+        });
+        extraction.references.push(ExtractedReference {
+            name: "CallSite".to_string(),
+            kind: ReferenceKind::Call,
+            span: Span {
+                start_byte: 5,
+                end_byte: 10,
+            },
+            enclosing_symbol: Some("main.go::alpha".to_string()),
+            assigned_to: None,
+            receiver_expr: None,
+            access_mode: None,
+        });
+
+        let projected = extraction.into_liveness_projection();
+        assert!(projected.calls.is_empty());
+        assert!(projected.diagnostics.is_empty());
+        assert!(projected.source_code.is_none());
+        assert!(projected.literals.is_empty());
+        assert!(projected.clone_blocks.is_empty());
+        assert_eq!(projected.symbols.len(), 1);
+        assert_eq!(projected.symbols[0].qualified_name, "main.go::alpha");
+        assert!(projected.symbols[0].docstring.is_none());
+        assert!(projected.symbols[0].body_signature.is_none());
+        assert!(projected.symbols[0].declaration_hash.is_none());
+        assert!(projected.symbols[0].signature.is_some());
+        assert_eq!(projected.references.len(), 1);
+        assert_eq!(projected.references[0].kind, ReferenceKind::Heritage);
     }
 }

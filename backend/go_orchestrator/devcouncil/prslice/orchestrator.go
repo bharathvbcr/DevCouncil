@@ -106,6 +106,12 @@ func AssembleFromRepo(ctx context.Context, devmapBin, repoRoot string, opts Opti
 		return nil, err
 	}
 
+	if opts.GrepSearcher == nil {
+		if grepClient := devmap.ResolveLexicalFallbackClient(repoRoot); grepClient != nil {
+			opts.GrepSearcher = grepClient
+		}
+	}
+
 	client := devmap.NewWarm(devmapBin, repoRoot)
 	defer func() { _ = client.Close() }()
 
@@ -199,6 +205,12 @@ func Assemble(ctx context.Context, client DevMapClient, opts Options, diffRes de
 		HeadSHA:      gotHead,
 	}
 
+	completeness := GraphCompleteness{
+		BlastComplete: true,
+	}
+	mergeStatusCompleteness(&completeness, beforeBlast)
+	mergeBlastCompleteness(&completeness, blast)
+
 	// Step 5: Parse unified diff hunks and rank Blast.Seeds by changed-line count.
 	hunks := ParseUnifiedDiff(diffRes.UnifiedDiff)
 	rankedSeeds := RankSeeds(blast.Seeds, hunks)
@@ -233,6 +245,24 @@ func Assemble(ctx context.Context, client DevMapClient, opts Options, diffRes de
 		}
 	}
 
+	var completenessEnvelopes []devmap.DevMapCompletenessEnvelope
+	completenessEnvelopes = append(completenessEnvelopes, devmap.CompletenessEnvelopeFromStatus(beforeBlast))
+	completenessEnvelopes = append(completenessEnvelopes, devmap.CompletenessEnvelopeFromBlast(blast))
+	if exploreSummary.OmittedSeeds > 0 {
+		completenessEnvelopes = append(completenessEnvelopes, devmap.DevMapCompletenessEnvelope{
+			SchemaVersion:   devmap.CompletenessEnvelopeSchemaVersion,
+			Truncated:       true,
+			DegradedReasons: []string{"explore_seeds_omitted"},
+		})
+	}
+	if diffRes.Truncated {
+		completenessEnvelopes = append(completenessEnvelopes, devmap.DevMapCompletenessEnvelope{
+			SchemaVersion:   devmap.CompletenessEnvelopeSchemaVersion,
+			Truncated:       true,
+			DegradedReasons: []string{"diff_truncated"},
+		})
+	}
+
 	for i := 0; i < exploreCount; i++ {
 		seed := rankedSeeds[i]
 		res, err := client.Advanced(ctx, devmap.AdvancedQuery{
@@ -252,8 +282,10 @@ func Assemble(ctx context.Context, client DevMapClient, opts Options, diffRes de
 		if err := verifySameSnapshot(beforeBlast, res.Index, fmt.Sprintf("explore(%s)", seed.QualifiedName)); err != nil {
 			return nil, err
 		}
+		mergeStatusCompleteness(&completeness, res.Index)
+		completenessEnvelopes = append(completenessEnvelopes, devmap.CompletenessEnvelopeFromAdvancedResult(res))
 
-		defs, callers, withheld, err := decodeExplorePayload(res.Data)
+		defs, callers, withheld, expComp, err := decodeExplorePayload(res.Data)
 		if err != nil {
 			return nil, &SliceError{
 				Code:    ErrCodeExploreFailed,
@@ -261,13 +293,15 @@ func Assemble(ctx context.Context, client DevMapClient, opts Options, diffRes de
 				Cause:   err,
 			}
 		}
+		mergeExploreCompleteness(&completeness, expComp)
 		allDefs = append(allDefs, defs...)
 		allCallers = append(allCallers, callers...)
 		withheldPaths = append(withheldPaths, withheld...)
 	}
 
-	// Step 8: Deduplicate and pack within TokenBudget.
-	return Pack(
+	// Step 8: Deduplicate and pack within TokenBudget, then attach the shared
+	// completeness envelope and optional bounded dcgrep lexical fallback.
+	slice := Pack(
 		normOpts.TokenBudget,
 		identity,
 		orderedHunks,
@@ -277,7 +311,24 @@ func Assemble(ctx context.Context, client DevMapClient, opts Options, diffRes de
 		diffRes.Truncated,
 		withheldPaths,
 		omittedNames,
-	), nil
+		completeness,
+	)
+	mergedEnv := devmap.MergeCompletenessEnvelopes(completenessEnvelopes...)
+	slice.CompletenessEnvelope = mergedEnv
+	if mergedEnv.WalkIncomplete && opts.GrepSearcher != nil {
+		queries := make([]string, 0, len(rankedSeeds))
+		for _, s := range rankedSeeds {
+			queries = append(queries, s.QualifiedName)
+		}
+		slice.LexicalFallback = devmap.AnnotateLexicalFallback(
+			ctx,
+			opts.GrepSearcher,
+			mergedEnv,
+			queries,
+			opts.LexicalFallback,
+		)
+	}
+	return slice, nil
 }
 
 // RankSeeds deduplicates Blast.Seeds and ranks them deterministically by
@@ -503,11 +554,194 @@ func verifySameSnapshot(expected, actual *devmap.Status, step string) error {
 	return nil
 }
 
+func mergeStatusCompleteness(gc *GraphCompleteness, st *devmap.Status) {
+	if gc == nil || st == nil {
+		return
+	}
+	if !st.IsFresh {
+		gc.ExploreStale = true
+		gc.Reasons = append(gc.Reasons, "explore:stale")
+	}
+	if st.DegradedReason != nil {
+		if reason := strings.TrimSpace(*st.DegradedReason); reason != "" {
+			gc.ExploreDegraded = append(gc.ExploreDegraded, reason)
+			gc.Reasons = append(gc.Reasons, "explore:degraded:"+reason)
+		}
+	}
+}
+
+func mergeBlastCompleteness(gc *GraphCompleteness, blast *devmap.Blast) {
+	if gc == nil || blast == nil {
+		return
+	}
+	classification := blast.ClassifyCompleteness()
+	if classification.UnattributedMismatch {
+		gc.BlastComplete = false
+		gc.BlastUnattributedMismatch = true
+		gc.BlastSignals = append(gc.BlastSignals, "unattributed_mismatch")
+		gc.Reasons = append(gc.Reasons, "blast:unattributed_mismatch")
+	}
+	for _, sig := range classification.Signals {
+		switch sig.Class {
+		case devmap.BlastSignalCapLimit,
+			devmap.BlastSignalNoPostImageOther,
+			devmap.BlastSignalHardFailure:
+			gc.BlastComplete = false
+			label := string(sig.Kind)
+			if (sig.Kind == devmap.BlastSignalKindUnknownUnavailable ||
+				sig.Kind == devmap.BlastSignalKindUnknownUnattributed) &&
+				strings.TrimSpace(sig.RawKind) != "" {
+				label += ":" + strings.TrimSpace(sig.RawKind)
+			}
+			gc.BlastSignals = append(gc.BlastSignals, label)
+			gc.Reasons = append(gc.Reasons, "blast:"+label)
+		}
+	}
+}
+
+func mergeExploreCompleteness(gc *GraphCompleteness, exp exploreCompleteness) {
+	if gc == nil {
+		return
+	}
+	if exp.WalkIncomplete {
+		gc.ExploreWalkIncomplete = true
+		gc.Reasons = append(gc.Reasons, "explore:walk_incomplete")
+	}
+	if exp.Truncated {
+		gc.ExploreTruncated = true
+		gc.Reasons = append(gc.Reasons, "explore:truncated")
+	}
+	if exp.Hidden > 0 {
+		gc.ExploreHidden += exp.Hidden
+		gc.Reasons = append(gc.Reasons, "explore:hidden")
+	}
+	if exp.Stale {
+		gc.ExploreStale = true
+		gc.Reasons = append(gc.Reasons, "explore:stale")
+	}
+	for _, d := range exp.Degraded {
+		gc.ExploreDegraded = append(gc.ExploreDegraded, d)
+		gc.Reasons = append(gc.Reasons, "explore:degraded:"+d)
+	}
+}
+
+type exploreCompleteness struct {
+	WalkIncomplete bool
+	Truncated      bool
+	Hidden         int
+	Stale          bool
+	Degraded       []string
+}
+
+type wireWalkIncomplete string
+
+func (w *wireWalkIncomplete) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*w = ""
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		*w = wireWalkIncomplete(strings.TrimSpace(s))
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err == nil {
+		if b {
+			*w = "walk_incomplete"
+		} else {
+			*w = ""
+		}
+		return nil
+	}
+	return fmt.Errorf("invalid walk_incomplete value: %s", trimmed)
+}
+
+type wireDegraded []string
+
+func (d *wireDegraded) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*d = nil
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(data, &list); err == nil {
+		var out []string
+		for _, item := range list {
+			if s := strings.TrimSpace(item); s != "" {
+				out = append(out, s)
+			}
+		}
+		*d = out
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(data, &single); err == nil {
+		if s := strings.TrimSpace(single); s != "" {
+			*d = []string{s}
+		} else {
+			*d = nil
+		}
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err == nil {
+		if b {
+			*d = []string{"degraded"}
+		} else {
+			*d = nil
+		}
+		return nil
+	}
+	return fmt.Errorf("invalid degraded value: %s", trimmed)
+}
+
+type wireSourceFreshness struct {
+	Fresh  *bool  `json:"fresh"`
+	Reason string `json:"reason"`
+}
+
+type wireExploreCompleteness struct {
+	WalkIncomplete  wireWalkIncomplete   `json:"walk_incomplete"`
+	Truncated       bool                 `json:"truncated"`
+	Hidden          int                  `json:"hidden"`
+	Stale           bool                 `json:"stale"`
+	Degraded        wireDegraded         `json:"degraded"`
+	SourceFreshness *wireSourceFreshness `json:"source_freshness"`
+}
+
+func (w wireExploreCompleteness) collectInto(out *exploreCompleteness) {
+	if strings.TrimSpace(string(w.WalkIncomplete)) != "" {
+		out.WalkIncomplete = true
+	}
+	if w.Truncated {
+		out.Truncated = true
+	}
+	if w.Hidden > 0 {
+		out.Hidden += w.Hidden
+	}
+	if w.Stale || (w.SourceFreshness != nil && w.SourceFreshness.Fresh != nil && !*w.SourceFreshness.Fresh) {
+		out.Stale = true
+	}
+	if len(w.Degraded) > 0 {
+		out.Degraded = append(out.Degraded, w.Degraded...)
+	}
+}
+
 // wireExploreReport matches the JSON output of `devmap explore --json`.
 type wireExploreReport struct {
+	wireExploreCompleteness
 	Definitions struct {
+		wireExploreCompleteness
 		Items []wireExploreDefinition `json:"items"`
 	} `json:"definitions"`
+	BlastRadius struct {
+		Layers struct {
+			wireExploreCompleteness
+		} `json:"layers"`
+	} `json:"blast_radius"`
 }
 
 type wireExploreDefinition struct {
@@ -521,8 +755,13 @@ type wireExploreDefinition struct {
 	SourceOmittedBytes int    `json:"source_omitted_bytes"`
 	Withheld           string `json:"withheld"`
 	Callers            struct {
+		wireExploreCompleteness
 		Items []wireResolvedEdge `json:"items"`
 	} `json:"callers"`
+	Callees struct {
+		wireExploreCompleteness
+		Items []wireResolvedEdge `json:"items"`
+	} `json:"callees"`
 }
 
 type wireResolvedEdge struct {
@@ -535,16 +774,24 @@ type wireResolvedEdge struct {
 	Snippet      string  `json:"snippet,omitempty"`
 }
 
-func decodeExplorePayload(raw json.RawMessage) ([]SymbolDefinition, []CallerSnippet, []string, error) {
+func decodeExplorePayload(raw json.RawMessage) ([]SymbolDefinition, []CallerSnippet, []string, exploreCompleteness, error) {
 	var report wireExploreReport
 	if err := json.Unmarshal(raw, &report); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, exploreCompleteness{}, err
 	}
+	var comp exploreCompleteness
+	report.wireExploreCompleteness.collectInto(&comp)
+	report.Definitions.wireExploreCompleteness.collectInto(&comp)
+	report.BlastRadius.Layers.wireExploreCompleteness.collectInto(&comp)
+
 	defs := make([]SymbolDefinition, 0, len(report.Definitions.Items))
 	var callers []CallerSnippet
 	var withheld []string
 
 	for _, item := range report.Definitions.Items {
+		item.Callers.wireExploreCompleteness.collectInto(&comp)
+		item.Callees.wireExploreCompleteness.collectInto(&comp)
+
 		isSecret := item.Withheld != "" || policy.SecretPathSpelling(item.FilePath)
 		def := SymbolDefinition{
 			ID:                 item.ID,
@@ -606,5 +853,6 @@ func decodeExplorePayload(raw json.RawMessage) ([]SymbolDefinition, []CallerSnip
 		return callers[i].TargetSymbol < callers[j].TargetSymbol
 	})
 
-	return defs, callers, withheld, nil
+	comp.Degraded = uniqueSortedStrings(comp.Degraded)
+	return defs, callers, withheld, comp, nil
 }

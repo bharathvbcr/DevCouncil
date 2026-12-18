@@ -16,6 +16,8 @@ package prslice
 import (
 	"fmt"
 	"strings"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 )
 
 const (
@@ -112,6 +114,16 @@ type Options struct {
 	// MinConfidence is the minimum edge confidence passed to `devmap explore`
 	// (0..1).
 	MinConfidence float64
+
+	// GrepSearcher is an optional bounded dcgrep client used to attach derived
+	// lexical fallback annotations when CompletenessEnvelope.WalkIncomplete is
+	// true. When nil in AssembleFromRepo, an installed dcgrep binary is
+	// resolved automatically if available.
+	GrepSearcher devmap.LexicalSearcher
+
+	// LexicalFallback configures explicit timeout and hit limits for optional
+	// dcgrep fallback annotations.
+	LexicalFallback devmap.LexicalFallbackOptions
 }
 
 // IndexIdentity records the verified DevMap snapshot identity used across
@@ -193,27 +205,48 @@ type CallerSnippet struct {
 	Tokens       int     `json:"tokens"`
 }
 
+// GraphCompleteness records whether the DevMap blast and explore graph queries
+// backing this slice were complete or partial/degraded.
+type GraphCompleteness struct {
+	Complete                  bool     `json:"complete"`
+	BlastComplete             bool     `json:"blast_complete"`
+	BlastSignals              []string `json:"blast_signals,omitempty"`
+	BlastUnattributedMismatch bool     `json:"blast_unattributed_mismatch,omitempty"`
+	ExploreWalkIncomplete     bool     `json:"explore_walk_incomplete,omitempty"`
+	ExploreTruncated          bool     `json:"explore_truncated,omitempty"`
+	ExploreHidden             int      `json:"explore_hidden,omitempty"`
+	ExploreStale              bool     `json:"explore_stale,omitempty"`
+	ExploreDegraded           []string `json:"explore_degraded,omitempty"`
+	Reasons                   []string `json:"reasons,omitempty"`
+}
+
 // Slice is the deterministic, token-bounded PR review context payload.
 // It is intentionally separate from `prgate.Report`.
 type Slice struct {
-	Schema             string             `json:"schema"`
-	Index              IndexIdentity      `json:"index"`
-	TokenBudget        int                `json:"token_budget"`
-	TokensUsed         int                `json:"tokens_used"`
-	Shown              int                `json:"shown"`
-	Hidden             int                `json:"hidden"`
-	Total              int                `json:"total"`
-	Truncated          bool               `json:"truncated"`
-	DiffTruncated      bool               `json:"diff_truncated,omitempty"`
-	Explore            ExploreSummary     `json:"explore"`
-	DiffHunks          []DiffHunk         `json:"diff_hunks"`
-	DiffSummary        CountSummary       `json:"diff_summary"`
-	Definitions        []SymbolDefinition `json:"definitions"`
-	DefinitionsSummary CountSummary       `json:"definitions_summary"`
-	Callers            []CallerSnippet    `json:"callers"`
-	CallersSummary     CountSummary       `json:"callers_summary"`
-	WithheldPaths      []string           `json:"withheld_paths,omitempty"`
-	OmittedSeedNames   []string           `json:"omitted_seed_names,omitempty"`
+	Schema               string                            `json:"schema"`
+	Index                IndexIdentity                     `json:"index"`
+	TokenBudget          int                               `json:"token_budget"`
+	TokensUsed           int                               `json:"tokens_used"`
+	Shown                int                               `json:"shown"`
+	Hidden               int                               `json:"hidden"`
+	Total                int                               `json:"total"`
+	Truncated            bool                              `json:"truncated"`
+	DiffTruncated        bool                              `json:"diff_truncated,omitempty"`
+	GraphCompleteness    GraphCompleteness                 `json:"graph_completeness"`
+	Explore              ExploreSummary                    `json:"explore"`
+	DiffHunks            []DiffHunk                        `json:"diff_hunks"`
+	DiffSummary          CountSummary                      `json:"diff_summary"`
+	Definitions          []SymbolDefinition                `json:"definitions"`
+	DefinitionsSummary   CountSummary                      `json:"definitions_summary"`
+	Callers              []CallerSnippet                   `json:"callers"`
+	CallersSummary       CountSummary                      `json:"callers_summary"`
+	WithheldPaths        []string                          `json:"withheld_paths,omitempty"`
+	OmittedSeedNames     []string                          `json:"omitted_seed_names,omitempty"`
+	CompletenessEnvelope devmap.DevMapCompletenessEnvelope `json:"completeness_envelope"`
+	// LexicalFallback carries optional bounded dcgrep candidate reference hits
+	// tagged at StrengthDerived when CompletenessEnvelope.WalkIncomplete is
+	// true. It never clears WalkIncomplete or sets Complete=true.
+	LexicalFallback []devmap.LexicalFallbackHit `json:"lexical_fallback,omitempty"`
 }
 
 // RenderPrompt renders the packed slice into a deterministic, human- and
@@ -225,12 +258,27 @@ func (s *Slice) RenderPrompt() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# PR Context Slice (head=%s, budget=%d, tokens_used=%d, truncated=%t)\n",
 		s.Index.HeadSHA, s.TokenBudget, s.TokensUsed, s.Truncated)
+	if !s.GraphCompleteness.Complete {
+		reasons := s.GraphCompleteness.Reasons
+		if len(reasons) == 0 {
+			reasons = []string{"graph completeness unverified"}
+		}
+		fmt.Fprintf(&b, "Warning: DevMap graph context is incomplete (%s); caller graph and symbol definitions may be partial.\n",
+			strings.Join(reasons, ", "))
+	}
 	if s.Explore.OmittedSeeds > 0 {
 		fmt.Fprintf(&b, "Note: %d of %d changed symbols omitted from explore (cap=%d); raw diff hunks included where budget allows.\n",
 			s.Explore.OmittedSeeds, s.Explore.TotalSeeds, s.Explore.Cap)
 	}
 	if len(s.WithheldPaths) > 0 {
 		fmt.Fprintf(&b, "Withheld secret paths: %s\n", strings.Join(s.WithheldPaths, ", "))
+	}
+	if s.CompletenessEnvelope.SchemaVersion > 0 && !s.CompletenessEnvelope.Complete {
+		fmt.Fprintf(&b, "Completeness: complete=false (walk_incomplete=%t, truncated=%t, stale=%t, reasons=%s)\n",
+			s.CompletenessEnvelope.WalkIncomplete,
+			s.CompletenessEnvelope.Truncated,
+			s.CompletenessEnvelope.Stale,
+			strings.Join(s.CompletenessEnvelope.DegradedReasons, ", "))
 	}
 
 	if len(s.DiffHunks) > 0 {
@@ -260,6 +308,14 @@ func (s *Slice) RenderPrompt() string {
 			if c.Snippet != "" {
 				fmt.Fprintf(&b, "```\n%s\n```\n", c.Snippet)
 			}
+		}
+	}
+
+	if len(s.LexicalFallback) > 0 {
+		b.WriteString("\n## Lexical Fallback References (derived, non-proven)\n")
+		for _, hit := range s.LexicalFallback {
+			fmt.Fprintf(&b, "- %s:%d (query=%s, strength=%s)\n",
+				hit.FilePath, hit.LineNumber, hit.Query, hit.Strength)
 		}
 	}
 

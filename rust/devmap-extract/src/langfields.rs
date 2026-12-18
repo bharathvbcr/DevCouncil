@@ -145,7 +145,9 @@ pub(crate) fn extract_field_type(
     // Go names a foreign type through its package (`*pkg.Lease`), and that is
     // the half saying which file the type lives in. `declared_types` namespaces
     // it under `@mod` rather than `@type`, so the two cannot overwrite.
-    if let Some(qualifier) = field.qualifier.filter(|q| !q.is_empty()) {
+    let qualifier = field.qualifier.filter(|q| !q.is_empty());
+    let has_qualifier = qualifier.is_some();
+    if let Some(qualifier) = qualifier {
         references.push(ExtractedReference {
             name: qualifier,
             kind: ReferenceKind::TypeQualifier,
@@ -181,6 +183,9 @@ pub(crate) fn extract_field_type(
         if let Some(target) = node
             .child_by_field_name("type")
             .and_then(|ty| crate::treesitter::rust_weak_target(ty, source))
+            .filter(|target| {
+                !crate::treesitter::rust_is_enclosing_type_parameter(node, source, target)
+            })
         {
             references.push(ExtractedReference {
                 name: target,
@@ -212,6 +217,12 @@ pub(crate) fn extract_field_type(
                 access_mode: None,
             });
         }
+    }
+    if lang == "rust"
+        && !has_qualifier
+        && crate::treesitter::rust_is_enclosing_type_parameter(node, source, &type_name)
+    {
+        return Some(());
     }
     references.push(ExtractedReference {
         name: type_name,
@@ -811,6 +822,8 @@ fn kotlin_field(node: Node, source: &str) -> Option<FieldType> {
 /// Read a TypeScript or TSX field declaration:
 /// - `public_field_definition`: class field (`private svc: Service;`)
 /// - `property_signature`: direct member of an `interface_body` (`svc: Service;`)
+///   or of an `object_type` directly inside a `type_alias_declaration`
+///   (`type Foo = { svc: Service };`)
 /// - `required_parameter` / `optional_parameter`: constructor parameter property
 ///   carrying an accessibility, `readonly`, or `override` modifier inside a
 ///   `constructor(...)` parameter list.
@@ -821,7 +834,13 @@ fn ts_field(node: Node, source: &str) -> Option<FieldType> {
             node.child_by_field_name("type"),
         ),
         "property_signature" => {
-            if !bounded_parent(node).is_some_and(|parent| parent.kind() == "interface_body") {
+            let in_named_owner = bounded_parent(node).is_some_and(|parent| {
+                parent.kind() == "interface_body"
+                    || (parent.kind() == "object_type"
+                        && bounded_parent(parent)
+                            .is_some_and(|grand| grand.kind() == "type_alias_declaration"))
+            });
+            if !in_named_owner {
                 return None;
             }
             (
@@ -1122,6 +1141,7 @@ fn owning_type_name(node: Node, source: &str) -> Option<String> {
             | "struct_declaration"
             | "record_declaration"
             | "interface_declaration"
+            | "type_alias_declaration"
             | "object_declaration"
             | "trait_item"
             | "contract_declaration"

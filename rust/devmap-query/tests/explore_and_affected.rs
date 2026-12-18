@@ -906,6 +906,248 @@ fn impact_layered_many_matches_unioned_single_seed_walks() {
     assert!(reached.contains("top.py::entry"), "reached: {reached:?}");
 }
 
+/// Paginating a 130-symbol depth-1 band across multiple pages yields the exact
+/// full unsampled set with no duplicates or gaps, and fails closed on
+/// generation mismatch or zero page_limit.
+#[test]
+fn impact_layered_many_paginates_130_symbol_band_without_duplicates_or_gaps() {
+    let root = scratch("impact-layered-many-pagination-130");
+    let mut callers_src = String::from("from core import hub\n\n");
+    let mut expected_d1 = std::collections::BTreeSet::new();
+    for i in 0..130 {
+        let name = format!("caller_{i:03}");
+        callers_src.push_str(&format!("def {name}():\n    return hub()\n\n"));
+        expected_d1.insert(format!("callers.py::{name}"));
+    }
+    // `blast_walk` also reaches the containing file node `core.py` at depth 1.
+    expected_d1.insert("core.py".to_string());
+    let store = build_parity_store(
+        &root,
+        &[
+            ("core.py", "def hub():\n    return 1\n"),
+            ("callers.py", &callers_src),
+            (
+                "outer.py",
+                "from callers import caller_000\n\ndef outer_entry():\n    return caller_000()\n",
+            ),
+        ],
+    );
+    let engine = StoreQueryEngine::new(&store);
+    let seeds = vec!["core.py::hub".to_string()];
+
+    // Step through every page using the default page size (50) and a generous
+    // per-page token budget so pagination exercises multiple pages across the
+    // 130-symbol band and spills cleanly into depth 2.
+    let mut seen_d1 = Vec::new();
+    let mut seen_d2 = Vec::new();
+    let mut cursor: Option<devmap_query::BlastBandCursor> = None;
+    let mut pages = 0usize;
+    let mut first_cursor_gen = None;
+
+    loop {
+        let page = if let Some(ref c) = cursor {
+            engine
+                .impact_layered_many_with_cursor(&seeds, 16_000, 0.0, 3, Some(c))
+                .unwrap()
+        } else {
+            engine.impact_layered_many(&seeds, 16_000, 0.0, 3).unwrap()
+        };
+        pages += 1;
+        assert!(
+            page.blast_radius.layers.tokens_used <= 8_000,
+            "each page must stay within its layer token budget"
+        );
+        for layer in &page.blast_radius.layers.items {
+            match layer.depth {
+                1 => seen_d1.extend(layer.nodes.iter().cloned()),
+                2 => seen_d2.extend(layer.nodes.iter().cloned()),
+                _ => {}
+            }
+        }
+        match page.blast_radius.next_cursor {
+            Some(next) => {
+                assert!(
+                    page.blast_radius.nodes_omitted > 0,
+                    "nodes_omitted must be > 0 whenever next_cursor is Some"
+                );
+                if first_cursor_gen.is_none() {
+                    first_cursor_gen = next.generation_id;
+                }
+                cursor = Some(next);
+            }
+            None => {
+                assert_eq!(
+                    page.blast_radius.nodes_omitted, 0,
+                    "final page must report nodes_omitted == 0"
+                );
+                break;
+            }
+        }
+        assert!(pages < 20, "pagination loop did not converge");
+    }
+
+    assert!(
+        pages >= 3,
+        "130 symbols at page_limit=50 must span at least 3 pages, got {pages}"
+    );
+    let unique_d1: std::collections::BTreeSet<String> = seen_d1.iter().cloned().collect();
+    assert_eq!(
+        seen_d1.len(),
+        unique_d1.len(),
+        "pagination must not emit duplicate depth-1 symbols"
+    );
+    assert_eq!(
+        unique_d1, expected_d1,
+        "paginated union must equal the full 130-symbol depth-1 band"
+    );
+    assert!(
+        seen_d2.contains(&"outer.py::outer_entry".to_string()),
+        "depth-2 band must also be reached after depth-1 finishes: {seen_d2:?}"
+    );
+
+    // Generation mismatch must fail closed.
+    let stale_cursor = devmap_query::BlastBandCursor {
+        depth: 1,
+        after_symbol: Some("callers.py::caller_049".to_string()),
+        page_limit: Some(50),
+        generation_id: Some(first_cursor_gen.unwrap_or(1).wrapping_add(999)),
+    };
+    let err = engine
+        .impact_layered_many_with_cursor(&seeds, 16_000, 0.0, 3, Some(&stale_cursor))
+        .expect_err("generation mismatch must fail closed");
+    assert!(
+        err.to_string().contains("generation mismatch"),
+        "unexpected error: {err}"
+    );
+
+    // page_limit == Some(0) must fail closed.
+    let zero_limit = devmap_query::BlastBandCursor {
+        depth: 1,
+        after_symbol: None,
+        page_limit: Some(0),
+        generation_id: first_cursor_gen,
+    };
+    assert!(engine
+        .impact_layered_many_with_cursor(&seeds, 16_000, 0.0, 3, Some(&zero_limit))
+        .is_err());
+}
+
+/// Depth-stratified edge quotas in `StoreQueryEngine::impact` keep direct
+/// depth-1 callers ahead of alphabetically earlier depth-2/depth-3 edges and
+/// report exact `omitted_by_depth` counts in `HonestySummary`.
+#[test]
+fn impact_depth_stratified_quotas_and_exact_omitted_by_depth() {
+    let root = scratch("impact-depth-quotas-honesty");
+    let mut z_direct = String::from("from core import hub\n\n");
+    let mut a_mid = String::from("import z_direct\n\n");
+    let mut a_outer = String::from("import a_mid\n\n");
+
+    for i in 0..12 {
+        z_direct.push_str(&format!("def direct_{i:02}():\n    return hub()\n\n"));
+        a_mid.push_str(&format!(
+            "def mid_{i:02}():\n    return z_direct.direct_{i:02}()\n\n"
+        ));
+        a_outer.push_str(&format!(
+            "def outer_{i:02}():\n    return a_mid.mid_{i:02}()\n\n"
+        ));
+    }
+
+    let store = build_parity_store(
+        &root,
+        &[
+            ("core.py", "def hub():\n    return 1\n"),
+            ("z_direct.py", &z_direct),
+            ("a_mid.py", &a_mid),
+            ("a_outer.py", &a_outer),
+        ],
+    );
+    let engine = StoreQueryEngine::new(&store);
+
+    // Uncapped query establishes the exact walked counts at every hop depth.
+    let full = engine
+        .impact(devmap_query::Request {
+            query: "core.py::hub".to_string(),
+            token_budget: 20_000,
+            min_confidence: 0.0,
+            max_depth: 3,
+        })
+        .unwrap();
+    assert!(!full.truncated);
+    assert!(full.honesty.omitted_by_depth.is_empty());
+
+    let depth_of = |edge: &devmap_resolve::model::ResolvedEdge| -> usize {
+        if edge.target_symbol == "core.py::hub" {
+            1
+        } else if edge.target_file == "z_direct.py" {
+            2
+        } else {
+            3
+        }
+    };
+    let mut full_by_depth: std::collections::BTreeMap<usize, usize> =
+        std::collections::BTreeMap::new();
+    for edge in &full.items {
+        *full_by_depth.entry(depth_of(edge)).or_insert(0) += 1;
+    }
+    assert_eq!(full_by_depth.get(&1), Some(&12));
+    assert_eq!(full_by_depth.get(&2), Some(&12));
+    assert_eq!(full_by_depth.get(&3), Some(&12));
+
+    // Budget for 8 edges (8 * EDGE_TOKENS = 200 tokens):
+    // Depth-1 (in `z_direct.py`) gets 6 edges (75% quota), depth-2 (in
+    // `a_mid.py`) gets 2 edges, depth-3 (in `a_outer.py`) gets 0 edges.
+    let capped = engine
+        .impact(devmap_query::Request {
+            query: "core.py::hub".to_string(),
+            token_budget: 8 * devmap_query::engine::EDGE_TOKENS,
+            min_confidence: 0.0,
+            max_depth: 3,
+        })
+        .unwrap();
+    assert!(capped.truncated);
+    assert_eq!(capped.shown, 8);
+
+    let mut kept_by_depth: std::collections::BTreeMap<usize, usize> =
+        std::collections::BTreeMap::new();
+    for edge in &capped.items {
+        *kept_by_depth.entry(depth_of(edge)).or_insert(0) += 1;
+    }
+    assert_eq!(
+        kept_by_depth.get(&1),
+        Some(&6),
+        "depth-1 callers in z_direct.py must be preserved ahead of a_mid.py/a_outer.py"
+    );
+    assert_eq!(kept_by_depth.get(&2), Some(&2));
+    assert_eq!(kept_by_depth.get(&3), None);
+
+    // HonestySummary.omitted_by_depth must match walked - budgeted at every depth.
+    for (&depth, &walked_count) in &full_by_depth {
+        let kept_count = kept_by_depth.get(&depth).copied().unwrap_or(0);
+        let expected_omitted = walked_count - kept_count;
+        assert_eq!(
+            capped
+                .honesty
+                .omitted_by_depth
+                .get(&depth)
+                .copied()
+                .unwrap_or(0),
+            expected_omitted,
+            "omitted_by_depth mismatch at depth {depth}: {:?}",
+            capped.honesty.omitted_by_depth
+        );
+    }
+    assert_eq!(
+        capped.honesty.omitted_by_depth.values().sum::<usize>(),
+        capped.hidden as usize
+    );
+
+    // JSON output must serialize honesty.omitted_by_depth even when caveats is empty.
+    let json = serde_json::to_value(&capped).unwrap();
+    assert_eq!(json["honesty"]["omitted_by_depth"]["1"], 6);
+    assert_eq!(json["honesty"]["omitted_by_depth"]["2"], 10);
+    assert_eq!(json["honesty"]["omitted_by_depth"]["3"], 12);
+}
+
 /// `affected_tests_with_symbols` with preloaded `latest_test_entry_symbols`
 /// returns the exact same report as `affected_tests`.
 #[test]

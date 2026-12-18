@@ -1068,35 +1068,38 @@ fn stdio_contract_problems(
     problems
 }
 
-/// Pin `devmap --json` stdout against `protocols/devmap/stdio.v2.json`, the
+/// Pin `devmap --json` stdout against `protocols/devmap/stdio.v3.json`, the
 /// shared wire contract consumed by `backend/go_orchestrator/dc/devmap`.
 #[test]
-fn devmap_json_satisfies_stdio_v2_contract() {
+fn devmap_json_satisfies_stdio_v3_contract() {
     let contract_path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../protocols/devmap/stdio.v2.json"
+        "/../../protocols/devmap/stdio.v3.json"
     );
     let raw = std::fs::read_to_string(contract_path)
         .unwrap_or_else(|e| panic!("read {contract_path}: {e}"));
     let contract: serde_json::Value =
         serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {contract_path}: {e}"));
-    assert_eq!(contract["contract"], "devmap-stdio/v2");
-    assert_eq!(contract["host_contract_version"], 2);
+    assert_eq!(contract["contract"], "devmap-stdio/v3");
+    assert_eq!(
+        contract["host_contract_version"],
+        devmap_query::contract::HOST_CONTRACT_VERSION
+    );
 
     let assert_conforms = |name: &str, doc: &serde_json::Value| {
         let spec = &contract["documents"][name];
         assert!(
             spec.is_object(),
-            "stdio.v2.json missing document spec `{name}`"
+            "stdio.v3.json missing document spec `{name}`"
         );
         let problems = stdio_contract_problems(doc, spec, name);
         assert!(
             problems.is_empty(),
-            "{name} departs from stdio.v2.json: {problems:?}\ndoc: {doc}"
+            "{name} departs from stdio.v3.json: {problems:?}\ndoc: {doc}"
         );
     };
 
-    let root = fixture("stdio-contract");
+    let root = fixture("stdio-contract-v3");
     std::fs::write(
         root.join("app.py"),
         "COUNTER = 0\n\ndef run():\n    global COUNTER\n    COUNTER += 1\n    return COUNTER\n",
@@ -1111,6 +1114,20 @@ fn devmap_json_satisfies_stdio_v2_contract() {
     );
     let build_doc = one_json_line(&build_out, "stdio contract build_result");
     assert_conforms("build_result", &build_doc);
+
+    let status_out = run(&root, &["--json", "status"]);
+    assert!(
+        status_out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_doc = one_json_line(&status_out, "stdio contract status_result");
+    assert_conforms("status_result", &status_doc);
+    assert_eq!(
+        status_doc["host_contract_version"],
+        devmap_query::contract::HOST_CONTRACT_VERSION,
+        "status_result.host_contract_version must match HOST_CONTRACT_VERSION: {status_doc}"
+    );
 
     let access_out = run(
         &root,
