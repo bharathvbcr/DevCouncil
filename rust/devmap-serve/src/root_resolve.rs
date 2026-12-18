@@ -21,6 +21,15 @@ use devmap_extract::paths;
 
 use crate::repo_scope::{infer_root_from_store, RepositoryRef};
 
+/// What kind of DevMap root an MCP call needs to resolve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    /// A single-repository SQLite store (`devmap.sqlite` or `stack_lease.json`).
+    RepositoryStore,
+    /// A polyrepo or repository-local workspace registry (`.devmap/workspace.json`).
+    WorkspaceRegistry,
+}
+
 /// One resolution attempt, for the error that names every one that failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolveAttempt {
@@ -50,61 +59,78 @@ impl RootResolveInput {
     /// Resolve a store path and its repository attribution, or an error that
     /// names every attempt.
     pub fn resolve(&self) -> Result<RepositoryRef, String> {
-        let with_stores = self.discovery_candidates();
-        if with_stores.len() > 1 {
-            let roots: Vec<PathBuf> = with_stores.into_iter().map(|(root, _)| root).collect();
-            return Err(ambiguous_roots_error(&roots));
+        self.resolve_for(TargetKind::RepositoryStore)
+    }
+
+    /// Resolve a target of `kind` (`RepositoryStore` or `WorkspaceRegistry`)
+    /// and its attribution, or an error that names every attempt.
+    pub fn resolve_for(&self, kind: TargetKind) -> Result<RepositoryRef, String> {
+        let candidates = self.discovery_candidates(kind);
+        if candidates.len() > 1 {
+            let roots: Vec<PathBuf> = candidates.into_iter().map(|(root, _)| root).collect();
+            return Err(ambiguous_roots_error(&roots, kind));
         }
-        if with_stores.len() == 1 {
-            let (resolved, resolved_from) = &with_stores[0];
-            let resolved_ws = workspace_identity(resolved);
-            let cwd_canon = self
-                .client_cwd
-                .canonicalize()
-                .unwrap_or_else(|_| self.client_cwd.clone());
-            if let Some(cwd_wt) =
-                devmap_extract::git_worktree_root(&cwd_canon).map(|g| g.canonicalize().unwrap_or(g))
-            {
-                // A cwd in another registered worktree of the same repository is
-                // the unpinned-parent leak: serving the indexed checkout would
-                // answer for the wrong tree. An unrelated or nested repository
-                // is not, and the indexed root is served as it always was.
-                if cwd_wt != resolved_ws
-                    && devmap_extract::same_registered_repo(&cwd_wt, &resolved_ws)
-                {
-                    return Err(unindexed_worktree_cwd_error(&cwd_wt, resolved));
+        if candidates.len() == 1 {
+            let (resolved, resolved_from) = &candidates[0];
+            return match kind {
+                TargetKind::RepositoryStore => {
+                    let resolved_ws = workspace_identity(resolved);
+                    let cwd_canon = self
+                        .client_cwd
+                        .canonicalize()
+                        .unwrap_or_else(|_| self.client_cwd.clone());
+                    if let Some(cwd_wt) = devmap_extract::git_worktree_root(&cwd_canon)
+                        .map(|g| g.canonicalize().unwrap_or(g))
+                    {
+                        // A cwd in another registered worktree of the same repository is
+                        // the unpinned-parent leak: serving the indexed checkout would
+                        // answer for the wrong tree. An unrelated or nested repository
+                        // is not, and the indexed root is served as it always was.
+                        if cwd_wt != resolved_ws
+                            && devmap_extract::same_registered_repo(&cwd_wt, &resolved_ws)
+                        {
+                            return Err(unindexed_worktree_cwd_error(&cwd_wt, resolved));
+                        }
+                    }
+                    let resolved_store = effective_store_for_root(resolved)?
+                        .unwrap_or_else(|| store_for_root(resolved));
+                    let store = canonical_store_path(resolved_store)?;
+                    Ok(RepositoryRef {
+                        root: resolved.clone(),
+                        store: Some(store),
+                        resolved_from,
+                    })
                 }
-            }
-            let resolved_store =
-                effective_store_for_root(resolved)?.unwrap_or_else(|| store_for_root(resolved));
-            let store = canonical_store_path(resolved_store)?;
-            return Ok(RepositoryRef {
-                root: resolved.clone(),
-                store,
-                resolved_from,
-            });
+                TargetKind::WorkspaceRegistry => Ok(RepositoryRef {
+                    root: resolved.clone(),
+                    store: None,
+                    resolved_from,
+                }),
+            };
         }
 
         let mut attempts = Vec::new();
-        // A root whose lease is corrupt was skipped in discovery; if nothing
-        // else resolved, say why it was skipped.
-        let mut seen_lease_roots = std::collections::BTreeSet::new();
-        for root in self
-            .mcp_roots
-            .iter()
-            .flatten()
-            .take(MAX_ROOTS)
-            .chain([&self.client_cwd])
-        {
-            let candidate = resolve_worktree_root_for_store(root);
-            if !seen_lease_roots.insert(candidate.clone()) {
-                continue;
-            }
-            if let Err(detail) = effective_store_for_root(&candidate) {
-                attempts.push(ResolveAttempt {
-                    source: "stacked lease",
-                    detail,
-                });
+        if kind == TargetKind::RepositoryStore {
+            // A root whose lease is corrupt was skipped in discovery; if nothing
+            // else resolved, say why it was skipped.
+            let mut seen_lease_roots = std::collections::BTreeSet::new();
+            for root in self
+                .mcp_roots
+                .iter()
+                .flatten()
+                .take(MAX_ROOTS)
+                .chain([&self.client_cwd])
+            {
+                let candidate = resolve_worktree_root_for_store(root);
+                if !seen_lease_roots.insert(candidate.clone()) {
+                    continue;
+                }
+                if let Err(detail) = effective_store_for_root(&candidate) {
+                    attempts.push(ResolveAttempt {
+                        source: "stacked lease",
+                        detail,
+                    });
+                }
             }
         }
 
@@ -125,14 +151,35 @@ impl RootResolveInput {
                 let considered = roots.len().min(MAX_ROOTS);
                 let truncated = roots.len() > MAX_ROOTS;
                 for root in roots.iter().take(considered) {
-                    let candidate = store_for_root(root);
+                    let detail = match kind {
+                        TargetKind::RepositoryStore => {
+                            let candidate = store_for_root(root);
+                            if workspace_registry_for_root(root).is_some() {
+                                format!(
+                                    "no store at {} (root {}; holds workspace registry only)",
+                                    candidate.display(),
+                                    root.display()
+                                )
+                            } else {
+                                format!(
+                                    "no store at {} (root {})",
+                                    candidate.display(),
+                                    root.display()
+                                )
+                            }
+                        }
+                        TargetKind::WorkspaceRegistry => {
+                            let candidate = paths::workspace_path(root);
+                            format!(
+                                "no workspace registry at {} (root {})",
+                                candidate.display(),
+                                root.display()
+                            )
+                        }
+                    };
                     attempts.push(ResolveAttempt {
                         source: "MCP roots/list",
-                        detail: format!(
-                            "no store at {} (root {})",
-                            candidate.display(),
-                            root.display()
-                        ),
+                        detail,
                     });
                 }
                 if truncated {
@@ -147,14 +194,27 @@ impl RootResolveInput {
             }
         }
 
-        let cwd_store = store_for_root(&self.client_cwd);
+        let cwd_detail = match kind {
+            TargetKind::RepositoryStore => {
+                let cwd_store = store_for_root(&self.client_cwd);
+                format!(
+                    "no store at {} (cwd {})",
+                    cwd_store.display(),
+                    self.client_cwd.display()
+                )
+            }
+            TargetKind::WorkspaceRegistry => {
+                let cwd_registry = paths::workspace_path(&self.client_cwd);
+                format!(
+                    "no workspace registry at {} (cwd {})",
+                    cwd_registry.display(),
+                    self.client_cwd.display()
+                )
+            }
+        };
         attempts.push(ResolveAttempt {
             source: "client cwd",
-            detail: format!(
-                "no store at {} (cwd {})",
-                cwd_store.display(),
-                self.client_cwd.display()
-            ),
+            detail: cwd_detail,
         });
 
         match &self.explicit_db {
@@ -164,11 +224,34 @@ impl RootResolveInput {
             }),
             Some(db) if db.is_file() => {
                 let store = canonical_store_path(db.clone())?;
-                return Ok(RepositoryRef {
-                    root: infer_root_from_store(&store),
-                    store,
-                    resolved_from: "db",
-                });
+                let root = infer_root_from_store(&store);
+                match kind {
+                    TargetKind::RepositoryStore => {
+                        return Ok(RepositoryRef {
+                            root,
+                            store: Some(store),
+                            resolved_from: "db",
+                        });
+                    }
+                    TargetKind::WorkspaceRegistry => {
+                        if workspace_registry_for_root(&root).is_some() {
+                            return Ok(RepositoryRef {
+                                root,
+                                store: None,
+                                resolved_from: "db",
+                            });
+                        }
+                        let expected = paths::workspace_path(&root);
+                        attempts.push(ResolveAttempt {
+                            source: "--db",
+                            detail: format!(
+                                "no workspace registry at {} (inferred from --db {})",
+                                expected.display(),
+                                db.display()
+                            ),
+                        });
+                    }
+                }
             }
             Some(db) => attempts.push(ResolveAttempt {
                 source: "--db",
@@ -176,54 +259,82 @@ impl RootResolveInput {
             }),
         }
 
-        Err(format_resolve_error(&attempts))
+        Err(format_resolve_error(&attempts, kind))
     }
 
     /// Force `--db` when the caller asked for a pinned store and discovery
     /// should not run. Used by the CLI when `--db` is the only intended source
     /// (legacy per-project MCP configs).
     pub fn resolve_with_db_override(&self) -> Result<RepositoryRef, String> {
+        self.resolve_with_db_override_for(TargetKind::RepositoryStore)
+    }
+
+    /// [`Self::resolve_with_db_override`] parameterized by [`TargetKind`].
+    pub fn resolve_with_db_override_for(&self, kind: TargetKind) -> Result<RepositoryRef, String> {
         if let Some(db) = &self.explicit_db {
             if db.is_file() {
                 let store = canonical_store_path(db.clone())?;
-                return Ok(RepositoryRef {
-                    root: infer_root_from_store(&store),
-                    store,
-                    resolved_from: "db",
-                });
+                let root = infer_root_from_store(&store);
+                match kind {
+                    TargetKind::RepositoryStore => {
+                        return Ok(RepositoryRef {
+                            root,
+                            store: Some(store),
+                            resolved_from: "db",
+                        });
+                    }
+                    TargetKind::WorkspaceRegistry => {
+                        if workspace_registry_for_root(&root).is_some() {
+                            return Ok(RepositoryRef {
+                                root,
+                                store: None,
+                                resolved_from: "db",
+                            });
+                        }
+                    }
+                }
             }
             // Fall through so the error still names roots and cwd: a bad --db
             // with a working root is recoverable by dropping the flag.
         }
-        self.resolve()
+        self.resolve_for(kind)
     }
 
     /// Repositories that currently hold a readable store, de-duplicated by
     /// canonical path. Union of MCP `roots/list` and cwd/`--root`. Used by
     /// `devmap_status` to report `candidate_roots`.
     pub fn candidate_roots(&self) -> Vec<PathBuf> {
-        self.discovery_candidates()
+        self.candidate_roots_for(TargetKind::RepositoryStore)
+    }
+
+    /// Roots that currently satisfy `kind`, de-duplicated by canonical path.
+    pub fn candidate_roots_for(&self, kind: TargetKind) -> Vec<PathBuf> {
+        self.discovery_candidates(kind)
             .into_iter()
             .map(|(root, _)| root)
             .collect()
     }
 
-    /// MCP-root stores plus the cwd store, de-duplicated with their winning
-    /// discovery source (`"mcp_roots"` precedes `"cwd"` when both name the same
-    /// canonical repository). `--db` is not a discovery candidate: it is an
-    /// override used only when this set is empty.
-    fn discovery_candidates(&self) -> Vec<(PathBuf, &'static str)> {
+    /// MCP-root targets plus the cwd target for `kind`, de-duplicated with
+    /// their winning discovery source (`"mcp_roots"` precedes `"cwd"` when both
+    /// name the same canonical root). `--db` is not a discovery candidate: it
+    /// is an override used only when this set is empty.
+    fn discovery_candidates(&self, kind: TargetKind) -> Vec<(PathBuf, &'static str)> {
         let mut out: Vec<(PathBuf, &'static str)> = match &self.mcp_roots {
-            Some(roots) => roots_with_stores(roots.iter().take(MAX_ROOTS))
+            Some(roots) => roots_with_targets(roots.iter().take(MAX_ROOTS), kind)
                 .into_iter()
                 .map(|root| (root, "mcp_roots"))
                 .collect(),
             None => Vec::new(),
         };
-        let cwd = resolve_worktree_root_for_store(&self.client_cwd);
-        if matches!(effective_store_for_root(&cwd), Ok(Some(_)))
-            && !out.iter().any(|(root, _)| root == &cwd)
-        {
+        let cwd = resolve_worktree_root_for_target(&self.client_cwd, kind);
+        let cwd_matches = match kind {
+            TargetKind::RepositoryStore => {
+                matches!(effective_store_for_root(&cwd), Ok(Some(_)))
+            }
+            TargetKind::WorkspaceRegistry => workspace_registry_for_root(&cwd).is_some(),
+        };
+        if cwd_matches && !out.iter().any(|(root, _)| root == &cwd) {
             out.push((cwd, "cwd"));
         }
         out
@@ -509,29 +620,59 @@ fn canonical_store_path(path: PathBuf) -> Result<PathBuf, String> {
         .map_err(|error| format!("unsafe store path {}: {error}", path.display()))
 }
 
+/// Resolve `.devmap/workspace.json` at `root` when present as a file.
+pub fn workspace_registry_for_root(root: &Path) -> Option<PathBuf> {
+    let registry = paths::workspace_path(root);
+    registry.is_file().then_some(registry)
+}
+
 /// Resolve `dir` to its enclosing git worktree root when `dir` itself does not
-/// directly hold a DevMap store or stacked lease.
+/// directly hold the requested target (`RepositoryStore` or `WorkspaceRegistry`).
 ///
 /// Uses [`devmap_extract::git_worktree_root`], which walks upward and stops at
 /// the nearest `.git` directory or gitfile — never climbing past an inner
 /// repository into an outer parent repository.
-pub(crate) fn resolve_worktree_root_for_store(dir: &Path) -> PathBuf {
+pub(crate) fn resolve_worktree_root_for_target(dir: &Path, kind: TargetKind) -> PathBuf {
     let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    if matches!(effective_store_for_root(&canonical), Ok(Some(_)) | Err(_)) {
-        return canonical;
+    match kind {
+        TargetKind::RepositoryStore => {
+            if matches!(effective_store_for_root(&canonical), Ok(Some(_)) | Err(_)) {
+                return canonical;
+            }
+        }
+        TargetKind::WorkspaceRegistry => {
+            if workspace_registry_for_root(&canonical).is_some() {
+                return canonical;
+            }
+        }
     }
     devmap_extract::git_worktree_root(&canonical)
         .map(|git_root| git_root.canonicalize().unwrap_or(git_root))
         .unwrap_or(canonical)
 }
 
-/// MCP roots that have a store (or valid stacked lease), de-duplicated by canonical directory path.
-pub fn roots_with_stores<'a>(roots: impl Iterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
+/// Resolve `dir` to its enclosing git worktree root when `dir` itself does not
+/// directly hold a DevMap store or stacked lease.
+pub(crate) fn resolve_worktree_root_for_store(dir: &Path) -> PathBuf {
+    resolve_worktree_root_for_target(dir, TargetKind::RepositoryStore)
+}
+
+/// MCP roots that satisfy `kind`, de-duplicated by canonical directory path.
+pub fn roots_with_targets<'a>(
+    roots: impl Iterator<Item = &'a PathBuf>,
+    kind: TargetKind,
+) -> Vec<PathBuf> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
     for root in roots {
-        let candidate = resolve_worktree_root_for_store(root);
-        if !matches!(effective_store_for_root(&candidate), Ok(Some(_))) {
+        let candidate = resolve_worktree_root_for_target(root, kind);
+        let has_target = match kind {
+            TargetKind::RepositoryStore => {
+                matches!(effective_store_for_root(&candidate), Ok(Some(_)))
+            }
+            TargetKind::WorkspaceRegistry => workspace_registry_for_root(&candidate).is_some(),
+        };
+        if !has_target {
             continue;
         }
         if seen.insert(candidate.clone()) {
@@ -541,6 +682,11 @@ pub fn roots_with_stores<'a>(roots: impl Iterator<Item = &'a PathBuf>) -> Vec<Pa
     out
 }
 
+/// MCP roots that have a store (or valid stacked lease), de-duplicated by canonical directory path.
+pub fn roots_with_stores<'a>(roots: impl Iterator<Item = &'a PathBuf>) -> Vec<PathBuf> {
+    roots_with_targets(roots, TargetKind::RepositoryStore)
+}
+
 fn workspace_identity(path: &Path) -> PathBuf {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     devmap_extract::git_worktree_root(&canonical)
@@ -548,11 +694,16 @@ fn workspace_identity(path: &Path) -> PathBuf {
         .unwrap_or(canonical)
 }
 
-fn ambiguous_roots_error(roots: &[PathBuf]) -> String {
-    let mut lines = vec![
-        "more than one repository has a DevMap store (MCP roots/list and/or this process's cwd/--root); this process is shared across workspace tabs so first-wins is not safe. Pass repo_path with the absolute repository path:"
-            .to_string(),
-    ];
+fn ambiguous_roots_error(roots: &[PathBuf], kind: TargetKind) -> String {
+    let header = match kind {
+        TargetKind::RepositoryStore => {
+            "more than one repository has a DevMap store (MCP roots/list and/or this process's cwd/--root); this process is shared across workspace tabs so first-wins is not safe. Pass repo_path with the absolute repository path:"
+        }
+        TargetKind::WorkspaceRegistry => {
+            "more than one root has a DevMap workspace registry (MCP roots/list and/or this process's cwd/--root); this process is shared across workspace tabs so first-wins is not safe. Pass repo_path with the absolute workspace root path:"
+        }
+    };
+    let mut lines = vec![header.to_string()];
     for root in roots {
         lines.push(format!("  - {}", root.display()));
     }
@@ -569,10 +720,16 @@ fn unindexed_worktree_cwd_error(cwd_wt: &Path, indexed_root: &Path) -> String {
     )
 }
 
-fn format_resolve_error(attempts: &[ResolveAttempt]) -> String {
-    let mut lines = vec![
-        "could not resolve a devmap store from MCP roots/list, client cwd, or --db:".to_string(),
-    ];
+fn format_resolve_error(attempts: &[ResolveAttempt], kind: TargetKind) -> String {
+    let header = match kind {
+        TargetKind::RepositoryStore => {
+            "could not resolve a devmap store from MCP roots/list, client cwd, or --db:"
+        }
+        TargetKind::WorkspaceRegistry => {
+            "could not resolve a devmap workspace registry from MCP roots/list, client cwd, or --db:"
+        }
+    };
+    let mut lines = vec![header.to_string()];
     for attempt in attempts {
         lines.push(format!("  - {}: {}", attempt.source, attempt.detail));
     }
@@ -587,11 +744,18 @@ state there. Pass `repo_path` (absolute repository path) on every MCP call, or s
                 .into(),
         );
     } else {
-        lines.push(
-            "pass `repo_path` with the absolute repository path, run `devmap build` there, \
+        match kind {
+            TargetKind::RepositoryStore => lines.push(
+                "pass `repo_path` with the absolute repository path, run `devmap build` there, \
 open it as an MCP root, or pass an absolute --db"
-                .into(),
-        );
+                    .into(),
+            ),
+            TargetKind::WorkspaceRegistry => lines.push(
+                "pass `repo_path` with the absolute workspace root path, run `devmap workspace add <path>` there, \
+or open it as an MCP root"
+                    .into(),
+            ),
+        }
     }
     lines.join("\n")
 }
@@ -743,8 +907,11 @@ mod tests {
         }
         .resolve()
         .expect("a unique MCP-root store wins when cwd has none");
+        let resolved_store = resolved
+            .store
+            .expect("RepositoryStore must carry store path");
         assert_eq!(
-            resolved.store.canonicalize().unwrap_or(resolved.store),
+            resolved_store.canonicalize().unwrap_or(resolved_store),
             want.canonicalize().unwrap_or(want)
         );
         assert_eq!(resolved.root, via_root.canonicalize().unwrap_or(via_root));
@@ -762,8 +929,11 @@ mod tests {
         }
         .resolve()
         .expect("the same repository named twice is one store");
+        let resolved_store = resolved
+            .store
+            .expect("RepositoryStore must carry store path");
         assert_eq!(
-            resolved.store.canonicalize().unwrap_or(resolved.store),
+            resolved_store.canonicalize().unwrap_or(resolved_store),
             want.canonicalize().unwrap_or(want)
         );
         assert_eq!(resolved.root, root.canonicalize().unwrap_or(root));
@@ -781,8 +951,11 @@ mod tests {
         }
         .resolve()
         .expect("cwd should resolve");
+        let resolved_store = resolved
+            .store
+            .expect("RepositoryStore must carry store path");
         assert_eq!(
-            resolved.store.canonicalize().unwrap_or(resolved.store),
+            resolved_store.canonicalize().unwrap_or(resolved_store),
             want.canonicalize().unwrap_or(want)
         );
         assert_eq!(resolved.root, via_cwd.canonicalize().unwrap_or(via_cwd));
@@ -801,8 +974,11 @@ mod tests {
         }
         .resolve()
         .expect("--db should be the last attempt");
+        let resolved_store = resolved
+            .store
+            .expect("RepositoryStore must carry store path");
         assert_eq!(
-            resolved.store.canonicalize().unwrap_or(resolved.store),
+            resolved_store.canonicalize().unwrap_or(resolved_store),
             want.canonicalize().unwrap_or(want)
         );
         assert_eq!(resolved.root, via_db.canonicalize().unwrap_or(via_db));
@@ -882,8 +1058,11 @@ mod tests {
         }
         .resolve_with_db_override()
         .expect("override");
+        let resolved_store = resolved
+            .store
+            .expect("RepositoryStore must carry store path");
         assert_eq!(
-            resolved.store.canonicalize().unwrap_or(resolved.store),
+            resolved_store.canonicalize().unwrap_or(resolved_store),
             want.canonicalize().unwrap_or(want)
         );
         assert_eq!(resolved.root, via_db.canonicalize().unwrap_or(via_db));
@@ -1185,7 +1364,7 @@ mod tests {
         };
         assert_eq!(from_cwd.candidate_roots(), vec![canon_repo.clone()]);
         let cwd_ref = from_cwd.resolve().unwrap();
-        assert_eq!(cwd_ref.store, store.canonicalize().unwrap());
+        assert_eq!(cwd_ref.store, Some(store.canonicalize().unwrap()));
         assert_eq!(cwd_ref.root, canon_repo);
         assert_eq!(cwd_ref.resolved_from, "cwd");
 
@@ -1197,7 +1376,7 @@ mod tests {
         };
         assert_eq!(from_mcp.candidate_roots(), vec![canon_repo.clone()]);
         let mcp_ref = from_mcp.resolve().unwrap();
-        assert_eq!(mcp_ref.store, store.canonicalize().unwrap());
+        assert_eq!(mcp_ref.store, Some(store.canonicalize().unwrap()));
         assert_eq!(mcp_ref.root, canon_repo);
         assert_eq!(mcp_ref.resolved_from, "mcp_roots");
 
@@ -1230,5 +1409,61 @@ mod tests {
         assert!(input.resolve().is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn plant_workspace(root: &Path) -> PathBuf {
+        let registry = paths::workspace_path(root);
+        fs::create_dir_all(registry.parent().unwrap()).unwrap();
+        fs::write(&registry, b"{}").unwrap();
+        registry
+    }
+
+    #[test]
+    fn workspace_registry_target_discovers_unindexed_polyrepo_and_distinguishes_diagnostics() {
+        let poly = scratch("ws-poly");
+        let indexed = scratch("ws-indexed");
+        plant_workspace(&poly);
+        plant_store(&indexed);
+
+        let input = RootResolveInput {
+            mcp_roots: Some(vec![poly.clone(), indexed.clone()]),
+            client_cwd: scratch("ws-empty-cwd"),
+            explicit_db: None,
+        };
+
+        // Store discovery sees only `indexed`; workspace discovery sees only `poly`.
+        assert_eq!(
+            input.candidate_roots_for(TargetKind::RepositoryStore),
+            vec![indexed.canonicalize().unwrap()]
+        );
+        assert_eq!(
+            input.candidate_roots_for(TargetKind::WorkspaceRegistry),
+            vec![poly.canonicalize().unwrap()]
+        );
+
+        let ws = input
+            .resolve_for(TargetKind::WorkspaceRegistry)
+            .expect("unique workspace registry must resolve");
+        assert_eq!(ws.root, poly.canonicalize().unwrap());
+        assert_eq!(ws.store, None);
+        assert_eq!(ws.resolved_from, "mcp_roots");
+
+        let repo = input
+            .resolve_for(TargetKind::RepositoryStore)
+            .expect("unique repository store must resolve");
+        assert_eq!(repo.root, indexed.canonicalize().unwrap());
+        assert!(repo.store.is_some());
+        assert_eq!(repo.resolved_from, "mcp_roots");
+
+        // Missing workspace registry error names `.devmap/workspace.json`, not `devmap.sqlite`.
+        let err = RootResolveInput {
+            mcp_roots: Some(vec![indexed.clone()]),
+            client_cwd: scratch("ws-missing-cwd"),
+            explicit_db: None,
+        }
+        .resolve_for(TargetKind::WorkspaceRegistry)
+        .expect_err("indexed repo without registry must fail workspace resolution");
+        assert!(err.contains("workspace registry"), "{err}");
+        assert!(err.contains("devmap workspace add"), "{err}");
     }
 }

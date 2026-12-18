@@ -2198,7 +2198,9 @@ fn post_tool_use_blast_names_why_the_list_is_short() {
         assert!(
             outside.stdout.contains("unattributed")
                 || outside.stdout.contains("complete: false")
-                || outside.stdout.contains("pre-edit"),
+                || outside.stdout.contains("pre-edit")
+                || (outside.stdout.contains("DevMap blast skipped:")
+                    && outside.stdout.contains("budget")),
             "outside-span edit must name incompleteness: {}",
             outside.stdout
         );

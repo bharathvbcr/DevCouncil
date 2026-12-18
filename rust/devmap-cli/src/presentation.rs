@@ -152,6 +152,7 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::Ask(_) | Commands::AskEvidence(_) => ("Ask", "Finding symbols by what they do"),
         Commands::Skeleton(_) => ("Skeleton", "Listing signatures without bodies"),
         Commands::Seed(_) => ("Seed", "Cloning worktree index"),
+        Commands::PrgateBundle(_) => ("PR gate bundle", "Running PR gate analyses"),
     })
 }
 

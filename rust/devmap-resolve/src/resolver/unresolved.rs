@@ -787,7 +787,15 @@ impl Resolver {
         //
         // Only *bare* callees: `x.handler()` is a method on some `x`, and the
         // fact that this scope also binds a `handler` says nothing about it.
-        if receiver.is_none() && self.scope_declares_local(file_path, enclosing_symbol, callee_name)
+        //
+        // In Rust, value and type namespaces are separate, so a value local
+        // (e.g. `let str = ...` or `fn f(str: &str)`) must never shadow or
+        // classify a Rust `UsePosition::Type` reference as `LocalBinding`.
+        let skip_local_for_rust_type =
+            family == LangFamily::Rust && matches!(position, UsePosition::Type { .. });
+        if receiver.is_none()
+            && !skip_local_for_rust_type
+            && self.scope_declares_local(file_path, enclosing_symbol, callee_name)
         {
             return UnresolvedClass::LocalBinding;
         }

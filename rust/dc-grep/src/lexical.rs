@@ -41,13 +41,15 @@ pub(crate) mod store;
 pub(crate) mod token;
 pub(crate) mod wordpiece;
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::index::Published;
-use crate::resolve_roots;
+use crate::index::{OpenFault, Published};
+use crate::{DEFAULT_MAX_FILE_BYTES, build_walker, open_for_search, resolve_roots, slashed};
 use store::{Reader, Vocabulary};
 
 /// The term spaces a ranked index in this build may be published in.
@@ -110,6 +112,19 @@ pub const MAX_QUERY_BYTES: usize = 1_024;
 /// number of list walks. Terms past this are reported, never dropped quietly.
 pub const MAX_QUERY_TERMS: usize = 64;
 
+/// Default maximum files live-scored during fallback when an index is missing,
+/// partial, or has stale/new files.
+pub const DEFAULT_FALLBACK_MAX_FILES: usize = 5_000;
+
+/// Hard ceiling on `fallback_max_files`.
+pub const HARD_FALLBACK_MAX_FILES: usize = 100_000;
+
+/// Default maximum wall-clock duration for live fallback scoring, in milliseconds.
+pub const DEFAULT_FALLBACK_MAX_DURATION_MS: u64 = 2_000;
+
+/// Hard ceiling on `fallback_max_duration_ms`.
+pub const HARD_FALLBACK_MAX_DURATION_MS: u64 = 30_000;
+
 /// One ranked search.
 #[derive(Debug, Deserialize)]
 #[cfg_attr(any(test, feature = "schema"), derive(schemars::JsonSchema))]
@@ -126,6 +141,12 @@ pub struct RankedRequest {
     /// How many files to return before reporting truncation.
     #[serde(default)]
     pub max_results: usize,
+    /// Optional cap on files live-scored during fallback. Zero uses the default (5,000).
+    #[serde(default)]
+    pub fallback_max_files: usize,
+    /// Optional time budget in milliseconds for live fallback scoring. Zero uses the default (2,000ms).
+    #[serde(default)]
+    pub fallback_max_duration_ms: u64,
 }
 
 /// One ranked file.
@@ -213,6 +234,19 @@ pub struct RankedResponse {
     pub terms_dropped: usize,
     /// Returned files whose indexed copy no longer matches the disk.
     pub stale_files: usize,
+    /// Whether live fallback scoring ran to cover missing, partial, stale, or
+    /// newly created files (only for `code-v1`, never `wordpiece-30522`).
+    pub fallback_used: bool,
+    /// Number of files scored live from disk during this query (including
+    /// stale files rescored and newly created or unindexed files).
+    pub fallback_files_scored: usize,
+    /// Number of indexed files whose disk version changed and were rescored
+    /// live from disk during this query.
+    pub stale_files_rescored: usize,
+    /// Set when live fallback stopped early because its file or time budget
+    /// was reached.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fallback_truncated: bool,
 }
 
 /// Runs one ranked search.
@@ -244,18 +278,36 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
         0 => DEFAULT_MAX_RANKED,
         n => n.min(MAX_MAX_RANKED),
     };
+    let fallback_max_files = match request.fallback_max_files {
+        0 => DEFAULT_FALLBACK_MAX_FILES,
+        n => n.min(HARD_FALLBACK_MAX_FILES),
+    };
+    let fallback_max_duration = Duration::from_millis(match request.fallback_max_duration_ms {
+        0 => DEFAULT_FALLBACK_MAX_DURATION_MS,
+        ms => ms.min(HARD_FALLBACK_MAX_DURATION_MS),
+    });
 
-    // A missing index and a busy one are opposite facts with opposite
-    // remedies, so only one of them is phrased as "build one". Telling a
-    // caller to start a build while a build holds the lock is advice that
-    // makes the situation worse, and an agent reading it concludes the
-    // repository has no ranked index at all.
-    let published = Published::open(&root).map_err(|fault| match fault {
-        crate::index::OpenFault::Busy(message) => message,
-        crate::index::OpenFault::Unusable(message) => unusable_index(&message),
-    })?;
-    let bytes =
-        crate::index::read_bounded(&published.slot.join("lexical.bin"), store::MAX_FILE_BYTES)?;
+    // A missing index falls back to bounded live `code-v1` scoring; a busy or
+    // corrupted/tampered/incompatible index is refused with its specific remedy.
+    let published = match Published::open(&root) {
+        Ok(published) => published,
+        Err(OpenFault::Missing(_)) => {
+            return ranked_search_live_only(
+                &root,
+                &scope,
+                request,
+                limit,
+                fallback_max_files,
+                fallback_max_duration,
+            );
+        }
+        Err(OpenFault::Busy(message)) => return Err(message),
+        Err(OpenFault::Unusable(message)) => return Err(unusable_index(&message)),
+    };
+    let bytes = crate::index::read_bounded(
+        &published.slot.join("lexical.bin"),
+        published.max_cache_file_bytes,
+    )?;
     let reader = Reader::open(bytes)?;
 
     // The query side is a property of the vocabulary. Both paths end in the
@@ -263,95 +315,265 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
     // shared — which is the point of storing the vocabulary rather than
     // inferring it. Applying one vocabulary's query side to the other's
     // document weights would rank confidently and mean nothing.
-    let mut query_terms: HashMap<u32, f32> = HashMap::new();
-    let mut terms_total = 0usize;
-    let mut terms_dropped = 0usize;
-    match reader.vocabulary() {
-        Vocabulary::CodeV1 => {
-            token::terms_of(&request.query, |term| {
-                terms_total += 1;
-                let id = token::term_id(term);
-                if query_terms.len() >= MAX_QUERY_TERMS && !query_terms.contains_key(&id) {
-                    terms_dropped += 1;
-                    return;
-                }
-                *query_terms.entry(id).or_insert(0.0) += 1.0;
-            });
-            if query_terms.is_empty() {
-                return Err(format!(
-                    "query {:?} produced no indexable terms — every word was shorter than \
-                     {} characters or longer than {} bytes, so no ranking was produced",
-                    request.query,
-                    token::MIN_TERM_CHARS,
-                    token::MAX_TERM_BYTES
-                ));
+    let (ordered, terms_total, terms_dropped) = match reader.vocabulary() {
+        Vocabulary::CodeV1 => parse_code_v1_query(&request.query)?,
+        Vocabulary::WordPiece30522 => parse_wordpiece_query(&request.query, &reader)?,
+    };
+
+    // Strict vocabulary isolation: never run live `code-v1` BM25 fallback
+    // against a `wordpiece-30522` learned-sparse index.
+    if reader.vocabulary() == Vocabulary::WordPiece30522 {
+        let mut scores: HashMap<u32, (f32, usize)> = HashMap::new();
+        let mut terms_unknown = 0usize;
+        for (term, query_tf) in &ordered {
+            let Some((postings, _df)) = reader.postings_for(*term) else {
+                terms_unknown += 1;
+                continue;
+            };
+            let query_side = reader.query_weight(*term);
+            if query_side <= 0.0 {
+                continue;
+            }
+            for posting in postings {
+                let entry = scores.entry(posting.file_id).or_insert((0.0, 0));
+                entry.0 += query_side * posting.weight * query_tf;
+                entry.1 += 1;
             }
         }
-        Vocabulary::WordPiece30522 => {
-            // No model runs here. The query is split by the vocabulary the
-            // index carries, and each token's contribution is read from the
-            // weight table beside it — which is the whole of what a doc-only
-            // sparse encoder means by "inference-free at query time".
-            for id in wordpiece::token_ids(&request.query, &reader) {
-                terms_total += 1;
-                if query_terms.len() >= MAX_QUERY_TERMS && !query_terms.contains_key(&id) {
-                    terms_dropped += 1;
+
+        let mut ranked: Vec<(String, f32, usize)> = Vec::new();
+        for (file_id, (score, present)) in scores {
+            let Some(path) = reader.path(file_id) else {
+                continue;
+            };
+            if !crate::contained_relative(path) {
+                continue;
+            }
+            if !scope.is_empty() && !in_scope(path, &scope) {
+                continue;
+            }
+            if score > 0.0 {
+                ranked.push((path.to_string(), score, present));
+            }
+        }
+
+        ranked.sort_unstable_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let truncated = ranked.len() > limit;
+        ranked.truncate(limit);
+
+        let evidence = tgrep_core::meta::read_file_evidence(&published.slot)
+            .map_err(|err| format!("ranked index evidence is unreadable: {err}"))?;
+        let mut stale_files = 0usize;
+        let mut files = Vec::with_capacity(ranked.len());
+        for (path, score, terms_present) in ranked {
+            let Some(stale) = is_stale(&root, &path, &evidence) else {
+                continue;
+            };
+            if stale {
+                stale_files += 1;
+            }
+            files.push(RankedHit {
+                path,
+                score,
+                terms_present,
+                stale,
+            });
+        }
+
+        return Ok(RankedResponse {
+            ok: true,
+            schema_version: crate::SCHEMA_VERSION,
+            query: request.query.clone(),
+            count: files.len(),
+            files,
+            truncated,
+            limit: truncated.then_some(limit),
+            vocabulary: reader.vocabulary().to_string(),
+            files_indexed: reader.files(),
+            files_seen: reader.files_seen(),
+            complete: reader.complete(),
+            walk_errors: reader.walk_errors(),
+            lexical_unindexed: reader.unindexed(),
+            lexical_limit_reason: reader.stopped_by().map(store::Limit::as_str),
+            index_postings: reader.postings_len(),
+            terms_unknown,
+            terms_total,
+            terms_dropped,
+            stale_files,
+            fallback_used: false,
+            fallback_files_scored: 0,
+            stale_files_rescored: 0,
+            fallback_truncated: false,
+        });
+    }
+
+    // `Vocabulary::CodeV1`: combine the published index with bounded live
+    // scoring over stale, newly created, or unindexed files.
+    let evidence = tgrep_core::meta::read_file_evidence(&published.slot)
+        .map_err(|err| format!("ranked index evidence is unreadable: {err}"))?;
+    let mut indexed_paths: HashMap<&str, u32> = HashMap::with_capacity(reader.files());
+    for fid in 0..reader.files() {
+        if let Some(p) = reader.path(fid as u32) {
+            indexed_paths.insert(p, fid as u32);
+        }
+    }
+    let query_term_set: HashSet<u32> = ordered.iter().map(|(term, _)| *term).collect();
+
+    let started = Instant::now();
+    let mut stale_file_ids: HashSet<u32> = HashSet::new();
+    let mut live_docs: Vec<LiveDoc> = Vec::new();
+    let mut fallback_files_scored = 0usize;
+    let mut stale_files_rescored = 0usize;
+    let mut new_files_count = 0usize;
+    let mut fallback_truncated = false;
+
+    if let Ok(builder) = build_walker(&root, &root, true, false) {
+        for entry in builder.build() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let Some(path) = entry
+                .path()
+                .strip_prefix(&root)
+                .ok()
+                .and_then(|p| slashed(p, false))
+            else {
+                continue;
+            };
+            if let Some(&fid) = indexed_paths.get(path.as_str()) {
+                // Fast path: stat-only check for indexed files.
+                let is_unchanged = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| {
+                        evidence
+                            .version(&path)
+                            .map(|recorded| *recorded == tgrep_core::meta::file_version(&meta))
+                    })
+                    .unwrap_or(false);
+                if is_unchanged {
                     continue;
                 }
-                *query_terms.entry(id).or_insert(0.0) += 1.0;
-            }
-            if query_terms.is_empty() {
-                return Err(format!(
-                    "query {:?} produced no tokens in this index's vocabulary, so no \
-                     ranking was produced",
-                    request.query
-                ));
+                if fallback_files_scored >= fallback_max_files
+                    || started.elapsed() >= fallback_max_duration
+                {
+                    fallback_truncated = true;
+                    break;
+                }
+                stale_file_ids.insert(fid);
+                fallback_files_scored += 1;
+                stale_files_rescored += 1;
+                if let Some((doc_len, query_tfs)) = read_and_tokenize_live(
+                    entry.path(),
+                    published.max_file_bytes,
+                    published.max_terms_per_document,
+                    &query_term_set,
+                ) {
+                    live_docs.push(LiveDoc {
+                        path,
+                        doc_len,
+                        query_tfs,
+                        stale: true,
+                    });
+                }
+            } else {
+                if fallback_files_scored >= fallback_max_files
+                    || started.elapsed() >= fallback_max_duration
+                {
+                    fallback_truncated = true;
+                    break;
+                }
+                if let Some((doc_len, query_tfs)) = read_and_tokenize_live(
+                    entry.path(),
+                    published.max_file_bytes,
+                    published.max_terms_per_document,
+                    &query_term_set,
+                ) {
+                    fallback_files_scored += 1;
+                    new_files_count += 1;
+                    live_docs.push(LiveDoc {
+                        path,
+                        doc_len,
+                        query_tfs,
+                        stale: false,
+                    });
+                }
             }
         }
     }
 
-    // Summed in term order, not hash order. Floating-point addition is not
-    // associative: the same three contributions added in two orders differ in
-    // the last bits, and two files whose scores differ only there change
-    // places between runs of the same query over the same index. The stress
-    // harness found this before a caller did, and it is exactly the class of
-    // bug that a test comparing only the *paths* of a ranking cannot see.
-    let mut ordered: Vec<(u32, f32)> = query_terms.into_iter().collect();
-    ordered.sort_unstable_by_key(|(term, _)| *term);
+    let fallback_used = fallback_files_scored > 0 || fallback_truncated;
+    let corpus_files = reader.files() + new_files_count;
+    let avg_doc_len = if reader.files() > 0 && reader.avg_doc_len() > 0.0 {
+        reader.avg_doc_len()
+    } else if !live_docs.is_empty() {
+        let total: u64 = live_docs.iter().map(|d| u64::from(d.doc_len)).sum();
+        (total as f64 / live_docs.len() as f64) as f32
+    } else {
+        1.0
+    };
 
-    let mut scores: HashMap<u32, (f32, usize)> = HashMap::new();
+    // Summed in sorted `term_id` order (`ordered`) so floating-point scores
+    // are deterministic across repeated runs.
+    let mut indexed_scores: HashMap<u32, (f32, usize)> = HashMap::new();
+    let mut live_scores: Vec<(f32, usize)> = vec![(0.0, 0); live_docs.len()];
     let mut terms_unknown = 0usize;
     for (term, query_tf) in &ordered {
-        let Some((postings, df)) = reader.postings_for(*term) else {
+        let indexed_postings = reader.postings_for(*term);
+        let mut df: usize = indexed_postings.as_ref().map_or(0, |(_, df)| *df as usize);
+        if let Some((postings, _)) = &indexed_postings
+            && !stale_file_ids.is_empty()
+        {
+            for posting in postings {
+                if stale_file_ids.contains(&posting.file_id) {
+                    df = df.saturating_sub(1);
+                }
+            }
+        }
+        for doc in &live_docs {
+            if doc.tf_for(*term) > 0.0 {
+                df += 1;
+            }
+        }
+        if df == 0 {
             terms_unknown += 1;
             continue;
-        };
-        // `code-v1` derives its query weight from how rare the term is;
-        // a learned index reads the model's own. Either way it is one
-        // number, applied the same way.
-        let query_side = match reader.vocabulary() {
-            Vocabulary::CodeV1 => reader.idf(df),
-            Vocabulary::WordPiece30522 => reader.query_weight(*term),
-        };
+        }
+        let query_side = store::bm25_idf(df as u32, corpus_files.max(1));
         if query_side <= 0.0 {
-            // The model assigns this token nothing. Not unknown — the index
-            // has it — simply weightless, which is most of the vocabulary for
-            // any given query.
             continue;
         }
-        for posting in postings {
-            let entry = scores.entry(posting.file_id).or_insert((0.0, 0));
-            entry.0 += query_side * posting.weight * query_tf;
-            entry.1 += 1;
+        if let Some((postings, _)) = indexed_postings {
+            for posting in postings {
+                if stale_file_ids.contains(&posting.file_id) {
+                    continue;
+                }
+                let entry = indexed_scores.entry(posting.file_id).or_insert((0.0, 0));
+                entry.0 += query_side * posting.weight * query_tf;
+                entry.1 += 1;
+            }
+        }
+        for (idx, doc) in live_docs.iter().enumerate() {
+            let tf = doc.tf_for(*term);
+            if tf > 0.0 {
+                let weight = store::bm25_doc_weight(tf, doc.doc_len, avg_doc_len);
+                live_scores[idx].0 += query_side * weight * query_tf;
+                live_scores[idx].1 += 1;
+            }
         }
     }
 
-    // Scope, then rank. Filtering after scoring rather than before keeps the
-    // scores comparable: IDF is a property of the whole corpus, and
-    // recomputing it per subdirectory would make the same file score
-    // differently depending on how the caller asked.
-    let mut ranked: Vec<(String, f32, usize)> = Vec::new();
-    for (file_id, (score, present)) in scores {
+    // Scope, then rank. `Option<bool>` is `Some(stale)` for live-scored hits
+    // and `None` for indexed hits (whose staleness is checked via `is_stale`).
+    let mut ranked: Vec<(String, f32, usize, Option<bool>)> = Vec::new();
+    for (file_id, (score, present)) in indexed_scores {
         let Some(path) = reader.path(file_id) else {
             continue;
         };
@@ -362,15 +584,22 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
             continue;
         }
         if score > 0.0 {
-            ranked.push((path.to_string(), score, present));
+            ranked.push((path.to_string(), score, present, None));
+        }
+    }
+    for (doc, (score, present)) in live_docs.into_iter().zip(live_scores) {
+        if !crate::contained_relative(&doc.path) {
+            continue;
+        }
+        if !scope.is_empty() && !in_scope(&doc.path, &scope) {
+            continue;
+        }
+        if score > 0.0 {
+            ranked.push((doc.path, score, present, Some(doc.stale)));
         }
     }
 
-    // Descending by score, then ascending by path. The tie-break is not
-    // cosmetic: BM25 produces exact ties routinely — two files holding the
-    // same terms the same number of times — and without a second key the
-    // order would come from a hash map's iteration order and change between
-    // runs of the same query over the same index.
+    // Descending by score, then ascending by path.
     ranked.sort_unstable_by(|a, b| {
         b.1.partial_cmp(&a.1)
             .unwrap_or(std::cmp::Ordering::Equal)
@@ -379,15 +608,15 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
     let truncated = ranked.len() > limit;
     ranked.truncate(limit);
 
-    let evidence = tgrep_core::meta::read_file_evidence(&published.slot)
-        .map_err(|err| format!("ranked index evidence is unreadable: {err}"))?;
     let mut stale_files = 0usize;
     let mut files = Vec::with_capacity(ranked.len());
-    for (path, score, terms_present) in ranked {
-        // `None` is an escaping path. It is not a hit and it is not stale:
-        // stale would still publish the path.
-        let Some(stale) = is_stale(&root, &path, &evidence) else {
-            continue;
+    for (path, score, terms_present, known_stale) in ranked {
+        let stale = match known_stale {
+            Some(stale) => stale,
+            None => match is_stale(&root, &path, &evidence) {
+                Some(stale) => stale,
+                None => continue,
+            },
         };
         if stale {
             stale_files += 1;
@@ -420,6 +649,264 @@ pub fn ranked_search(request: &RankedRequest) -> Result<RankedResponse, String> 
         terms_total,
         terms_dropped,
         stale_files,
+        fallback_used,
+        fallback_files_scored,
+        stale_files_rescored,
+        fallback_truncated,
+    })
+}
+
+struct LiveDoc {
+    path: String,
+    doc_len: u32,
+    /// Sorted by `term_id` for fast lookup.
+    query_tfs: Vec<(u32, f32)>,
+    stale: bool,
+}
+
+impl LiveDoc {
+    fn tf_for(&self, term: u32) -> f32 {
+        self.query_tfs
+            .binary_search_by_key(&term, |(id, _)| *id)
+            .map_or(0.0, |idx| self.query_tfs[idx].1)
+    }
+}
+
+type ParsedQuery = (Vec<(u32, f32)>, usize, usize);
+
+fn parse_code_v1_query(query: &str) -> Result<ParsedQuery, String> {
+    let mut query_terms: HashMap<u32, f32> = HashMap::new();
+    let mut terms_total = 0usize;
+    let mut terms_dropped = 0usize;
+    token::terms_of(query, |term| {
+        terms_total += 1;
+        let id = token::term_id(term);
+        if query_terms.len() >= MAX_QUERY_TERMS && !query_terms.contains_key(&id) {
+            terms_dropped += 1;
+            return;
+        }
+        *query_terms.entry(id).or_insert(0.0) += 1.0;
+    });
+    if query_terms.is_empty() {
+        return Err(format!(
+            "query {query:?} produced no indexable terms — every word was shorter than \
+             {} characters or longer than {} bytes, so no ranking was produced",
+            token::MIN_TERM_CHARS,
+            token::MAX_TERM_BYTES
+        ));
+    }
+    let mut ordered: Vec<(u32, f32)> = query_terms.into_iter().collect();
+    ordered.sort_unstable_by_key(|(term, _)| *term);
+    Ok((ordered, terms_total, terms_dropped))
+}
+
+fn parse_wordpiece_query(query: &str, reader: &Reader) -> Result<ParsedQuery, String> {
+    let mut query_terms: HashMap<u32, f32> = HashMap::new();
+    let mut terms_total = 0usize;
+    let mut terms_dropped = 0usize;
+    for id in wordpiece::token_ids(query, reader) {
+        terms_total += 1;
+        if query_terms.len() >= MAX_QUERY_TERMS && !query_terms.contains_key(&id) {
+            terms_dropped += 1;
+            continue;
+        }
+        *query_terms.entry(id).or_insert(0.0) += 1.0;
+    }
+    if query_terms.is_empty() {
+        return Err(format!(
+            "query {query:?} produced no tokens in this index's vocabulary, so no \
+             ranking was produced"
+        ));
+    }
+    let mut ordered: Vec<(u32, f32)> = query_terms.into_iter().collect();
+    ordered.sort_unstable_by_key(|(term, _)| *term);
+    Ok((ordered, terms_total, terms_dropped))
+}
+
+/// Reads and tokenises one file live for `code-v1` fallback scoring, applying
+/// the exact same size, text-admission, and term-cap rules as `build_index`.
+fn read_and_tokenize_live(
+    path: &Path,
+    max_file_bytes: u64,
+    max_terms_per_document: usize,
+    query_terms: &HashSet<u32>,
+) -> Option<(u32, Vec<(u32, f32)>)> {
+    let file = open_for_search(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() >= max_file_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    (&file).take(max_file_bytes).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 >= max_file_bytes || !crate::index::is_admitted_text(&bytes, false) {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let mut doc_len: u32 = 0;
+    let mut tfs: HashMap<u32, f32> = HashMap::new();
+    let whole = token::terms_of_with_cap(text, max_terms_per_document, |term| {
+        doc_len = doc_len.saturating_add(1);
+        let id = token::term_id(term);
+        if query_terms.contains(&id) {
+            *tfs.entry(id).or_insert(0.0) += 1.0;
+        }
+    });
+    if !whole {
+        return None;
+    }
+    let mut query_tfs: Vec<(u32, f32)> = tfs.into_iter().collect();
+    query_tfs.sort_unstable_by_key(|(id, _)| *id);
+    Some((doc_len, query_tfs))
+}
+
+/// Bounded live `code-v1` fallback when no published index exists yet.
+fn ranked_search_live_only(
+    root: &Path,
+    scope: &str,
+    request: &RankedRequest,
+    limit: usize,
+    fallback_max_files: usize,
+    fallback_max_duration: Duration,
+) -> Result<RankedResponse, String> {
+    let (ordered, terms_total, terms_dropped) = parse_code_v1_query(&request.query)?;
+    let query_term_set: HashSet<u32> = ordered.iter().map(|(term, _)| *term).collect();
+
+    let started = Instant::now();
+    let mut live_docs: Vec<LiveDoc> = Vec::new();
+    let mut files_seen = 0usize;
+    let mut walk_errors = 0usize;
+    let mut fallback_files_scored = 0usize;
+    let mut fallback_truncated = false;
+
+    for entry in build_walker(root, root, true, false)?.build() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                walk_errors += 1;
+                continue;
+            }
+        };
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        files_seen += 1;
+        if fallback_files_scored >= fallback_max_files || started.elapsed() >= fallback_max_duration
+        {
+            fallback_truncated = true;
+            break;
+        }
+        let Some(path) = entry
+            .path()
+            .strip_prefix(root)
+            .ok()
+            .and_then(|p| slashed(p, false))
+        else {
+            continue;
+        };
+        if let Some((doc_len, query_tfs)) = read_and_tokenize_live(
+            entry.path(),
+            DEFAULT_MAX_FILE_BYTES,
+            token::MAX_TERMS_PER_DOCUMENT,
+            &query_term_set,
+        ) {
+            fallback_files_scored += 1;
+            live_docs.push(LiveDoc {
+                path,
+                doc_len,
+                query_tfs,
+                stale: false,
+            });
+        }
+    }
+
+    let corpus_files = live_docs.len();
+    let avg_doc_len = if corpus_files > 0 {
+        let total: u64 = live_docs.iter().map(|d| u64::from(d.doc_len)).sum();
+        (total as f64 / corpus_files as f64) as f32
+    } else {
+        1.0
+    };
+
+    let mut live_scores: Vec<(f32, usize)> = vec![(0.0, 0); live_docs.len()];
+    let mut terms_unknown = 0usize;
+    for (term, query_tf) in &ordered {
+        let df = live_docs
+            .iter()
+            .filter(|doc| doc.tf_for(*term) > 0.0)
+            .count();
+        if df == 0 {
+            terms_unknown += 1;
+            continue;
+        }
+        let query_side = store::bm25_idf(df as u32, corpus_files.max(1));
+        if query_side <= 0.0 {
+            continue;
+        }
+        for (idx, doc) in live_docs.iter().enumerate() {
+            let tf = doc.tf_for(*term);
+            if tf > 0.0 {
+                let weight = store::bm25_doc_weight(tf, doc.doc_len, avg_doc_len);
+                live_scores[idx].0 += query_side * weight * query_tf;
+                live_scores[idx].1 += 1;
+            }
+        }
+    }
+
+    let mut ranked: Vec<(String, f32, usize)> = Vec::new();
+    for (doc, (score, present)) in live_docs.into_iter().zip(live_scores) {
+        if !crate::contained_relative(&doc.path) {
+            continue;
+        }
+        if !scope.is_empty() && !in_scope(&doc.path, scope) {
+            continue;
+        }
+        if score > 0.0 {
+            ranked.push((doc.path, score, present));
+        }
+    }
+
+    ranked.sort_unstable_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let truncated = ranked.len() > limit;
+    ranked.truncate(limit);
+
+    let files: Vec<RankedHit> = ranked
+        .into_iter()
+        .map(|(path, score, terms_present)| RankedHit {
+            path,
+            score,
+            terms_present,
+            stale: false,
+        })
+        .collect();
+
+    Ok(RankedResponse {
+        ok: true,
+        schema_version: crate::SCHEMA_VERSION,
+        query: request.query.clone(),
+        count: files.len(),
+        files,
+        truncated,
+        limit: truncated.then_some(limit),
+        vocabulary: Vocabulary::CodeV1.to_string(),
+        files_indexed: 0,
+        files_seen,
+        complete: false,
+        walk_errors,
+        lexical_unindexed: 0,
+        lexical_limit_reason: None,
+        index_postings: 0,
+        terms_unknown,
+        terms_total,
+        terms_dropped,
+        stale_files: 0,
+        fallback_used: true,
+        fallback_files_scored,
+        stale_files_rescored: 0,
+        fallback_truncated,
     })
 }
 

@@ -2007,6 +2007,7 @@ impl Resolver {
         if !chain.steps.is_empty() {
             let family = self.family_of_file(file)?;
             let (first, rest) = chain.steps.split_first()?;
+            let mut remaining = rest;
             let mut current = match first.kind {
                 ReceiverChainStepKind::Constructor => {
                     Self::admissible_nominal_type_for(Some(family), &first.name)?
@@ -2024,6 +2025,18 @@ impl Resolver {
                         &first.name,
                         binding.filter(|b| b.name == first.name),
                     ) {
+                        ty
+                    } else if family == LangFamily::JsTs
+                        && rest
+                            .first()
+                            .is_some_and(|step| step.kind == ReceiverChainStepKind::MethodCall)
+                    {
+                        let shape = format!("{}.{}", first.name, rest[0].name);
+                        let (callee_file, callee) =
+                            self.resolve_factory_callee(family, file, scope, &shape)?;
+                        let written = self.return_types.get(&(callee_file, callee))?.trim();
+                        let ty = Self::admissible_nominal_type_for(Some(family), written)?;
+                        remaining = &rest[1..];
                         ty
                     } else if !rest.is_empty()
                         && first.name.starts_with(|c: char| c.is_ascii_uppercase())
@@ -2053,7 +2066,7 @@ impl Resolver {
                 ReceiverChainStepKind::Field => return None,
             };
 
-            for step in rest {
+            for step in remaining {
                 current = match step.kind {
                     ReceiverChainStepKind::Field => {
                         let field_ty = self.field_type_through(file, scope, &current, &step.name);
@@ -2183,6 +2196,19 @@ impl Resolver {
 
             // 2. Check if member is a method on base_type
             return self.method_return_nominal_type(family, file, scope, &base_type, member);
+        }
+
+        // Namespace-rooted TypeScript factory chain: `z.string().regex(...)` or
+        // `z.object(...).partial()` where `z` is a namespace import or
+        // re-exported namespace rather than a typed value.
+        if family == LangFamily::JsTs && Self::is_plain_ident(prefix) {
+            if let Some((callee_file, callee)) =
+                self.resolve_factory_callee(family, file, scope, &format!("{prefix}.{member}"))
+            {
+                if let Some(written) = self.return_types.get(&(callee_file, callee)) {
+                    return Self::admissible_nominal_type_for(Some(family), written.trim());
+                }
+            }
         }
 
         // Rust constructor / associated function prefix: `Client::new().send()`

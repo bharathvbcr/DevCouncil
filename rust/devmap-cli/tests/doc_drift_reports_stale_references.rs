@@ -34,9 +34,12 @@ Not checked: `tmp/out.sh` `elsewhere/lib.rs` `ExternalName()` `plainword` `HTTP`
 ";
 
 fn devmap(root: &Path, args: &[&str]) -> Output {
+    // Debug binary walks can exceed the 30ms default under concurrent load;
+    // `cli_lazy_freshness_walk` covers the default 30ms budget and overrun.
     Command::new(env!("CARGO_BIN_EXE_devmap"))
         .current_dir(root)
         .env("DEVMAP_AUTOSPAWN", "0")
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
         .args(["--progress", "never"])
         .args(args)
         .output()
