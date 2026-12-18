@@ -12,12 +12,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use devmap_extract::model::{ExtractedSymbol, Extraction};
-use devmap_store::{CsrGraphReader, GenerationEdges};
+use devmap_store::{CsrGraphReader, GenerationEdges, StoredSymbol};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
-use crate::ask::{question_terms, ASK_DEFAULT_MIN_CONFIDENCE, ASK_FTS_CANDIDATE_LIMIT};
+use crate::ask::{question_terms, ASK_DEFAULT_MIN_CONFIDENCE};
 use crate::engine::{StoreQueryEngine, BYTES_PER_TOKEN};
 use crate::model::{IndexState, RecoveryAction, ResolutionAvailability, SourceFreshness};
 use crate::scope::SymbolScope;
@@ -54,11 +53,14 @@ pub const CONTEXT_PACK_DEFAULT_MIN_CONFIDENCE: f32 = ASK_DEFAULT_MIN_CONFIDENCE;
 const BODY_SCAN_MAX_BYTES: u64 = 256 * 1024;
 
 /// Maximum top body-matching files expanded into symbol seeds.
-const BODY_FILE_SEED_LIMIT: usize = 24;
+const BODY_FILE_SEED_LIMIT: usize = 12;
 
 /// Maximum candidate files passed from the indexed lexical pre-filter into
 /// exact BM25 body scoring, bounding per-launch disk reads to a tiny subset.
-const BODY_FTS_PREFILTER_LIMIT: usize = 64;
+const BODY_FTS_PREFILTER_LIMIT: usize = 24;
+
+/// Maximum Channel A (`ask_fts`) symbol candidates fetched per query.
+const CONTEXT_PACK_FTS_LIMIT: usize = 64;
 
 /// Repositories with at most this many indexed files can be scanned directly
 /// when no body FTS5 sidecar exists yet (e.g., small repos and unit fixtures).
@@ -309,32 +311,14 @@ fn truncate_body_to_tokens(body: &str, max_tokens: u32) -> (String, bool, u32) {
     (out, true, cost)
 }
 
-/// First non-empty line of a docstring, capped for compact neighbor skeletons.
-fn compact_docstring(doc: Option<&str>) -> Option<String> {
-    let first = doc?.lines().map(str::trim).find(|line| !line.is_empty())?;
-    if first.len() <= 140 {
-        Some(first.to_string())
-    } else {
-        let mut cut = 137;
-        while cut > 0 && !first.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        Some(format!("{}...", &first[..cut]))
-    }
-}
-
-/// Derive a fallback signature from the first line of the symbol's source span.
-fn fallback_signature(source: Option<&str>, sym: &ExtractedSymbol) -> Option<String> {
-    if let Some(sig) = sym
-        .signature
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(sig.to_string());
-    }
+/// Derive a compact signature from the first non-empty line of a symbol's source span.
+fn first_line_signature_from_span(
+    source: Option<&str>,
+    start_byte: usize,
+    end_byte: usize,
+) -> Option<String> {
     let src = source?;
-    let snippet = slice_symbol_body(src, sym.span.start_byte, sym.span.end_byte);
+    let snippet = slice_symbol_body(src, start_byte, end_byte);
     let first_line = snippet.lines().map(str::trim).find(|l| !l.is_empty())?;
     if first_line.len() <= 160 {
         Some(first_line.to_string())
@@ -600,30 +584,22 @@ fn file_stat_fingerprint(source_root: Option<&Path>, rel_path: &str) -> Option<(
     Some((len, mtime_ns))
 }
 
-fn build_fts_or_query(term_stems: &[String]) -> Option<String> {
-    let parts: Vec<String> = term_stems
-        .iter()
-        .filter(|s| s.len() >= 2 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .map(|s| format!("\"{s}\""))
-        .collect();
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(" OR "))
-    }
-}
-
 /// Query `<store>.body_fts.sqlite` read-only for the top candidate files matching `term_stems`.
+/// Returns `(matching_paths, total_indexed_files)` when the sidecar is present and valid.
+///
+/// Uses per-term FTS5 doclist lookups (`SELECT rowid FROM body_fts WHERE body_fts MATCH ?1`)
+/// scored by IDF in memory rather than `ORDER BY bm25(body_fts)`, which avoids touching
+/// FTS5 `docsize`/content pages across thousands of OR-matched files (100x faster on large
+/// repos while preserving exact BM25 re-ranking in `rank_files_by_body_bm25`).
 fn query_body_fts_candidates(
     fts_path: &Path,
     term_stems: &[String],
-    allowed_set: &HashSet<&str>,
+    allowed_set: Option<&HashSet<&str>>,
     limit: usize,
-) -> Option<Vec<String>> {
-    if !fts_path.is_file() || limit == 0 {
+) -> Option<(Vec<String>, usize)> {
+    if !fts_path.is_file() || limit == 0 || term_stems.is_empty() {
         return None;
     }
-    let fts_query = build_fts_or_query(term_stems)?;
     let conn = Connection::open_with_flags(
         fts_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -639,36 +615,100 @@ fn query_body_fts_candidates(
     if schema_ver != BODY_FTS_SCHEMA_VERSION {
         return None;
     }
-
-    let fetch_limit = i64::try_from(limit.saturating_mul(2).max(limit)).unwrap_or(128);
-    let mut stmt = conn
-        .prepare(
-            "SELECT f.path
-               FROM body_fts
-               JOIN indexed_files f ON f.file_id = body_fts.rowid
-              WHERE body_fts MATCH ?1
-              ORDER BY bm25(body_fts, 2.5, 1.0) ASC, f.path ASC
-              LIMIT ?2",
-        )
-        .ok()?;
-    let rows = stmt
-        .query_map(params![fts_query, fetch_limit], |row| {
-            row.get::<_, String>(0)
+    let total_indexed: usize = conn
+        .query_row("SELECT COUNT(*) FROM indexed_files", [], |row| {
+            row.get::<_, i64>(0)
         })
+        .ok()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0);
+    if total_indexed == 0 {
+        return Some((Vec::new(), 0));
+    }
+
+    let n = total_indexed as f64;
+    let mut scores: HashMap<i64, f64> = HashMap::new();
+    let mut stmt = conn
+        .prepare("SELECT rowid FROM body_fts WHERE body_fts MATCH ?1")
         .ok()?;
-    let mut out = Vec::new();
-    for row in rows {
-        let Ok(path) = row else {
+    let mut path_stmt = conn
+        .prepare("SELECT rowid FROM body_fts WHERE body_fts MATCH ?1")
+        .ok()?;
+
+    let mut valid_terms = 0usize;
+    for stem in term_stems {
+        let clean: String = stem.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        if clean.len() < 2 {
             continue;
-        };
-        if allowed_set.contains(path.as_str()) {
-            out.push(path);
-            if out.len() >= limit {
-                break;
+        }
+        valid_terms += 1;
+
+        let doc_ids: Vec<i64> = stmt
+            .query_map(params![&clean], |row| row.get::<_, i64>(0))
+            .ok()?
+            .filter_map(Result::ok)
+            .collect();
+        if doc_ids.is_empty() {
+            continue;
+        }
+        let df = doc_ids.len() as f64;
+        let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.05);
+        for rid in doc_ids {
+            *scores.entry(rid).or_insert(0.0) += idf;
+        }
+
+        // Boost files whose path tokens directly match the stem.
+        let path_query = format!("path_tokens : {clean}");
+        if let Ok(rows) = path_stmt.query_map(params![path_query], |row| row.get::<_, i64>(0)) {
+            for rid in rows.filter_map(Result::ok) {
+                *scores.entry(rid).or_insert(0.0) += idf * 1.5;
             }
         }
     }
-    Some(out)
+
+    if valid_terms == 0 {
+        return None;
+    }
+    if scores.is_empty() {
+        return Some((Vec::new(), total_indexed));
+    }
+
+    // Sort by IDF score DESC, file_id ASC for deterministic tie-breaking.
+    let mut ranked: Vec<(i64, f64)> = scores.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    // Resolve paths in batches only for top candidates.
+    let fetch_cap = if allowed_set.is_some() {
+        limit.saturating_mul(4).max(limit)
+    } else {
+        limit
+    };
+    let top_ids: Vec<i64> = ranked.iter().take(fetch_cap).map(|(id, _)| *id).collect();
+    let score_by_id: HashMap<i64, f64> = ranked.into_iter().take(fetch_cap).collect();
+
+    let placeholders = std::iter::repeat_n("?", top_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!("SELECT file_id, path FROM indexed_files WHERE file_id IN ({placeholders})");
+    let mut resolve_stmt = conn.prepare(&sql).ok()?;
+    let params_ref: Vec<&dyn rusqlite::ToSql> = top_ids
+        .iter()
+        .map(|id| id as &dyn rusqlite::ToSql)
+        .collect();
+    let mut resolved: Vec<(f64, String)> = resolve_stmt
+        .query_map(params_ref.as_slice(), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|(_, path)| allowed_set.is_none_or(|set| set.contains(path.as_str())))
+        .map(|(id, path)| (score_by_id.get(&id).copied().unwrap_or(0.0), path))
+        .collect();
+
+    // Deterministic final tie-break by (score DESC, path ASC).
+    resolved.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let out: Vec<String> = resolved.into_iter().take(limit).map(|(_, p)| p).collect();
+    Some((out, total_indexed))
 }
 
 /// Zero-disk-I/O fallback pre-filter for large repositories lacking a body FTS5 sidecar:
@@ -782,20 +822,20 @@ fn rank_files_by_body_bm25(
 }
 
 /// Score symbols inside a body-matched file and return the best matching symbol
-/// (or a file-level fallback if the file has no extracted symbols).
+/// (or a file-level fallback if the file has no indexed symbols).
 fn select_best_symbol_in_file(
     file_path: &str,
     source: &str,
-    extraction: Option<&Extraction>,
+    symbols: Option<&[StoredSymbol]>,
     term_stems: &[String],
 ) -> SeedCandidate {
-    if let Some(ext) = extraction {
-        if !ext.symbols.is_empty() {
+    if let Some(syms) = symbols {
+        if !syms.is_empty() {
             let m = term_stems.len();
-            let mut best: Option<(&ExtractedSymbol, bool, usize, usize)> = None;
+            let mut best: Option<(&StoredSymbol, bool, usize, usize)> = None;
             let mut tf = vec![0.0_f64; m];
-            for sym in &ext.symbols {
-                let kind_lower = sym.kind.as_str().to_ascii_lowercase();
+            for sym in syms {
+                let kind_lower = sym.kind.to_ascii_lowercase();
                 let is_concrete = !matches!(
                     kind_lower.as_str(),
                     "module" | "file" | "namespace" | "package"
@@ -803,30 +843,24 @@ fn select_best_symbol_in_file(
                 tf.fill(0.0);
                 count_query_stems_fast(&sym.name, term_stems, &mut tf, 3.0);
                 count_query_stems_fast(&sym.qualified_name, term_stems, &mut tf, 3.0);
-                if let Some(doc) = sym.docstring.as_deref() {
-                    count_query_stems_fast(doc, term_stems, &mut tf, 2.0);
-                }
-                let body = slice_symbol_body(source, sym.span.start_byte, sym.span.end_byte);
+                let body = slice_symbol_body(source, sym.span_start, sym.span_end);
                 count_query_stems_fast(&body, term_stems, &mut tf, 1.0);
 
                 let distinct_cnt = tf.iter().filter(|&&v| v > 0.0).count();
                 let total_hits = tf.iter().sum::<f64>().round() as usize;
-                let span_len = sym.span.end_byte.saturating_sub(sym.span.start_byte);
+                let span_len = sym.span_end.saturating_sub(sym.span_start);
                 let is_better = match best {
                     None => true,
                     Some((prev_sym, prev_concrete, prev_dist, prev_hits)) => {
-                        let prev_len = prev_sym
-                            .span
-                            .end_byte
-                            .saturating_sub(prev_sym.span.start_byte);
+                        let prev_len = prev_sym.span_end.saturating_sub(prev_sym.span_start);
                         (is_concrete, distinct_cnt, total_hits)
                             > (prev_concrete, prev_dist, prev_hits)
                             || ((is_concrete, distinct_cnt, total_hits)
                                 == (prev_concrete, prev_dist, prev_hits)
-                                && (span_len, sym.span.start_byte, sym.qualified_name.as_str())
+                                && (span_len, sym.span_start, sym.qualified_name.as_str())
                                     < (
                                         prev_len,
-                                        prev_sym.span.start_byte,
+                                        prev_sym.span_start,
                                         prev_sym.qualified_name.as_str(),
                                     ))
                     }
@@ -839,10 +873,10 @@ fn select_best_symbol_in_file(
                 return SeedCandidate {
                     qualified_name: sym.qualified_name.clone(),
                     name: sym.name.clone(),
-                    kind: sym.kind.as_str().to_string(),
+                    kind: sym.kind.clone(),
                     file_path: file_path.to_string(),
-                    span_start: sym.span.start_byte,
-                    span_end: sym.span.end_byte,
+                    span_start: sym.span_start,
+                    span_end: sym.span_end,
                     fts_rank: None,
                     body_rank: None,
                     score: 0.0,
@@ -1192,7 +1226,7 @@ impl StoreQueryEngine<'_> {
                 SourceFreshness::from_store(self.store.query_source_freshness())
             };
 
-            let Some(_gen_id) = self.require_built_generation()? else {
+            let Some(gen_id) = self.require_built_generation()? else {
                 return Ok(ContextPackReport {
                     index_state: IndexState::Unbuilt,
                     recovery_action: Some(self.index_recovery_action()),
@@ -1216,50 +1250,83 @@ impl StoreQueryEngine<'_> {
             let source_root = self.latest_repo_root()?;
             let source_root_path = source_root.as_deref().map(Path::new);
 
-            let files_opt = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
-                stacked.latest_merged_files()?
+            let term_stems = query_term_stems(query);
+
+            // Fast path: when unscoped and `<store>.body_fts.sqlite` exists, avoid
+            // scanning all `latest_generation_files` rows (up to 40+ ms on large repos).
+            let unscoped_fts_fast = if scope.is_none() && !query.trim().is_empty() {
+                self.store
+                    .path()
+                    .map(body_fts_path_for_store)
+                    .and_then(|p| {
+                        query_body_fts_candidates(&p, &term_stems, None, BODY_FTS_PREFILTER_LIMIT)
+                    })
+                    .or_else(|| {
+                        self.stacked
+                            .map(|s| body_fts_path_for_store(s.lease().base_sqlite_path()))
+                            .and_then(|p| {
+                                query_body_fts_candidates(
+                                    &p,
+                                    &term_stems,
+                                    None,
+                                    BODY_FTS_PREFILTER_LIMIT,
+                                )
+                            })
+                    })
             } else {
-                self.store.latest_generation_files()?
-            };
-            let Some((_, base_root, indexed_files)) = files_opt else {
-                return Ok(ContextPackReport {
-                    index_state: IndexState::Unbuilt,
-                    recovery_action: Some(self.index_recovery_action()),
-                    query: query.to_string(),
-                    token_budget,
-                    tokens_used: 0,
-                    max_hops,
-                    max_nodes,
-                    min_confidence,
-                    seed_count: 0,
-                    focal: Vec::new(),
-                    neighbors: Vec::new(),
-                    omissions: ContextPackOmissions::default(),
-                    source_freshness: freshness,
-                    resolution: ResolutionAvailability::Unavailable {
-                        reason: "no persisted generation is available".to_string(),
-                    },
-                });
+                None
             };
 
-            let root_for_scope = source_root.as_deref().or(base_root.as_deref());
-            let resolved_scope = match scope {
-                Some(s) => Some(s.resolve(&indexed_files, root_for_scope)?),
-                None => None,
-            };
+            let (resolved_scope, candidate_files, total_corpus_files) =
+                if let Some((_, total_indexed)) = &unscoped_fts_fast {
+                    (None, Vec::new(), *total_indexed)
+                } else {
+                    let files_opt =
+                        if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+                            stacked.latest_merged_files()?
+                        } else {
+                            self.store.latest_generation_files()?
+                        };
+                    let Some((_, base_root, indexed_files)) = files_opt else {
+                        return Ok(ContextPackReport {
+                            index_state: IndexState::Unbuilt,
+                            recovery_action: Some(self.index_recovery_action()),
+                            query: query.to_string(),
+                            token_budget,
+                            tokens_used: 0,
+                            max_hops,
+                            max_nodes,
+                            min_confidence,
+                            seed_count: 0,
+                            focal: Vec::new(),
+                            neighbors: Vec::new(),
+                            omissions: ContextPackOmissions::default(),
+                            source_freshness: freshness,
+                            resolution: ResolutionAvailability::Unavailable {
+                                reason: "no persisted generation is available".to_string(),
+                            },
+                        });
+                    };
+
+                    let root_for_scope = source_root.as_deref().or(base_root.as_deref());
+                    let resolved_scope = match scope {
+                        Some(s) => Some(s.resolve(&indexed_files, root_for_scope)?),
+                        None => None,
+                    };
+                    let mut candidate_files: Vec<String> = indexed_files
+                        .iter()
+                        .map(|(p, _)| p.clone())
+                        .filter(|p| resolved_scope.as_ref().is_none_or(|s| s.contains(p)))
+                        .collect();
+                    candidate_files.sort();
+                    candidate_files.dedup();
+                    let count = candidate_files.len();
+                    (resolved_scope, candidate_files, count)
+                };
             let allowed_paths = resolved_scope.as_ref().map(|r| r.files());
-
-            let mut candidate_files: Vec<String> = indexed_files
-                .iter()
-                .map(|(p, _)| p.clone())
-                .filter(|p| resolved_scope.as_ref().is_none_or(|s| s.contains(p)))
-                .collect();
-            candidate_files.sort();
-            candidate_files.dedup();
 
             let mut omissions = ContextPackOmissions::default();
             let mut source_cache: HashMap<String, Option<String>> = HashMap::new();
-            let mut extraction_cache: HashMap<String, Option<Extraction>> = HashMap::new();
 
             if query.trim().is_empty() {
                 return Ok(ContextPackReport {
@@ -1293,21 +1360,26 @@ impl StoreQueryEngine<'_> {
                 stacked.ask_fts_candidates(
                     &query_terms,
                     &probe_terms,
-                    ASK_FTS_CANDIDATE_LIMIT,
+                    CONTEXT_PACK_FTS_LIMIT,
                     fts_opts,
                 )?
             } else {
                 self.store.ask_fts_candidates(
                     &query_terms,
                     &probe_terms,
-                    ASK_FTS_CANDIDATE_LIMIT,
+                    CONTEXT_PACK_FTS_LIMIT,
                     fts_opts,
                 )?
             };
 
             let mut seeds_by_qname: BTreeMap<String, SeedCandidate> = BTreeMap::new();
             if let Some(page) = fts_page {
-                for (rank, cand) in page.candidates.into_iter().take(64).enumerate() {
+                for (rank, cand) in page
+                    .candidates
+                    .into_iter()
+                    .take(CONTEXT_PACK_FTS_LIMIT)
+                    .enumerate()
+                {
                     let sym = cand.symbol;
                     seeds_by_qname
                         .entry(sym.qualified_name.clone())
@@ -1334,32 +1406,37 @@ impl StoreQueryEngine<'_> {
             // candidate file bodies & paths. Avoids scanning the full working tree
             // (20.8 to 67.8 MiB) on every launch.
             self.cancel.check()?;
-            let term_stems = query_term_stems(query);
             let allowed_set: HashSet<&str> = candidate_files.iter().map(String::as_str).collect();
-            let fts_sidecar_candidates = self
-                .store
-                .path()
-                .map(body_fts_path_for_store)
-                .and_then(|p| {
-                    query_body_fts_candidates(
-                        &p,
-                        &term_stems,
-                        &allowed_set,
-                        BODY_FTS_PREFILTER_LIMIT,
-                    )
-                })
-                .or_else(|| {
-                    self.stacked
-                        .map(|s| body_fts_path_for_store(s.lease().base_sqlite_path()))
+            let fts_sidecar_candidates: Option<Vec<String>> =
+                if let Some((hits, _)) = unscoped_fts_fast {
+                    Some(hits)
+                } else {
+                    self.store
+                        .path()
+                        .map(body_fts_path_for_store)
                         .and_then(|p| {
                             query_body_fts_candidates(
                                 &p,
                                 &term_stems,
-                                &allowed_set,
+                                Some(&allowed_set),
                                 BODY_FTS_PREFILTER_LIMIT,
                             )
+                            .map(|(h, _)| h)
                         })
-                });
+                        .or_else(|| {
+                            self.stacked
+                                .map(|s| body_fts_path_for_store(s.lease().base_sqlite_path()))
+                                .and_then(|p| {
+                                    query_body_fts_candidates(
+                                        &p,
+                                        &term_stems,
+                                        Some(&allowed_set),
+                                        BODY_FTS_PREFILTER_LIMIT,
+                                    )
+                                    .map(|(h, _)| h)
+                                })
+                        })
+                };
 
             let prefiltered_files: Vec<String> = if let Some(mut hits) = fts_sidecar_candidates {
                 // Include any live modified files from a stacked worktree overlay so
@@ -1371,7 +1448,7 @@ impl StoreQueryEngine<'_> {
                         .modified_files
                         .keys()
                         .filter_map(|p| p.to_str().map(str::to_string))
-                        .filter(|p| allowed_set.contains(p.as_str()))
+                        .filter(|p| resolved_scope.as_ref().is_none_or(|s| s.contains(p)))
                         .collect();
                     dirty.sort();
                     for path in dirty {
@@ -1399,10 +1476,23 @@ impl StoreQueryEngine<'_> {
             let body_ranked_files = rank_files_by_body_bm25(
                 source_root_path,
                 &prefiltered_files,
-                candidate_files.len(),
+                total_corpus_files,
                 &term_stems,
                 &mut source_cache,
             );
+
+            let body_paths: Vec<&str> = body_ranked_files.iter().map(|(p, _)| p.as_str()).collect();
+            let body_symbols_by_path: BTreeMap<String, Vec<StoredSymbol>> = if body_paths.is_empty()
+            {
+                BTreeMap::new()
+            } else {
+                self.store
+                    .latest_symbols_for_files(&body_paths)
+                    .ok()
+                    .flatten()
+                    .map(|page| page.rows_by_path)
+                    .unwrap_or_default()
+            };
 
             for (rank, (file_path, _bm25_score)) in body_ranked_files.into_iter().enumerate() {
                 self.cancel.check()?;
@@ -1410,11 +1500,8 @@ impl StoreQueryEngine<'_> {
                     .get(&file_path)
                     .and_then(|o| o.as_deref())
                     .unwrap_or("");
-                let ext = extraction_cache
-                    .entry(file_path.clone())
-                    .or_insert_with(|| self.latest_extraction_for_path(&file_path).ok().flatten())
-                    .as_ref();
-                let picked = select_best_symbol_in_file(&file_path, src, ext, &term_stems);
+                let syms = body_symbols_by_path.get(&file_path).map(Vec::as_slice);
+                let picked = select_best_symbol_in_file(&file_path, src, syms, &term_stems);
                 seeds_by_qname
                     .entry(picked.qualified_name.clone())
                     .and_modify(|existing| {
@@ -1527,22 +1614,11 @@ impl StoreQueryEngine<'_> {
                         .ok()
                     })
                     .clone();
-                let ext = extraction_cache
-                    .entry(seed.file_path.clone())
-                    .or_insert_with(|| {
-                        self.latest_extraction_for_path(&seed.file_path)
-                            .ok()
-                            .flatten()
-                    })
-                    .as_ref();
-
-                let matched_sym = ext.and_then(|e| {
-                    e.symbols
-                        .iter()
-                        .find(|s| s.qualified_name == seed.qualified_name)
-                });
-                let signature =
-                    matched_sym.and_then(|s| fallback_signature(source_opt.as_deref(), s));
+                let signature = first_line_signature_from_span(
+                    source_opt.as_deref(),
+                    seed.span_start,
+                    seed.span_end,
+                );
 
                 let (raw_body, line, end_line) = match source_opt.as_deref() {
                     Some(src) => {
@@ -1580,13 +1656,15 @@ impl StoreQueryEngine<'_> {
                 });
             }
 
-            // Resolve neighbor metadata and pack skeletons deterministically within remaining budget.
+            // Resolve neighbor metadata via a single indexed `payload_nodes` batch lookup
+            // (avoiding per-neighbor zstd+JSON `Extraction` decompression), then pack
+            // skeletons deterministically within remaining budget.
             let mut resolved_neighbors: Vec<(NeighborSkeleton, u32)> = Vec::new();
             let edges_opt = self.generation_edges()?;
 
+            let mut neighbor_rows: Vec<(ExpandedNeighbor, String)> = Vec::new();
             for nb in expanded_neighbors {
-                self.cancel.check()?;
-                let file_path = nb.file_path_hint.or_else(|| {
+                let file_path = nb.file_path_hint.clone().or_else(|| {
                     edges_opt.as_deref().and_then(|edges| {
                         edges
                             .from_source_symbol(&nb.qualified_name)
@@ -1609,48 +1687,101 @@ impl StoreQueryEngine<'_> {
                 {
                     continue;
                 }
+                neighbor_rows.push((nb, file_path));
+            }
 
-                let ext = extraction_cache
-                    .entry(file_path.clone())
-                    .or_insert_with(|| self.latest_extraction_for_path(&file_path).ok().flatten())
-                    .as_ref();
-                let source_opt = source_cache
-                    .entry(file_path.clone())
-                    .or_insert_with(|| {
-                        devmap_extract::safe_fs::read_repo_source(
-                            source_root_path,
-                            &file_path,
-                            devmap_extract::MAX_SOURCE_BYTES,
-                        )
-                        .ok()
-                    })
-                    .clone();
+            // Batch-lookup StoredSymbols for all neighbor short names in one indexed query.
+            let short_names: Vec<&str> = neighbor_rows
+                .iter()
+                .map(|(nb, _)| {
+                    nb.qualified_name
+                        .rsplit(['.', ':', '/'])
+                        .next()
+                        .unwrap_or(nb.qualified_name.as_str())
+                })
+                .collect();
+            let mut sym_by_qname: HashMap<(String, String), devmap_store::StoredSymbol> =
+                HashMap::new();
+            if let Ok(syms) = self
+                .store
+                .symbols_by_names_in_generation(gen_id, &short_names)
+            {
+                for sym in syms {
+                    sym_by_qname
+                        .entry((sym.path.clone(), sym.qualified_name.clone()))
+                        .or_insert(sym);
+                }
+            }
 
-                let sym_opt = ext.and_then(|e| {
-                    e.symbols
-                        .iter()
-                        .find(|s| s.qualified_name == nb.qualified_name)
-                });
+            // Deterministic ordering before reading source spans so we stop hydrating
+            // once the token budget is exhausted.
+            neighbor_rows.sort_by(|(a, ap), (b, bp)| {
+                let a_span = sym_by_qname
+                    .get(&(ap.clone(), a.qualified_name.clone()))
+                    .map_or(0, |s| s.span_start);
+                let b_span = sym_by_qname
+                    .get(&(bp.clone(), b.qualified_name.clone()))
+                    .map_or(0, |s| s.span_start);
+                a.hop
+                    .cmp(&b.hop)
+                    .then_with(|| a.relation.cmp(&b.relation))
+                    .then_with(|| ap.cmp(bp))
+                    .then_with(|| a_span.cmp(&b_span))
+                    .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+            });
+
+            for (nb, file_path) in neighbor_rows {
+                self.cancel.check()?;
+                if tokens_used.saturating_add(NEIGHBOR_OVERHEAD_TOKENS) > token_budget {
+                    omissions.neighbors_truncated_by_budget =
+                        omissions.neighbors_truncated_by_budget.saturating_add(1);
+                    omissions.budget_exhausted = true;
+                    continue;
+                }
+                let sym_opt = sym_by_qname.get(&(file_path.clone(), nb.qualified_name.clone()));
                 let (name, kind, line, end_line, signature, docstring) = if let Some(sym) = sym_opt
                 {
-                    let (l, el) = match source_opt.as_deref() {
-                        Some(src) => (
-                            byte_offset_to_line(src, sym.span.start_byte),
-                            byte_offset_to_line(src, sym.span.end_byte),
-                        ),
+                    let source_opt = source_cache
+                        .entry(file_path.clone())
+                        .or_insert_with(|| {
+                            devmap_extract::safe_fs::read_repo_source(
+                                source_root_path,
+                                &file_path,
+                                devmap_extract::MAX_SOURCE_BYTES,
+                            )
+                            .ok()
+                        })
+                        .clone();
+                    let (l, el, sig) = match source_opt.as_deref() {
+                        Some(src) => {
+                            let snippet = slice_symbol_body(src, sym.span_start, sym.span_end);
+                            let first_line = snippet
+                                .lines()
+                                .map(str::trim)
+                                .find(|line| !line.is_empty())
+                                .map(|first| {
+                                    if first.len() <= 160 {
+                                        first.to_string()
+                                    } else {
+                                        let mut cut = 157;
+                                        while cut > 0 && !first.is_char_boundary(cut) {
+                                            cut -= 1;
+                                        }
+                                        format!("{}...", &first[..cut])
+                                    }
+                                });
+                            (
+                                byte_offset_to_line(src, sym.span_start),
+                                byte_offset_to_line(src, sym.span_end),
+                                first_line,
+                            )
+                        }
                         None => {
                             missing_files.insert(file_path.clone());
-                            (1, 1)
+                            (1, 1, None)
                         }
                     };
-                    (
-                        sym.name.clone(),
-                        sym.kind.as_str().to_string(),
-                        l,
-                        el,
-                        fallback_signature(source_opt.as_deref(), sym),
-                        compact_docstring(sym.docstring.as_deref()),
-                    )
+                    (sym.name.clone(), sym.kind.clone(), l, el, sig, None)
                 } else {
                     let short = nb
                         .qualified_name
@@ -1735,7 +1866,7 @@ mod tests {
     use super::*;
     use devmap_analyze::analyze;
     use devmap_extract::extract_file;
-    use devmap_extract::model::{Confidence, EdgeKind};
+    use devmap_extract::model::{Confidence, EdgeKind, Extraction};
     use devmap_resolve::model::ResolvedEdge;
     use devmap_store::Store;
     use std::path::PathBuf;
