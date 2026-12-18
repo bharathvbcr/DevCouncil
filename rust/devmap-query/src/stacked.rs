@@ -7367,12 +7367,20 @@ pub(crate) fn query_semantic_conflicts_inner(
     };
 
     if let Err(reason) = verify_store_matches_base_sha(store, &base_sha) {
-        return Ok(crate::overlay::SemanticConflictsReport::degraded(
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
             target_a,
             target_b,
             Some(base_sha),
             reason,
-        ));
+        );
+        // A built store indexed at another commit cannot answer for this base:
+        // stamp it Stale with the rebuild command, like the HEAD-drift path.
+        if has_built_generation {
+            report.index_state = crate::model::IndexState::Stale;
+            report.recovery_action = Some(engine.index_recovery_action_for(repo_root));
+        }
+        apply_head_drift(&mut report);
+        return Ok(report);
     }
 
     let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
@@ -15449,82 +15457,6 @@ pub fn existing_independent() -> i32 {
 
     #[cfg(feature = "parse")]
     #[test]
-    fn semantic_conflicts_degrades_when_store_indexed_at_different_commit() {
-        let root = temp_repo_dir("sem-base-sha-mismatch");
-        let anchor = root.join("anchor");
-        fs::create_dir_all(anchor.join("src")).unwrap();
-        let base_src = "\
-pub fn alpha() -> i32 {
-    let x = 1;
-    x + 1
-}
-
-pub fn beta() -> i32 {
-    let y = 2;
-    y + 2
-}
-";
-        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
-        run_git_ok(&anchor, &["init", "-b", "main"]);
-        run_git_ok(&anchor, &["add", "."]);
-        run_git_ok(&anchor, &["commit", "-m", "base"]);
-        let base_sha = git_head(&anchor);
-
-        // PR branch A prepends a large block, shifting symbol byte offsets relative to base.
-        run_git_ok(&anchor, &["checkout", "-b", "pr-a"]);
-        let head_src = format!(
-            "pub fn spacer() -> i32 {{\n    let a = 100;\n    let b = 200;\n    a + b\n}}\n\n{}",
-            base_src.replace("let x = 1;", "let x = 10;")
-        );
-        fs::write(anchor.join("src/shared.rs"), head_src).unwrap();
-        run_git_ok(
-            &anchor,
-            &["commit", "-am", "pr-a shifts offsets and edits alpha"],
-        );
-        let head_sha = git_head(&anchor);
-
-        // Sibling PR branch B edits alpha() from base.
-        run_git_ok(&anchor, &["checkout", &base_sha]);
-        run_git_ok(&anchor, &["checkout", "-b", "pr-b"]);
-        fs::write(
-            anchor.join("src/shared.rs"),
-            base_src.replace("let x = 1;", "let x = 99;"),
-        )
-        .unwrap();
-        run_git_ok(&anchor, &["commit", "-am", "pr-b edits alpha"]);
-
-        // Index the store at PR-A's head commit (mismatched vs base_sha).
-        run_git_ok(&anchor, &["checkout", &head_sha]);
-        index_tree(&anchor, &["src/shared.rs"]);
-
-        let store = Store::open(store_path(&anchor)).unwrap();
-        let report =
-            query_semantic_conflicts(&anchor, &store, "pr-a", "pr-b", Some(&base_sha), 16).unwrap();
-
-        assert_eq!(
-            report.status, "degraded",
-            "expected degraded report: {report:?}"
-        );
-        assert!(
-            !report.verified,
-            "mismatched store must never report verified"
-        );
-        assert_eq!(report.has_conflicts, None);
-        assert_eq!(report.base_head_sha.as_deref(), Some(base_sha.as_str()));
-        let reason = report
-            .degraded_reason
-            .as_deref()
-            .expect("degraded_reason must be set");
-        assert!(
-            reason.contains(&head_sha) && reason.contains(&base_sha),
-            "degraded_reason must name both indexed head ({head_sha}) and base ({base_sha}): {reason}"
-        );
-
-        let _ = remove_readonly_tree(&root);
-    }
-
-    #[cfg(feature = "parse")]
-    #[test]
     fn semantic_conflicts_index_health_unbuilt_degraded_and_head_drift() {
         use crate::model::IndexState;
 
@@ -15601,6 +15533,94 @@ pub fn beta() -> i32 {
                 .as_ref()
                 .is_some_and(|r| !r.command.is_empty()),
             "degraded CSR sidecar must attach recovery_action: {degraded:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_degrades_when_store_indexed_at_different_commit() {
+        let root = temp_repo_dir("sem-base-sha-mismatch");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "\
+pub fn alpha() -> i32 {
+    let x = 1;
+    x + 1
+}
+
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "base"]);
+        let base_sha = git_head(&anchor);
+
+        // PR branch A prepends a large block, shifting symbol byte offsets relative to base.
+        run_git_ok(&anchor, &["checkout", "-b", "pr-a"]);
+        let head_src = format!(
+            "pub fn spacer() -> i32 {{\n    let a = 100;\n    let b = 200;\n    a + b\n}}\n\n{}",
+            base_src.replace("let x = 1;", "let x = 10;")
+        );
+        fs::write(anchor.join("src/shared.rs"), head_src).unwrap();
+        run_git_ok(
+            &anchor,
+            &["commit", "-am", "pr-a shifts offsets and edits alpha"],
+        );
+        let head_sha = git_head(&anchor);
+
+        // Sibling PR branch B edits alpha() from base.
+        run_git_ok(&anchor, &["checkout", &base_sha]);
+        run_git_ok(&anchor, &["checkout", "-b", "pr-b"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("let x = 1;", "let x = 99;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "pr-b edits alpha"]);
+
+        // Index the store at PR-A's head commit (mismatched vs base_sha).
+        run_git_ok(&anchor, &["checkout", &head_sha]);
+        index_tree(&anchor, &["src/shared.rs"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report =
+            query_semantic_conflicts(&anchor, &store, "pr-a", "pr-b", Some(&base_sha), 16).unwrap();
+
+        assert_eq!(
+            report.status, "degraded",
+            "expected degraded report: {report:?}"
+        );
+        assert!(
+            !report.verified,
+            "mismatched store must never report verified"
+        );
+        assert_eq!(report.has_conflicts, None);
+        assert_eq!(report.base_head_sha.as_deref(), Some(base_sha.as_str()));
+        assert_eq!(
+            report.index_state,
+            crate::model::IndexState::Stale,
+            "a built store indexed at another commit must stamp IndexState::Stale: {report:?}"
+        );
+        assert!(
+            report
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "a base-SHA mismatch must attach recovery_action: {report:?}"
+        );
+        let reason = report
+            .degraded_reason
+            .as_deref()
+            .expect("degraded_reason must be set");
+        assert!(
+            reason.contains(&head_sha) && reason.contains(&base_sha),
+            "degraded_reason must name both indexed head ({head_sha}) and base ({base_sha}): {reason}"
         );
 
         let _ = remove_readonly_tree(&root);

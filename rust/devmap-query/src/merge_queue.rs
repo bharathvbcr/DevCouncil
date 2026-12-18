@@ -367,11 +367,15 @@ pub(crate) fn plan_merge_queue_inner(
     };
 
     if let Err(reason) = verify_store_matches_base_sha(store, &base_sha) {
-        return Ok(MergeQueuePlanReport::degraded(
-            targets,
-            Some(base_sha),
-            reason,
-        ));
+        let mut report = MergeQueuePlanReport::degraded(targets, Some(base_sha), reason);
+        // A built store indexed at another commit cannot answer for this base:
+        // stamp it Stale with the rebuild command, like the HEAD-drift path.
+        if has_built_generation {
+            report.index_state = IndexState::Stale;
+            report.recovery_action = Some(engine.index_recovery_action_for(repo_root));
+        }
+        apply_head_drift(&mut report);
+        return Ok(report);
     }
 
     // Deduplicate while preserving deterministic caller order, capped at max_targets.
