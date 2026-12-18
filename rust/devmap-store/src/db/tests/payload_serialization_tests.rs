@@ -148,6 +148,7 @@ fn dump(store: &Store) -> Vec<(String, Vec<String>)> {
                                  'extraction_cache_v4', 'pending_state', 'pending_paths')
                 AND name NOT LIKE 'nodes_fts\\_%' ESCAPE '\\'
                 AND name NOT LIKE 'ask_fts\\_%' ESCAPE '\\'
+                AND name NOT LIKE 'ask_body_fts\\_%' ESCAPE '\\'
               ORDER BY name",
         )
         .unwrap()

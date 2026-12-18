@@ -2212,7 +2212,22 @@ CREATE TABLE IF NOT EXISTS generation_file_coupling (
 ) WITHOUT ROWID;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 44;
+/// v45: add `ask_body_fts`, a bounded pre-tokenized FTS5 virtual table over
+/// symbol body text (`span_start..span_end`, capped at `MAX_ASK_FTS_BODY_TOKENS`
+/// and stored with `detail=column` to bound DB growth).
+///
+/// Rowids reuse the `(payload_id << NODE_ORD_BITS) | ord_in_file` encoding of
+/// `nodes_fts` and `ask_fts`, leaving `ask_fts` untouched so v30..v44 readers
+/// continue opening migrated stores read-only (`MIN_READER_SCHEMA_VERSION = 30`).
+pub const MIGRATION_V44_TO_V45: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
+    body,
+    tokenize='unicode61',
+    detail=column
+);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 45;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2270,6 +2285,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (42, 30),
     (43, 30),
     (44, 30),
+    (45, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2380,6 +2396,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V42_TO_V43,
     // v44 adds precomputed graph-intelligence summary tables.
     MIGRATION_V43_TO_V44,
+    // v45 adds `ask_body_fts` for bounded symbol body-token BM25 seeding.
+    MIGRATION_V44_TO_V45,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

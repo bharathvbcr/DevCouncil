@@ -6078,7 +6078,7 @@ path, or `file::symbol` for both `from` and `to`"
     ) -> anyhow::Result<crate::evidence::EvidencePack> {
         self.exit(|| {
             let test_budget = token_budget / EVIDENCE_TEST_BUDGET_SHARE;
-            let (response, qualified, resolved) = self.ask_ranked(
+            let (response, qualified, ranked_files, resolved) = self.ask_ranked(
                 query,
                 token_budget - test_budget,
                 min_confidence,
@@ -6132,6 +6132,7 @@ path, or `file::symbol` for both `from` and `to`"
                 related_tests,
                 &self.cancel,
             )?;
+            pack.ranked_files = ranked_files;
             pack.coverage_gap = devmap_analyze::combine_reasons(coverage_gap, callee_gap);
             if let Some(scope) = pack.scope.as_mut() {
                 scope.related_tests_outside_scope = outside_scope;
@@ -6251,6 +6252,7 @@ path, or `file::symbol` for both `from` and `to`"
     ) -> anyhow::Result<(
         Response<SymbolHit>,
         Vec<String>,
+        Vec<crate::evidence::RankedEvidenceFile>,
         Option<crate::scope::ResolvedScope>,
     )> {
         self.cancel.check()?;
@@ -6271,6 +6273,7 @@ path, or `file::symbol` for both `from` and `to`"
                     unavailable_response(ResolutionAvailability::Unavailable {
                         reason: "no persisted generation is available".to_string(),
                     }),
+                    Vec::new(),
                     Vec::new(),
                     None,
                 ));
@@ -6349,6 +6352,7 @@ path, or `file::symbol` for both `from` and `to`"
                     reason: "no persisted generation is available".to_string(),
                 }),
                 Vec::new(),
+                Vec::new(),
                 None,
             ));
         };
@@ -6358,7 +6362,7 @@ path, or `file::symbol` for both `from` and `to`"
             r.report.corpus_symbols = page.corpus_symbols;
         }
 
-        let (mut response, qualified) = self.ask_ranked_over(
+        let (mut response, qualified, ranked_files) = self.ask_ranked_over(
             query,
             token_budget,
             min_confidence,
@@ -6370,13 +6374,14 @@ path, or `file::symbol` for both `from` and `to`"
             lex_result,
         )?;
         response.scope = resolved.as_ref().map(|resolved| resolved.report.clone());
-        Ok((response, qualified, resolved))
+        Ok((response, qualified, ranked_files, resolved))
     }
 
-    /// Deep candidate ranking over `ask_fts` BM25 candidates + bidirectional
-    /// deterministic call-graph PPR + optional calibrated hybrid fusion with
-    /// `dc-grep::ranked_search`, followed by snippet budgeting.
-    #[allow(clippy::too_many_arguments)]
+    /// Deep candidate ranking over `ask_fts` and `ask_body_fts` BM25 candidates,
+    /// bidirectional deterministic call-graph PPR, and optional calibrated
+    /// hybrid fusion with `dc-grep::ranked_search`, followed by un-truncated
+    /// `ranked_files` construction and snippet budgeting.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn ask_ranked_over(
         &self,
         query: &str,
@@ -6388,7 +6393,11 @@ path, or `file::symbol` for both `from` and `to`"
         symbol_scope: Option<&crate::scope::SymbolScope>,
         scope: Option<&crate::scope::ResolvedScope>,
         lex_result: Option<Result<dc_grep::RankedResponse, String>>,
-    ) -> anyhow::Result<(Response<SymbolHit>, Vec<String>)> {
+    ) -> anyhow::Result<(
+        Response<SymbolHit>,
+        Vec<String>,
+        Vec<crate::evidence::RankedEvidenceFile>,
+    )> {
         let coverage_gap = search_coverage_gap(analysis_status_gap(page.analysis.as_ref()));
         if query.trim().is_empty() {
             let mut response = budget_take(Vec::new(), token_budget, |_| 0);
@@ -6400,7 +6409,7 @@ path, or `file::symbol` for both `from` and `to`"
                 ));
             }
             attach_component_note(&mut response, empty_single_term_ask_note(query));
-            return Ok((response, Vec::new()));
+            return Ok((response, Vec::new(), Vec::new()));
         }
 
         self.cancel.check()?;
@@ -6434,14 +6443,7 @@ path, or `file::symbol` for both `from` and `to`"
                     ));
                 }
                 Ok(lex_resp) => {
-                    if lex_resp.files_indexed == 0 && lex_resp.fallback_used {
-                        lex_caveat = Some(crate::honesty::HonestyCaveat::note(
-                            crate::honesty::HonestyCategory::SearchScope,
-                            crate::hybrid::lexical_unavailable_caveat("no lexical index built"),
-                        ));
-                    } else if !lex_resp.files.is_empty()
-                        && lex_resp.stale_files == lex_resp.files.len()
-                    {
+                    if !lex_resp.files.is_empty() && lex_resp.stale_files == lex_resp.files.len() {
                         lex_caveat = Some(crate::honesty::HonestyCaveat::coverage_gap(
                             crate::honesty::HonestyCategory::StaleStore,
                             None,
@@ -6497,12 +6499,12 @@ path, or `file::symbol` for both `from` and `to`"
             if !query.trim().is_empty() {
                 response.recovery = Some(crate::recovery::ask_empty_hint(query.trim()));
             }
-            return Ok((response, Vec::new()));
+            return Ok((response, Vec::new(), Vec::new()));
         }
 
         // Calibrated hybrid fusion when `dc-grep::ranked_search` returned fresh
-        // in-scope hits: fuse deep file lists BEFORE `implementation_first` and
-        // snippet budgeting (`fold_aware_take` / `budget_take`).
+        // in-scope hits: fuse deep file lists BEFORE `implementation_first`,
+        // `ranked_files`, and snippet budgeting (`fold_aware_take` / `budget_take`).
         if !lex_files.is_empty() {
             let (fused_symbols, fused_ordered, fused_total) = self.fuse_ask_with_lexical(
                 symbols,
@@ -6516,14 +6518,22 @@ path, or `file::symbol` for both `from` and `to`"
             total_matches = fused_total;
         }
 
-        // The evidence shape puts implementation ahead of tests; plain `ask`
-        // keeps fused score order and needs no test set.
-        let ordered = match shape {
+        // The evidence shape puts implementation ahead of tests and records the
+        // full un-truncated ranked file list before snippet budgeting; plain
+        // `ask` keeps fused score order and needs no test set.
+        let (ordered, ranked_files) = match shape {
             crate::ask::AskShape::Evidence => {
                 let test_symbols = self.latest_test_entry_symbols()?;
-                crate::ask::implementation_first(&symbols, ordered, &test_symbols)
+                let ordered = crate::ask::implementation_first(&symbols, ordered, &test_symbols);
+                let ranked_files = crate::evidence::build_ranked_files(
+                    &symbols,
+                    &ordered,
+                    &test_symbols,
+                    crate::evidence::EVIDENCE_MAX_RANKED_FILES,
+                );
+                (ordered, ranked_files)
             }
-            crate::ask::AskShape::Hits => ordered,
+            crate::ask::AskShape::Hits => (ordered, Vec::new()),
         };
 
         let (mut response, qualified) = self.ask_hits_from_seeds(
@@ -6539,13 +6549,13 @@ path, or `file::symbol` for both `from` and `to`"
         if let Some(caveat) = lex_caveat {
             response.add_honesty_caveat(caveat);
         }
-        Ok((response, qualified))
+        Ok((response, qualified, ranked_files))
     }
 
-    /// Deep symbol-graph candidate ranking over `ask_fts` BM25 candidates:
-    /// bidirectional deterministic call-graph PPR, non-seed neighbor promotion,
-    /// and lexical fallback with honesty caveat when all call edges touching
-    /// the seeds sit below `min_confidence`.
+    /// Deep symbol-graph candidate ranking over `ask_fts` + `ask_body_fts` BM25
+    /// candidates: bidirectional deterministic call-graph PPR, non-seed
+    /// neighbor promotion, and lexical fallback with honesty caveat when all
+    /// call edges touching the seeds sit below `min_confidence`.
     #[allow(clippy::type_complexity)]
     fn ask_symbol_candidates(
         &self,
@@ -6554,9 +6564,8 @@ path, or `file::symbol` for both `from` and `to`"
         probe_terms: &[String],
         scope: Option<&crate::scope::ResolvedScope>,
     ) -> anyhow::Result<(Vec<StoredSymbol>, Vec<(usize, f32)>, u32, Option<String>)> {
-        const MAX_PROMOTED_NEIGHBORS: usize = 64;
         const MIN_PROMOTED_NORM_PPR: f32 = 0.05;
-
+        let generation = page.generation;
         let total_matches = page.total_matches;
 
         // Compute `coverage_note` on the BM25 head before graph re-ranking,
@@ -6580,6 +6589,7 @@ path, or `file::symbol` for both `from` and `to`"
                         &cand.name_tokens,
                         &cand.qualified_name_tokens,
                         &cand.docstring_tokens,
+                        &cand.body_tokens,
                     ] {
                         for tok in col.split_whitespace() {
                             doc_terms.insert(tok);
@@ -6712,54 +6722,48 @@ path, or `file::symbol` for both `from` and `to`"
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.0.cmp(b.0))
             });
-            promoted.truncate(MAX_PROMOTED_NEIGHBORS);
+            promoted.truncate(crate::ask::ASK_MAX_PROMOTED_NEIGHBORS);
 
             if !promoted.is_empty() {
-                let mut neighbor_files: BTreeSet<String> = BTreeSet::new();
-                let mut promoted_scores: std::collections::HashMap<String, f32> =
-                    std::collections::HashMap::with_capacity(promoted.len());
-                for (qname, norm_ppr) in promoted {
-                    let file_opt = edges
-                        .from_source_symbol(qname)
-                        .first()
-                        .map(|&id| edges.source_file(id))
-                        .or_else(|| {
-                            edges
-                                .into_target_symbol(qname)
-                                .first()
-                                .map(|&id| edges.target_file(id))
-                        });
-                    if let Some(file) = file_opt {
-                        if !is_test_path(file)
-                            && !devmap_extract::secret::is_secret_path(file)
-                            && scope.is_none_or(|s| s.contains(file))
-                        {
-                            neighbor_files.insert(file.to_string());
-                            promoted_scores.insert(
-                                qname.to_string(),
-                                (1.0 - crate::ask::ASK_LEXICAL_WEIGHT) * norm_ppr,
-                            );
-                        }
+                let promoted_names: Vec<String> = promoted
+                    .iter()
+                    .map(|(name, _)| (*name).to_string())
+                    .collect();
+                let resolved_neighbors = if let Some(stacked) =
+                    self.stacked.filter(|s| s.has_delta_changes())
+                {
+                    stacked.symbols_by_qualified_names_in_generation(generation, &promoted_names)?
+                } else {
+                    self.store
+                        .symbols_by_qualified_names_in_generation(generation, &promoted_names)?
+                };
+                let mut by_qname: std::collections::HashMap<String, Vec<StoredSymbol>> =
+                    std::collections::HashMap::new();
+                for sym in resolved_neighbors {
+                    if scope.is_some_and(|s| !s.contains(&sym.path))
+                        || is_test_path(&sym.path)
+                        || devmap_extract::secret::is_secret_path(&sym.path)
+                        || test_symbols.contains(&sym.qualified_name)
+                    {
+                        continue;
                     }
+                    by_qname
+                        .entry(sym.qualified_name.clone())
+                        .or_default()
+                        .push(sym);
                 }
-
-                if !neighbor_files.is_empty() {
-                    let loaded_symbols = self.load_symbols_for_files(&neighbor_files)?;
-                    let mut added: std::collections::HashSet<String> =
-                        std::collections::HashSet::new();
-                    for sym in loaded_symbols {
-                        if is_test_path(&sym.path)
-                            || devmap_extract::secret::is_secret_path(&sym.path)
-                            || test_symbols.contains(&sym.qualified_name)
-                        {
-                            continue;
-                        }
-                        if let Some(&score) = promoted_scores.get(&sym.qualified_name) {
-                            if added.insert(sym.qualified_name.clone()) {
-                                let pos = symbols.len();
-                                symbols.push(sym);
-                                ordered.push((pos, score));
-                            }
+                for (name, norm_ppr) in promoted {
+                    if let Some(mut syms) = by_qname.remove(name) {
+                        syms.sort_by(|a, b| {
+                            a.path
+                                .cmp(&b.path)
+                                .then_with(|| a.span_start.cmp(&b.span_start))
+                        });
+                        let score = (1.0 - crate::ask::ASK_LEXICAL_WEIGHT) * norm_ppr;
+                        if let Some(sym) = syms.into_iter().next() {
+                            let pos = symbols.len();
+                            symbols.push(sym);
+                            ordered.push((pos, score));
                         }
                     }
                 }
@@ -6769,12 +6773,13 @@ path, or `file::symbol` for both `from` and `to`"
         ordered.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| symbols[a.0].path.cmp(&symbols[b.0].path))
                 .then_with(|| {
                     symbols[a.0]
                         .qualified_name
                         .cmp(&symbols[b.0].qualified_name)
                 })
-                .then(a.0.cmp(&b.0))
+                .then_with(|| a.0.cmp(&b.0))
         });
 
         let total = total_matches.max(u32::try_from(ordered.len()).unwrap_or(u32::MAX));
