@@ -11,6 +11,7 @@ import {
   REQUIRED_COMPETITORS,
   REQUIRED_DIMENSIONS,
   REQUIRED_INTERNAL_TOOLS,
+  SCHEMA_VERSION,
   escapeCell,
   isValidIsoDate,
   renderParityMatrixMarkdown,
@@ -24,7 +25,8 @@ function cloneCheckedIn() {
   return structuredClone(checkedInData);
 }
 
-test("checked-in docs/parity-matrix.json passes schema and 110-competitor-cell validation", () => {
+test("checked-in docs/parity/devmap.json passes schema v2 and 40-competitor-cell validation", () => {
+  assert.equal(checkedInData.schema_version, SCHEMA_VERSION);
   const errors = validateParityMatrix(checkedInData, { repoRoot: REPO_ROOT });
   assert.deepEqual(errors, []);
 
@@ -32,19 +34,26 @@ test("checked-in docs/parity-matrix.json passes schema and 110-competitor-cell v
   for (const id of [...REQUIRED_INTERNAL_TOOLS, ...REQUIRED_COMPETITORS]) {
     assert.ok(toolIds.has(id), `expected tool "${id}" to be present`);
   }
+  assert.equal(toolIds.size, REQUIRED_INTERNAL_TOOLS.length + REQUIRED_COMPETITORS.length);
 
   const dimIds = new Set(checkedInData.dimensions.map((d) => d.id));
   for (const id of REQUIRED_DIMENSIONS) {
     assert.ok(dimIds.has(id), `expected dimension "${id}" to be present`);
   }
+  assert.equal(dimIds.size, REQUIRED_DIMENSIONS.length);
+
+  const selfCells = checkedInData.cells.filter(
+    (c) => REQUIRED_INTERNAL_TOOLS.includes(c.tool_id) && REQUIRED_DIMENSIONS.includes(c.dimension_id)
+  );
+  assert.equal(selfCells.length, 8);
 
   const competitorCells = checkedInData.cells.filter(
     (c) => REQUIRED_COMPETITORS.includes(c.tool_id) && REQUIRED_DIMENSIONS.includes(c.dimension_id)
   );
-  assert.equal(competitorCells.length, 110);
+  assert.equal(competitorCells.length, 40);
 });
 
-test("checked-in docs/parity-matrix.md matches rendered output with zero drift", () => {
+test("checked-in docs/parity/devmap.md matches rendered output with zero drift", () => {
   const result = runParityMatrix({ check: true });
   assert.equal(result.ok, true, result.errors.join("\n"));
   assert.equal(result.drifted, false);
@@ -89,14 +98,14 @@ test("validation rejects verified cell missing verified_date and names competito
 test("validation rejects verified cell missing pinned_version and names competitor and dimension", () => {
   const data = cloneCheckedIn();
   const cell = data.cells.find(
-    (c) => c.tool_id === "semgrep" && c.dimension_id === "languages_covered"
+    (c) => c.tool_id === "semgrep" && c.dimension_id === "store_size"
   );
   Object.assign(cell, {
     status: "verified",
-    summary: "30+ languages",
-    verified_date: "2026-12-15",
+    summary: "Measured store",
+    verified_date: "2026-12-17",
     source_type: "public_doc",
-    source_ref: "https://semgrep.dev/docs/supported-languages/",
+    source_ref: "https://semgrep.dev/docs/",
   });
 
   const errors = validateParityMatrix(data, { repoRoot: REPO_ROOT });
@@ -104,7 +113,7 @@ test("validation rejects verified cell missing pinned_version and names competit
     errors.some(
       (e) =>
         e.includes("Semgrep") &&
-        e.includes("Languages covered") &&
+        e.includes("Store size") &&
         e.includes("pinned_version")
     ),
     `unexpected errors: ${errors.join("; ")}`
@@ -114,54 +123,66 @@ test("validation rejects verified cell missing pinned_version and names competit
 test("validation rejects invalid source_type, non-https URL, and missing repo-relative source_ref", () => {
   const data = cloneCheckedIn();
   const c1 = data.cells.find(
-    (c) => c.tool_id === "claude-code" && c.dimension_id === "mcp_tool_coverage"
+    (c) => c.tool_id === "github-codeql" && c.dimension_id === "query_latency"
   );
   Object.assign(c1, {
     status: "verified",
-    summary: "Supports MCP",
-    pinned_version: "1.0.0",
-    verified_date: "2026-12-15",
+    summary: "Measured latency",
+    pinned_version: "2.20.0",
+    verified_date: "2026-12-17",
     source_type: "blog_post",
     source_ref: "http://example.com/insecure",
   });
 
   const c2 = data.cells.find(
-    (c) => c.tool_id === "codex-cli" && c.dimension_id === "install_footprint"
+    (c) => c.tool_id === "serena" && c.dimension_id === "index_build_incremental_time"
   );
   Object.assign(c2, {
     status: "verified",
-    summary: "Measured install",
+    summary: "Measured index time",
     pinned_version: "0.1.0",
-    verified_date: "2026-12-15",
+    verified_date: "2026-12-17",
     source_type: "reproduced_run",
     source_ref: "benchmarks/results/does-not-exist/REPORT.md",
   });
 
   const errors = validateParityMatrix(data, { repoRoot: REPO_ROOT });
-  assert.ok(errors.some((e) => e.includes("Claude Code") && e.includes("source_type")));
-  assert.ok(errors.some((e) => e.includes("Claude Code") && e.includes("https://")));
-  assert.ok(errors.some((e) => e.includes("Codex CLI") && e.includes("does not exist")));
+  assert.ok(errors.some((e) => e.includes("GitHub CodeQL") && e.includes("source_type")));
+  assert.ok(errors.some((e) => e.includes("GitHub CodeQL") && e.includes("https://")));
+  assert.ok(errors.some((e) => e.includes("Serena") && e.includes("does not exist")));
 });
 
-test("validation rejects missing competitor cell, duplicate cell, and invalid status", () => {
+test("validation rejects out-of-scope tools, missing competitor cell, duplicate cell, and invalid status", () => {
+  const outOfScopeData = cloneCheckedIn();
+  outOfScopeData.tools.push({
+    id: "greptile",
+    name: "Greptile",
+    category: "competitor",
+  });
+  const outOfScopeErrs = validateParityMatrix(outOfScopeData, { repoRoot: REPO_ROOT });
+  assert.ok(
+    outOfScopeErrs.some((e) => e.includes("greptile") && e.includes("out-of-scope")),
+    `unexpected errors: ${outOfScopeErrs.join("; ")}`
+  );
+
   const missingData = cloneCheckedIn();
   missingData.cells = missingData.cells.filter(
-    (c) => !(c.tool_id === "devcontainers" && c.dimension_id === "secret_containment")
+    (c) => !(c.tool_id === "aider-repo-map" && c.dimension_id === "store_size")
   );
   const missingErrs = validateParityMatrix(missingData, { repoRoot: REPO_ROOT });
   assert.ok(
-    missingErrs.some((e) => e.includes("Devcontainers") && e.includes("Secret containment")),
+    missingErrs.some((e) => e.includes("Aider repo-map") && e.includes("Store size")),
     `unexpected errors: ${missingErrs.join("; ")}`
   );
 
   const dupData = cloneCheckedIn();
   dupData.cells.push({
-    tool_id: "greptile",
-    dimension_id: "review_finding_precision",
+    tool_id: "serena",
+    dimension_id: "query_latency",
     status: "unverified",
   });
   const dupErrs = validateParityMatrix(dupData, { repoRoot: REPO_ROOT });
-  assert.ok(dupErrs.some((e) => e.includes("Greptile") && e.includes("duplicate cell")));
+  assert.ok(dupErrs.some((e) => e.includes("Serena") && e.includes("duplicate cell")));
 
   const badStatusData = cloneCheckedIn();
   badStatusData.cells[0].status = "partial";
@@ -172,8 +193,8 @@ test("validation rejects missing competitor cell, duplicate cell, and invalid st
 test("renderer displays unverified for unverified cells and detects Markdown drift in --check mode", () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "parity-matrix-test-"));
   try {
-    const tmpJson = path.join(tmpDir, "parity-matrix.json");
-    const tmpMd = path.join(tmpDir, "parity-matrix.md");
+    const tmpJson = path.join(tmpDir, "devmap.json");
+    const tmpMd = path.join(tmpDir, "devmap.md");
     fs.writeFileSync(tmpJson, JSON.stringify(checkedInData, null, 2), "utf8");
 
     const genRes = runParityMatrix({
@@ -186,7 +207,8 @@ test("renderer displays unverified for unverified cells and detects Markdown dri
     const md = fs.readFileSync(tmpMd, "utf8");
     assert.ok(md.includes("`unverified`"));
     assert.ok(md.includes("Sourcegraph/SCIP"));
-    assert.ok(md.includes("DevCouncil (DevMap)"));
+    assert.ok(md.includes("DevMap"));
+    assert.ok(md.includes("../../benchmarks/results/competition/20261105-orbit/REPORT.md"));
 
     const cleanCheck = runParityMatrix({
       dataPath: tmpJson,

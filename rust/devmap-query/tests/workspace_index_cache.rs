@@ -1164,3 +1164,278 @@ fn opt_in_intra_repo_caller_expansion_respects_hop_limit_and_reports_truncation(
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn federate_dead_reuses_workspace_index_cache_and_matches_live_scan() {
+    let base = scratch("dead_cache");
+    let lib = base.join("lib");
+    let app = base.join("app");
+    let orphan = base.join("orphan");
+
+    build_repo(
+        &lib,
+        &[
+            ("go.mod", "module acme.dev/lib\n\ngo 1.22\n"),
+            (
+                "api.go",
+                "package lib\n\nfunc UsedExport() int { return 1 }\nfunc DeadExport() int { return 2 }\n",
+            ),
+        ],
+    );
+    build_repo(
+        &app,
+        &[
+            ("go.mod", "module acme.dev/app\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\nimport \"acme.dev/lib\"\n\nfunc main() { _ = lib.UsedExport() }\n",
+            ),
+        ],
+    );
+    build_repo(
+        &orphan,
+        &[
+            ("go.mod", "module acme.dev/orphan\n\ngo 1.22\n"),
+            (
+                "unused.go",
+                "package orphan\n\nfunc NeverCalled() int { return 3 }\n",
+            ),
+        ],
+    );
+
+    let manifest = base.join("workspace.json");
+    write_manifest(
+        &manifest,
+        &[("lib", &lib), ("app", &app), ("orphan", &orphan)],
+    );
+
+    let ws = OpenedWorkspace::from_manifest(
+        &manifest,
+        &FederateOptions {
+            allow_external_roots: true,
+            registry_owner: None,
+        },
+        Freshness::GenerationOnly,
+    )
+    .expect("open workspace");
+
+    let live_dead = devmap_query::federate_dead_in(&ws, None, 200).expect("live dead scan");
+    assert_eq!(live_dead.repos_queried, 3);
+    assert!(live_dead.coverage_complete);
+    assert!(
+        live_dead
+            .active_exports
+            .iter()
+            .any(|s| s.repo == "lib" && s.symbol_name.ends_with("UsedExport")),
+        "expected UsedExport to be active: {:#?}",
+        live_dead.active_exports
+    );
+    assert!(
+        live_dead
+            .unused_exports
+            .iter()
+            .any(|s| s.repo == "lib" && s.symbol_name.ends_with("DeadExport")),
+        "expected DeadExport to be unused: {:#?}",
+        live_dead.unused_exports
+    );
+
+    let sync = sync_workspace_index(&ws).expect("sync workspace index");
+    assert_eq!(sync.repos_synced, 3);
+
+    let cached_dead = devmap_query::federate_dead_in(&ws, None, 200).expect("cached dead scan");
+    assert_eq!(
+        serde_json::to_value(&live_dead).unwrap(),
+        serde_json::to_value(&cached_dead).unwrap(),
+        "federate_dead_in must produce identical results with and without workspace_index.sqlite"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn federate_clones_filters_test_paths_and_min_nodes_in_parallel_workers() {
+    let base = scratch("clones_workers");
+    let repo_a = base.join("repo_a");
+    let repo_b = base.join("repo_b");
+
+    let big_body = "func Compute(x int) int {\n\
+        a := x + 1\n\
+        b := a * 2\n\
+        c := b + 3\n\
+        d := c * 4\n\
+        e := d + 5\n\
+        f := e * 6\n\
+        g := f + 7\n\
+        return g\n\
+    }\n";
+    let tiny_body = "func Tiny(x int) int { return x + 1 }\n";
+
+    build_repo(
+        &repo_a,
+        &[
+            ("go.mod", "module acme.dev/a\n\ngo 1.22\n"),
+            ("calc.go", &format!("package a\n\n{big_body}\n{tiny_body}")),
+            ("calc_test.go", &format!("package a\n\n{big_body}")),
+        ],
+    );
+    build_repo(
+        &repo_b,
+        &[
+            ("go.mod", "module acme.dev/b\n\ngo 1.22\n"),
+            ("calc.go", &format!("package b\n\n{big_body}\n{tiny_body}")),
+            ("calc_test.go", &format!("package b\n\n{big_body}")),
+        ],
+    );
+
+    let manifest = base.join("workspace.json");
+    write_manifest(&manifest, &[("repo_a", &repo_a), ("repo_b", &repo_b)]);
+
+    let ws = OpenedWorkspace::from_manifest(
+        &manifest,
+        &FederateOptions {
+            allow_external_roots: true,
+            registry_owner: None,
+        },
+        Freshness::GenerationOnly,
+    )
+    .expect("open workspace");
+
+    let report_no_tests = devmap_query::federate_clones_in_with_options(
+        &ws,
+        devmap_query::FederatedCloneOptions {
+            min_nodes: 20,
+            include_tests: false,
+            limit: 50,
+            ..devmap_query::FederatedCloneOptions::default()
+        },
+    )
+    .expect("clones without tests");
+    assert_eq!(report_no_tests.repos_queried, 2);
+    assert!(
+        report_no_tests.groups.iter().all(|g| {
+            g.min_nodes >= 20 && g.members.iter().all(|m| !m.file_path.ends_with("_test.go"))
+        }),
+        "test files and below-min_nodes candidates must be excluded: {:#?}",
+        report_no_tests.groups
+    );
+
+    let report_high_min = devmap_query::federate_clones_in_with_options(
+        &ws,
+        devmap_query::FederatedCloneOptions {
+            min_nodes: 10_000,
+            include_tests: false,
+            limit: 50,
+            ..devmap_query::FederatedCloneOptions::default()
+        },
+    )
+    .expect("clones with high min_nodes");
+    assert!(report_high_min.groups.is_empty());
+    assert_eq!(
+        report_high_min.signed_symbols, report_no_tests.signed_symbols,
+        "signed_symbols count must remain consistent regardless of min_nodes filter"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn workspace_answer_reports_lane_metadata_for_fast_and_heavy_questions() {
+    let base = scratch("lane_envelopes");
+    let owner = base.join("owner");
+    let sib = owner.join("sib");
+
+    build_repo(
+        &owner,
+        &[
+            ("go.mod", "module acme.dev/owner\n\ngo 1.22\n"),
+            (
+                "main.go",
+                "package main\n\nimport \"acme.dev/sib\"\n\nfunc Main() int { return sib.Ping() }\n",
+            ),
+        ],
+    );
+    build_repo(
+        &sib,
+        &[
+            ("go.mod", "module acme.dev/sib\n\ngo 1.22\n"),
+            ("sib.go", "package sib\n\nfunc Ping() int { return 1 }\n"),
+        ],
+    );
+
+    let registry = devmap_query::workspace::workspace_path(&owner);
+    write_manifest(&registry, &[("owner", &owner), ("sib", &sib)]);
+    let git_status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&owner)
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    assert!(git_status.success(), "git init failed");
+
+    let search_ans = workspace_answer::answer(
+        &owner,
+        WorkspaceQuestion::Search {
+            query: "Ping".to_string(),
+            budget: 10,
+        },
+        &Cancel::new(),
+    )
+    .expect("search answer");
+    assert_eq!(search_ans["queue_lane"], "fast");
+    assert!(search_ans["queued_ms"].is_u64());
+
+    let links_ans = workspace_answer::answer(
+        &owner,
+        WorkspaceQuestion::Links { limit: 10 },
+        &Cancel::new(),
+    )
+    .expect("links answer");
+    assert_eq!(links_ans["queue_lane"], "fast");
+
+    let impact_ans = workspace_answer::answer(
+        &owner,
+        WorkspaceQuestion::Impact {
+            symbol: "Ping".to_string(),
+            source_repo: None,
+            limit: 10,
+        },
+        &Cancel::new(),
+    )
+    .expect("impact answer");
+    assert_eq!(impact_ans["queue_lane"], "fast");
+
+    let dead_ans = workspace_answer::answer(
+        &owner,
+        WorkspaceQuestion::Dead {
+            source_repo: None,
+            limit: 10,
+            paths: vec![],
+            languages: vec![],
+            kinds: vec![],
+            min_confidence: 0.0,
+        },
+        &Cancel::new(),
+    )
+    .expect("dead answer");
+    assert_eq!(dead_ans["queue_lane"], "heavy");
+    assert!(dead_ans["queued_ms"].is_u64());
+
+    let clones_ans = workspace_answer::answer(
+        &owner,
+        WorkspaceQuestion::Clones {
+            kind: None,
+            min_nodes: 20,
+            cross_repo_only: false,
+            granularity: None,
+            min_similarity: None,
+            include_tests: false,
+            limit: 10,
+        },
+        &Cancel::new(),
+    )
+    .expect("clones answer");
+    assert_eq!(clones_ans["queue_lane"], "heavy");
+    assert!(clones_ans["queued_ms"].is_u64());
+
+    let _ = std::fs::remove_dir_all(&base);
+}

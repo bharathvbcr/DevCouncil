@@ -36,21 +36,7 @@ fn write(root: &Path, rel: &str, content: &str) {
 }
 
 fn devmap_bin() -> PathBuf {
-    let mut dir = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    for _ in 0..5 {
-        let candidate = dir.join("devmap");
-        if candidate.is_file() {
-            return candidate;
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    panic!("devmap binary not found above test executable; run `cargo build -p devmap-cli` first");
+    PathBuf::from(env!("CARGO_BIN_EXE_devmap"))
 }
 
 fn run_build(repo: &Path, db: &Path) {

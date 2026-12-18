@@ -1190,8 +1190,9 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v136 also extends JS/TS/Svelte extraction with JS_ELEMENT_SLOT collection element types and LocalBinding.element_of for for..of loops, array/set callbacks, and indexed reads (pull request #608);
         // v136 also makes local shadowing receiver-aware, adds member-access receiver extraction for Java field_access, C/C++ field_expression (argument/field), and C# member_access_expression, and tracks Python typed_parameter bindings in scope_locals (pull request #607).
         // v137 extends Rust binder typing to primitives, slices/arrays, direct vec!/format!/string literals, and preserves std/core/alloc prefixes on associated-call hints (pull request #609, stamped 136 on its branch).
+        // v138 skips bare in-scope Rust generic type parameters in Type references and param_type_bindings and stops adding Rust type parameters to value scope_locals.
         EXTRACTION_SCHEMA_VERSION,
-        "137",
+        "138",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );
@@ -1308,5 +1309,117 @@ function badge(count: number) {
         !svelte.symbols.iter().any(|symbol| symbol.name == "badge"),
         "Svelte must not be given TSX: its template is not JSX and its compiler \
          never treats a script block as TSX"
+    );
+}
+
+#[test]
+fn standalone_html_extracts_inline_scripts_module_imports_and_preserves_markup_selectors() {
+    const HTML_PAGE: &str = r#"<!doctype html>
+<html>
+  <head>
+    <style>
+      .card { display: block; }
+    </style>
+    <script type="importmap">
+      { "imports": { "lit": "/vendor/lit.js" } }
+    </script>
+    <script type="application/json" id="boot-config">
+      { "env": "test", "flags": [1, 2, 3] }
+    </script>
+    <script src="./external.js"></script>
+  </head>
+  <body>
+    <label for="root">Root</label>
+    <div id="root" class="card" data-ready></div>
+    <script>
+      function initDom() {
+        return document.querySelector('#root');
+      }
+      initDom();
+    </script>
+    <script type="module">
+      import { bootHarness } from './harness.ts';
+      bootHarness();
+    </script>
+    <script lang="ts">
+      function typedSum(a: number, b: number): number {
+        return a + b;
+      }
+      typedSum(1, 2);
+    </script>
+  </body>
+</html>
+"#;
+
+    let extraction = extract_file("harness/page.html", HTML_PAGE);
+    let names = declared_names(&extraction);
+
+    assert!(
+        names.contains(&"initDom"),
+        "inline <script> function must be extracted, got {names:?}"
+    );
+    assert!(
+        names.contains(&"typedSum"),
+        "inline <script lang=\"ts\"> function must be extracted, got {names:?}"
+    );
+
+    let callees: Vec<&str> = extraction
+        .calls
+        .iter()
+        .map(|call| call.callee_name.as_str())
+        .collect();
+    assert!(
+        callees.contains(&"initDom"),
+        "inline <script> call must be in extraction.calls, got {callees:?}"
+    );
+    assert!(
+        callees.contains(&"bootHarness"),
+        "module <script> call must be in extraction.calls, got {callees:?}"
+    );
+    assert!(
+        callees.contains(&"typedSum"),
+        "TypeScript <script> call must be in extraction.calls, got {callees:?}"
+    );
+
+    let import_modules: Vec<&str> = extraction
+        .imports
+        .iter()
+        .map(|imp| imp.module_specifier.as_str())
+        .collect();
+    assert!(
+        import_modules.contains(&"./harness.ts"),
+        "module <script> ES import must be extracted, got {import_modules:?}"
+    );
+    assert!(
+        !import_modules.contains(&"./external.js"),
+        "empty external <script src> must stay out of extraction.imports, got {import_modules:?}"
+    );
+
+    assert!(
+        extraction.diagnostics.is_empty(),
+        "application/json and importmap scripts must be skipped without diagnostics: {:?}",
+        extraction.diagnostics
+    );
+
+    // Markup declarations and selector references must remain intact.
+    assert!(
+        names.contains(&"#root") && names.contains(&"[data-ready]") && names.contains(&".card"),
+        "markup anchors and style rules must be preserved, got {names:?}"
+    );
+    let selector_refs: Vec<&str> = extraction
+        .references
+        .iter()
+        .filter(|r| r.kind == devmap_extract::model::ReferenceKind::Selector)
+        .map(|r| r.name.as_str())
+        .collect();
+    assert!(
+        selector_refs.contains(&".card") && selector_refs.contains(&"#root"),
+        "markup and script selector references must be preserved, got {selector_refs:?}"
+    );
+
+    let version = devmap_extract::cache::grammar_version_for("html");
+    assert!(
+        version.contains("tree-sitter-javascript") && version.contains("tree-sitter-typescript"),
+        "html cache key must include embedded JS and TS grammar versions, got {version:?}"
     );
 }
