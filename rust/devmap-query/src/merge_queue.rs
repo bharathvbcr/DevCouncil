@@ -20,7 +20,7 @@ use crate::overlay::{
     SemanticSymbolRef, TargetConflictDelta, DEFAULT_SEMANTIC_CONFLICTS_LIMIT,
     MAX_SEMANTIC_CONFLICTS_LIMIT,
 };
-use crate::stacked::{collect_target_dirty_nodes, run_git_checked};
+use crate::stacked::{collect_target_dirty_nodes, run_git_checked, verify_store_matches_base_sha};
 use anyhow::Result;
 use devmap_store::{CsrGraphReader, Store};
 use serde::{Deserialize, Serialize};
@@ -321,6 +321,14 @@ pub fn plan_merge_queue(
             format!("base revision '{raw_base}' resolved to an invalid commit SHA"),
         ));
     };
+
+    if let Err(reason) = verify_store_matches_base_sha(store, &base_sha) {
+        return Ok(MergeQueuePlanReport::degraded(
+            targets,
+            Some(base_sha),
+            reason,
+        ));
+    }
 
     // Deduplicate while preserving deterministic caller order, capped at max_targets.
     let cap = opts.max_targets.clamp(1, MAX_MERGE_QUEUE_TARGETS);
@@ -1354,5 +1362,239 @@ mod tests {
             .experimental_top_features
             .as_ref()
             .is_some_and(|f| f.iter().any(|s| s.starts_with("blast_radius"))));
+    }
+
+    #[cfg(feature = "parse")]
+    fn run_git_ok(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "DevMap Test")
+            .env("GIT_AUTHOR_EMAIL", "test@devmap.local")
+            .env("GIT_COMMITTER_NAME", "DevMap Test")
+            .env("GIT_COMMITTER_EMAIL", "test@devmap.local")
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout)
+            .expect("utf8")
+            .trim()
+            .to_string()
+    }
+
+    #[cfg(feature = "parse")]
+    fn index_git_tree_at_head(repo: &Path, rels: &[&str]) -> (PathBuf, String) {
+        let db_path = repo.join(".devmap").join("devmap.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        let canon = repo.canonicalize().unwrap();
+        store.bind_repo_root(&canon).unwrap();
+        let exts: Vec<_> = rels
+            .iter()
+            .map(|rel| {
+                devmap_extract::extract_file(rel, &std::fs::read_to_string(repo.join(rel)).unwrap())
+            })
+            .collect();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        let head_sha = run_git_ok(repo, &["rev-parse", "HEAD"]);
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &head_sha,
+            )
+            .unwrap();
+        let _ = store.write_latest_csr_sidecar().unwrap();
+        (db_path, head_sha)
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn mismatched_head_indexed_store_returns_degraded_unverified() {
+        let repo = scratch_path("base-sha-mismatch");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let base_src = "\
+pub fn alpha() -> i32 {
+    let x = 1;
+    x + 1
+}
+
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        std::fs::write(repo.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let base_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // PR-A prepends code shifting byte offsets and edits alpha().
+        run_git_ok(&repo, &["checkout", "-b", "pr-a"]);
+        let pr_a_src = format!(
+            "pub fn spacer() -> i32 {{\n    let pad = 10;\n    pad * 2\n}}\n\n{}",
+            base_src.replace("let x = 1;", "let x = 10;")
+        );
+        std::fs::write(repo.join("src/shared.rs"), pr_a_src).unwrap();
+        run_git_ok(&repo, &["commit", "-am", "pr-a"]);
+        let head_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // PR-B edits alpha() relative to base.
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "pr-b"]);
+        std::fs::write(
+            repo.join("src/shared.rs"),
+            base_src.replace("let x = 1;", "let x = 99;"),
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "pr-b"]);
+        let sib_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // Build DevMap store + CSR sidecar at PR-A head commit (mismatched vs base_sha).
+        run_git_ok(&repo, &["checkout", &head_sha]);
+        let (db_path, indexed_sha) = index_git_tree_at_head(&repo, &["src/shared.rs"]);
+        assert_eq!(indexed_sha, head_sha);
+
+        let store = Store::open(&db_path).unwrap();
+        let report = plan_merge_queue(
+            &repo,
+            &store,
+            &[head_sha.clone(), sib_sha],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("plan_merge_queue");
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(
+            report.status, "degraded",
+            "mismatched store must degrade: {report:?}"
+        );
+        assert!(
+            !report.verified,
+            "mismatched store must never report verified"
+        );
+        assert_eq!(report.has_conflicts, None);
+        assert_eq!(report.base_head_sha.as_deref(), Some(base_sha.as_str()));
+        let reason = report
+            .degraded_reason
+            .as_deref()
+            .expect("degraded_reason must be populated");
+        assert!(
+            reason.contains(&head_sha) && reason.contains(&base_sha),
+            "degraded_reason must name both indexed commit ({head_sha}) and base commit ({base_sha}): {reason}"
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn base_indexed_store_returns_verified_plan_with_accurate_symbol_conflicts() {
+        let repo = scratch_path("base-sha-verified");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let base_src = "\
+pub fn alpha() -> i32 {
+    let x = 1;
+    x + 1
+}
+
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        std::fs::write(repo.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/shared.rs"]);
+
+        // PR-A expands alpha() body (shifting beta() byte offsets on its branch) without touching beta().
+        run_git_ok(&repo, &["checkout", "-b", "pr-a"]);
+        let pr_a_src = base_src.replace(
+            "    let x = 1;\n    x + 1",
+            "    let pad_a = 100;\n    let pad_b = 200;\n    let pad_c = pad_a + pad_b;\n    let x = 10;\n    x + pad_c",
+        );
+        std::fs::write(repo.join("src/shared.rs"), pr_a_src).unwrap();
+        run_git_ok(&repo, &["commit", "-am", "pr-a"]);
+        let pr_a_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // PR-B also edits alpha() from base -> direct symbol conflict with PR-A.
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "pr-b"]);
+        std::fs::write(
+            repo.join("src/shared.rs"),
+            base_src.replace("let x = 1;", "let x = 99;"),
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "pr-b"]);
+        let pr_b_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        // PR-C edits only beta() -> disjoint from PR-A and PR-B.
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "pr-c"]);
+        std::fs::write(
+            repo.join("src/shared.rs"),
+            base_src.replace("let y = 2;", "let y = 200;"),
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "pr-c"]);
+        let pr_c_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        let store = Store::open(&db_path).unwrap();
+        let report = plan_merge_queue(
+            &repo,
+            &store,
+            &[pr_a_sha.clone(), pr_b_sha.clone(), pr_c_sha.clone()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("plan_merge_queue");
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(report.status, "conflicts", "expected conflicts: {report:?}");
+        assert!(report.verified, "base-indexed store must be verified");
+        assert!(report.csr_graph_available);
+        assert_eq!(report.has_conflicts, Some(true));
+        assert_eq!(report.base_head_sha.as_deref(), Some(base_sha.as_str()));
+        assert_eq!(report.targets_analyzed, 3);
+        assert!(
+            report.conflict_matrix.iter().any(|edge| {
+                ((edge.target_a == pr_a_sha && edge.target_b == pr_b_sha)
+                    || (edge.target_a == pr_b_sha && edge.target_b == pr_a_sha))
+                    && edge.direct_symbol_overlap > 0
+                    && edge
+                        .direct_symbols
+                        .iter()
+                        .any(|sym| sym.qualified_name.contains("alpha"))
+            }),
+            "expected direct conflict on alpha between PR-A and PR-B: {:?}",
+            report.conflict_matrix
+        );
+        assert!(
+            !report
+                .conflict_matrix
+                .iter()
+                .any(|edge| edge.target_a == pr_c_sha || edge.target_b == pr_c_sha),
+            "disjoint PR-C editing beta must not conflict: {:?}",
+            report.conflict_matrix
+        );
     }
 }
