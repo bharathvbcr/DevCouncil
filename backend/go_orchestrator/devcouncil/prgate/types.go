@@ -164,24 +164,25 @@ type StructuralSummary struct {
 
 // BlastQualification is the qualified blast summary and its completeness signals.
 type BlastQualification struct {
-	Available          bool             `json:"available"`
-	Complete           bool             `json:"complete"`
-	CompletenessTier   string           `json:"completeness_tier,omitempty"`
-	FullSuiteVerified  bool             `json:"full_suite_verified,omitempty"`
-	FullSuiteFallback  string           `json:"full_suite_fallback,omitempty"`
-	FallbackResolved   int              `json:"fallback_resolved,omitempty"`
-	HeadSHA            string           `json:"head_sha,omitempty"`
-	Error              bool             `json:"error,omitempty"`
-	ErrorCode          string           `json:"error_code,omitempty"`
-	ChangedFilesCount  int              `json:"changed_files_count"`
-	SeedsCount         int              `json:"seeds_count"`
-	ImpactedCount      int              `json:"impacted_count"`
-	AffectedTests      []string         `json:"affected_tests"`
-	AffectedSubsystems []SubsystemBlast `json:"affected_subsystems,omitempty"`
-	AffectedLayers     []string         `json:"affected_layers,omitempty"`
-	UnattributedCount  int              `json:"unattributed_count"`
-	Degraded           []DegradedItem   `json:"degraded"`
-	Notices            []NoticeItem     `json:"notices"`
+	Available            bool                               `json:"available"`
+	Complete             bool                               `json:"complete"`
+	CompletenessTier     string                             `json:"completeness_tier,omitempty"`
+	FullSuiteVerified    bool                               `json:"full_suite_verified,omitempty"`
+	FullSuiteFallback    string                             `json:"full_suite_fallback,omitempty"`
+	FallbackResolved     int                                `json:"fallback_resolved,omitempty"`
+	HeadSHA              string                             `json:"head_sha,omitempty"`
+	Error                bool                               `json:"error,omitempty"`
+	ErrorCode            string                             `json:"error_code,omitempty"`
+	ChangedFilesCount    int                                `json:"changed_files_count"`
+	SeedsCount           int                                `json:"seeds_count"`
+	ImpactedCount        int                                `json:"impacted_count"`
+	AffectedTests        []string                           `json:"affected_tests"`
+	AffectedSubsystems   []SubsystemBlast                   `json:"affected_subsystems,omitempty"`
+	AffectedLayers       []string                           `json:"affected_layers,omitempty"`
+	UnattributedCount    int                                `json:"unattributed_count"`
+	CompletenessEnvelope *devmap.DevMapCompletenessEnvelope `json:"completeness_envelope,omitempty"`
+	Degraded             []DegradedItem                     `json:"degraded"`
+	Notices              []NoticeItem                       `json:"notices"`
 }
 
 // FindingItem is one privacy-safe finding in the PR Gate report.

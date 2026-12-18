@@ -18,10 +18,11 @@
 //!   Git tracks (or one whose tracking Git could not confirm) is read as a
 //!   manifest someone else wrote, and its roots are confined to the owning
 //!   repository's directory.
-//! - The fan-out is bounded: one workspace answer at a time per process, a
-//!   deadline after which no further repository is started, and a row cap. A
-//!   repository the bound stopped is named in `unavailable` with the reason;
-//!   it is never silently left out.
+//! - The fan-out is bounded: lane-separated concurrency semaphores isolate fast
+//!   read-only queries (`Search`, `Links`, `Impact`) from heavy workspace scans
+//!   (`Clones`, `Dead`), alongside a deadline after which no further repository
+//!   is started, and a row cap. A repository the bound stopped is named in
+//!   `unavailable` with the reason; it is never silently left out.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -73,6 +74,39 @@ pub enum WorkspaceQuestion {
     },
 }
 
+/// Concurrency lane for a workspace MCP question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceLane {
+    /// Lightweight read-only queries (`Search`, `Links`, `Impact`).
+    Fast,
+    /// Memory-intensive workspace scans (`Clones`, `Dead`).
+    Heavy,
+}
+
+impl WorkspaceLane {
+    /// Machine-readable lane name reported in workspace answer envelopes.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            WorkspaceLane::Fast => "fast",
+            WorkspaceLane::Heavy => "heavy",
+        }
+    }
+}
+
+impl WorkspaceQuestion {
+    /// Which concurrency lane this question runs on.
+    pub fn lane(&self) -> WorkspaceLane {
+        match self {
+            WorkspaceQuestion::Search { .. }
+            | WorkspaceQuestion::Links { .. }
+            | WorkspaceQuestion::Impact { .. } => WorkspaceLane::Fast,
+            WorkspaceQuestion::Clones { .. } | WorkspaceQuestion::Dead { .. } => {
+                WorkspaceLane::Heavy
+            }
+        }
+    }
+}
+
 /// When a workspace answer stops starting repositories. Under the MCP call
 /// timeout (30 s), so a slow workspace returns what it reached and names the
 /// rest rather than being cancelled with nothing.
@@ -84,32 +118,18 @@ pub const DEFAULT_WORKSPACE_ROWS: u32 = 100;
 /// The most rows a links or impact answer may be asked for.
 pub const MAX_WORKSPACE_ROWS: u32 = 1000;
 
+/// Maximum simultaneous lightweight read-only workspace queries (`Search`,
+/// `Links`, `Impact`) in this process.
+pub const FAST_LANE_CONCURRENCY: usize = 4;
+
 /// Maximum concurrent heavy workspace scans (`Clones` and `Dead`) across all
 /// registered workspaces in a single process so concurrent heavy scans cannot
 /// exhaust host RAM.
 pub const MAX_CONCURRENT_HEAVY_SCANS: usize = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorkspaceLockMode {
-    /// Shared read lock for lightweight queries (`Search`, `Links`, `Impact`).
-    SharedRead,
-    /// Exclusive per-workspace lock plus one global heavy-scan memory permit
-    /// for heavy scans (`Clones`, `Dead`).
-    ExclusiveHeavy,
-}
-
-impl WorkspaceLockMode {
-    fn for_question(question: &WorkspaceQuestion) -> Self {
-        match question {
-            WorkspaceQuestion::Search { .. }
-            | WorkspaceQuestion::Links { .. }
-            | WorkspaceQuestion::Impact { .. } => Self::SharedRead,
-            WorkspaceQuestion::Clones { .. } | WorkspaceQuestion::Dead { .. } => {
-                Self::ExclusiveHeavy
-            }
-        }
-    }
-}
+/// Alias for [`MAX_CONCURRENT_HEAVY_SCANS`] kept for callers referencing the
+/// heavy lane concurrency cap by lane name.
+pub const HEAVY_LANE_CONCURRENCY: usize = MAX_CONCURRENT_HEAVY_SCANS;
 
 #[derive(Default)]
 struct SlotState {
@@ -154,18 +174,23 @@ impl WorkspaceSlot {
     }
 }
 
-/// Per-workspace lock registry keyed by canonical manifest path, paired with a
-/// global memory-permit cap for heavy scans (`Clones`, `Dead`).
+/// Per-workspace lock registry keyed by canonical manifest path, paired with
+/// lane-separated global concurrency caps for fast read-only queries (`Search`,
+/// `Links`, `Impact`) and heavy scans (`Clones`, `Dead`).
 struct WorkspaceLockRegistry {
     locks: Mutex<HashMap<PathBuf, Weak<WorkspaceSlot>>>,
+    fast_active: AtomicUsize,
+    max_fast_permits: usize,
     heavy_active: AtomicUsize,
     max_heavy_permits: usize,
 }
 
 impl WorkspaceLockRegistry {
-    fn new(max_heavy_permits: usize) -> Self {
+    fn new(max_fast_permits: usize, max_heavy_permits: usize) -> Self {
         Self {
             locks: Mutex::new(HashMap::new()),
+            fast_active: AtomicUsize::new(0),
+            max_fast_permits: max_fast_permits.max(1),
             heavy_active: AtomicUsize::new(0),
             max_heavy_permits: max_heavy_permits.max(1),
         }
@@ -182,69 +207,96 @@ impl WorkspaceLockRegistry {
         slot
     }
 
-    fn try_acquire_heavy_permit(&self) -> bool {
-        let mut cur = self.heavy_active.load(Ordering::Acquire);
+    fn try_acquire_permit(counter: &AtomicUsize, max: usize) -> bool {
+        let mut cur = counter.load(Ordering::Acquire);
         loop {
-            if cur >= self.max_heavy_permits {
+            if cur >= max {
                 return false;
             }
-            match self.heavy_active.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => return true,
                 Err(next) => cur = next,
             }
         }
     }
 
-    fn release_heavy_permit(&self) {
-        self.heavy_active.fetch_sub(1, Ordering::AcqRel);
+    fn release_permit(counter: &AtomicUsize) {
+        counter.fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// Wait for the workspace slot (and a global heavy permit when exclusive),
-    /// giving up at `deadline` or on `cancel`.
+    /// Wait for the workspace slot and a global permit on `lane`, giving up at
+    /// `deadline` or on `cancel`.
     fn acquire<'a>(
         &'a self,
         canonical_manifest: &Path,
-        mode: WorkspaceLockMode,
+        lane: WorkspaceLane,
         cancel: &Cancel,
         deadline: Instant,
     ) -> anyhow::Result<WorkspaceTurn<'a>> {
         let slot = self.slot_for(canonical_manifest);
         loop {
-            match mode {
-                WorkspaceLockMode::SharedRead => {
-                    if slot.try_read() {
-                        return Ok(WorkspaceTurn {
-                            registry: self,
-                            slot,
-                            mode,
-                        });
+            match lane {
+                WorkspaceLane::Fast => {
+                    if Self::try_acquire_permit(&self.fast_active, self.max_fast_permits) {
+                        if slot.try_read() {
+                            return Ok(WorkspaceTurn {
+                                registry: self,
+                                slot,
+                                lane,
+                            });
+                        }
+                        // Release immediately so another workspace is not
+                        // starved while this workspace's slot has a writer.
+                        Self::release_permit(&self.fast_active);
                     }
                 }
-                WorkspaceLockMode::ExclusiveHeavy => {
-                    if self.try_acquire_heavy_permit() {
+                WorkspaceLane::Heavy => {
+                    if Self::try_acquire_permit(&self.heavy_active, self.max_heavy_permits) {
                         if slot.try_write() {
                             return Ok(WorkspaceTurn {
                                 registry: self,
                                 slot,
-                                mode,
+                                lane,
                             });
                         }
                         // Release immediately so another workspace is not
                         // starved while this workspace's slot is busy.
-                        self.release_heavy_permit();
+                        Self::release_permit(&self.heavy_active);
                     }
                 }
             }
-            if cancel.is_cancelled() || Instant::now() >= deadline {
-                anyhow::bail!(
-                    "another workspace call is still running for this workspace or the server's \
-                     heavy-scan concurrency limit is reached; retry when it finishes"
-                );
+            let cancelled = cancel.is_cancelled();
+            if cancelled || Instant::now() >= deadline {
+                match lane {
+                    WorkspaceLane::Fast => {
+                        if cancelled {
+                            anyhow::bail!(
+                                "cancelled while waiting for this workspace or the fast query \
+                                 lane (limit {}); retry when ready",
+                                self.max_fast_permits
+                            );
+                        }
+                        anyhow::bail!(
+                            "another workspace call is still running for this workspace or the \
+                             fast query lane is full (limit {}); retry when it finishes",
+                            self.max_fast_permits
+                        );
+                    }
+                    WorkspaceLane::Heavy => {
+                        if cancelled {
+                            anyhow::bail!(
+                                "cancelled while waiting for this workspace or the heavy scan \
+                                 lane (limit {}); retry when ready",
+                                self.max_heavy_permits
+                            );
+                        }
+                        anyhow::bail!(
+                            "another workspace call is still running for this workspace or the \
+                             heavy scan lane limit is reached (limit {}); retry when it finishes",
+                            self.max_heavy_permits
+                        );
+                    }
+                }
             }
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -261,16 +313,19 @@ impl WorkspaceLockRegistry {
 struct WorkspaceTurn<'a> {
     registry: &'a WorkspaceLockRegistry,
     slot: Arc<WorkspaceSlot>,
-    mode: WorkspaceLockMode,
+    lane: WorkspaceLane,
 }
 
 impl Drop for WorkspaceTurn<'_> {
     fn drop(&mut self) {
-        match self.mode {
-            WorkspaceLockMode::SharedRead => self.slot.release_read(),
-            WorkspaceLockMode::ExclusiveHeavy => {
+        match self.lane {
+            WorkspaceLane::Fast => {
+                self.slot.release_read();
+                WorkspaceLockRegistry::release_permit(&self.registry.fast_active);
+            }
+            WorkspaceLane::Heavy => {
                 self.slot.release_write();
-                self.registry.release_heavy_permit();
+                WorkspaceLockRegistry::release_permit(&self.registry.heavy_active);
             }
         }
     }
@@ -278,7 +333,9 @@ impl Drop for WorkspaceTurn<'_> {
 
 fn workspace_locks() -> &'static WorkspaceLockRegistry {
     static REGISTRY: OnceLock<WorkspaceLockRegistry> = OnceLock::new();
-    REGISTRY.get_or_init(|| WorkspaceLockRegistry::new(MAX_CONCURRENT_HEAVY_SCANS))
+    REGISTRY.get_or_init(|| {
+        WorkspaceLockRegistry::new(FAST_LANE_CONCURRENCY, MAX_CONCURRENT_HEAVY_SCANS)
+    })
 }
 
 /// Answer `question` for the repository rooted at `owner`, under
@@ -297,6 +354,7 @@ pub fn answer_within(
 ) -> anyhow::Result<Value> {
     let entered = Instant::now();
     let deadline = entered + budget;
+    let lane = question.lane();
 
     let registry = workspace_path(owner);
     // A repository with no registry is told so. An empty answer here would
@@ -324,9 +382,8 @@ pub fn answer_within(
     )?;
 
     let canonical_manifest = std::fs::canonicalize(&registry)?;
-    let mode = WorkspaceLockMode::for_question(&question);
     let queue_started = Instant::now();
-    let _turn = workspace_locks().acquire(&canonical_manifest, mode, cancel, deadline)?;
+    let _turn = workspace_locks().acquire(&canonical_manifest, lane, cancel, deadline)?;
     // Part of the budget: the call timeout runs from the request, so time spent
     // waiting for another workspace call is time this one does not have. Said
     // in the answer, so "the time budget ran out" is not read as "this
@@ -410,6 +467,7 @@ pub fn answer_within(
         body.insert("honesty".into(), serde_json::to_value(&honesty)?);
     }
     body.insert("queued_ms".into(), json!(queued_ms));
+    body.insert("queue_lane".into(), json!(lane.as_str()));
     // What `stale` rests on, said as `devmap_search` says it: each store's
     // generation and pending queue, not a walk of the working tree. A tree
     // edited since its last build with no watcher running reads as fresh here.
@@ -624,6 +682,8 @@ fn impact(
             "import_and_call": "0.85-0.90: calls the name in a file whose import reaches the package \
                 or module holding a definition (0.90 when the import names the symbol).",
             "import_and_reference": "0.85: the same, for a non-call reference.",
+            "transitive_caller": "0.55-0.77: downstream intra-repo caller of a proven cross-repo \
+                call or reference site (bounded multi-hop traversal).",
             "cross_repo_import": "the import itself: 0.85 when it names the symbol and reaches a \
                 definition, 0.75 when it reaches the defining module, 0.6/0.5 when it reaches only the \
                 defining repository, 0.5 for the name imported from a module no registered \
@@ -784,12 +844,13 @@ mod tests {
     /// is held and, when its budget runs out first, says another call holds it.
     #[test]
     fn a_call_that_cannot_get_the_slot_in_time_says_another_is_running() {
-        let registry = WorkspaceLockRegistry::new(MAX_CONCURRENT_HEAVY_SCANS);
+        let registry =
+            WorkspaceLockRegistry::new(FAST_LANE_CONCURRENCY, MAX_CONCURRENT_HEAVY_SCANS);
         let ws = PathBuf::from("/tmp/devmap-test-ws-a/workspace.json");
         let held = registry
             .acquire(
                 &ws,
-                WorkspaceLockMode::ExclusiveHeavy,
+                WorkspaceLane::Heavy,
                 &Cancel::new(),
                 Instant::now() + Duration::from_secs(1),
             )
@@ -797,7 +858,7 @@ mod tests {
         let started = Instant::now();
         let refused = match registry.acquire(
             &ws,
-            WorkspaceLockMode::SharedRead,
+            WorkspaceLane::Fast,
             &Cancel::new(),
             started + Duration::from_millis(60),
         ) {
@@ -815,22 +876,153 @@ mod tests {
         assert!(registry
             .acquire(
                 &ws,
-                WorkspaceLockMode::SharedRead,
+                WorkspaceLane::Fast,
                 &Cancel::new(),
                 Instant::now() + Duration::from_millis(60),
             )
             .is_ok());
     }
 
-    /// A cancelled caller stops waiting at once.
+    /// A second heavy scan on the same workspace waits for the heavy lane and,
+    /// when its budget runs out first, reports the heavy scan lane refusal.
+    #[test]
+    fn heavy_lane_refuses_when_budget_expires_and_names_heavy_lane() {
+        let registry =
+            WorkspaceLockRegistry::new(FAST_LANE_CONCURRENCY, MAX_CONCURRENT_HEAVY_SCANS);
+        let ws = PathBuf::from("/tmp/devmap-test-ws-heavy/workspace.json");
+        let held = registry
+            .acquire(
+                &ws,
+                WorkspaceLane::Heavy,
+                &Cancel::new(),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .expect("initial heavy permit");
+        let started = Instant::now();
+        let refused = match registry.acquire(
+            &ws,
+            WorkspaceLane::Heavy,
+            &Cancel::new(),
+            started + Duration::from_millis(60),
+        ) {
+            Ok(_) => panic!("the heavy lane is held, so the second heavy scan must be refused"),
+            Err(refused) => refused,
+        };
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        assert!(refused.to_string().contains("heavy scan lane"), "{refused}");
+        drop(held);
+        assert!(registry
+            .acquire(
+                &ws,
+                WorkspaceLane::Heavy,
+                &Cancel::new(),
+                Instant::now() + Duration::from_millis(60),
+            )
+            .is_ok());
+    }
+
+    /// Fast read-only queries (`Search`, `Links`, `Impact`) enter the fast lane
+    /// immediately on another workspace even while a heavy scan (`Dead` or
+    /// `Clones`) holds the heavy scan lane.
+    #[test]
+    fn fast_lane_queries_succeed_concurrently_while_heavy_lane_is_held() {
+        let registry =
+            WorkspaceLockRegistry::new(FAST_LANE_CONCURRENCY, MAX_CONCURRENT_HEAVY_SCANS);
+        let ws_heavy = PathBuf::from("/tmp/devmap-test-ws-heavy-lane/workspace.json");
+        let ws_fast = PathBuf::from("/tmp/devmap-test-ws-fast-lane/workspace.json");
+        let _heavy = registry
+            .acquire(
+                &ws_heavy,
+                WorkspaceLane::Heavy,
+                &Cancel::new(),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .expect("hold heavy lane");
+
+        let fast_questions = [
+            WorkspaceQuestion::Search {
+                query: "foo".to_string(),
+                budget: 10,
+            },
+            WorkspaceQuestion::Links { limit: 10 },
+            WorkspaceQuestion::Impact {
+                symbol: "foo".to_string(),
+                source_repo: None,
+                limit: 10,
+            },
+        ];
+
+        let mut permits = Vec::new();
+        for q in &fast_questions {
+            assert_eq!(q.lane(), WorkspaceLane::Fast);
+            let started = Instant::now();
+            let permit = registry
+                .acquire(
+                    &ws_fast,
+                    q.lane(),
+                    &Cancel::new(),
+                    started + Duration::from_millis(200),
+                )
+                .expect("fast query must not queue behind heavy lane");
+            assert!(started.elapsed() < Duration::from_millis(100));
+            permits.push(permit);
+        }
+        drop(permits);
+    }
+
+    /// The fast lane caps concurrency at `FAST_LANE_CONCURRENCY` and names the
+    /// fast query lane when refused.
+    #[test]
+    fn fast_lane_refuses_when_full_and_names_fast_lane() {
+        let registry =
+            WorkspaceLockRegistry::new(FAST_LANE_CONCURRENCY, MAX_CONCURRENT_HEAVY_SCANS);
+        let ws = PathBuf::from("/tmp/devmap-test-ws-fast-cap/workspace.json");
+        let mut held = Vec::new();
+        for _ in 0..FAST_LANE_CONCURRENCY {
+            held.push(
+                registry
+                    .acquire(
+                        &ws,
+                        WorkspaceLane::Fast,
+                        &Cancel::new(),
+                        Instant::now() + Duration::from_secs(1),
+                    )
+                    .expect("acquire fast permit"),
+            );
+        }
+        let started = Instant::now();
+        let refused = match registry.acquire(
+            &ws,
+            WorkspaceLane::Fast,
+            &Cancel::new(),
+            started + Duration::from_millis(60),
+        ) {
+            Ok(_) => panic!("fast lane is full, so an extra fast call must be refused"),
+            Err(refused) => refused,
+        };
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        assert!(refused.to_string().contains("fast query lane"), "{refused}");
+        drop(held);
+        assert!(registry
+            .acquire(
+                &ws,
+                WorkspaceLane::Fast,
+                &Cancel::new(),
+                Instant::now() + Duration::from_millis(60),
+            )
+            .is_ok());
+    }
+
+    /// A cancelled caller stops waiting at once on the heavy lane.
     #[test]
     fn a_cancelled_call_stops_waiting_for_the_slot() {
-        let registry = WorkspaceLockRegistry::new(MAX_CONCURRENT_HEAVY_SCANS);
+        let registry =
+            WorkspaceLockRegistry::new(FAST_LANE_CONCURRENCY, MAX_CONCURRENT_HEAVY_SCANS);
         let ws = PathBuf::from("/tmp/devmap-test-ws-cancel/workspace.json");
         let held = registry
             .acquire(
                 &ws,
-                WorkspaceLockMode::ExclusiveHeavy,
+                WorkspaceLane::Heavy,
                 &Cancel::new(),
                 Instant::now() + Duration::from_secs(1),
             )
@@ -838,15 +1030,17 @@ mod tests {
         let cancel = Cancel::new();
         cancel.cancel();
         let started = Instant::now();
-        assert!(registry
-            .acquire(
-                &ws,
-                WorkspaceLockMode::SharedRead,
-                &cancel,
-                started + Duration::from_secs(5),
-            )
-            .is_err());
+        let err = match registry.acquire(
+            &ws,
+            WorkspaceLane::Heavy,
+            &cancel,
+            started + Duration::from_secs(5),
+        ) {
+            Ok(_) => panic!("cancelled caller must not acquire held heavy lane"),
+            Err(err) => err,
+        };
         assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(err.to_string().contains("heavy scan lane"), "{err}");
         drop(held);
     }
 
@@ -854,7 +1048,8 @@ mod tests {
     /// share read locks and do not serialize.
     #[test]
     fn shared_read_locks_on_same_workspace_run_in_parallel() {
-        let registry = WorkspaceLockRegistry::new(MAX_CONCURRENT_HEAVY_SCANS);
+        let registry =
+            WorkspaceLockRegistry::new(FAST_LANE_CONCURRENCY, MAX_CONCURRENT_HEAVY_SCANS);
         let ws = PathBuf::from("/tmp/devmap-test-ws-shared/workspace.json");
         let barrier = std::sync::Barrier::new(3);
         let questions = [
@@ -871,8 +1066,8 @@ mod tests {
         ];
         std::thread::scope(|s| {
             for q in &questions {
-                let mode = WorkspaceLockMode::for_question(q);
-                assert_eq!(mode, WorkspaceLockMode::SharedRead);
+                let lane = q.lane();
+                assert_eq!(lane, WorkspaceLane::Fast);
                 let reg = &registry;
                 let ws_path = &ws;
                 let bar = &barrier;
@@ -880,7 +1075,7 @@ mod tests {
                     let _turn = reg
                         .acquire(
                             ws_path,
-                            mode,
+                            lane,
                             &Cancel::new(),
                             Instant::now() + Duration::from_secs(2),
                         )
@@ -897,7 +1092,8 @@ mod tests {
     /// even when one holds an exclusive heavy lock.
     #[test]
     fn distinct_workspaces_execute_in_parallel() {
-        let registry = WorkspaceLockRegistry::new(MAX_CONCURRENT_HEAVY_SCANS);
+        let registry =
+            WorkspaceLockRegistry::new(FAST_LANE_CONCURRENCY, MAX_CONCURRENT_HEAVY_SCANS);
         let ws_a = PathBuf::from("/tmp/devmap-test-ws-1/workspace.json");
         let ws_b = PathBuf::from("/tmp/devmap-test-ws-2/workspace.json");
         let barrier = std::sync::Barrier::new(2);
@@ -906,7 +1102,7 @@ mod tests {
                 let _turn = registry
                     .acquire(
                         &ws_a,
-                        WorkspaceLockMode::ExclusiveHeavy,
+                        WorkspaceLane::Heavy,
                         &Cancel::new(),
                         Instant::now() + Duration::from_secs(2),
                     )
@@ -917,7 +1113,7 @@ mod tests {
                 let _turn = registry
                     .acquire(
                         &ws_b,
-                        WorkspaceLockMode::ExclusiveHeavy,
+                        WorkspaceLane::Heavy,
                         &Cancel::new(),
                         Instant::now() + Duration::from_secs(2),
                     )
@@ -932,7 +1128,7 @@ mod tests {
     /// distinct workspaces while still allowing shared read queries on a third.
     #[test]
     fn global_heavy_permit_cap_bounds_concurrent_heavy_scans() {
-        let registry = WorkspaceLockRegistry::new(2);
+        let registry = WorkspaceLockRegistry::new(FAST_LANE_CONCURRENCY, 2);
         let ws1 = PathBuf::from("/tmp/devmap-test-heavy-1/workspace.json");
         let ws2 = PathBuf::from("/tmp/devmap-test-heavy-2/workspace.json");
         let ws3 = PathBuf::from("/tmp/devmap-test-heavy-3/workspace.json");
@@ -940,7 +1136,7 @@ mod tests {
         let _t1 = registry
             .acquire(
                 &ws1,
-                WorkspaceLockMode::ExclusiveHeavy,
+                WorkspaceLane::Heavy,
                 &Cancel::new(),
                 Instant::now() + Duration::from_secs(1),
             )
@@ -948,7 +1144,7 @@ mod tests {
         let _t2 = registry
             .acquire(
                 &ws2,
-                WorkspaceLockMode::ExclusiveHeavy,
+                WorkspaceLane::Heavy,
                 &Cancel::new(),
                 Instant::now() + Duration::from_secs(1),
             )
@@ -957,7 +1153,7 @@ mod tests {
         // Third concurrent heavy scan must be rejected when budget expires.
         let third = registry.acquire(
             &ws3,
-            WorkspaceLockMode::ExclusiveHeavy,
+            WorkspaceLane::Heavy,
             &Cancel::new(),
             Instant::now() + Duration::from_millis(60),
         );
@@ -970,7 +1166,7 @@ mod tests {
         let _read3 = registry
             .acquire(
                 &ws3,
-                WorkspaceLockMode::SharedRead,
+                WorkspaceLane::Fast,
                 &Cancel::new(),
                 Instant::now() + Duration::from_millis(60),
             )
@@ -982,7 +1178,7 @@ mod tests {
         assert!(registry
             .acquire(
                 &ws3,
-                WorkspaceLockMode::ExclusiveHeavy,
+                WorkspaceLane::Heavy,
                 &Cancel::new(),
                 Instant::now() + Duration::from_millis(60),
             )
@@ -1020,5 +1216,56 @@ mod tests {
         assert_eq!(workspace_locks().active_entry_count(), 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Heavy questions map to `Heavy` lane and fast questions map to `Fast` lane.
+    #[test]
+    fn question_lane_classification_matches_contract() {
+        assert_eq!(
+            WorkspaceQuestion::Search {
+                query: "x".into(),
+                budget: 5
+            }
+            .lane(),
+            WorkspaceLane::Fast
+        );
+        assert_eq!(
+            WorkspaceQuestion::Links { limit: 5 }.lane(),
+            WorkspaceLane::Fast
+        );
+        assert_eq!(
+            WorkspaceQuestion::Impact {
+                symbol: "x".into(),
+                source_repo: None,
+                limit: 5
+            }
+            .lane(),
+            WorkspaceLane::Fast
+        );
+        assert_eq!(
+            WorkspaceQuestion::Clones {
+                kind: None,
+                min_nodes: 20,
+                cross_repo_only: false,
+                granularity: None,
+                min_similarity: None,
+                include_tests: false,
+                limit: 10
+            }
+            .lane(),
+            WorkspaceLane::Heavy
+        );
+        assert_eq!(
+            WorkspaceQuestion::Dead {
+                source_repo: None,
+                limit: 10,
+                paths: vec![],
+                languages: vec![],
+                kinds: vec![],
+                min_confidence: 0.0
+            }
+            .lane(),
+            WorkspaceLane::Heavy
+        );
     }
 }

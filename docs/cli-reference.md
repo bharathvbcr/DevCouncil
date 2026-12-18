@@ -484,7 +484,7 @@ devmap logs [--tail N] [--path] [--hook]   # Durable log of mcp/serve/hook, kept
 ### Complete `devmap` Subcommand Reference
 
 <!-- BEGIN GENERATED: devmap-commands -->
-Live `devmap` CLI subcommands (65 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
+Live `devmap` CLI subcommands (66 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
 
 | Subcommand | Aliases | Summary |
 |---|---|---|
@@ -511,6 +511,7 @@ Live `devmap` CLI subcommands (65 commands from `Cli::command()` in `rust/devmap
 | `devmap arch-check` | — | Detect subsystem-level dependency cycles, enforce declarative boundary rules (`.devcouncil/boundaries.toml`), and diff structural coupling across retained generations. |
 | `devmap affected` | `affected-tests` | Test files reachable through the inbound blast radius of some targets. |
 | `devmap preview` | — | Ask what an unsaved edit would do to the graph, without writing it. |
+| `devmap prgate-bundle` | — | Run all PR gate analyses (blast, diff-check, breaking-check, diagnostics, previews, shape-check, and batched access provenance) in one pinned store session. |
 | `devmap access` | — | Read and write access provenance for a symbol, field, or file. |
 | `devmap writers` | — | Writer set for a symbol, field, global, or file. |
 | `devmap workspace` | — | Manage the workspace registry and query across every repository in it. |

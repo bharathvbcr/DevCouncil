@@ -940,6 +940,30 @@ impl CloneSignatureFilter {
         }
     }
 
+    /// Merge another filter's observed and duplicated signature keys into `self`.
+    pub fn merge_from(&mut self, other: CloneSignatureFilter) {
+        self.dup_exact.extend(other.dup_exact);
+        for key in other.seen_exact {
+            if !self.seen_exact.insert(key) {
+                self.dup_exact.insert(key);
+            }
+        }
+        self.dup_structural.extend(other.dup_structural);
+        for key in other.seen_structural {
+            if !self.seen_structural.insert(key) {
+                self.dup_structural.insert(key);
+            }
+        }
+        if self.include_near {
+            self.dup_lsh.extend(other.dup_lsh);
+            for key in other.seen_lsh {
+                if !self.seen_lsh.insert(key) {
+                    self.dup_lsh.insert(key);
+                }
+            }
+        }
+    }
+
     /// Release the first-seen sets once all repositories have been observed,
     /// retaining only duplicated (`count >= 2`) signature keys.
     pub fn finish_counting(mut self) -> Self {
