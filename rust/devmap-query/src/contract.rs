@@ -19,7 +19,11 @@ pub use crate::model::{Response as BudgetedEnvelope, SourceFreshness};
 /// boolean to the 4-field [`SourceFreshness`] object (`fresh`, `generation_id`,
 /// `reason`, `verified_age_ms`). Legacy boolean readers can read
 /// `source_freshness_verified` during the deprecation window.
-pub const HOST_CONTRACT_VERSION: u32 = 2;
+///
+/// Bumped from `2` to `3` when `access_result` and `writers_result` retyped
+/// `walk_incomplete` from a boolean to a nullable string (`["string", "null"]`)
+/// and removed `items` and `walk_incomplete_reason` (see `protocols/devmap/stdio.v3.json`).
+pub const HOST_CONTRACT_VERSION: u32 = 3;
 
 /// Canonical required fields on a budgeted query envelope (`devmap-serve`).
 pub const CANONICAL_ENVELOPE_REQUIRED_FIELDS: &[&str] = &[

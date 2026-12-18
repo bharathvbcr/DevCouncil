@@ -603,9 +603,11 @@ func rawResolution(raw json.RawMessage) bool {
 // HostContractVersion is the devmap status contract this build reads. It
 // mirrors devmap_query::contract::HOST_CONTRACT_VERSION, which moved from 1 to
 // 2 when status `source_freshness` became the 4-field object (fresh,
-// generation_id, reason, verified_age_ms). Status does not decode that field,
-// so the v2 shape needs no other change here.
-const HostContractVersion = 2
+// generation_id, reason, verified_age_ms), and from 2 to 3 when `access_result`
+// and `writers_result` retyped `walk_incomplete` from boolean to nullable
+// string (`["string", "null"]`) and removed `items` and
+// `walk_incomplete_reason`.
+const HostContractVersion = 3
 
 func validateAdvancedStatus(status *Status, kind QueryKind) error {
 	if status == nil {
