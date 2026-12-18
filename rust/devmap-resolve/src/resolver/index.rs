@@ -79,6 +79,8 @@ impl Resolver {
         self.external_imports.clear();
         self.unindexed_local_imports.clear();
         self.external_module_roots.clear();
+        self.rust_cargo_external_roots.clear();
+        self.rust_declared_method_names.clear();
         self.local_module_roots.clear();
         self.qualified_names.clear();
         self.shared_identities.clear();
@@ -318,11 +320,11 @@ impl Resolver {
                         } else {
                             &mut self.type_methods
                         };
-                        if family == LangFamily::Rust
-                            && sym.kind == SymbolKind::Method
-                            && Self::is_rust_slice_impl_key(type_name)
-                        {
-                            rust_slice_impl_types.insert(type_name.to_string());
+                        if family == LangFamily::Rust && sym.kind == SymbolKind::Method {
+                            self.rust_declared_method_names.insert(sym.name.clone());
+                            if Self::is_rust_slice_impl_key(type_name) {
+                                rust_slice_impl_types.insert(type_name.to_string());
+                            }
                         }
                         target_map
                             .entry((family, type_name.to_string(), sym.name.clone()))
@@ -1703,6 +1705,45 @@ impl Resolver {
                 self.rust_import_targets
                     .insert((ext.file_path.clone(), at, local), target);
             }
+            let mut file_cargo_external_roots: BTreeSet<String> = BTreeSet::new();
+            if ext.language == "rust" {
+                if let Some(manifest) = devmap_extract::gomod::owning_rust_crate(
+                    &self.rust_manifest_crates,
+                    &ext.file_path,
+                ) {
+                    if let Some(deps_map) = self.rust_crate_dep_roots.get(&manifest.dir) {
+                        let excluded_deps: BTreeSet<&str> = manifest
+                            .dependencies
+                            .iter()
+                            .filter(|dep| {
+                                dep.unresolved_inherited
+                                    || dep.path.as_ref().is_some_and(|dep_path| {
+                                        Self::normalize_rel(&dep_path.base, &dep_path.path)
+                                            .is_some()
+                                    })
+                            })
+                            .map(|dep| dep.name.as_str())
+                            .collect();
+                        for dep in &manifest.dependencies {
+                            let name = dep.name.as_str();
+                            if name.is_empty()
+                                || excluded_deps.contains(name)
+                                || manifest.names.iter().any(|own| own == name)
+                                || file_local_roots.contains(name)
+                            {
+                                continue;
+                            }
+                            if matches!(deps_map.get(name), Some(None)) {
+                                file_external_roots.insert(name.to_string());
+                                if !crate::builtins::is_reserved_module_root(LangFamily::Rust, name)
+                                {
+                                    file_cargo_external_roots.insert(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if !file_external.is_empty() {
                 self.external_imports
                     .insert(ext.file_path.clone(), file_external);
@@ -1710,6 +1751,10 @@ impl Resolver {
             if !file_external_roots.is_empty() {
                 self.external_module_roots
                     .insert(ext.file_path.clone(), file_external_roots);
+            }
+            if !file_cargo_external_roots.is_empty() {
+                self.rust_cargo_external_roots
+                    .insert(ext.file_path.clone(), file_cargo_external_roots);
             }
             if !file_local_roots.is_empty() {
                 self.local_module_roots
