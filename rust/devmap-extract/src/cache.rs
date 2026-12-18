@@ -1203,7 +1203,15 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// primitive/slice types untyped). A v136 Rust payload omits those local and
 /// parameter types and stdlib constructor prefixes.
 /// (Pull request #609 stamped 136 on its branch; the wave 17 merge takes 137.)
-/// v138 extracts Svelte 5 rune generic type arguments (`$state<T>`,
+/// v138 skips bare in-scope Rust generic type parameters (`function_item`,
+/// `function_signature_item`, `impl_item`, `struct_item`, `enum_item`,
+/// `union_item`, `trait_item`, `type_item`) in `maybe_push_name_reference_inner`
+/// and `function_item` `param_type_bindings`, and stops inserting Rust type
+/// parameter names into value-level `scope_locals`. A v137 Rust payload still
+/// carries those generic `ReferenceKind::Type` entries and type-parameter
+/// `scope_locals` rows, which would remain in warm caches as `LocalBinding`
+/// noise without a bump.
+/// v139 extracts Svelte 5 rune generic type arguments (`$state<T>`,
 /// `$state.raw<T>`, `$derived<T>`) when no explicit `: Type` annotation is
 /// present, unwraps transparent Svelte 5 rune calls (`$state(...)`,
 /// `$state.raw(...)`, `$derived(...)`, `untrack(...)`) so `assigned_to` and
@@ -1211,10 +1219,10 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// property types from typed `$props()` object destructuring (`Props` and
 /// inline object types), and populates `LocalBinding.element_of` for Svelte
 /// template `{#each}` item bindings (leaving index and destructured bindings
-/// with `element_of: None`). A v137 Svelte payload omits those rune types,
+/// with `element_of: None`). A v138 Svelte payload omits those rune types,
 /// unwrapped initializers, general `$props()` types, and `{#each}` element
 /// links.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "138";
+pub const EXTRACTION_SCHEMA_VERSION: &str = "139";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

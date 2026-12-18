@@ -2190,8 +2190,12 @@ pub(super) fn collect_scope_locals(
                     collect_parameter_names(node, source, entry);
                     // X40. A type parameter is bound by this signature exactly as a
                     // value parameter is, and the resolver reads both from the same
-                    // per-scope set.
-                    collect_type_parameter_names(node, source, entry);
+                    // per-scope set. Rust skips in-scope generic type parameters at
+                    // reference-extraction time and separates value/type namespaces,
+                    // so Rust type parameters must not pollute value `scope_locals`.
+                    if lang != "rust" {
+                        collect_type_parameter_names(node, source, entry);
+                    }
                     if lang == "swift" {
                         // A dotted key (`open.transform`) types a member path, not a name.
                         entry.extend(
@@ -3821,6 +3825,55 @@ fn ts_is_enclosing_type_parameter(node: Node, source: &str, name: &str) -> bool 
                         if get_node_text(param_name, source).trim() == name {
                             return true;
                         }
+                    }
+                }
+            }
+        }
+        current = bounded_parent(cur);
+    }
+    false
+}
+
+/// Whether `name` is declared as a generic type parameter (`<T>`) on any
+/// enclosing Rust item (`function_item`, `function_signature_item`, `impl_item`,
+/// `struct_item`, `enum_item`, `union_item`, `trait_item`, or `type_item`).
+pub(crate) fn rust_is_enclosing_type_parameter(node: Node, source: &str, name: &str) -> bool {
+    let mut current = Some(node);
+    for _ in 0..64 {
+        let Some(cur) = current else {
+            break;
+        };
+        if matches!(
+            cur.kind(),
+            "function_item"
+                | "function_signature_item"
+                | "impl_item"
+                | "struct_item"
+                | "enum_item"
+                | "union_item"
+                | "trait_item"
+                | "type_item"
+        ) {
+            let params = cur.child_by_field_name("type_parameters").or_else(|| {
+                let mut cursor = cur.walk();
+                let found = cur
+                    .named_children(&mut cursor)
+                    .find(|child| child.kind() == "type_parameters");
+                found
+            });
+            if let Some(params) = params {
+                let mut cursor = params.walk();
+                for param in params.named_children(&mut cursor) {
+                    let param_name = match param.kind() {
+                        "type_identifier" => Some(get_node_text(param, source)),
+                        "constrained_type_parameter" => get_child_text(param, "left", source),
+                        "type_parameter" | "optional_type_parameter" => {
+                            get_child_text(param, "name", source)
+                        }
+                        _ => None,
+                    };
+                    if param_name.as_deref().map(str::trim) == Some(name) {
+                        return true;
                     }
                 }
             }

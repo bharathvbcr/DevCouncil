@@ -1304,6 +1304,11 @@ pub(super) fn extract_node(
                     // to this function so two functions using the same
                     // parameter name cannot collide (the SC9 lesson).
                     for (param, type_name, qualifier) in param_type_bindings(node, source, lang) {
+                        if qualifier.is_none()
+                            && rust_is_enclosing_type_parameter(node, source, &type_name)
+                        {
+                            continue;
+                        }
                         let scope = node.child_by_field_name("body").and_then(|body| {
                             enclosing_callable_qualified(body, source, file_symbol_name)
                         });
