@@ -206,6 +206,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 
 			dm := devmap.New(dmBin, opts.Root)
 			dm.Timeout = opts.Timeout
+			defer dm.Close()
 			if opts.BuildIndex {
 				if _, buildErr := dm.Build(gateCtx, opts.Timeout); buildErr != nil {
 					blastErr = fmt.Errorf("devmap build: %w", buildErr)
@@ -214,6 +215,9 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 				}
 			}
 			if blastErr == nil {
+				// Start the warm MCP session only after optional index build completes
+				// so every PR gate query stage and preview worker shares one fresh session.
+				dm.EnableWarmMCPContext(gateCtx)
 				blast, blastErr = dm.Blast(gateCtx, mergeBaseSHA)
 				diffCheck, diffCheckErr = dm.DiffCheck(gateCtx, mergeBaseSHA)
 				breaking, breakingErr = dm.BreakingCheck(gateCtx, mergeBaseSHA, headSHA)
@@ -230,7 +234,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 				if opts.Timeout > 0 && opts.Timeout < accessTimeout {
 					accessTimeout = opts.Timeout
 				}
-				accessSummary = prgate.CollectAccessProvenance(ctx, dmBin, opts.Root, blast.Seeds, prgate.AccessProvenanceOptions{
+				accessSummary = prgate.CollectAccessProvenance(gateCtx, dm, blast.Seeds, prgate.AccessProvenanceOptions{
 					Timeout: accessTimeout,
 				})
 			}

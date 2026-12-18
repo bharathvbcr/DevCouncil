@@ -151,12 +151,9 @@ func (c *Client) DiffCheck(ctx context.Context, since string) (*DiffCheck, error
 	if since == "" || strings.HasPrefix(since, "-") || strings.ContainsAny(since, "\x00\r\n") {
 		return nil, fmt.Errorf("diff-check --since needs a revision, got %q", since)
 	}
-	out, err := c.invoke(ctx, c.Timeout, nil, "diff-check", "--since="+since)
-	if err != nil {
+	var raw json.RawMessage
+	if _, err := c.decode(ctx, &raw, c.Timeout, "diff-check", "--since="+since); err != nil {
 		return nil, err
 	}
-	if out.runErr != nil {
-		return nil, out.failure("diff-check")
-	}
-	return DecodeDiffCheck(out.stdout)
+	return DecodeDiffCheck(raw)
 }
