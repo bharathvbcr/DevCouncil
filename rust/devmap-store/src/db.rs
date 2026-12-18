@@ -968,6 +968,14 @@ pub struct Store {
             std::sync::Arc<crate::summary_snapshot::GenerationSummarySnapshot>,
         )>,
     >,
+    /// The latest loaded per-generation scoped attribution bucket index, keyed
+    /// by generation id.
+    scoped_attribution_cache: Mutex<
+        Option<(
+            u32,
+            std::sync::Arc<crate::scoped_attribution::ScopedAttributionIndex>,
+        )>,
+    >,
     /// The latest generation's trimmed non-empty docstrings keyed by symbol
     /// qualified name, cached per generation id.
     ///
@@ -3297,6 +3305,17 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     (
         "generation_summary_snapshots",
         &["generation_id", "format_version", "snapshot_blob"],
+    ),
+    (
+        "generation_scoped_attribution_buckets",
+        &[
+            "generation_id",
+            "scope_kind",
+            "scope_id",
+            "callee_name",
+            "sites_json",
+            "overflow_count",
+        ],
     ),
     (
         "generation_status_summary",
