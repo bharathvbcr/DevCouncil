@@ -1157,3 +1157,356 @@ fn unindexed_barrel_reexports_and_license_files_are_benign_when_symbols_placed()
     );
     assert!(report.complete, "expected complete report: {report:#?}");
 }
+
+#[test]
+fn whitespace_and_comment_only_hunks_outside_symbols_do_not_trigger_change_unattributed() {
+    const WITH_COMMENTS: &str = "use std::fmt;\n\
+                                 \n\
+                                 // doc comment above helper\n\
+                                 /* block comment\n\
+                                    second line */\n\
+                                 pub fn helper() -> u32 {\n\
+                                 \x20   1\n\
+                                 }\n";
+    let repo = init_repo("benign-non-symbol");
+    write(&repo, "src/lib.rs", WITH_COMMENTS);
+    let head = commit(&repo, "base");
+    let helper_start = WITH_COMMENTS.find("pub fn helper").expect("helper");
+    let graph = FakeGraph {
+        symbols: vec![GraphSymbol {
+            qualified_name: "src/lib.rs::helper".into(),
+            file_path: "src/lib.rs".into(),
+            span_start: helper_start,
+            span_end: WITH_COMMENTS.len(),
+            body_exact: None,
+        }],
+        basis: Some(blob_of(&repo, &head, "src/lib.rs")),
+        ..Default::default()
+    };
+
+    // Blank line only (line 2) -> benign whitespace, report stays complete.
+    let ws_report = run(&repo, &graph, &change_of("src/lib.rs", &[(2, 2)]), &head);
+    assert!(
+        ws_report.complete,
+        "whitespace-only hunk should stay complete: {ws_report:#?}"
+    );
+    assert!(
+        !ws_report
+            .unavailable
+            .iter()
+            .any(|u| matches!(u, dc_regress::Unavailable::ChangeUnattributed { .. })),
+        "whitespace-only hunk must not emit ChangeUnattributed: {:#?}",
+        ws_report.unavailable
+    );
+    assert!(matches!(
+        ws_report.unattributed.first().map(|u| &u.reason),
+        Some(UnattributedReason::OutsideEverySymbol {
+            non_symbol_kind: Some(dc_regress::NonSymbolKind::Whitespace),
+            ..
+        })
+    ));
+
+    // Comment-only hunk (lines 3..=5, line + multi-line block comment) -> benign comment, complete.
+    let comment_report = run(&repo, &graph, &change_of("src/lib.rs", &[(3, 5)]), &head);
+    assert!(
+        comment_report.complete,
+        "comment-only hunk should stay complete: {comment_report:#?}"
+    );
+    assert!(matches!(
+        comment_report.unattributed.first().map(|u| &u.reason),
+        Some(UnattributedReason::OutsideEverySymbol {
+            non_symbol_kind: Some(dc_regress::NonSymbolKind::Comment),
+            ..
+        })
+    ));
+
+    // Import line (line 1) edited alongside a symbol body (line 7) -> benign import, complete.
+    let import_and_sym = run(
+        &repo,
+        &graph,
+        &change_of("src/lib.rs", &[(1, 1), (7, 7)]),
+        &head,
+    );
+    assert!(
+        import_and_sym.complete,
+        "import edited alongside a seeded symbol should stay complete: {import_and_sym:#?}"
+    );
+    assert_eq!(import_and_sym.seeds.len(), 1);
+    assert!(matches!(
+        import_and_sym.unattributed.first().map(|u| &u.reason),
+        Some(UnattributedReason::OutsideEverySymbol {
+            non_symbol_kind: Some(dc_regress::NonSymbolKind::Import),
+            ..
+        })
+    ));
+
+    // Unindexed source file must still emit FileNotIndexed + ChangeUnattributed + complete: false.
+    let unindexed_report = run(
+        &repo,
+        &graph,
+        &change_of("src/unindexed.rs", &[(1, 3)]),
+        &head,
+    );
+    assert!(!unindexed_report.complete);
+    assert_eq!(
+        unindexed_report.unattributed[0].reason,
+        UnattributedReason::FileNotIndexed
+    );
+    assert!(unindexed_report
+        .unavailable
+        .iter()
+        .any(|u| matches!(u, dc_regress::Unavailable::ChangeUnattributed { .. })));
+}
+
+#[test]
+fn c_and_cpp_preprocessor_directives_outside_symbols_remain_incomplete() {
+    const C_SOURCE: &str = "#define MAXLEN 10\n\
+                            #if DEBUG\n\
+                            #pragma once\n\
+                            // benign c comment\n\
+                            int helper(void) {\n\
+                                return 1;\n\
+                            }\n";
+    let repo = init_repo("c-preprocessor");
+    write(&repo, "src/util.c", C_SOURCE);
+    write(&repo, "src/util.cpp", C_SOURCE);
+    let py_src = "# benign python comment\ndef helper():\n    return 1\n";
+    write(&repo, "src/util.py", py_src);
+    let head = commit(&repo, "base");
+
+    let c_helper_start = C_SOURCE.find("int helper").expect("helper");
+    let c_graph = FakeGraph {
+        symbols: vec![GraphSymbol {
+            qualified_name: "src/util.c::helper".into(),
+            file_path: "src/util.c".into(),
+            span_start: c_helper_start,
+            span_end: C_SOURCE.len(),
+            body_exact: None,
+        }],
+        basis: Some(blob_of(&repo, &head, "src/util.c")),
+        ..Default::default()
+    };
+
+    // #define, #if, and #pragma in C must NOT be classified as comments.
+    for (line, directive) in [(1, "#define"), (2, "#if"), (3, "#pragma")] {
+        let report = run(
+            &repo,
+            &c_graph,
+            &change_of("src/util.c", &[(line, line)]),
+            &head,
+        );
+        assert!(
+            !report.complete,
+            "C {directive} edit must leave complete: false: {report:#?}"
+        );
+        assert!(
+            report
+                .unavailable
+                .iter()
+                .any(|u| matches!(u, dc_regress::Unavailable::ChangeUnattributed { .. })),
+            "C {directive} edit must emit ChangeUnattributed: {:#?}",
+            report.unavailable
+        );
+        assert!(
+            matches!(
+                report.unattributed.first().map(|u| &u.reason),
+                Some(UnattributedReason::OutsideEverySymbol {
+                    non_symbol_kind: None,
+                    ..
+                })
+            ),
+            "C {directive} edit must have non_symbol_kind: None: {:#?}",
+            report.unattributed
+        );
+    }
+
+    // Same for C++ (.cpp).
+    let cpp_graph = FakeGraph {
+        symbols: vec![GraphSymbol {
+            qualified_name: "src/util.cpp::helper".into(),
+            file_path: "src/util.cpp".into(),
+            span_start: c_helper_start,
+            span_end: C_SOURCE.len(),
+            body_exact: None,
+        }],
+        basis: Some(blob_of(&repo, &head, "src/util.cpp")),
+        ..Default::default()
+    };
+    let cpp_define = run(
+        &repo,
+        &cpp_graph,
+        &change_of("src/util.cpp", &[(1, 1)]),
+        &head,
+    );
+    assert!(
+        !cpp_define.complete,
+        "C++ #define edit must leave complete: false: {cpp_define:#?}"
+    );
+
+    // A genuine C // comment in the same file still classifies as Comment.
+    let c_comment = run(&repo, &c_graph, &change_of("src/util.c", &[(4, 4)]), &head);
+    assert!(
+        c_comment.complete,
+        "C // comment should stay complete: {c_comment:#?}"
+    );
+    assert!(matches!(
+        c_comment.unattributed.first().map(|u| &u.reason),
+        Some(UnattributedReason::OutsideEverySymbol {
+            non_symbol_kind: Some(dc_regress::NonSymbolKind::Comment),
+            ..
+        })
+    ));
+
+    // A Python # comment still classifies as Comment.
+    let py_helper_start = py_src.find("def helper").expect("py helper");
+    let py_graph = FakeGraph {
+        symbols: vec![GraphSymbol {
+            qualified_name: "src/util.py::helper".into(),
+            file_path: "src/util.py".into(),
+            span_start: py_helper_start,
+            span_end: py_src.len(),
+            body_exact: None,
+        }],
+        basis: Some(blob_of(&repo, &head, "src/util.py")),
+        ..Default::default()
+    };
+    let py_comment = run(
+        &repo,
+        &py_graph,
+        &change_of("src/util.py", &[(1, 1)]),
+        &head,
+    );
+    assert!(
+        py_comment.complete,
+        "Python # comment should stay complete: {py_comment:#?}"
+    );
+}
+
+#[test]
+fn go_build_directive_and_mixed_import_and_raw_string_and_deletion_only_remain_incomplete() {
+    // 1. Go build tag & side-effect import must remain incomplete.
+    const GO_SOURCE: &str = "//go:build linux\n\
+                             package main\n\
+                             import _ \"net/http/pprof\"\n\
+                             func helper() int {\n\
+                                 return 1\n\
+                             }\n";
+    let repo = init_repo("edge-non-symbol");
+    write(&repo, "pkg/util.go", GO_SOURCE);
+
+    // 2. Rust: mixed import + re-export on one line, and multiline raw string
+    //    containing `/*` inside an earlier function before a `pub use`.
+    const RS_SOURCE: &str = "use std::fmt; pub use crate::inner::Thing;\n\
+                             \n\
+                             pub fn first() -> &'static str {\n\
+                                 r#\"\n\
+                             /* not a real block comment\n\
+                             \"#\n\
+                             }\n\
+                             pub use crate::inner::Other;\n\
+                             pub fn second() -> u32 {\n\
+                                 2\n\
+                             }\n";
+    write(&repo, "src/lib.rs", RS_SOURCE);
+    let head = commit(&repo, "base");
+
+    let go_helper_start = GO_SOURCE.find("func helper").expect("go helper");
+    let go_graph = FakeGraph {
+        symbols: vec![GraphSymbol {
+            qualified_name: "pkg/util.go::helper".into(),
+            file_path: "pkg/util.go".into(),
+            span_start: go_helper_start,
+            span_end: GO_SOURCE.len(),
+            body_exact: None,
+        }],
+        basis: Some(blob_of(&repo, &head, "pkg/util.go")),
+        ..Default::default()
+    };
+    let go_build_tag = run(
+        &repo,
+        &go_graph,
+        &change_of("pkg/util.go", &[(1, 1)]),
+        &head,
+    );
+    assert!(
+        !go_build_tag.complete,
+        "Go //go:build directive must leave complete: false: {go_build_tag:#?}"
+    );
+    let go_side_effect = run(
+        &repo,
+        &go_graph,
+        &change_of("pkg/util.go", &[(3, 3), (5, 5)]),
+        &head,
+    );
+    assert!(
+        !go_side_effect.complete,
+        "Go side-effect import must leave complete: false even with a seeded symbol: {go_side_effect:#?}"
+    );
+
+    let first_start = RS_SOURCE.find("pub fn first").expect("first");
+    let first_end = RS_SOURCE
+        .find("pub use crate::inner::Other")
+        .expect("other")
+        - 1;
+    let second_start = RS_SOURCE.find("pub fn second").expect("second");
+    let rs_graph = FakeGraph {
+        symbols: vec![
+            GraphSymbol {
+                qualified_name: "src/lib.rs::first".into(),
+                file_path: "src/lib.rs".into(),
+                span_start: first_start,
+                span_end: first_end,
+                body_exact: None,
+            },
+            GraphSymbol {
+                qualified_name: "src/lib.rs::second".into(),
+                file_path: "src/lib.rs".into(),
+                span_start: second_start,
+                span_end: RS_SOURCE.len(),
+                body_exact: None,
+            },
+        ],
+        basis: Some(blob_of(&repo, &head, "src/lib.rs")),
+        ..Default::default()
+    };
+
+    // Mixed `use ...; pub use ...;` alongside a seeded symbol must remain incomplete.
+    let mixed_import = run(
+        &repo,
+        &rs_graph,
+        &change_of("src/lib.rs", &[(1, 1), (10, 10)]),
+        &head,
+    );
+    assert!(
+        !mixed_import.complete,
+        "mixed private import + pub use on one line must leave complete: false: {mixed_import:#?}"
+    );
+
+    // `pub use` after a function containing a raw string with `/*` must remain incomplete.
+    let after_raw_string = run(&repo, &rs_graph, &change_of("src/lib.rs", &[(8, 8)]), &head);
+    assert!(
+        !after_raw_string.complete,
+        "pub use after multiline raw string with /* must leave complete: false: {after_raw_string:#?}"
+    );
+
+    // Pure deletion boundary landing on a blank line (line 2) must remain incomplete.
+    let deletion_on_blank = ChangeSet {
+        files: vec![FileChange {
+            path: "src/lib.rs".into(),
+            renamed_from: None,
+            status: ChangeStatus::Modified,
+            ranges: vec![ChangedRange {
+                start_line: 2,
+                end_line: 2,
+                deletion_only: true,
+            }],
+        }],
+        capped: false,
+        partial_coverage: None,
+    };
+    let deletion_report = run(&repo, &rs_graph, &deletion_on_blank, &head);
+    assert!(
+        !deletion_report.complete,
+        "deletion_only hunk on a blank line must leave complete: false: {deletion_report:#?}"
+    );
+}

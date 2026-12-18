@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 
 use dc_regress::history::HistoryRefusal;
 use dc_regress::{
-    AffectedTestFile, BlobIdentity, BlobReader, CodeGraph, ConeEntry, GraphSymbol,
+    AffectedTestFile, BlobIdentity, BlobReader, CodeGraph, ConeEntry, GraphSymbol, WalkCaveat,
     WalkCompleteness, WalkReasonCollector,
 };
 use devmap_query::model::{Request, ResolutionAvailability};
@@ -243,6 +243,63 @@ impl<'a> StoreGraph<'a> {
     /// disagreement that constructor exists to remove.
     pub fn indexed_repo(&self) -> &Path {
         &self.repo
+    }
+
+    fn is_known_symbol(&self, target: &str) -> bool {
+        if self.file_nodes.contains(target) {
+            return true;
+        }
+        file_of(target).is_some_and(|file| {
+            self.by_file
+                .get(file)
+                .is_some_and(|symbols| symbols.iter().any(|s| s.qualified_name == target))
+        })
+    }
+
+    /// Returns `true` only when `target` names a symbol or file node known to
+    /// this graph AND its defining file is cleanly indexed by a call-capable
+    /// extractor (not missing from the store, not call-blind, and not
+    /// partial/failed/fallback).
+    ///
+    /// `devmap-query` puts not-indexed and call-blind seeds into
+    /// `unmatched_targets` alongside zero-inbound-edge seeds. Downgrading a
+    /// call-blind or non-clean seed to a `seed_without_inbound_edges` caveat
+    /// would falsely report `complete: true` when callers could not be
+    /// extracted at all.
+    fn is_known_call_indexed_symbol(&self, target: &str) -> bool {
+        if !self.is_known_symbol(target) {
+            return false;
+        }
+        let file = file_of(target).unwrap_or(target);
+        let stored = match self.stacked {
+            Some(stacked) => stacked.latest_file(file).ok().flatten(),
+            None => self.store.latest_file(file).ok().flatten(),
+        };
+        stored.is_some_and(|file| file.is_clean_call_indexed())
+    }
+
+    /// Collect seeded file paths that are known to this graph but lack clean
+    /// call extraction (call-blind languages or non-clean parse outcomes).
+    fn non_call_indexed_seed_files(&self, seeds: &[String]) -> BTreeSet<String> {
+        let mut files = BTreeSet::new();
+        let mut checked = BTreeSet::new();
+        for seed in seeds {
+            if !self.is_known_symbol(seed) {
+                continue;
+            }
+            let file = file_of(seed).unwrap_or(seed.as_str());
+            if !checked.insert(file) {
+                continue;
+            }
+            let stored = match self.stacked {
+                Some(stacked) => stacked.latest_file(file).ok().flatten(),
+                None => self.store.latest_file(file).ok().flatten(),
+            };
+            if !stored.is_some_and(|f| f.is_clean_call_indexed()) {
+                files.insert(file.to_string());
+            }
+        }
+        files
     }
 
     /// The blob id of `file` as of the indexed commit.
@@ -497,9 +554,13 @@ impl CodeGraph for StoreGraph<'_> {
         let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
         let mut nearest: HashMap<String, (String, u32, f32)> = HashMap::new();
         let mut collector = WalkReasonCollector::default();
-        let mut unmatched: BTreeSet<String> = BTreeSet::new();
+        let mut caveat_collector = WalkReasonCollector::default();
+        let mut caveats: Vec<WalkCaveat> = Vec::new();
+        let mut seen_caveat_messages: BTreeSet<String> = BTreeSet::new();
+        let mut unknown_unmatched: BTreeSet<String> = BTreeSet::new();
+        let mut known_zero_inbound: BTreeSet<String> = BTreeSet::new();
         let mut omitted_nodes: usize = 0;
-        let mut unresolved_attribution: Vec<String> = Vec::new();
+        let all_seeds_known = seeds.iter().all(|s| self.is_known_call_indexed_symbol(s));
 
         // One multi-seed walk. A seed set of hundreds is the normal case for a
         // change, so `impact_layered_many` walks every seed at once and bands
@@ -512,26 +573,41 @@ impl CodeGraph for StoreGraph<'_> {
             }
             Ok(layered) => {
                 if let ResolutionAvailability::Unavailable { reason } = &layered.edges.resolution {
-                    collector.push_reason(reason);
+                    if !(all_seeds_known && is_no_target_matched_reason(reason)) {
+                        collector.push_reason(reason);
+                    }
                 }
                 if let ResolutionAvailability::Unavailable { reason } =
                     &layered.blast_radius.layers.resolution
                 {
-                    collector.push_reason(reason);
+                    if !(all_seeds_known && is_no_target_matched_reason(reason)) {
+                        collector.push_reason(reason);
+                    }
                 }
-                collect_blocking_honesty_caveats(
+                collect_honesty_caveats(
                     &layered.edges.honesty,
                     &mut collector,
-                    &mut unresolved_attribution,
+                    &mut caveat_collector,
+                    &mut caveats,
+                    &mut seen_caveat_messages,
                 );
-                collect_blocking_honesty_caveats(
+                collect_honesty_caveats(
                     &layered.blast_radius.layers.honesty,
                     &mut collector,
-                    &mut unresolved_attribution,
+                    &mut caveat_collector,
+                    &mut caveats,
+                    &mut seen_caveat_messages,
                 );
-                // A target the walk could not resolve contributes nothing, and a
-                // silent nothing is the failure this whole crate is built around.
-                unmatched.extend(layered.blast_radius.unmatched_targets.iter().cloned());
+                // Separate genuinely unknown, not-indexed, or call-blind
+                // targets (which remain hard incompleteness) from cleanly
+                // call-indexed symbols that simply have zero inbound edges.
+                for target in &layered.blast_radius.unmatched_targets {
+                    if self.is_known_call_indexed_symbol(target) {
+                        known_zero_inbound.insert(target.clone());
+                    } else {
+                        unknown_unmatched.insert(target.clone());
+                    }
+                }
                 if layered.blast_radius.layers.truncated {
                     collector.push_reason("inbound impact layers truncated by token budget");
                 }
@@ -554,13 +630,26 @@ impl CodeGraph for StoreGraph<'_> {
                 }
             }
         }
-        if nearest.is_empty() {
-            for reason in unresolved_attribution {
-                collector.push_reason(reason);
-            }
-        }
-        if let Some(note) = format_unmatched_targets("inbound walk", &unmatched) {
+        if let Some(note) = format_unmatched_targets("inbound walk", &unknown_unmatched) {
             collector.push_reason(note);
+        }
+        if let Some(note) = format_non_call_indexed_files(&self.non_call_indexed_seed_files(seeds))
+        {
+            collector.push_reason(note);
+        }
+        if !known_zero_inbound.is_empty() {
+            let msg = format!(
+                "{} seeded symbol(s) have no inbound callers in the call graph",
+                known_zero_inbound.len()
+            );
+            caveat_collector.push_reason(&msg);
+            if seen_caveat_messages.insert(msg.clone()) {
+                caveats.push(WalkCaveat {
+                    kind: "seed_without_inbound_edges".to_string(),
+                    message: msg,
+                    seed_count: Some(known_zero_inbound.len()),
+                });
+            }
         }
         if omitted_nodes > 0 {
             collector.push_reason(format!(
@@ -586,7 +675,8 @@ impl CodeGraph for StoreGraph<'_> {
                 .then(a.file_path.cmp(&b.file_path))
                 .then(a.qualified_name.cmp(&b.qualified_name))
         });
-        (entries, collector.finish())
+        let completeness = finalize_walk_completeness(collector, caveat_collector, caveats);
+        (entries, completeness)
     }
 
     fn affected_tests(
@@ -607,8 +697,11 @@ impl CodeGraph for StoreGraph<'_> {
         let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
         let mut nearest: HashMap<String, u32> = HashMap::new();
         let mut collector = WalkReasonCollector::default();
-        let mut unmatched: BTreeSet<String> = BTreeSet::new();
-        let mut unresolved_attribution: Vec<String> = Vec::new();
+        let mut caveat_collector = WalkReasonCollector::default();
+        let mut caveats: Vec<WalkCaveat> = Vec::new();
+        let mut seen_caveat_messages: BTreeSet<String> = BTreeSet::new();
+        let mut unknown_unmatched: BTreeSet<String> = BTreeSet::new();
+        let mut known_zero_inbound: BTreeSet<String> = BTreeSet::new();
 
         let preloaded_test_symbols = match engine.latest_test_entry_symbols() {
             Ok(symbols) => Some(symbols),
@@ -619,6 +712,7 @@ impl CodeGraph for StoreGraph<'_> {
         };
 
         for chunk in seeds.chunks(devmap_query::MAX_NEIGHBOR_TARGETS) {
+            let chunk_all_known = chunk.iter().all(|s| self.is_known_call_indexed_symbol(s));
             let report = match preloaded_test_symbols.as_ref() {
                 Some(symbols) => engine.affected_tests_with_symbols(
                     chunk,
@@ -637,24 +731,38 @@ impl CodeGraph for StoreGraph<'_> {
                 }
             };
             if let ResolutionAvailability::Unavailable { reason } = &report.tests.resolution {
-                collector.push_reason(reason);
+                if !(chunk_all_known && is_no_target_matched_reason(reason)) {
+                    collector.push_reason(reason);
+                }
             }
             if let ResolutionAvailability::Unavailable { reason } =
                 &report.blast_radius.layers.resolution
             {
-                collector.push_reason(reason);
+                if !(chunk_all_known && is_no_target_matched_reason(reason)) {
+                    collector.push_reason(reason);
+                }
             }
-            collect_blocking_honesty_caveats(
+            collect_honesty_caveats(
                 &report.tests.honesty,
                 &mut collector,
-                &mut unresolved_attribution,
+                &mut caveat_collector,
+                &mut caveats,
+                &mut seen_caveat_messages,
             );
-            collect_blocking_honesty_caveats(
+            collect_honesty_caveats(
                 &report.blast_radius.layers.honesty,
                 &mut collector,
-                &mut unresolved_attribution,
+                &mut caveat_collector,
+                &mut caveats,
+                &mut seen_caveat_messages,
             );
-            unmatched.extend(report.blast_radius.unmatched_targets.iter().cloned());
+            for target in &report.blast_radius.unmatched_targets {
+                if self.is_known_call_indexed_symbol(target) {
+                    known_zero_inbound.insert(target.clone());
+                } else {
+                    unknown_unmatched.insert(target.clone());
+                }
+            }
             if report.tests.truncated {
                 collector.push_reason("affected-tests list truncated by token budget");
             }
@@ -669,13 +777,26 @@ impl CodeGraph for StoreGraph<'_> {
                     .or_insert(distance);
             }
         }
-        if nearest.is_empty() {
-            for reason in unresolved_attribution {
-                collector.push_reason(reason);
-            }
-        }
-        if let Some(note) = format_unmatched_targets("affected-tests walk", &unmatched) {
+        if let Some(note) = format_unmatched_targets("affected-tests walk", &unknown_unmatched) {
             collector.push_reason(note);
+        }
+        if let Some(note) = format_non_call_indexed_files(&self.non_call_indexed_seed_files(seeds))
+        {
+            collector.push_reason(note);
+        }
+        if !known_zero_inbound.is_empty() {
+            let msg = format!(
+                "{} seeded symbol(s) have no inbound callers in the affected-tests walk",
+                known_zero_inbound.len()
+            );
+            caveat_collector.push_reason(&msg);
+            if seen_caveat_messages.insert(msg.clone()) {
+                caveats.push(WalkCaveat {
+                    kind: "seed_without_inbound_edges".to_string(),
+                    message: msg,
+                    seed_count: Some(known_zero_inbound.len()),
+                });
+            }
         }
 
         let mut tests: Vec<AffectedTestFile> = nearest
@@ -683,7 +804,8 @@ impl CodeGraph for StoreGraph<'_> {
             .map(|(path, distance)| AffectedTestFile { path, distance })
             .collect();
         tests.sort_by(|a, b| a.distance.cmp(&b.distance).then(a.path.cmp(&b.path)));
-        (tests, collector.finish())
+        let completeness = finalize_walk_completeness(collector, caveat_collector, caveats);
+        (tests, completeness)
     }
 
     fn resolve_symptom(&self, symptom: &str) -> Vec<String> {
@@ -726,14 +848,14 @@ impl CodeGraph for StoreGraph<'_> {
     }
 }
 
-/// Classify typed [`HonestyCaveat`] items into blocking walk incompleteness
-/// reasons versus deferred `UnresolvedAttribution` reasons (which only mark
-/// the walk incomplete when zero impact or test results were reached for a
-/// non-empty seed set).
-fn collect_blocking_honesty_caveats(
+/// Classify typed [`HonestyCaveat`] items into hard walk incompleteness
+/// reasons versus structured non-fatal [`WalkCaveat`] entries.
+fn collect_honesty_caveats(
     honesty: &HonestySummary,
-    collector: &mut WalkReasonCollector,
-    unresolved_attribution: &mut Vec<String>,
+    hard_collector: &mut WalkReasonCollector,
+    caveat_collector: &mut WalkReasonCollector,
+    caveats: &mut Vec<WalkCaveat>,
+    seen_caveat_messages: &mut BTreeSet<String>,
 ) {
     for caveat in &honesty.caveats {
         match caveat {
@@ -741,16 +863,30 @@ fn collect_blocking_honesty_caveats(
                 // Depth-only stops are caller-requested bounds, not coverage gaps.
             }
             HonestyCaveat::WalkCap { message, .. } | HonestyCaveat::CallBlind { message, .. } => {
-                collector.push_reason(message);
+                hard_collector.push_reason(message);
             }
             HonestyCaveat::CoverageGap {
                 category, message, ..
             } => match category {
                 HonestyCategory::ParseFailure | HonestyCategory::CoverageGap => {
-                    collector.push_reason(message);
+                    hard_collector.push_reason(message);
                 }
                 HonestyCategory::UnresolvedAttribution => {
-                    unresolved_attribution.push(message.clone());
+                    let kind = if message.contains("unresolved_namesakes.names_not_checked")
+                        || message.starts_with("the unresolved ledger was checked for ")
+                    {
+                        "namesake_check_capped"
+                    } else {
+                        "unresolved_namesakes"
+                    };
+                    caveat_collector.push_reason(message);
+                    if seen_caveat_messages.insert(message.clone()) {
+                        caveats.push(WalkCaveat {
+                            kind: kind.to_string(),
+                            message: message.clone(),
+                            seed_count: None,
+                        });
+                    }
                 }
                 _ => {}
             },
@@ -758,6 +894,45 @@ fn collect_blocking_honesty_caveats(
     }
 }
 
+fn is_no_target_matched_reason(reason: &str) -> bool {
+    reason.to_ascii_lowercase().contains("no target matched")
+}
+
+fn format_non_call_indexed_files(files: &BTreeSet<String>) -> Option<String> {
+    if files.is_empty() {
+        return None;
+    }
+    const SAMPLE_CAP: usize = 3;
+    let sample: Vec<&str> = files.iter().take(SAMPLE_CAP).map(String::as_str).collect();
+    let overflow = files.len().saturating_sub(SAMPLE_CAP);
+    if overflow > 0 {
+        Some(format!(
+            "seeded file(s) lack clean call extraction (call-blind or non-clean parse): {} (+{overflow} more)",
+            sample.join(", ")
+        ))
+    } else {
+        Some(format!(
+            "seeded file(s) lack clean call extraction (call-blind or non-clean parse): {}",
+            sample.join(", ")
+        ))
+    }
+}
+
+fn finalize_walk_completeness(
+    hard_collector: WalkReasonCollector,
+    caveat_collector: WalkReasonCollector,
+    caveats: Vec<WalkCaveat>,
+) -> WalkCompleteness {
+    let hard = hard_collector.finish();
+    if hard.is_incomplete() {
+        return hard;
+    }
+    if caveats.is_empty() {
+        WalkCompleteness::Complete
+    } else {
+        WalkCompleteness::complete_with_caveats(caveat_collector.finish().into_reason(), caveats)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::{file_of, fold_band};
@@ -1607,21 +1782,25 @@ mod tests {
         }
 
         #[test]
-        fn collect_blocking_honesty_caveats_classifies_every_variant_strictly_by_type() {
-            use super::super::collect_blocking_honesty_caveats;
-            use dc_regress::WalkReasonCollector;
+        fn collect_honesty_caveats_classifies_every_variant_strictly_by_type() {
+            use super::super::{collect_honesty_caveats, finalize_walk_completeness};
+            use dc_regress::{WalkCaveat, WalkReasonCollector};
             use devmap_query::{HonestyCategory, HonestyCaveat, HonestySummary};
+            use std::collections::BTreeSet;
 
-            let classify = |summary: &HonestySummary, has_results: bool| {
-                let mut collector = WalkReasonCollector::default();
-                let mut unresolved = Vec::new();
-                collect_blocking_honesty_caveats(summary, &mut collector, &mut unresolved);
-                if !has_results {
-                    for reason in unresolved {
-                        collector.push_reason(reason);
-                    }
-                }
-                collector.finish()
+            let classify = |summary: &HonestySummary| {
+                let mut hard = WalkReasonCollector::default();
+                let mut caveat_collector = WalkReasonCollector::default();
+                let mut caveats: Vec<WalkCaveat> = Vec::new();
+                let mut seen = BTreeSet::new();
+                collect_honesty_caveats(
+                    summary,
+                    &mut hard,
+                    &mut caveat_collector,
+                    &mut caveats,
+                    &mut seen,
+                );
+                finalize_walk_completeness(hard, caveat_collector, caveats)
             };
 
             // DepthStop alone stays complete regardless of wording.
@@ -1630,8 +1809,8 @@ mod tests {
                 depth: 3,
                 message: "arbitrary rewritten depth prose".to_string(),
             });
-            assert!(classify(&depth_only, true).is_complete());
-            assert!(classify(&depth_only, false).is_complete());
+            assert!(classify(&depth_only).is_complete());
+            assert!(classify(&depth_only).caveats().is_empty());
 
             // WalkCap is always blocking.
             let mut walk_cap = HonestySummary::default();
@@ -1640,7 +1819,7 @@ mod tests {
                 count: Some(5_000),
                 message: "node cap hit".to_string(),
             });
-            assert!(classify(&walk_cap, true).is_incomplete());
+            assert!(classify(&walk_cap).is_incomplete());
 
             // CallBlind is always blocking.
             let mut call_blind = HonestySummary::default();
@@ -1649,7 +1828,7 @@ mod tests {
                 unchecked: 0,
                 message: "call-blind start".to_string(),
             });
-            assert!(classify(&call_blind, true).is_incomplete());
+            assert!(classify(&call_blind).is_incomplete());
 
             // ParseFailure and CoverageGap are always blocking.
             let mut parse_failure = HonestySummary::default();
@@ -1658,7 +1837,7 @@ mod tests {
                 Some(1),
                 "1 file failed to parse",
             );
-            assert!(classify(&parse_failure, true).is_incomplete());
+            assert!(classify(&parse_failure).is_incomplete());
 
             let mut coverage_gap = HonestySummary::default();
             coverage_gap.push_coverage_gap(
@@ -1666,100 +1845,182 @@ mod tests {
                 None,
                 "analysis was partial",
             );
-            assert!(classify(&coverage_gap, true).is_incomplete());
+            assert!(classify(&coverage_gap).is_incomplete());
 
-            // UnresolvedAttribution is non-blocking when results were reached,
-            // and blocking when zero results were reached.
+            // UnresolvedAttribution records a non-fatal WalkCaveat while staying complete.
             let mut unresolved_attr = HonestySummary::default();
             unresolved_attr.push_coverage_gap(
                 HonestyCategory::UnresolvedAttribution,
                 Some(4),
                 "4 unresolved call sites",
             );
-            assert!(classify(&unresolved_attr, true).is_complete());
-            assert!(classify(&unresolved_attr, false).is_incomplete());
+            let result = classify(&unresolved_attr);
+            assert!(result.is_complete());
+            assert!(result
+                .caveats()
+                .iter()
+                .any(|c| c.kind == "unresolved_namesakes"));
         }
 
         #[test]
-        fn unresolved_attribution_stays_complete_when_covered_and_blocks_when_zero_results() {
-            let root = temp_dir("unresolved-attribution-calibration");
+        fn unresolved_namesake_caveat_records_walk_caveat_without_marking_blast_incomplete() {
+            let root = temp_dir("namesake-caveat");
             fs::create_dir_all(root.join("src")).unwrap();
-            fs::create_dir_all(root.join("tests")).unwrap();
             fs::write(
                 root.join("src/lib.rs"),
-                "pub fn covered_fn(x: i32) -> i32 { x + 1 }\n\
-                 pub fn isolated_fn(x: i32) -> i32 { x + 2 }\n",
-            )
-            .unwrap();
-            fs::write(
-                root.join("src/caller.rs"),
-                "use crate::lib::covered_fn;\n\
-                 pub fn call_covered(x: i32) -> i32 {\n\
-                     dyn_obj.covered_fn();\n\
-                     dyn_obj.isolated_fn();\n\
-                     covered_fn(x)\n\
-                 }\n",
-            )
-            .unwrap();
-            fs::write(
-                root.join("tests/covered_test.rs"),
-                "#[test]\n\
-                 fn test_covered() { let _ = call_covered(1); }\n",
+                "pub fn helper(x: i32) -> i32 {\n    x + 1\n}\n\npub fn caller(v: UnknownType) -> i32 {\n    v.helper(1)\n}\n",
             )
             .unwrap();
 
             git(&root, &["init", "-b", "main"]);
             git(&root, &["add", "."]);
             git(&root, &["commit", "-m", "initial"]);
+            let c1 = git(&root, &["rev-parse", "HEAD"]);
 
-            let store = index_repo(
-                &root,
-                &["src/lib.rs", "src/caller.rs", "tests/covered_test.rs"],
-            );
+            fs::write(
+                root.join("src/lib.rs"),
+                "pub fn helper(x: i32) -> i32 {\n    x + 2\n}\n\npub fn caller(v: UnknownType) -> i32 {\n    v.helper(1)\n}\n",
+            )
+            .unwrap();
+            git(&root, &["add", "src/lib.rs"]);
+            git(&root, &["commit", "-m", "edit helper"]);
+            let c2 = git(&root, &["rev-parse", "HEAD"]);
+
+            let store = index_repo(&root, &["src/lib.rs"]);
             let graph = StoreGraph::new(&store, &root).unwrap();
 
-            // `covered_fn` has a real caller and a reached test despite the
-            // incidental unresolved namesake `dyn_obj.covered_fn()`, so both
-            // `impacted` and `affected_tests` stay Complete.
-            let (impacted_covered, covered_impact_comp) =
-                graph.impacted(&["src/lib.rs::covered_fn".to_string()], 3);
+            let report = dc_regress::blast(&root, &graph, &c1, &c2, 3);
             assert!(
-                !impacted_covered.is_empty(),
-                "expected covered_fn to reach call_covered"
+                report.complete,
+                "unresolved-namesake caveat should not flip blast complete to false: {report:#?}"
             );
             assert!(
-                covered_impact_comp.is_complete(),
-                "incidental UnresolvedAttribution on covered impact walk must stay complete: {covered_impact_comp:?}"
-            );
-
-            let (tests_covered, covered_tests_comp) =
-                graph.affected_tests(&["src/lib.rs::covered_fn".to_string()], 3);
-            assert!(
-                !tests_covered.is_empty(),
-                "expected covered_fn to reach tests/covered_test.rs"
+                report.unavailable.is_empty(),
+                "expected no unavailable entries, got: {:#?}",
+                report.unavailable
             );
             assert!(
-                covered_tests_comp.is_complete(),
-                "incidental UnresolvedAttribution on covered affected_tests walk must stay complete: {covered_tests_comp:?}"
+                report
+                    .walk_caveats
+                    .iter()
+                    .any(|c| c.kind == "unresolved_namesakes"),
+                "expected structured unresolved_namesakes caveat: {:#?}",
+                report.walk_caveats
             );
 
-            // `isolated_fn` has zero resolved callers/tests while having an
-            // unresolved call site naming it (`dyn_obj.isolated_fn()`), so
-            // `impacted` and `affected_tests` must stay Incomplete!
-            let (impacted_isolated, isolated_impact_comp) =
-                graph.impacted(&["src/lib.rs::isolated_fn".to_string()], 3);
-            assert!(impacted_isolated.is_empty());
+            drop(graph);
+            drop(store);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn call_blind_and_not_indexed_seeds_remain_incomplete_not_caveats() {
+            let root = temp_dir("call-blind-seed");
+            fs::create_dir_all(root.join("src")).unwrap();
+            let cfml_v1 =
+                "<cfcomponent>\n  <cffunction name=\"region\">\n  </cffunction>\n</cfcomponent>\n";
+            let cfml_v2 = "<cfcomponent>\n  <cffunction name=\"region\">\n    <cfreturn 1>\n  </cffunction>\n</cfcomponent>\n";
+            let rust_src = "pub fn orphan_fn(x: i32) -> i32 {\n    x + 1\n}\n";
+            fs::write(root.join("src/util.cfc"), cfml_v1).unwrap();
+            fs::write(root.join("src/lib.rs"), rust_src).unwrap();
+
+            git(&root, &["init", "-b", "main"]);
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-m", "initial"]);
+            let c1 = git(&root, &["rev-parse", "HEAD"]);
+
+            fs::write(root.join("src/util.cfc"), cfml_v2).unwrap();
+            git(&root, &["add", "src/util.cfc"]);
+            git(&root, &["commit", "-m", "edit call-blind cfml"]);
+            let c2 = git(&root, &["rev-parse", "HEAD"]);
+
+            // Build a real CFML extraction (clean parse, call-blind language)
+            // with a declared function symbol spanning the file, plus a clean
+            // Rust file whose orphan function genuinely has zero callers.
+            let mut cfml_ext = devmap_extract::extract_file("src/util.cfc", cfml_v2);
+            assert_eq!(cfml_ext.language, "cfml");
             assert!(
-                isolated_impact_comp.is_incomplete(),
-                "UnresolvedAttribution with zero reached callers must be incomplete: {isolated_impact_comp:?}"
+                cfml_ext.is_call_blind(),
+                "fixture assumption: CFML must be call-blind"
+            );
+            let mut cfml_sym = cfml_ext.symbols[0].clone();
+            cfml_sym.name = "region".to_string();
+            cfml_sym.qualified_name = "src/util.cfc::region".to_string();
+            cfml_sym.kind = devmap_extract::model::SymbolKind::Function;
+            cfml_ext.symbols.push(cfml_sym);
+
+            let rust_ext = devmap_extract::extract_file("src/lib.rs", rust_src);
+            assert!(!rust_ext.is_call_blind());
+
+            let extractions = vec![cfml_ext, rust_ext];
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&extractions);
+            let resolution = resolver.resolve_all(&extractions).unwrap();
+            let analysis = devmap_analyze::analyze(&extractions, &resolution);
+
+            let db_path = root.join(".devmap").join("store.sqlite");
+            fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let store = Store::open(&db_path).unwrap();
+            let canon = root.canonicalize().unwrap();
+            store.bind_repo_root(&canon).unwrap();
+            store
+                .save_generation_with_metadata(
+                    &extractions,
+                    &resolution,
+                    &analysis,
+                    GenerationWriteOpts::default(),
+                    &c2,
+                )
+                .unwrap();
+
+            let graph = StoreGraph::new(&store, &root).unwrap();
+
+            // 1. Call-blind seed must stay hard WalkCompleteness::Incomplete
+            //    in both impacted() and affected_tests() — never downgraded to
+            //    a seed_without_inbound_edges caveat.
+            let (_, impact_completeness) = graph.impacted(&["src/util.cfc::region".to_string()], 3);
+            assert!(
+                impact_completeness.is_incomplete(),
+                "call-blind seed must remain Incomplete in impacted(): {impact_completeness:?}"
+            );
+            let (_, tests_completeness) =
+                graph.affected_tests(&["src/util.cfc::region".to_string()], 3);
+            assert!(
+                tests_completeness.is_incomplete(),
+                "call-blind seed must remain Incomplete in affected_tests(): {tests_completeness:?}"
             );
 
-            let (tests_isolated, isolated_tests_comp) =
-                graph.affected_tests(&["src/lib.rs::isolated_fn".to_string()], 3);
-            assert!(tests_isolated.is_empty());
+            // 2. End-to-end blast over the CFML edit must report complete: false
+            //    and no seed_without_inbound_edges caveat.
+            let report = dc_regress::blast(&root, &graph, &c1, &c2, 3);
             assert!(
-                isolated_tests_comp.is_incomplete(),
-                "UnresolvedAttribution with zero reached tests must be incomplete: {isolated_tests_comp:?}"
+                !report.complete,
+                "blast touching a call-blind seed must report complete: false: {report:#?}"
+            );
+            assert!(
+                !report
+                    .walk_caveats
+                    .iter()
+                    .any(|c| c.kind == "seed_without_inbound_edges"),
+                "call-blind seed must not be downgraded into seed_without_inbound_edges caveat: {:#?}",
+                report.walk_caveats
+            );
+
+            // 3. Not-indexed seed must stay hard WalkCompleteness::Incomplete.
+            let (_, missing_completeness) =
+                graph.impacted(&["src/not_indexed.rs::ghost".to_string()], 3);
+            assert!(
+                missing_completeness.is_incomplete(),
+                "not-indexed seed must remain Incomplete: {missing_completeness:?}"
+            );
+
+            // 4. Cleanly call-indexed Rust orphan with 0 inbound callers is
+            //    still downgraded to CompleteWithCaveats (seed_without_inbound_edges).
+            let (_, orphan_completeness) =
+                graph.impacted(&["src/lib.rs::orphan_fn".to_string()], 3);
+            assert!(
+                !orphan_completeness.is_incomplete(),
+                "cleanly call-indexed zero-caller Rust seed should be CompleteWithCaveats: {orphan_completeness:?}"
             );
 
             drop(graph);
