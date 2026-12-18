@@ -217,6 +217,8 @@ mod rust_accuracy_core;
 #[cfg(feature = "parse")]
 mod rust_call_result_unwrap_try_propagation;
 #[cfg(feature = "parse")]
+mod rust_cargo_external_crate_roots;
+#[cfg(feature = "parse")]
 mod rust_cargo_external_roots;
 #[cfg(feature = "parse")]
 mod rust_deref_fields_and_weak_upgrades;

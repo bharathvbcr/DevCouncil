@@ -206,6 +206,7 @@ fn end_to_end() -> Result<(), String> {
         max_file_bytes: 0,
         max_terms_per_document: 0,
         sparse: Some(out.clone()),
+        ..Default::default()
     })?;
     if !built.ok {
         return Err(format!("index build returned ok: false ({built:?})"));
@@ -259,6 +260,7 @@ fn end_to_end() -> Result<(), String> {
         max_file_bytes: 0,
         max_terms_per_document: 0,
         sparse: Some(out),
+        ..Default::default()
     }) {
         Err(err) if err.contains("disagrees") => {
             println!("  ok    a tokenizer disagreement refuses the build");

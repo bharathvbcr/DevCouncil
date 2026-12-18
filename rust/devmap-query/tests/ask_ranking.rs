@@ -985,6 +985,7 @@ fn runtime_hybrid_fusion_surfaces_body_text_honors_scope_and_degrades_when_lexic
         max_file_bytes: 0,
         max_terms_per_document: 0,
         sparse: None,
+        ..Default::default()
     })
     .expect("dc_grep::build_index");
     assert!(index_resp.ok, "{index_resp:?}");
