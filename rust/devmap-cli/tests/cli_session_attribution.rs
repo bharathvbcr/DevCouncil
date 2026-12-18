@@ -29,9 +29,24 @@ fn scratch(label: &str) -> (PathBuf, PathBuf) {
     (repo, home)
 }
 
+/// The caller's `PATH` without any directory that holds a `devmap`.
+///
+/// `doctor` compares the running binary with every `devmap` it finds on
+/// `PATH`, and `--fail-on-warnings` turns a skew (or a hash it could not finish
+/// inside its budget) into a failure. These tests are about session telemetry,
+/// so an installed `devmap` on the developer's `PATH` (which `ci:local`'s
+/// selector step requires) must not decide them.
+fn path_without_installed_devmap() -> std::ffi::OsString {
+    let exe = format!("devmap{}", std::env::consts::EXE_SUFFIX);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(std::env::split_paths(&path).filter(|dir| !dir.join(&exe).exists()))
+        .expect("PATH entries came from split_paths")
+}
+
 fn devmap_cmd(repo: &Path, home: &Path, session_id: Option<&str>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_devmap"));
     cmd.current_dir(repo)
+        .env("PATH", path_without_installed_devmap())
         .env("HOME", home)
         .env("XDG_STATE_HOME", home.join("state"))
         .env("DEVMAP_LOG_DIR", home.join("logs"))
