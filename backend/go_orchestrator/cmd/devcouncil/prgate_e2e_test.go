@@ -1718,3 +1718,172 @@ esac
 		t.Fatalf("outside_every_symbol --strict-unattributed exit=%d want 2\nstdout=%s", code6, stdout6.String())
 	}
 }
+
+func TestPRGateE2EActionEnforcementFlags(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run(x int) int {\n\tif x > 0 {\n\t\treturn x\n\t}\n\treturn 0\n}\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	makeActionBinDir := func(blastJSON, dcverifyReply string) string {
+		t.Helper()
+		binDir := t.TempDir()
+		dmScript := `#!/bin/sh
+if [ "$1" = "--json" ]; then shift; fi
+case "$1" in
+  manifest) echo "Usage: devmap manifest --graph-output PATH"; exit 0 ;;
+  build) echo '{"nodes":2,"edges":1}'; exit 0 ;;
+  status) echo '{"db_path":".devcouncil/codeintel/devmap.sqlite","generation_id":1,"node_count":2,"edge_count":1,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":29,"expected_schema_version":29,"reader_ready":true,"query_ready":true}'; exit 0 ;;
+  blast) printf '%s\n' '` + blastJSON + `'; exit 0 ;;
+` + prGateFakeDevmapAnalysisCases(base, head) + prGateFakeDevmapRangeCases(base, head) + `  *) exit 1 ;;
+esac
+`
+		if err := os.WriteFile(filepath.Join(binDir, "devmap"), []byte(dmScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dcvSrc := makeFakeDCVerifyForPRGate(t, dcverifyReply)
+		dcvBytes, err := os.ReadFile(dcvSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "dcverify"), dcvBytes, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return binDir
+	}
+
+	readActionReport := func(outDir string) prgate.Report {
+		t.Helper()
+		var rep prgate.Report
+		if err := json.Unmarshal([]byte(mustReadFile(t, filepath.Join(outDir, "pr-gate.json"))), &rep); err != nil {
+			t.Fatalf("unmarshal pr-gate.json: %v", err)
+		}
+		return rep
+	}
+
+	runAction := func(binDir string, extra ...string) (int, prgate.Report) {
+		t.Helper()
+		outDir := t.TempDir()
+		t.Setenv("GITHUB_OUTPUT", filepath.Join(t.TempDir(), "gh_output.txt"))
+		t.Setenv("GITHUB_STEP_SUMMARY", "")
+		args := []string{
+			"pr-gate", "action",
+			"--mode", "enforce",
+			"--repo", repo,
+			"--workspace", repo,
+			"--bin-dir", binDir,
+			"--base", base,
+			"--head", head,
+			"--out-dir", outDir,
+			"--post-comment", "false",
+			"--post-status", "false",
+		}
+		args = append(args, extra...)
+		_, restoreOut := swapStdout(t)
+		stderr, restoreErr := swapStderr(t)
+		code := dispatch(args)
+		restoreErr()
+		restoreOut()
+		if _, err := os.Stat(filepath.Join(outDir, "pr-gate.json")); err != nil {
+			t.Fatalf("expected pr-gate.json to be written (exit=%d)\nstderr=%s", code, stderr.String())
+		}
+		return code, readActionReport(outDir)
+	}
+
+	cleanBlast := `{"change":"` + base + `..` + head + `","complete":true,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[{"file_path":"app.go","qualified_name":"app.go::Run","start_line":2,"end_line":7}],"impacted":[],"tests":[],"unattributed":[],"unavailable":[]}`
+
+	// 1. Diff coverage enforcement via pr-gate action (2 of 4 added lines uncovered => 0.50 ratio).
+	covGapDCVerify := `{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["app.go"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[{"path":"app.go","added_lines":4,"uncovered_lines":[4,5]}],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":4,"substantive_lines":4,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":4,"substantive_lines":4}]}}`
+	covBinDir := makeActionBinDir(cleanBlast, covGapDCVerify)
+	covProfile := filepath.Join(t.TempDir(), "coverage.out")
+	if err := os.WriteFile(covProfile, []byte("mode: set\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1a. Default (omitting --enforce-coverage) preserves backward compatibility: non-blocking, exit 0.
+	codeDefaultCov, repDefaultCov := runAction(covBinDir, "--coverage", covProfile)
+	if codeDefaultCov != prgate.ExitPass {
+		t.Fatalf("default action with uncovered lines exit=%d want 0 (report=%+v)", codeDefaultCov, repDefaultCov)
+	}
+	foundAdvisoryCov := false
+	for _, f := range repDefaultCov.Findings {
+		if f.GapType == "diff_not_exercised" && !f.Blocking && f.Path == "app.go" {
+			foundAdvisoryCov = true
+		}
+	}
+	if !foundAdvisoryCov {
+		t.Fatalf("expected non-blocking diff_not_exercised finding by default, got %+v", repDefaultCov.Findings)
+	}
+
+	// 1b. --enforce-coverage true blocks uncovered added lines and exits 1.
+	codeEnforceCov, repEnforceCov := runAction(covBinDir, "--coverage", covProfile, "--enforce-coverage", "true")
+	if codeEnforceCov != prgate.ExitFail {
+		t.Fatalf("--enforce-coverage true exit=%d want 1 (report=%+v)", codeEnforceCov, repEnforceCov)
+	}
+	if repEnforceCov.Outcome != prgate.OutcomeFailure {
+		t.Fatalf("--enforce-coverage true outcome=%q want failure", repEnforceCov.Outcome)
+	}
+	foundBlockingCov := false
+	for _, f := range repEnforceCov.Findings {
+		if f.GapType == "diff_not_exercised" && f.Blocking && f.Path == "app.go" {
+			foundBlockingCov = true
+		}
+	}
+	if !foundBlockingCov {
+		t.Fatalf("expected blocking diff_not_exercised finding with --enforce-coverage true, got %+v", repEnforceCov.Findings)
+	}
+
+	// 1c. --min-coverage-ratio 0.80 blocks 50% diff coverage (exit 1).
+	codeBelowRatio, _ := runAction(covBinDir, "--coverage", covProfile, "--enforce-coverage", "true", "--min-coverage-ratio", "0.80")
+	if codeBelowRatio != prgate.ExitFail {
+		t.Fatalf("--min-coverage-ratio 0.80 on 50%% coverage exit=%d want 1", codeBelowRatio)
+	}
+
+	// 1d. --min-coverage-ratio 0.50 allows 50% diff coverage (exit 0).
+	codeMeetsRatio, _ := runAction(covBinDir, "--coverage", covProfile, "--enforce-coverage", "true", "--min-coverage-ratio", "0.50")
+	if codeMeetsRatio != prgate.ExitPass {
+		t.Fatalf("--min-coverage-ratio 0.50 on 50%% coverage exit=%d want 0", codeMeetsRatio)
+	}
+
+	// 2. strict-unattributed in pr-gate action.
+	outsideBlast := `{"change":"` + base + `..` + head + `","complete":false,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[],"impacted":[],"tests":[],"unattributed":[{"path":"app.go","reason":{"kind":"outside_every_symbol"}}],"unavailable":[{"kind":"change_unattributed"}]}`
+	outsideBinDir := makeActionBinDir(outsideBlast, e2eCleanDCVerify)
+
+	codeOutsideDefault, _ := runAction(outsideBinDir)
+	if codeOutsideDefault != prgate.ExitPass {
+		t.Fatalf("outside_every_symbol default in action exit=%d want 0", codeOutsideDefault)
+	}
+	codeOutsideStrict, _ := runAction(outsideBinDir, "--strict-unattributed", "true")
+	if codeOutsideStrict != prgate.ExitError {
+		t.Fatalf("outside_every_symbol --strict-unattributed true in action exit=%d want 2", codeOutsideStrict)
+	}
+
+	// 3. full-suite-verified in pr-gate action.
+	truncBlast := `{"change":"` + base + `..` + head + `","complete":false,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[{"file_path":"app.go","qualified_name":"app.go::Run","start_line":2,"end_line":7}],"impacted":[],"tests":[],"unattributed":[],"unavailable":[{"kind":"impact_incomplete","depth":3,"reached":250}]}`
+	truncBinDir := makeActionBinDir(truncBlast, e2eCleanDCVerify)
+
+	codeTruncDefault, _ := runAction(truncBinDir)
+	if codeTruncDefault != prgate.ExitError {
+		t.Fatalf("impact_incomplete without --full-suite-verified in action exit=%d want 2", codeTruncDefault)
+	}
+	codeTruncVerified, repTruncVerified := runAction(truncBinDir, "--full-suite-verified", head)
+	if codeTruncVerified != prgate.ExitPass {
+		t.Fatalf("impact_incomplete with --full-suite-verified <head> in action exit=%d want 0 (report=%+v)", codeTruncVerified, repTruncVerified)
+	}
+	if repTruncVerified.Outcome != prgate.OutcomeSuccess || !repTruncVerified.FullSuiteVerified || repTruncVerified.FullSuiteFallback != prgate.FullSuiteFallbackApplied {
+		t.Fatalf("fallback report = %+v", repTruncVerified)
+	}
+	codeTruncWrongSHA, _ := runAction(truncBinDir, "--full-suite-verified", strings.Repeat("a", 40))
+	if codeTruncWrongSHA != prgate.ExitError {
+		t.Fatalf("impact_incomplete with mismatched --full-suite-verified in action exit=%d want 2", codeTruncWrongSHA)
+	}
+}
