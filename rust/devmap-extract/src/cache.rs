@@ -1211,7 +1211,12 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// carries those generic `ReferenceKind::Type` entries and type-parameter
 /// `scope_locals` rows, which would remain in warm caches as `LocalBinding`
 /// noise without a bump.
-/// v139 extracts Svelte 5 rune generic type arguments (`$state<T>`,
+/// v139 routes standalone HTML `<script>` blocks through `embedded::merge_embedded_scripts_from_text`
+/// (JS/TS/TSX grammars) and synthesizes `ExtractedImport` records for static
+/// repository-local `<script src="...">` attributes (filtering external URLs,
+/// data URIs, virtual paths, and template interpolations). A v138 HTML payload
+/// omits all embedded script symbols, calls, and `src` imports.
+/// v140 extracts Svelte 5 rune generic type arguments (`$state<T>`,
 /// `$state.raw<T>`, `$derived<T>`) when no explicit `: Type` annotation is
 /// present, unwraps transparent Svelte 5 rune calls (`$state(...)`,
 /// `$state.raw(...)`, `$derived(...)`, `untrack(...)`) so `assigned_to` and
@@ -1219,10 +1224,10 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// property types from typed `$props()` object destructuring (`Props` and
 /// inline object types), and populates `LocalBinding.element_of` for Svelte
 /// template `{#each}` item bindings (leaving index and destructured bindings
-/// with `element_of: None`). A v138 Svelte payload omits those rune types,
+/// with `element_of: None`). A v139 Svelte payload omits those rune types,
 /// unwrapped initializers, general `$props()` types, and `{#each}` element
 /// links.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "139";
+pub const EXTRACTION_SCHEMA_VERSION: &str = "140";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

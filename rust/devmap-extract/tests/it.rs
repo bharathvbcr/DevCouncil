@@ -94,6 +94,8 @@ mod file_liveness_eligibility;
 mod grammar_matrix;
 #[cfg(feature = "parse")]
 mod heritage;
+#[cfg(feature = "parse")]
+mod html_embedded_scripts;
 mod ignore_rule_tolerance;
 #[cfg(feature = "parse")]
 mod js_object_facts;
