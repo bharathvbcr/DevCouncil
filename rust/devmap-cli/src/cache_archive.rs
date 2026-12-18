@@ -12,14 +12,25 @@
 //!   backslashes, duplicate paths, or oversized payloads.
 
 use std::collections::BTreeSet;
+use std::io::{self, Read, Write};
 use std::sync::atomic::{compiler_fence, Ordering};
 
 use anyhow::{anyhow, bail, ensure, Result};
 use sha2::{Digest, Sha256};
 
-/// Hard ceiling (256 MiB) on compressed archive input, decompressed tar stream,
-/// and total extracted payload bytes.
+/// Hard ceiling (256 MiB) on legacy DMC1 / `.tar.gz` compressed archive input,
+/// decompressed tar stream, and total extracted payload bytes.
 pub const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Default hard ceiling (1 GiB) on compressed streaming DMC2 containers.
+pub const MAX_DMC2_COMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Default hard ceiling (4 GiB) on decompressed tar streams extracted from
+/// streaming DMC2 containers.
+pub const MAX_DMC2_UNCOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Default zstd compression level for streaming DMC2 archives.
+pub const DMC2_ZSTD_LEVEL: i32 = 3;
 
 /// Cache manifest format version written and accepted by this binary.
 pub const CACHE_FORMAT_VERSION: u32 = 1;
@@ -1468,6 +1479,827 @@ pub fn decrypt_cache_archive(
     chacha20_poly1305_open(subkey.as_bytes(), &nonce, &aad, ct_and_tag)
 }
 
+// ---------------------------------------------------------------------------
+// Streaming USTAR Tar, Bounded Reader, and Streaming DMC2 (zstd + chunked AEAD)
+// ---------------------------------------------------------------------------
+
+/// Magic header for streaming chunked AEAD DevMap cache containers (`DMC2`).
+pub const DMC2_MAGIC: &[u8; 4] = b"DMC2";
+/// Container format version byte for `DMC2`.
+pub const DMC2_VERSION: u8 = 2;
+/// Default plaintext chunk size (1 MiB) for `DMC2` AEAD chunks.
+pub const DMC2_DEFAULT_CHUNK_SIZE: u32 = 1024 * 1024;
+/// Minimum allowed `DMC2` chunk size (4 KiB).
+pub const DMC2_MIN_CHUNK_SIZE: u32 = 4 * 1024;
+/// Maximum allowed `DMC2` chunk size (16 MiB) to bound reader allocation.
+pub const DMC2_MAX_CHUNK_SIZE: u32 = 16 * 1024 * 1024;
+/// 12-byte ChaCha20-Poly1305 stream nonce length.
+pub const DMC2_NONCE_LEN: usize = 12;
+/// 16-byte Poly1305 authentication tag length.
+pub const DMC2_TAG_LEN: usize = 16;
+/// Fixed header length: `b"DMC2"` (4) || `version` (1) || `chunk_size` (4) || `stream_nonce` (12).
+pub const DMC2_HEADER_LEN: usize = 4 + 1 + 4 + DMC2_NONCE_LEN;
+/// Per-chunk frame header: `flags` (1) || `ct_len` (4).
+const DMC2_CHUNK_HEADER_LEN: usize = 1 + 4;
+/// Domain-separation prefix for `DMC2` AEAD AAD and HKDF `info`.
+pub const DMC2_DOMAIN_PREFIX: &[u8] = b"devmap-cache/v2\0";
+/// HKDF-SHA256 salt for deriving the per-repo `DMC2` AEAD subkey.
+const DMC2_HKDF_SALT: &[u8] = b"devmap-cache-hkdf-v2";
+
+/// Returns `true` when `bytes` begins with the `DMC2` container magic.
+pub fn is_dmc2_container(bytes: &[u8]) -> bool {
+    bytes.starts_with(DMC2_MAGIC)
+}
+
+/// Returns `true` when `bytes` begins with either `DMC1` or `DMC2` magic.
+pub fn is_encrypted_container(bytes: &[u8]) -> bool {
+    is_dmc1_container(bytes) || is_dmc2_container(bytes)
+}
+
+/// Derive the 32-byte `DMC2` ChaCha20-Poly1305 subkey via RFC 5869 HKDF-SHA256.
+pub fn derive_dmc2_subkey(key_material: &[u8], repo_root_hash: &str) -> Result<ZeroizingKey32> {
+    ensure!(
+        !key_material.is_empty(),
+        "cache encryption key material must not be empty"
+    );
+    ensure!(
+        !repo_root_hash.is_empty(),
+        "repo_root_hash must not be empty for cache key derivation"
+    );
+    let mut info = Vec::with_capacity(DMC2_DOMAIN_PREFIX.len() + repo_root_hash.len());
+    info.extend_from_slice(DMC2_DOMAIN_PREFIX);
+    info.extend_from_slice(repo_root_hash.as_bytes());
+    let mut subkey = [0u8; 32];
+    hkdf_sha256(DMC2_HKDF_SALT, key_material, &info, &mut subkey)?;
+    Ok(ZeroizingKey32(subkey))
+}
+
+/// Deterministically derive the 12-byte chunk nonce by XORing the 64-bit
+/// little-endian `chunk_index` into bytes `4..12` of `stream_nonce`.
+pub fn dmc2_chunk_nonce(stream_nonce: &[u8; DMC2_NONCE_LEN], chunk_index: u64) -> [u8; 12] {
+    let mut nonce = *stream_nonce;
+    let idx_bytes = chunk_index.to_le_bytes();
+    for i in 0..8 {
+        nonce[4 + i] ^= idx_bytes[i];
+    }
+    nonce
+}
+
+/// Build the per-chunk `DMC2` AEAD AAD binding `repo_root_hash`, `chunk_size`,
+/// `stream_nonce`, `chunk_index`, and `is_final`.
+pub fn build_dmc2_chunk_aad(
+    repo_root_hash: &str,
+    chunk_size: u32,
+    stream_nonce: &[u8; DMC2_NONCE_LEN],
+    chunk_index: u64,
+    is_final: bool,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        DMC2_DOMAIN_PREFIX.len() + repo_root_hash.len() + 1 + 4 + DMC2_NONCE_LEN + 8 + 1,
+    );
+    aad.extend_from_slice(DMC2_DOMAIN_PREFIX);
+    aad.extend_from_slice(repo_root_hash.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(&chunk_size.to_le_bytes());
+    aad.extend_from_slice(stream_nonce);
+    aad.extend_from_slice(&chunk_index.to_le_bytes());
+    aad.push(u8::from(is_final));
+    aad
+}
+
+/// Streaming `DMC2` chunked AEAD writer.
+pub struct Dmc2Writer<W: Write> {
+    inner: Option<W>,
+    subkey: ZeroizingKey32,
+    repo_root_hash: String,
+    stream_nonce: [u8; DMC2_NONCE_LEN],
+    chunk_size: u32,
+    chunk_index: u64,
+    buf: Vec<u8>,
+    max_compressed_bytes: u64,
+    written_compressed_bytes: u64,
+    finished: bool,
+}
+
+impl<W: Write> Dmc2Writer<W> {
+    pub fn new(
+        mut writer: W,
+        key_material: &[u8],
+        repo_root_hash: &str,
+        chunk_size: u32,
+        max_compressed_bytes: u64,
+    ) -> Result<Self> {
+        ensure!(
+            (DMC2_MIN_CHUNK_SIZE..=DMC2_MAX_CHUNK_SIZE).contains(&chunk_size),
+            "DMC2 chunk_size {chunk_size} out of allowed range ({DMC2_MIN_CHUNK_SIZE}..={DMC2_MAX_CHUNK_SIZE})"
+        );
+        ensure!(
+            (DMC2_HEADER_LEN as u64) <= max_compressed_bytes,
+            "DMC2 max_compressed_bytes ({max_compressed_bytes}) smaller than header ({DMC2_HEADER_LEN})"
+        );
+        let subkey = derive_dmc2_subkey(key_material, repo_root_hash)?;
+        let mut stream_nonce = [0u8; DMC2_NONCE_LEN];
+        csprng_fill(&mut stream_nonce)?;
+
+        let mut header = [0u8; DMC2_HEADER_LEN];
+        header[0..4].copy_from_slice(DMC2_MAGIC);
+        header[4] = DMC2_VERSION;
+        header[5..9].copy_from_slice(&chunk_size.to_le_bytes());
+        header[9..21].copy_from_slice(&stream_nonce);
+        writer.write_all(&header)?;
+
+        Ok(Self {
+            inner: Some(writer),
+            subkey,
+            repo_root_hash: repo_root_hash.to_string(),
+            stream_nonce,
+            chunk_size,
+            chunk_index: 0,
+            buf: Vec::with_capacity(chunk_size as usize),
+            max_compressed_bytes,
+            written_compressed_bytes: DMC2_HEADER_LEN as u64,
+            finished: false,
+        })
+    }
+
+    fn emit_chunk(&mut self, plaintext: &[u8], is_final: bool) -> io::Result<()> {
+        let nonce = dmc2_chunk_nonce(&self.stream_nonce, self.chunk_index);
+        let aad = build_dmc2_chunk_aad(
+            &self.repo_root_hash,
+            self.chunk_size,
+            &self.stream_nonce,
+            self.chunk_index,
+            is_final,
+        );
+        let ct_and_tag = chacha20_poly1305_seal(self.subkey.as_bytes(), &nonce, &aad, plaintext)
+            .map_err(io::Error::other)?;
+        let ct_len = plaintext.len() as u32;
+        let frame_len = (DMC2_CHUNK_HEADER_LEN as u64)
+            .checked_add(ct_and_tag.len() as u64)
+            .ok_or_else(|| io::Error::other("DMC2 frame size overflow"))?;
+        let new_total = self
+            .written_compressed_bytes
+            .checked_add(frame_len)
+            .ok_or_else(|| io::Error::other("DMC2 compressed size overflow"))?;
+        if new_total > self.max_compressed_bytes {
+            return Err(io::Error::other(format!(
+                "encrypted DMC2 cache archive ({new_total} bytes) exceeds maximum allowed size ({} bytes)",
+                self.max_compressed_bytes
+            )));
+        }
+        let writer = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| io::Error::other("DMC2 writer already finished"))?;
+        let mut hdr = [0u8; DMC2_CHUNK_HEADER_LEN];
+        hdr[0] = u8::from(is_final);
+        hdr[1..5].copy_from_slice(&ct_len.to_le_bytes());
+        writer.write_all(&hdr)?;
+        writer.write_all(&ct_and_tag)?;
+        self.written_compressed_bytes = new_total;
+        self.chunk_index = self
+            .chunk_index
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("DMC2 chunk index overflow"))?;
+        Ok(())
+    }
+
+    /// Flush the final authenticated chunk (`is_final = true`) and return the
+    /// underlying writer.
+    pub fn finish(mut self) -> Result<W> {
+        ensure!(!self.finished, "DMC2 writer already finished");
+        let chunk_cap = self.chunk_size as usize;
+        while self.buf.len() > chunk_cap {
+            let mut chunk: Vec<u8> = self.buf.drain(..chunk_cap).collect();
+            let res = self.emit_chunk(&chunk, false);
+            zeroize_bytes(&mut chunk);
+            res?;
+        }
+        let mut final_chunk = std::mem::take(&mut self.buf);
+        let res = self.emit_chunk(&final_chunk, true);
+        zeroize_bytes(&mut final_chunk);
+        res?;
+
+        let mut writer = self
+            .inner
+            .take()
+            .ok_or_else(|| anyhow!("DMC2 writer missing inner sink"))?;
+        writer.flush()?;
+        self.finished = true;
+        Ok(writer)
+    }
+}
+
+impl<W: Write> Write for Dmc2Writer<W> {
+    fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+        if self.finished {
+            return Err(io::Error::other("cannot write to finished DMC2 writer"));
+        }
+        self.buf.extend_from_slice(src);
+        let chunk_cap = self.chunk_size as usize;
+        while self.buf.len() > chunk_cap {
+            let mut chunk: Vec<u8> = self.buf.drain(..chunk_cap).collect();
+            let res = self.emit_chunk(&chunk, false);
+            zeroize_bytes(&mut chunk);
+            res?;
+        }
+        Ok(src.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(w) = self.inner.as_mut() {
+            w.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write> Drop for Dmc2Writer<W> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.buf);
+    }
+}
+
+/// Streaming `DMC2` chunked AEAD reader.
+pub struct Dmc2Reader<R: Read> {
+    inner: R,
+    subkey: ZeroizingKey32,
+    repo_root_hash: String,
+    stream_nonce: [u8; DMC2_NONCE_LEN],
+    chunk_size: u32,
+    chunk_index: u64,
+    plain_buf: Vec<u8>,
+    plain_pos: usize,
+    max_compressed_bytes: u64,
+    read_compressed_bytes: u64,
+    eof: bool,
+}
+
+impl<R: Read> Dmc2Reader<R> {
+    pub fn new(
+        mut reader: R,
+        key_material: &[u8],
+        repo_root_hash: &str,
+        max_compressed_bytes: u64,
+    ) -> Result<Self> {
+        let mut header = [0u8; DMC2_HEADER_LEN];
+        reader
+            .read_exact(&mut header)
+            .map_err(|_| anyhow!("truncated DMC2 cache archive header"))?;
+        ensure!(
+            &header[0..4] == DMC2_MAGIC,
+            "cache archive is not an encrypted DMC2 container"
+        );
+        ensure!(
+            header[4] == DMC2_VERSION,
+            "unsupported DMC2 container version {} (expected {DMC2_VERSION})",
+            header[4]
+        );
+        let chunk_size = u32::from_le_bytes([header[5], header[6], header[7], header[8]]);
+        ensure!(
+            (DMC2_MIN_CHUNK_SIZE..=DMC2_MAX_CHUNK_SIZE).contains(&chunk_size),
+            "DMC2 chunk_size {chunk_size} out of allowed range ({DMC2_MIN_CHUNK_SIZE}..={DMC2_MAX_CHUNK_SIZE})"
+        );
+        ensure!(
+            (DMC2_HEADER_LEN as u64) <= max_compressed_bytes,
+            "encrypted DMC2 cache archive exceeds maximum allowed size ({max_compressed_bytes} bytes)"
+        );
+        let stream_nonce: [u8; DMC2_NONCE_LEN] = header[9..21]
+            .try_into()
+            .map_err(|_| anyhow!("invalid DMC2 stream nonce"))?;
+        let subkey = derive_dmc2_subkey(key_material, repo_root_hash)?;
+
+        Ok(Self {
+            inner: reader,
+            subkey,
+            repo_root_hash: repo_root_hash.to_string(),
+            stream_nonce,
+            chunk_size,
+            chunk_index: 0,
+            plain_buf: Vec::new(),
+            plain_pos: 0,
+            max_compressed_bytes,
+            read_compressed_bytes: DMC2_HEADER_LEN as u64,
+            eof: false,
+        })
+    }
+
+    fn read_next_chunk(&mut self) -> io::Result<()> {
+        if self.eof {
+            return Ok(());
+        }
+        let mut hdr = [0u8; DMC2_CHUNK_HEADER_LEN];
+        let mut got = 0usize;
+        while got < hdr.len() {
+            match self.inner.read(&mut hdr[got..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated DMC2 stream (missing final chunk)",
+                    ));
+                }
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        let flags = hdr[0];
+        let is_final = match flags {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid DMC2 chunk flags {other:#x}"),
+                ));
+            }
+        };
+        let ct_len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+        if ct_len > self.chunk_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "DMC2 chunk length ({ct_len}) exceeds header chunk_size ({})",
+                    self.chunk_size
+                ),
+            ));
+        }
+        if ct_len == 0 && !is_final {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid empty non-final DMC2 chunk",
+            ));
+        }
+        let ct_and_tag_len = (ct_len as usize)
+            .checked_add(DMC2_TAG_LEN)
+            .ok_or_else(|| io::Error::other("DMC2 chunk length overflow"))?;
+        let frame_len = (DMC2_CHUNK_HEADER_LEN as u64)
+            .checked_add(ct_and_tag_len as u64)
+            .ok_or_else(|| io::Error::other("DMC2 frame length overflow"))?;
+        let new_total = self
+            .read_compressed_bytes
+            .checked_add(frame_len)
+            .ok_or_else(|| io::Error::other("DMC2 compressed size overflow"))?;
+        if new_total > self.max_compressed_bytes {
+            return Err(io::Error::other(format!(
+                "encrypted DMC2 cache archive ({new_total} bytes) exceeds maximum allowed size ({} bytes)",
+                self.max_compressed_bytes
+            )));
+        }
+        let mut ct_and_tag = vec![0u8; ct_and_tag_len];
+        self.inner.read_exact(&mut ct_and_tag).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated DMC2 chunk payload or tag",
+            )
+        })?;
+        self.read_compressed_bytes = new_total;
+
+        let nonce = dmc2_chunk_nonce(&self.stream_nonce, self.chunk_index);
+        let aad = build_dmc2_chunk_aad(
+            &self.repo_root_hash,
+            self.chunk_size,
+            &self.stream_nonce,
+            self.chunk_index,
+            is_final,
+        );
+        let plain = chacha20_poly1305_open(self.subkey.as_bytes(), &nonce, &aad, &ct_and_tag)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+
+        zeroize_bytes(&mut self.plain_buf);
+        self.plain_buf = plain;
+        self.plain_pos = 0;
+        self.chunk_index = self
+            .chunk_index
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("DMC2 chunk index overflow"))?;
+
+        if is_final {
+            // Verify zero trailing bytes exist after the final chunk.
+            let mut probe = [0u8; 1];
+            loop {
+                match self.inner.read(&mut probe) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        zeroize_bytes(&mut self.plain_buf);
+                        self.plain_buf.clear();
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected trailing bytes after DMC2 final chunk",
+                        ));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            self.eof = true;
+        }
+        Ok(())
+    }
+
+    /// Verify that the final-chunk AEAD tag has been authenticated and that no
+    /// unconsumed plaintext or trailing ciphertext bytes remain in the stream.
+    pub fn verify_stream_eof(&mut self) -> Result<()> {
+        ensure!(
+            self.plain_pos == self.plain_buf.len(),
+            "unexpected trailing plaintext bytes after zstd frame in DMC2 stream"
+        );
+        while !self.eof {
+            self.read_next_chunk()?;
+            ensure!(
+                self.plain_buf.is_empty(),
+                "unexpected trailing plaintext bytes after zstd frame in DMC2 stream"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for Dmc2Reader<R> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        while self.plain_pos >= self.plain_buf.len() {
+            if self.eof {
+                return Ok(0);
+            }
+            self.read_next_chunk()?;
+        }
+        let avail = &self.plain_buf[self.plain_pos..];
+        let take = avail.len().min(dst.len());
+        dst[..take].copy_from_slice(&avail[..take]);
+        self.plain_pos += take;
+        Ok(take)
+    }
+}
+
+impl<R: Read> Drop for Dmc2Reader<R> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.plain_buf);
+    }
+}
+
+/// Reader wrapper that enforces a hard upper bound on total bytes read,
+/// aborting immediately on overflow (e.g. zstd decompression bombs).
+pub struct BoundedReader<R: Read> {
+    inner: R,
+    max_bytes: u64,
+    bytes_read: u64,
+}
+
+impl<R: Read> BoundedReader<R> {
+    pub fn new(inner: R, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            max_bytes,
+            bytes_read: 0,
+        }
+    }
+
+    pub fn into_inner(self) -> R {
+        self.inner
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.bytes_read >= self.max_bytes {
+            // Probe 1 byte to distinguish clean EOF from exceeding max_bytes.
+            let mut probe = [0u8; 1];
+            let n = self.inner.read(&mut probe)?;
+            if n == 0 {
+                return Ok(0);
+            }
+            return Err(io::Error::other(format!(
+                "decompressed cache archive exceeds maximum allowed size of {} bytes",
+                self.max_bytes
+            )));
+        }
+        let remaining = (self.max_bytes - self.bytes_read) as usize;
+        let cap = buf.len().min(remaining);
+        let n = self.inner.read(&mut buf[..cap])?;
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+/// Streaming deterministic USTAR tar writer (zero mtime/uid/gid, mode 0644).
+pub struct StreamingTarWriter<W: Write> {
+    writer: W,
+    seen: BTreeSet<String>,
+}
+
+impl<W: Write> StreamingTarWriter<W> {
+    pub fn new(writer: W) -> Self {
+        Self {
+            writer,
+            seen: BTreeSet::new(),
+        }
+    }
+
+    /// Write a regular file entry from an in-memory byte slice.
+    pub fn write_entry_bytes(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        let mut cursor = io::Cursor::new(data);
+        self.write_entry_from_reader(path, data.len() as u64, &mut cursor)
+    }
+
+    /// Stream a regular file entry of exact `size` bytes from `reader`.
+    pub fn write_entry_from_reader<R: Read>(
+        &mut self,
+        path: &str,
+        size: u64,
+        reader: &mut R,
+    ) -> Result<()> {
+        validate_archive_entry_path(path)?;
+        ensure!(
+            self.seen.insert(path.to_string()),
+            "duplicate entry path in cache archive: {path:?}"
+        );
+        let (prefix, name) = split_ustar_name(path)?;
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        write_octal(&mut header[100..108], 0o644)?;
+        write_octal(&mut header[108..116], 0)?;
+        write_octal(&mut header[116..124], 0)?;
+        write_octal(&mut header[124..136], size)?;
+        write_octal(&mut header[136..148], 0)?;
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        if !prefix.is_empty() {
+            header[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+        }
+        let cksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let cksum_str = format!("{cksum:06o}\0 ");
+        header[148..156].copy_from_slice(cksum_str.as_bytes());
+
+        self.writer.write_all(&header)?;
+
+        let mut buf = [0u8; 64 * 1024];
+        let mut remaining = size;
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            let n = match reader.read(&mut buf[..want]) {
+                Ok(0) => bail!("unexpected EOF while streaming tar entry {path:?}"),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            self.writer.write_all(&buf[..n])?;
+            remaining -= n as u64;
+        }
+        // Verify source did not grow unexpectedly past declared size.
+        let mut extra = [0u8; 1];
+        loop {
+            match reader.read(&mut extra) {
+                Ok(0) => break,
+                Ok(_) => bail!("source file grew past declared size while packing {path:?}"),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        let rem = (size % 512) as usize;
+        if rem != 0 {
+            let pad = [0u8; 512];
+            self.writer.write_all(&pad[..512 - rem])?;
+        }
+        Ok(())
+    }
+
+    /// Write the two 512-byte EOF zero blocks, flush, and return the inner writer.
+    pub fn finish(mut self) -> Result<W> {
+        self.writer.write_all(&[0u8; 1024])?;
+        self.writer.flush()?;
+        Ok(self.writer)
+    }
+}
+
+fn read_tar_block<R: Read>(reader: &mut R, block: &mut [u8; 512]) -> Result<usize> {
+    let mut got = 0usize;
+    while got < 512 {
+        match reader.read(&mut block[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(got)
+}
+
+/// Strictly stream-parse a USTAR tar archive, failing closed on symlinks,
+/// hardlinks, devices, extended headers, path traversal, absolute paths,
+/// duplicates, non-zero trailing data, or total decompressed/payload bytes
+/// exceeding `max_decompressed_bytes`.
+pub fn read_tar_strict_streaming<R: Read, F>(
+    reader: R,
+    max_decompressed_bytes: u64,
+    mut on_entry: F,
+) -> Result<R>
+where
+    F: FnMut(&str, u64, &mut dyn Read) -> Result<()>,
+{
+    let mut bounded = BoundedReader::new(reader, max_decompressed_bytes);
+    let mut total_payload = 0u64;
+    let mut seen = BTreeSet::new();
+    let mut header = [0u8; 512];
+
+    loop {
+        let got = read_tar_block(&mut bounded, &mut header)?;
+        if got == 0 {
+            break;
+        }
+        ensure!(
+            got == 512,
+            "tar archive length is not a multiple of 512 bytes (trailing {got} bytes)"
+        );
+
+        if header.iter().all(|&b| b == 0) {
+            // End-of-archive marker: verify every remaining byte is zero.
+            let mut drain = [0u8; 64 * 1024];
+            loop {
+                let n = match bounded.read(&mut drain) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                ensure!(
+                    drain[..n].iter().all(|&b| b == 0),
+                    "refusing non-zero trailing data after tar end-of-archive marker"
+                );
+            }
+            break;
+        }
+
+        let expected_cksum = parse_octal_field(&header[148..156])?;
+        let mut computed_cksum: u64 = 0;
+        for (i, &b) in header.iter().enumerate() {
+            computed_cksum += if (148..156).contains(&i) {
+                u64::from(b' ')
+            } else {
+                u64::from(b)
+            };
+        }
+        ensure!(
+            computed_cksum == expected_cksum,
+            "tar header checksum mismatch (expected {expected_cksum:#o}, got {computed_cksum:#o})"
+        );
+
+        let name = read_cstr(&header[0..100])?;
+        let prefix = read_cstr(&header[345..500])?;
+        let full_path = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let typeflag = header[156];
+        let linkname = read_cstr(&header[157..257])?;
+        let size = parse_octal_field(&header[124..136])?;
+
+        match typeflag {
+            b'2' => bail!("refusing symlink entry in cache archive: {full_path:?}"),
+            b'1' => bail!("refusing hardlink entry in cache archive: {full_path:?}"),
+            b'3' | b'4' | b'6' => {
+                bail!("refusing special device/fifo entry in cache archive: {full_path:?}")
+            }
+            b'x' | b'g' | b'L' | b'K' => {
+                bail!(
+                    "refusing extended tar header (typeflag {:?}) in cache archive",
+                    typeflag as char
+                )
+            }
+            b'5' => {
+                let trimmed = full_path.trim_end_matches('/');
+                validate_archive_entry_path(trimmed)?;
+                ensure!(size == 0, "directory entry {full_path:?} has non-zero size");
+                continue;
+            }
+            b'0' | 0 => {}
+            other => bail!("refusing unsupported tar entry typeflag {other:#x} for {full_path:?}"),
+        }
+
+        ensure!(
+            linkname.is_empty(),
+            "refusing non-empty linkname on regular file entry {full_path:?}"
+        );
+        validate_archive_entry_path(&full_path)?;
+        ensure!(
+            seen.insert(full_path.clone()),
+            "refusing duplicate entry in cache archive: {full_path:?}"
+        );
+
+        total_payload = total_payload
+            .checked_add(size)
+            .ok_or_else(|| anyhow!("archive payload size overflow"))?;
+        ensure!(
+            total_payload <= max_decompressed_bytes,
+            "extracted cache payload exceeds maximum allowed size of {max_decompressed_bytes} bytes"
+        );
+
+        {
+            let mut entry_reader = (&mut bounded).take(size);
+            on_entry(&full_path, size, &mut entry_reader)?;
+            if entry_reader.limit() > 0 {
+                io::copy(&mut entry_reader, &mut io::sink())?;
+                ensure!(
+                    entry_reader.limit() == 0,
+                    "truncated tar entry payload for {full_path:?}"
+                );
+            }
+        }
+
+        let rem = (size % 512) as usize;
+        if rem != 0 {
+            let mut pad = [0u8; 512];
+            bounded
+                .read_exact(&mut pad[..512 - rem])
+                .map_err(|e| anyhow!("truncated tar entry padding for {full_path:?}: {e}"))?;
+        }
+    }
+
+    Ok(bounded.into_inner())
+}
+
+/// Composed streaming writer: `StreamingTarWriter` -> `zstd::stream::Encoder` -> `Dmc2Writer`.
+pub struct Dmc2TarZstdWriter<W: Write> {
+    tar: StreamingTarWriter<zstd::stream::write::Encoder<'static, Dmc2Writer<W>>>,
+}
+
+impl<W: Write> Dmc2TarZstdWriter<W> {
+    pub fn new(
+        writer: W,
+        key_material: &[u8],
+        repo_root_hash: &str,
+        chunk_size: u32,
+        max_compressed_bytes: u64,
+    ) -> Result<Self> {
+        let dmc2 = Dmc2Writer::new(
+            writer,
+            key_material,
+            repo_root_hash,
+            chunk_size,
+            max_compressed_bytes,
+        )?;
+        let zstd_enc = zstd::stream::write::Encoder::new(dmc2, DMC2_ZSTD_LEVEL)?;
+        Ok(Self {
+            tar: StreamingTarWriter::new(zstd_enc),
+        })
+    }
+
+    pub fn write_entry_bytes(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        self.tar.write_entry_bytes(path, data)
+    }
+
+    pub fn write_entry_from_reader<R: Read>(
+        &mut self,
+        path: &str,
+        size: u64,
+        reader: &mut R,
+    ) -> Result<()> {
+        self.tar.write_entry_from_reader(path, size, reader)
+    }
+
+    pub fn finish(self) -> Result<W> {
+        let zstd_enc = self.tar.finish()?;
+        let dmc2 = zstd_enc.finish()?;
+        dmc2.finish()
+    }
+}
+
+/// Stream-decrypt a `DMC2` container, zstd-decompress with a hard uncompressed
+/// bound, strictly parse USTAR tar entries via `on_entry`, and verify the
+/// final-chunk AEAD tag and EOF before returning `Ok(())`.
+pub fn unpack_dmc2_tar_zstd_streaming<R: Read, F>(
+    reader: R,
+    key_material: &[u8],
+    repo_root_hash: &str,
+    max_compressed_bytes: u64,
+    max_decompressed_bytes: u64,
+    on_entry: F,
+) -> Result<()>
+where
+    F: FnMut(&str, u64, &mut dyn Read) -> Result<()>,
+{
+    let dmc2_reader = Dmc2Reader::new(reader, key_material, repo_root_hash, max_compressed_bytes)?;
+    let zstd_dec = zstd::stream::read::Decoder::new(dmc2_reader)?;
+    let zstd_dec = read_tar_strict_streaming(zstd_dec, max_decompressed_bytes, on_entry)?;
+    let buf_reader = zstd_dec.finish();
+    ensure!(
+        buf_reader.buffer().is_empty(),
+        "unexpected trailing bytes after zstd frame in DMC2 container"
+    );
+    let mut dmc2_reader = buf_reader.into_inner();
+    dmc2_reader.verify_stream_eof()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1699,5 +2531,247 @@ mod tests {
         // Plaintext .tar.gz rejected as non-DMC1.
         assert!(!is_dmc1_container(&gz));
         assert!(decrypt_cache_archive(&gz, key, &repo_hash, MAX_ARCHIVE_BYTES).is_err());
+    }
+
+    #[test]
+    fn dmc2_streaming_roundtrip_multi_chunk_and_tamper_swap_truncate_aad() {
+        let key = b"super-secret-dmc2-key-material-32";
+        let repo_hash = "a".repeat(64);
+        // Generate incompressible pseudo-random bytes larger than 2x 4 KiB chunks
+        // so zstd output spans multiple DMC2 chunks.
+        let mut pseudo = Vec::with_capacity(24 * 1024);
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..(24 * 1024) {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            pseudo.push((state >> 56) as u8);
+        }
+
+        let mut container = Vec::new();
+        {
+            let mut w = Dmc2TarZstdWriter::new(
+                &mut container,
+                key,
+                &repo_hash,
+                DMC2_MIN_CHUNK_SIZE,
+                MAX_DMC2_COMPRESSED_BYTES,
+            )
+            .unwrap();
+            w.write_entry_bytes("a.bin", &pseudo).unwrap();
+            w.write_entry_bytes("b.txt", b"hello dmc2").unwrap();
+            w.finish().unwrap();
+        }
+
+        assert!(is_dmc2_container(&container));
+        assert!(is_encrypted_container(&container));
+        assert!(!is_dmc1_container(&container));
+        assert_eq!(container[4], DMC2_VERSION);
+
+        // Parse chunk boundaries so we can test tampering, swapping, and truncation.
+        let mut chunk_spans = Vec::new();
+        let mut offset = DMC2_HEADER_LEN;
+        while offset < container.len() {
+            let ct_len = u32::from_le_bytes([
+                container[offset + 1],
+                container[offset + 2],
+                container[offset + 3],
+                container[offset + 4],
+            ]) as usize;
+            let end = offset + DMC2_CHUNK_HEADER_LEN + ct_len + DMC2_TAG_LEN;
+            chunk_spans.push((offset, end));
+            offset = end;
+        }
+        assert!(
+            chunk_spans.len() >= 3,
+            "expected multi-chunk DMC2 container, got {} chunks",
+            chunk_spans.len()
+        );
+
+        // 1. Clean roundtrip succeeds and restores exact bytes.
+        let mut restored = Vec::new();
+        unpack_dmc2_tar_zstd_streaming(
+            io::Cursor::new(&container),
+            key,
+            &repo_hash,
+            MAX_DMC2_COMPRESSED_BYTES,
+            MAX_DMC2_UNCOMPRESSED_BYTES,
+            |path, _size, r| {
+                let mut data = Vec::new();
+                r.read_to_end(&mut data)?;
+                restored.push((path.to_string(), data));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0].0, "a.bin");
+        assert_eq!(restored[0].1, pseudo);
+        assert_eq!(restored[1].0, "b.txt");
+        assert_eq!(restored[1].1, b"hello dmc2");
+
+        // 2. Tampering with any chunk fails closed.
+        for &(start, end) in &chunk_spans {
+            let mut tampered = container.clone();
+            tampered[(start + end) / 2] ^= 0x55;
+            let err = unpack_dmc2_tar_zstd_streaming(
+                io::Cursor::new(&tampered),
+                key,
+                &repo_hash,
+                MAX_DMC2_COMPRESSED_BYTES,
+                MAX_DMC2_UNCOMPRESSED_BYTES,
+                |_, _, _| Ok(()),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("authentication failed"),
+                "tampered chunk must fail authentication: {err}"
+            );
+        }
+
+        // 3. Swapping chunk 0 and chunk 1 fails closed.
+        let (s0, e0) = chunk_spans[0];
+        let (s1, e1) = chunk_spans[1];
+        let mut swapped = Vec::with_capacity(container.len());
+        swapped.extend_from_slice(&container[..s0]);
+        swapped.extend_from_slice(&container[s1..e1]);
+        swapped.extend_from_slice(&container[s0..e0]);
+        swapped.extend_from_slice(&container[e1..]);
+        let err = unpack_dmc2_tar_zstd_streaming(
+            io::Cursor::new(&swapped),
+            key,
+            &repo_hash,
+            MAX_DMC2_COMPRESSED_BYTES,
+            MAX_DMC2_UNCOMPRESSED_BYTES,
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("authentication failed"),
+            "swapped chunks must fail authentication: {err}"
+        );
+
+        // 4. Truncating the final chunk fails closed.
+        let (last_start, _) = *chunk_spans.last().unwrap();
+        let truncated = &container[..last_start];
+        let err = unpack_dmc2_tar_zstd_streaming(
+            io::Cursor::new(truncated),
+            key,
+            &repo_hash,
+            MAX_DMC2_COMPRESSED_BYTES,
+            MAX_DMC2_UNCOMPRESSED_BYTES,
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("truncated") || err.to_string().contains("unexpected end"),
+            "truncated final chunk must fail closed: {err}"
+        );
+
+        // 5. Appending trailing bytes after final chunk fails closed.
+        let mut with_trailing = container.clone();
+        with_trailing.push(0x00);
+        let err = unpack_dmc2_tar_zstd_streaming(
+            io::Cursor::new(&with_trailing),
+            key,
+            &repo_hash,
+            MAX_DMC2_COMPRESSED_BYTES,
+            MAX_DMC2_UNCOMPRESSED_BYTES,
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("trailing"),
+            "trailing bytes after final chunk must fail closed: {err}"
+        );
+
+        // 6. Mismatched repo_root_hash fails closed.
+        let wrong_repo = "b".repeat(64);
+        let err = unpack_dmc2_tar_zstd_streaming(
+            io::Cursor::new(&container),
+            key,
+            &wrong_repo,
+            MAX_DMC2_COMPRESSED_BYTES,
+            MAX_DMC2_UNCOMPRESSED_BYTES,
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("authentication failed"),
+            "mismatched repo_root_hash must fail closed: {err}"
+        );
+
+        // 7. Wrong key fails closed.
+        let err = unpack_dmc2_tar_zstd_streaming(
+            io::Cursor::new(&container),
+            b"wrong-key-material",
+            &repo_hash,
+            MAX_DMC2_COMPRESSED_BYTES,
+            MAX_DMC2_UNCOMPRESSED_BYTES,
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("authentication failed"),
+            "wrong key must fail closed: {err}"
+        );
+    }
+
+    #[test]
+    fn dmc2_zstd_decompression_bomb_aborts_during_streaming() {
+        let key = b"zstd-bomb-test-key";
+        let repo_hash = "c".repeat(64);
+
+        // Craft a highly compressible 16 MiB all-zero tar entry that compresses
+        // down to just a few kilobytes of zstd, then enforce a tiny 1 MiB
+        // uncompressed ceiling during streaming extraction.
+        let bomb_size: u64 = 16 * 1024 * 1024;
+        let mut container = Vec::new();
+        {
+            let mut w = Dmc2TarZstdWriter::new(
+                &mut container,
+                key,
+                &repo_hash,
+                DMC2_DEFAULT_CHUNK_SIZE,
+                MAX_DMC2_COMPRESSED_BYTES,
+            )
+            .unwrap();
+            let mut zero_reader = io::repeat(0u8).take(bomb_size);
+            w.write_entry_from_reader("bomb.bin", bomb_size, &mut zero_reader)
+                .unwrap();
+            w.finish().unwrap();
+        }
+        assert!(
+            container.len() < 64 * 1024,
+            "expected high zstd compression ratio, got {} bytes",
+            container.len()
+        );
+
+        let mut bytes_seen = 0u64;
+        let err = unpack_dmc2_tar_zstd_streaming(
+            io::Cursor::new(&container),
+            key,
+            &repo_hash,
+            MAX_DMC2_COMPRESSED_BYTES,
+            1024 * 1024, // 1 MiB uncompressed ceiling
+            |_path, _size, r| {
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    let n = r.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    bytes_seen += n as u64;
+                }
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum allowed size"),
+            "decompression bomb must abort on uncompressed bound: {err}"
+        );
+        assert!(
+            bytes_seen <= 1024 * 1024,
+            "streaming extraction must abort before buffering bomb (saw {bytes_seen} bytes)"
+        );
     }
 }
