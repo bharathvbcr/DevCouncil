@@ -199,6 +199,8 @@ mod unwired_is_not_import_blind;
 mod unwired_never_names_a_non_code_file;
 #[cfg(feature = "parse")]
 mod v35_explore_summary_snapshot;
+#[cfg(feature = "parse")]
+mod v43_scoped_attribution_query;
 mod viz_projection;
 #[cfg(feature = "parse")]
 mod workspace_index_cache;
