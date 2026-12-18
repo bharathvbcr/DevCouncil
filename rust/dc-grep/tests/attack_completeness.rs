@@ -142,12 +142,12 @@ fn a_document_over_the_term_cap_does_not_leave_the_ranking_complete() {
     let built = repo.index();
     let ranked = repo.rank("needlezebra");
     eprintln!("index: {built}\nrank: {ranked}");
-    assert_eq!(built["lexical_unindexed"], 1, "{built}");
-    assert_eq!(ranked["count"], 0, "{ranked}");
-    assert_eq!(
-        ranked["complete"], false,
-        "rank says complete while a rankable file was left out of it: {ranked}"
-    );
+    assert_eq!(built["lexical_unindexed"], 0, "{built}");
+    assert_eq!(built["lexical_windowed_files"], 1, "{built}");
+    assert_eq!(ranked["count"], 1, "{ranked}");
+    assert_eq!(ranked["files"][0]["path"], "big.txt", "{ranked}");
+    assert_eq!(ranked["files"][0]["windowed"], true, "{ranked}");
+    assert_eq!(ranked["complete"], true, "{ranked}");
 }
 
 /// An unreadable file (mode 000) is skipped silently, after being counted in
@@ -195,13 +195,15 @@ fn an_oversized_file_is_counted_and_pinned() {
         "huge.txt",
         format!("{}needlezebra\n", "word ".repeat(500_000)),
     );
-    let _ = repo.index();
+    let built = repo.index();
     let ranked = repo.rank("needlezebra");
     eprintln!("rank: {ranked}");
-    assert_eq!(ranked["count"], 0);
+    assert_eq!(built["lexical_windowed_files"], 1, "{built}");
+    assert_eq!(ranked["count"], 1, "{ranked}");
+    assert_eq!(ranked["files"][0]["path"], "huge.txt", "{ranked}");
+    assert_eq!(ranked["files"][0]["windowed"], true, "{ranked}");
     assert_eq!(ranked["files_seen"], 2, "{ranked}");
-    // Recorded for the report: what `complete` says about it.
-    eprintln!("oversized complete = {}", ranked["complete"]);
+    assert_eq!(ranked["complete"], true, "{ranked}");
 }
 
 /// The file ceiling is checked on the NEXT file, so exactly `max_files` files
@@ -322,36 +324,20 @@ fn the_ranked_index_at_its_own_ceiling_still_publishes() {
     let ranked = repo.rank("needlezebra");
     eprintln!("rank: {ranked}");
 
-    // Strengthened after the fix. The corpus is all-distinct terms, so the
-    // ranked index reaches its 64 MiB file budget (`lexical_bytes`) before its
-    // four-million-posting count cap: the build must publish, and the ranking
-    // over what fit must say it is partial and which ceiling stopped it. Any
-    // reason from the closed set is a legitimate stop; `null` is not, because
-    // 250 files of 16,000 distinct words cannot all fit.
-    let closed = [
-        "lexical_postings",
-        "lexical_bytes",
-        "files",
-        "duration",
-        "input_bytes",
-    ];
-    let built_reason = built["lexical_limit_reason"]
-        .as_str()
-        .unwrap_or_else(|| panic!("the build must name the ceiling that stopped it: {built}"));
-    assert!(closed.contains(&built_reason), "{built_reason}: {built}");
+    // With segmented rollover, exceeding a single 64 MiB lexical segment rolls
+    // over into additional segments so all 250 files are indexed completely.
     assert_eq!(built["ok"], true, "{built}");
     assert_eq!(ranked["ok"], true, "{ranked}");
-    assert_eq!(ranked["complete"], false, "{ranked}");
-    let ranked_reason = ranked["lexical_limit_reason"]
-        .as_str()
-        .unwrap_or_else(|| panic!("the ranking must name the ceiling: {ranked}"));
-    assert!(closed.contains(&ranked_reason), "{ranked_reason}: {ranked}");
-    assert_eq!(
-        ranked_reason, built_reason,
-        "rank reads what the build wrote"
-    );
     assert!(
-        ranked["files_indexed"].as_u64().unwrap() < ranked["files_seen"].as_u64().unwrap(),
+        built["segments"].as_u64().unwrap() > 1,
+        "expected rollover across multiple segments: {built}"
+    );
+    assert_eq!(built["lexical_limit_reason"], Value::Null, "{built}");
+    assert_eq!(ranked["complete"], true, "{ranked}");
+    assert_eq!(ranked["lexical_limit_reason"], Value::Null, "{ranked}");
+    assert_eq!(
+        ranked["files_indexed"].as_u64().unwrap(),
+        ranked["files_seen"].as_u64().unwrap(),
         "{ranked}"
     );
 }
@@ -381,10 +367,11 @@ fn staleness_through_search_and_rank_for_files_past_the_trigram_ceiling() {
     let seen = built["files_seen"].as_u64().unwrap();
     assert_eq!(seen, 260, "{built}");
     assert!(
-        indexed < seen,
-        "the trigram index must have filled for this to test anything: {built}"
+        built["segments"].as_u64().unwrap() > 1,
+        "trigram postings should roll over across multiple segments: {built}"
     );
-    assert_eq!(built["limit_reason"], "postings", "{built}");
+    assert_eq!(indexed, seen, "{built}");
+    assert_eq!(built["limit_reason"], Value::Null, "{built}");
     assert_eq!(built["lexical_files"], 260, "{built}");
     assert_eq!(built["lexical_limit_reason"], Value::Null, "{built}");
     for n in 0..260 {

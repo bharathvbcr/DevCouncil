@@ -207,6 +207,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 
 			dm := devmap.New(dmBin, opts.Root)
 			dm.Timeout = opts.Timeout
+			defer dm.Close()
 			if opts.BuildIndex {
 				if _, buildErr := dm.Build(gateCtx, opts.Timeout); buildErr != nil {
 					blastErr = fmt.Errorf("devmap build: %w", buildErr)
@@ -277,6 +278,9 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 						}
 					}
 				case errors.Is(bundleErr, devmap.ErrPRGateBundleUnsupported):
+					// Start the warm MCP session only after optional index build completes
+					// so every fallback PR gate query stage and preview worker shares one fresh session.
+					dm.EnableWarmMCPContext(gateCtx)
 					blast, blastErr = dm.Blast(gateCtx, mergeBaseSHA)
 					diffCheck, diffCheckErr = dm.DiffCheck(gateCtx, mergeBaseSHA)
 					breaking, breakingErr = dm.BreakingCheck(gateCtx, mergeBaseSHA, headSHA)
@@ -288,7 +292,7 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 						shapeCheck, shapeCheckErr = dm.ShapeCheck(gateCtx, "")
 					}
 					if blastErr == nil && blast != nil && opts.AccessProvenance {
-						accessSummary = prgate.CollectAccessProvenance(ctx, dmBin, opts.Root, blast.Seeds, prgate.AccessProvenanceOptions{
+						accessSummary = prgate.CollectAccessProvenance(gateCtx, dm, blast.Seeds, prgate.AccessProvenanceOptions{
 							Timeout: accessTimeout,
 						})
 					}
@@ -392,8 +396,8 @@ func runPRGateAction(args []string) int {
 	fs.StringVar(&binDirFlag, "bin-dir", "", "directory outside workspace/repo containing devmap, dcverify, and optional dcredact")
 	fs.StringVar(&dcredactFlag, "dcredact", "", "optional dcredact binary path outside workspace/repo")
 	fs.StringVar(&coverageFlag, "coverage", "", "optional coverage profile path")
-	fs.StringVar(&enforceCoverageFlag, "enforce-coverage", "false", "require diff coverage measurement and block on uncovered added lines (true|false; never read from PR tree)")
-	fs.StringVar(&minCoverageRatioFlag, "min-coverage-ratio", "0.0", "minimum added-line coverage ratio in [0.0, 1.0] when enforce-coverage is true")
+	fs.StringVar(&enforceCoverageFlag, "enforce-coverage", "auto", "diff coverage enforcement mode: auto, true, or false (never read from PR tree)")
+	fs.StringVar(&minCoverageRatioFlag, "min-coverage-ratio", "0.0", "minimum added-line coverage ratio in [0.0, 1.0] when diff coverage enforcement is enabled")
 	fs.StringVar(&strictUnattributedFlag, "strict-unattributed", "false", "promote outside_every_symbol blast notices to degraded checks (true|false; never read from PR tree)")
 	fs.StringVar(&fullSuiteVerifiedFlag, "full-suite-verified", "", "trusted CI 40-hex commit SHA verified by full test suite fallback (must match head SHA; never read from PR tree)")
 	fs.StringVar(&baseFlag, "base", "", "PR base commit SHA (40-hex)")
@@ -447,12 +451,12 @@ func runPRGateAction(args []string) int {
 		}
 	}
 
-	enforceCoverage, err := parseStrictBool(enforceCoverageFlag)
+	enforceCoverage, err := parseEnforceCoverage(enforceCoverageFlag, mode, coverageFlag)
 	if err != nil {
-		emitWorkflowError("devcouncil pr-gate: enforce-coverage must be true or false")
+		emitWorkflowError("devcouncil pr-gate: enforce-coverage must be auto, true, or false")
 		return prgate.ExitUsage
 	}
-	minCoverageRatio, err := parseCoverageRatio(minCoverageRatioFlag)
+	minCoverageRatio, err := parseMinCoverageRatio(minCoverageRatioFlag)
 	if err != nil {
 		emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: min-coverage-ratio must be a finite number in [0.0, 1.0] (got %q)", minCoverageRatioFlag))
 		return prgate.ExitUsage
@@ -960,10 +964,23 @@ func parseStrictBool(raw string) (bool, error) {
 	}
 }
 
-func parseCoverageRatio(raw string) (float64, error) {
+func parseEnforceCoverage(raw, mode, coveragePath string) (bool, error) {
+	switch strings.TrimSpace(raw) {
+	case "auto":
+		return mode == "enforce" && strings.TrimSpace(coveragePath) != "", nil
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid enforce-coverage %q", raw)
+	}
+}
+
+func parseMinCoverageRatio(raw string) (float64, error) {
 	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
 	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0.0 || v > 1.0 {
-		return 0, fmt.Errorf("invalid coverage ratio %q", raw)
+		return 0, fmt.Errorf("invalid min-coverage-ratio %q", raw)
 	}
 	return v, nil
 }

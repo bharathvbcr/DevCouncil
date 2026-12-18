@@ -203,7 +203,11 @@ mod sql_check_constraint_parse;
 #[cfg(feature = "parse")]
 mod stress_hardening;
 #[cfg(feature = "parse")]
+mod structural_shapes;
+#[cfg(feature = "parse")]
 mod svelte5_runes_and_each;
+#[cfg(feature = "parse")]
+mod svelte5_runes_each_and_ts_alias_fields;
 #[cfg(feature = "parse")]
 mod svelte_snippets_and_stores;
 #[cfg(feature = "parse")]

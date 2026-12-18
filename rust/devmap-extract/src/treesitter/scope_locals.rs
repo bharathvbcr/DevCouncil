@@ -840,6 +840,16 @@ pub(super) fn collect_site_bindings<'tree>(
                     .is_some_and(|s| s.ends_with(crate::model::JS_ELEMENT_SLOT))
         });
     let mut js_blocks = JsBlockIndex::default();
+    let is_js_ts = matches!(lang, "javascript" | "typescript" | "tsx");
+    fn dotted_root(recv: &str) -> Option<&str> {
+        let (first, _) = recv.split_once('.')?;
+        (!first.is_empty()
+            && !matches!(first, "this" | "super")
+            && first
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$'))
+        .then_some(first)
+    }
     let inputs = calls
         .iter()
         .map(|call| {
@@ -849,6 +859,15 @@ pub(super) fn collect_site_bindings<'tree>(
                 false,
             )
         })
+        .chain(
+            calls
+                .iter()
+                .filter(move |_| is_js_ts)
+                .filter_map(move |call| {
+                    let root = dotted_root(call.receiver_expr.as_deref()?)?;
+                    Some((&call.span, root, false))
+                }),
+        )
         .chain(
             references
                 .iter()
@@ -864,6 +883,21 @@ pub(super) fn collect_site_bindings<'tree>(
                         r.receiver_expr.as_deref().unwrap_or(&r.name),
                         r.kind == ReferenceKind::Name,
                     )
+                }),
+        )
+        .chain(
+            references
+                .iter()
+                .filter(move |r| {
+                    is_js_ts
+                        && matches!(
+                            r.kind,
+                            ReferenceKind::Name | ReferenceKind::Call | ReferenceKind::Constructor
+                        )
+                })
+                .filter_map(move |r| {
+                    let root = dotted_root(r.receiver_expr.as_deref()?)?;
+                    Some((&r.span, root, false))
                 }),
         );
     for (span, name, is_name_reference) in inputs {
@@ -1016,6 +1050,22 @@ pub(super) fn collect_site_bindings<'tree>(
                             let mut declared_type =
                                 binding_declared_type_for(&declared_types, &scope_name, name);
                             let mut initializer = initializer_at(&initializers, name, node, scope);
+                            if initializer.is_none()
+                                && declared_type.is_none()
+                                && matches!(lang, "javascript" | "typescript" | "tsx")
+                            {
+                                // `const { store, graph } = makeStore(); store.openRepo()`:
+                                // record the destructured call property (`makeStore().store`)
+                                // so the resolver's structural object-type table can resolve
+                                // downstream member calls on `store`.
+                                if let Some((member, receiver)) =
+                                    with_destructured_call_members(scope, source, |members| {
+                                        members.get(name).cloned().flatten()
+                                    })
+                                {
+                                    initializer = Some(format!("{receiver}.{member}"));
+                                }
+                            }
                             // The binder above this very use, where the
                             // function's text states its type — a `MutexGuard`
                             // from `Ok(guard)`, a loop variable over a `Vec<T>`.
@@ -1030,8 +1080,13 @@ pub(super) fn collect_site_bindings<'tree>(
                             if lang == "rust" {
                                 if let Some(stated) = binders.binder_type(node, name, scope) {
                                     declared_type = Some(stated);
-                                } else if let Some(hint) = binders.binder_hint(node, name, scope) {
-                                    initializer = Some(hint);
+                                } else {
+                                    if binders.binder_shadows_param(node, name, scope) {
+                                        declared_type = None;
+                                    }
+                                    if let Some(hint) = binders.binder_hint(node, name, scope) {
+                                        initializer = Some(hint);
+                                    }
                                 }
                                 held_by = binders.binder_wrapper(node, name, scope);
                             }
@@ -1040,17 +1095,13 @@ pub(super) fn collect_site_bindings<'tree>(
                                 && declared_type.is_none())
                             .then(|| kotlin_lambda_param_of(scope, source, name))
                             .flatten();
-                            let element_of = (has_js_elements && declared_type.is_none())
-                                .then(|| {
-                                    js_ts_element_of_at(
-                                        node,
-                                        Some(scope),
-                                        source,
-                                        name,
-                                        &mut js_blocks,
-                                    )
-                                })
-                                .flatten();
+                            let element_of = if lang == "rust" && declared_type.is_none() {
+                                binders.binder_element_of(node, name, scope)
+                            } else if has_js_elements && declared_type.is_none() {
+                                js_ts_element_of_at(node, Some(scope), source, name, &mut js_blocks)
+                            } else {
+                                None
+                            };
                             sites.insert(LocalBinding {
                                 start_byte: span.start_byte,
                                 name: name.to_string(),

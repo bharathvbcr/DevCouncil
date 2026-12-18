@@ -863,6 +863,114 @@ fn search_semantic_filtered_enforces_kinds_scope_counts_coverage_and_empty_token
 }
 
 #[test]
+fn body_tokens_retrieve_literals_and_error_messages_while_semantic_stays_names_only() {
+    let store = store_of(&[
+        (
+            "config/loader.py",
+            "def load_settings(path):\n    filename = 'clouds.yaml'\n    if not path:\n        raise RuntimeError('connection refused while authenticating')\n    return filename\n",
+        ),
+        (
+            "build/wrapper.py",
+            "def detect_tool(root):\n    marker = '.mvn/wrapper'\n    return root + marker\n",
+        ),
+        (
+            "unrelated.py",
+            "def compute_sum(a, b):\n    return a + b\n",
+        ),
+    ]);
+
+    let clouds = ask(&store, "clouds.yaml", ASK_DEFAULT_MIN_CONFIDENCE);
+    assert!(
+        clouds
+            .items
+            .iter()
+            .any(|h| h.symbol_name == "load_settings"),
+        "body-only literal clouds.yaml must retrieve load_settings: {clouds:?}"
+    );
+
+    let err_msg = ask(
+        &store,
+        "connection refused while authenticating",
+        ASK_DEFAULT_MIN_CONFIDENCE,
+    );
+    assert!(
+        err_msg
+            .items
+            .iter()
+            .any(|h| h.symbol_name == "load_settings"),
+        "body-only error message must retrieve load_settings: {err_msg:?}"
+    );
+
+    let mvn = ask(&store, ".mvn wrapper", ASK_DEFAULT_MIN_CONFIDENCE);
+    assert!(
+        mvn.items.iter().any(|h| h.symbol_name == "detect_tool"),
+        "body-only config path .mvn/wrapper must retrieve detect_tool: {mvn:?}"
+    );
+
+    // `search_semantic` must remain names-only and NOT match body-only literals.
+    let semantic = StoreQueryEngine::new(&store)
+        .search_semantic("clouds.yaml", 10_000)
+        .unwrap();
+    assert_eq!(
+        semantic.total, 0,
+        "search_semantic must remain names-only for body literals: {semantic:?}"
+    );
+}
+
+#[test]
+fn bidirectional_ppr_promotes_deterministic_callers_and_callees_without_speculative_edges() {
+    let store = store_of(&[
+        (
+            "caller.py",
+            "from core import quantum_seed_dispatch\n\n\
+             def orchestrate_pipeline():\n    return quantum_seed_dispatch()\n",
+        ),
+        (
+            "core.py",
+            "from sink import finalize_output\n\n\
+             def quantum_seed_dispatch():\n    return finalize_output()\n",
+        ),
+        ("sink.py", "def finalize_output():\n    return 42\n"),
+        ("unrelated.py", "def idle_worker():\n    return 0\n"),
+    ]);
+
+    // Query matches only `quantum_seed_dispatch`; neither `orchestrate_pipeline`
+    // (deterministic caller) nor `finalize_output` (deterministic callee) shares
+    // any query token.
+    let first = ask(&store, "quantum seed dispatch", ASK_DEFAULT_MIN_CONFIDENCE);
+    let second = ask(&store, "quantum seed dispatch", ASK_DEFAULT_MIN_CONFIDENCE);
+
+    let first_names: Vec<&str> = first.items.iter().map(|h| h.symbol_name.as_str()).collect();
+    let second_names: Vec<&str> = second
+        .items
+        .iter()
+        .map(|h| h.symbol_name.as_str())
+        .collect();
+    assert_eq!(
+        first_names, second_names,
+        "bidirectional PPR ranking must be deterministic across repeated runs"
+    );
+
+    assert_eq!(
+        first_names.first().copied(),
+        Some("quantum_seed_dispatch"),
+        "lexical seed must rank first: {first_names:?}"
+    );
+    assert!(
+        first_names.contains(&"orchestrate_pipeline"),
+        "deterministic inbound caller must be promoted by bidirectional PPR: {first_names:?}"
+    );
+    assert!(
+        first_names.contains(&"finalize_output"),
+        "deterministic outbound callee must be promoted by bidirectional PPR: {first_names:?}"
+    );
+    assert!(
+        !first_names.contains(&"idle_worker"),
+        "disconnected symbol must not be promoted: {first_names:?}"
+    );
+}
+
+#[test]
 fn bidirectional_ppr_promotes_deterministic_callers_and_callees_and_excludes_speculative() {
     // `quokka_seed` is the ONLY symbol matching query "quokka".
     // - `inbound_orchestrator` deterministically calls `quokka_seed` (inbound edge).
@@ -905,6 +1013,71 @@ fn bidirectional_ppr_promotes_deterministic_callers_and_callees_and_excludes_spe
         !names.contains(&"ambig_target"),
         "speculative sub-1.0 callee must stay excluded at default floor: {names:?}"
     );
+}
+
+#[test]
+fn ask_evidence_emits_untruncated_ranked_files_while_keeping_snippets_within_budget() {
+    let mut files: Vec<(String, String)> = Vec::new();
+    for i in 0..12 {
+        files.push((
+            format!("src/mod_{i:02}.py"),
+            format!(
+                "def telemetry_dispatch_{i}(payload):\n    # body padding {}\n    return payload\n",
+                "x".repeat(120)
+            ),
+        ));
+    }
+    files.push((
+        "tests/test_telemetry.py".to_string(),
+        "def test_telemetry_dispatch():\n    assert True\n".to_string(),
+    ));
+    let borrowed: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let store = store_of(&borrowed);
+
+    let budget = 220;
+    let pack = StoreQueryEngine::new(&store)
+        .ask_evidence("telemetry dispatch", budget, ASK_DEFAULT_MIN_CONFIDENCE)
+        .unwrap();
+
+    assert!(
+        pack.tokens_used <= budget,
+        "verbatim evidence pack must respect token_budget={budget}, got {}",
+        pack.tokens_used
+    );
+    assert!(
+        pack.truncated,
+        "tight budget must truncate verbatim snippet files: {pack:#?}"
+    );
+    assert!(
+        pack.files.len() < 12,
+        "budgeted verbatim files should be a strict prefix: {}",
+        pack.files.len()
+    );
+    assert!(
+        pack.ranked_files.len() >= 12,
+        "ranked_files must carry the full un-truncated file ranking (got {}): {:#?}",
+        pack.ranked_files.len(),
+        pack.ranked_files
+    );
+    // Implementation files must still precede test files in `ranked_files`.
+    assert_eq!(
+        pack.ranked_files.last().map(|f| f.file_path.as_str()),
+        Some("tests/test_telemetry.py"),
+        "test file should follow implementation files in ranked_files: {:#?}",
+        pack.ranked_files
+    );
+    // Every shown verbatim file must appear in the same prefix order in `ranked_files`.
+    let shown_paths: Vec<&str> = pack.files.iter().map(|f| f.file_path.as_str()).collect();
+    let ranked_prefix: Vec<&str> = pack
+        .ranked_files
+        .iter()
+        .take(shown_paths.len())
+        .map(|f| f.file_path.as_str())
+        .collect();
+    assert_eq!(shown_paths, ranked_prefix);
 }
 
 #[test]
@@ -983,8 +1156,8 @@ fn runtime_hybrid_fusion_surfaces_body_text_honors_scope_and_degrades_when_lexic
     .expect("dc_grep::build_index");
     assert!(index_resp.ok, "{index_resp:?}");
 
-    // 3. Body-text error string in function body (invisible to ask_fts) now surfaces
-    //    in both `ask` and `ask --evidence`.
+    // 3. Body-text error string in function body now surfaces in both `ask`
+    //    and `ask --evidence`.
     let body_hit = engine
         .ask(
             "upstream_gateway_timeout_error",

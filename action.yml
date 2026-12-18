@@ -36,11 +36,11 @@ inputs:
     required: false
     default: ""
   enforce-coverage:
-    description: "Require diff coverage measurement and block on uncovered added lines (true|false; never read from untrusted PR tree)"
+    description: "Diff coverage enforcement mode: auto (enforce when mode=enforce and coverage is set), true (always enforce and fail closed if unmeasured), or false (informational only; never read from untrusted PR tree)"
     required: false
-    default: "false"
+    default: "auto"
   min-coverage-ratio:
-    description: "Minimum added-line coverage ratio in [0.0, 1.0] when enforce-coverage is true (never read from untrusted PR tree)"
+    description: "Minimum added-line coverage ratio in [0.0, 1.0] when diff coverage enforcement is enabled (never read from untrusted PR tree)"
     required: false
     default: "0.0"
   strict-unattributed:

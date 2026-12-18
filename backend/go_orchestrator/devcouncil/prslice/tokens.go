@@ -62,6 +62,7 @@ func Pack(
 	diffTruncated bool,
 	withheldPaths []string,
 	omittedSeedNames []string,
+	completeness GraphCompleteness,
 ) *Slice {
 	if tokenBudget < 0 {
 		tokenBudget = 0
@@ -161,6 +162,18 @@ func Pack(
 	sortedWithheld := uniqueSortedStrings(withheldPaths)
 	omittedCopy := append([]string(nil), omittedSeedNames...)
 
+	completeness.BlastSignals = uniqueSortedStrings(completeness.BlastSignals)
+	completeness.ExploreDegraded = uniqueSortedStrings(completeness.ExploreDegraded)
+	completeness.Reasons = uniqueSortedStrings(completeness.Reasons)
+	completeness.Complete = completeness.BlastComplete &&
+		!completeness.BlastUnattributedMismatch &&
+		!completeness.ExploreWalkIncomplete &&
+		!completeness.ExploreTruncated &&
+		completeness.ExploreHidden == 0 &&
+		!completeness.ExploreStale &&
+		len(completeness.ExploreDegraded) == 0 &&
+		len(completeness.Reasons) == 0
+
 	return &Slice{
 		Schema:             SchemaVersion,
 		Index:              index,
@@ -171,6 +184,7 @@ func Pack(
 		Total:              totalItems,
 		Truncated:          totalHidden > 0 || explore.OmittedSeeds > 0 || diffTruncated,
 		DiffTruncated:      diffTruncated,
+		GraphCompleteness:  completeness,
 		Explore:            explore,
 		DiffHunks:          packedHunks,
 		DiffSummary:        diffSummary,

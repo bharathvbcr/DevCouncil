@@ -203,6 +203,12 @@ impl PartialEq for SourceFreshness {
 
 impl Eq for SourceFreshness {}
 
+impl Default for SourceFreshness {
+    fn default() -> Self {
+        Self::unverified("source freshness was not checked")
+    }
+}
+
 impl SourceFreshness {
     pub fn unverified(reason: impl Into<String>) -> Self {
         Self {

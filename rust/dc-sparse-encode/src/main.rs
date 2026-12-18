@@ -70,7 +70,7 @@ fn run() -> Result<u8, String> {
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     {
-        let _ = (out, args);
+        let _ = out;
         Err(
             "dc-sparse-encode runs the model on tessl, which is Apple silicon only. \
              --self-test and --record do not need a model; encoding does."
