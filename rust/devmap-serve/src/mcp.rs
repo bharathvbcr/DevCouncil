@@ -1767,7 +1767,7 @@ const TOOLS: &[ToolDef] = &[
         cmd: "diagnostics",
         category: ToolCategory::DiffAudit,
         blurb: "graph health",
-        narrowing_params: &["budget", "check", "kind", "min_nodes", "path"],
+        narrowing_params: &["budget", "check", "kind", "min_nodes", "path", "no_churn"],
         budget_note: None,
     },
     ToolDef {
@@ -1910,7 +1910,7 @@ const TOOLS: &[ToolDef] = &[
         name: "devmap_merge_queue_plan",
         cmd: "merge_queue_plan",
         category: ToolCategory::DiffAudit,
-        blurb: "N-by-N merge queue risk & batch planner",
+        blurb: "",
         narrowing_params: &["limit", "max_targets"],
         budget_note: None,
     },
@@ -1944,6 +1944,30 @@ const TOOLS: &[ToolDef] = &[
         category: ToolCategory::Impact,
         blurb: "field writers",
         narrowing_params: &["budget", "depth", "limit"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_diff_check",
+        cmd: "diff_check",
+        category: ToolCategory::DiffAudit,
+        blurb: "",
+        narrowing_params: &["min_confidence", "max_files", "max_file_bytes"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_breaking_check",
+        cmd: "breaking_check",
+        category: ToolCategory::DiffAudit,
+        blurb: "",
+        narrowing_params: &["min_confidence", "max_depth", "no_routes"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_shape_check",
+        cmd: "shape_check",
+        category: ToolCategory::Routes,
+        blurb: "",
+        narrowing_params: &["filter", "max_files", "max_file_bytes"],
         budget_note: None,
     },
 ];
@@ -2716,27 +2740,28 @@ Filter by subsystem prefix, layer name, hierarchy depth, and token budget.",
         ),
         "diagnostics" => (
             "Unified structural health facade: dead symbols (with dead clusters and exclusions), \
-filtered clones, or `code_graph.json` health panels (`god_nodes`, `circular_imports`, `hotspots`, \
-and provenance flags). Select one check via `check`. Supports full dead-symbol filters \
-(`path`/`paths`, `language`/`languages`, `kinds`, `min_confidence`), full clone filters (`kind`, \
-`min_nodes`, `path`/`paths`, `include_tests`, `cross_file_only`, `min_similarity`, `granularity`), \
-and baseline delta comparison (`since`, `delta`) on `dead_symbols` and `clones`. Always pass `repo_path`.",
+filtered clones, `code_graph.json` health panels (`god_nodes`, `circular_imports`, `hotspots`, \
+and provenance flags), or a unified diff-scoped `snapshot`. Select one \
+check via `check`. Supports full dead-symbol filters (`path`/`paths`, `language`/`languages`, \
+`kinds`, `min_confidence`), full clone filters (`kind`, `min_nodes`, `path`/`paths`, \
+`include_tests`, `cross_file_only`, `min_similarity`, `granularity`), `no_churn` (for `snapshot`), \
+and baseline delta comparison (`since`, `delta`). Always pass `repo_path`.",
             json!({
                 "type": "object",
                 "properties": {
-                    "check": {"type": "string", "enum": ["dead_symbols", "clones", "graph_health"],
-                        "description": "Which diagnostic check to run: `dead_symbols`, `clones`, or `graph_health`."},
+                    "check": {"type": "string", "enum": ["dead_symbols", "clones", "graph_health", "snapshot"],
+                        "description": "Which diagnostic check to run: `dead_symbols`, `clones`, `graph_health`, or unified `snapshot`."},
                     "budget": budget_prop(2000),
                     "kind": {"type": "string", "enum": ["exact", "structural", "near"],
-                        "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones`."},
+                        "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones` or `snapshot`."},
                     "min_nodes": {"type": "integer", "minimum": 1,
-                        "description": "Clone-only filter: ignore groups whose members are smaller than this AST node count. Rejected unless `check` is `clones`."},
+                        "description": "Clone-only filter: ignore groups whose members are smaller than this AST node count. Rejected unless `check` is `clones` or `snapshot`."},
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "Repository-relative file or directory (or absolute path under the indexed root) for `dead_symbols` or `clones`. Rejected when `check` is `graph_health`."},
-                    "paths": scope_paths_prop("the diagnostics query (dead_symbols or clones)"),
+                        "description": "Repository-relative file or directory (or absolute path under the indexed root) for `dead_symbols`, `clones`, or `snapshot`. Rejected when `check` is `graph_health`."},
+                    "paths": scope_paths_prop("the diagnostics query (dead_symbols, clones, or snapshot)"),
                     "language": singular_filter_prop(
                         "Dead-symbols-only filter: one language as indexed. Same as a single entry of languages."),
-                    "languages": scope_languages_prop("the dead_symbols diagnostics check"),
+                    "languages": scope_languages_prop("the dead_symbols or snapshot diagnostics check"),
                     "kinds": scope_kinds_prop(),
                     "min_confidence": confidence_prop(),
                     "include_tests": {"type": "boolean", "default": false,
@@ -2749,9 +2774,11 @@ and baseline delta comparison (`since`, `delta`) on `dead_symbols` and `clones`.
                     "granularity": {"type": "string", "enum": ["symbols", "blocks", "all"], "default": "symbols",
                         "description": "Clone-only filter: `symbols`, `blocks`, or `all`."},
                     "since": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "Git revision (e.g. `origin/main`, `HEAD~1`) to scope `dead_symbols` or `clones` to touched files, or to diff against when `delta` is true."},
+                        "description": "Git revision (e.g. `origin/main`, `HEAD~1`) to scope `dead_symbols`, `clones`, or `snapshot` to touched files, or to diff against when `delta` is true."},
                     "delta": {"type": "boolean", "default": false,
-                        "description": "When true (requires `since`), diff HEAD against the persisted generation for `since`."}
+                        "description": "When true (requires `since`), diff HEAD against the persisted generation for `since`."},
+                    "no_churn": {"type": "boolean", "default": false,
+                        "description": "Snapshot-only flag: skip git-log churn computation (hotspots_computed will be false)."}
                 },
                 "required": ["check"],
                 "additionalProperties": false
@@ -2948,12 +2975,17 @@ as a change that affects nothing.",
             }),
         ),
         "access" => (
-            "Static read/write access provenance for a symbol, field, global, or file: classifies inbound graph references into reads, writes, and unique writers. Always inspect `truncated`, `walk_incomplete`, and `unrecorded_sites`: an empty list when any of those is set is not proof that a symbol is read-only.",
+            "Static read/write access provenance for one symbol/field/global/file (`target`) or a sorted batch of up to 32 targets (`targets`): classifies inbound graph references into reads, writes, and unique writers. Always inspect `truncated`, `walk_incomplete`, and `unrecorded_sites`: an empty list when any of those is set is not proof that a symbol is read-only.",
             json!({
                 "type": "object",
                 "properties": {
                     "target": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "Symbol, field, global, or repository-relative file path to analyze."},
+                        "description": "Single symbol, field, global, or repository-relative file path to analyze. Give `target` or `targets`, never both."},
+                    "targets": {"type": "array",
+                        "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+                        "minItems": 1,
+                        "maxItems": devmap_query::access_report::MAX_ACCESS_BATCH_TARGETS,
+                        "description": "Batch of 1..=32 symbols, fields, globals, or paths to analyze in one call. Give `target` or `targets`, never both."},
                     "depth": depth_prop(devmap_query::access_report::DEFAULT_ACCESS_DEPTH as u32),
                     "budget": budget_prop(devmap_query::access_report::DEFAULT_ACCESS_BUDGET),
                     "limit": {"type": "integer", "minimum": 1,
@@ -2961,7 +2993,67 @@ as a change that affects nothing.",
                         "default": devmap_query::access_report::DEFAULT_ACCESS_LIMIT,
                         "description": "Maximum number of access sites to return per list."}
                 },
-                "required": ["target"],
+                "additionalProperties": false
+            }),
+        ),
+        "diff_check" => (
+            "Diff-scoped breaking-change and API route shape check since a base git revision (`<since>..HEAD` or `<since>..<head>`). Reports removed/re-declared symbols with confident broken callers and API response-shape mismatches.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "since": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Base git revision to compare against."},
+                    "head": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Optional post-image git revision (defaults to the store's indexed HEAD)."},
+                    "min_confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0,
+                        "default": devmap_query::PREVIEW_CALLER_MIN_CONFIDENCE,
+                        "description": "Minimum caller edge confidence for breaking-change caller reporting."},
+                    "max_files": {"type": "integer", "minimum": 1, "maximum": 100_000, "default": 5_000,
+                        "description": "Maximum files scanned for API route shape checks."},
+                    "max_file_bytes": {"type": "integer", "minimum": 1, "maximum": 16_777_216, "default": 1_048_576,
+                        "description": "Maximum per-file bytes scanned for API route shape checks."}
+                },
+                "required": ["since"],
+                "additionalProperties": false
+            }),
+        ),
+        "breaking_check" => (
+            "Generation-cached breaking-change check over a git commit range (`base..head`), unifying symbol declaration diffing, transitive caller impact with updated-in-diff separation, and API route contract checks.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "base": {"type": "string", "minLength": 1, "maxLength": 4096,
+                        "description": "Base git revision (branch, tag, or commit SHA)."},
+                    "head": {"type": "string", "minLength": 1, "maxLength": 4096, "default": "HEAD",
+                        "description": "Head git revision (defaults to HEAD)."},
+                    "min_confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0,
+                        "default": dc_breaking_check::DEFAULT_MIN_CONFIDENCE,
+                        "description": "Minimum edge confidence floor for caller impact."},
+                    "max_depth": {"type": "integer", "minimum": 1,
+                        "maximum": dc_breaking_check::MAX_TRANSITIVE_DEPTH,
+                        "default": dc_breaking_check::DEFAULT_TRANSITIVE_DEPTH,
+                        "description": "Maximum transitive caller walk depth."},
+                    "no_cache": {"type": "boolean", "default": false,
+                        "description": "Disable reading the generation-keyed SQLite cache."},
+                    "no_routes": {"type": "boolean", "default": false,
+                        "description": "Skip API route impact and response-shape checks."}
+                },
+                "required": ["base"],
+                "additionalProperties": false
+            }),
+        ),
+        "shape_check" => (
+            "Compare HTTP route response keys produced by handlers against keys read by client consumers across the repository, reporting mismatches and scan completeness.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "filter": {"type": "string", "maxLength": 4096,
+                        "description": "Only check routes matching this path or id."},
+                    "max_files": {"type": "integer", "minimum": 1, "maximum": 100_000, "default": 5_000,
+                        "description": "Maximum files scanned for route consumer patterns."},
+                    "max_file_bytes": {"type": "integer", "minimum": 1, "maximum": 16_777_216, "default": 1_048_576,
+                        "description": "Maximum per-file bytes scanned."}
+                },
                 "additionalProperties": false
             }),
         ),
@@ -4037,6 +4129,10 @@ Candidate list to verify, not a delete list.",
                 "recovery_action": {"type": "object",
                     "description": "Structured recovery command (`command`, `summary`) when `index_state` is not `ready`; omitted on healthy `ready` answers."},
                 "target": {"type": "string"},
+                "targets": {"type": "array",
+                    "description": "Requested targets in deterministic order when invoked in batch mode."},
+                "results": {"type": "array",
+                    "description": "Per-target access provenance reports when invoked in batch mode."},
                 "resolution": {"type": "string"},
                 "reads": {"type": "array",
                     "description": "Shown read access sites, each carrying `file_path`."},
@@ -4056,12 +4152,57 @@ Candidate list to verify, not a delete list.",
                 "unrecorded_sites": {"type": "integer"},
                 "tokens_used": {"type": "integer"}
             },
-            "required": [
-                "index_state", "target", "resolution", "reads", "writes", "writers",
-                "read_count", "write_count", "writer_count", "shown", "total",
-                "hidden", "truncated", "walk_incomplete", "unrecorded_sites",
-                "tokens_used"
-            ],
+            "required": ["index_state"],
+            "additionalProperties": true
+        }),
+        "diff_check" => json!({
+            "type": "object",
+            "properties": {
+                "change": {"type": "string"},
+                "base_sha": {"type": "string"},
+                "head_sha": {"type": "string"},
+                "complete": {"type": "boolean"},
+                "cancelled": {"type": "boolean"},
+                "files_total": {"type": "integer"},
+                "files_checked": {"type": "integer"},
+                "files_skipped_non_source": {"type": "integer"},
+                "findings": {"type": "array"},
+                "degraded": {"type": "array"}
+            },
+            "required": ["change", "base_sha", "head_sha", "complete", "findings", "degraded"],
+            "additionalProperties": true
+        }),
+        "breaking_check" => json!({
+            "type": "object",
+            "properties": {
+                "schema": {"type": "string"},
+                "base_sha": {"type": "string"},
+                "head_sha": {"type": "string"},
+                "generation_id": {"type": ["integer", "null"]},
+                "verdict": {"type": "string"},
+                "blocking_count": {"type": "integer"},
+                "advisory_count": {"type": "integer"},
+                "broken_callers_count": {"type": "integer"},
+                "transitive_broken_callers_count": {"type": "integer"},
+                "updated_callers_count": {"type": "integer"},
+                "route_mismatches_count": {"type": "integer"},
+                "api_impact_high_risk_count": {"type": "integer"},
+                "findings": {"type": "array"},
+                "degraded": {"type": "array"},
+                "cache_stats": {"type": "object"}
+            },
+            "required": ["schema", "base_sha", "head_sha", "verdict", "findings", "degraded", "cache_stats"],
+            "additionalProperties": true
+        }),
+        "shape_check" => json!({
+            "type": "object",
+            "properties": {
+                "checks": {"type": "array"},
+                "mismatch_count": {"type": "integer"},
+                "mismatches": {"type": "array"},
+                "scan": {"type": "object"}
+            },
+            "required": ["checks", "mismatch_count", "mismatches", "scan"],
             "additionalProperties": true
         }),
         "writers" => json!({
@@ -8525,7 +8666,9 @@ mod cache_open_stat_and_poison_tests {
         ];
         // Non-StoreVerdict single-repo tools (status reports store readiness
         // directly; architecture/routes/api_impact/cypher/suspects/blast use
-        // dedicated availability/complete contracts).
+        // dedicated availability/complete contracts; diff_check, breaking_check
+        // and shape_check report git-range/scan completeness through
+        // `complete`, `degraded` and `scan` instead).
         const NON_VERDICT_SINGLE_REPO_TOOLS: &[&str] = &[
             "status",
             "architecture",
@@ -8534,6 +8677,9 @@ mod cache_open_stat_and_poison_tests {
             "cypher",
             "suspects",
             "blast",
+            "diff_check",
+            "breaking_check",
+            "shape_check",
         ];
 
         let mut checked = Vec::new();
@@ -9431,7 +9577,7 @@ mod cache_open_stat_and_poison_tests {
             .copied()
             .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
             .collect();
-        assert_eq!(non_core.len(), 24, "expected 24 non-core tools");
+        assert_eq!(non_core.len(), 27, "expected 27 non-core tools");
 
         for tool_name in non_core {
             let expected_cli = super::cli_command_for_tool(tool_name)

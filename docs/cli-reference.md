@@ -559,7 +559,7 @@ Live `devmap` CLI subcommands (66 commands from `Cli::command()` in `rust/devmap
 ### Complete DevMap MCP Tool Reference
 
 <!-- BEGIN GENERATED: devmap-mcp-tools -->
-Live `devmap mcp` read-only tool catalog (**35** tools total; **11** in `DEVMAP_MCP_TOOLS=core`, from `TOOLS` in `rust/devmap-serve/src/mcp.rs`):
+Live `devmap mcp` read-only tool catalog (**38** tools total; **11** in `DEVMAP_MCP_TOOLS=core`, from `TOOLS` in `rust/devmap-serve/src/mcp.rs`):
 
 | MCP Tool | IPC Tag | Category | Profile | Summary |
 |---|---|---|---|---|
@@ -593,11 +593,14 @@ Live `devmap mcp` read-only tool catalog (**35** tools total; **11** in `DEVMAP_
 | `devmap_federate_impact` | `federate_impact` | Workspace | `all` | — |
 | `devmap_architecture` | `architecture` | Navigation | `all`, `core` | layers, subsystems |
 | `devmap_semantic_conflicts` | `semantic_conflicts` | Diff/audit | `all` | branch/worktree overlap |
-| `devmap_merge_queue_plan` | `merge_queue_plan` | Diff/audit | `all` | N-by-N merge queue risk & batch planner |
+| `devmap_merge_queue_plan` | `merge_queue_plan` | Diff/audit | `all` | — |
 | `devmap_workspace_clones` | `workspace_clones` | Workspace | `all` | — |
 | `devmap_workspace_dead` | `workspace_dead` | Workspace | `all` | — |
 | `devmap_access` | `access` | Impact | `all` | field access |
 | `devmap_writers` | `writers` | Impact | `all` | field writers |
+| `devmap_diff_check` | `diff_check` | Diff/audit | `all` | — |
+| `devmap_breaking_check` | `breaking_check` | Diff/audit | `all` | — |
+| `devmap_shape_check` | `shape_check` | Routes | `all` | — |
 <!-- END GENERATED: devmap-mcp-tools -->
 
 Unknown: `query`, `view`, `demo`, `graph-html`, `doctor --fix`, `build --watch`, `build --if-stale`.
