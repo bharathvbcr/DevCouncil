@@ -36,7 +36,7 @@ use crate::federate::{
 pub const WORKSPACE_INDEX_FILENAME: &str = "workspace_index.sqlite";
 
 /// Current SQLite `PRAGMA user_version` for `workspace_index.sqlite`.
-pub const WORKSPACE_INDEX_SCHEMA_VERSION: i32 = 2;
+pub const WORKSPACE_INDEX_SCHEMA_VERSION: i32 = 3;
 
 /// Maximum parallel worker threads used when refreshing changed repositories.
 const MAX_SYNC_WORKERS: usize = 8;
@@ -89,6 +89,12 @@ pub(crate) fn index_bare_key(name: &str) -> &str {
         }
     }
     if let Some(pos) = trimmed.rfind('/') {
+        let candidate = pos + 1;
+        if candidate < trimmed.len() && candidate > best_start {
+            best_start = candidate;
+        }
+    }
+    if let Some(pos) = trimmed.rfind('\\') {
         let candidate = pos + 1;
         if candidate < trimmed.len() && candidate > best_start {
             best_start = candidate;
@@ -281,10 +287,18 @@ CREATE TABLE IF NOT EXISTS reexports (
     repo_name TEXT NOT NULL,
     file_path TEXT NOT NULL,
     exported_name TEXT NOT NULL,
-    bare_name TEXT NOT NULL
+    bare_name TEXT NOT NULL,
+    local_name TEXT,
+    module_specifier TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_reexports_repo_bare
     ON reexports(repo_name, bare_name);
+
+CREATE TABLE IF NOT EXISTS repo_files (
+    repo_name TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    PRIMARY KEY (repo_name, file_path)
+);
 
 CREATE TABLE IF NOT EXISTS metal_entry_points (
     repo_name TEXT NOT NULL,
@@ -330,6 +344,7 @@ DROP TABLE IF EXISTS repo_providers;
 DROP TABLE IF EXISTS symbol_refs;
 DROP TABLE IF EXISTS entry_name_refs;
 DROP TABLE IF EXISTS metal_entry_points;
+DROP TABLE IF EXISTS repo_files;
 DROP TABLE IF EXISTS reexports;
 DROP TABLE IF EXISTS repo_import_names;
 DROP TABLE IF EXISTS repo_imports;
@@ -409,6 +424,14 @@ pub(crate) struct CachedFileImport {
     pub(crate) file_path: String,
     pub(crate) language: String,
     pub(crate) import: ExtractedImport,
+}
+
+/// Cached re-export declaration row from `reexports`.
+pub(crate) struct CachedReexport {
+    pub(crate) file_path: String,
+    pub(crate) exported_name: String,
+    pub(crate) local_name: Option<String>,
+    pub(crate) module_specifier: String,
 }
 
 /// Cached call or non-call reference row.
@@ -624,14 +647,36 @@ impl WorkspaceIndexReader {
         Ok(out)
     }
 
-    /// Count of re-export entries in `repo_name` matching `bare` (or `*`).
-    pub(crate) fn reexport_names(&self, repo_name: &str, bare: &str) -> Result<Vec<String>> {
+    /// All indexed file paths cached for `repo_name`.
+    pub(crate) fn repo_files(&self, repo_name: &str) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT exported_name
-             FROM reexports
-             WHERE repo_name = ?1 AND (bare_name = ?2 OR exported_name = '*')",
+            "SELECT file_path
+             FROM repo_files
+             WHERE repo_name = ?1",
         )?;
-        let rows = stmt.query_map(params![repo_name, bare], |row| row.get(0))?;
+        let rows = stmt.query_map(params![repo_name], |row| row.get(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Full re-export declarations cached for `repo_name`.
+    pub(crate) fn reexports(&self, repo_name: &str) -> Result<Vec<CachedReexport>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT file_path, exported_name, local_name, module_specifier
+             FROM reexports
+             WHERE repo_name = ?1",
+        )?;
+        let rows = stmt.query_map(params![repo_name], |row| {
+            Ok(CachedReexport {
+                file_path: row.get(0)?,
+                exported_name: row.get(1)?,
+                local_name: row.get(2)?,
+                module_specifier: row.get(3)?,
+            })
+        })?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -675,7 +720,9 @@ impl WorkspaceIndexReader {
                     imported_names_json, local_names_json, alias, start_byte, end_byte
              FROM repo_imports
              WHERE repo_name = ?1
-               AND (specifier_trimmed = ?2 OR (specifier_trimmed >= ?3 AND specifier_trimmed < ?4))",
+               AND (specifier_trimmed = ?2
+                    OR (specifier_trimmed >= ?3 AND specifier_trimmed < ?4)
+                    OR (specifier_trimmed >= ?5 AND specifier_trimmed < ?6))",
         )?;
 
         for prefix in &filter.module_prefixes {
@@ -684,9 +731,16 @@ impl WorkspaceIndexReader {
             }
             // ASCII '.' is 0x2E, '/' is 0x2F, '0' is 0x30.
             // `[prefix + ".", prefix + "0")` covers both `prefix.*` and `prefix/*`.
+            // ASCII '\' is 0x5C, ']' is 0x5D.
+            // `[prefix + "\\", prefix + "]")` covers PHP `prefix\*` namespaces.
             let lo = format!("{prefix}.");
             let hi = format!("{prefix}0");
-            let rows = mod_stmt.query_map(params![repo_name, prefix, lo, hi], decode_import_row)?;
+            let lo_bs = format!("{prefix}\\");
+            let hi_bs = format!("{prefix}]");
+            let rows = mod_stmt.query_map(
+                params![repo_name, prefix, lo, hi, lo_bs, hi_bs],
+                decode_import_row,
+            )?;
             for row in rows {
                 let item = row?;
                 if seen_ids.insert(item.id) {
@@ -839,6 +893,7 @@ struct RepoSnapshot {
     repo_name: String,
     stamp: RepoStamp,
     provided: crate::engine::workspace::Provided,
+    repo_files: Vec<String>,
     definitions: Vec<DefRow>,
     imports: Vec<ImportRow>,
     reexports: Vec<ReexportRow>,
@@ -874,6 +929,8 @@ struct ReexportRow {
     file_path: String,
     exported_name: String,
     bare_name: String,
+    local_name: Option<String>,
+    module_specifier: String,
 }
 
 struct MetalEntryRow {
@@ -909,6 +966,7 @@ fn build_repo_snapshot(
     provided: crate::engine::workspace::Provided,
     extractions: Vec<Extraction>,
 ) -> RepoSnapshot {
+    let mut repo_files_set = BTreeSet::new();
     let mut definitions = Vec::new();
     let mut imports = Vec::new();
     let mut reexports = Vec::new();
@@ -918,6 +976,7 @@ fn build_repo_snapshot(
     let mut dynamic_import_count = 0usize;
 
     for ext in &extractions {
+        repo_files_set.insert(ext.file_path.clone());
         // 1. Exported / importable definitions (mirrors federate_impact_in Step 1)
         let mut seen_def_names: BTreeSet<&str> = BTreeSet::new();
         for sym in &ext.symbols {
@@ -949,11 +1008,13 @@ fn build_repo_snapshot(
                     is_exported: true,
                 });
             }
-            if exp.module_specifier.is_some() {
+            if let Some(module_specifier) = &exp.module_specifier {
                 reexports.push(ReexportRow {
                     file_path: ext.file_path.clone(),
                     exported_name: exp.exported_name.clone(),
                     bare_name: index_bare_key(&exp.exported_name).to_string(),
+                    local_name: exp.local_name.clone(),
+                    module_specifier: module_specifier.clone(),
                 });
             }
         }
@@ -1066,6 +1127,7 @@ fn build_repo_snapshot(
             dynamic_import_count,
         },
         provided,
+        repo_files: repo_files_set.into_iter().collect(),
         definitions,
         imports,
         reexports,
@@ -1090,6 +1152,10 @@ fn delete_repo_rows(tx: &rusqlite::Transaction<'_>, repo_name: &str) -> Result<(
     )?;
     tx.execute(
         "DELETE FROM exported_definitions WHERE repo_name = ?1",
+        params![repo_name],
+    )?;
+    tx.execute(
+        "DELETE FROM repo_files WHERE repo_name = ?1",
         params![repo_name],
     )?;
     tx.execute(
@@ -1177,8 +1243,18 @@ fn write_repo_snapshot(conn: &mut Connection, snapshot: &RepoSnapshot) -> Result
 
     {
         let mut stmt = tx.prepare_cached(
-            "INSERT INTO reexports (repo_name, file_path, exported_name, bare_name)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR IGNORE INTO repo_files (repo_name, file_path)
+             VALUES (?1, ?2)",
+        )?;
+        for file_path in &snapshot.repo_files {
+            stmt.execute(params![&snapshot.repo_name, file_path])?;
+        }
+    }
+
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO reexports (repo_name, file_path, exported_name, bare_name, local_name, module_specifier)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         for r in &snapshot.reexports {
             stmt.execute(params![
@@ -1186,6 +1262,8 @@ fn write_repo_snapshot(conn: &mut Connection, snapshot: &RepoSnapshot) -> Result
                 &r.file_path,
                 &r.exported_name,
                 &r.bare_name,
+                r.local_name.as_deref(),
+                &r.module_specifier,
             ])?;
         }
     }
@@ -1566,8 +1644,19 @@ mod tests {
         let report = sync_workspace_index(&ws).unwrap();
         assert_eq!(report.repos_synced, 2);
 
-        // Verify schema version is 2 and `repo_providers` is populated.
+        // Verify schema version is 3 and `repo_providers` + `repo_files` are populated.
+        let cache_path = workspace_index_path(&manifest);
+        {
+            let conn = Connection::open(&cache_path).unwrap();
+            let user_ver: i32 = conn
+                .query_row("PRAGMA user_version;", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(user_ver, WORKSPACE_INDEX_SCHEMA_VERSION);
+            assert_eq!(user_ver, 3);
+        }
         let reader = WorkspaceIndexReader::open_read_only(&manifest).expect("open cache");
+        let cached_files = reader.repo_files("provider").expect("provider repo_files");
+        assert!(cached_files.iter().any(|f| f == "api.go"));
         let cached_provider = reader
             .repo_provided("provider")
             .expect("provider cached in repo_providers");
@@ -1612,12 +1701,11 @@ mod tests {
             impact.hits
         );
 
-        // Downgrading `PRAGMA user_version` to 1 (schema mismatch) must
+        // Downgrading `PRAGMA user_version` to 2 (schema v2 mismatch) must
         // transparently fall back to live `provided_modules` without failing.
-        let cache_path = workspace_index_path(&manifest);
         {
             let conn = Connection::open(&cache_path).unwrap();
-            conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+            conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         }
         assert!(WorkspaceIndexReader::open_read_only(&manifest).is_none());
 
@@ -1630,10 +1718,17 @@ mod tests {
         );
         assert_eq!(fallback_links.links.len(), links.links.len());
 
-        // Re-syncing cleanly rebuilds the v1 cache to v2.
+        // Re-syncing cleanly rebuilds the v2 cache to v3.
         let rebuilt = sync_workspace_index(&ws).unwrap();
         assert_eq!(rebuilt.repos_synced, 2);
         assert!(WorkspaceIndexReader::open_read_only(&manifest).is_some());
+        {
+            let conn = Connection::open(&cache_path).unwrap();
+            let user_ver: i32 = conn
+                .query_row("PRAGMA user_version;", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(user_ver, 3);
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -23,6 +23,10 @@ pub const MAX_FEDERATE_LIMIT: usize = 1000;
 /// Maximum transitive re-export hops followed across repositories before
 /// capping the walk and disclosing the cap in `walk_incomplete_reasons`.
 pub const MAX_REEXPORT_HOPS: usize = 8;
+/// Maximum opt-in intra-repo caller expansion depth inside sibling repositories.
+pub const MAX_INTRA_REPO_HOPS: usize = 4;
+/// Maximum total intra-repo caller nodes expanded across sibling repositories.
+pub const MAX_INTRA_REPO_EXPANSION_NODES: usize = 500;
 
 /// One repository entry in a workspace manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +170,9 @@ pub enum FederatedHitKind {
     NamesakeCall,
     /// Sibling repo references a matching symbol name without a proven module import.
     NamesakeReference,
+    /// Downstream caller inside a sibling repository discovered via opt-in
+    /// bounded intra-repo caller expansion (`intra_repo_hops > 0`).
+    IntraRepoCaller,
 }
 
 /// One cross-repo reference/import/namesake hit in a sibling repository.
@@ -181,6 +188,11 @@ pub struct FederatedImpactHit {
     pub byte_start: usize,
     pub byte_end: usize,
     pub evidence: String,
+    /// Intra-repo caller hop depth (`1..=MAX_INTRA_REPO_HOPS`) for hits
+    /// discovered via opt-in bounded caller expansion. Omitted on direct
+    /// cross-repo hits to keep default (`intra_repo_hops = 0`) output unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hop_depth: Option<usize>,
 }
 
 /// Bounded completeness envelope returned by `devmap federate impact`.
@@ -1420,7 +1432,10 @@ fn name_matches_target(candidate: &str, full_target: &str, bare: &str) -> bool {
         return true;
     }
     c.strip_suffix(bare).is_some_and(|prefix| {
-        prefix.ends_with("::") || prefix.ends_with('.') || prefix.ends_with('/')
+        prefix.ends_with("::")
+            || prefix.ends_with('.')
+            || prefix.ends_with('/')
+            || prefix.ends_with('\\')
     })
 }
 
@@ -2028,11 +2043,46 @@ pub fn federate_impact_with_opts(
 
 /// [`federate_impact_with_opts`] over a workspace the caller already opened —
 /// with the freshness and [`WorkspaceBound`] it chose.
+///
+/// Defaults `intra_repo_hops` to `0` (direct cross-repo hits only) for
+/// backward compatibility. Use [`federate_impact_in_with_hops`] to enable
+/// bounded intra-repo caller expansion inside sibling repositories.
 pub fn federate_impact_in(
     workspace: &OpenedWorkspace,
     target: &str,
     source_repo: Option<&str>,
     limit: usize,
+) -> Result<FederatedImpactReport> {
+    federate_impact_in_with_hops(workspace, target, source_repo, limit, 0)
+}
+
+/// Like [`federate_impact_in`], with opt-in bounded intra-repo caller expansion
+/// (`intra_repo_hops`, clamped to [`MAX_INTRA_REPO_HOPS`] and bounded by
+/// [`MAX_INTRA_REPO_EXPANSION_NODES`]).
+pub fn federate_impact_in_with_hops(
+    workspace: &OpenedWorkspace,
+    target: &str,
+    source_repo: Option<&str>,
+    limit: usize,
+    intra_repo_hops: usize,
+) -> Result<FederatedImpactReport> {
+    federate_impact_in_with_bounds(
+        workspace,
+        target,
+        source_repo,
+        limit,
+        intra_repo_hops,
+        MAX_INTRA_REPO_EXPANSION_NODES,
+    )
+}
+
+fn federate_impact_in_with_bounds(
+    workspace: &OpenedWorkspace,
+    target: &str,
+    source_repo: Option<&str>,
+    limit: usize,
+    intra_repo_hops: usize,
+    max_expansion_nodes: usize,
 ) -> Result<FederatedImpactReport> {
     let workspace_path = workspace.manifest_path.as_path();
     let target = target.trim();
@@ -2384,26 +2434,46 @@ pub fn federate_impact_in(
         }),
         &cached_provided,
     );
-    // Build the file index and re-export declarations across all live-queried
-    // repos, then compute bounded transitive re-export closure from
-    // `defining_repos`.
+    // Build the file index and re-export declarations across all queried repos
+    // (both live-scanned and cache-backed), then compute bounded transitive
+    // re-export closure from `defining_repos`.
     let mut repo_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut reexport_decls: Vec<ReexportDecl> = Vec::new();
     for repo_item in &queried {
-        if let QueriedRepo::Live { entry, files, .. } = repo_item {
-            let file_set = repo_files.entry(entry.spec.name.clone()).or_default();
-            for ext in files {
-                file_set.insert(ext.file_path.clone());
-                for exp in &ext.reexports {
-                    if let Some(specifier) = &exp.module_specifier {
-                        reexport_decls.push(ReexportDecl {
-                            repo: entry.spec.name.clone(),
-                            file_path: ext.file_path.clone(),
-                            exported_name: exp.exported_name.clone(),
-                            local_name: exp.local_name.clone(),
-                            module_specifier: specifier.clone(),
-                        });
+        match repo_item {
+            QueriedRepo::Live { entry, files, .. } => {
+                let file_set = repo_files.entry(entry.spec.name.clone()).or_default();
+                for ext in files {
+                    file_set.insert(ext.file_path.clone());
+                    for exp in &ext.reexports {
+                        if let Some(specifier) = &exp.module_specifier {
+                            reexport_decls.push(ReexportDecl {
+                                repo: entry.spec.name.clone(),
+                                file_path: ext.file_path.clone(),
+                                exported_name: exp.exported_name.clone(),
+                                local_name: exp.local_name.clone(),
+                                module_specifier: specifier.clone(),
+                            });
+                        }
                     }
+                }
+            }
+            QueriedRepo::Cached { entry, .. } => {
+                let reader = cache_reader
+                    .as_ref()
+                    .expect("cached repo requires an open cache reader");
+                let file_set = repo_files.entry(entry.spec.name.clone()).or_default();
+                for file_path in reader.repo_files(&entry.spec.name)? {
+                    file_set.insert(file_path);
+                }
+                for reexp in reader.reexports(&entry.spec.name)? {
+                    reexport_decls.push(ReexportDecl {
+                        repo: entry.spec.name.clone(),
+                        file_path: reexp.file_path,
+                        exported_name: reexp.exported_name,
+                        local_name: reexp.local_name,
+                        module_specifier: reexp.module_specifier,
+                    });
                 }
             }
         }
@@ -2415,6 +2485,26 @@ pub fn federate_impact_in(
             .or_default()
             .insert(d.file_path.clone());
     }
+
+    defining_repos.sort_by(|a, b| {
+        (&a.repo, &a.file_path, &a.qualified_name).cmp(&(&b.repo, &b.file_path, &b.qualified_name))
+    });
+    reexport_decls.sort_by(|a, b| {
+        (
+            &a.repo,
+            &a.file_path,
+            &a.exported_name,
+            &a.local_name,
+            &a.module_specifier,
+        )
+            .cmp(&(
+                &b.repo,
+                &b.file_path,
+                &b.exported_name,
+                &b.local_name,
+                &b.module_specifier,
+            ))
+    });
 
     let seed_defs: Vec<(String, String, String)> = defining_repos
         .iter()
@@ -2485,12 +2575,6 @@ pub fn federate_impact_in(
                 let reader = cache_reader
                     .as_ref()
                     .expect("cached repo requires an open cache reader");
-                if let Ok(reexp_names) = reader.reexport_names(&spec.name, bare) {
-                    skipped_reexports += reexp_names
-                        .iter()
-                        .filter(|name| name_matches_target(name, target, bare) || *name == "*")
-                        .count();
-                }
                 cached_files_storage = load_cached_scan_files(
                     reader,
                     &spec.name,
@@ -2638,6 +2722,7 @@ pub fn federate_impact_in(
                             byte_start: imp.span.start_byte,
                             byte_end: imp.span.end_byte,
                             evidence: detail,
+                            hop_depth: None,
                         });
                     }
                 } else if imports_target_name && !is_defining_repo {
@@ -2669,6 +2754,7 @@ pub fn federate_impact_in(
                         byte_start: imp.span.start_byte,
                         byte_end: imp.span.end_byte,
                         evidence: detail,
+                        hop_depth: None,
                     });
                 }
             }
@@ -2741,6 +2827,7 @@ pub fn federate_impact_in(
                         byte_start: call.span.start_byte,
                         byte_end: call.span.end_byte,
                         evidence,
+                        hop_depth: None,
                     });
                 }
             }
@@ -2788,22 +2875,151 @@ pub fn federate_impact_in(
                         byte_start: reference.span.start_byte,
                         byte_end: reference.span.end_byte,
                         evidence,
+                        hop_depth: None,
                     });
                 }
             }
         }
     }
 
+    // Step 2b (opt-in): Bounded intra-repo caller expansion inside sibling repositories.
+    let expansion_requested_over_max = intra_repo_hops > MAX_INTRA_REPO_HOPS;
+    let effective_hops = intra_repo_hops.min(MAX_INTRA_REPO_HOPS);
+    let mut expansion_depth_capped = false;
+    let mut expansion_node_capped = false;
+    let mut expansion_store_errors: Vec<String> = Vec::new();
+
+    if effective_hops > 0 {
+        let mut seeds_by_repo: BTreeMap<String, BTreeMap<String, f32>> = BTreeMap::new();
+        for hit in &hits {
+            if let Some(enclosing) = &hit.enclosing_symbol {
+                if !enclosing.is_empty() {
+                    let repo_seeds = seeds_by_repo.entry(hit.repo.clone()).or_default();
+                    let entry = repo_seeds.entry(enclosing.clone()).or_insert(0.0);
+                    if hit.confidence > *entry {
+                        *entry = hit.confidence;
+                    }
+                }
+            }
+        }
+
+        let mut total_expanded_nodes = 0usize;
+        let mut expanded_hits: Vec<FederatedImpactHit> = Vec::new();
+
+        for (repo_name, seed_map) in seeds_by_repo {
+            if expansion_node_capped {
+                break;
+            }
+            let Some(ws_entry) = workspace.entries.iter().find(|e| e.spec.name == repo_name) else {
+                continue;
+            };
+            let opened = match workspace.open_entry(ws_entry) {
+                Ok(opened) => opened,
+                Err(refused) => {
+                    expansion_store_errors.push(format!(
+                        "{repo_name}: could not open store for intra-repo caller expansion ({})",
+                        refused.degraded_reason
+                    ));
+                    continue;
+                }
+            };
+
+            let mut visited: BTreeSet<String> = seed_map.keys().cloned().collect();
+            let mut frontier: BTreeMap<String, f32> = seed_map;
+
+            for depth in 1..=effective_hops {
+                if frontier.is_empty() || expansion_node_capped {
+                    break;
+                }
+                let names: Vec<String> = frontier.keys().cloned().collect();
+                let mut edges = match opened.store.callers_of(&names, "", 0.0) {
+                    Ok(edges) => edges,
+                    Err(err) => {
+                        expansion_store_errors.push(format!(
+                            "{repo_name}: intra-repo caller query failed at hop {depth}: {err}"
+                        ));
+                        frontier.clear();
+                        break;
+                    }
+                };
+                edges.sort_by(|a, b| {
+                    (&a.source_file, &a.source_symbol, &a.target_symbol).cmp(&(
+                        &b.source_file,
+                        &b.source_symbol,
+                        &b.target_symbol,
+                    ))
+                });
+
+                let mut next_frontier: BTreeMap<String, f32> = BTreeMap::new();
+                for edge in edges {
+                    if edge.source_symbol.is_empty() || !visited.insert(edge.source_symbol.clone())
+                    {
+                        continue;
+                    }
+                    if total_expanded_nodes >= max_expansion_nodes {
+                        expansion_node_capped = true;
+                        break;
+                    }
+                    total_expanded_nodes += 1;
+                    let parent_conf = frontier.get(&edge.target_symbol).copied().unwrap_or(0.5);
+                    let edge_conf = edge.confidence.clamp(0.1, 1.0);
+                    let conf = (parent_conf * edge_conf).clamp(0.1, parent_conf);
+                    expanded_hits.push(FederatedImpactHit {
+                        repo: repo_name.clone(),
+                        file_path: edge.source_file,
+                        kind: FederatedHitKind::IntraRepoCaller,
+                        confidence: conf,
+                        matched_name: edge.target_symbol.clone(),
+                        enclosing_symbol: Some(edge.source_symbol.clone()),
+                        byte_start: 0,
+                        byte_end: 0,
+                        evidence: format!(
+                            "intra-repo caller (hop {depth}) of `{}` in `{repo_name}` (edge confidence {:.2})",
+                            edge.target_symbol, edge.confidence
+                        ),
+                        hop_depth: Some(depth),
+                    });
+                    next_frontier.insert(edge.source_symbol, conf);
+                }
+                frontier = next_frontier;
+            }
+
+            // Probe one hop past `effective_hops` to report honest depth truncation
+            // only when additional unvisited callers actually exist.
+            if !expansion_node_capped && !frontier.is_empty() {
+                let names: Vec<String> = frontier.keys().cloned().collect();
+                if let Ok(more_edges) = opened.store.callers_of(&names, "", 0.0) {
+                    if more_edges
+                        .iter()
+                        .any(|e| !e.source_symbol.is_empty() && !visited.contains(&e.source_symbol))
+                    {
+                        expansion_depth_capped = true;
+                    }
+                }
+            }
+        }
+
+        hits.extend(expanded_hits);
+    }
+
     // Deduplicate identical (repo, file_path, byte_start, byte_end, matched_name), keeping highest confidence.
-    let mut deduped: BTreeMap<(String, String, usize, usize, String), FederatedImpactHit> =
-        BTreeMap::new();
+    // For `IntraRepoCaller` hits (which share byte span 0..0), include `enclosing_symbol` so distinct callers
+    // in the same file do not collide.
+    type DedupKey = (String, String, usize, usize, String, Option<String>);
+    let mut deduped: BTreeMap<DedupKey, FederatedImpactHit> = BTreeMap::new();
     for hit in hits {
+        let caller_key = if hit.kind == FederatedHitKind::IntraRepoCaller {
+            hit.enclosing_symbol.clone()
+        } else {
+            None
+        };
         let key = (
             hit.repo.clone(),
             hit.file_path.clone(),
             hit.byte_start,
             hit.byte_end,
             hit.matched_name.clone(),
+            caller_key,
         );
         match deduped.get(&key) {
             Some(existing) if existing.confidence >= hit.confidence => {}
@@ -2929,6 +3145,36 @@ pub fn federate_impact_in(
                 "suppressed namesake references in {suppressed_multi_definer_files} file(s) inside co-defining repositories lacking an explicit cross-repo import"
             ),
         );
+    }
+    for err in expansion_store_errors {
+        honesty.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, err);
+    }
+    if expansion_requested_over_max {
+        honesty.push(crate::honesty::HonestyCaveat::WalkCap {
+            category: crate::honesty::HonestyCategory::NodeLimit,
+            count: Some(MAX_INTRA_REPO_HOPS),
+            message: format!(
+                "requested intra-repo caller expansion depth ({intra_repo_hops}) was clamped to maximum ({MAX_INTRA_REPO_HOPS} hops)"
+            ),
+        });
+    }
+    if expansion_depth_capped {
+        honesty.push(crate::honesty::HonestyCaveat::WalkCap {
+            category: crate::honesty::HonestyCategory::NodeLimit,
+            count: Some(effective_hops),
+            message: format!(
+                "intra-repo caller expansion stopped at hop limit ({effective_hops} hop(s)); additional downstream callers exist"
+            ),
+        });
+    }
+    if expansion_node_capped {
+        honesty.push(crate::honesty::HonestyCaveat::WalkCap {
+            category: crate::honesty::HonestyCategory::NodeLimit,
+            count: Some(max_expansion_nodes),
+            message: format!(
+                "intra-repo caller expansion reached node budget ({max_expansion_nodes} callers)"
+            ),
+        });
     }
     if truncated {
         honesty.push(crate::honesty::HonestyCaveat::WalkCap {

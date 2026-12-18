@@ -208,6 +208,24 @@ pub(crate) enum DeclarationOrigin {
     /// A root `package.json` name, which says nothing about where inside the
     /// repository an import lands.
     NpmPackage,
+    /// A JS/TS workspace sub-package declared via `package.json` `workspaces`
+    /// or `pnpm-workspace.yaml` in this repo-relative directory.
+    NpmWorkspacePackage { dir: String },
+    /// A Maven `pom.xml` group/module in this repo-relative directory.
+    MavenModule { dir: String },
+    /// A Gradle `build.gradle(.kts)` / `settings.gradle(.kts)` module in this
+    /// repo-relative directory.
+    GradleModule { dir: String },
+    /// A C# `.csproj` project in this repo-relative directory.
+    CSharpProject { dir: String },
+    /// A Swift `Package.swift` target compiling this repo-relative directory.
+    SwiftTarget { dir: String },
+    /// A C/C++ `CMakeLists.txt` project or `include/` root in this
+    /// repo-relative directory.
+    CMakeInclude { dir: String },
+    /// A PHP `composer.json` PSR-4 or PSR-0 autoload namespace mapping to this
+    /// repo-relative directory.
+    PhpNamespace { dir: String },
 }
 
 #[cfg(test)]
@@ -243,6 +261,10 @@ pub(crate) fn provided_modules(root: &std::path::Path) -> Provided {
     let mut provided: Vec<Declaration> = Vec::new();
     let mut gaps: Vec<String> = Vec::new();
 
+    let canonical_root = settled(root);
+    let mut csharp_diag_paths: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+
     let (modules, rust_crates) = match devmap_extract::collect_project_manifests(root) {
         Ok(manifests) => {
             for (path, reason) in &manifests.refusals {
@@ -263,13 +285,153 @@ pub(crate) fn provided_modules(root: &std::path::Path) -> Provided {
                             "{path} was refused ({reason}), so a path dependency it declares may be missing"
                         ));
                     }
+                } else if path.ends_with("package.json") && path != "package.json" {
+                    gaps.push(format!(
+                        "{path} was not read ({reason}), so the workspace package it declares is unknown"
+                    ));
+                } else if path.ends_with("Package.swift") || path.ends_with("project.yml") {
+                    gaps.push(format!(
+                        "{path} was not read ({reason}), so the Swift targets it declares are unknown"
+                    ));
+                } else if path.ends_with("composer.json") {
+                    gaps.push(format!(
+                        "{path} was not read ({reason}), so the PHP namespaces it declares are unknown"
+                    ));
+                } else if path.ends_with("settings.gradle") || path.ends_with("settings.gradle.kts")
+                {
+                    gaps.push(format!(
+                        "{path} was not read ({reason}), so the Gradle modules it declares are unknown"
+                    ));
+                } else if path.len() > ".csproj".len()
+                    && path[path.len() - ".csproj".len()..].eq_ignore_ascii_case(".csproj")
+                {
+                    csharp_diag_paths.insert(path.clone());
+                    gaps.push(format!(
+                        "{path} was not read ({reason}), so the C# namespace it declares is unknown"
+                    ));
                 }
             }
+
+            // JS/TS workspace sub-packages from `package.json` `workspaces`.
+            for wp in &manifests.ts_workspaces {
+                if wp.name.is_empty() || wp.dir.is_empty() {
+                    continue;
+                }
+                provided.push(Declaration {
+                    prefix: wp.name.clone(),
+                    evidence: format!(
+                        "{}/package.json declares workspace package `{}`",
+                        wp.dir, wp.name
+                    ),
+                    origin: DeclarationOrigin::NpmWorkspacePackage {
+                        dir: wp.dir.clone(),
+                    },
+                });
+            }
+
+            // Swift `Package.swift` / `project.yml` targets.
+            for target in &manifests.swift_targets {
+                if target.name.is_empty() {
+                    continue;
+                }
+                let dirs: Vec<String> = if target.paths.is_empty() {
+                    vec![String::new()]
+                } else {
+                    target.paths.clone()
+                };
+                for dir in dirs {
+                    let loc = if dir.is_empty() {
+                        "repo root".to_string()
+                    } else {
+                        dir.clone()
+                    };
+                    provided.push(Declaration {
+                        prefix: target.name.clone(),
+                        evidence: format!(
+                            "Package.swift declares Swift target `{}` in `{loc}`",
+                            target.name
+                        ),
+                        origin: DeclarationOrigin::SwiftTarget { dir },
+                    });
+                }
+            }
+
+            // PHP `composer.json` PSR-4 and PSR-0 autoload entries.
+            for composer in &manifests.composer_manifests {
+                let manifest_path = if composer.dir.is_empty() {
+                    "composer.json".to_string()
+                } else {
+                    format!("{}/composer.json", composer.dir)
+                };
+                for entry in &composer.entries {
+                    let prefix = entry.prefix.trim_end_matches('\\').trim();
+                    if prefix.is_empty() {
+                        continue;
+                    }
+                    let std_label = match entry.standard {
+                        devmap_extract::composer::ComposerAutoloadStandard::Psr4 => "PSR-4",
+                        devmap_extract::composer::ComposerAutoloadStandard::Psr0 => "PSR-0",
+                    };
+                    for dir in &entry.paths {
+                        let target_desc = if dir.is_empty() {
+                            ".".to_string()
+                        } else {
+                            dir.clone()
+                        };
+                        provided.push(Declaration {
+                            prefix: prefix.to_string(),
+                            evidence: format!(
+                                "{manifest_path} declares PHP {std_label} autoload `{}` -> `{target_desc}`",
+                                entry.prefix
+                            ),
+                            origin: DeclarationOrigin::PhpNamespace { dir: dir.clone() },
+                        });
+                    }
+                }
+            }
+
+            // C# `.csproj` projects.
+            for csproj in &manifests.csharp_projects {
+                if !csproj.unmodelled_diagnostics.is_empty() {
+                    if csharp_diag_paths.insert(csproj.path.clone()) {
+                        for diag in &csproj.unmodelled_diagnostics {
+                            gaps.push(format!("{}: {diag}", csproj.path));
+                        }
+                    }
+                    continue;
+                }
+                let full_path = root.join(&csproj.path);
+                match read_confined_manifest(&canonical_root, &full_path) {
+                    Ok(source) => {
+                        for ns in parse_csproj_namespaces(&csproj.path, &source) {
+                            provided.push(Declaration {
+                                prefix: ns.clone(),
+                                evidence: format!(
+                                    "{} declares C# project namespace `{ns}`",
+                                    csproj.path
+                                ),
+                                origin: DeclarationOrigin::CSharpProject {
+                                    dir: csproj.dir.clone(),
+                                },
+                            });
+                        }
+                    }
+                    Err(reason) => {
+                        if csharp_diag_paths.insert(csproj.path.clone()) {
+                            gaps.push(format!(
+                                "{} could not be read ({reason}), so the C# namespace it declares is unknown",
+                                csproj.path
+                            ));
+                        }
+                    }
+                }
+            }
+
             (manifests.go_modules, manifests.rust_crates)
         }
         Err(error) => {
             gaps.push(format!(
-                "its go.mod and Cargo.toml files could not be collected: {error}"
+                "its project manifests could not be collected: {error}"
             ));
             (Vec::new(), Vec::new())
         }
@@ -368,6 +530,14 @@ pub(crate) fn provided_modules(root: &std::path::Path) -> Provided {
         },
     }
 
+    // pnpm workspace sub-packages (`pnpm-workspace.yaml` at root).
+    collect_pnpm_workspace_packages(root, &canonical_root, &mut provided, &mut gaps);
+
+    // Static, root-confined walk for Maven (`pom.xml`), Gradle
+    // (`build.gradle`, `build.gradle.kts`), and C/C++ (`CMakeLists.txt` and
+    // `include/` roots).
+    collect_polyglot_manifests(root, &canonical_root, &mut provided, &mut gaps);
+
     provided.sort();
     provided.dedup();
     Provided {
@@ -375,6 +545,980 @@ pub(crate) fn provided_modules(root: &std::path::Path) -> Provided {
         rust_crates,
         gaps,
     }
+}
+
+/// Maximum size in bytes of any manifest file read statically by [`provided_modules`].
+const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+/// Maximum directory depth walked by [`collect_polyglot_manifests`].
+const MAX_MANIFEST_WALK_DEPTH: usize = 16;
+
+/// Read a manifest file strictly confined to `canonical_root`, refusing symlinks,
+/// non-regular files, oversized files, and paths that escape `canonical_root`.
+fn read_confined_manifest(
+    canonical_root: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("refused: manifest is a symlink".to_string());
+    }
+    if !meta.is_file() {
+        return Err("refused: manifest is not a regular file".to_string());
+    }
+    if meta.len() > MAX_MANIFEST_BYTES {
+        return Err(format!(
+            "refused: manifest exceeds maximum size ({} > {MAX_MANIFEST_BYTES} bytes)",
+            meta.len()
+        ));
+    }
+    let resolved = path.canonicalize().map_err(|e| e.to_string())?;
+    if !resolved.starts_with(canonical_root) {
+        return Err("refused: manifest escapes repository root".to_string());
+    }
+    std::fs::read_to_string(&resolved).map_err(|e| e.to_string())
+}
+
+/// Parse `pnpm-workspace.yaml` at the repository root and discover matching
+/// workspace member `package.json` declarations with `Reach::Subtree`.
+fn collect_pnpm_workspace_packages(
+    root: &std::path::Path,
+    canonical_root: &std::path::Path,
+    provided: &mut Vec<Declaration>,
+    gaps: &mut Vec<String>,
+) {
+    let pnpm_path = root.join("pnpm-workspace.yaml");
+    match std::fs::symlink_metadata(&pnpm_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            gaps.push(format!("pnpm-workspace.yaml could not be inspected: {e}"));
+            return;
+        }
+        Ok(_) => {}
+    }
+    let source = match read_confined_manifest(canonical_root, &pnpm_path) {
+        Ok(text) => text,
+        Err(reason) => {
+            gaps.push(format!(
+                "pnpm-workspace.yaml could not be read ({reason}), so pnpm workspace packages are unknown"
+            ));
+            return;
+        }
+    };
+    let patterns = match parse_pnpm_workspace_yaml(&source) {
+        Ok(patterns) => patterns,
+        Err(reason) => {
+            gaps.push(format!(
+                "pnpm-workspace.yaml could not be parsed ({reason}), so pnpm workspace packages are unknown"
+            ));
+            return;
+        }
+    };
+    if patterns.is_empty() {
+        return;
+    }
+
+    let mut include_res: Vec<regex::Regex> = Vec::new();
+    let mut exclude_res: Vec<regex::Regex> = Vec::new();
+    for raw in &patterns {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (negated, pat) = match trimmed.strip_prefix('!') {
+            Some(rest) => (true, rest.trim()),
+            None => (false, trimmed),
+        };
+        let norm = pat
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string();
+        if norm.is_empty() || norm.contains("..") || norm.starts_with('/') {
+            gaps.push(format!(
+                "pnpm-workspace.yaml pattern `{trimmed}` is invalid or escapes repository root"
+            ));
+            continue;
+        }
+        if let Some(re) = compile_workspace_glob(&norm) {
+            if negated {
+                exclude_res.push(re);
+            } else {
+                include_res.push(re);
+            }
+        }
+    }
+    if include_res.is_empty() {
+        return;
+    }
+
+    // Walk subdirectories confined to `canonical_root` (never following symlinks)
+    // to find directories matching the pnpm workspace patterns.
+    let mut candidate_dirs: Vec<String> = Vec::new();
+    collect_dirs_bounded(root, canonical_root, "", 0, &mut candidate_dirs, gaps);
+
+    for rel_dir in candidate_dirs {
+        if rel_dir.is_empty() {
+            continue;
+        }
+        let included = include_res.iter().any(|re| re.is_match(&rel_dir));
+        let excluded = exclude_res.iter().any(|re| re.is_match(&rel_dir));
+        if !included || excluded {
+            continue;
+        }
+        let pkg_path = root.join(&rel_dir).join("package.json");
+        match std::fs::symlink_metadata(&pkg_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                gaps.push(format!(
+                    "{rel_dir}/package.json could not be inspected: {e}"
+                ));
+                continue;
+            }
+            Ok(_) => {}
+        }
+        match read_confined_manifest(canonical_root, &pkg_path) {
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(val) => {
+                    if let Some(name) = val
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|n| !n.is_empty())
+                    {
+                        provided.push(Declaration {
+                            prefix: name.to_string(),
+                            evidence: format!(
+                                "{rel_dir}/package.json declares pnpm workspace package `{name}` (via pnpm-workspace.yaml)"
+                            ),
+                            origin: DeclarationOrigin::NpmWorkspacePackage { dir: rel_dir },
+                        });
+                    }
+                }
+                Err(err) => gaps.push(format!(
+                    "{rel_dir}/package.json is not valid JSON ({err}), so the pnpm workspace package it names is unknown"
+                )),
+            },
+            Err(reason) => gaps.push(format!(
+                "{rel_dir}/package.json could not be read ({reason}), so the pnpm workspace package it names is unknown"
+            )),
+        }
+    }
+}
+
+/// Statically parse `packages:` list from `pnpm-workspace.yaml`.
+fn parse_pnpm_workspace_yaml(source: &str) -> Result<Vec<String>, String> {
+    let mut patterns: Vec<String> = Vec::new();
+    let mut found_packages_key = false;
+    let mut in_packages_block = false;
+
+    for raw_line in source.lines() {
+        let stripped = strip_yaml_comment(raw_line)?;
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() || trimmed == "---" || trimmed == "..." {
+            continue;
+        }
+        let indent = stripped.len() - stripped.trim_start_matches([' ', '\t']).len();
+        if indent == 0 && !trimmed.starts_with('-') {
+            if let Some(rest) = trimmed.strip_prefix("packages:") {
+                found_packages_key = true;
+                let rest = rest.trim();
+                if rest.is_empty() {
+                    in_packages_block = true;
+                } else if let Some(inner) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                {
+                    for item in inner.split(',') {
+                        let item = item.trim();
+                        if item.is_empty() {
+                            continue;
+                        }
+                        patterns.push(unquote_yaml_scalar(item)?);
+                    }
+                    in_packages_block = false;
+                } else {
+                    return Err("`packages` must be a YAML sequence".to_string());
+                }
+            } else {
+                in_packages_block = false;
+            }
+            continue;
+        }
+        if in_packages_block {
+            if let Some(item) = trimmed.strip_prefix('-') {
+                let item = item.trim();
+                if item.is_empty() {
+                    return Err("empty sequence item under `packages`".to_string());
+                }
+                patterns.push(unquote_yaml_scalar(item)?);
+            } else {
+                return Err(format!(
+                    "unexpected entry `{trimmed}` inside `packages` sequence"
+                ));
+            }
+        }
+    }
+
+    if !found_packages_key {
+        return Err("missing top-level `packages:` key".to_string());
+    }
+    Ok(patterns)
+}
+
+fn strip_yaml_comment(line: &str) -> Result<String, String> {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut out = String::with_capacity(line.len());
+    for ch in line.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => {
+                out.push(ch);
+                escaped = true;
+            }
+            '\'' if !in_double => {
+                in_single = !in_single;
+                out.push(ch);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                out.push(ch);
+            }
+            '#' if !in_single && !in_double => break,
+            _ => out.push(ch),
+        }
+    }
+    if in_single || in_double {
+        return Err("unterminated quoted string".to_string());
+    }
+    Ok(out)
+}
+
+fn unquote_yaml_scalar(s: &str) -> Result<String, String> {
+    if let Some(inner) = s.strip_prefix('\'') {
+        let inner = inner
+            .strip_suffix('\'')
+            .ok_or_else(|| "unterminated single-quoted string".to_string())?;
+        Ok(inner.to_string())
+    } else if let Some(inner) = s.strip_prefix('"') {
+        let inner = inner
+            .strip_suffix('"')
+            .ok_or_else(|| "unterminated double-quoted string".to_string())?;
+        Ok(inner.to_string())
+    } else {
+        Ok(s.to_string())
+    }
+}
+
+fn compile_workspace_glob(pattern: &str) -> Option<regex::Regex> {
+    let mut re = String::from("^");
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if chars.get(i + 1) == Some(&'*') {
+                    if chars.get(i + 2) == Some(&'/') {
+                        re.push_str("(?:.*/)?");
+                        i += 3;
+                    } else {
+                        re.push_str(".*");
+                        i += 2;
+                    }
+                } else {
+                    re.push_str("[^/]*");
+                    i += 1;
+                }
+            }
+            '?' => {
+                re.push_str("[^/]");
+                i += 1;
+            }
+            c => {
+                re.push_str(&regex::escape(&c.to_string()));
+                i += 1;
+            }
+        }
+    }
+    re.push('$');
+    regex::Regex::new(&re).ok()
+}
+
+fn should_skip_manifest_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules" | "target" | "dist" | "vendor" | "bin" | "obj" | "__pycache__"
+        )
+}
+
+fn collect_dirs_bounded(
+    dir: &std::path::Path,
+    canonical_root: &std::path::Path,
+    rel_dir: &str,
+    depth: usize,
+    out: &mut Vec<String>,
+    gaps: &mut Vec<String>,
+) {
+    if depth > MAX_MANIFEST_WALK_DEPTH {
+        return;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            if !rel_dir.is_empty() {
+                gaps.push(format!("{rel_dir} could not be listed: {err}"));
+            }
+            return;
+        }
+    };
+    let mut children: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if should_skip_manifest_dir(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(canon) = path.canonicalize() else {
+            continue;
+        };
+        if !canon.starts_with(canonical_root) {
+            continue;
+        }
+        children.push((name, path));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in children {
+        let child_rel = join_rel(rel_dir, &name);
+        out.push(child_rel.clone());
+        collect_dirs_bounded(&path, canonical_root, &child_rel, depth + 1, out, gaps);
+    }
+}
+
+/// Static, root-confined walk for Maven (`pom.xml`), Gradle (`build.gradle`,
+/// `build.gradle.kts`), and C/C++ (`CMakeLists.txt` and `include/` roots).
+fn collect_polyglot_manifests(
+    root: &std::path::Path,
+    canonical_root: &std::path::Path,
+    provided: &mut Vec<Declaration>,
+    gaps: &mut Vec<String>,
+) {
+    collect_polyglot_dir(root, canonical_root, "", 0, provided, gaps);
+}
+
+fn collect_polyglot_dir(
+    dir: &std::path::Path,
+    canonical_root: &std::path::Path,
+    rel_dir: &str,
+    depth: usize,
+    provided: &mut Vec<Declaration>,
+    gaps: &mut Vec<String>,
+) {
+    if depth > MAX_MANIFEST_WALK_DEPTH {
+        return;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            if !rel_dir.is_empty() {
+                gaps.push(format!(
+                    "{rel_dir} could not be listed for project manifests: {err}"
+                ));
+            }
+            return;
+        }
+    };
+
+    let mut subdirs: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            if matches!(
+                name.as_str(),
+                "pom.xml" | "build.gradle" | "build.gradle.kts" | "CMakeLists.txt"
+            ) {
+                let rel_file = join_rel(rel_dir, &name);
+                gaps.push(format!(
+                    "{rel_file} was refused (symlink), so the module it declares is unknown"
+                ));
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            if should_skip_manifest_dir(&name) {
+                continue;
+            }
+            let Ok(canon) = path.canonicalize() else {
+                continue;
+            };
+            if !canon.starts_with(canonical_root) {
+                continue;
+            }
+            if name == "include" {
+                collect_c_include_subdirs(
+                    &path,
+                    canonical_root,
+                    rel_dir,
+                    &join_rel(rel_dir, "include"),
+                    provided,
+                    gaps,
+                );
+            }
+            subdirs.push((name, path));
+        } else if meta.is_file() {
+            files.push((name, path));
+        }
+    }
+
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in files {
+        let rel_file = join_rel(rel_dir, &name);
+        match name.as_str() {
+            "pom.xml" => match read_confined_manifest(canonical_root, &path) {
+                Ok(source) => match parse_maven_pom(&source) {
+                    Ok(groups) => {
+                        for group in groups {
+                            provided.push(Declaration {
+                                prefix: group.clone(),
+                                evidence: format!(
+                                    "{rel_file} declares Maven group `{group}`"
+                                ),
+                                origin: DeclarationOrigin::MavenModule {
+                                    dir: rel_dir.to_string(),
+                                },
+                            });
+                        }
+                    }
+                    Err(reason) => gaps.push(format!(
+                        "{rel_file} could not be parsed ({reason}), so the Maven group it declares is unknown"
+                    )),
+                },
+                Err(reason) => gaps.push(format!(
+                    "{rel_file} could not be read ({reason}), so the Maven group it declares is unknown"
+                )),
+            },
+            "build.gradle" | "build.gradle.kts" => {
+                match read_confined_manifest(canonical_root, &path) {
+                    Ok(source) => match parse_gradle_build(&source) {
+                        Ok(groups) => {
+                            for group in groups {
+                                provided.push(Declaration {
+                                    prefix: group.clone(),
+                                    evidence: format!(
+                                        "{rel_file} declares Gradle group `{group}`"
+                                    ),
+                                    origin: DeclarationOrigin::GradleModule {
+                                        dir: rel_dir.to_string(),
+                                    },
+                                });
+                            }
+                        }
+                        Err(reason) => gaps.push(format!(
+                            "{rel_file} could not be parsed ({reason}), so the Gradle group it declares is unknown"
+                        )),
+                    },
+                    Err(reason) => gaps.push(format!(
+                        "{rel_file} could not be read ({reason}), so the Gradle group it declares is unknown"
+                    )),
+                }
+            }
+            "CMakeLists.txt" => match read_confined_manifest(canonical_root, &path) {
+                Ok(source) => match parse_cmake_lists(&source) {
+                    Ok((projects, include_dirs)) => {
+                        for proj in projects {
+                            provided.push(Declaration {
+                                prefix: proj.clone(),
+                                evidence: format!(
+                                    "{rel_file} declares CMake project `{proj}`"
+                                ),
+                                origin: DeclarationOrigin::CMakeInclude {
+                                    dir: rel_dir.to_string(),
+                                },
+                            });
+                        }
+                        for inc in include_dirs {
+                            let inc_path = dir.join(&inc);
+                            if let Ok(meta) = std::fs::symlink_metadata(&inc_path) {
+                                if !meta.file_type().is_symlink() && meta.is_dir() {
+                                    if let Ok(canon) = inc_path.canonicalize() {
+                                        if canon.starts_with(canonical_root) {
+                                            let rel_inc = join_rel(rel_dir, &inc);
+                                            collect_c_include_subdirs(
+                                                &inc_path,
+                                                canonical_root,
+                                                rel_dir,
+                                                &rel_inc,
+                                                provided,
+                                                gaps,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(reason) => gaps.push(format!(
+                        "{rel_file} could not be parsed ({reason}), so the CMake project/includes it declares are unknown"
+                    )),
+                },
+                Err(reason) => gaps.push(format!(
+                    "{rel_file} could not be read ({reason}), so the CMake project/includes it declares are unknown"
+                )),
+            },
+            _ => {}
+        }
+    }
+
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in subdirs {
+        let child_rel = join_rel(rel_dir, &name);
+        collect_polyglot_dir(&path, canonical_root, &child_rel, depth + 1, provided, gaps);
+    }
+}
+
+/// Discover immediate namespace subdirectories under a C/C++ `include/` root
+/// (e.g. `include/mylib/` -> prefix `mylib` reaching `owner_dir`).
+fn collect_c_include_subdirs(
+    include_dir: &std::path::Path,
+    canonical_root: &std::path::Path,
+    owner_dir: &str,
+    rel_include_dir: &str,
+    provided: &mut Vec<Declaration>,
+    gaps: &mut Vec<String>,
+) {
+    let entries = match std::fs::read_dir(include_dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            gaps.push(format!(
+                "{rel_include_dir} could not be listed for C/C++ include roots: {err}"
+            ));
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if should_skip_manifest_dir(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(canon) = path.canonicalize() else {
+            continue;
+        };
+        if !canon.starts_with(canonical_root) {
+            continue;
+        }
+        provided.push(Declaration {
+            prefix: name.clone(),
+            evidence: format!(
+                "{rel_include_dir}/{name}/ provides C/C++ header include root `{name}`"
+            ),
+            origin: DeclarationOrigin::CMakeInclude {
+                dir: owner_dir.to_string(),
+            },
+        });
+    }
+}
+
+/// Strip `<!-- ... -->` XML comments, returning `Err` if a comment is unclosed.
+fn strip_xml_comments(source: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 4..];
+        let Some(end) = after_start.find("-->") else {
+            return Err("unclosed XML comment".to_string());
+        };
+        rest = &after_start[end + 3..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Statically parse `<groupId>` (and `<parent><groupId>` fallback) from Maven `pom.xml`,
+/// rejecting malformed/unbalanced XML.
+fn parse_maven_pom(source: &str) -> Result<Vec<String>, String> {
+    let cleaned = strip_xml_comments(source)?;
+    let bytes = cleaned.as_bytes();
+    let mut stack: Vec<String> = Vec::new();
+    let mut saw_project_root = false;
+    let mut direct_group: Option<String> = None;
+    let mut parent_group: Option<String> = None;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let Some(close_rel) = cleaned[i + 1..].find('>') else {
+                return Err("unclosed XML tag".to_string());
+            };
+            let tag_content = cleaned[i + 1..i + 1 + close_rel].trim();
+            i += close_rel + 2;
+
+            if tag_content.is_empty() {
+                return Err("empty XML tag".to_string());
+            }
+            if tag_content.starts_with('?') || tag_content.starts_with('!') {
+                continue;
+            }
+            if let Some(closing) = tag_content.strip_prefix('/') {
+                let tag_name = closing.trim();
+                let popped = stack
+                    .pop()
+                    .ok_or_else(|| format!("unexpected closing tag `</{tag_name}>`"))?;
+                if popped != tag_name {
+                    return Err(format!(
+                        "mismatched XML closing tag `</{tag_name}>` (expected `</{popped}>`)"
+                    ));
+                }
+            } else {
+                let self_closing = tag_content.ends_with('/');
+                let name_part = tag_content
+                    .trim_end_matches('/')
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default();
+                if name_part.is_empty() {
+                    return Err("malformed XML opening tag".to_string());
+                }
+                if stack.is_empty() && name_part == "project" {
+                    saw_project_root = true;
+                }
+                if !self_closing {
+                    stack.push(name_part.to_string());
+                }
+            }
+        } else {
+            let next_lt = cleaned[i..].find('<').map_or(bytes.len(), |p| i + p);
+            let text = cleaned[i..next_lt].trim();
+            if !text.is_empty() && !text.contains("${") {
+                if stack.len() == 2 && stack[0] == "project" && stack[1] == "groupId" {
+                    direct_group = Some(text.to_string());
+                } else if stack.len() == 3
+                    && stack[0] == "project"
+                    && stack[1] == "parent"
+                    && stack[2] == "groupId"
+                {
+                    parent_group = Some(text.to_string());
+                }
+            }
+            i = next_lt;
+        }
+    }
+
+    if !stack.is_empty() {
+        return Err(format!("unclosed XML tag `<{}>`", stack.last().unwrap()));
+    }
+    if !saw_project_root {
+        return Err("missing `<project>` root element".to_string());
+    }
+
+    let mut groups = Vec::new();
+    if let Some(g) = direct_group.or(parent_group) {
+        if !g.is_empty() {
+            groups.push(g);
+        }
+    }
+    Ok(groups)
+}
+
+/// Statically parse `group = "..."` / `namespace = "..."` declarations from
+/// `build.gradle` or `build.gradle.kts`, rejecting malformed scripts.
+fn parse_gradle_build(source: &str) -> Result<Vec<String>, String> {
+    // Strip `/* ... */` block comments first.
+    let mut no_block = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find("/*") {
+        no_block.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("*/") else {
+            return Err("unclosed block comment".to_string());
+        };
+        rest = &after[end + 2..];
+    }
+    no_block.push_str(rest);
+
+    let mut brace_depth: i32 = 0;
+    let mut groups: Vec<String> = Vec::new();
+
+    for raw_line in no_block.lines() {
+        // Strip `//` line comments outside quotes while checking brace balance.
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let mut line = String::with_capacity(raw_line.len());
+        let chars: Vec<char> = raw_line.chars().collect();
+        let mut idx = 0;
+        while idx < chars.len() {
+            let ch = chars[idx];
+            if escaped {
+                line.push(ch);
+                escaped = false;
+                idx += 1;
+                continue;
+            }
+            if ch == '\\' && (in_single || in_double) {
+                line.push(ch);
+                escaped = true;
+                idx += 1;
+                continue;
+            }
+            if ch == '\'' && !in_double {
+                in_single = !in_single;
+                line.push(ch);
+            } else if ch == '"' && !in_single {
+                in_double = !in_double;
+                line.push(ch);
+            } else if !in_single && !in_double && ch == '/' && chars.get(idx + 1) == Some(&'/') {
+                break;
+            } else {
+                if !in_single && !in_double {
+                    if ch == '{' {
+                        brace_depth += 1;
+                    } else if ch == '}' {
+                        brace_depth -= 1;
+                        if brace_depth < 0 {
+                            return Err("unbalanced closing `}`".to_string());
+                        }
+                    }
+                }
+                line.push(ch);
+            }
+            idx += 1;
+        }
+        if in_single || in_double {
+            return Err("unterminated string literal".to_string());
+        }
+
+        let trimmed = line.trim();
+        for keyword in ["group", "namespace"] {
+            if let Some(after_kw) = trimmed.strip_prefix(keyword) {
+                let first = after_kw.chars().next();
+                if !matches!(first, Some(' ' | '\t' | '=')) {
+                    continue;
+                }
+                let rhs = after_kw.trim_start().trim_start_matches('=').trim_start();
+                let quote = match rhs.chars().next() {
+                    Some(q @ ('"' | '\'')) => q,
+                    _ => continue,
+                };
+                if let Some(end) = rhs[1..].find(quote) {
+                    let val = rhs[1..1 + end].trim();
+                    if !val.is_empty() && !val.contains('$') {
+                        groups.push(val.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if brace_depth != 0 {
+        return Err("unbalanced `{` brace".to_string());
+    }
+    groups.sort();
+    groups.dedup();
+    Ok(groups)
+}
+
+/// Extract the C# root namespace (or assembly name, or `.csproj` file stem) from
+/// an already-validated `.csproj` XML document.
+fn parse_csproj_namespaces(rel_path: &str, source: &str) -> Vec<String> {
+    let cleaned = strip_xml_comments(source).unwrap_or_else(|_| source.to_string());
+    let extract_tag = |tag: &str| -> Option<String> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let start = cleaned.find(&open)? + open.len();
+        let end = cleaned[start..].find(&close)?;
+        let val = cleaned[start..start + end].trim();
+        if val.is_empty() || val.contains("$(") {
+            None
+        } else {
+            Some(val.to_string())
+        }
+    };
+    if let Some(root_ns) = extract_tag("RootNamespace") {
+        return vec![root_ns];
+    }
+    if let Some(asm) = extract_tag("AssemblyName") {
+        return vec![asm];
+    }
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let stem = if file_name.len() > ".csproj".len()
+        && file_name[file_name.len() - ".csproj".len()..].eq_ignore_ascii_case(".csproj")
+    {
+        &file_name[..file_name.len() - ".csproj".len()]
+    } else {
+        file_name
+    };
+    if stem.is_empty() {
+        Vec::new()
+    } else {
+        vec![stem.to_string()]
+    }
+}
+
+/// Statically parse `project(...)` names and `include_directories` /
+/// `target_include_directories` paths from `CMakeLists.txt`.
+fn parse_cmake_lists(source: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut cleaned = String::with_capacity(source.len());
+    let mut paren_depth: i32 = 0;
+
+    for raw_line in source.lines() {
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for ch in raw_line.chars() {
+            if escaped {
+                cleaned.push(ch);
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && in_quotes {
+                cleaned.push(ch);
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                in_quotes = !in_quotes;
+                cleaned.push(ch);
+                continue;
+            }
+            if ch == '#' && !in_quotes {
+                break;
+            }
+            if !in_quotes {
+                if ch == '(' {
+                    paren_depth += 1;
+                } else if ch == ')' {
+                    paren_depth -= 1;
+                    if paren_depth < 0 {
+                        return Err("unbalanced closing `)`".to_string());
+                    }
+                }
+            }
+            cleaned.push(ch);
+        }
+        if in_quotes {
+            return Err("unterminated double-quoted string".to_string());
+        }
+        cleaned.push('\n');
+    }
+    if paren_depth != 0 {
+        return Err("unclosed `(` in CMake command".to_string());
+    }
+
+    let mut projects: Vec<String> = Vec::new();
+    let mut include_dirs: Vec<String> = Vec::new();
+
+    let lower = cleaned.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if let Some(open_rel) = cleaned[pos..].find('(') {
+            let open_idx = pos + open_rel;
+            let prefix_slice = cleaned[pos..open_idx].trim_end();
+            let cmd_name = prefix_slice
+                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+
+            // Find matching closing `)`.
+            let mut depth = 1i32;
+            let mut in_q = false;
+            let mut esc = false;
+            let mut end_idx = open_idx + 1;
+            for (rel_i, ch) in cleaned[open_idx + 1..].char_indices() {
+                if esc {
+                    esc = false;
+                    continue;
+                }
+                if ch == '\\' && in_q {
+                    esc = true;
+                    continue;
+                }
+                if ch == '"' {
+                    in_q = !in_q;
+                } else if !in_q {
+                    if ch == '(' {
+                        depth += 1;
+                    } else if ch == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = open_idx + 1 + rel_i;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let args_str = &cleaned[open_idx + 1..end_idx];
+            let tokens: Vec<String> = args_str
+                .split_whitespace()
+                .map(|t| t.trim_matches('"').to_string())
+                .filter(|t| !t.is_empty())
+                .collect();
+
+            if cmd_name == "project" {
+                if let Some(first) = tokens.first() {
+                    if !first.contains("${") {
+                        projects.push(first.clone());
+                    }
+                }
+            } else if cmd_name == "include_directories" || cmd_name == "target_include_directories"
+            {
+                let start_idx = usize::from(cmd_name == "target_include_directories");
+                for tok in tokens.iter().skip(start_idx) {
+                    if matches!(
+                        tok.as_str(),
+                        "PUBLIC" | "PRIVATE" | "INTERFACE" | "SYSTEM" | "BEFORE" | "AFTER"
+                    ) {
+                        continue;
+                    }
+                    let norm = tok
+                        .strip_prefix("${CMAKE_CURRENT_SOURCE_DIR}/")
+                        .or_else(|| tok.strip_prefix("${PROJECT_SOURCE_DIR}/"))
+                        .or_else(|| tok.strip_prefix("${CMAKE_SOURCE_DIR}/"))
+                        .unwrap_or(tok.as_str())
+                        .trim_start_matches("./")
+                        .trim_end_matches('/');
+                    if !norm.is_empty()
+                        && !norm.contains('$')
+                        && !norm.contains("..")
+                        && !norm.starts_with('/')
+                    {
+                        include_dirs.push(norm.to_string());
+                    }
+                }
+            }
+
+            pos = end_idx + 1;
+        } else {
+            break;
+        }
+    }
+
+    projects.sort();
+    projects.dedup();
+    include_dirs.sort();
+    include_dirs.dedup();
+    Ok((projects, include_dirs))
 }
 
 /// A Cargo `path` dependency of one crate that lands in another registered
@@ -701,6 +1845,13 @@ impl ImportProviders {
                         &format!("{}{}", declaration.prefix, rest.replace('.', "/")),
                     )),
                     DeclarationOrigin::NpmPackage => Reach::Repository,
+                    DeclarationOrigin::NpmWorkspacePackage { dir }
+                    | DeclarationOrigin::MavenModule { dir }
+                    | DeclarationOrigin::GradleModule { dir }
+                    | DeclarationOrigin::CSharpProject { dir }
+                    | DeclarationOrigin::SwiftTarget { dir }
+                    | DeclarationOrigin::CMakeInclude { dir }
+                    | DeclarationOrigin::PhpNamespace { dir } => Reach::Subtree(dir.clone()),
                 };
                 Provision {
                     repo: repo.as_str(),
@@ -779,9 +1930,9 @@ pub(super) fn specifier_matches(specifier: &str, prefix: &str) -> bool {
     if specifier == prefix {
         return true;
     }
-    specifier
-        .strip_prefix(prefix)
-        .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('.'))
+    specifier.strip_prefix(prefix).is_some_and(|rest| {
+        rest.starts_with('/') || rest.starts_with('.') || rest.starts_with('\\')
+    })
 }
 
 /// Imports in one repository that another repository declares the module for.
