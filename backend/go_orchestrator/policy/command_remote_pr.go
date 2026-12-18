@@ -347,9 +347,11 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 		"-p":         true, "--preview": true,
 	}
 	method := ""
+	methodComputed := false
 	hasBodyField := false
-	isGraphQL := false
 	var endpoint string
+	endpointComputed := false
+	hasExtraPositional := false
 	var headOID string
 	var prMutationGraphQL bool
 	// opaqueBody records a request body the gate cannot read from the line:
@@ -357,11 +359,22 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 	// with @), or one the shell computes.
 	opaqueBody := false
 
+	recordPositional := func(w shellWord) {
+		if endpoint == "" {
+			endpoint = w.text
+			if w.expands || w.ansiC {
+				endpointComputed = true
+			}
+			return
+		}
+		hasExtraPositional = true
+	}
+
 	for i := 0; i < len(args); i++ {
 		tok := args[i].text
 		if tok == "--" {
-			if i+1 < len(args) && endpoint == "" {
-				endpoint = args[i+1].text
+			for _, w := range args[i+1:] {
+				recordPositional(w)
 			}
 			break
 		}
@@ -369,12 +382,21 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 		case tok == "-X" || tok == "--method":
 			if i+1 < len(args) {
 				method = strings.ToUpper(strings.TrimSpace(args[i+1].text))
+				if args[i+1].expands || args[i+1].ansiC {
+					methodComputed = true
+				}
 				i++
 			}
 		case strings.HasPrefix(tok, "--method="):
 			method = strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(tok, "--method=")))
+			if args[i].expands || args[i].ansiC {
+				methodComputed = true
+			}
 		case strings.HasPrefix(tok, "-X") && len(tok) > 2:
 			method = strings.ToUpper(strings.TrimSpace(tok[2:]))
+			if args[i].expands || args[i].ansiC {
+				methodComputed = true
+			}
 		case tok == "-f" || tok == "-F" || tok == "--field" || tok == "--raw-field" || tok == "--input":
 			hasBodyField = true
 			if tok == "--input" {
@@ -412,15 +434,11 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 				i++
 			}
 		default:
-			if endpoint == "" {
-				endpoint = tok
-				if strings.EqualFold(strings.TrimLeft(endpoint, "/"), "graphql") {
-					isGraphQL = true
-				}
-			}
+			recordPositional(args[i])
 		}
 	}
 
+	isGraphQL := isGhApiGraphQLEndpoint(endpoint)
 	if isGraphQL && opaqueBody && !prMutationGraphQL {
 		return RemotePrMutation{
 			Action:  "api_mutation",
@@ -437,13 +455,7 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 		}, true
 	}
 
-	// Determine if endpoint targets a pull request resource.
-	prNum, isPrEndpoint := parseApiPrEndpoint(endpoint)
-	if !isPrEndpoint {
-		return RemotePrMutation{}, false
-	}
-
-	mutating := false
+	mutating := methodComputed
 	switch method {
 	case "POST", "PUT", "PATCH", "DELETE":
 		mutating = true
@@ -453,21 +465,71 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 			mutating = true
 		}
 	}
-	if !mutating {
-		return RemotePrMutation{}, false
+
+	// Determine if endpoint targets a pull request resource before falling
+	// back on endpointComputed so an unquoted query string like
+	// `repos/o/r/pulls/1/merge?foo=1` still resolves Number and Action.
+	prNum, isPrEndpoint := parseApiPrEndpoint(endpoint)
+	if isPrEndpoint && mutating {
+		action := "api_mutation"
+		lowerEp := strings.ToLower(normalizeGhApiEndpointPath(endpoint))
+		if strings.HasSuffix(lowerEp, "/merge") {
+			action = "merge"
+		}
+		return RemotePrMutation{
+			Action:  action,
+			Number:  prNum,
+			HeadOID: headOID,
+			Reason:  "Mutating GitHub pull-request API call (`gh api " + endpoint + "`) requires a valid, single-use signed approval ticket.",
+		}, true
 	}
 
-	action := "api_mutation"
-	lowerEp := strings.ToLower(endpoint)
-	if strings.HasSuffix(lowerEp, "/merge") {
-		action = "merge"
+	if endpointComputed && (mutating || opaqueBody || prMutationGraphQL || hasExtraPositional) {
+		return RemotePrMutation{
+			Action:  "api_mutation",
+			HeadOID: headOID,
+			Reason: "The `gh api` endpoint `" + endpoint + "` is computed by the shell, so the gate cannot tell it is not a " +
+				"remote pull-request mutation, which requires a valid, single-use signed approval ticket. Spell it out.",
+		}, true
 	}
-	return RemotePrMutation{
-		Action:  action,
-		Number:  prNum,
-		HeadOID: headOID,
-		Reason:  "Mutating GitHub pull-request API call (`gh api " + endpoint + "`) requires a valid, single-use signed approval ticket.",
-	}, true
+
+	return RemotePrMutation{}, false
+}
+
+// normalizeGhApiEndpointPath normalizes a `gh api` endpoint argument by
+// trimming whitespace, stripping query/fragment suffixes, removing an http://
+// or https:// scheme and host prefix, and trimming leading/trailing slashes.
+func normalizeGhApiEndpointPath(endpoint string) string {
+	ep := strings.TrimSpace(endpoint)
+	if idx := strings.IndexAny(ep, "?#"); idx >= 0 {
+		ep = ep[:idx]
+	}
+	lower := strings.ToLower(ep)
+	switch {
+	case strings.HasPrefix(lower, "https://"):
+		ep = ep[len("https://"):]
+		if slash := strings.IndexByte(ep, '/'); slash >= 0 {
+			ep = ep[slash:]
+		} else {
+			ep = ""
+		}
+	case strings.HasPrefix(lower, "http://"):
+		ep = ep[len("http://"):]
+		if slash := strings.IndexByte(ep, '/'); slash >= 0 {
+			ep = ep[slash:]
+		} else {
+			ep = ""
+		}
+	}
+	return strings.Trim(ep, "/")
+}
+
+// isGhApiGraphQLEndpoint reports whether endpoint targets a GitHub GraphQL
+// endpoint (bare `graphql`, full URL, GitHub Enterprise `api/graphql`, or with
+// query/fragment suffixes).
+func isGhApiGraphQLEndpoint(endpoint string) bool {
+	norm := strings.ToLower(normalizeGhApiEndpointPath(endpoint))
+	return norm == "graphql" || strings.HasSuffix(norm, "/graphql")
 }
 
 // fieldReadsFile reports whether a -F/--field value (`key=@path`,
@@ -478,9 +540,9 @@ func fieldReadsFile(field string) bool {
 }
 
 func parseApiPrEndpoint(endpoint string) (uint64, bool) {
-	ep := strings.TrimLeft(strings.TrimSpace(endpoint), "/")
-	if q := strings.IndexByte(ep, '?'); q >= 0 {
-		ep = ep[:q]
+	ep := normalizeGhApiEndpointPath(endpoint)
+	if ep == "" {
+		return 0, false
 	}
 	parts := strings.Split(ep, "/")
 	for i, part := range parts {

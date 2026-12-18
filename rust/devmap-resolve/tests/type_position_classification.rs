@@ -163,20 +163,28 @@ fn a_qualified_type_is_classified_by_the_module_that_qualifies_it() {
     );
 }
 
-/// A generic parameter is bound by the enclosing item's own signature, which is
-/// what `LocalBinding` means.
+/// A generic parameter is declared by the enclosing item's own signature.
+/// In Rust, bare uses of an in-scope generic type parameter are skipped at
+/// extraction time (matching `_` placeholders), so they emit neither
+/// `ReferenceKind::Type` nor unresolved rows.
 #[test]
 fn a_generic_parameter_is_bound_by_the_item_that_declares_it() {
-    let (_, result) = resolve(&[(
+    let (extractions, result) = resolve(&[(
         "lib.rs",
         "pub fn first<T>(items: Vec<T>, spare: T) -> T {\n    spare\n}\n",
     )]);
 
-    let rows = rows_for(&result, "T");
     assert!(
-        !rows.is_empty() && rows.iter().all(|(_, class)| class == "local_binding"),
-        "`T` is declared by `first`'s own type-parameter list, so the ladder \
-         failing to find a cross-file symbol is correct, not a defect. got {rows:?}"
+        !extractions[0]
+            .references
+            .iter()
+            .any(|reference| reference.name == "T"),
+        "in-scope Rust generic parameter `T` must not emit a ReferenceKind::Type"
+    );
+    assert!(
+        rows_for(&result, "T").is_empty(),
+        "in-scope Rust generic parameter `T` must emit zero unresolved rows; got {:?}",
+        rows_for(&result, "T")
     );
 }
 
@@ -240,14 +248,119 @@ fn a_missing_relative_import_shadows_a_rust_prelude_type() {
 
 #[test]
 fn a_generic_binding_shadows_a_rust_prelude_type() {
-    let (_, result) = resolve(&[(
+    let (extractions, result) = resolve(&[(
         "src/generic.rs",
-        "pub fn consume<String>(value: String) -> String { value }\n",
+        "pub fn consume<String>(value: String) -> String { value }\n\
+         pub fn concrete(value: String) -> String { value }\n",
     )]);
-    let rows = rows_for(&result, "String");
-    assert!(!rows.is_empty(), "the generic type must be represented");
     assert!(
-        rows.iter().all(|(_, class)| class == "local_binding"),
-        "the enclosing generic parameter outranks the prelude: {rows:?}"
+        !extractions[0].references.iter().any(|reference| {
+            reference.name == "String"
+                && reference
+                    .enclosing_symbol
+                    .as_deref()
+                    .is_some_and(|scope| scope.ends_with("::consume"))
+        }),
+        "in-scope generic parameter `String` inside `consume` must emit zero Type references"
+    );
+    let consume_rows: Vec<_> = result
+        .unresolved
+        .iter()
+        .filter(|row| row.callee_name == "String" && row.source_symbol.ends_with("::consume"))
+        .collect();
+    assert!(
+        consume_rows.is_empty(),
+        "in-scope generic parameter `String` inside `consume` must emit zero unresolved rows: {consume_rows:?}"
+    );
+    let concrete_rows: Vec<_> = result
+        .unresolved
+        .iter()
+        .filter(|row| row.callee_name == "String" && row.source_symbol.ends_with("::concrete"))
+        .map(|row| row.class.label().to_string())
+        .collect();
+    assert!(
+        !concrete_rows.is_empty() && concrete_rows.iter().all(|class| class == "builtin"),
+        "sibling `concrete` must still classify `String` as `builtin`: {concrete_rows:?}"
+    );
+}
+
+#[test]
+fn rust_generic_items_and_qualified_or_sibling_types_resolve_correctly() {
+    let (_, result) = resolve(&[
+        ("src/mod_a.rs", "pub struct T;\n"),
+        (
+            "src/lib.rs",
+            concat!(
+                "use crate::mod_a;\n",
+                "pub trait DeserializeOwned {}\n",
+                "pub struct Error;\n",
+                "pub struct T;\n",
+                "pub fn parse<T: DeserializeOwned>(x: T, q: mod_a::T) -> Result<T, Error> {\n",
+                "    let _ = (x, q);\n",
+                "    Err(Error)\n",
+                "}\n",
+                "pub fn multi<FBirth, FStep>(a: FBirth, b: FStep) -> (FBirth, FStep) { (a, b) }\n",
+                "pub struct Holder<S>(pub S);\n",
+                "impl<S> Holder<S> { pub fn unwrap(self) -> S { self.0 } }\n",
+                "pub fn sibling(x: T) -> T { x }\n",
+            ),
+        ),
+    ]);
+
+    for param in ["FBirth", "FStep", "S"] {
+        assert!(
+            rows_for(&result, param).is_empty(),
+            "in-scope Rust generic parameter {param:?} must emit zero unresolved rows; got {:?}",
+            rows_for(&result, param)
+        );
+    }
+    let t_local_bindings: Vec<_> = result
+        .unresolved
+        .iter()
+        .filter(|row| row.callee_name == "T" && row.class == UnresolvedClass::LocalBinding)
+        .collect();
+    assert!(
+        t_local_bindings.is_empty(),
+        "Rust generic parameter `T` must never be classified as local_binding: {t_local_bindings:?}"
+    );
+    // `sibling` and `mod_a::T` must still resolve to concrete `T` symbols (not be suppressed).
+    assert!(
+        result
+            .edges
+            .iter()
+            .any(|edge| edge.source_symbol.ends_with("::sibling")
+                && edge.target_symbol.ends_with("::T")),
+        "sibling concrete `T` must still resolve"
+    );
+    assert!(
+        result
+            .edges
+            .iter()
+            .any(|edge| edge.source_symbol.ends_with("::parse")
+                && edge.target_symbol == "src/mod_a.rs::T"),
+        "qualified `mod_a::T` inside generic `parse<T>` must still resolve; got edges: {:?}",
+        result
+            .edges
+            .iter()
+            .filter(|e| e.source_symbol.ends_with("::parse"))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn rust_value_local_does_not_shadow_builtin_type_in_type_position() {
+    let (_, result) = resolve(&[(
+        "src/hyperlink.rs",
+        concat!(
+            "pub fn remove_hyperlink(str: &str) -> &str {\n",
+            "    let _ = str;\n",
+            "    str\n",
+            "}\n",
+        ),
+    )]);
+    let str_rows = rows_for(&result, "str");
+    assert!(
+        !str_rows.iter().any(|(_, class)| class == "local_binding"),
+        "a Rust value local named `str` must never classify a Type reference as `local_binding`: {str_rows:?}"
     );
 }

@@ -162,7 +162,7 @@ use super::*;
 /// (Pull request #609 stamped 26 on its branch; the wave 17 merge takes 27.)
 /// 28: standalone HTML joins `LangFamily::JsTs` and resolves root-relative
 /// `/...` `<script src>` specifiers alongside embedded JS/TS/TSX script calls
-/// and imports (extraction v138), so stored HTML edges and unresolved rows are
+/// and imports (extraction v139), so stored HTML edges and unresolved rows are
 /// stale.
 pub const RESOLUTION_REUSE_EPOCH: &str = "28";
 
@@ -1024,12 +1024,30 @@ impl Resolver {
                             .flatten();
                             // The type is known and declares nothing by that
                             // name: a miss about the member, not the receiver.
+                            let receiver_mod_qualifier = (family == LangFamily::Rust && recv == root)
+                                .then(|| {
+                                    let enclosing =
+                                        call.caller_symbol.as_deref().unwrap_or(&ext.file_path);
+                                    self.declared_receiver_slot(
+                                        &ext.file_path,
+                                        enclosing,
+                                        root,
+                                        site_binding,
+                                        "@mod",
+                                    )
+                                })
+                                .flatten();
                             if family == LangFamily::Rust
                                 && own.is_none()
                                 && inherited.is_none()
                                 && blanket.is_none()
                                 && !self.type_methods.contains_key(&key)
                                 && self.declares_type(family, &class_type)
+                                && !self.rust_type_is_external_in_caller(
+                                    &ext.file_path,
+                                    &class_type,
+                                    receiver_mod_qualifier,
+                                )
                             {
                                 rust_member_miss = true;
                             }
@@ -1141,7 +1159,9 @@ impl Resolver {
                                 && (family != LangFamily::Python || class_is_known)
                                 && self.indexed_type_lacks_member(
                                     family,
+                                    &ext.file_path,
                                     &class_type,
+                                    receiver_mod_qualifier,
                                     &call.callee_name,
                                 )
                             {

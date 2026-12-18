@@ -1190,8 +1190,10 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v136 also extends JS/TS/Svelte extraction with JS_ELEMENT_SLOT collection element types and LocalBinding.element_of for for..of loops, array/set callbacks, and indexed reads (pull request #608);
         // v136 also makes local shadowing receiver-aware, adds member-access receiver extraction for Java field_access, C/C++ field_expression (argument/field), and C# member_access_expression, and tracks Python typed_parameter bindings in scope_locals (pull request #607).
         // v137 extends Rust binder typing to primitives, slices/arrays, direct vec!/format!/string literals, and preserves std/core/alloc prefixes on associated-call hints (pull request #609, stamped 136 on its branch).
+        // v138 skips bare in-scope Rust generic type parameters in Type references and param_type_bindings and stops adding Rust type parameters to value scope_locals.
+        // v139 routes standalone HTML <script> blocks through embedded JS/TS/TSX extraction and synthesizes static local <script src> imports.
         EXTRACTION_SCHEMA_VERSION,
-        "138",
+        "139",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

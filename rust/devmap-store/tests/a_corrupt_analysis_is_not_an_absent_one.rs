@@ -363,6 +363,11 @@ fn dead_page_filtered_narrows_rows_counts_unreachable_files_and_unwired_in_sql()
         },
         "unwired": {
             "paths": ["src/billing/unused.py", "pkg/legacy/old.go", "src/billing/helper.ts"],
+            "candidates": [
+                {"path": "src/billing/unused.py", "confidence": 0.9, "reason": "direct_zero_inbound"},
+                {"path": "pkg/legacy/old.go", "confidence": 0.9, "reason": "direct_zero_inbound"},
+                {"path": "src/billing/helper.ts", "confidence": 0.9, "reason": "direct_zero_inbound"}
+            ],
             "excluded_import_blind": 0,
             "excluded_non_code": 0,
             "excluded_not_code_reasons": {},

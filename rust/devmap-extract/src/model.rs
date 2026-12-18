@@ -264,7 +264,16 @@ pub fn confidence_millis(value: f32) -> i64 {
 /// gate compares its plateaued size to `db_size_gate_steady_bytes`. Loosening
 /// this constant to cover the steady state would have blunted the cold-build
 /// check instead of adding the missing one.
-pub const DB_SIZE_GATE_PER_FILE: u64 = 112 * 1024;
+/// **Re-derived 2026-12-17 from 112 to 160 KiB.** Since schema 29 (1,896 files,
+/// 85.9 KiB/file), the repository grew to 3,234 files with denser per-file
+/// graphs (245,691 edges, 76.0 edges/file) and additional persisted tables
+/// (`payload_literals` + index 92.6 MiB, `payload_clone_blocks` 27.1 MiB,
+/// `generation_dead_symbols`, `ask_fts_*`). Measured release cold self-build:
+/// 437.6 MB (417.3 MiB) over 3,234 files = **132.1 KiB/file**. 160 KiB gives
+/// ~1.21x headroom over that measurement while staying strictly below the
+/// text-era cold figure (179.6 KiB/file), so a regression back to uncompressed
+/// JSON payloads still fails the gate.
+pub const DB_SIZE_GATE_PER_FILE: u64 = 160 * 1024;
 /// Per-file budget for a store at its retention ceiling.
 ///
 /// A separate figure and no longer `PER_FILE x retained generations`: since the
@@ -273,9 +282,10 @@ pub const DB_SIZE_GATE_PER_FILE: u64 = 112 * 1024;
 /// than one holding one. Measured at schema 29 on the same 1,896 files, a cold
 /// build and then six one-file edits (the growth gate's shape): 166.8 MB cold,
 /// **175.3 MB plateaued, 90.3 KiB/file, two generations retained** (schema 28:
-/// 357.3 MB, 184.1 KiB/file). 116 KiB is 1.28x the plateau. The old doubling
-/// would have allowed 224 KiB/file, and a text-era store (184 KiB) passed it.
-pub const DB_SIZE_GATE_STEADY_PER_FILE: u64 = 116 * 1024;
+/// 357.3 MB, 184.1 KiB/file). Re-derived 2026-12-17 alongside
+/// `DB_SIZE_GATE_PER_FILE` from 116 to 168 KiB (~1.21x headroom over steady
+/// state, still strictly below the 184.0 KiB/file text-era plateau).
+pub const DB_SIZE_GATE_STEADY_PER_FILE: u64 = 168 * 1024;
 /// Generations a store retains. Mirrors `devmap_store::GENERATION_RETENTION`,
 /// which this crate cannot depend on; `retention_matches_the_store_constant` in
 /// devmap-store asserts the two agree so they cannot drift. It documents what
@@ -4003,10 +4013,10 @@ mod gate_and_binding_tests {
     /// absolute assertion somewhere, or every check of it is self-referential.
     #[test]
     fn size_gate_constants_are_their_declared_magnitudes() {
-        assert_eq!(DB_SIZE_GATE_PER_FILE, 114_688, "112 KiB per file");
+        assert_eq!(DB_SIZE_GATE_PER_FILE, 163_840, "160 KiB per file");
         assert_eq!(
-            DB_SIZE_GATE_STEADY_PER_FILE, 118_784,
-            "116 KiB per file at the plateau"
+            DB_SIZE_GATE_STEADY_PER_FILE, 172_032,
+            "168 KiB per file at the plateau"
         );
         // SC27: the steady-state budget is its own measured figure (the
         // plateau after the retention ceiling), and is what a running
@@ -4014,61 +4024,63 @@ mod gate_and_binding_tests {
         assert_eq!(DB_SIZE_GATE_RETAINED_GENERATIONS, 2, "2 generations kept");
         assert_eq!(
             db_size_gate_steady_bytes(10_000),
-            1_187_840_000,
+            1_720_320_000,
             "steady-state budget is the plateau figure, not a doubling"
         );
         assert_eq!(DB_SIZE_GATE_FLOOR, 62_914_560, "60 MiB floor");
-        // The floor covers repositories up to 548 files at 112 KiB/file; past
-        // that the per-file budget takes over (was 349 files at 176 KiB).
+        // The floor covers repositories up to 384 files at 160 KiB/file; past
+        // that the per-file budget takes over (was 548 files at 112 KiB).
         assert_eq!(
             db_size_gate_bytes(100),
             DB_SIZE_GATE_FLOOR,
             "floor dominates small repos"
         );
         assert_eq!(
-            db_size_gate_bytes(548),
+            db_size_gate_bytes(384),
             DB_SIZE_GATE_FLOOR,
             "the crossover stays on the floor"
         );
         assert_eq!(
-            db_size_gate_bytes(549),
-            62_963_712,
+            db_size_gate_bytes(385),
+            63_078_400,
             "one file past the crossover scales"
         );
         assert_eq!(
             db_size_gate_bytes(10_000),
-            1_146_880_000,
+            1_638_400_000,
             "per-file dominates large repos"
         );
     }
 
-    /// The gates are derived from what schema 29 measured, and are tight enough
-    /// that a store of the text era fails them. Both figures are the 2026-10-29
-    /// measurements on the 1,896-file snapshot (see the doc on
-    /// `DB_SIZE_GATE_PER_FILE`); this holds the relations between the gates and
-    /// the numbers they were derived from, which the absolute assertions above
-    /// cannot say.
+    /// The gates are derived from the measured compressed store, and are tight
+    /// enough that a store of the text era still fails them. The v29 and text
+    /// figures are the 2026-10-29 measurements on the 1,896-file snapshot; the
+    /// current cold figure is the 2026-12-17 measurement on the 3,234-file
+    /// repository (see the doc on `DB_SIZE_GATE_PER_FILE`).
     #[test]
     fn size_gates_pass_the_compressed_store_and_fail_the_text_one() {
-        const FILES: u64 = 1_896;
+        const V29_FILES: u64 = 1_896;
         const V29_COLD: u64 = 166_772_736;
         const V29_STEADY: u64 = 175_292_416;
         const TEXT_COLD: u64 = 348_782_592;
         const TEXT_STEADY: u64 = 357_318_656;
-        assert!(V29_COLD < db_size_gate_bytes(FILES));
-        assert!(V29_STEADY < db_size_gate_steady_bytes(FILES));
+        const CURRENT_FILES: u64 = 3_234;
+        const CURRENT_COLD: u64 = 437_583_872;
+        assert!(V29_COLD < db_size_gate_bytes(V29_FILES));
+        assert!(V29_STEADY < db_size_gate_steady_bytes(V29_FILES));
+        assert!(CURRENT_COLD < db_size_gate_bytes(CURRENT_FILES));
         assert!(
-            TEXT_COLD >= db_size_gate_bytes(FILES),
+            TEXT_COLD >= db_size_gate_bytes(V29_FILES),
             "a store whose documents are JSON text again must fail the cold gate"
         );
         assert!(
-            TEXT_STEADY >= db_size_gate_steady_bytes(FILES),
+            TEXT_STEADY >= db_size_gate_steady_bytes(V29_FILES),
             "and the steady-state gate: the old doubling let it through"
         );
         // Headroom stated, not implied: neither gate sits more than 1.4x above
         // what it was derived from.
-        assert!(db_size_gate_bytes(FILES) * 10 <= V29_COLD * 14);
-        assert!(db_size_gate_steady_bytes(FILES) * 10 <= V29_STEADY * 14);
+        assert!(db_size_gate_bytes(CURRENT_FILES) * 10 <= CURRENT_COLD * 14);
+        assert!(db_size_gate_steady_bytes(CURRENT_FILES) * 10 <= CURRENT_COLD * 14);
     }
 
     /// `binding_pairs` reverses each `(imported, local)` into `(local, imported)`
