@@ -306,6 +306,16 @@ impl Resolver {
                             .get(&format!("{file}:{s}:{source_shape}@elem"))
                     })
                 })
+        } else if let Some((recv_expr, field_name)) = source_shape.rsplit_once('.') {
+            let owner = self.receiver_type_for(file, scope, recv_expr, None)?;
+            self.declared_types
+                .get(&format!("{file}:{file}::{owner}:{field_name}@elem"))
+                .or_else(|| {
+                    let (owner_file, owner_name) = self.jsts_type_elsewhere(file, &owner)?;
+                    self.declared_types.get(&format!(
+                        "{owner_file}:{owner_file}::{owner_name}:{field_name}@elem"
+                    ))
+                })
         } else {
             let mut found = scope.and_then(|s| {
                 self.declared_types

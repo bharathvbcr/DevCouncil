@@ -36,7 +36,7 @@ for arg in "$@"; do
   case "$arg" in
     status)
       cat <<'JSON'
-{"db_path":"/tmp/codeintel.db","generation_id":4,"node_count":42,"edge_count":15,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":1,"expected_schema_version":1,"host_contract_version":2,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true},"coverage_gaps":{"partial_parse":["pkg/broken.go"]}}
+{"db_path":"/tmp/codeintel.db","generation_id":4,"node_count":42,"edge_count":15,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":1,"expected_schema_version":1,"host_contract_version":3,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true},"coverage_gaps":{"partial_parse":["pkg/broken.go"]}}
 JSON
       exit 0
       ;;
@@ -132,7 +132,7 @@ func TestCollectDevMapConeFailsClosedOnMissingBinaryOrStaleIndex(t *testing.T) {
 for arg in "$@"; do
   case "$arg" in
     status)
-      echo '{"db_path":"/tmp/codeintel.db","generation_id":2,"node_count":10,"edge_count":4,"pending_count":0,"quarantined_count":0,"is_fresh":false,"host_contract_version":2,"reader_ready":true,"query_ready":true,"capabilities":{}}'
+      echo '{"db_path":"/tmp/codeintel.db","generation_id":2,"node_count":10,"edge_count":4,"pending_count":0,"quarantined_count":0,"is_fresh":false,"host_contract_version":3,"reader_ready":true,"query_ready":true,"capabilities":{}}'
       exit 0
       ;;
   esac
@@ -191,6 +191,190 @@ var storeTaskForConeTest = store.Task{
 	PlannedFiles: []dc.PlannedFile{
 		{Path: "pkg/planned.go", AllowedChange: dc.ChangeModify},
 	},
+}
+
+func TestHasDevMapIndexDetectsSQLiteStoreAndLegacyFallbacks(t *testing.T) {
+	t.Run("empty_repo_returns_false", func(t *testing.T) {
+		t.Setenv("DEVMAP_HOME", "")
+		if HasDevMapIndex(t.TempDir()) {
+			t.Fatal("expected HasDevMapIndex=false for empty repo")
+		}
+	})
+
+	t.Run("devmap_sqlite_in_dot_devmap", func(t *testing.T) {
+		t.Setenv("DEVMAP_HOME", "")
+		root := t.TempDir()
+		storePath := filepath.Join(root, ".devmap", "codeintel", "devmap.sqlite")
+		if err := os.MkdirAll(filepath.Dir(storePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(storePath, []byte("sqlite"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !HasDevMapIndex(root) {
+			t.Fatalf("expected HasDevMapIndex=true when only %s exists", storePath)
+		}
+	})
+
+	t.Run("devmap_sqlite_in_dot_devcouncil", func(t *testing.T) {
+		t.Setenv("DEVMAP_HOME", "")
+		root := t.TempDir()
+		storePath := filepath.Join(root, ".devcouncil", "codeintel", "devmap.sqlite")
+		if err := os.MkdirAll(filepath.Dir(storePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(storePath, []byte("sqlite"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !HasDevMapIndex(root) {
+			t.Fatalf("expected HasDevMapIndex=true when only %s exists", storePath)
+		}
+	})
+
+	t.Run("devmap_sqlite_via_DEVMAP_HOME", func(t *testing.T) {
+		home := filepath.Join(t.TempDir(), "custom-devmap-home")
+		t.Setenv("DEVMAP_HOME", home)
+		storePath := filepath.Join(home, "codeintel", "devmap.sqlite")
+		if err := os.MkdirAll(filepath.Dir(storePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(storePath, []byte("sqlite"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !HasDevMapIndex(t.TempDir()) {
+			t.Fatalf("expected HasDevMapIndex=true when only DEVMAP_HOME store %s exists", storePath)
+		}
+	})
+
+	for _, tc := range []struct {
+		name    string
+		relPath string
+	}{
+		{name: "legacy_code_graph_json", relPath: filepath.Join(".devmap", "graph", "code_graph.json")},
+		{name: "legacy_repo_map_json", relPath: filepath.Join(".devmap", "graph", "repo_map.json")},
+		{name: "legacy_codeintel_db", relPath: filepath.Join(".devmap", "codeintel.db")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DEVMAP_HOME", "")
+			root := t.TempDir()
+			p := filepath.Join(root, tc.relPath)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if !HasDevMapIndex(root) {
+				t.Fatalf("expected HasDevMapIndex=true for legacy fallback %s", tc.relPath)
+			}
+		})
+	}
+}
+
+func TestCollectDevMapConeClassifiesBlastCompletenessFailClosed(t *testing.T) {
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	change := baseSHA + ".." + headSHA
+
+	cases := []struct {
+		name           string
+		blastJSON      string
+		wantIncomplete bool
+	}{
+		{
+			name:           "clean_complete_blast",
+			blastJSON:      `{"change":"` + change + `","complete":true,"changed_files":[],"seeds":[{"file_path":"pkg/planned.go","qualified_name":"pkg/planned.go::Do","start_line":1,"end_line":5}],"impacted":[],"tests":[],"unavailable":[],"unattributed":[]}`,
+			wantIncomplete: false,
+		},
+		{
+			name:           "advisory_owners_unavailable_only",
+			blastJSON:      `{"change":"` + change + `","complete":false,"changed_files":[],"seeds":[{"file_path":"pkg/planned.go","qualified_name":"pkg/planned.go::Do","start_line":1,"end_line":5}],"impacted":[],"tests":[],"unavailable":[{"kind":"owners_unavailable"}],"unattributed":[]}`,
+			wantIncomplete: false,
+		},
+		{
+			name:           "partial_coverage",
+			blastJSON:      `{"change":"` + change + `","complete":false,"changed_files":[],"seeds":[],"impacted":[],"tests":[],"unavailable":[{"kind":"partial_coverage"}],"unattributed":[]}`,
+			wantIncomplete: true,
+		},
+		{
+			name:           "file_renamed",
+			blastJSON:      `{"change":"` + change + `","complete":false,"changed_files":[],"seeds":[],"impacted":[],"tests":[],"unavailable":[{"kind":"change_unattributed"}],"unattributed":[{"path":"pkg/old.go","reason":{"kind":"file_renamed"}}]}`,
+			wantIncomplete: true,
+		},
+		{
+			name:           "file_deleted",
+			blastJSON:      `{"change":"` + change + `","complete":false,"changed_files":[],"seeds":[],"impacted":[],"tests":[],"unavailable":[{"kind":"change_unattributed"}],"unattributed":[{"path":"pkg/removed.go","reason":{"kind":"no_post_image_lines","status":"deleted"}}]}`,
+			wantIncomplete: true,
+		},
+		{
+			name:           "no_post_image_lines_other",
+			blastJSON:      `{"change":"` + change + `","complete":false,"changed_files":[],"seeds":[],"impacted":[],"tests":[],"unavailable":[{"kind":"change_unattributed"}],"unattributed":[{"path":"pkg/empty.go","reason":{"kind":"no_post_image_lines","status":"modified"}}]}`,
+			wantIncomplete: true,
+		},
+		{
+			name:           "unknown_unavailable_kind",
+			blastJSON:      `{"change":"` + change + `","complete":false,"changed_files":[],"seeds":[],"impacted":[],"tests":[],"unavailable":[{"kind":"future_unknown_unavailable"}],"unattributed":[]}`,
+			wantIncomplete: true,
+		},
+		{
+			name:           "unattributed_mismatch",
+			blastJSON:      `{"change":"` + change + `","complete":false,"changed_files":[],"seeds":[],"impacted":[],"tests":[],"unavailable":[{"kind":"change_unattributed"}],"unattributed":[]}`,
+			wantIncomplete: true,
+		},
+		{
+			name:           "unexplained_complete_false",
+			blastJSON:      `{"change":"` + change + `","complete":false,"changed_files":[],"seeds":[],"impacted":[],"tests":[],"unavailable":[],"unattributed":[]}`,
+			wantIncomplete: true,
+		},
+		{
+			name:           "impact_incomplete_cap_limit",
+			blastJSON:      `{"change":"` + change + `","complete":false,"changed_files":[],"seeds":[],"impacted":[],"tests":[],"unavailable":[{"kind":"impact_incomplete","depth":2,"reached":500}],"unattributed":[]}`,
+			wantIncomplete: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			bin := writeFakeDevMap(t, `
+for arg in "$@"; do
+  case "$arg" in
+    status)
+      echo '{"db_path":"/tmp/devmap.sqlite","generation_id":4,"node_count":42,"edge_count":15,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"host_contract_version":2,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true,"blast":true}}'
+      exit 0
+      ;;
+    affected)
+      echo '{"targets":["pkg/planned.go"],"tests":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":1},"blast_radius":{"layers":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":1}}}'
+      exit 0
+      ;;
+    blast)
+      printf '%s\n' '`+tc.blastJSON+`'
+      exit 0
+      ;;
+  esac
+done
+echo '{}'
+`)
+			ev := CollectDevMapCone(
+				context.Background(),
+				devmap.New(bin, root),
+				root,
+				[]string{"pkg/planned.go"},
+				[]dc.PlannedFile{{Path: "pkg/planned.go", AllowedChange: dc.ChangeModify}},
+				baseSHA,
+			)
+			if ev == nil {
+				t.Fatal("expected non-nil DevMapConeEvidence")
+			}
+			if ev.WalkIncomplete != tc.wantIncomplete {
+				t.Fatalf("case %q: WalkIncomplete = %v, want %v (ev=%+v)", tc.name, ev.WalkIncomplete, tc.wantIncomplete, ev)
+			}
+			verdict := VerifyDevMapCone("T-BLAST-"+tc.name, *ev)
+			if verdict.Strength != dcverify.StrengthDerived {
+				t.Fatalf("Strength = %q, want %q", verdict.Strength, dcverify.StrengthDerived)
+			}
+		})
+	}
 }
 
 type fakeConeGrepSearcher struct {

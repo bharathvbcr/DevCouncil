@@ -108,7 +108,7 @@ func TestStopGateRunPropagatesDevMapStructuralDiagnostics(t *testing.T) {
 	devmapScript := `#!/bin/sh
 for arg in "$@"; do
   case "$arg" in
-    status) echo '{"db_path":"/tmp/codeintel.db","generation_id":4,"node_count":10,"edge_count":5,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"host_contract_version":2,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true}}'; exit 0 ;;
+    status) echo '{"db_path":"/tmp/codeintel.db","generation_id":4,"node_count":10,"edge_count":5,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"host_contract_version":3,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true}}'; exit 0 ;;
     affected) echo '{"targets":["pkg/a.go"],"tests":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":1},"blast_radius":{"layers":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":1}}}'; exit 0 ;;
     diagnostics) printf '%s\n' '` + diagJSON + `'; exit 0 ;;
   esac

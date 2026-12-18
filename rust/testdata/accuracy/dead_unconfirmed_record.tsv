@@ -19,6 +19,9 @@
 # 2026-12-16: tsx fell from 16 rows (1 false positive) to 15 (0) once the JS/TS/TSX structural
 # object-type table (`structural_types`) resolved single-provider structural type aliases and
 # React context providers (`AuthContext.tsx::makeAuth.signOut`).
+# 2026-12-18: typescript rose from 84 rows (3 false positives) to 86 (3) after merging main's
+# `accuracy/html` fixture (pull request #664), which adds two `exported_unreferenced` decoy
+# symbols (`src/decoy.ts::formatTitle` and `src/decoy.ts::computeScore`).
 # language	rows	false_positive
 c	3	0
 cpp	2	0
@@ -33,4 +36,4 @@ ruby	2	0
 rust	5	0
 swift	9	0
 tsx	15	0
-typescript	84	3
+typescript	86	3
