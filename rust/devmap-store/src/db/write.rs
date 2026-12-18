@@ -635,6 +635,13 @@ impl Store {
             "UPDATE file_payloads SET extraction_json = ?2, entry_wiring_json = ?3
               WHERE payload_id = ?1",
         )?;
+        // `ask_body_fts` (v44) holds tokens of symbol bodies, so a secret
+        // file's rows are blanked, and the index is then optimized so no
+        // superseded segment still carries the old terms.
+        let mut blank_bodies = tx.prepare(
+            "UPDATE ask_body_fts SET body = '' WHERE rowid >= ?1 AND rowid < ?2 AND body <> ''",
+        )?;
+        let mut blanked = 0usize;
         for (id, path) in secret_ids {
             withhold.execute(params![id, WITHHELD_LITERAL_VALUE])?;
             drop_values.execute(params![id, WITHHELD_LITERAL_VALUE])?;
@@ -646,6 +653,10 @@ impl Store {
                 })?
                 .collect::<Result<Vec<_>>>()?;
             for (payload_id, json) in rows {
+                blanked += blank_bodies.execute(params![
+                    Self::fts_rowid(payload_id, 0)?,
+                    Self::fts_rowid(payload_id + 1, 0)?
+                ])?;
                 let mut payload: serde_json::Value =
                     serde_json::from_str(&json).map_err(|error| {
                         refusal(format!(
@@ -665,6 +676,12 @@ impl Store {
                     ])?;
                 }
             }
+        }
+        if blanked > 0 {
+            tx.execute(
+                "INSERT INTO ask_body_fts(ask_body_fts) VALUES('optimize')",
+                [],
+            )?;
         }
         Ok(())
     }
@@ -786,6 +803,10 @@ impl Store {
             Vec::with_capacity(FTS_CHUNK_SIZE);
         let mut ask_body_fts_chunk: Vec<(i64, String)> = Vec::with_capacity(FTS_CHUNK_SIZE);
         let source_code = extraction.source_code.as_deref();
+        // A secret file's source never reaches the body index: extraction
+        // withholds its values, and `ask_body_fts` would otherwise keep them
+        // at rest as body tokens.
+        let secret_file = devmap_extract::secret::is_secret_path(&extraction.file_path);
         let has_non_file_symbols = extraction
             .symbols
             .iter()
@@ -837,20 +858,21 @@ impl Store {
                 })
                 .unwrap_or_default();
             ask_fts_chunk.push((fts_rowid, ask_name, ask_qname, ask_doc));
-            let ask_body =
-                if sym.kind == devmap_extract::model::SymbolKind::File && has_non_file_symbols {
-                    String::new()
-                } else {
-                    source_code
-                        .map(|src| {
-                            crate::ask_fts::extract_symbol_body_tokens(
-                                src,
-                                sym.span.start_byte,
-                                sym.span.end_byte,
-                            )
-                        })
-                        .unwrap_or_default()
-                };
+            let ask_body = if secret_file
+                || (sym.kind == devmap_extract::model::SymbolKind::File && has_non_file_symbols)
+            {
+                String::new()
+            } else {
+                source_code
+                    .map(|src| {
+                        crate::ask_fts::extract_symbol_body_tokens(
+                            src,
+                            sym.span.start_byte,
+                            sym.span.end_byte,
+                        )
+                    })
+                    .unwrap_or_default()
+            };
             ask_body_fts_chunk.push((fts_rowid, ask_body));
             if fts_chunk.len() == FTS_CHUNK_SIZE {
                 let _charge = charge(&mut spent.fts);

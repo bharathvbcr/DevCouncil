@@ -662,6 +662,7 @@ impl Store {
                 continue;
             }
             let has_non_file_symbols = nodes.iter().any(|(_, _, _, kind)| kind != "File");
+            let secret_file = devmap_extract::secret::is_secret_path(&rel_path);
 
             let disk_source: Option<String> = {
                 let candidate = match repo_root.as_deref() {
@@ -691,7 +692,7 @@ impl Store {
 
             for (ord, span_start, span_end, kind) in nodes {
                 let rowid = Self::fts_rowid(payload_id, ord)?;
-                let body_tok = if kind == "File" && has_non_file_symbols {
+                let body_tok = if secret_file || (kind == "File" && has_non_file_symbols) {
                     String::new()
                 } else if let Some(ref src) = disk_source {
                     extract_symbol_body_tokens(src, span_start, span_end)
