@@ -541,11 +541,10 @@ impl CodeGraph for StoreGraph<'_> {
 
     fn impacted(&self, seeds: &[String], depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
         // **Inbound**, the opposite of `cone` above. A change breaks what
-        // calls it; what it calls is unaffected by it. `impact_layered` is the
-        // inbound walk and — unlike `trace` — it already bands by distance, so
-        // no BFS is re-derived here. Re-deriving it would be a second place
-        // for the banding to drift from the one `explore` and `affected`
-        // publish.
+        // calls it; what it calls is unaffected by it. `blast_walk_unsampled_many`
+        // runs the same inbound walk as `impact_layered_many` and returns every
+        // distance band without `BLAST_LAYER_NODE_SAMPLE` slicing or token-budget
+        // trimming, so no caller past #50 per band is silently dropped.
         if seeds.is_empty() {
             return (Vec::new(), WalkCompleteness::Complete);
         }
@@ -557,41 +556,21 @@ impl CodeGraph for StoreGraph<'_> {
         let mut seen_caveat_messages: BTreeSet<String> = BTreeSet::new();
         let mut unknown_unmatched: BTreeSet<String> = BTreeSet::new();
         let mut known_zero_inbound: BTreeSet<String> = BTreeSet::new();
-        let mut omitted_nodes: usize = 0;
         let all_seeds_known = seeds.iter().all(|s| self.is_known_call_indexed_symbol(s));
 
-        // One multi-seed walk. A seed set of hundreds is the normal case for a
-        // change, so `impact_layered_many` walks every seed at once and bands
-        // each symbol by its shortest distance from any seed, rather than one
-        // request per seed unioned here. Note the budget is shared across the
-        // whole seed set, so a large change reports a truncated walk sooner.
-        match engine.impact_layered_many(seeds, CONE_BUDGET, 0.0, depth as usize) {
+        // One multi-seed walk over all seeds, banding each symbol by its
+        // shortest distance from any seed without presentation sampling.
+        match engine.blast_walk_unsampled_many(seeds, 0.0, depth as usize) {
             Err(err) => {
                 collector.push_reason(format!("inbound impact query failed: {err}"));
             }
-            Ok(layered) => {
-                if let ResolutionAvailability::Unavailable { reason } = &layered.edges.resolution {
+            Ok(walk) => {
+                if let ResolutionAvailability::Unavailable { reason } = &walk.resolution {
                     if !(all_seeds_known && is_no_target_matched_reason(reason)) {
                         collector.push_reason(reason);
                     }
                 }
-                if let ResolutionAvailability::Unavailable { reason } =
-                    &layered.blast_radius.layers.resolution
-                {
-                    if !(all_seeds_known && is_no_target_matched_reason(reason)) {
-                        collector.push_reason(reason);
-                    }
-                }
-                if let Some(reason) = &layered.edges.walk_incomplete {
-                    classify_walk_reason_clauses(
-                        reason,
-                        &mut collector,
-                        &mut caveat_collector,
-                        &mut caveats,
-                        &mut seen_caveat_messages,
-                    );
-                }
-                if let Some(reason) = &layered.blast_radius.layers.walk_incomplete {
+                if let Some(reason) = &walk.walk_incomplete {
                     classify_walk_reason_clauses(
                         reason,
                         &mut collector,
@@ -603,30 +582,24 @@ impl CodeGraph for StoreGraph<'_> {
                 // Separate genuinely unknown, not-indexed, or call-blind
                 // targets (which remain hard incompleteness) from cleanly
                 // call-indexed symbols that simply have zero inbound edges.
-                for target in &layered.blast_radius.unmatched_targets {
+                for target in &walk.unmatched_targets {
                     if self.is_known_call_indexed_symbol(target) {
                         known_zero_inbound.insert(target.clone());
                     } else {
                         unknown_unmatched.insert(target.clone());
                     }
                 }
-                if layered.blast_radius.layers.truncated {
-                    collector.push_reason("inbound impact layers truncated by token budget");
-                }
-                if layered.edges.truncated {
-                    collector.push_reason("inbound impact edges truncated by token budget");
-                }
-                for layer in &layered.blast_radius.layers.items {
-                    // A band that was trimmed by the per-layer cap is a band
-                    // missing symbols, and nothing downstream could tell. The
-                    // count is right there, so read it rather than trusting the
-                    // list's length.
-                    omitted_nodes = omitted_nodes.saturating_add(layer.nodes_omitted as usize);
+                for band in &walk.bands {
+                    let nodes: Vec<String> = band
+                        .members
+                        .iter()
+                        .map(|(symbol, _)| symbol.clone())
+                        .collect();
                     fold_band(
-                        &layer.nodes,
-                        layer.depth as u32,
-                        &layer.node_confidences,
-                        layer.lowest_confidence.unwrap_or(1.0),
+                        &nodes,
+                        band.depth as u32,
+                        &band.node_confidences,
+                        band.lowest_confidence.unwrap_or(1.0),
                         &mut nearest,
                     );
                 }
@@ -652,11 +625,6 @@ impl CodeGraph for StoreGraph<'_> {
                     seed_count: Some(known_zero_inbound.len()),
                 });
             }
-        }
-        if omitted_nodes > 0 {
-            collector.push_reason(format!(
-                "{omitted_nodes} impacted symbol(s) omitted by per-layer sample cap"
-            ));
         }
 
         let mut entries: Vec<ConeEntry> = nearest
@@ -1016,6 +984,198 @@ mod tests {
     #[test]
     fn a_path_containing_a_colon_still_splits_at_the_separator() {
         assert_eq!(file_of("src/od:d/name.rs::f"), Some("src/od:d/name.rs"));
+    }
+
+    fn call_edge(
+        source: &str,
+        target: &str,
+        confidence: f32,
+    ) -> devmap_resolve::model::ResolvedEdge {
+        let source_file = source.split_once("::").map_or(source, |(f, _)| f);
+        let target_file = target.split_once("::").map_or(target, |(f, _)| f);
+        devmap_resolve::model::ResolvedEdge {
+            source_file: source_file.to_string(),
+            source_symbol: source.to_string(),
+            target_file: target_file.to_string(),
+            target_symbol: target.to_string(),
+            edge_kind: devmap_extract::model::EdgeKind::Calls,
+            confidence: devmap_extract::model::Confidence(confidence),
+            evidence: None,
+            access_mode: None,
+            resolution: None,
+            details: None,
+        }
+    }
+
+    /// Regression test: `StoreGraph::impacted` must consume unsampled blast bands
+    /// so every caller past `BLAST_LAYER_NODE_SAMPLE = 50` (including paths
+    /// starting with `src/` and `zapcore/`) is returned with
+    /// `WalkCompleteness::Complete`.
+    #[test]
+    fn impacted_returns_all_callers_past_50_per_band_with_complete_walk() {
+        let seed = "core/hub.rs::hub";
+        let mut edges = Vec::new();
+        let mut expected_callers = Vec::new();
+
+        for i in 0..45 {
+            let caller = format!("aaa/caller_{i:02}.rs::call_{i:02}");
+            edges.push(call_edge(&caller, seed, 0.95));
+            expected_callers.push(caller);
+        }
+        for i in 0..10 {
+            let caller = format!("src/caller_{i:02}.rs::call_{i:02}");
+            edges.push(call_edge(&caller, seed, 0.95));
+            expected_callers.push(caller);
+        }
+        for i in 0..5 {
+            let caller = format!("zapcore/caller_{i:02}.rs::call_{i:02}");
+            edges.push(call_edge(&caller, seed, 0.95));
+            expected_callers.push(caller);
+        }
+
+        let resolution = devmap_resolve::ResolutionResult {
+            edges,
+            receiver_types: std::collections::BTreeMap::new(),
+            reexport_chains: std::collections::BTreeMap::new(),
+            unresolved: Vec::new(),
+        };
+        let analysis = devmap_analyze::analyze(&[], &resolution);
+        let store = devmap_store::Store::open_in_memory().unwrap();
+        store.save_generation(&[], &resolution, &analysis).unwrap();
+
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        let seeds = vec![seed.to_string()];
+        let (impacted, completeness) = dc_regress::CodeGraph::impacted(&graph, &seeds, 3);
+
+        assert_eq!(
+            completeness,
+            dc_regress::WalkCompleteness::Complete,
+            "60 callers within TRAVERSAL_MAX_NODES and max_depth must not be incomplete: {completeness:?}"
+        );
+        assert_eq!(
+            impacted.len(),
+            60,
+            "all 60 depth-1 callers must be returned without 50-symbol sample loss"
+        );
+        let returned_names: Vec<String> = impacted
+            .iter()
+            .map(|entry| entry.qualified_name.clone())
+            .collect();
+        expected_callers.sort();
+        assert_eq!(returned_names, expected_callers);
+        assert!(
+            returned_names.iter().any(|n| n.starts_with("src/")),
+            "src/ callers past #50 must be present"
+        );
+        assert!(
+            returned_names.iter().any(|n| n.starts_with("zapcore/")),
+            "zapcore/ callers past #50 must be present"
+        );
+
+        // Repeated runs over the same generation produce identical ordering.
+        let (impacted_again, completeness_again) =
+            dc_regress::CodeGraph::impacted(&graph, &seeds, 3);
+        assert_eq!(completeness_again, dc_regress::WalkCompleteness::Complete);
+        assert_eq!(
+            impacted_again
+                .iter()
+                .map(|e| (&e.qualified_name, e.distance))
+                .collect::<Vec<_>>(),
+            impacted
+                .iter()
+                .map(|e| (&e.qualified_name, e.distance))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Regression test: `StoreGraph::impacted` must stay fail-closed and report
+    /// `WalkCompleteness::Incomplete` when a target is unmatched, when the walk
+    /// stops at `max_depth`, or when it hits `TRAVERSAL_MAX_NODES`.
+    #[test]
+    fn impacted_reports_incomplete_on_unmatched_max_depth_and_node_cap() {
+        // 1. Unmatched target and max_depth cap on a 3-hop chain.
+        let chain_resolution = devmap_resolve::ResolutionResult {
+            edges: vec![
+                call_edge("a.rs::hop1", "core/hub.rs::hub", 1.0),
+                call_edge("b.rs::hop2", "a.rs::hop1", 1.0),
+                call_edge("c.rs::hop3", "b.rs::hop2", 1.0),
+            ],
+            receiver_types: std::collections::BTreeMap::new(),
+            reexport_chains: std::collections::BTreeMap::new(),
+            unresolved: Vec::new(),
+        };
+        let chain_analysis = devmap_analyze::analyze(&[], &chain_resolution);
+        let chain_store = devmap_store::Store::open_in_memory().unwrap();
+        chain_store
+            .save_generation(&[], &chain_resolution, &chain_analysis)
+            .unwrap();
+        let chain_graph = super::StoreGraph::new(&chain_store, std::path::Path::new(".")).unwrap();
+
+        let (_, unmatched_status) = dc_regress::CodeGraph::impacted(
+            &chain_graph,
+            &[
+                "core/hub.rs::hub".to_string(),
+                "core/hub.rs::missing_symbol".to_string(),
+            ],
+            3,
+        );
+        assert!(
+            matches!(
+                unmatched_status,
+                dc_regress::WalkCompleteness::Incomplete { .. }
+            ),
+            "unmatched target must report Incomplete: {unmatched_status:?}"
+        );
+
+        let (depth_limited, depth_status) =
+            dc_regress::CodeGraph::impacted(&chain_graph, &["core/hub.rs::hub".to_string()], 1);
+        assert_eq!(depth_limited.len(), 1);
+        assert!(
+            matches!(
+                depth_status,
+                dc_regress::WalkCompleteness::Incomplete { ref reason }
+                    if reason.as_deref().is_some_and(|r| r.contains("depth 1"))
+            ),
+            "depth-capped walk must report Incomplete with depth reason: {depth_status:?}"
+        );
+
+        // 2. TRAVERSAL_MAX_NODES (5,000) cap.
+        let mut wide_edges = Vec::with_capacity(5_005);
+        for i in 0..5_005 {
+            wide_edges.push(call_edge(
+                &format!("wide/f_{i:04}.rs::caller_{i:04}"),
+                "core/hub.rs::hub",
+                1.0,
+            ));
+        }
+        let wide_resolution = devmap_resolve::ResolutionResult {
+            edges: wide_edges,
+            receiver_types: std::collections::BTreeMap::new(),
+            reexport_chains: std::collections::BTreeMap::new(),
+            unresolved: Vec::new(),
+        };
+        let wide_analysis = devmap_analyze::analyze(&[], &wide_resolution);
+        let wide_store = devmap_store::Store::open_in_memory().unwrap();
+        wide_store
+            .save_generation(&[], &wide_resolution, &wide_analysis)
+            .unwrap();
+        let wide_graph = super::StoreGraph::new(&wide_store, std::path::Path::new(".")).unwrap();
+
+        let (capped_impacted, capped_status) =
+            dc_regress::CodeGraph::impacted(&wide_graph, &["core/hub.rs::hub".to_string()], 2);
+        assert!(
+            capped_impacted.len() >= 4_999,
+            "walk should reach up to TRAVERSAL_MAX_NODES - 1 callers, got {}",
+            capped_impacted.len()
+        );
+        assert!(
+            matches!(
+                capped_status,
+                dc_regress::WalkCompleteness::Incomplete { ref reason }
+                    if reason.as_deref().is_some_and(|r| r.contains("5000 nodes"))
+            ),
+            "node-capped walk must report Incomplete with 5000-node reason: {capped_status:?}"
+        );
     }
 
     mod stacked_tests {
