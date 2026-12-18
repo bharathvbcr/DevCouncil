@@ -31,7 +31,7 @@ runs:
         # DevCouncil release without a DevCouncil commit. ci:local and
         # rust/verify.sh fail when ../gusset is at another revision
         # (rust/gusset-engine/check-pin.sh).
-        ref: cce5c673455b3be0869fe3bb42a81cad36df98c1
+        ref: 4bf426aeaa18a3f70908b87f7385835be553bd9a
         path: third_party/gusset
         persist-credentials: false
 
