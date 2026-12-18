@@ -166,11 +166,14 @@ fn a_file_over_the_read_bound_is_counted() {
         format!("{}needlezebra\n", "word ".repeat(500_000)),
     );
     let (built, ranked) = repo.built_and_ranked("needlezebra");
-    assert_eq!(built["lexical_unindexed"], 1, "{built}");
-    assert_class(&built, "oversized_text", &["huge.txt"]);
-    assert_eq!(ranked["count"], 0, "{ranked}");
-    assert_eq!(ranked["lexical_unindexed"], 1, "{ranked}");
-    assert_eq!(ranked["complete"], false, "{ranked}");
+    // Oversized UTF-8 text is now windowed and indexed rather than dropped.
+    assert_eq!(built["lexical_unindexed"], 0, "{built}");
+    assert_eq!(built["lexical_windowed_files"], 1, "{built}");
+    assert_eq!(ranked["count"], 1, "{ranked}");
+    assert_eq!(ranked["files"][0]["path"], "huge.txt", "{ranked}");
+    assert_eq!(ranked["files"][0]["windowed"], true, "{ranked}");
+    assert_eq!(ranked["windowed_files"], 1, "{ranked}");
+    assert_eq!(ranked["complete"], true, "{ranked}");
 }
 
 /// A large binary asset is not text the ranking should hold, so it is no
@@ -189,7 +192,7 @@ fn an_oversized_binary_file_is_not_a_shortfall() {
     assert_eq!(ranked["complete"], true, "{ranked}");
 }
 
-/// Oversized text is the shortfall; the binary beside it is not.
+/// Oversized text is windowed and indexed; the binary beside it is excluded cleanly.
 #[test]
 fn an_oversized_text_file_beside_an_oversized_binary_counts_once() {
     let repo = Repo::new();
@@ -199,8 +202,9 @@ fn an_oversized_text_file_beside_an_oversized_binary_counts_once() {
     blob[10] = 255;
     repo.write("blob.bin", blob);
     let (built, ranked) = repo.built_and_ranked("visible_alpaca");
-    assert_eq!(built["lexical_unindexed"], 1, "{built}");
-    assert_eq!(ranked["complete"], false, "{ranked}");
+    assert_eq!(built["lexical_unindexed"], 0, "{built}");
+    assert_eq!(built["lexical_windowed_files"], 1, "{built}");
+    assert_eq!(ranked["complete"], true, "{ranked}");
 }
 
 #[test]
@@ -218,9 +222,11 @@ fn a_file_over_the_term_cap_is_counted() {
     repo.write("big.txt", &big);
     repo.write("small.rs", "fn small_alpaca() {}\n");
     let (built, ranked) = repo.built_and_ranked("small_alpaca");
-    assert_class(&built, "term_cap", &["big.txt"]);
-    assert_eq!(ranked["lexical_unindexed"], 1, "{ranked}");
-    assert_eq!(ranked["complete"], false, "{ranked}");
+    // 21,000 terms fits in 2 windows and is indexed with windowed provenance.
+    assert_eq!(built["lexical_unindexed"], 0, "{built}");
+    assert_eq!(built["lexical_windowed_files"], 1, "{built}");
+    assert_eq!(ranked["complete"], true, "{ranked}");
+    assert_eq!(ranked["windowed_files"], 1, "{ranked}");
 }
 
 #[test]

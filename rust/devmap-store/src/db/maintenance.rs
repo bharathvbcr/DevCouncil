@@ -608,7 +608,7 @@ impl Store {
             NeedsCleanClone(rusqlite::Error),
         }
 
-        // `ask_fts` (schema v32) and `ask_body_fts` (schema v44) are rebuilt
+        // `ask_fts` (schema v32) and `ask_body_fts` (schema v45) are rebuilt
         // alongside `nodes_fts` when the schema has them, in place and in the
         // clean clone alike.
         let ask_definition: Option<String> = conn
@@ -1151,6 +1151,22 @@ impl Store {
             )?;
             tx.execute(
                 "DELETE FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_intel_meta WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_god_nodes WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_import_cycles WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_file_coupling WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(

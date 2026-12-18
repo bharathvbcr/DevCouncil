@@ -3303,7 +3303,8 @@ impl StackedStore {
             if allowed_paths.is_some_and(|paths| !paths.contains(path)) {
                 continue;
             }
-            let file_source = if names_only {
+            let is_secret = devmap_extract::secret::is_secret_path(path);
+            let file_source = if names_only || is_secret {
                 None
             } else {
                 ext.source_code

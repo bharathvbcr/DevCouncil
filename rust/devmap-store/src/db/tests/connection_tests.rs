@@ -1119,7 +1119,7 @@ fn incremental_generation_commit_keeps_wal_unchanged() {
 fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchanged() {
     use devmap_analyze::{AnalysisSummary, DeadSymbolReport, TestReachability};
 
-    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 44);
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 45);
     assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
 
     let store = Store::open_in_memory().expect("store");
@@ -1198,12 +1198,12 @@ fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchan
 
 #[cfg(feature = "parse")]
 #[test]
-fn v43_migrates_to_v44_backfills_ask_body_fts_and_preserves_min_reader_30() {
-    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 44);
+fn v44_migrates_to_v45_backfills_ask_body_fts_and_preserves_min_reader_30() {
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 45);
     assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
 
     let dir = std::env::temp_dir().join(format!(
-        "devmap-v43-to-v44-{}-{}",
+        "devmap-v44-to-v45-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1239,21 +1239,21 @@ fn v43_migrates_to_v44_backfills_ask_body_fts_and_preserves_min_reader_30() {
             .expect("save generation");
     }
 
-    // Simulate a schema v43 store by dropping `ask_body_fts` and downgrading `user_version`.
+    // Simulate a schema v44 store by dropping `ask_body_fts` and downgrading `user_version`.
     {
         let raw = rusqlite::Connection::open(&db_path).expect("raw conn");
-        raw.execute_batch("DROP TABLE ask_body_fts; PRAGMA user_version = 43;")
-            .expect("downgrade to v43");
+        raw.execute_batch("DROP TABLE ask_body_fts; PRAGMA user_version = 44;")
+            .expect("downgrade to v44");
     }
 
-    // Reopening migrates v43 -> v44 and backfills `ask_body_fts` from disk.
-    let migrated = Store::open(&db_path).expect("migrate v43 -> v44");
+    // Reopening migrates v44 -> v45 and backfills `ask_body_fts` from disk.
+    let migrated = Store::open(&db_path).expect("migrate v44 -> v45");
     {
         let conn = lock_conn(&migrated.conn).expect("conn");
         let uv: i32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(uv, 44);
+        assert_eq!(uv, 45);
         let floor: i32 = conn
             .query_row(
                 "SELECT min_reader_schema FROM reader_compat WHERE singleton = 1",
@@ -1404,5 +1404,183 @@ fn ask_body_fts_repair_prune_and_incremental_edit_keep_payloads_clean() {
     );
 
     drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "parse")]
+#[test]
+fn secret_path_file_contributes_no_ask_body_fts_rows_across_write_backfill_and_scrub() {
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-secret-ask-body-fts-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("secrets")).expect("secrets dir");
+    std::fs::create_dir_all(dir.join("app")).expect("app dir");
+
+    let secret_rel = "secrets/db.py";
+    let normal_rel = "app/config.py";
+    assert!(
+        devmap_extract::secret::is_secret_path(secret_rel),
+        "{secret_rel} must be classified as a secret path"
+    );
+    assert!(!devmap_extract::secret::is_secret_path(normal_rel));
+
+    let secret_src =
+        "def load_prod_db_password():\n    token = 'topsecret_vault_xyzzy_991'\n    return token\n";
+    let normal_src =
+        "def load_public_config():\n    endpoint = 'public_config_marker_442'\n    return endpoint\n";
+    std::fs::write(dir.join(secret_rel), secret_src).expect("write secret file");
+    std::fs::write(dir.join(normal_rel), normal_src).expect("write normal file");
+
+    let db_path = dir.join("devmap.sqlite");
+    let extractions = vec![
+        devmap_extract::extract_file(secret_rel, secret_src),
+        devmap_extract::extract_file(normal_rel, normal_src),
+    ];
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).expect("resolve");
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+
+    let store = Store::open(&db_path).expect("open store");
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            crate::GenerationWriteOpts {
+                repo_root: Some(dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("save gen 1");
+
+    let count_secret_body_rows = |store: &Store| -> (i64, i64) {
+        let conn = lock_conn(&store.conn).expect("conn");
+        let secret_payload_id: i64 = conn
+            .query_row(
+                "SELECT fp.payload_id
+                   FROM file_payloads fp
+                   JOIN paths p ON p.id = fp.file_id
+                  WHERE p.path = ?1
+                  LIMIT 1",
+                [secret_rel],
+                |row| row.get(0),
+            )
+            .expect("secret payload_id");
+        let low = secret_payload_id << crate::schema::NODE_ORD_BITS;
+        let high = low + i64::from(crate::schema::MAX_NODES_PER_PAYLOAD);
+        let secret_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ask_body_fts WHERE rowid >= ?1 AND rowid < ?2",
+                rusqlite::params![low, high],
+                |row| row.get(0),
+            )
+            .expect("count secret ask_body_fts rows");
+        (secret_payload_id, secret_rows)
+    };
+
+    // 1. Write path: secret-path file contributes zero rows to `ask_body_fts`.
+    let (secret_payload_id, secret_rows) = count_secret_body_rows(&store);
+    assert_eq!(
+        secret_rows, 0,
+        "write path must insert zero ask_body_fts rows for secret-path file"
+    );
+
+    let secret_terms = crate::ask_fts::tokenize("topsecret_vault_xyzzy_991");
+    let secret_page = store
+        .ask_fts_candidates(
+            &secret_terms,
+            &secret_terms,
+            10,
+            crate::AskFtsOptions::default(),
+        )
+        .expect("secret query")
+        .expect("generation");
+    assert!(
+        secret_page.candidates.is_empty(),
+        "secret-path body token must not be searchable in ask_body_fts: {:?}",
+        secret_page.candidates
+    );
+
+    // Normal file body tokens remain indexed and searchable.
+    let normal_terms = crate::ask_fts::tokenize("public_config_marker_442");
+    let normal_page = store
+        .ask_fts_candidates(
+            &normal_terms,
+            &normal_terms,
+            10,
+            crate::AskFtsOptions::default(),
+        )
+        .expect("normal query")
+        .expect("generation");
+    assert!(
+        normal_page
+            .candidates
+            .iter()
+            .any(|c| c.symbol.name == "load_public_config"),
+        "normal file body token must remain searchable: {:?}",
+        normal_page.candidates
+    );
+
+    // 2. Backfill / migration path: even when the secret file is readable on disk
+    // under `repo_root`, `backfill_ask_body_fts` (via v44 -> v45 migration and
+    // `repair_fts`) contributes zero rows for the secret-path file.
+    drop(store);
+    {
+        let raw = rusqlite::Connection::open(&db_path).expect("raw conn");
+        raw.execute_batch("DROP TABLE ask_body_fts; PRAGMA user_version = 44;")
+            .expect("downgrade to v44");
+    }
+    let migrated = Store::open(&db_path).expect("migrate v44 -> v45");
+    let (_, after_migrate_rows) = count_secret_body_rows(&migrated);
+    assert_eq!(
+        after_migrate_rows, 0,
+        "v44 -> v45 backfill_ask_body_fts must insert zero rows for secret-path file"
+    );
+    migrated.repair_fts().expect("repair_fts");
+    let (_, after_repair_rows) = count_secret_body_rows(&migrated);
+    assert_eq!(
+        after_repair_rows, 0,
+        "repair_fts backfill_ask_body_fts must insert zero rows for secret-path file"
+    );
+
+    // 3. Scrub path: if a legacy or tampered store already has `ask_body_fts` rows
+    // for a secret-path payload, `scrub_secret_values` during a build clears them.
+    {
+        let conn = lock_conn(&migrated.conn).expect("conn");
+        let planted_rowid = Store::fts_rowid(secret_payload_id, 0).expect("rowid");
+        conn.execute(
+            "INSERT INTO ask_body_fts (rowid, body) VALUES (?1, ?2)",
+            rusqlite::params![planted_rowid, "leaked_body_token_sentinel"],
+        )
+        .expect("plant secret ask_body_fts row");
+    }
+    let (_, planted_rows) = count_secret_body_rows(&migrated);
+    assert_eq!(planted_rows, 1, "precondition: planted row exists");
+
+    migrated
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            crate::GenerationWriteOpts {
+                repo_root: Some(dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .expect("save gen 2 triggering scrub_secret_values");
+
+    let (_, after_scrub_rows) = count_secret_body_rows(&migrated);
+    assert_eq!(
+        after_scrub_rows, 0,
+        "scrub_secret_values must clear ask_body_fts rows for secret-path payloads"
+    );
+
+    drop(migrated);
     let _ = std::fs::remove_dir_all(&dir);
 }
