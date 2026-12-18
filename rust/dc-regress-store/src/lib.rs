@@ -1982,6 +1982,57 @@ mod tests {
         }
 
         #[test]
+        fn impacted_returns_100_caller_band_complete() {
+            let root = temp_dir("impacted-100-callers-pagination");
+            fs::create_dir_all(root.join("src")).unwrap();
+
+            fs::write(
+                root.join("src/lib.rs"),
+                "pub fn hub(x: i32) -> i32 {\n    x + 1\n}\n",
+            )
+            .unwrap();
+
+            let mut callers_src = String::from("use crate::lib::hub;\n\n");
+            for i in 0..100 {
+                callers_src.push_str(&format!(
+                    "pub fn caller_{i:03}(x: i32) -> i32 {{\n    hub(x + {i})\n}}\n"
+                ));
+            }
+            fs::write(root.join("src/callers.rs"), &callers_src).unwrap();
+
+            git(&root, &["init"]);
+            git(&root, &["config", "user.email", "test@example.com"]);
+            git(&root, &["config", "user.name", "Test"]);
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-m", "init"]);
+
+            let store = index_repo(&root, &["src/lib.rs", "src/callers.rs"]);
+            let graph = StoreGraph::new(&store, &root).unwrap();
+            let seeds = vec!["src/lib.rs::hub".to_string()];
+
+            // Every one of the 100 callers in one band comes back, and the walk is Complete.
+            let (impacted, completeness) = graph.impacted(&seeds, 3);
+            assert!(
+                !completeness.is_incomplete(),
+                "expected WalkCompleteness::Complete for 100-caller band, got {completeness:?}"
+            );
+            let names: std::collections::BTreeSet<String> = impacted
+                .iter()
+                .map(|entry| entry.qualified_name.clone())
+                .collect();
+            for i in 0..100 {
+                let expected = format!("src/callers.rs::caller_{i:03}");
+                assert!(
+                    names.contains(&expected),
+                    "missing {expected} from impacted set (len={})",
+                    names.len()
+                );
+            }
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
         fn unresolved_namesake_caveat_records_walk_caveat_without_marking_blast_incomplete() {
             let root = temp_dir("namesake-caveat");
             fs::create_dir_all(root.join("src")).unwrap();

@@ -545,10 +545,7 @@ func TestGraphQLBatchedMergeQueueExcludesAllQueuedPRsAndSucceeds(t *testing.T) {
 		APIBase:    ghSrv.URL,
 		Now:        func() time.Time { return time.Unix(1_700_000_000, 0) },
 	}
-	fakeDevMap := filepath.Join(t.TempDir(), "fake-devmap")
-	if err := os.WriteFile(fakeDevMap, []byte("#!/bin/sh\nprintf '{\"status\":\"clean\",\"verified\":true,\"csr_graph_available\":true,\"has_conflicts\":false,\"targets_requested\":2,\"targets_analyzed\":2}'\n"), 0o755); err != nil {
-		t.Fatalf("write fake devmap: %v", err)
-	}
+	fakeDevMap := writeFakeStage4DevMap(t)
 	cliRunner := &CLIRunner{
 		DevCouncilBin: writeFakeDevCouncil(t),
 		DevMapBin:     fakeDevMap,
