@@ -25,9 +25,9 @@
   },
   "dc_grep": {
     "schema_version": 1,
-    "cache_schema": 5,
-    "lexical_schema": 5,
-    "lexical_store_schema": 5,
+    "cache_schema": 6,
+    "lexical_schema": 6,
+    "lexical_store_schema": 6,
     "lexical_encoded_schema": 1
   }
 }

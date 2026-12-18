@@ -409,15 +409,13 @@ func validate(out any) error {
 			return fmt.Errorf("index ranked %d files and left out %d, from a walk that saw %d",
 				reply.LexicalFiles, reply.LexicalUnindexed, reply.FilesSeen)
 		}
-		// More files ranked than trigram-indexed has exactly one cause: the
-		// trigram index filled while the ranked one carried on. Every file the
-		// ranked index holds is read, trusted, plain UTF-8 text, which is
-		// precisely what the trigram side admits, so an index that did not fill
-		// holds at least as many. A report that ranks more without naming the
-		// postings ceiling is two halves disagreeing about what was published.
-		if reply.LexicalFiles > reply.FilesIndexed && reply.LimitReason != "postings" {
-			return fmt.Errorf("index ranked %d files but trigram-indexed %d without its postings ceiling (limit %q)",
-				reply.LexicalFiles, reply.FilesIndexed, reply.LimitReason)
+		// More files ranked than trigram-indexed has two legitimate causes:
+		// oversized UTF-8 text files admitted to the ranked index via windowed
+		// tokenization, or the trigram index filling while the ranked one
+		// carried on.
+		if reply.LexicalFiles > reply.FilesIndexed+reply.LexicalWindowedFiles && reply.LimitReason != "postings" {
+			return fmt.Errorf("index ranked %d files (%d windowed) but trigram-indexed %d without its postings ceiling (limit %q)",
+				reply.LexicalFiles, reply.LexicalWindowedFiles, reply.FilesIndexed, reply.LimitReason)
 		}
 		// A model name without a model vocabulary, or the reverse, means the
 		// two halves of the report disagree about what was published — and a

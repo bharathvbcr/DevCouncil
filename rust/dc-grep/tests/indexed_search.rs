@@ -88,9 +88,12 @@ impl Repo {
 
     fn slot(&self) -> PathBuf {
         let cache = self.0.join(".devcouncil/dcgrep");
-        let current: Value =
-            serde_json::from_slice(&fs::read(cache.join("current.json")).unwrap()).unwrap();
-        cache.join(current["slot"].as_str().unwrap())
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(cache.join("manifest.json")).unwrap()).unwrap();
+        let segs = manifest["segments"].as_array().unwrap();
+        cache
+            .join("segments")
+            .join(segs.last().unwrap()["id"].as_str().unwrap())
     }
 }
 
@@ -215,8 +218,10 @@ fn capped_index_covers_only_its_sample_and_searches_every_other_file() {
     assert!(built["files_seen"].as_u64().unwrap() > 2);
     assert_eq!(repo.search("needle")["count"], 10);
     // Budgets above 50,000 are accepted up to the hard safety ceiling (1,000,000).
-    let (ok, accepted) = repo.call("index", json!({"max_files":50_001}));
-    assert!(ok, "{accepted}");
+    let (ok, built_big) = repo.call("index", json!({"max_files":50_001}));
+    assert!(ok, "{built_big}");
+    assert_eq!(built_big["files_indexed"], 10);
+    assert_eq!(built_big["traversal_complete"], true);
     let (ok, error) = repo.call("index", json!({"max_files":1_000_001}));
     assert!(!ok);
     assert!(error["error"].as_str().unwrap().contains("ceiling"));
@@ -257,26 +262,26 @@ fn writer_contention_falls_back_without_blocking_or_publishing() {
     let build_lock = fs::File::options()
         .read(true)
         .write(true)
-        .open(repo.0.join(".devcouncil/dcgrep/build.lock"))
+        .open(repo.0.join(".devcouncil/dcgrep/writer.lock"))
         .unwrap();
     let acquired = Instant::now() + LOCK_SETTLES;
     loop {
         match build_lock.try_lock() {
             Ok(()) => break,
             Err(TryLockError::Error(err)) => {
-                panic!("the fixture's build lock is unusable: {err}")
+                panic!("the fixture's writer lock is unusable: {err}")
             }
             Err(TryLockError::WouldBlock) => {
                 assert!(
                     Instant::now() < acquired,
-                    "the fixture could not take build.lock"
+                    "the fixture could not take writer.lock"
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
     }
-    // Holding `build.lock` blocks concurrent `index` builds without blocking
-    // `search` from reading the active slot.
+    // Holding `writer.lock` blocks concurrent `index` builds without blocking
+    // `search` from reading published segments.
     let (searched, result) = repo.call_within("search", json!({"pattern": "needle"}), UNBLOCKED);
     assert!(searched, "search must succeed: {result}");
     assert_eq!(result["count"], 1);
@@ -287,31 +292,30 @@ fn writer_contention_falls_back_without_blocking_or_publishing() {
     assert!(failure["error"].as_str().unwrap().contains("busy"));
     drop(build_lock);
 
-    // Holding the active slot's lock exclusively forces `search` to fall back
+    // Holding an active segment's lock exclusively forces `search` to fall back
     // to live scan without blocking.
-    let pointer: Value =
-        serde_json::from_slice(&fs::read(repo.0.join(".devcouncil/dcgrep/current.json")).unwrap())
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(repo.0.join(".devcouncil/dcgrep/manifest.json")).unwrap())
             .unwrap();
-    let active_slot = pointer["slot"].as_str().unwrap();
-    let slot_lock = fs::File::options()
+    let active_seg = manifest["segments"][0]["id"].as_str().unwrap();
+    let seg_lock = fs::File::options()
         .read(true)
         .write(true)
-        .open(
-            repo.0
-                .join(format!(".devcouncil/dcgrep/{active_slot}.lock")),
-        )
+        .open(repo.0.join(format!(
+            ".devcouncil/dcgrep/segments/{active_seg}/segment.lock"
+        )))
         .unwrap();
     let acquired = Instant::now() + LOCK_SETTLES;
     loop {
-        match slot_lock.try_lock() {
+        match seg_lock.try_lock() {
             Ok(()) => break,
             Err(TryLockError::Error(err)) => {
-                panic!("the fixture's slot lock is unusable: {err}")
+                panic!("the fixture's segment lock is unusable: {err}")
             }
             Err(TryLockError::WouldBlock) => {
                 assert!(
                     Instant::now() < acquired,
-                    "the fixture could not take the active slot lock"
+                    "the fixture could not take the active segment lock"
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -321,7 +325,7 @@ fn writer_contention_falls_back_without_blocking_or_publishing() {
     assert!(searched, "search must succeed: {result}");
     assert_eq!(result["count"], 1);
     assert_eq!(result["index"]["status"], "scan");
-    drop(slot_lock);
+    drop(seg_lock);
     // Plain `index()` on purpose. Absorbing the phantom lock is the
     // product's job now (`WRITER_LOCK_SETTLES`), so this asserts the
     // contract instead of working around it: if that retry ever regresses,
@@ -337,13 +341,14 @@ fn repeated_builds_recycle_two_slots_and_preserve_search() {
         repo.index();
         assert_eq!(repo.search(&format!("needle{n}"))["count"], 1);
     }
+    // Cache directory holds only manifest.json, writer.lock, and segments/.
     let entries: Vec<_> = fs::read_dir(repo.0.join(".devcouncil/dcgrep"))
         .unwrap()
         .collect();
     assert_eq!(
         entries.len(),
-        6,
-        "only two slots, pointer, build.lock, and two per-slot locks"
+        3,
+        "only manifest.json, writer.lock, and segments/"
     );
 }
 
@@ -415,7 +420,7 @@ fn rebuilding_repairs_a_corrupt_pointer_instead_of_requiring_manual_cleanup() {
     let repo = Repo::new();
     repo.write("hit.rs", "needle\n");
     repo.index();
-    repo.write(".devcouncil/dcgrep/current.json", "broken");
+    repo.write(".devcouncil/dcgrep/manifest.json", "broken");
     let fallback = repo.search("needle");
     assert_eq!(fallback["count"], 1);
     assert_eq!(fallback["index"]["status"], "scan");
@@ -424,7 +429,7 @@ fn rebuilding_repairs_a_corrupt_pointer_instead_of_requiring_manual_cleanup() {
         rebuilt["cache_warning"]
             .as_str()
             .unwrap()
-            .contains("pointer")
+            .contains("manifest")
     );
     assert_eq!(repo.search("needle")["count"], 1);
 }
