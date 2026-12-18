@@ -555,32 +555,69 @@ pub(super) fn extract_node(
                                     ));
                                 }
                             } else if let Some(val) = value {
-                                if let Some(builtin) = js_literal_initializer_type(val) {
-                                    references.push(extracted_reference(
-                                        val,
-                                        source,
-                                        file_symbol_name,
-                                        builtin.to_string(),
-                                        ReferenceKind::Type,
-                                        Some(format!(
-                                            "{var_name}{}",
-                                            crate::model::JS_LITERAL_SLOT
-                                        )),
-                                    ));
-                                } else if let Some(elem_type) =
-                                    ts_new_collection_element(val, source)
-                                {
-                                    references.push(extracted_reference(
-                                        val,
-                                        source,
-                                        file_symbol_name,
-                                        elem_type,
-                                        ReferenceKind::Type,
-                                        Some(format!(
-                                            "{var_name}{}",
-                                            crate::model::JS_ELEMENT_SLOT
-                                        )),
-                                    ));
+                                if let Some(rune_type_arg) = ts_svelte_rune_type_arg(val, source) {
+                                    if let Some(builtin) =
+                                        ts_type_annotation_builtin_name(rune_type_arg, source)
+                                    {
+                                        references.push(extracted_reference(
+                                            rune_type_arg,
+                                            source,
+                                            file_symbol_name,
+                                            builtin.to_string(),
+                                            ReferenceKind::Type,
+                                            Some(format!(
+                                                "{var_name}{}",
+                                                crate::model::JS_BUILTIN_SLOT
+                                            )),
+                                        ));
+                                    }
+                                    if let Some(elem_type) =
+                                        ts_type_annotation_collection_element(rune_type_arg, source)
+                                    {
+                                        references.push(extracted_reference(
+                                            rune_type_arg,
+                                            source,
+                                            file_symbol_name,
+                                            elem_type,
+                                            ReferenceKind::Type,
+                                            Some(format!(
+                                                "{var_name}{}",
+                                                crate::model::JS_ELEMENT_SLOT
+                                            )),
+                                        ));
+                                    }
+                                } else {
+                                    let unwrapped_val =
+                                        ts_unwrap_transparent_svelte_rune_value(val, source);
+                                    if let Some(builtin) =
+                                        js_literal_initializer_type(unwrapped_val)
+                                    {
+                                        references.push(extracted_reference(
+                                            unwrapped_val,
+                                            source,
+                                            file_symbol_name,
+                                            builtin.to_string(),
+                                            ReferenceKind::Type,
+                                            Some(format!(
+                                                "{var_name}{}",
+                                                crate::model::JS_LITERAL_SLOT
+                                            )),
+                                        ));
+                                    } else if let Some(elem_type) =
+                                        ts_new_collection_element(unwrapped_val, source)
+                                    {
+                                        references.push(extracted_reference(
+                                            unwrapped_val,
+                                            source,
+                                            file_symbol_name,
+                                            elem_type,
+                                            ReferenceKind::Type,
+                                            Some(format!(
+                                                "{var_name}{}",
+                                                crate::model::JS_ELEMENT_SLOT
+                                            )),
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -1160,13 +1197,18 @@ pub(super) fn extract_node(
                         // alone; here the whole minified function body was still
                         // being recorded as a callee name.
                         if let Some((callee_name, receiver_expr)) = split_call_target(f, source) {
+                            let assigned_to = if is_transparent_svelte_rune_call(node, source) {
+                                None
+                            } else {
+                                assignment_binding(node, source)
+                            };
                             references.push(extracted_reference(
                                 f,
                                 source,
                                 file_symbol_name,
                                 callee_name.clone(),
                                 ReferenceKind::Call,
-                                assignment_binding(node, source),
+                                assigned_to,
                             ));
                             // `goBack()` after `const { goBack } = useNav()` is
                             // `useNav().goBack()`: the member of the call's

@@ -92,7 +92,7 @@ fn schema_constants_remain_unchanged() {
     // store schema; the pins track the numbers this tree carries.
     assert_eq!(CURRENT_SCHEMA_VERSION, 42);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
-    assert_eq!(EXTRACTION_SCHEMA_VERSION, "137");
+    assert_eq!(EXTRACTION_SCHEMA_VERSION, "138");
 }
 
 #[test]
