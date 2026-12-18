@@ -193,6 +193,21 @@ type CallerSnippet struct {
 	Tokens       int     `json:"tokens"`
 }
 
+// GraphCompleteness records whether the DevMap blast and explore graph queries
+// backing this slice were complete or partial/degraded.
+type GraphCompleteness struct {
+	Complete                  bool     `json:"complete"`
+	BlastComplete             bool     `json:"blast_complete"`
+	BlastSignals              []string `json:"blast_signals,omitempty"`
+	BlastUnattributedMismatch bool     `json:"blast_unattributed_mismatch,omitempty"`
+	ExploreWalkIncomplete     bool     `json:"explore_walk_incomplete,omitempty"`
+	ExploreTruncated          bool     `json:"explore_truncated,omitempty"`
+	ExploreHidden             int      `json:"explore_hidden,omitempty"`
+	ExploreStale              bool     `json:"explore_stale,omitempty"`
+	ExploreDegraded           []string `json:"explore_degraded,omitempty"`
+	Reasons                   []string `json:"reasons,omitempty"`
+}
+
 // Slice is the deterministic, token-bounded PR review context payload.
 // It is intentionally separate from `prgate.Report`.
 type Slice struct {
@@ -205,6 +220,7 @@ type Slice struct {
 	Total              int                `json:"total"`
 	Truncated          bool               `json:"truncated"`
 	DiffTruncated      bool               `json:"diff_truncated,omitempty"`
+	GraphCompleteness  GraphCompleteness  `json:"graph_completeness"`
 	Explore            ExploreSummary     `json:"explore"`
 	DiffHunks          []DiffHunk         `json:"diff_hunks"`
 	DiffSummary        CountSummary       `json:"diff_summary"`
@@ -225,6 +241,14 @@ func (s *Slice) RenderPrompt() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# PR Context Slice (head=%s, budget=%d, tokens_used=%d, truncated=%t)\n",
 		s.Index.HeadSHA, s.TokenBudget, s.TokensUsed, s.Truncated)
+	if !s.GraphCompleteness.Complete {
+		reasons := s.GraphCompleteness.Reasons
+		if len(reasons) == 0 {
+			reasons = []string{"graph completeness unverified"}
+		}
+		fmt.Fprintf(&b, "Warning: DevMap graph context is incomplete (%s); caller graph and symbol definitions may be partial.\n",
+			strings.Join(reasons, ", "))
+	}
 	if s.Explore.OmittedSeeds > 0 {
 		fmt.Fprintf(&b, "Note: %d of %d changed symbols omitted from explore (cap=%d); raw diff hunks included where budget allows.\n",
 			s.Explore.OmittedSeeds, s.Explore.TotalSeeds, s.Explore.Cap)

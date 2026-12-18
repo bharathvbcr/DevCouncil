@@ -48,12 +48,14 @@ func devMapEnvOverride() proc.Override {
 }
 
 // HasDevMapIndex reports whether root already has a DevMap state artifact on
-// disk (code_graph.json, repo_map.json, or codeintel.db).
+// disk (codeintel/devmap.sqlite, or legacy code_graph.json, repo_map.json, or
+// codeintel.db).
 func HasDevMapIndex(root string) bool {
 	if root == "" {
 		return false
 	}
 	candidates := []string{
+		devmap.StorePath(root),
 		repomap.CodeGraphPath(root),
 		repomap.RepoMapPath(root),
 		filepath.Join(repomap.StateDir(root), "codeintel.db"),
@@ -162,14 +164,15 @@ func CollectDevMapCone(
 		if bErr != nil || blast == nil {
 			ev.WalkIncomplete = true
 		} else {
-			for _, u := range blast.Unavailable {
-				if u.Kind == "impact_incomplete" || u.Kind == "affected_tests_incomplete" {
-					ev.WalkIncomplete = true
-				}
+			classification := blast.ClassifyCompleteness()
+			if classification.UnattributedMismatch {
+				ev.WalkIncomplete = true
 			}
-			for _, u := range blast.Unattributed {
-				switch u.Reason {
-				case "file_not_indexed", "basis_mismatch", "content_unavailable", "beyond_end_of_file":
+			for _, sig := range classification.Signals {
+				switch sig.Class {
+				case devmap.BlastSignalCapLimit,
+					devmap.BlastSignalNoPostImageOther,
+					devmap.BlastSignalHardFailure:
 					ev.WalkIncomplete = true
 				}
 			}

@@ -2,6 +2,8 @@ package verify
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -10,8 +12,10 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
@@ -709,5 +713,194 @@ func TestVerifyRunIntegratesStructuralDiagnostics(t *testing.T) {
 	})
 	if len(degradedMeta.DegradedReasons) == 0 {
 		t.Fatalf("expected degraded reasons in verify.Run when DevMapDiagnosticsErr is set")
+	}
+}
+
+func TestVerifyTaskRunsConeAndDiagnosticsWithSQLiteStoreOnlyAndReachesDCEvidence(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell fake helpers")
+	}
+
+	root, _ := setupTempGitRepoForVerifyTask(t)
+	if err := os.WriteFile(filepath.Join(root, "pkg", "changed.go"), []byte("package pkg\nfunc Init() {}\nfunc Added() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create ONLY <stateDir>/codeintel/devmap.sqlite (no legacy JSON files or codeintel.db).
+	sqlitePath := filepath.Join(root, ".devmap", "codeintel", "devmap.sqlite")
+	if err := os.MkdirAll(filepath.Dir(sqlitePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sqlitePath, []byte("sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !HasDevMapIndex(root) {
+		t.Fatalf("expected HasDevMapIndex(root)=true with only %s", sqlitePath)
+	}
+
+	logFile := filepath.Join(t.TempDir(), "devmap.log")
+	incompleteDiagJSON := `{"schema_version":1,"generation_id":7,"resolution":"Resolved","dead":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Resolved","walk_incomplete":"budget exceeded","dead_clusters":[]},"unwired":{"paths":[],"total":0},"clones":{"groups":{"items":[],"shown":0,"hidden":0,"total":0,"truncated":false,"tokens_used":0,"resolution":"Resolved"},"signed_symbols":0,"unsigned_symbols":0},"graph_intel":{"god_nodes":[],"god_nodes_total":0,"god_nodes_truncated":false,"circular_imports":[],"circular_imports_total":0,"circular_imports_truncated":false,"hotspots":[],"hotspots_total":0,"hotspots_truncated":false,"hotspots_computed":true,"hotspots_churn_truncated":false}}`
+
+	// Place fake devmap on PATH without setting MANVI_MAP_BINARY or DEVMAP_BIN
+	// so HasDevMapIndex(root) is the sole gate enabling DevMap execution.
+	fakeBinDir := t.TempDir()
+	fakeDevMap := filepath.Join(fakeBinDir, "devmap")
+	script := `#!/bin/sh
+echo "$*" >> "` + logFile + `"
+for arg in "$@"; do
+  case "$arg" in
+    status)
+      echo '{"db_path":"` + sqlitePath + `","generation_id":7,"node_count":10,"edge_count":5,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"host_contract_version":2,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true}}'
+      exit 0
+      ;;
+    affected)
+      echo '{"targets":["pkg/changed.go"],"tests":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":1},"blast_radius":{"layers":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":1}}}'
+      exit 0
+      ;;
+    diagnostics)
+      printf '%s\n' '` + incompleteDiagJSON + `'
+      exit 0
+      ;;
+    mcp)
+      exit 1
+      ;;
+  esac
+done
+echo '{}'
+`
+	if err := os.WriteFile(fakeDevMap, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DEVMAP_HOME", "")
+	t.Setenv("MANVI_MAP_BINARY", "")
+	t.Setenv("DEVMAP_BIN", "")
+	t.Setenv("DEVCOUNCIL_ALLOW_NO_DCVERIFY", "1")
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	task := &store.Task{
+		ID:            "T-SQLITE-E2E",
+		Title:         "SQLite index discovery and dc-evidence incomplete verdict",
+		PlannedFiles:  []dc.PlannedFile{{Path: "pkg/changed.go", AllowedChange: dc.ChangeModify}},
+		ExpectedTests: []string{"true"},
+	}
+	sc := makeFakeStoreForVerifyTask(t, task)
+	t.Cleanup(sc.Close)
+
+	res, _, err := VerifyTask(context.Background(), root, sc, task.ID, GateState{Mode: "enforce"}, SandboxLocal, "")
+	if err != nil {
+		t.Fatalf("VerifyTask: %v", err)
+	}
+	if res.Passed || res.Status != "degraded" {
+		t.Fatalf("expected degraded status from incomplete diagnostics, got passed=%v status=%q reasons=%v", res.Passed, res.Status, res.DegradedReasons)
+	}
+	if res.Structural == nil || !res.Structural.Degraded || len(res.Structural.DegradedReasons) == 0 {
+		t.Fatalf("expected degraded StructuralReport, got %+v", res.Structural)
+	}
+
+	logged, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read devmap log: %v", err)
+	}
+	logStr := string(logged)
+	if !strings.Contains(logStr, "affected") {
+		t.Fatalf("expected CollectDevMapCone (affected) to execute, log:\n%s", logStr)
+	}
+	if !strings.Contains(logStr, "diagnostics") {
+		t.Fatalf("expected dm.Diagnostics to execute, log:\n%s", logStr)
+	}
+
+	// Project the degraded StructuralReport from VerifyTask into a dc-evidence
+	// bundle's final observation and verify via real `dcverify evidence-check`
+	// that `rust/dc-evidence` returns Verdict::Incomplete.
+	evDir := t.TempDir()
+	contractBytes := []byte(`{
+  "schema_version": 1,
+  "id": "verify-structural-diagnostics",
+  "criteria": [
+    {
+      "id": "task-verified",
+      "fact": "verify.completed",
+      "required": true,
+      "predicate": {
+        "op": "equals",
+        "value": true
+      }
+    }
+  ]
+}`)
+	contractPath := filepath.Join(evDir, "contract.json")
+	if err := os.WriteFile(contractPath, contractBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	contractHashSum := sha256.Sum256(contractBytes)
+	contractSHA := hex.EncodeToString(contractHashSum[:])
+	capabilitySHA := strings.Repeat("c", 64)
+
+	facts := res.Structural.ObservationFacts()
+	facts["verify.completed"] = true
+	bundleDoc := map[string]any{
+		"schema_version":    1,
+		"run_id":            "run-e2e-diag",
+		"session_id":        "verify-1",
+		"epoch":             1,
+		"contract_sha256":   contractSHA,
+		"capability_sha256": capabilitySHA,
+		"journal_complete":  true,
+		"degraded":          []any{},
+		"actions": []map[string]any{
+			{"id": "verify-1", "sequence": 1, "disposition": "succeeded"},
+		},
+		"observations": []map[string]any{
+			{
+				"sequence":        2,
+				"run_id":          "run-e2e-diag",
+				"session_id":      "verify-1",
+				"epoch":           1,
+				"after_action_id": "verify-1",
+				"facts":           facts,
+				"artifact_ids":    []string{},
+			},
+		},
+		"artifacts":     []any{},
+		"interventions": []any{},
+		"human_actions": []any{},
+		"recoveries":    []any{},
+		"locator_hits":  []any{},
+	}
+	bundleBytes, err := json.Marshal(bundleDoc)
+	if err != nil {
+		t.Fatalf("marshal bundle: %v", err)
+	}
+	bundlePath := filepath.Join(evDir, "bundle.json")
+	if err := os.WriteFile(bundlePath, bundleBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dcv := dcverify.New(testsupport.DCVerify(t), evDir)
+	dcv.Timeout = 60 * time.Second
+	evRes, err := dcv.EvidenceCheck(context.Background(), dcverify.EvidenceCheckRequest{
+		Contract:                 contractPath,
+		Bundle:                   bundlePath,
+		ArtifactsRoot:            evDir,
+		ExpectedContractSHA256:   contractSHA,
+		ExpectedCapabilitySHA256: capabilitySHA,
+		ExpectedRunID:            "run-e2e-diag",
+		ExpectedSessionID:        "verify-1",
+		ExpectedEpoch:            1,
+	})
+	if err != nil {
+		t.Fatalf("dcverify EvidenceCheck: %v", err)
+	}
+	if evRes.Verdict != dcverify.EvidenceVerdictIncomplete {
+		t.Fatalf("dc-evidence verdict = %q, want %q (issues=%+v)", evRes.Verdict, dcverify.EvidenceVerdictIncomplete, evRes.Issues)
+	}
+	foundIssue := false
+	for _, iss := range evRes.Issues {
+		if iss.Code == "structural_diagnostics_incomplete" && iss.Verdict == dcverify.EvidenceVerdictIncomplete {
+			foundIssue = true
+		}
+	}
+	if !foundIssue {
+		t.Fatalf("expected structural_diagnostics_incomplete issue in dc-evidence response, got %+v", evRes.Issues)
 	}
 }
