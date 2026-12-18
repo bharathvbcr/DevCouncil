@@ -1035,12 +1035,15 @@ pub(crate) fn hmac_sha256_raw(key: &[u8], data: &[u8]) -> [u8; 32] {
 }
 
 /// Pure-Rust RFC 5869 HKDF-Extract using SHA-256.
-pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
-    if salt.is_empty() {
+///
+/// Per RFC 5869 Section 3.1, `domain_salt` may be a fixed, non-secret domain
+/// separator when `ikm` is already high-entropy key material.
+pub fn hkdf_extract(domain_salt: &[u8], ikm: &[u8]) -> [u8; 32] {
+    if domain_salt.is_empty() {
         let zeros = [0u8; 32];
         hmac_sha256_raw(&zeros, ikm)
     } else {
-        hmac_sha256_raw(salt, ikm)
+        hmac_sha256_raw(domain_salt, ikm)
     }
 }
 
@@ -1082,8 +1085,8 @@ pub fn hkdf_expand(prk: &[u8; 32], info: &[u8], okm: &mut [u8]) -> Result<()> {
 }
 
 /// Pure-Rust RFC 5869 HKDF-SHA256 (Extract + Expand) with intermediate zeroization.
-pub fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], okm: &mut [u8]) -> Result<()> {
-    let mut prk = hkdf_extract(salt, ikm);
+pub fn hkdf_sha256(domain_salt: &[u8], ikm: &[u8], info: &[u8], okm: &mut [u8]) -> Result<()> {
+    let mut prk = hkdf_extract(domain_salt, ikm);
     let res = hkdf_expand(&prk, info, okm);
     zeroize_bytes(&mut prk);
     res
@@ -1107,7 +1110,7 @@ fn read_u32_le(bytes: &[u8]) -> u32 {
 }
 
 /// Pure-Rust RFC 8439 Section 2.3 ChaCha20 block function.
-pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
+pub fn chacha20_block(key: &[u8; 32], counter: u32, aead_nonce: &[u8; 12]) -> [u8; 64] {
     let mut state = [0u32; 16];
     state[0] = 0x6170_7865;
     state[1] = 0x3320_646e;
@@ -1117,9 +1120,9 @@ pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64
         state[4 + i] = read_u32_le(&key[i * 4..i * 4 + 4]);
     }
     state[12] = counter;
-    state[13] = read_u32_le(&nonce[0..4]);
-    state[14] = read_u32_le(&nonce[4..8]);
-    state[15] = read_u32_le(&nonce[8..12]);
+    state[13] = read_u32_le(&aead_nonce[0..4]);
+    state[14] = read_u32_le(&aead_nonce[4..8]);
+    state[15] = read_u32_le(&aead_nonce[8..12]);
 
     let mut working = state;
     for _ in 0..10 {
@@ -1147,7 +1150,7 @@ pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64
 pub fn chacha20_xor_in_place(
     key: &[u8; 32],
     initial_counter: u32,
-    nonce: &[u8; 12],
+    aead_nonce: &[u8; 12],
     data: &mut [u8],
 ) -> Result<()> {
     let mut counter = initial_counter;
@@ -1159,7 +1162,7 @@ pub fn chacha20_xor_in_place(
                 .ok_or_else(|| anyhow!("ChaCha20 block counter overflow"))?;
         }
         first = false;
-        let mut keystream = chacha20_block(key, counter, nonce);
+        let mut keystream = chacha20_block(key, counter, aead_nonce);
         for (dst, &ks) in chunk.iter_mut().zip(keystream.iter()) {
             *dst ^= ks;
         }
@@ -1327,8 +1330,8 @@ fn poly1305_aead_tag(otk: &[u8; 32], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] 
     poly1305_mac(otk, &mac_data)
 }
 
-fn poly1305_key_gen(key: &[u8; 32], nonce: &[u8; 12]) -> [u8; 32] {
-    let mut block0 = chacha20_block(key, 0, nonce);
+fn poly1305_key_gen(key: &[u8; 32], aead_nonce: &[u8; 12]) -> [u8; 32] {
+    let mut block0 = chacha20_block(key, 0, aead_nonce);
     let mut otk = [0u8; 32];
     otk.copy_from_slice(&block0[..32]);
     zeroize_bytes(&mut block0);
@@ -1357,7 +1360,7 @@ pub fn chacha20_poly1305_seal(
 /// Verifies the 16-byte Poly1305 tag in constant time before decrypting.
 pub fn chacha20_poly1305_open(
     key: &[u8; 32],
-    nonce: &[u8; 12],
+    aead_nonce: &[u8; 12],
     aad: &[u8],
     ciphertext_and_tag: &[u8],
 ) -> Result<Vec<u8>> {
@@ -1369,7 +1372,7 @@ pub fn chacha20_poly1305_open(
     let ciphertext = &ciphertext_and_tag[..split];
     let tag = &ciphertext_and_tag[split..];
 
-    let mut otk = poly1305_key_gen(key, nonce);
+    let mut otk = poly1305_key_gen(key, aead_nonce);
     let expected_tag = poly1305_aead_tag(&otk, aad, ciphertext);
     zeroize_bytes(&mut otk);
 
@@ -1379,7 +1382,7 @@ pub fn chacha20_poly1305_open(
     );
 
     let mut plaintext = ciphertext.to_vec();
-    chacha20_xor_in_place(key, 1, nonce, &mut plaintext)?;
+    chacha20_xor_in_place(key, 1, aead_nonce, &mut plaintext)?;
     Ok(plaintext)
 }
 
