@@ -464,3 +464,173 @@ pub fn drive_slice(bytes: &[u8]) {
         }
     }
 }
+
+#[test]
+fn external_crate_and_stdlib_imports_override_unrelated_local_type_namesakes() {
+    let res = resolve(&[
+        (
+            "src/local_namesakes.rs",
+            r#"
+pub struct Tree(pub usize);
+pub enum Value {
+    Empty,
+}
+pub enum Receiver {
+    Local,
+}
+"#,
+        ),
+        (
+            "src/external_consumers.rs",
+            r#"
+use serde_json::Value;
+use std::sync::mpsc::Receiver;
+use tree_sitter::Tree;
+
+pub struct Holder {
+    pub val: Value,
+}
+
+pub fn walk(tree: &Tree, value: &Value, rx: &Receiver<usize>, holder: &Holder) {
+    let _ = tree.root_node();
+    let _ = value.as_str();
+    let _ = rx.recv();
+    let _ = holder.val.as_str();
+}
+"#,
+        ),
+    ]);
+
+    assert_eq!(
+        unresolved_classes(&res, "root_node", "tree"),
+        vec![&UnresolvedClass::External {
+            module: "tree_sitter".to_string()
+        }],
+        "use tree_sitter::Tree must classify as External despite unrelated local struct Tree: {:?}",
+        res.unresolved
+    );
+    assert_eq!(
+        unresolved_classes(&res, "as_str", "value"),
+        vec![&UnresolvedClass::External {
+            module: "serde_json".to_string()
+        }],
+        "use serde_json::Value must classify as External despite unrelated local enum Value: {:?}",
+        res.unresolved
+    );
+    assert_eq!(
+        unresolved_classes(&res, "recv", "rx"),
+        vec![&UnresolvedClass::External {
+            module: "std::sync::mpsc".to_string()
+        }],
+        "use std::sync::mpsc::Receiver must classify as External despite unrelated local enum Receiver: {:?}",
+        res.unresolved
+    );
+    for class in unresolved_classes(&res, "as_str", "holder.val") {
+        assert_ne!(
+            class,
+            &UnresolvedClass::UnresolvedMember,
+            "field receiver typed to external serde_json::Value must not be promoted to UnresolvedMember: {:?}",
+            res.unresolved
+        );
+    }
+}
+
+#[test]
+fn qualified_stdlib_receiver_without_use_overrides_unrelated_local_namesake() {
+    let res = resolve(&[
+        (
+            "src/local_receiver.rs",
+            r#"
+pub enum Receiver {
+    Local,
+}
+"#,
+        ),
+        (
+            "src/qualified_consumer.rs",
+            r#"
+pub fn drain(rx: &std::sync::mpsc::Receiver<usize>) {
+    let _ = rx.recv();
+}
+"#,
+        ),
+    ]);
+
+    assert_eq!(
+        unresolved_classes(&res, "recv", "rx"),
+        vec![&UnresolvedClass::External {
+            module: "std".to_string()
+        }],
+        "qualified std::sync::mpsc::Receiver without use import must classify as External despite local enum Receiver: {:?}",
+        res.unresolved
+    );
+}
+
+#[test]
+fn genuine_missing_members_on_local_same_file_and_workspace_types_stay_unresolved_member() {
+    let res = resolve(&[
+        (
+            "src/same_file.rs",
+            r#"
+pub struct Tree(pub usize);
+
+pub fn call_local(tree: &Tree) {
+    let _ = tree.no_such_local_method();
+}
+
+#[cfg(test)]
+mod tests {
+    use tree_sitter::Tree as _;
+}
+"#,
+        ),
+        (
+            "framework/tauri/src/lib.rs",
+            r#"
+pub struct AppHandle;
+impl AppHandle {
+    pub fn emit(&self) {}
+}
+"#,
+        ),
+        (
+            "src/local_types.rs",
+            r#"
+pub struct LocalWidget;
+impl LocalWidget {
+    pub fn render(&self) {}
+}
+"#,
+        ),
+        (
+            "src/consumer.rs",
+            r#"
+use crate::local_types::LocalWidget;
+
+pub fn check(widget: &LocalWidget, app: &framework::tauri::AppHandle) {
+    let _ = widget.missing_widget_method();
+    let _ = app.missing_app_method();
+}
+"#,
+        ),
+    ]);
+
+    assert_eq!(
+        unresolved_classes(&res, "no_such_local_method", "tree"),
+        vec![&UnresolvedClass::UnresolvedMember],
+        "same-file struct Tree must still report UnresolvedMember even if a nested test module imports an external namesake: {:?}",
+        res.unresolved
+    );
+    assert_eq!(
+        unresolved_classes(&res, "missing_widget_method", "widget"),
+        vec![&UnresolvedClass::UnresolvedMember],
+        "locally imported LocalWidget must still report UnresolvedMember: {:?}",
+        res.unresolved
+    );
+    assert_eq!(
+        unresolved_classes(&res, "missing_app_method", "app"),
+        vec![&UnresolvedClass::UnresolvedMember],
+        "indexed workspace-local AppHandle must still report UnresolvedMember: {:?}",
+        res.unresolved
+    );
+}

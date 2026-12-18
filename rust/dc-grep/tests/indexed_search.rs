@@ -214,7 +214,10 @@ fn capped_index_covers_only_its_sample_and_searches_every_other_file() {
     assert_eq!(built["limit_reason"], "files");
     assert!(built["files_seen"].as_u64().unwrap() > 2);
     assert_eq!(repo.search("needle")["count"], 10);
-    let (ok, error) = repo.call("index", json!({"max_files":50_001}));
+    // Budgets above 50,000 are accepted up to the hard safety ceiling (1,000,000).
+    let (ok, accepted) = repo.call("index", json!({"max_files":50_001}));
+    assert!(ok, "{accepted}");
+    let (ok, error) = repo.call("index", json!({"max_files":1_000_001}));
     assert!(!ok);
     assert!(error["error"].as_str().unwrap().contains("ceiling"));
 }
@@ -251,52 +254,74 @@ fn writer_contention_falls_back_without_blocking_or_publishing() {
     let repo = Repo::new();
     repo.write("hit.rs", "needle\n");
     repo.index();
-    let lock = fs::File::options()
+    let build_lock = fs::File::options()
         .read(true)
         .write(true)
-        .open(repo.0.join(".devcouncil/dcgrep/cache.lock"))
+        .open(repo.0.join(".devcouncil/dcgrep/build.lock"))
         .unwrap();
-    // The fixture taking the lock is exposed to the same phantom hold as
-    // everything else here, and is the one half `build_index` cannot cover:
-    // a sibling test's fork may still hold a duplicate of a descriptor this
-    // process already closed. I never saw this fire in ~900 runs, unlike the
-    // release side; it is retried because it is the same race, not because
-    // it was observed.
-    //
-    // Only `WouldBlock` is waited out, for the same reason `build_index` only
-    // waits that one out: an I/O error means the lock is unusable here and no
-    // amount of waiting changes it, so spinning on one would spend the whole
-    // budget and then blame contention for something else entirely.
     let acquired = Instant::now() + LOCK_SETTLES;
     loop {
-        match lock.try_lock() {
+        match build_lock.try_lock() {
             Ok(()) => break,
             Err(TryLockError::Error(err)) => {
-                panic!("the fixture's cache lock is unusable: {err}")
+                panic!("the fixture's build lock is unusable: {err}")
             }
             Err(TryLockError::WouldBlock) => {
                 assert!(
                     Instant::now() < acquired,
-                    "the fixture could not take the cache lock it needs in order \
-                     to create contention in the first place"
+                    "the fixture could not take build.lock"
                 );
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
     }
-    // Both calls run against a lock that is held until after they return, so
-    // each one is bounded rather than timed: see `UNBLOCKED`. The elapsed-time
-    // assertion this replaces could not fail for the blocking it was named
-    // for -- an indexer that waited for the lock would have hung inside the
-    // unbounded `wait_with_output`, and the check below it would never run.
+    // Holding `build.lock` blocks concurrent `index` builds without blocking
+    // `search` from reading the active slot.
+    let (searched, result) = repo.call_within("search", json!({"pattern": "needle"}), UNBLOCKED);
+    assert!(searched, "search must succeed: {result}");
+    assert_eq!(result["count"], 1);
+    #[cfg(unix)]
+    assert_eq!(result["index"]["status"], "used");
+    let (ok, failure) = repo.call_within("index", json!({}), UNBLOCKED);
+    assert!(!ok);
+    assert!(failure["error"].as_str().unwrap().contains("busy"));
+    drop(build_lock);
+
+    // Holding the active slot's lock exclusively forces `search` to fall back
+    // to live scan without blocking.
+    let pointer: Value =
+        serde_json::from_slice(&fs::read(repo.0.join(".devcouncil/dcgrep/current.json")).unwrap())
+            .unwrap();
+    let active_slot = pointer["slot"].as_str().unwrap();
+    let slot_lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(
+            repo.0
+                .join(format!(".devcouncil/dcgrep/{active_slot}.lock")),
+        )
+        .unwrap();
+    let acquired = Instant::now() + LOCK_SETTLES;
+    loop {
+        match slot_lock.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::Error(err)) => {
+                panic!("the fixture's slot lock is unusable: {err}")
+            }
+            Err(TryLockError::WouldBlock) => {
+                assert!(
+                    Instant::now() < acquired,
+                    "the fixture could not take the active slot lock"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
     let (searched, result) = repo.call_within("search", json!({"pattern": "needle"}), UNBLOCKED);
     assert!(searched, "search must succeed: {result}");
     assert_eq!(result["count"], 1);
     assert_eq!(result["index"]["status"], "scan");
-    let (ok, failure) = repo.call_within("index", json!({}), UNBLOCKED);
-    assert!(!ok);
-    assert!(failure["error"].as_str().unwrap().contains("busy"));
-    drop(lock);
+    drop(slot_lock);
     // Plain `index()` on purpose. Absorbing the phantom lock is the
     // product's job now (`WRITER_LOCK_SETTLES`), so this asserts the
     // contract instead of working around it: if that retry ever regresses,
@@ -315,7 +340,11 @@ fn repeated_builds_recycle_two_slots_and_preserve_search() {
     let entries: Vec<_> = fs::read_dir(repo.0.join(".devcouncil/dcgrep"))
         .unwrap()
         .collect();
-    assert_eq!(entries.len(), 4, "only two slots, pointer, and lock");
+    assert_eq!(
+        entries.len(),
+        6,
+        "only two slots, pointer, build.lock, and two per-slot locks"
+    );
 }
 
 #[test]

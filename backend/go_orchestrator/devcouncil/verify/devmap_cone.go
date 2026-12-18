@@ -47,12 +47,16 @@ func devMapEnvOverride() proc.Override {
 	return proc.EnvOverride(devMapBinaryEnvSecondary)
 }
 
-// HasDevMapIndex reports whether root already has a DevMap state artifact on
-// disk (codeintel/devmap.sqlite, or legacy code_graph.json, repo_map.json, or
-// codeintel.db).
+// HasDevMapIndex reports whether root already has a DevMap store or legacy
+// state artifact on disk (`<stateDir>/codeintel/devmap.sqlite`, stacked
+// worktree `delta.sqlite` / `stack_lease.json`, `code_graph.json`,
+// `repo_map.json`, or legacy `codeintel.db`).
 func HasDevMapIndex(root string) bool {
 	if root == "" {
 		return false
+	}
+	if devmap.HasStore(root) {
+		return true
 	}
 	candidates := []string{
 		repomap.StorePath(root),
@@ -70,7 +74,8 @@ func HasDevMapIndex(root string) bool {
 
 // CollectDevMapCone queries devmap.Client for symbol impact cones against the
 // task's planned files and maps DevMap completeness signals (walk_incomplete,
-// truncated, partial_parse) directly into DevMapConeEvidence.
+// truncated, partial_parse, blast completeness) directly into
+// DevMapConeEvidence and its embedded DevMapCompletenessEnvelope.
 //
 // Missing or stale DevMap indexes fail closed by setting WalkIncomplete=true so
 // VerifyDevMapCone records explicit DegradedReasons at StrengthDerived instead
@@ -83,25 +88,66 @@ func CollectDevMapCone(
 	plannedFiles []dc.PlannedFile,
 	baseSHA string,
 ) *DevMapConeEvidence {
+	return CollectDevMapConeWithGrep(
+		ctx,
+		dm,
+		devmap.ResolveLexicalFallbackClient(root),
+		root,
+		changedFiles,
+		plannedFiles,
+		baseSHA,
+		devmap.LexicalFallbackOptions{},
+	)
+}
+
+// CollectDevMapConeWithGrep behaves like CollectDevMapCone and accepts an
+// explicit optional LexicalSearcher (such as `*dcgrep.Client`) and bounds for
+// derived lexical fallback annotations when CompletenessEnvelope.WalkIncomplete
+// is true.
+func CollectDevMapConeWithGrep(
+	ctx context.Context,
+	dm *devmap.Client,
+	grepSearcher devmap.LexicalSearcher,
+	root string,
+	changedFiles []string,
+	plannedFiles []dc.PlannedFile,
+	baseSHA string,
+	fallbackOpts devmap.LexicalFallbackOptions,
+) *DevMapConeEvidence {
 	if len(changedFiles) == 0 {
 		return nil
 	}
 	if dm == nil {
 		if HasDevMapIndex(root) {
-			return &DevMapConeEvidence{WalkIncomplete: true}
+			env := devmap.DevMapCompletenessEnvelope{
+				SchemaVersion:   devmap.CompletenessEnvelopeSchemaVersion,
+				Complete:        false,
+				WalkIncomplete:  true,
+				DegradedReasons: []string{"devmap_binary_unavailable"},
+			}
+			env.Normalize()
+			return &DevMapConeEvidence{
+				WalkIncomplete:       true,
+				CompletenessEnvelope: env,
+			}
 		}
 		return nil
 	}
 
 	ev := &DevMapConeEvidence{}
 	partialSet := map[string]struct{}{}
+	var envelopes []devmap.DevMapCompletenessEnvelope
 
 	status, statusErr := dm.Status(ctx)
-	if statusErr != nil || status == nil ||
-		status.GenerationID <= 0 || status.NodeCount <= 0 ||
-		!status.IsFresh || status.PendingCount > 0 || status.Quarantined > 0 ||
-		(status.DegradedReason != nil && strings.TrimSpace(*status.DegradedReason) != "") {
+	if statusErr != nil {
+		envelopes = append(envelopes, devmap.CompletenessEnvelopeFromStatus(nil))
 		ev.WalkIncomplete = true
+	} else {
+		statusEnv := devmap.CompletenessEnvelopeFromStatus(status)
+		envelopes = append(envelopes, statusEnv)
+		if statusEnv.WalkIncomplete || statusEnv.Stale {
+			ev.WalkIncomplete = true
+		}
 	}
 	if status != nil && len(status.CoverageGaps) > 0 {
 		for _, p := range extractPartialParseFiles(status.CoverageGaps) {
@@ -136,6 +182,11 @@ func CollectDevMapCone(
 		if len(targets) > devMapMaxAffectedTargets {
 			targets = targets[:devMapMaxAffectedTargets]
 			ev.Truncated = true
+			envelopes = append(envelopes, devmap.DevMapCompletenessEnvelope{
+				SchemaVersion:   devmap.CompletenessEnvelopeSchemaVersion,
+				Truncated:       true,
+				DegradedReasons: []string{"cone_targets_truncated"},
+			})
 		}
 		advRes, advErr := dm.Advanced(ctx, devmap.AdvancedQuery{
 			Kind:    devmap.QueryAffected,
@@ -143,6 +194,14 @@ func CollectDevMapCone(
 			Depth:   devMapConeDepth,
 		})
 		if advErr == nil {
+			advEnv := devmap.CompletenessEnvelopeFromAdvancedResult(advRes)
+			envelopes = append(envelopes, advEnv)
+			if advEnv.WalkIncomplete || advEnv.Stale {
+				ev.WalkIncomplete = true
+			}
+			if advEnv.Truncated {
+				ev.Truncated = true
+			}
 			parseConeEnvelope(advRes.Data, ev, inConeFiles, inConeSymbols, partialSet)
 		} else {
 			// Fall back to Neighbors when Advanced(affected) is unavailable.
@@ -158,23 +217,21 @@ func CollectDevMapCone(
 	}
 	var touches []changedTouch
 	coveredChangedFiles := map[string]bool{}
+	var fallbackQueries []string
 
 	if baseSHA != "" {
 		blast, bErr := dm.Blast(ctx, baseSHA)
 		if bErr != nil || blast == nil {
+			envelopes = append(envelopes, devmap.CompletenessEnvelopeFromBlast(nil))
 			ev.WalkIncomplete = true
 		} else {
-			classification := blast.ClassifyCompleteness()
-			if classification.UnattributedMismatch {
+			blastEnv := devmap.CompletenessEnvelopeFromBlast(blast)
+			envelopes = append(envelopes, blastEnv)
+			if blastEnv.WalkIncomplete {
 				ev.WalkIncomplete = true
 			}
-			for _, sig := range classification.Signals {
-				switch sig.Class {
-				case devmap.BlastSignalCapLimit,
-					devmap.BlastSignalNoPostImageOther,
-					devmap.BlastSignalHardFailure:
-					ev.WalkIncomplete = true
-				}
+			if blastEnv.Truncated {
+				ev.Truncated = true
 			}
 			for _, seed := range blast.Seeds {
 				fp := normalizeConePath(seed.FilePath)
@@ -182,9 +239,11 @@ func CollectDevMapCone(
 					continue
 				}
 				coveredChangedFiles[fp] = true
+				formatted := formatConeSymbol(fp, seed.QualifiedName)
+				fallbackQueries = append(fallbackQueries, seed.QualifiedName)
 				touches = append(touches, changedTouch{
 					file: fp,
-					sym:  formatConeSymbol(fp, seed.QualifiedName),
+					sym:  formatted,
 				})
 			}
 		}
@@ -211,6 +270,7 @@ func CollectDevMapCone(
 				continue
 			}
 			for _, sym := range syms {
+				fallbackQueries = append(fallbackQueries, sym)
 				touches = append(touches, changedTouch{file: fp, sym: sym})
 			}
 		}
@@ -235,6 +295,50 @@ func CollectDevMapCone(
 		ev.PartialParseFiles = append(ev.PartialParseFiles, p)
 	}
 	sort.Strings(ev.PartialParseFiles)
+
+	// Merge any flags observed by neighbors/parseConeEnvelope into the shared envelope.
+	if ev.WalkIncomplete || ev.Truncated || len(ev.PartialParseFiles) > 0 {
+		localEnv := devmap.DevMapCompletenessEnvelope{
+			SchemaVersion:  devmap.CompletenessEnvelopeSchemaVersion,
+			WalkIncomplete: ev.WalkIncomplete,
+			Truncated:      ev.Truncated,
+		}
+		if ev.WalkIncomplete {
+			localEnv.DegradedReasons = append(localEnv.DegradedReasons, "cone_walk_incomplete")
+		}
+		if ev.Truncated {
+			localEnv.DegradedReasons = append(localEnv.DegradedReasons, "cone_truncated")
+		}
+		if len(ev.PartialParseFiles) > 0 {
+			localEnv.WalkIncomplete = true
+			localEnv.DegradedReasons = append(localEnv.DegradedReasons, "cone_partial_parse")
+		}
+		localEnv.Normalize()
+		envelopes = append(envelopes, localEnv)
+	}
+
+	merged := devmap.MergeCompletenessEnvelopes(envelopes...)
+	ev.CompletenessEnvelope = merged
+	if merged.WalkIncomplete || merged.Stale {
+		ev.WalkIncomplete = true
+	}
+	if merged.Truncated {
+		ev.Truncated = true
+	}
+
+	// Optional bounded dcgrep lexical fallback when the static walk is
+	// incomplete. Tagged strictly at StrengthDerived and never mutates
+	// WalkIncomplete or Complete.
+	if ev.CompletenessEnvelope.WalkIncomplete && grepSearcher != nil && len(fallbackQueries) > 0 {
+		ev.LexicalFallback = devmap.AnnotateLexicalFallback(
+			ctx,
+			grepSearcher,
+			ev.CompletenessEnvelope,
+			fallbackQueries,
+			fallbackOpts,
+		)
+	}
+
 	return ev
 }
 
@@ -496,4 +600,14 @@ func formatConeSymbol(filePath, sym string) string {
 		return sym
 	}
 	return filePath + "::" + sym
+}
+
+// ObservationFacts serializes the verification run's DevMapCompletenessEnvelope
+// (when present) into canonical Observation.facts entries compatible with
+// rust/dc-evidence deterministic replay.
+func ObservationFacts(meta runMeta) map[string]any {
+	if meta.CompletenessEnvelope == nil {
+		return nil
+	}
+	return meta.CompletenessEnvelope.ObservationFacts()
 }

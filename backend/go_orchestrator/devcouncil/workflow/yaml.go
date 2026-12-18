@@ -17,17 +17,60 @@ func ParseWorkflow(path string) (*WorkflowDefinition, error) {
 	}
 
 	content := strings.TrimSpace(string(data))
+	var def *WorkflowDefinition
 	// If it starts with '{', treat as JSON directly
 	if strings.HasPrefix(content, "{") {
-		var def WorkflowDefinition
-		if err := json.Unmarshal(data, &def); err != nil {
+		var parsed WorkflowDefinition
+		if err := json.Unmarshal(data, &parsed); err != nil {
 			return nil, fmt.Errorf("invalid workflow JSON: %w", err)
 		}
-		return &def, nil
+		def = &parsed
+	} else {
+		// Otherwise parse line-oriented YAML
+		def, err = parseSimpleYAML(content)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	// Otherwise parse line-oriented YAML
-	return parseSimpleYAML(content)
+	if err := ValidateWorkflow(def); err != nil {
+		return nil, err
+	}
+
+	return def, nil
+}
+
+// ValidateWorkflow checks that a workflow definition has valid steps and only
+// uses implemented step types. Unimplemented or unknown step types are rejected.
+func ValidateWorkflow(def *WorkflowDefinition) error {
+	if def == nil {
+		return fmt.Errorf("workflow definition is nil")
+	}
+	if len(def.Steps) == 0 {
+		return fmt.Errorf("workflow has no steps")
+	}
+
+	seen := make(map[string]struct{}, len(def.Steps))
+	for i, step := range def.Steps {
+		if strings.TrimSpace(step.ID) == "" {
+			return fmt.Errorf("step at index %d has an empty id", i)
+		}
+		if _, dup := seen[step.ID]; dup {
+			return fmt.Errorf("duplicate step id %q", step.ID)
+		}
+		seen[step.ID] = struct{}{}
+
+		switch step.Type {
+		case StepTypeCommand, StepTypeGate, StepTypeIf, StepTypeSwitch:
+			// Supported runtime step types.
+		case StepTypePrompt, StepTypeSlot, StepTypeWhile, StepTypeFanOut:
+			return fmt.Errorf("step %q uses unimplemented step type %q", step.ID, step.Type)
+		default:
+			return fmt.Errorf("step %q has unknown step type %q", step.ID, step.Type)
+		}
+	}
+
+	return nil
 }
 
 func parseSimpleYAML(content string) (*WorkflowDefinition, error) {

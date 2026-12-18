@@ -106,6 +106,12 @@ func AssembleFromRepo(ctx context.Context, devmapBin, repoRoot string, opts Opti
 		return nil, err
 	}
 
+	if opts.GrepSearcher == nil {
+		if grepClient := devmap.ResolveLexicalFallbackClient(repoRoot); grepClient != nil {
+			opts.GrepSearcher = grepClient
+		}
+	}
+
 	client := devmap.NewWarm(devmapBin, repoRoot)
 	defer func() { _ = client.Close() }()
 
@@ -239,6 +245,24 @@ func Assemble(ctx context.Context, client DevMapClient, opts Options, diffRes de
 		}
 	}
 
+	var completenessEnvelopes []devmap.DevMapCompletenessEnvelope
+	completenessEnvelopes = append(completenessEnvelopes, devmap.CompletenessEnvelopeFromStatus(beforeBlast))
+	completenessEnvelopes = append(completenessEnvelopes, devmap.CompletenessEnvelopeFromBlast(blast))
+	if exploreSummary.OmittedSeeds > 0 {
+		completenessEnvelopes = append(completenessEnvelopes, devmap.DevMapCompletenessEnvelope{
+			SchemaVersion:   devmap.CompletenessEnvelopeSchemaVersion,
+			Truncated:       true,
+			DegradedReasons: []string{"explore_seeds_omitted"},
+		})
+	}
+	if diffRes.Truncated {
+		completenessEnvelopes = append(completenessEnvelopes, devmap.DevMapCompletenessEnvelope{
+			SchemaVersion:   devmap.CompletenessEnvelopeSchemaVersion,
+			Truncated:       true,
+			DegradedReasons: []string{"diff_truncated"},
+		})
+	}
+
 	for i := 0; i < exploreCount; i++ {
 		seed := rankedSeeds[i]
 		res, err := client.Advanced(ctx, devmap.AdvancedQuery{
@@ -259,6 +283,7 @@ func Assemble(ctx context.Context, client DevMapClient, opts Options, diffRes de
 			return nil, err
 		}
 		mergeStatusCompleteness(&completeness, res.Index)
+		completenessEnvelopes = append(completenessEnvelopes, devmap.CompletenessEnvelopeFromAdvancedResult(res))
 
 		defs, callers, withheld, expComp, err := decodeExplorePayload(res.Data)
 		if err != nil {
@@ -274,8 +299,9 @@ func Assemble(ctx context.Context, client DevMapClient, opts Options, diffRes de
 		withheldPaths = append(withheldPaths, withheld...)
 	}
 
-	// Step 8: Deduplicate and pack within TokenBudget.
-	return Pack(
+	// Step 8: Deduplicate and pack within TokenBudget, then attach the shared
+	// completeness envelope and optional bounded dcgrep lexical fallback.
+	slice := Pack(
 		normOpts.TokenBudget,
 		identity,
 		orderedHunks,
@@ -286,7 +312,23 @@ func Assemble(ctx context.Context, client DevMapClient, opts Options, diffRes de
 		withheldPaths,
 		omittedNames,
 		completeness,
-	), nil
+	)
+	mergedEnv := devmap.MergeCompletenessEnvelopes(completenessEnvelopes...)
+	slice.CompletenessEnvelope = mergedEnv
+	if mergedEnv.WalkIncomplete && opts.GrepSearcher != nil {
+		queries := make([]string, 0, len(rankedSeeds))
+		for _, s := range rankedSeeds {
+			queries = append(queries, s.QualifiedName)
+		}
+		slice.LexicalFallback = devmap.AnnotateLexicalFallback(
+			ctx,
+			opts.GrepSearcher,
+			mergedEnv,
+			queries,
+			opts.LexicalFallback,
+		)
+	}
+	return slice, nil
 }
 
 // RankSeeds deduplicates Blast.Seeds and ranks them deterministically by

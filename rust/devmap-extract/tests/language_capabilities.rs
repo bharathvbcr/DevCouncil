@@ -456,6 +456,7 @@ fn the_import_dispatcher_and_the_registry_agree() {
         "vue",
         "astro",
         "liquid",
+        "html",
     ];
 
     let declared: BTreeSet<&str> = LANGUAGE_SPECS

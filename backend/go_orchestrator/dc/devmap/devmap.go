@@ -953,6 +953,46 @@ func (c *Client) readStatus(ctx context.Context) (*Status, bool, error) {
 	return &status, !fromWarm, nil
 }
 
+// SearchOptions configures optional scoping filters for `devmap search`.
+type SearchOptions struct {
+	Paths []string
+}
+
+// AstOptions configures optional filters and pagination for `devmap ast`.
+type AstOptions struct {
+	Paths    []string
+	Kind     string
+	Language string
+	Limit    int
+}
+
+// AstMatch is one structural symbol hit returned by `devmap --json ast`.
+type AstMatch struct {
+	Path          string `json:"path"`
+	Language      string `json:"language"`
+	Kind          string `json:"kind"`
+	Name          string `json:"name"`
+	QualifiedName string `json:"qualified_name"`
+	SpanStart     int    `json:"span_start"`
+	SpanEnd       int    `json:"span_end"`
+	Exported      bool   `json:"exported"`
+	Engine        string `json:"engine"`
+	ParseOutcome  string `json:"parse_outcome"`
+}
+
+// identified reports whether the AST hit carries anything usable.
+func (m AstMatch) identified() bool { return m.Path != "" || m.Name != "" }
+
+// AstResult is the decoded payload of `devmap --json ast`.
+type AstResult struct {
+	Matches       []AstMatch `json:"matches"`
+	Shown         int        `json:"shown"`
+	Total         int        `json:"total"`
+	Hidden        int        `json:"hidden"`
+	Truncated     bool       `json:"truncated"`
+	CorpusSymbols int        `json:"corpus_symbols"`
+}
+
 // Search finds symbols by name or path.
 //
 // The query is fenced behind `--`. It is a string the model wrote, devmap parses
@@ -962,7 +1002,71 @@ func (c *Client) readStatus(ctx context.Context) (*Status, bool, error) {
 // the suppression against. An argument that reached the parser as a flag would
 // make that accounting describe a bound the harness never set.
 func (c *Client) Search(ctx context.Context, query string) (Result[Symbol], error) {
-	return queryPage[Symbol](ctx, c, "search", "--", query)
+	return c.SearchWithOptions(ctx, query, SearchOptions{})
+}
+
+// SearchWithOptions finds symbols by name or path with optional path prefix filters.
+//
+// The query is fenced behind `--` so hyphen-leading queries never parse as CLI flags.
+func (c *Client) SearchWithOptions(ctx context.Context, query string, opts SearchOptions) (Result[Symbol], error) {
+	extra := make([]string, 0, len(opts.Paths)*2+2)
+	for _, p := range opts.Paths {
+		if p != "" {
+			extra = append(extra, "--path", p)
+		}
+	}
+	extra = append(extra, "--", query)
+	return queryPage[Symbol](ctx, c, "search", extra...)
+}
+
+// Ast runs a structural symbol query via `devmap --json ast`.
+//
+// The query is fenced behind `--` so hyphen-leading queries never parse as CLI flags.
+func (c *Client) Ast(ctx context.Context, query string, opts AstOptions) (AstResult, error) {
+	args := []string{"ast"}
+	if opts.Limit > 0 {
+		args = append(args, "--limit", strconv.Itoa(opts.Limit))
+	}
+	if opts.Kind != "" {
+		args = append(args, "--kind", opts.Kind)
+	}
+	if opts.Language != "" {
+		args = append(args, "--language", opts.Language)
+	}
+	hasPaths := false
+	for _, p := range opts.Paths {
+		if p != "" {
+			hasPaths = true
+			args = append(args, "--path", p)
+		}
+	}
+	args = append(args, "--", query)
+
+	var res AstResult
+	if _, err := c.decode(ctx, &res, c.Timeout, args...); err != nil {
+		if hasPaths && isUnsupportedPathFlagErr(err) {
+			return AstResult{}, fmt.Errorf(
+				"installed devmap binary does not support `--path` on `devmap ast`; upgrade or rebuild devmap to run path-scoped structural search: %w",
+				err,
+			)
+		}
+		return AstResult{}, err
+	}
+	if err := assertShape("ast", res.Matches); err != nil {
+		return AstResult{}, err
+	}
+	return res, nil
+}
+
+func isUnsupportedPathFlagErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "--path") &&
+		(strings.Contains(msg, "unexpected argument") ||
+			strings.Contains(msg, "unknown") ||
+			strings.Contains(msg, "unrecognized"))
 }
 
 // Dead lists symbols with no discovered callers, preserving dead_clusters,

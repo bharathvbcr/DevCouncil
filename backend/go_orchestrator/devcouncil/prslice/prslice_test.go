@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil"
 )
@@ -885,4 +886,126 @@ func TestAssemblePopulatesGraphCompletenessAndRendersWarning(t *testing.T) {
 			})
 		}
 	})
+}
+
+type fakeSliceGrepSearcher struct {
+	matches []dcgrep.Match
+}
+
+func (f *fakeSliceGrepSearcher) Search(_ context.Context, _ dcgrep.Request) (*dcgrep.Result, error) {
+	return &dcgrep.Result{OK: true, Matches: f.matches}, nil
+}
+
+func TestAssembleCompletenessEnvelopeAndLexicalFallback(t *testing.T) {
+	status := healthyStatus("/tmp/idx/devmap.sqlite", 55)
+	diffText := strings.Join([]string{
+		"diff --git a/pkg/auth/token.go b/pkg/auth/token.go",
+		"--- a/pkg/auth/token.go",
+		"+++ b/pkg/auth/token.go",
+		"@@ -10,3 +10,4 @@ func VerifyToken(tok string) error {",
+		"+\tif tok == \"\" { return errors.New(\"empty\") }",
+	}, "\n")
+
+	client := &fakeDevMapClient{
+		statuses: []*devmap.Status{status},
+		blast: &devmap.Blast{
+			Change:   testBaseSHA + ".." + testHeadSHA,
+			Complete: false,
+			ChangedFiles: []devmap.BlastChangedFile{
+				{Path: "pkg/auth/token.go", Status: "modified"},
+			},
+			Seeds: []devmap.BlastSeed{
+				{FilePath: "pkg/auth/token.go", QualifiedName: "pkg/auth/token.go::VerifyToken", StartLine: 10, EndLine: 20},
+			},
+			Unavailable: []devmap.BlastUnavailable{
+				{Kind: "partial_coverage"},
+			},
+		},
+		exploreHandler: func(_ int, _ devmap.AdvancedQuery) (devmap.AdvancedResult, error) {
+			raw, _ := json.Marshal(map[string]any{
+				"definitions": map[string]any{
+					"items": []map[string]any{
+						{
+							"id":             "def-1",
+							"symbol_name":    "VerifyToken",
+							"qualified_name": "pkg/auth/token.go::VerifyToken",
+							"file_path":      "pkg/auth/token.go",
+							"kind":           "function",
+							"span":           []int{10, 20},
+							"source":         "func VerifyToken(tok string) error { return nil }",
+							"callers": map[string]any{
+								"items":           []any{},
+								"walk_incomplete": "depth cap reached",
+							},
+						},
+					},
+					"resolution":  "Available",
+					"shown":       1,
+					"total":       2,
+					"hidden":      1,
+					"truncated":   true,
+					"stale":       true,
+					"tokens_used": 20,
+				},
+				"blast_radius": map[string]any{
+					"layers": map[string]any{
+						"items":       []any{},
+						"resolution":  "Available",
+						"shown":       0,
+						"total":       0,
+						"hidden":      0,
+						"truncated":   false,
+						"tokens_used": 0,
+					},
+				},
+			})
+			return devmap.AdvancedResult{Data: raw, Index: status}, nil
+		},
+	}
+
+	grepFake := &fakeSliceGrepSearcher{
+		matches: []dcgrep.Match{
+			{Path: ".env.local", LineNumber: 3, Line: "VerifyToken=topsecret"},
+			{Path: "pkg/http/middleware.go", LineNumber: 88, Line: "VerifyToken(hdr)"},
+		},
+	}
+
+	slice, err := Assemble(context.Background(), client, Options{
+		BaseSHA:      testBaseSHA,
+		HeadSHA:      testHeadSHA,
+		GrepSearcher: grepFake,
+		LexicalFallback: devmap.LexicalFallbackOptions{
+			MaxHits: 5,
+		},
+	}, devcouncil.DiffResult{
+		OK:          true,
+		UnifiedDiff: diffText,
+	})
+	if err != nil {
+		t.Fatalf("Assemble failed: %v", err)
+	}
+	env := slice.CompletenessEnvelope
+	if env.SchemaVersion != devmap.CompletenessEnvelopeSchemaVersion {
+		t.Fatalf("SchemaVersion = %d, want %d", env.SchemaVersion, devmap.CompletenessEnvelopeSchemaVersion)
+	}
+	if env.Complete {
+		t.Fatalf("expected Complete=false, got %+v", env)
+	}
+	if !env.WalkIncomplete || !env.Truncated || !env.Stale {
+		t.Fatalf("expected WalkIncomplete+Truncated+Stale, got %+v", env)
+	}
+	if len(slice.LexicalFallback) != 1 {
+		t.Fatalf("expected 1 redacted lexical fallback hit, got %+v", slice.LexicalFallback)
+	}
+	hit := slice.LexicalFallback[0]
+	if hit.FilePath != "pkg/http/middleware.go" || hit.Strength != devmap.StrengthDerived {
+		t.Fatalf("unexpected lexical fallback hit: %+v", hit)
+	}
+	prompt := slice.RenderPrompt()
+	if !strings.Contains(prompt, "Completeness: complete=false") || !strings.Contains(prompt, "Lexical Fallback References") {
+		t.Fatalf("expected prompt to include completeness notice and lexical fallback section:\n%s", prompt)
+	}
+	if strings.Contains(prompt, ".env.local") {
+		t.Fatalf("secret path leaked into rendered prompt:\n%s", prompt)
+	}
 }
