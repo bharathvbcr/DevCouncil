@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/agents"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/components"
@@ -1037,7 +1036,7 @@ func inspectWorkbenchStore(ctx context.Context, root string, snap gatescfg.Snaps
 // devmapStorePath returns the active DevMap SQLite store path resolved through
 // repomap.StateDir(root) ($DEVMAP_HOME > .devmap > .devcouncil).
 func devmapStorePath(root string) string {
-	return devmap.StorePath(root)
+	return repomap.StorePath(root)
 }
 
 // checkDevmapStorePath verifies whether the resolved DevMap store file exists

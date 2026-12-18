@@ -55,7 +55,7 @@ func HasDevMapIndex(root string) bool {
 		return false
 	}
 	candidates := []string{
-		devmap.StorePath(root),
+		repomap.StorePath(root),
 		repomap.CodeGraphPath(root),
 		repomap.RepoMapPath(root),
 		filepath.Join(repomap.StateDir(root), "codeintel.db"),
