@@ -596,7 +596,7 @@ impl Store {
                 });
             if rebound.is_some() {
                 rebound
-            } else {
+            } else if Self::has_column(conn, "generations", "repo_root")? {
                 conn.query_row(
                     "SELECT repo_root FROM generations
                       WHERE repo_root IS NOT NULL AND length(repo_root) > 0
@@ -606,6 +606,8 @@ impl Store {
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?
+            } else {
+                None
             }
         };
 

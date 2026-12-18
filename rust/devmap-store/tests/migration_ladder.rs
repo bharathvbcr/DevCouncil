@@ -189,6 +189,8 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V42_TO_V43: `ask_body_fts` virtual table.
+        43 => "DROP TABLE IF EXISTS ask_body_fts;",
         // MIGRATION_V41_TO_V42: `generation_dead_symbols` test-reachability columns.
         42 => {
             "ALTER TABLE generation_dead_symbols DROP COLUMN test_caller_count;
@@ -457,11 +459,13 @@ fn schema_objects(conn: &Connection) -> BTreeMap<String, String> {
     })
     .unwrap()
     .map(Result::unwrap)
-    // `nodes_fts` and `ask_fts` are FTS5 virtual tables; SQLite creates and owns
-    // their `_data`, `_idx`, `_content`, `_docsize` and `_config` shadow tables
-    // beneath them, and their presence follows from the virtual tables alone.
+    // `nodes_fts`, `ask_fts` and `ask_body_fts` are FTS5 virtual tables; SQLite
+    // creates and owns their `_data`, `_idx`, `_content`, `_docsize` and
+    // `_config` shadow tables beneath them, and their presence follows from the
+    // virtual tables alone.
     .filter(|(_, name, _)| !name.starts_with("nodes_fts_") || name == "nodes_fts_map")
     .filter(|(_, name, _)| !name.starts_with("ask_fts_"))
+    .filter(|(_, name, _)| !name.starts_with("ask_body_fts_"))
     .map(|(kind, name, sql)| (format!("{kind}:{name}"), normalise_sql(&sql)))
     .collect()
 }
