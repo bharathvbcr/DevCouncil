@@ -26,8 +26,9 @@ pub(crate) struct Args {
     /// in each list. Exact totals and `--strict` pass/fail verdicts are preserved.
     #[arg(long)]
     pub(crate) limit: Option<usize>,
-    /// Exit non-zero if any boundary violation is found or a configured cycle
-    /// budget (`max_cycles`) is exceeded.
+    /// Exit non-zero if any boundary violation is found, a configured cycle
+    /// budget (`max_cycles`) is exceeded, the index is unbuilt, or a requested
+    /// `--since` baseline generation is unavailable.
     #[arg(long)]
     pub(crate) strict: bool,
 }
@@ -49,21 +50,52 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         store.warn_incomplete()?;
     }
 
-    if args.strict && report.available && !report.passed {
-        let msg = format!(
-            "arch-check failed: {} boundary violation(s), {} subsystem cycle(s){}",
-            report.boundary_violations_total,
-            report.subsystem_cycles_total,
-            report
-                .max_cycles
-                .map(|cap| format!(" (max_cycles={cap})"))
-                .unwrap_or_default(),
-        );
+    let diff_unavailable = report.diff.as_ref().is_some_and(|d| !d.available);
+    if args.strict && (!report.available || !report.passed || diff_unavailable) {
+        let msg = if !report.available {
+            format!(
+                "arch-check failed: index unavailable — {}",
+                report
+                    .note
+                    .as_deref()
+                    .unwrap_or("no generation is persisted")
+            )
+        } else if let Some(diff) = report.diff.as_ref().filter(|d| !d.available) {
+            let reason = diff
+                .unavailable_reason
+                .as_deref()
+                .unwrap_or("requested baseline generation is not retained");
+            if report.boundary_violations_total > 0 || report.budget_exceeded {
+                format!(
+                    "arch-check failed: --since baseline unavailable ({reason}); {} boundary violation(s), {} subsystem cycle(s){}",
+                    report.boundary_violations_total,
+                    report.subsystem_cycles_total,
+                    report
+                        .max_cycles
+                        .map(|cap| format!(" (max_cycles={cap})"))
+                        .unwrap_or_default(),
+                )
+            } else {
+                format!("arch-check failed: --since baseline unavailable — {reason}")
+            }
+        } else {
+            format!(
+                "arch-check failed: {} boundary violation(s), {} subsystem cycle(s){}",
+                report.boundary_violations_total,
+                report.subsystem_cycles_total,
+                report
+                    .max_cycles
+                    .map(|cap| format!(" (max_cycles={cap})"))
+                    .unwrap_or_default(),
+            )
+        };
         if cli.json {
             // `emit_answer` already wrote the structured JSON object to stdout;
-            // report the gate failure on stderr and exit 1 directly so `main`
-            // does not append a second JSON object to stdout.
-            crate::diagnostic(format_args!("Error: {msg}"));
+            // write the gate failure synchronously to stderr and exit 1
+            // directly so `main` does not append a second JSON object to
+            // stdout (and the async progress worker cannot be cut off by
+            // `process::exit`).
+            eprintln!("Error: {msg}");
             std::process::exit(1);
         }
         bail!("{msg}");
