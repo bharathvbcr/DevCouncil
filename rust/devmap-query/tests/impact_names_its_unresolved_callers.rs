@@ -610,3 +610,178 @@ fn generic_family_namesake_is_counted_as_other_language_not_listed() {
     );
     assert_eq!(namesakes.other_language_sites, 1, "{namesakes:?}");
 }
+
+#[test]
+fn ts_subpath_namespace_reexport_and_factory_chains_populate_impact_items() {
+    let root_pkg =
+        devmap_extract::workspaces::parse_package_json(r#"{"workspaces": ["packages/*"]}"#)
+            .unwrap();
+    let zod_pkg = devmap_extract::workspaces::parse_package_json(
+        r#"{
+            "name": "zod",
+            "exports": {
+                "./v4": {
+                    "types": "./v4/index.d.ts",
+                    "import": "./dist/v4/index.js"
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let linked = devmap_extract::workspaces::link_workspaces(&[
+        ("package.json".into(), root_pkg),
+        ("packages/zod/package.json".into(), zod_pkg),
+    ]);
+    let manifests = devmap_extract::ProjectManifests {
+        ts_workspaces: linked.packages,
+        ..devmap_extract::ProjectManifests::default()
+    };
+
+    let files = [
+        (
+            "packages/zod/src/v4/classic/schemas.ts",
+            "export class ZodString {\n\
+               regex(re: RegExp): ZodString { return this; }\n\
+             }\n\
+             export class OtherMatcher {\n\
+               regex(re: RegExp): OtherMatcher { return this; }\n\
+             }\n\
+             export function string(): ZodString { return new ZodString(); }\n\
+             export function discriminatedUnion(key: string) { return key; }\n",
+        ),
+        (
+            "packages/zod/src/v4/classic/index.ts",
+            "export * from './schemas.js';\n",
+        ),
+        (
+            "packages/zod/src/v4/index.ts",
+            "export * as z from './classic/index.js';\n",
+        ),
+        (
+            "packages/zod/src/v4/core/memoizer.ts",
+            "export class Memoizer {\n\
+               alloc(n: number): number { return n; }\n\
+             }\n\
+             export class OtherPool {\n\
+               alloc(n: number): number { return n; }\n\
+             }\n",
+        ),
+        (
+            "packages/zod/src/v4/core/schemas.ts",
+            "import { Memoizer } from './memoizer.js';\n\
+             const memo = new Memoizer();\n\
+             export function boundAlloc() { return memo.alloc(8); }\n",
+        ),
+        (
+            "packages/bench/use.ts",
+            "import { z } from 'zod/v4';\n\
+             export function run() {\n\
+               z.discriminatedUnion('kind');\n\
+               z.string().regex(/^[a-z]+$/);\n\
+             }\n",
+        ),
+        (
+            "packages/bench/dynamic.ts",
+            "export function dynamicCaller(untyped: any) {\n\
+               untyped.regex(/x/);\n\
+               untyped.alloc(4);\n\
+             }\n",
+        ),
+    ];
+
+    let extractions: Vec<_> = files
+        .iter()
+        .map(|(path, body)| extract_file(path, body))
+        .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_project_manifests(&manifests);
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+        )
+        .unwrap();
+
+    let engine = StoreQueryEngine::new(&store);
+
+    // 1. Workspace subpath + namespace re-export factory call: bound in items, zero unresolved namesakes.
+    let du_impact = engine
+        .impact(req(
+            "packages/zod/src/v4/classic/schemas.ts::discriminatedUnion",
+        ))
+        .unwrap();
+    assert!(
+        du_impact
+            .items
+            .iter()
+            .any(|edge| edge.source_symbol == "packages/bench/use.ts::run"),
+        "discriminatedUnion caller must appear in items: {:?}",
+        du_impact.items
+    );
+    let du_namesakes = du_impact.unresolved_namesakes.expect("checked");
+    assert!(
+        du_namesakes.sites.is_empty(),
+        "bound discriminatedUnion call must not remain in unresolved_namesakes: {du_namesakes:?}"
+    );
+    assert!(
+        du_impact.walk_incomplete.is_none(),
+        "walk should be complete when all callers are bound: {:?}",
+        du_impact.walk_incomplete
+    );
+
+    // 2. Fluent chain on namespace-rooted factory: bound caller in items, genuinely untyped caller in unresolved_namesakes.
+    let regex_impact = engine
+        .impact(req(
+            "packages/zod/src/v4/classic/schemas.ts::ZodString.regex",
+        ))
+        .unwrap();
+    assert!(
+        regex_impact
+            .items
+            .iter()
+            .any(|edge| edge.source_symbol == "packages/bench/use.ts::run"),
+        "z.string().regex(...) caller must appear in items: {:?}",
+        regex_impact.items
+    );
+    let regex_namesakes = regex_impact.unresolved_namesakes.expect("checked");
+    let regex_unresolved_sources: Vec<&str> = regex_namesakes
+        .sites
+        .iter()
+        .map(|s| s.source_symbol.as_str())
+        .collect();
+    assert_eq!(
+        regex_unresolved_sources,
+        vec!["packages/bench/dynamic.ts::dynamicCaller"],
+        "only the genuinely untyped receiver should stay in unresolved_namesakes: {regex_namesakes:?}"
+    );
+
+    // 3. Typed receiver method call: bound caller in items, genuinely untyped caller in unresolved_namesakes.
+    let alloc_impact = engine
+        .impact(req("packages/zod/src/v4/core/memoizer.ts::Memoizer.alloc"))
+        .unwrap();
+    assert!(
+        alloc_impact
+            .items
+            .iter()
+            .any(|edge| edge.source_symbol == "packages/zod/src/v4/core/schemas.ts::boundAlloc"),
+        "memo.alloc(...) caller must appear in items: {:?}",
+        alloc_impact.items
+    );
+    let alloc_namesakes = alloc_impact.unresolved_namesakes.expect("checked");
+    let alloc_unresolved_sources: Vec<&str> = alloc_namesakes
+        .sites
+        .iter()
+        .map(|s| s.source_symbol.as_str())
+        .collect();
+    assert_eq!(
+        alloc_unresolved_sources,
+        vec!["packages/bench/dynamic.ts::dynamicCaller"],
+        "only the genuinely untyped receiver should stay in unresolved_namesakes: {alloc_namesakes:?}"
+    );
+}

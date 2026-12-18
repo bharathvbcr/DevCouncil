@@ -3,9 +3,11 @@ package devmap
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,10 +18,47 @@ import (
 // devmap's stdout promises this package.
 var contractPath = filepath.Join("..", "..", "..", "..", "protocols", "devmap", "stdio.v2.json")
 
+// contractType accepts either a single JSON type string (e.g. "string") or a
+// non-empty JSON array of allowed type strings (e.g. ["string", "null"]).
+type contractType []string
+
+func (ct *contractType) UnmarshalJSON(data []byte) error {
+	var single string
+	if err := json.Unmarshal(data, &single); err == nil {
+		if single == "" {
+			return fmt.Errorf("contract type string must not be empty")
+		}
+		*ct = contractType{single}
+		return nil
+	}
+	var multi []string
+	if err := json.Unmarshal(data, &multi); err == nil {
+		if len(multi) == 0 {
+			return fmt.Errorf("contract type array must not be empty")
+		}
+		for _, typ := range multi {
+			if typ == "" {
+				return fmt.Errorf("contract type array contains empty type string")
+			}
+		}
+		*ct = contractType(multi)
+		return nil
+	}
+	return fmt.Errorf("contract type must be a JSON string or non-empty string array, got %s", string(data))
+}
+
+func (ct contractType) matches(actual string) bool {
+	return slices.Contains(ct, actual)
+}
+
+func (ct contractType) String() string {
+	return strings.Join(ct, "|")
+}
+
 type contractDoc struct {
-	Required map[string]string            `json:"required"`
-	Nested   map[string]map[string]string `json:"nested"`
-	Absent   []string                     `json:"absent"`
+	Required map[string]contractType            `json:"required"`
+	Nested   map[string]map[string]contractType `json:"nested"`
+	Absent   []string                           `json:"absent"`
 }
 
 func loadContract(t *testing.T) (int, map[string]contractDoc) {
@@ -67,15 +106,15 @@ func conforms(doc map[string]any, want contractDoc) []string {
 		switch {
 		case !ok:
 			problems = append(problems, "missing "+field)
-		case jsonType(got) != typ:
-			problems = append(problems, field+" is "+jsonType(got)+", want "+typ)
+		case !typ.matches(jsonType(got)):
+			problems = append(problems, field+" is "+jsonType(got)+", want "+typ.String())
 		}
 	}
 	for field, inner := range want.Nested {
 		obj, _ := doc[field].(map[string]any)
 		for name, typ := range inner {
-			if got, ok := obj[name]; !ok || jsonType(got) != typ {
-				problems = append(problems, field+"."+name+" is not "+typ)
+			if got, ok := obj[name]; !ok || !typ.matches(jsonType(got)) {
+				problems = append(problems, field+"."+name+" is not "+typ.String())
 			}
 		}
 	}
@@ -249,8 +288,8 @@ func makeWritableTree(dir string) {
 // required field or including an absent field is caught by conforms().
 func TestStdioContractConformsDetectsDrift(t *testing.T) {
 	want := contractDoc{
-		Required: map[string]string{"generation_id": "number", "unchanged": "boolean"},
-		Nested:   map[string]map[string]string{"discovery_refusals": {"total": "number"}},
+		Required: map[string]contractType{"generation_id": {"number"}, "unchanged": {"boolean"}},
+		Nested:   map[string]map[string]contractType{"discovery_refusals": {"total": {"number"}}},
 		Absent:   []string{"check_ok"},
 	}
 	good := map[string]any{
@@ -290,15 +329,15 @@ func TestStdioContractConformsDetectsDrift(t *testing.T) {
 	}
 
 	statusWant := contractDoc{
-		Required: map[string]string{
-			"host_contract_version": "number",
-			"source_freshness":      "object",
+		Required: map[string]contractType{
+			"host_contract_version": {"number"},
+			"source_freshness":      {"object"},
 		},
-		Nested: map[string]map[string]string{
+		Nested: map[string]map[string]contractType{
 			"source_freshness": {
-				"fresh":           "boolean",
-				"generation_id":   "number",
-				"verified_age_ms": "number",
+				"fresh":           {"boolean"},
+				"generation_id":   {"number"},
+				"verified_age_ms": {"number"},
 			},
 		},
 	}
@@ -339,6 +378,24 @@ func TestStdioContractConformsDetectsDrift(t *testing.T) {
 	}
 	if problems := conforms(statusRetypedNested, statusWant); len(problems) == 0 {
 		t.Fatal("expected retyped nested source_freshness.fresh to fail conforms")
+	}
+
+	// Union types (e.g. ["string", "null"]) unmarshal cleanly and reject booleans or missing keys.
+	var unionWant contractDoc
+	if err := json.Unmarshal([]byte(`{"required":{"walk_incomplete":["string","null"],"target":"string"}}`), &unionWant); err != nil {
+		t.Fatalf("unmarshal union contractDoc: %v", err)
+	}
+	if problems := conforms(map[string]any{"target": "Alpha", "walk_incomplete": nil}, unionWant); len(problems) != 0 {
+		t.Fatalf("expected null walk_incomplete to conform, got %v", problems)
+	}
+	if problems := conforms(map[string]any{"target": "Alpha", "walk_incomplete": "stopped at depth 2"}, unionWant); len(problems) != 0 {
+		t.Fatalf("expected string walk_incomplete to conform, got %v", problems)
+	}
+	if problems := conforms(map[string]any{"target": "Alpha", "walk_incomplete": false}, unionWant); len(problems) == 0 {
+		t.Fatal("expected boolean walk_incomplete to fail conforms")
+	}
+	if problems := conforms(map[string]any{"target": "Alpha"}, unionWant); len(problems) == 0 {
+		t.Fatal("expected missing walk_incomplete to fail conforms")
 	}
 }
 
