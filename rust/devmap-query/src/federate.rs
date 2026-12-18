@@ -1992,78 +1992,106 @@ fn compute_reexport_closure_from_index(
     Ok((closure, resolved_ids))
 }
 
+/// Result of bounded multi-hop intra-repo caller traversal, including explicit
+/// truncation flags so callers never mistake a capped walk for a complete one.
+#[derive(Debug, Default)]
+struct IntraRepoExpansion {
+    hits: Vec<FederatedImpactHit>,
+    depth_capped: bool,
+    hit_capped: bool,
+}
+
 /// Bounded multi-hop intra-repo caller traversal starting from proven cross-repo
 /// hit enclosing symbols (`seed_callers`: `(enclosing_symbol, seed_confidence)`).
+///
+/// Looks up callers by exact resolved symbol identity (`EdgeKind::Calls`
+/// `target_symbol` -> `source_symbol`) rather than unresolved bare names.
 fn expand_intra_repo_callers(
     repo_name: &str,
     seed_callers: &[(String, f32)],
     mut lookup_callers: impl FnMut(&str) -> Result<Vec<crate::workspace_index::IntraRepoCallEdge>>,
-) -> Result<Vec<FederatedImpactHit>> {
+) -> Result<IntraRepoExpansion> {
     if seed_callers.is_empty() {
-        return Ok(Vec::new());
+        return Ok(IntraRepoExpansion::default());
     }
     let mut visited_symbols: BTreeSet<String> = BTreeSet::new();
     let mut frontier: Vec<(String, String, f32, usize)> = Vec::new();
     for (sym, conf) in seed_callers {
-        let bare = bare_symbol_name(sym);
-        if bare.is_empty() {
+        let trimmed = sym.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        if visited_symbols.insert(bare.to_string()) {
-            frontier.push((sym.clone(), sym.clone(), *conf, 0));
+        if visited_symbols.insert(trimmed.to_string()) {
+            frontier.push((trimmed.to_string(), trimmed.to_string(), *conf, 0));
         }
     }
 
     let mut out: Vec<FederatedImpactHit> = Vec::new();
-    while !frontier.is_empty() && out.len() < MAX_TRANSITIVE_CALLER_HITS_PER_REPO {
+    let mut depth_capped = false;
+    let mut hit_capped = false;
+
+    while !frontier.is_empty() && !hit_capped {
         let mut next_frontier: Vec<(String, String, f32, usize)> = Vec::new();
         for (current_sym, origin_sym, seed_conf, hop) in frontier {
+            if current_sym.is_empty() {
+                continue;
+            }
+            let edges = lookup_callers(&current_sym)?;
             if hop >= MAX_INTRA_REPO_CALL_HOPS {
+                if edges.iter().any(|edge| {
+                    let caller = edge.caller_symbol.trim();
+                    !caller.is_empty() && caller != current_sym && !visited_symbols.contains(caller)
+                }) {
+                    depth_capped = true;
+                }
                 continue;
             }
-            let callee_bare = crate::workspace_index::index_bare_key(&current_sym);
-            if callee_bare.is_empty() {
-                continue;
-            }
-            let edges = lookup_callers(callee_bare)?;
             let next_hop = hop + 1;
             let conf = (seed_conf * 0.85_f32.powi(next_hop as i32)).max(0.55);
             for edge in edges {
-                if out.len() >= MAX_TRANSITIVE_CALLER_HITS_PER_REPO {
-                    break;
-                }
-                let caller_bare = crate::workspace_index::index_bare_key(&edge.caller_symbol);
-                if caller_bare.is_empty() || caller_bare == callee_bare {
+                let caller = edge.caller_symbol.trim();
+                if caller.is_empty() || caller == current_sym {
                     continue;
+                }
+                if out.len() >= MAX_TRANSITIVE_CALLER_HITS_PER_REPO {
+                    hit_capped = true;
+                    break;
                 }
                 out.push(FederatedImpactHit {
                     repo: repo_name.to_string(),
                     file_path: edge.file_path.clone(),
                     kind: FederatedHitKind::TransitiveCaller,
                     confidence: conf,
-                    matched_name: edge.callee_bare_name.clone(),
-                    enclosing_symbol: Some(edge.caller_symbol.clone()),
+                    matched_name: edge.callee_symbol.clone(),
+                    enclosing_symbol: Some(caller.to_string()),
                     byte_start: edge.start_byte,
                     byte_end: edge.end_byte,
                     evidence: format!(
                         "transitively calls `{}` (hop {next_hop} downstream of cross-repo hit `{origin_sym}`)",
-                        edge.callee_bare_name
+                        edge.callee_symbol
                     ),
                 });
-                if visited_symbols.insert(caller_bare.to_string()) {
+                if visited_symbols.insert(caller.to_string()) {
                     next_frontier.push((
-                        edge.caller_symbol,
+                        caller.to_string(),
                         origin_sym.clone(),
                         seed_conf,
                         next_hop,
                     ));
                 }
             }
+            if hit_capped {
+                break;
+            }
         }
         frontier = next_frontier;
     }
 
-    Ok(out)
+    Ok(IntraRepoExpansion {
+        hits: out,
+        depth_capped,
+        hit_capped,
+    })
 }
 
 /// The local names a file binds the target to through its imports
@@ -3195,9 +3223,34 @@ pub fn federate_impact_in(
     }
 
     // Step 2b: Bounded multi-hop intra-repo caller traversal from proven cross-repo
-    // call/reference sites. Uses `intra_repo_call_edges` in `workspace_index.sqlite`
-    // for cached repositories (zero sibling `devmap.sqlite` reads) and falls back
-    // to on-demand store reads only for live repositories that had proven hits.
+    // call/reference sites. Uses resolved `intra_repo_call_edges` in
+    // `workspace_index.sqlite` for cached repositories (zero sibling
+    // `devmap.sqlite` reads) and falls back to on-demand `Store::latest_edges`
+    // reads only for live repositories that had proven hits. Every cap hit or
+    // live store read failure is recorded as an honesty caveat.
+    let mut intra_repo_caveats: Vec<crate::honesty::HonestyCaveat> = Vec::new();
+    let record_expansion_caps = |caveats: &mut Vec<crate::honesty::HonestyCaveat>,
+                                 repo_name: &str,
+                                 expansion: &IntraRepoExpansion| {
+        if expansion.depth_capped {
+            caveats.push(crate::honesty::HonestyCaveat::WalkCap {
+                category: crate::honesty::HonestyCategory::DepthLimit,
+                count: Some(MAX_INTRA_REPO_CALL_HOPS),
+                message: format!(
+                    "intra-repo transitive caller traversal for `{repo_name}` reached maximum depth ({MAX_INTRA_REPO_CALL_HOPS} hops)"
+                ),
+            });
+        }
+        if expansion.hit_capped {
+            caveats.push(crate::honesty::HonestyCaveat::WalkCap {
+                category: crate::honesty::HonestyCategory::NodeLimit,
+                count: Some(MAX_TRANSITIVE_CALLER_HITS_PER_REPO),
+                message: format!(
+                    "intra-repo transitive caller traversal for `{repo_name}` reached maximum hit limit ({MAX_TRANSITIVE_CALLER_HITS_PER_REPO} hits)"
+                ),
+            });
+        }
+    };
     if !intra_repo_seeds.is_empty() {
         for repo_item in &queried {
             let entry = match repo_item {
@@ -3209,76 +3262,112 @@ pub fn federate_impact_in(
             match repo_item {
                 QueriedRepo::Cached { .. } => {
                     if let Some(reader) = &cache_reader {
-                        let extra = expand_intra_repo_callers(&entry.spec.name, seeds, |callee| {
-                            reader.intra_repo_callers(&entry.spec.name, callee)
-                        })?;
-                        hits.extend(extra);
+                        let (edges_truncated, edges_dropped) =
+                            reader.intra_edges_truncation(&entry.spec.name);
+                        if edges_truncated {
+                            intra_repo_caveats.push(crate::honesty::HonestyCaveat::WalkCap {
+                                category: crate::honesty::HonestyCategory::EdgeCap,
+                                count: Some(edges_dropped),
+                                message: format!(
+                                    "cached intra-repo call edges for `{}` were capped at {} ({edges_dropped} resolved call edge(s) dropped)",
+                                    entry.spec.name,
+                                    crate::workspace_index::MAX_INTRA_REPO_CALL_EDGES_PER_REPO
+                                ),
+                            });
+                        }
+                        let expansion =
+                            expand_intra_repo_callers(&entry.spec.name, seeds, |callee| {
+                                reader.intra_repo_callers(&entry.spec.name, callee)
+                            })?;
+                        record_expansion_caps(
+                            &mut intra_repo_caveats,
+                            &entry.spec.name,
+                            &expansion,
+                        );
+                        hits.extend(expansion.hits);
                     }
                 }
                 QueriedRepo::Live { .. } => {
-                    if let Ok(opened) = workspace.open_entry(entry) {
-                        let mut by_callee: BTreeMap<
-                            String,
-                            Vec<crate::workspace_index::IntraRepoCallEdge>,
-                        > = BTreeMap::new();
-                        let mut seen_edges: BTreeSet<(String, String, String)> = BTreeSet::new();
-                        let mut total_edges = 0usize;
-                        let _ = workspace.visit_extractions(&opened, |ext| {
-                            if total_edges
-                                >= crate::workspace_index::MAX_INTRA_REPO_CALL_EDGES_PER_REPO
-                            {
-                                return;
-                            }
-                            for call in &ext.calls {
-                                if total_edges
-                                    >= crate::workspace_index::MAX_INTRA_REPO_CALL_EDGES_PER_REPO
-                                {
-                                    break;
-                                }
-                                let bare_callee =
-                                    crate::workspace_index::index_bare_key(&call.callee_name);
-                                if bare_callee.is_empty() {
-                                    continue;
-                                }
-                                let Some(caller) = call
-                                    .caller_symbol
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                else {
-                                    continue;
-                                };
-                                if seen_edges.insert((
-                                    caller.to_string(),
-                                    bare_callee.to_string(),
-                                    ext.file_path.clone(),
-                                )) {
-                                    total_edges += 1;
-                                    by_callee.entry(bare_callee.to_string()).or_default().push(
-                                        crate::workspace_index::IntraRepoCallEdge {
-                                            caller_symbol: caller.to_string(),
-                                            callee_bare_name: bare_callee.to_string(),
-                                            file_path: ext.file_path.clone(),
-                                            start_byte: call.span.start_byte,
-                                            end_byte: call.span.end_byte,
-                                        },
-                                    );
-                                }
-                            }
+                    let opened = match workspace.open_entry(entry) {
+                        Ok(opened) => opened,
+                        Err(refused) => {
+                            intra_repo_caveats.push(crate::honesty::HonestyCaveat::CoverageGap {
+                                category: crate::honesty::HonestyCategory::CoverageGap,
+                                count: Some(1),
+                                message: format!(
+                                    "intra-repo caller expansion skipped for `{}`: failed to open store ({})",
+                                    entry.spec.name, refused.degraded_reason
+                                ),
+                            });
+                            continue;
+                        }
+                    };
+                    if let Some(why) = workspace.bound.spent() {
+                        intra_repo_caveats.push(crate::honesty::HonestyCaveat::CoverageGap {
+                            category: crate::honesty::HonestyCategory::CoverageGap,
+                            count: Some(1),
+                            message: format!(
+                                "intra-repo caller expansion skipped for `{}`: {why}",
+                                entry.spec.name
+                            ),
                         });
-                        let extra = expand_intra_repo_callers(&entry.spec.name, seeds, |callee| {
-                            Ok(by_callee.get(callee).cloned().unwrap_or_default())
-                        })?;
-                        hits.extend(extra);
+                        continue;
                     }
+                    let stored_edges = match opened.store.latest_edges(0.0) {
+                        Ok(edges) => edges,
+                        Err(err) => {
+                            intra_repo_caveats.push(crate::honesty::HonestyCaveat::CoverageGap {
+                                category: crate::honesty::HonestyCategory::CoverageGap,
+                                count: Some(1),
+                                message: format!(
+                                    "intra-repo caller expansion skipped for `{}`: failed to load resolved call edges ({err})",
+                                    entry.spec.name
+                                ),
+                            });
+                            continue;
+                        }
+                    };
+                    let collection = crate::workspace_index::collect_resolved_intra_repo_call_edges(
+                        stored_edges,
+                        crate::workspace_index::MAX_INTRA_REPO_CALL_EDGES_PER_REPO,
+                    );
+                    if collection.truncated {
+                        intra_repo_caveats.push(crate::honesty::HonestyCaveat::WalkCap {
+                            category: crate::honesty::HonestyCategory::EdgeCap,
+                            count: Some(collection.dropped),
+                            message: format!(
+                                "intra-repo call edges for `{}` capped at {} ({} resolved call edge(s) dropped)",
+                                entry.spec.name,
+                                crate::workspace_index::MAX_INTRA_REPO_CALL_EDGES_PER_REPO,
+                                collection.dropped
+                            ),
+                        });
+                    }
+                    let mut by_callee: BTreeMap<
+                        String,
+                        Vec<crate::workspace_index::IntraRepoCallEdge>,
+                    > = BTreeMap::new();
+                    for edge in collection.edges {
+                        by_callee
+                            .entry(edge.callee_symbol.clone())
+                            .or_default()
+                            .push(edge);
+                    }
+                    let expansion = expand_intra_repo_callers(&entry.spec.name, seeds, |callee| {
+                        Ok(by_callee.get(callee).cloned().unwrap_or_default())
+                    })?;
+                    record_expansion_caps(&mut intra_repo_caveats, &entry.spec.name, &expansion);
+                    hits.extend(expansion.hits);
                 }
             }
         }
     }
 
-    // Deduplicate identical (repo, file_path, byte_start, byte_end, matched_name), keeping highest confidence.
-    let mut deduped: BTreeMap<(String, String, usize, usize, String), FederatedImpactHit> =
-        BTreeMap::new();
+    // Deduplicate identical (repo, file_path, byte_start, byte_end, matched_name, enclosing_symbol),
+    // keeping highest confidence. Including `enclosing_symbol` ensures distinct resolved
+    // transitive callers in the same file (whose stored edges carry 0..0 spans) are preserved.
+    type ImpactHitDedupKey = (String, String, usize, usize, String, Option<String>);
+    let mut deduped: BTreeMap<ImpactHitDedupKey, FederatedImpactHit> = BTreeMap::new();
     for hit in hits {
         let key = (
             hit.repo.clone(),
@@ -3286,6 +3375,7 @@ pub fn federate_impact_in(
             hit.byte_start,
             hit.byte_end,
             hit.matched_name.clone(),
+            hit.enclosing_symbol.clone(),
         );
         match deduped.get(&key) {
             Some(existing) if existing.confidence >= hit.confidence => {}
@@ -3304,6 +3394,7 @@ pub fn federate_impact_in(
             .then_with(|| a.byte_start.cmp(&b.byte_start))
             .then_with(|| a.kind.cmp(&b.kind))
             .then_with(|| a.matched_name.cmp(&b.matched_name))
+            .then_with(|| a.enclosing_symbol.cmp(&b.enclosing_symbol))
     });
 
     defining_repos.sort_by(|a, b| {
@@ -3411,6 +3502,9 @@ pub fn federate_impact_in(
                 "suppressed namesake references in {suppressed_multi_definer_files} file(s) inside co-defining repositories lacking an explicit cross-repo import"
             ),
         );
+    }
+    for caveat in intra_repo_caveats {
+        honesty.push(caveat);
     }
     if truncated {
         honesty.push(crate::honesty::HonestyCaveat::WalkCap {
@@ -7220,5 +7314,117 @@ def assert_invoice_totals(rows, expected, tolerance):
         assert!(!timed_out.walk_incomplete_reasons.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn expand_intra_repo_callers_reports_depth_and_hit_caps_accurately() {
+        use crate::workspace_index::IntraRepoCallEdge;
+
+        // 1. Exactly MAX_INTRA_REPO_CALL_HOPS (4) hops with no hop-5 caller:
+        //    depth_capped must be false and hit_capped must be false.
+        let mut graph_4: BTreeMap<String, Vec<IntraRepoCallEdge>> = BTreeMap::new();
+        for hop in 0..MAX_INTRA_REPO_CALL_HOPS {
+            let callee = format!("m.ts::f{hop}");
+            let caller = format!("m.ts::f{}", hop + 1);
+            graph_4
+                .entry(callee.clone())
+                .or_default()
+                .push(IntraRepoCallEdge {
+                    caller_symbol: caller,
+                    callee_symbol: callee,
+                    file_path: "m.ts".to_string(),
+                    start_byte: 0,
+                    end_byte: 0,
+                });
+        }
+        let exp_4 = expand_intra_repo_callers("app", &[("m.ts::f0".to_string(), 0.9)], |callee| {
+            Ok(graph_4.get(callee).cloned().unwrap_or_default())
+        })
+        .unwrap();
+        assert_eq!(exp_4.hits.len(), MAX_INTRA_REPO_CALL_HOPS);
+        assert!(
+            !exp_4.depth_capped,
+            "exact 4-hop chain without hop-5 caller must not set depth_capped"
+        );
+        assert!(!exp_4.hit_capped);
+
+        // 2. Adding a hop-5 caller sets depth_capped = true while stopping at 4 hits.
+        let mut graph_5 = graph_4.clone();
+        let hop4 = format!("m.ts::f{MAX_INTRA_REPO_CALL_HOPS}");
+        let hop5 = format!("m.ts::f{}", MAX_INTRA_REPO_CALL_HOPS + 1);
+        graph_5
+            .entry(hop4.clone())
+            .or_default()
+            .push(IntraRepoCallEdge {
+                caller_symbol: hop5,
+                callee_symbol: hop4,
+                file_path: "m.ts".to_string(),
+                start_byte: 0,
+                end_byte: 0,
+            });
+        let exp_5 = expand_intra_repo_callers("app", &[("m.ts::f0".to_string(), 0.9)], |callee| {
+            Ok(graph_5.get(callee).cloned().unwrap_or_default())
+        })
+        .unwrap();
+        assert_eq!(exp_5.hits.len(), MAX_INTRA_REPO_CALL_HOPS);
+        assert!(
+            exp_5.depth_capped,
+            "hop-5 caller beyond MAX_INTRA_REPO_CALL_HOPS must set depth_capped"
+        );
+        assert!(!exp_5.hit_capped);
+
+        // 3. Exceeding MAX_TRANSITIVE_CALLER_HITS_PER_REPO (200) sets hit_capped = true.
+        let mut wide: BTreeMap<String, Vec<IntraRepoCallEdge>> = BTreeMap::new();
+        let entry = wide.entry("m.ts::seed".to_string()).or_default();
+        for i in 0..=MAX_TRANSITIVE_CALLER_HITS_PER_REPO {
+            entry.push(IntraRepoCallEdge {
+                caller_symbol: format!("m.ts::caller_{i}"),
+                callee_symbol: "m.ts::seed".to_string(),
+                file_path: "m.ts".to_string(),
+                start_byte: 0,
+                end_byte: 0,
+            });
+        }
+        let exp_wide =
+            expand_intra_repo_callers("app", &[("m.ts::seed".to_string(), 0.9)], |callee| {
+                Ok(wide.get(callee).cloned().unwrap_or_default())
+            })
+            .unwrap();
+        assert_eq!(exp_wide.hits.len(), MAX_TRANSITIVE_CALLER_HITS_PER_REPO);
+        assert!(exp_wide.hit_capped, "201 callers must set hit_capped");
+        assert!(!exp_wide.depth_capped);
+
+        // 4. Exact resolved symbol matching: calling `mod_b.ts::helper` must not match `mod_a.ts::helper`.
+        let mut disambig: BTreeMap<String, Vec<IntraRepoCallEdge>> = BTreeMap::new();
+        disambig
+            .entry("mod_a.ts::helper".to_string())
+            .or_default()
+            .push(IntraRepoCallEdge {
+                caller_symbol: "caller_a.ts::trueCaller".to_string(),
+                callee_symbol: "mod_a.ts::helper".to_string(),
+                file_path: "caller_a.ts".to_string(),
+                start_byte: 0,
+                end_byte: 0,
+            });
+        disambig
+            .entry("mod_b.ts::helper".to_string())
+            .or_default()
+            .push(IntraRepoCallEdge {
+                caller_symbol: "caller_b.ts::unrelatedCaller".to_string(),
+                callee_symbol: "mod_b.ts::helper".to_string(),
+                file_path: "caller_b.ts".to_string(),
+                start_byte: 0,
+                end_byte: 0,
+            });
+        let exp_disambig =
+            expand_intra_repo_callers("app", &[("mod_a.ts::helper".to_string(), 0.9)], |callee| {
+                Ok(disambig.get(callee).cloned().unwrap_or_default())
+            })
+            .unwrap();
+        assert_eq!(exp_disambig.hits.len(), 1);
+        assert_eq!(
+            exp_disambig.hits[0].enclosing_symbol.as_deref(),
+            Some("caller_a.ts::trueCaller")
+        );
     }
 }

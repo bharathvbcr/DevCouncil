@@ -37,7 +37,7 @@ use crate::federate::{
 pub const WORKSPACE_INDEX_FILENAME: &str = "workspace_index.sqlite";
 
 /// Current SQLite `PRAGMA user_version` for `workspace_index.sqlite`.
-pub const WORKSPACE_INDEX_SCHEMA_VERSION: i32 = 3;
+pub const WORKSPACE_INDEX_SCHEMA_VERSION: i32 = 4;
 
 /// Maximum parallel worker threads used when refreshing changed repositories.
 const MAX_SYNC_WORKERS: usize = 8;
@@ -76,6 +76,8 @@ struct RepoStamp {
     generation_id: u32,
     pending_count: usize,
     dynamic_import_count: usize,
+    intra_edges_truncated: bool,
+    intra_edges_dropped: usize,
 }
 
 /// Normalized bare-name lookup key matching `federate::name_matches_target`.
@@ -276,6 +278,8 @@ CREATE TABLE IF NOT EXISTS repo_stamps (
     generation_id INTEGER NOT NULL,
     pending_count INTEGER NOT NULL,
     dynamic_import_count INTEGER NOT NULL,
+    intra_edges_truncated INTEGER NOT NULL DEFAULT 0,
+    intra_edges_dropped INTEGER NOT NULL DEFAULT 0,
     synced_at_ms INTEGER NOT NULL
 );
 
@@ -368,13 +372,13 @@ CREATE INDEX IF NOT EXISTS idx_resolved_reexport_edges_source
 CREATE TABLE IF NOT EXISTS intra_repo_call_edges (
     repo_name TEXT NOT NULL,
     caller_symbol TEXT NOT NULL,
-    callee_bare_name TEXT NOT NULL,
+    callee_symbol TEXT NOT NULL,
     file_path TEXT NOT NULL,
     start_byte INTEGER NOT NULL,
     end_byte INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_intra_repo_call_edges_repo_callee
-    ON intra_repo_call_edges(repo_name, callee_bare_name);
+    ON intra_repo_call_edges(repo_name, callee_symbol);
 
 CREATE TABLE IF NOT EXISTS workspace_meta (
     key TEXT PRIMARY KEY,
@@ -513,14 +517,71 @@ pub(crate) struct CachedProvision {
     pub(crate) reach: crate::engine::workspace::Reach,
 }
 
-/// One materialized intra-repo caller -> callee edge.
+/// One materialized resolved intra-repo caller -> callee edge (`EdgeKind::Calls`).
 #[derive(Debug, Clone)]
 pub(crate) struct IntraRepoCallEdge {
     pub(crate) caller_symbol: String,
-    pub(crate) callee_bare_name: String,
+    pub(crate) callee_symbol: String,
     pub(crate) file_path: String,
     pub(crate) start_byte: usize,
     pub(crate) end_byte: usize,
+}
+
+/// Bounded collection of resolved intra-repo `EdgeKind::Calls` edges with
+/// explicit truncation metadata when the per-repository cap is exceeded.
+#[derive(Debug, Default)]
+pub(crate) struct IntraRepoCallEdgeCollection {
+    pub(crate) edges: Vec<IntraRepoCallEdge>,
+    pub(crate) truncated: bool,
+    pub(crate) dropped: usize,
+}
+
+/// Filter, deduplicate, and bound resolved `EdgeKind::Calls` edges from a
+/// repository's `devmap.sqlite` store.
+pub(crate) fn collect_resolved_intra_repo_call_edges(
+    stored_edges: Vec<devmap_store::StoredEdge>,
+    max_edges: usize,
+) -> IntraRepoCallEdgeCollection {
+    let mut edges = Vec::new();
+    let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut truncated = false;
+    let mut dropped = 0usize;
+
+    for edge in stored_edges {
+        if edge.edge_kind != "Calls" {
+            continue;
+        }
+        let caller = edge.source_symbol.trim();
+        let callee = edge.target_symbol.trim();
+        if caller.is_empty() || callee.is_empty() || caller == callee {
+            continue;
+        }
+        if !seen.insert((
+            caller.to_string(),
+            callee.to_string(),
+            edge.source_file.clone(),
+        )) {
+            continue;
+        }
+        if edges.len() < max_edges {
+            edges.push(IntraRepoCallEdge {
+                caller_symbol: caller.to_string(),
+                callee_symbol: callee.to_string(),
+                file_path: edge.source_file,
+                start_byte: 0,
+                end_byte: 0,
+            });
+        } else {
+            truncated = true;
+            dropped += 1;
+        }
+    }
+
+    IntraRepoCallEdgeCollection {
+        edges,
+        truncated,
+        dropped,
+    }
 }
 
 /// Prefix range patterns derived from `ImportProviders` for indexed SQL queries.
@@ -608,7 +669,8 @@ impl WorkspaceIndexReader {
 
         let mut stmt = conn
             .prepare(
-                "SELECT repo_name, root_path, db_path, generation_id, pending_count, dynamic_import_count
+                "SELECT repo_name, root_path, db_path, generation_id, pending_count,
+                        dynamic_import_count, intra_edges_truncated, intra_edges_dropped
                  FROM repo_stamps",
             )
             .ok()?;
@@ -620,6 +682,8 @@ impl WorkspaceIndexReader {
                 let generation_id: i64 = row.get(3)?;
                 let pending_count: i64 = row.get(4)?;
                 let dynamic_import_count: i64 = row.get(5)?;
+                let intra_edges_truncated: i64 = row.get(6)?;
+                let intra_edges_dropped: i64 = row.get(7)?;
                 Ok((
                     repo_name,
                     RepoStamp {
@@ -628,6 +692,8 @@ impl WorkspaceIndexReader {
                         generation_id: u32::try_from(generation_id).unwrap_or(0),
                         pending_count: usize::try_from(pending_count).unwrap_or(0),
                         dynamic_import_count: usize::try_from(dynamic_import_count).unwrap_or(0),
+                        intra_edges_truncated: intra_edges_truncated != 0,
+                        intra_edges_dropped: usize::try_from(intra_edges_dropped).unwrap_or(0),
                     },
                 ))
             })
@@ -793,23 +859,23 @@ impl WorkspaceIndexReader {
         Ok(out)
     }
 
-    /// Materialized intra-repo callers of `callee_bare_name` within `repo_name`.
+    /// Materialized resolved intra-repo callers of `callee_symbol` within `repo_name`.
     pub(crate) fn intra_repo_callers(
         &self,
         repo_name: &str,
-        callee_bare_name: &str,
+        callee_symbol: &str,
     ) -> Result<Vec<IntraRepoCallEdge>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT caller_symbol, callee_bare_name, file_path, start_byte, end_byte
+            "SELECT caller_symbol, callee_symbol, file_path, start_byte, end_byte
              FROM intra_repo_call_edges
-             WHERE repo_name = ?1 AND callee_bare_name = ?2",
+             WHERE repo_name = ?1 AND callee_symbol = ?2",
         )?;
-        let rows = stmt.query_map(params![repo_name, callee_bare_name], |row| {
+        let rows = stmt.query_map(params![repo_name, callee_symbol], |row| {
             let start_byte: i64 = row.get(3)?;
             let end_byte: i64 = row.get(4)?;
             Ok(IntraRepoCallEdge {
                 caller_symbol: row.get(0)?,
-                callee_bare_name: row.get(1)?,
+                callee_symbol: row.get(1)?,
                 file_path: row.get(2)?,
                 start_byte: usize::try_from(start_byte).unwrap_or(0),
                 end_byte: usize::try_from(end_byte).unwrap_or(0),
@@ -820,6 +886,15 @@ impl WorkspaceIndexReader {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Returns `(truncated, dropped_count)` for `repo_name`'s cached
+    /// `intra_repo_call_edges`.
+    pub(crate) fn intra_edges_truncation(&self, repo_name: &str) -> (bool, usize) {
+        self.stamps
+            .get(repo_name)
+            .map(|s| (s.intra_edges_truncated, s.intra_edges_dropped))
+            .unwrap_or((false, 0))
     }
 
     /// Returns `Some(dynamic_import_count)` when `repo_name` is cached at the exact live
@@ -1207,14 +1282,16 @@ struct SymbolRefRow {
 }
 
 fn build_repo_snapshot(
-    repo_name: String,
-    root_path: String,
-    db_path: String,
-    generation_id: u32,
-    pending_count: usize,
+    opened: &crate::federate::OpenedRepo,
     provided: crate::engine::workspace::Provided,
     extractions: Vec<Extraction>,
+    stored_edges: Vec<devmap_store::StoredEdge>,
 ) -> RepoSnapshot {
+    let repo_name = opened.spec.name.clone();
+    let root_path = opened.resolved_root.display().to_string();
+    let db_path = opened.db_path.display().to_string();
+    let generation_id = opened.latest_generation;
+    let pending_count = opened.pending_count;
     let mut file_paths = Vec::with_capacity(extractions.len());
     let mut definitions = Vec::new();
     let mut imports = Vec::new();
@@ -1222,8 +1299,6 @@ fn build_repo_snapshot(
     let mut metal_entry_points = Vec::new();
     let mut entry_name_refs = Vec::new();
     let mut symbol_refs = Vec::new();
-    let mut intra_repo_call_edges = Vec::new();
-    let mut seen_call_edges: BTreeSet<(String, String, String)> = BTreeSet::new();
     let mut dynamic_import_count = 0usize;
 
     for ext in &extractions {
@@ -1320,33 +1395,12 @@ fn build_repo_snapshot(
             });
         }
 
-        // 4. Calls (+ bounded compact intra-repo caller -> callee adjacency)
+        // 4. Calls (cross-repo call site index; intra-repo adjacency comes from
+        // resolved `EdgeKind::Calls` edges in `devmap.sqlite`)
         for call in &ext.calls {
             let bare = index_bare_key(&call.callee_name);
             if bare.is_empty() {
                 continue;
-            }
-            if let Some(caller) = call
-                .caller_symbol
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if intra_repo_call_edges.len() < MAX_INTRA_REPO_CALL_EDGES_PER_REPO
-                    && seen_call_edges.insert((
-                        caller.to_string(),
-                        bare.to_string(),
-                        ext.file_path.clone(),
-                    ))
-                {
-                    intra_repo_call_edges.push(IntraRepoCallEdge {
-                        caller_symbol: caller.to_string(),
-                        callee_bare_name: bare.to_string(),
-                        file_path: ext.file_path.clone(),
-                        start_byte: call.span.start_byte,
-                        end_byte: call.span.end_byte,
-                    });
-                }
             }
             symbol_refs.push(SymbolRefRow {
                 file_path: ext.file_path.clone(),
@@ -1397,6 +1451,9 @@ fn build_repo_snapshot(
         }
     }
 
+    let call_edge_collection =
+        collect_resolved_intra_repo_call_edges(stored_edges, MAX_INTRA_REPO_CALL_EDGES_PER_REPO);
+
     file_paths.sort();
     file_paths.dedup();
     RepoSnapshot {
@@ -1407,6 +1464,8 @@ fn build_repo_snapshot(
             generation_id,
             pending_count,
             dynamic_import_count,
+            intra_edges_truncated: call_edge_collection.truncated,
+            intra_edges_dropped: call_edge_collection.dropped,
         },
         provided,
         file_paths,
@@ -1416,7 +1475,7 @@ fn build_repo_snapshot(
         metal_entry_points,
         entry_name_refs,
         symbol_refs,
-        intra_repo_call_edges,
+        intra_repo_call_edges: call_edge_collection.edges,
     }
 }
 
@@ -1560,14 +1619,14 @@ fn write_repo_snapshot(conn: &mut Connection, snapshot: &RepoSnapshot) -> Result
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO intra_repo_call_edges
-             (repo_name, caller_symbol, callee_bare_name, file_path, start_byte, end_byte)
+             (repo_name, caller_symbol, callee_symbol, file_path, start_byte, end_byte)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         for edge in &snapshot.intra_repo_call_edges {
             stmt.execute(params![
                 &snapshot.repo_name,
                 &edge.caller_symbol,
-                &edge.callee_bare_name,
+                &edge.callee_symbol,
                 &edge.file_path,
                 edge.start_byte as i64,
                 edge.end_byte as i64,
@@ -1637,8 +1696,9 @@ fn write_repo_snapshot(conn: &mut Connection, snapshot: &RepoSnapshot) -> Result
 
     tx.execute(
         "INSERT OR REPLACE INTO repo_stamps
-         (repo_name, root_path, db_path, generation_id, pending_count, dynamic_import_count, synced_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+         (repo_name, root_path, db_path, generation_id, pending_count, dynamic_import_count,
+          intra_edges_truncated, intra_edges_dropped, synced_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             &snapshot.repo_name,
             &snapshot.stamp.root_path,
@@ -1646,6 +1706,8 @@ fn write_repo_snapshot(conn: &mut Connection, snapshot: &RepoSnapshot) -> Result
             i64::from(snapshot.stamp.generation_id),
             snapshot.stamp.pending_count as i64,
             snapshot.stamp.dynamic_import_count as i64,
+            i64::from(snapshot.stamp.intra_edges_truncated),
+            snapshot.stamp.intra_edges_dropped as i64,
             now_ms,
         ],
     )?;
@@ -1673,7 +1735,8 @@ pub fn sync_workspace_index(workspace: &OpenedWorkspace) -> Result<WorkspaceSync
     let mut existing_stamps: BTreeMap<String, RepoStamp> = BTreeMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT repo_name, root_path, db_path, generation_id, pending_count, dynamic_import_count
+            "SELECT repo_name, root_path, db_path, generation_id, pending_count,
+                    dynamic_import_count, intra_edges_truncated, intra_edges_dropped
              FROM repo_stamps",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -1683,6 +1746,8 @@ pub fn sync_workspace_index(workspace: &OpenedWorkspace) -> Result<WorkspaceSync
             let generation_id: i64 = row.get(3)?;
             let pending_count: i64 = row.get(4)?;
             let dynamic_import_count: i64 = row.get(5)?;
+            let intra_edges_truncated: i64 = row.get(6)?;
+            let intra_edges_dropped: i64 = row.get(7)?;
             Ok((
                 repo_name,
                 RepoStamp {
@@ -1691,6 +1756,8 @@ pub fn sync_workspace_index(workspace: &OpenedWorkspace) -> Result<WorkspaceSync
                     generation_id: u32::try_from(generation_id).unwrap_or(0),
                     pending_count: usize::try_from(pending_count).unwrap_or(0),
                     dynamic_import_count: usize::try_from(dynamic_import_count).unwrap_or(0),
+                    intra_edges_truncated: intra_edges_truncated != 0,
+                    intra_edges_dropped: usize::try_from(intra_edges_dropped).unwrap_or(0),
                 },
             ))
         })?;
@@ -1766,20 +1833,27 @@ pub fn sync_workspace_index(workspace: &OpenedWorkspace) -> Result<WorkspaceSync
                     let outcome = match workspace.open_entry_with(entry, Freshness::GenerationOnly)
                     {
                         Ok(opened) => match workspace.read_extractions(&opened) {
-                            Ok(extractions) => {
-                                let provided = crate::engine::workspace::provided_modules(
-                                    &opened.resolved_root,
-                                );
-                                Ok(build_repo_snapshot(
-                                    opened.spec.name.clone(),
-                                    opened.resolved_root.display().to_string(),
-                                    opened.db_path.display().to_string(),
-                                    opened.latest_generation,
-                                    opened.pending_count,
-                                    provided,
-                                    extractions,
-                                ))
-                            }
+                            Ok(extractions) => match opened.store.latest_edges(0.0) {
+                                Ok(stored_edges) => {
+                                    let provided = crate::engine::workspace::provided_modules(
+                                        &opened.resolved_root,
+                                    );
+                                    Ok(build_repo_snapshot(
+                                        &opened,
+                                        provided,
+                                        extractions,
+                                        stored_edges,
+                                    ))
+                                }
+                                Err(err) => Err(FederatedDegradedRepo {
+                                    repo: opened.spec.name.clone(),
+                                    root: opened.resolved_root.display().to_string(),
+                                    db_path: opened.db_path.display().to_string(),
+                                    degraded_reason: format!(
+                                        "stored call edges could not be read: {err}"
+                                    ),
+                                }),
+                            },
                             Err(unread) => {
                                 let reason = match unread {
                                     crate::federate::ExtractionsUnread::Failed(err) => {
@@ -1863,7 +1937,8 @@ fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Re
     let mut stamps: Vec<(String, RepoStamp)> = Vec::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT repo_name, root_path, db_path, generation_id, pending_count, dynamic_import_count
+            "SELECT repo_name, root_path, db_path, generation_id, pending_count,
+                    dynamic_import_count, intra_edges_truncated, intra_edges_dropped
              FROM repo_stamps
              ORDER BY repo_name",
         )?;
@@ -1874,6 +1949,8 @@ fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Re
             let generation_id: i64 = row.get(3)?;
             let pending_count: i64 = row.get(4)?;
             let dynamic_import_count: i64 = row.get(5)?;
+            let intra_edges_truncated: i64 = row.get(6)?;
+            let intra_edges_dropped: i64 = row.get(7)?;
             Ok((
                 repo_name,
                 RepoStamp {
@@ -1882,6 +1959,8 @@ fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Re
                     generation_id: u32::try_from(generation_id).unwrap_or(0),
                     pending_count: usize::try_from(pending_count).unwrap_or(0),
                     dynamic_import_count: usize::try_from(dynamic_import_count).unwrap_or(0),
+                    intra_edges_truncated: intra_edges_truncated != 0,
+                    intra_edges_dropped: usize::try_from(intra_edges_dropped).unwrap_or(0),
                 },
             ))
         })?;
@@ -2133,9 +2212,9 @@ mod tests {
         std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         let store = devmap_store::Store::open(&db_path).unwrap();
         let extractions = devmap_extract::extract_tree(root).unwrap();
-        let resolution = devmap_resolve::Resolver::new()
-            .resolve_all(&extractions)
-            .unwrap();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
         let analysis = devmap_analyze::analyze(&extractions, &resolution);
         store
             .save_generation_with_opts(
@@ -2544,6 +2623,601 @@ mod tests {
             "expected cyclic re-export CrossRepoSkipped caveat: {:?}",
             report.honesty.caveats
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn collect_resolved_intra_repo_call_edges_filters_dedups_and_tracks_truncation() {
+        let make_edge = |src: &str, dst: &str, kind: &str| devmap_store::StoredEdge {
+            source_file: "a.ts".to_string(),
+            target_file: "b.ts".to_string(),
+            source_symbol: src.to_string(),
+            target_symbol: dst.to_string(),
+            edge_kind: kind.to_string(),
+            confidence: 0.9,
+            resolution: Some("ImportBound".to_string()),
+        };
+
+        let edges = vec![
+            make_edge("a.ts::f1", "b.ts::g1", "Imports"), // ignored: non-Calls
+            make_edge("a.ts::f1", "a.ts::f1", "Calls"),   // ignored: self-call
+            make_edge("a.ts::f1", "b.ts::g1", "Calls"),   // kept (#1)
+            make_edge("a.ts::f1", "b.ts::g1", "Calls"),   // deduped
+            make_edge("a.ts::f2", "b.ts::g1", "Calls"),   // kept (#2)
+            make_edge("a.ts::f3", "b.ts::g1", "Calls"),   // dropped (#1)
+            make_edge("a.ts::f4", "b.ts::g1", "Calls"),   // dropped (#2)
+        ];
+
+        let col = collect_resolved_intra_repo_call_edges(edges, 2);
+        assert_eq!(col.edges.len(), 2);
+        assert!(col.truncated);
+        assert_eq!(col.dropped, 2);
+        assert_eq!(col.edges[0].callee_symbol, "b.ts::g1");
+    }
+
+    #[test]
+    fn resolved_call_edges_do_not_match_same_named_function_in_other_module() {
+        let base = scratch_dir("v4-disambiguate-same-name");
+        let core = base.join("core");
+        let app = base.join("app");
+
+        build_indexed_repo(
+            &core,
+            &[
+                ("package.json", r#"{"name": "@same/core"}"#),
+                (
+                    "index.ts",
+                    "export function sharedApi(x: number): number { return x + 1; }\n",
+                ),
+            ],
+        );
+        build_indexed_repo(
+            &app,
+            &[
+                ("package.json", r#"{"name": "@same/app"}"#),
+                (
+                    "mod_a.ts",
+                    "import { sharedApi } from '@same/core';\n\
+                     export function helper(x: number): number { return sharedApi(x); }\n",
+                ),
+                (
+                    "mod_b.ts",
+                    "export function helper(x: number): number { return x * 42; }\n",
+                ),
+                (
+                    "caller_a.ts",
+                    "import { helper } from './mod_a';\n\
+                     export function trueCaller(x: number): number { return helper(x); }\n",
+                ),
+                (
+                    "caller_b.ts",
+                    "import { helper } from './mod_b';\n\
+                     export function unrelatedCaller(x: number): number { return helper(x); }\n",
+                ),
+            ],
+        );
+
+        let manifest = base.join("workspace.json");
+        let registry = serde_json::json!({
+            "version": 1,
+            "repos": [
+                { "name": "core", "root": core.display().to_string() },
+                { "name": "app", "root": app.display().to_string() },
+            ]
+        });
+        std::fs::write(&manifest, serde_json::to_string_pretty(&registry).unwrap()).unwrap();
+
+        let ws = OpenedWorkspace::from_manifest(
+            &manifest,
+            &FederateOptions {
+                allow_external_roots: true,
+                registry_owner: None,
+            },
+            Freshness::GenerationOnly,
+        )
+        .unwrap();
+
+        let assert_disambiguated =
+            |label: &str, report: &crate::federate::FederatedImpactReport| {
+                assert!(
+                    report.complete,
+                    "{label}: expected complete=true, caveats={:?}",
+                    report.walk_incomplete_reasons
+                );
+                assert!(
+                    report.hits.iter().any(|h| {
+                        h.kind == crate::federate::FederatedHitKind::TransitiveCaller
+                            && h.enclosing_symbol
+                                .as_deref()
+                                .is_some_and(|s| s.ends_with("trueCaller"))
+                    }),
+                    "{label}: expected trueCaller as TransitiveCaller, hits={:?}",
+                    report.hits
+                );
+                assert!(
+                !report.hits.iter().any(|h| {
+                    h.enclosing_symbol
+                        .as_deref()
+                        .is_some_and(|s| s.ends_with("unrelatedCaller"))
+                }),
+                "{label}: unrelatedCaller calling mod_b.ts::helper must NOT match mod_a.ts::helper, hits={:?}",
+                report.hits
+            );
+            };
+
+        // 1. Live path (no workspace_index.sqlite)
+        let live_report = federate_impact_in(&ws, "sharedApi", Some("core"), 200).unwrap();
+        assert_disambiguated("live", &live_report);
+
+        // 2. Cached path (after sync_workspace_index)
+        let sync = sync_workspace_index(&ws).unwrap();
+        assert_eq!(sync.repos_synced, 2);
+        let cached_report = federate_impact_in(&ws, "sharedApi", Some("core"), 200).unwrap();
+        assert_disambiguated("cached", &cached_report);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn edge_cap_sets_repo_stamps_and_emits_edge_cap_caveat() {
+        let base = scratch_dir("v4-edge-cap");
+        let core = base.join("core");
+        let app = base.join("app");
+
+        build_indexed_repo(
+            &core,
+            &[
+                ("package.json", r#"{"name": "@cap/core"}"#),
+                (
+                    "index.ts",
+                    "export function sharedApi(x: number): number { return x + 1; }\n",
+                ),
+            ],
+        );
+
+        // Build `app` with 50,005 resolved `EdgeKind::Calls` edges so it exceeds
+        // MAX_INTRA_REPO_CALL_EDGES_PER_REPO (50,000).
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("package.json"), r#"{"name": "@cap/app"}"#).unwrap();
+        std::fs::write(
+            app.join("billing.ts"),
+            "import { sharedApi } from '@cap/core';\n\
+             export function entry(x: number): number { return sharedApi(x); }\n",
+        )
+        .unwrap();
+        let app_db = devmap_extract::paths::store_path(&app);
+        std::fs::create_dir_all(app_db.parent().unwrap()).unwrap();
+        let store = devmap_store::Store::open(&app_db).unwrap();
+        let extractions = devmap_extract::extract_tree(&app).unwrap();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let mut resolution = resolver.resolve_all(&extractions).unwrap();
+        let extra_count = MAX_INTRA_REPO_CALL_EDGES_PER_REPO + 5;
+        for i in 0..extra_count {
+            resolution.edges.push(devmap_resolve::ResolvedEdge {
+                source_file: "synthetic.ts".to_string(),
+                target_file: "synthetic.ts".to_string(),
+                source_symbol: format!("synthetic.ts::caller_{i}"),
+                target_symbol: "synthetic.ts::target".to_string(),
+                edge_kind: devmap_extract::model::EdgeKind::Calls,
+                confidence: devmap_extract::Confidence(0.9),
+                resolution: None,
+                evidence: None,
+                details: None,
+                access_mode: None,
+            });
+        }
+        let analysis = devmap_analyze::analyze(&extractions, &resolution);
+        store
+            .save_generation_with_opts(
+                &extractions,
+                &resolution,
+                &analysis,
+                devmap_store::GenerationWriteOpts {
+                    repo_root: Some(app.display().to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let manifest = base.join("workspace.json");
+        let registry = serde_json::json!({
+            "version": 1,
+            "repos": [
+                { "name": "core", "root": core.display().to_string() },
+                { "name": "app", "root": app.display().to_string() },
+            ]
+        });
+        std::fs::write(&manifest, serde_json::to_string_pretty(&registry).unwrap()).unwrap();
+
+        let ws = OpenedWorkspace::from_manifest(
+            &manifest,
+            &FederateOptions {
+                allow_external_roots: true,
+                registry_owner: None,
+            },
+            Freshness::GenerationOnly,
+        )
+        .unwrap();
+
+        // 1. Live fallback path must emit EdgeCap WalkCap, walk_incomplete=true, complete=false.
+        let live_report = federate_impact_in(&ws, "sharedApi", Some("core"), 200).unwrap();
+        assert!(live_report.walk_incomplete);
+        assert!(!live_report.complete);
+        assert!(
+            live_report.honesty.caveats.iter().any(|c| {
+                matches!(
+                    c,
+                    crate::honesty::HonestyCaveat::WalkCap {
+                        category: crate::honesty::HonestyCategory::EdgeCap,
+                        count: Some(5),
+                        ..
+                    }
+                )
+            }),
+            "expected live EdgeCap WalkCap with count=5, caveats={:?}",
+            live_report.honesty.caveats
+        );
+
+        // 2. Syncing records intra_edges_truncated = 1 and intra_edges_dropped = 5 in repo_stamps.
+        let sync = sync_workspace_index(&ws).unwrap();
+        assert_eq!(sync.repos_synced, 2);
+        {
+            let conn = Connection::open(workspace_index_path(&manifest)).unwrap();
+            let (truncated, dropped): (i64, i64) = conn
+                .query_row(
+                    "SELECT intra_edges_truncated, intra_edges_dropped
+                     FROM repo_stamps WHERE repo_name = 'app'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(truncated, 1, "expected intra_edges_truncated=1 for app");
+            assert_eq!(dropped, 5, "expected intra_edges_dropped=5 for app");
+        }
+
+        // 3. Cached impact query must also emit EdgeCap WalkCap, walk_incomplete=true, complete=false.
+        let cached_report = federate_impact_in(&ws, "sharedApi", Some("core"), 200).unwrap();
+        assert!(cached_report.walk_incomplete);
+        assert!(!cached_report.complete);
+        assert!(
+            cached_report.honesty.caveats.iter().any(|c| {
+                matches!(
+                    c,
+                    crate::honesty::HonestyCaveat::WalkCap {
+                        category: crate::honesty::HonestyCategory::EdgeCap,
+                        count: Some(5),
+                        ..
+                    }
+                )
+            }),
+            "expected cached EdgeCap WalkCap with count=5, caveats={:?}",
+            cached_report.honesty.caveats
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn depth_and_hit_caps_emit_walk_cap_caveats_and_incomplete() {
+        let base = scratch_dir("v4-depth-hit-caps");
+        let core = base.join("core");
+        let deep_app = base.join("deep-app");
+        let wide_app = base.join("wide-app");
+
+        build_indexed_repo(
+            &core,
+            &[
+                ("package.json", r#"{"name": "@caps/core"}"#),
+                (
+                    "index.ts",
+                    "export function sharedApi(x: number): number { return x + 1; }\n",
+                ),
+            ],
+        );
+
+        // 5-hop chain: seed <- h1 <- h2 <- h3 <- h4 <- h5 (exceeds MAX_INTRA_REPO_CALL_HOPS = 4)
+        build_indexed_repo(
+            &deep_app,
+            &[
+                ("package.json", r#"{"name": "@caps/deep"}"#),
+                (
+                    "chain.ts",
+                    "import { sharedApi } from '@caps/core';\n\
+                     export function seed(x: number): number { return sharedApi(x); }\n\
+                     export function h1(x: number): number { return seed(x); }\n\
+                     export function h2(x: number): number { return h1(x); }\n\
+                     export function h3(x: number): number { return h2(x); }\n\
+                     export function h4(x: number): number { return h3(x); }\n\
+                     export function h5(x: number): number { return h4(x); }\n",
+                ),
+            ],
+        );
+
+        // 205 direct callers of seed (exceeds MAX_TRANSITIVE_CALLER_HITS_PER_REPO = 200)
+        let mut wide_src = String::from(
+            "import { sharedApi } from '@caps/core';\n\
+             export function seed(x: number): number { return sharedApi(x); }\n",
+        );
+        for i in 0..205 {
+            wide_src.push_str(&format!(
+                "export function caller_{i}(x: number): number {{ return seed(x); }}\n"
+            ));
+        }
+        build_indexed_repo(
+            &wide_app,
+            &[
+                ("package.json", r#"{"name": "@caps/wide"}"#),
+                ("wide.ts", &wide_src),
+            ],
+        );
+
+        let manifest = base.join("workspace.json");
+        let registry = serde_json::json!({
+            "version": 1,
+            "repos": [
+                { "name": "core", "root": core.display().to_string() },
+                { "name": "deep-app", "root": deep_app.display().to_string() },
+                { "name": "wide-app", "root": wide_app.display().to_string() },
+            ]
+        });
+        std::fs::write(&manifest, serde_json::to_string_pretty(&registry).unwrap()).unwrap();
+
+        let ws = OpenedWorkspace::from_manifest(
+            &manifest,
+            &FederateOptions {
+                allow_external_roots: true,
+                registry_owner: None,
+            },
+            Freshness::GenerationOnly,
+        )
+        .unwrap();
+
+        let assert_caps = |label: &str, report: &crate::federate::FederatedImpactReport| {
+            assert!(
+                report.walk_incomplete,
+                "{label}: expected walk_incomplete=true"
+            );
+            assert!(!report.complete, "{label}: expected complete=false");
+            assert!(
+                report.honesty.caveats.iter().any(|c| {
+                    matches!(
+                        c,
+                        crate::honesty::HonestyCaveat::WalkCap {
+                            category: crate::honesty::HonestyCategory::DepthLimit,
+                            ..
+                        }
+                    )
+                }),
+                "{label}: expected DepthLimit WalkCap caveat, got {:?}",
+                report.honesty.caveats
+            );
+            assert!(
+                report.honesty.caveats.iter().any(|c| {
+                    matches!(
+                        c,
+                        crate::honesty::HonestyCaveat::WalkCap {
+                            category: crate::honesty::HonestyCategory::NodeLimit,
+                            count: Some(200),
+                            ..
+                        }
+                    )
+                }),
+                "{label}: expected NodeLimit WalkCap caveat with count=200, got {:?}",
+                report.honesty.caveats
+            );
+        };
+
+        // Live path
+        let live_report = federate_impact_in(&ws, "sharedApi", Some("core"), 500).unwrap();
+        assert_caps("live", &live_report);
+
+        // Cached path
+        let sync = sync_workspace_index(&ws).unwrap();
+        assert_eq!(sync.repos_synced, 3);
+        let cached_report = federate_impact_in(&ws, "sharedApi", Some("core"), 500).unwrap();
+        assert_caps("cached", &cached_report);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn live_step3_edge_load_failure_records_coverage_gap_and_incomplete() {
+        let base = scratch_dir("v4-live-step3-err");
+        let core = base.join("core");
+        let app = base.join("app");
+
+        build_indexed_repo(
+            &core,
+            &[
+                ("package.json", r#"{"name": "@err/core"}"#),
+                (
+                    "index.ts",
+                    "export function sharedApi(x: number): number { return x + 1; }\n",
+                ),
+            ],
+        );
+        build_indexed_repo(
+            &app,
+            &[
+                ("package.json", r#"{"name": "@err/app"}"#),
+                (
+                    "entry.ts",
+                    "import { sharedApi } from '@err/core';\n\
+                     export function run(x: number): number { return sharedApi(x); }\n\
+                     export function caller(x: number): number { return run(x); }\n",
+                ),
+            ],
+        );
+
+        // Corrupt `app`'s `edge_rows` with an unknown edge_kind and remove any
+        // precomputed edge snapshot so step 1 (extractions) succeeds while step 3's
+        // `Store::latest_edges(0.0)` returns an error.
+        {
+            let app_db = devmap_extract::paths::store_path(&app);
+            let conn = Connection::open(&app_db).unwrap();
+            let _ = conn.execute("DELETE FROM generation_edge_snapshots", []);
+            conn.execute("UPDATE edge_rows SET edge_kind = 'UnknownFutureKind'", [])
+                .unwrap();
+        }
+
+        let manifest = base.join("workspace.json");
+        let registry = serde_json::json!({
+            "version": 1,
+            "repos": [
+                { "name": "core", "root": core.display().to_string() },
+                { "name": "app", "root": app.display().to_string() },
+            ]
+        });
+        std::fs::write(&manifest, serde_json::to_string_pretty(&registry).unwrap()).unwrap();
+
+        let ws = OpenedWorkspace::from_manifest(
+            &manifest,
+            &FederateOptions {
+                allow_external_roots: true,
+                registry_owner: None,
+            },
+            Freshness::GenerationOnly,
+        )
+        .unwrap();
+
+        let report = federate_impact_in(&ws, "sharedApi", Some("core"), 200).unwrap();
+        assert!(
+            report.walk_incomplete,
+            "step 3 edge load failure must set walk_incomplete=true"
+        );
+        assert!(
+            !report.complete,
+            "step 3 edge load failure must set complete=false"
+        );
+        assert!(
+            report.honesty.caveats.iter().any(|c| {
+                matches!(
+                    c,
+                    crate::honesty::HonestyCaveat::CoverageGap {
+                        category: crate::honesty::HonestyCategory::CoverageGap,
+                        ..
+                    }
+                ) && c.message().contains("failed to load resolved call edges")
+            }),
+            "expected CoverageGap caveat for step 3 edge load failure, got {:?}",
+            report.honesty.caveats
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v3_workspace_index_falls_back_cleanly_and_rebuilds_to_v4() {
+        let base = scratch_dir("v3-to-v4-upgrade");
+        let core = base.join("core");
+        let app = base.join("app");
+
+        build_indexed_repo(
+            &core,
+            &[
+                ("package.json", r#"{"name": "@upg/core"}"#),
+                (
+                    "index.ts",
+                    "export function sharedApi(x: number): number { return x + 1; }\n",
+                ),
+            ],
+        );
+        build_indexed_repo(
+            &app,
+            &[
+                ("package.json", r#"{"name": "@upg/app"}"#),
+                (
+                    "entry.ts",
+                    "import { sharedApi } from '@upg/core';\n\
+                     export function run(x: number): number { return sharedApi(x); }\n\
+                     export function caller(x: number): number { return run(x); }\n",
+                ),
+            ],
+        );
+
+        let manifest = base.join("workspace.json");
+        let registry = serde_json::json!({
+            "version": 1,
+            "repos": [
+                { "name": "core", "root": core.display().to_string() },
+                { "name": "app", "root": app.display().to_string() },
+            ]
+        });
+        std::fs::write(&manifest, serde_json::to_string_pretty(&registry).unwrap()).unwrap();
+
+        // Create a legacy v3 workspace_index.sqlite with old schema columns.
+        let cache_path = workspace_index_path(&manifest);
+        {
+            let conn = Connection::open(&cache_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE repo_stamps (
+                    repo_name TEXT PRIMARY KEY,
+                    root_path TEXT NOT NULL,
+                    db_path TEXT NOT NULL,
+                    generation_id INTEGER NOT NULL,
+                    pending_count INTEGER NOT NULL,
+                    dynamic_import_count INTEGER NOT NULL,
+                    synced_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE intra_repo_call_edges (
+                    repo_name TEXT NOT NULL,
+                    caller_symbol TEXT NOT NULL,
+                    callee_bare_name TEXT NOT NULL,
+                    file_path TEXT NOT NULL,
+                    start_byte INTEGER NOT NULL,
+                    end_byte INTEGER NOT NULL
+                );
+                PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+
+        // Read-only open refuses v3 and returns None without error.
+        assert!(WorkspaceIndexReader::open_read_only(&manifest).is_none());
+
+        let ws = OpenedWorkspace::from_manifest(
+            &manifest,
+            &FederateOptions {
+                allow_external_roots: true,
+                registry_owner: None,
+            },
+            Freshness::GenerationOnly,
+        )
+        .unwrap();
+
+        // federate_impact_in falls back cleanly to live reads without runtime error.
+        let fallback_report = federate_impact_in(&ws, "sharedApi", Some("core"), 200).unwrap();
+        assert!(fallback_report.complete);
+        assert!(fallback_report.hits.iter().any(|h| {
+            h.kind == crate::federate::FederatedHitKind::TransitiveCaller
+                && h.enclosing_symbol
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with("caller"))
+        }));
+
+        // sync_workspace_index cleanly rebuilds the v3 cache to v4.
+        let rebuilt = sync_workspace_index(&ws).unwrap();
+        assert_eq!(rebuilt.repos_synced, 2);
+        {
+            let conn = Connection::open(&cache_path).unwrap();
+            let version: i32 = conn
+                .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, WORKSPACE_INDEX_SCHEMA_VERSION);
+            assert_eq!(version, 4);
+        }
+        assert!(WorkspaceIndexReader::open_read_only(&manifest).is_some());
+
+        let cached_report = federate_impact_in(&ws, "sharedApi", Some("core"), 200).unwrap();
+        assert!(cached_report.complete);
+        assert!(cached_report.hits.iter().any(|h| {
+            h.kind == crate::federate::FederatedHitKind::TransitiveCaller
+                && h.enclosing_symbol
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with("caller"))
+        }));
 
         let _ = std::fs::remove_dir_all(&base);
     }

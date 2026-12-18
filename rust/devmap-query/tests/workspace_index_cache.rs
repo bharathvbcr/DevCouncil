@@ -46,7 +46,9 @@ fn build_repo(root: &Path, files: &[(&str, &str)]) {
     std::fs::create_dir_all(db.parent().unwrap()).unwrap();
     let store = Store::open(&db).unwrap();
     let exts = devmap_extract::extract_tree(root).unwrap();
-    let res = Resolver::new().resolve_all(&exts).unwrap();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&exts);
+    let res = resolver.resolve_all(&exts).unwrap();
     let analysis = devmap_analyze::analyze(&exts, &res);
     store
         .save_generation_with_opts(
