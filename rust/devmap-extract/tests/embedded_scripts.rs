@@ -1191,9 +1191,11 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v136 also makes local shadowing receiver-aware, adds member-access receiver extraction for Java field_access, C/C++ field_expression (argument/field), and C# member_access_expression, and tracks Python typed_parameter bindings in scope_locals (pull request #607).
         // v137 extends Rust binder typing to primitives, slices/arrays, direct vec!/format!/string literals, and preserves std/core/alloc prefixes on associated-call hints (pull request #609, stamped 136 on its branch).
         // v138 skips bare in-scope Rust generic type parameters in Type references and param_type_bindings and stops adding Rust type parameters to value scope_locals.
-        // v139 adds Svelte 5 typed rune extraction, transparent rune wrapper unwrapping, general typed $props() destructuring, {#each} LocalBinding.element_of propagation, and TypeScript type_alias_declaration object_type field symbols/FieldType/JS_ELEMENT_SLOT.
+        // v139 routes standalone HTML <script> blocks through embedded JS/TS/TSX extraction and synthesizes static local <script src> imports.
+        // v140 extracts Svelte 5 rune generic type arguments, unwraps transparent rune initializers, extracts general typed $props() destructuring types, and populates LocalBinding.element_of for Svelte {#each} item bindings.
+        // v141 records TypeScript object type alias property_signature members as Field symbols, FieldType entries and JS_ELEMENT_SLOT element bindings (pull request #667).
         EXTRACTION_SCHEMA_VERSION,
-        "139",
+        "141",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );
@@ -1392,8 +1394,8 @@ fn standalone_html_extracts_inline_scripts_module_imports_and_preserves_markup_s
         "module <script> ES import must be extracted, got {import_modules:?}"
     );
     assert!(
-        !import_modules.contains(&"./external.js"),
-        "empty external <script src> must stay out of extraction.imports, got {import_modules:?}"
+        import_modules.contains(&"./external.js"),
+        "local <script src> must be synthesized into extraction.imports, got {import_modules:?}"
     );
 
     assert!(

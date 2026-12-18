@@ -57,9 +57,10 @@ pub use self::traversal::EDGE_TOKENS;
 use self::traversal::{
     bare_callee_name, blast_radius_from_edges, component_note, family_of_path,
     indexed_traversal_starts, indexed_traversal_starts_batch, indexed_traversed_edges, node_id_of,
-    reached_by, refuse_ambiguous_endpoint, symbol_not_indexed_reason, BlastBand, BlastWalk,
-    NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS, EXPLORE_DEFINITION_OVERHEAD_TOKENS,
-    MAX_NEAR_MATCH_CANDIDATES, NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
+    reached_by, refuse_ambiguous_endpoint, sort_traversed_edges_by_hop_depth,
+    symbol_not_indexed_reason, BlastBand, BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE,
+    DEAD_SYMBOL_TOKENS, EXPLORE_DEFINITION_OVERHEAD_TOKENS, MAX_NEAR_MATCH_CANDIDATES,
+    NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges};
 
@@ -1205,6 +1206,80 @@ impl<'a> StoreQueryEngine<'a> {
                 edges,
                 blast_radius,
             })
+        })
+    }
+
+    /// Multi-seed inbound blast walk returning every reached band without
+    /// `BLAST_LAYER_NODE_SAMPLE` slicing or token-budget trimming.
+    ///
+    /// Mirrors `affected_tests_inner`'s direct consumption of `walk.bands` so
+    /// programmatic consumers such as regression analysis do not lose callers
+    /// past the 50-symbol presentation sample, while preserving the
+    /// unresolved-namesake and failed-parse disclosures from
+    /// [`Self::impact_layered_many`].
+    pub fn blast_walk_unsampled_many(
+        &self,
+        targets: &[String],
+        min_confidence: f32,
+        max_depth: usize,
+    ) -> anyhow::Result<UnsampledBlastWalk> {
+        devmap_store::checked_min_confidence(min_confidence)?;
+        let empty_walk = |reason: String| UnsampledBlastWalk {
+            seeds: Vec::new(),
+            unmatched_targets: targets.to_vec(),
+            bands: Vec::new(),
+            total_impacted: 0,
+            resolution: ResolutionAvailability::Unavailable { reason },
+            walk_incomplete: None,
+        };
+        if targets.is_empty() {
+            return Ok(empty_walk(
+                "blast_walk_unsampled_many requires at least one target".to_string(),
+            ));
+        }
+        let Some((generation, index)) = self.generation_edges_with_id()? else {
+            return Ok(empty_walk(
+                "no persisted generation is available".to_string(),
+            ));
+        };
+        let walk = self.blast_walk(&index, targets, max_depth, min_confidence)?;
+        let resolution = if walk.unresolved_seeds {
+            ResolutionAvailability::Unavailable {
+                reason: NO_TARGET_MATCHED_REASON.to_string(),
+            }
+        } else {
+            ResolutionAvailability::Available
+        };
+        let mut walk_incomplete = walk.incomplete_reason();
+        let mut notes_sink = budget_take(Vec::<ResolvedEdge>::new(), 0, |_| EDGE_TOKENS);
+        let added = self.attach_unresolved_namesakes_for_starts(
+            generation,
+            targets,
+            &walk.seeds,
+            0,
+            &mut notes_sink,
+        )?;
+        walk_incomplete = devmap_analyze::combine_reasons(walk_incomplete, added);
+        let failed = self.note_failed_parses(&mut notes_sink)?;
+        walk_incomplete = devmap_analyze::combine_reasons(walk_incomplete, failed);
+        let bands = walk
+            .bands
+            .into_iter()
+            .map(|band| UnsampledBlastBand {
+                depth: band.depth,
+                members: band.members,
+                node_confidences: band.node_confidences,
+                lowest_confidence: band.lowest_confidence,
+                node_count: band.node_count,
+            })
+            .collect();
+        Ok(UnsampledBlastWalk {
+            seeds: walk.seeds,
+            unmatched_targets: walk.unmatched,
+            bands,
+            total_impacted: walk.total_impacted,
+            resolution,
+            walk_incomplete,
         })
     }
 
@@ -2558,14 +2633,7 @@ path, or `file::symbol` for both `from` and `to`"
         self.cancel.check()?;
         let (mut traversed, mut access_accounting) =
             indexed_traversed_edges(index, &walk, min_confidence, access_modes, &self.cancel)?;
-        traversed.sort_by(|a, b| {
-            b.confidence
-                .0
-                .total_cmp(&a.confidence.0)
-                .then_with(|| a.source_file.cmp(&b.source_file))
-                .then_with(|| a.target_file.cmp(&b.target_file))
-                .then_with(|| a.source_symbol.cmp(&b.source_symbol))
-        });
+        sort_traversed_edges_by_hop_depth(&mut traversed, &walk.node_depths, reverse);
         // Before the budget, deliberately: a floor applied to the packed slice
         // would report a distribution of whatever happened to fit, and would
         // spend the budget on edges it was about to discard.
@@ -5710,6 +5778,8 @@ path, or `file::symbol` for both `from` and `to`"
                         root: root_path,
                         path: String::new(),
                         max_results: crate::hybrid::HYBRID_CANDIDATE_DEPTH,
+                        fallback_max_files: 0,
+                        fallback_max_duration_ms: 0,
                     })
                 }))
             } else {

@@ -1211,15 +1211,29 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// carries those generic `ReferenceKind::Type` entries and type-parameter
 /// `scope_locals` rows, which would remain in warm caches as `LocalBinding`
 /// noise without a bump.
-/// v139 adds Svelte 5 typed rune extraction (`$state<T>`, `$state.raw<T>`,
-/// `$derived<T>`), transparent rune wrapper unwrapping (`$state`, `$state.raw`,
-/// `$derived`, `untrack`), general typed `$props()` object destructuring,
-/// `{#each}` `LocalBinding.element_of` propagation, and TypeScript
-/// `type_alias_declaration` `object_type` field symbols, `FieldType` entries,
-/// and `JS_ELEMENT_SLOT` collection element bindings. A v138 payload omits
-/// these Svelte 5 rune/`{#each}`/`$props()` facts and TypeScript object type
-/// alias fields.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "139";
+/// v139 routes standalone HTML `<script>` blocks through `embedded::merge_embedded_scripts_from_text`
+/// (JS/TS/TSX grammars) and synthesizes `ExtractedImport` records for static
+/// repository-local `<script src="...">` attributes (filtering external URLs,
+/// data URIs, virtual paths, and template interpolations). A v138 HTML payload
+/// omits all embedded script symbols, calls, and `src` imports.
+/// v140 extracts Svelte 5 rune generic type arguments (`$state<T>`,
+/// `$state.raw<T>`, `$derived<T>`) when no explicit `: Type` annotation is
+/// present, unwraps transparent Svelte 5 rune calls (`$state(...)`,
+/// `$state.raw(...)`, `$derived(...)`, `untrack(...)`) so `assigned_to` and
+/// `binding_initializers` record the inner initializer call, extracts general
+/// property types from typed `$props()` object destructuring (`Props` and
+/// inline object types), and populates `LocalBinding.element_of` for Svelte
+/// template `{#each}` item bindings (leaving index and destructured bindings
+/// with `element_of: None`). A v139 Svelte payload omits those rune types,
+/// unwrapped initializers, general `$props()` types, and `{#each}` element
+/// links.
+/// v141 records TypeScript `property_signature` members of an `object_type`
+/// directly inside a `type_alias_declaration` (`type Foo = { svc: Service }`)
+/// like interface members: `Field` symbols owned by the alias, `FieldType`
+/// entries and `JS_ELEMENT_SLOT` collection element bindings. A v140 payload
+/// omits those alias fields. (Pull request #667 stamped 139 on its branch; its
+/// Svelte 5 rune, `$props()` and `{#each}` half landed first as v140.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "141";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

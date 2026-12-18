@@ -517,16 +517,50 @@ pub(super) fn extract_node(
             "variable_declarator" => {
                 let value = node.child_by_field_name("value");
                 if !js_node_in_anonymous_callable(node, source) {
-                    if let Some(target) = node.child_by_field_name("name") {
-                        if target.kind() == "identifier" {
-                            let var_name = get_node_text(target, source);
-                            if is_user_ident(&var_name) {
-                                if let Some(type_ann) = node.child_by_field_name("type") {
+                    if let Some(target) = node
+                        .child_by_field_name("name")
+                        .filter(|n| n.kind() == "identifier")
+                    {
+                        let var_name = get_node_text(target, source);
+                        if is_user_ident(&var_name) {
+                            if let Some(type_ann) = node.child_by_field_name("type") {
+                                if let Some(builtin) =
+                                    ts_type_annotation_builtin_name(type_ann, source)
+                                {
+                                    references.push(extracted_reference(
+                                        type_ann,
+                                        source,
+                                        file_symbol_name,
+                                        builtin.to_string(),
+                                        ReferenceKind::Type,
+                                        Some(format!(
+                                            "{var_name}{}",
+                                            crate::model::JS_BUILTIN_SLOT
+                                        )),
+                                    ));
+                                }
+                                if let Some(elem_type) =
+                                    ts_type_annotation_collection_element(type_ann, source)
+                                {
+                                    references.push(extracted_reference(
+                                        type_ann,
+                                        source,
+                                        file_symbol_name,
+                                        elem_type,
+                                        ReferenceKind::Type,
+                                        Some(format!(
+                                            "{var_name}{}",
+                                            crate::model::JS_ELEMENT_SLOT
+                                        )),
+                                    ));
+                                }
+                            } else if let Some(val) = value {
+                                if let Some(rune_type_arg) = ts_svelte_rune_type_arg(val, source) {
                                     if let Some(builtin) =
-                                        ts_type_annotation_builtin_name(type_ann, source)
+                                        ts_type_annotation_builtin_name(rune_type_arg, source)
                                     {
                                         references.push(extracted_reference(
-                                            type_ann,
+                                            rune_type_arg,
                                             source,
                                             file_symbol_name,
                                             builtin.to_string(),
@@ -538,10 +572,10 @@ pub(super) fn extract_node(
                                         ));
                                     }
                                     if let Some(elem_type) =
-                                        ts_type_annotation_collection_element(type_ann, source)
+                                        ts_type_annotation_collection_element(rune_type_arg, source)
                                     {
                                         references.push(extracted_reference(
-                                            type_ann,
+                                            rune_type_arg,
                                             source,
                                             file_symbol_name,
                                             elem_type,
@@ -552,86 +586,38 @@ pub(super) fn extract_node(
                                             )),
                                         ));
                                     }
-                                } else if let Some(val) = value {
-                                    if let Some(type_arg) =
-                                        ts_svelte_typed_rune_type_arg(val, source)
+                                } else {
+                                    let unwrapped_val =
+                                        ts_unwrap_transparent_svelte_rune_value(val, source);
+                                    if let Some(builtin) =
+                                        js_literal_initializer_type(unwrapped_val)
                                     {
-                                        if let Some(builtin) =
-                                            ts_type_annotation_builtin_name(type_arg, source)
-                                        {
-                                            references.push(extracted_reference(
-                                                type_arg,
-                                                source,
-                                                file_symbol_name,
-                                                builtin.to_string(),
-                                                ReferenceKind::Type,
-                                                Some(format!(
-                                                    "{var_name}{}",
-                                                    crate::model::JS_BUILTIN_SLOT
-                                                )),
-                                            ));
-                                        }
-                                        if let Some(elem_type) =
-                                            ts_type_annotation_collection_element(type_arg, source)
-                                        {
-                                            references.push(extracted_reference(
-                                                type_arg,
-                                                source,
-                                                file_symbol_name,
-                                                elem_type,
-                                                ReferenceKind::Type,
-                                                Some(format!(
-                                                    "{var_name}{}",
-                                                    crate::model::JS_ELEMENT_SLOT
-                                                )),
-                                            ));
-                                        }
-                                    } else {
-                                        let unwrapped = ts_unwrap_svelte_rune_call(val, source);
-                                        if let Some(builtin) =
-                                            js_literal_initializer_type(unwrapped)
-                                        {
-                                            references.push(extracted_reference(
-                                                unwrapped,
-                                                source,
-                                                file_symbol_name,
-                                                builtin.to_string(),
-                                                ReferenceKind::Type,
-                                                Some(format!(
-                                                    "{var_name}{}",
-                                                    crate::model::JS_LITERAL_SLOT
-                                                )),
-                                            ));
-                                        } else if let Some(elem_type) =
-                                            ts_new_collection_element(unwrapped, source)
-                                        {
-                                            references.push(extracted_reference(
-                                                unwrapped,
-                                                source,
-                                                file_symbol_name,
-                                                elem_type,
-                                                ReferenceKind::Type,
-                                                Some(format!(
-                                                    "{var_name}{}",
-                                                    crate::model::JS_ELEMENT_SLOT
-                                                )),
-                                            ));
-                                        }
+                                        references.push(extracted_reference(
+                                            unwrapped_val,
+                                            source,
+                                            file_symbol_name,
+                                            builtin.to_string(),
+                                            ReferenceKind::Type,
+                                            Some(format!(
+                                                "{var_name}{}",
+                                                crate::model::JS_LITERAL_SLOT
+                                            )),
+                                        ));
+                                    } else if let Some(elem_type) =
+                                        ts_new_collection_element(unwrapped_val, source)
+                                    {
+                                        references.push(extracted_reference(
+                                            unwrapped_val,
+                                            source,
+                                            file_symbol_name,
+                                            elem_type,
+                                            ReferenceKind::Type,
+                                            Some(format!(
+                                                "{var_name}{}",
+                                                crate::model::JS_ELEMENT_SLOT
+                                            )),
+                                        ));
                                     }
-                                }
-                            }
-                        } else if target.kind() == "object_pattern" {
-                            if let (Some(type_ann), Some(val)) =
-                                (node.child_by_field_name("type"), value)
-                            {
-                                if ts_is_svelte_props_call(val, source) {
-                                    extract_ts_props_destructuring_types(
-                                        target,
-                                        type_ann,
-                                        source,
-                                        file_symbol_name,
-                                        references,
-                                    );
                                 }
                             }
                         }
@@ -1254,13 +1240,18 @@ pub(super) fn extract_node(
                         // alone; here the whole minified function body was still
                         // being recorded as a callee name.
                         if let Some((callee_name, receiver_expr)) = split_call_target(f, source) {
+                            let assigned_to = if is_transparent_svelte_rune_call(node, source) {
+                                None
+                            } else {
+                                assignment_binding(node, source)
+                            };
                             references.push(extracted_reference(
                                 f,
                                 source,
                                 file_symbol_name,
                                 callee_name.clone(),
                                 ReferenceKind::Call,
-                                assignment_binding(node, source),
+                                assigned_to,
                             ));
                             // `goBack()` after `const { goBack } = useNav()` is
                             // `useNav().goBack()`: the member of the call's
@@ -2338,209 +2329,4 @@ pub(super) fn extract_node(
     // keeps serving one that gains a specialised arm later — is this one.
     let _ = crate::langfields::extract_field_type(lang, node, source, file_symbol_name, references);
     extract_field_symbols(lang, node, source, file_symbol_name, symbols);
-}
-
-/// Whether `node` is a Svelte 5 `$props()` call expression (possibly wrapped in
-/// parentheses or type assertions).
-fn ts_is_svelte_props_call(mut node: Node, source: &str) -> bool {
-    for _ in 0..4 {
-        match node.kind() {
-            "parenthesized_expression"
-            | "as_expression"
-            | "satisfies_expression"
-            | "non_null_expression" => {
-                let Some(inner) = node.named_child(0) else {
-                    return false;
-                };
-                node = inner;
-            }
-            _ => break,
-        }
-    }
-    if node.kind() != "call_expression" {
-        return false;
-    }
-    node.child_by_field_name("function")
-        .is_some_and(|f| f.kind() == "identifier" && get_node_text(f, source) == "$props")
-}
-
-/// Collect `property_signature` type nodes by property name from a TypeScript
-/// `$props()` type annotation: direct `object_type`, same-file named
-/// `interface_declaration` / `type_alias_declaration`, and `intersection_type`
-/// branches.
-fn collect_ts_props_property_types<'a>(
-    mut type_node: Node<'a>,
-    source: &str,
-    out: &mut std::collections::HashMap<String, Node<'a>>,
-    depth: usize,
-) {
-    if depth > 6 {
-        return;
-    }
-    while matches!(
-        type_node.kind(),
-        "type_annotation" | "parenthesized_type" | "readonly_type"
-    ) {
-        let Some(inner) = type_node.named_child(0) else {
-            return;
-        };
-        type_node = inner;
-    }
-    match type_node.kind() {
-        "object_type" | "interface_body" => {
-            let mut cursor = type_node.walk();
-            for member in type_node.named_children(&mut cursor) {
-                if member.kind() != "property_signature" {
-                    continue;
-                }
-                let Some(prop_name_node) = member.child_by_field_name("name") else {
-                    continue;
-                };
-                let Some(prop_ty_node) = member.child_by_field_name("type") else {
-                    continue;
-                };
-                let prop_name = get_node_text(prop_name_node, source);
-                if !prop_name.is_empty() {
-                    out.entry(prop_name).or_insert(prop_ty_node);
-                }
-            }
-        }
-        "intersection_type" => {
-            let mut cursor = type_node.walk();
-            for branch in type_node.named_children(&mut cursor) {
-                collect_ts_props_property_types(branch, source, out, depth + 1);
-            }
-        }
-        "type_identifier" => {
-            let target_name = get_node_text(type_node, source);
-            if target_name.is_empty() {
-                return;
-            }
-            // Climb to program root to locate a same-file `interface Props` or `type Props = { ... }`.
-            let mut root = type_node;
-            while let Some(parent) = bounded_parent(root) {
-                root = parent;
-            }
-            let mut cursor = root.walk();
-            for stmt in root.named_children(&mut cursor) {
-                let decl = if stmt.kind() == "export_statement" {
-                    stmt.child_by_field_name("declaration").unwrap_or(stmt)
-                } else {
-                    stmt
-                };
-                match decl.kind() {
-                    "interface_declaration"
-                        if get_child_text(decl, "name", source).as_deref()
-                            == Some(&target_name) =>
-                    {
-                        if let Some(body) = decl.child_by_field_name("body") {
-                            collect_ts_props_property_types(body, source, out, depth + 1);
-                        }
-                    }
-                    "type_alias_declaration"
-                        if get_child_text(decl, "name", source).as_deref()
-                            == Some(&target_name) =>
-                    {
-                        if let Some(val) = decl.child_by_field_name("value") {
-                            collect_ts_props_property_types(val, source, out, depth + 1);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Emit nominal, builtin, and collection-element `ReferenceKind::Type` entries
-/// for each destructured prop binding in `let { a, b: renamed }: Props = $props()`.
-fn extract_ts_props_destructuring_types(
-    pattern: Node,
-    type_ann: Node,
-    source: &str,
-    file_symbol_name: &str,
-    references: &mut Vec<ExtractedReference>,
-) {
-    let mut prop_types: std::collections::HashMap<String, Node> = std::collections::HashMap::new();
-    collect_ts_props_property_types(type_ann, source, &mut prop_types, 0);
-    if prop_types.is_empty() {
-        return;
-    }
-    let mut cursor = pattern.walk();
-    for child in pattern.named_children(&mut cursor) {
-        let binding = match child.kind() {
-            "shorthand_property_identifier_pattern" => {
-                let name = get_node_text(child, source);
-                Some((name.clone(), name))
-            }
-            "object_assignment_pattern" => child
-                .child_by_field_name("left")
-                .filter(|left| left.kind() == "shorthand_property_identifier_pattern")
-                .map(|left| {
-                    let name = get_node_text(left, source);
-                    (name.clone(), name)
-                }),
-            "pair_pattern" => {
-                let key = child.child_by_field_name("key");
-                let val = child.child_by_field_name("value");
-                match (key, val) {
-                    (Some(k), Some(v)) => {
-                        let key_name = get_node_text(k, source);
-                        let local = if v.kind() == "identifier" {
-                            Some(get_node_text(v, source))
-                        } else if v.kind() == "assignment_pattern" {
-                            v.child_by_field_name("left")
-                                .filter(|n| n.kind() == "identifier")
-                                .map(|n| get_node_text(n, source))
-                        } else {
-                            None
-                        };
-                        local.map(|l| (key_name, l))
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        let Some((prop_key, local_name)) = binding else {
-            continue;
-        };
-        if !is_user_ident(&local_name) {
-            continue;
-        }
-        let Some(&prop_ty) = prop_types.get(&prop_key) else {
-            continue;
-        };
-        if let Some(nominal) = ts_nominal_type_identifier(prop_ty, source) {
-            references.push(extracted_reference(
-                prop_ty,
-                source,
-                file_symbol_name,
-                nominal,
-                ReferenceKind::Type,
-                Some(local_name.clone()),
-            ));
-        }
-        if let Some(builtin) = ts_type_annotation_builtin_name(prop_ty, source) {
-            references.push(extracted_reference(
-                prop_ty,
-                source,
-                file_symbol_name,
-                builtin.to_string(),
-                ReferenceKind::Type,
-                Some(format!("{local_name}{}", crate::model::JS_BUILTIN_SLOT)),
-            ));
-        }
-        if let Some(elem_type) = ts_type_annotation_collection_element(prop_ty, source) {
-            references.push(extracted_reference(
-                prop_ty,
-                source,
-                file_symbol_name,
-                elem_type,
-                ReferenceKind::Type,
-                Some(format!("{local_name}{}", crate::model::JS_ELEMENT_SLOT)),
-            ));
-        }
-    }
 }
