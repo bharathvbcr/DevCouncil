@@ -120,14 +120,11 @@ func (c *Client) ShapeCheck(ctx context.Context, filter string) (*ShapeCheckRepo
 		}
 		args = append(args, "--filter="+filter)
 	}
-	out, err := c.invoke(ctx, c.Timeout, nil, args...)
-	if err != nil {
+	var raw json.RawMessage
+	if _, err := c.decode(ctx, &raw, c.Timeout, args...); err != nil {
 		return nil, err
 	}
-	if out.runErr != nil {
-		return nil, out.failure("shape-check")
-	}
-	return DecodeShapeCheck(out.stdout)
+	return DecodeShapeCheck(raw)
 }
 
 // DecodeAPIImpact validates and decodes `devmap api-impact <route> --json` output.

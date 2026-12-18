@@ -24,7 +24,7 @@ Lead with the CLI: `devmap <cmd> … --json --root <absolute repo path>` works i
 | Rank recent commits suspected of a regression | `devmap suspects <symptom> --since <rev> --json` | `devmap_suspects` |
 | Blast radius of recent git changes | `devmap blast --since <rev> --json` | `devmap_blast` |
 | Subsystem architecture and layer boundaries | `devmap architecture --json` | `devmap_architecture` |
-| Unified structural diagnostics (dead, clones, health) | `devmap dead | devmap clones | devmap intel` | `devmap_diagnostics` |
+| Unified structural diagnostics (dead, clones, health) | `devmap diagnostics | devmap dead | devmap clones | devmap intel` | `devmap_diagnostics` |
 | Dead-code candidates | `devmap dead --json` | `devmap_dead_symbols` |
 | Duplicate / clone clusters | `devmap clones --json` | `devmap_clones` |
 | Docs that name code which moved or is gone | `devmap doc-drift --json` | `devmap_doc_drift` |

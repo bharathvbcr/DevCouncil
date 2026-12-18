@@ -41,6 +41,16 @@
       "hypothesis_summary": "Two-channel seeding (FTS5 symbols plus BM25 over file bodies, fused by reciprocal rank) followed by a token-budgeted call-graph ego pack retrieves the files a natural-language question is about more often than devmap ask.",
       "owning_loop": "devmap-query",
       "study_path": "docs/research/context-pack.md"
+    },
+    {
+      "study_id": "change-risk-scoring",
+      "repository": "DevCouncil",
+      "flag_name": "DEVMAP_EXP_CHANGE_RISK",
+      "flag_kind": "env",
+      "status": "iterate",
+      "hypothesis_summary": "A lightweight per-repository shallow gradient-boosted tree ensemble trained on historical commit graph and churn features predicts bug-introducing or reverted commits better than diff-size and hardcoded merge_queue.rs/graph_intel.rs weights across Rust, Go, and TypeScript repositories.",
+      "owning_loop": "devmap-query",
+      "study_path": "docs/research/change-risk-scoring.md"
     }
   ]
 }

@@ -1,0 +1,41 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>HTML Accuracy Fixture</title>
+    <script src="./helper.js"></script>
+    <script type="module" src="/src/boot.ts"></script>
+    <script src="https://cdn.example.com/vendor.js?v=1"></script>
+    <style>
+      .badge { color: green; }
+    </style>
+  </head>
+  <body>
+    <div id="stage" class="badge"></div>
+    <script>
+      function inlineRunner() {
+        return inlineLeaf();
+      }
+      function inlineLeaf() {
+        return 42;
+      }
+      function unusedInlineHelper() {
+        return 0;
+      }
+      inlineRunner();
+    </script>
+    <script type="module">
+      import { formatTitle, computeScore } from "./utils.ts";
+      export function renderPage() {
+        const el = document.querySelector("#stage");
+        if (el) {
+          el.textContent = formatTitle("ok") + computeScore(3);
+        }
+      }
+      renderPage();
+    </script>
+    <script type="application/json" id="page-config">
+      {"label": "formatTitle()", "decoy": "computeScore()"}
+    </script>
+  </body>
+</html>

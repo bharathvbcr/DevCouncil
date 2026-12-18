@@ -35,7 +35,7 @@ exit 2
 		{FilePath: "pkg/a.go", QualifiedName: "pkg/a.go::Mutate", StartLine: 1, EndLine: 5},
 	}
 
-	summary := CollectAccessProvenance(context.Background(), bin, root, seeds, AccessProvenanceOptions{})
+	summary := CollectAccessProvenance(context.Background(), devmap.New(bin, root), seeds, AccessProvenanceOptions{})
 	if !summary.Probed || summary.Available {
 		t.Fatalf("summary = %+v, want Probed=true Available=false", summary)
 	}
@@ -109,7 +109,7 @@ esac
 		{FilePath: "pkg/a.go", QualifiedName: "pkg/a.go::TruncatedOnly", StartLine: 22, EndLine: 26},
 	}
 
-	summary := CollectAccessProvenance(context.Background(), bin, root, seeds, AccessProvenanceOptions{})
+	summary := CollectAccessProvenance(context.Background(), devmap.New(bin, root), seeds, AccessProvenanceOptions{})
 	if !summary.Available {
 		t.Fatalf("summary.Available = false, want true")
 	}
@@ -198,7 +198,7 @@ sleep 30 & wait
 			{FilePath: "pkg/a.go", QualifiedName: "pkg/a.go::Slow", StartLine: 1, EndLine: 5},
 		}
 		start := time.Now()
-		summary := CollectAccessProvenance(context.Background(), bin, t.TempDir(), seeds, AccessProvenanceOptions{
+		summary := CollectAccessProvenance(context.Background(), devmap.New(bin, t.TempDir()), seeds, AccessProvenanceOptions{
 			Timeout: 200 * time.Millisecond,
 		})
 		elapsed := time.Since(start)
@@ -221,7 +221,7 @@ head -c 4096 /dev/zero | tr '\0' 'a'
 		seeds := []devmap.BlastSeed{
 			{FilePath: "pkg/a.go", QualifiedName: "pkg/a.go::Big", StartLine: 1, EndLine: 5},
 		}
-		summary := CollectAccessProvenance(context.Background(), bin, t.TempDir(), seeds, AccessProvenanceOptions{
+		summary := CollectAccessProvenance(context.Background(), devmap.New(bin, t.TempDir()), seeds, AccessProvenanceOptions{
 			MaxOutputBytes: 256,
 		})
 		if !summary.Available || summary.TruncatedWalks != 1 || summary.ReadOnlySeeds != 0 {
@@ -242,7 +242,7 @@ printf '{"writes":[],"reads":[],"truncated":false,"unrecorded_sites":0}\n'
 			{FilePath: "pkg/a.go", QualifiedName: "pkg/a.go::A", StartLine: 1, EndLine: 2},
 			{FilePath: "pkg/b.go", QualifiedName: "pkg/b.go::B", StartLine: 1, EndLine: 2},
 		}
-		summary := CollectAccessProvenance(context.Background(), bin, t.TempDir(), seeds, AccessProvenanceOptions{
+		summary := CollectAccessProvenance(context.Background(), devmap.New(bin, t.TempDir()), seeds, AccessProvenanceOptions{
 			MaxSeeds: 2,
 		})
 		if summary.SeedsChecked != 2 || summary.SeedsOmitted != 1 || summary.TruncatedWalks != 1 || summary.ReadOnlySeeds != 2 {

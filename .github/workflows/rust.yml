@@ -279,9 +279,11 @@ jobs:
           # written — could lose their feature-off shape with nothing to say
           # so. Measured 2026-09-12: all eight added here already pass, so this
           # pins a green state rather than importing a backlog.
+          # Run devmap-cli before devmap-serve because devmap-serve's
+          # package_manifest_parity integration test invokes the devmap binary.
           for crate in devmap-extract devmap-resolve devmap-analyze devmap-store devmap-query \
                        dc-glob dc-proc dc-redact dc-redact-cli dc-grep dc-store dc-verify dc-evidence \
-                       dc-regress dc-regress-store mcp-negotiation devmap-serve devmap-cli; do
+                       dc-regress dc-regress-store mcp-negotiation devmap-cli devmap-serve; do
             echo "::group::$crate"
             cargo check --locked -p "$crate" --no-default-features --all-targets
             cargo test --locked -p "$crate" --no-default-features

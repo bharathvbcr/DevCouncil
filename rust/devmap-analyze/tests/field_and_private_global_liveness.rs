@@ -206,3 +206,44 @@ export function run(): number {
         "unreferenced private TS const is dead: {ts_dead:?}"
     );
 }
+
+#[test]
+fn ts_structural_type_alias_and_interface_properties_are_exempt_while_private_class_fields_are_checked(
+) {
+    let ts_dead = dead_names(&[(
+        "src/auth.tsx",
+        r#"
+type Auth = { user: string; signOut: () => void };
+interface LocalShape { label: string }
+class PrivateBox {
+    private unread = 1;
+    private read = 2;
+    get(): number { return this.read; }
+}
+export function useAuth(): Auth {
+    const _b = new PrivateBox();
+    const _n = _b.get();
+    const _s: LocalShape = { label: "ok" };
+    return { user: String(_n), signOut: () => {} };
+}
+"#,
+    )]);
+    assert!(
+        !ts_dead
+            .iter()
+            .any(|n| n.ends_with("Auth.user") || n.ends_with("Auth.signOut")),
+        "object type alias properties are structural contracts and must be exempt: {ts_dead:?}"
+    );
+    assert!(
+        !ts_dead.iter().any(|n| n.ends_with("LocalShape.label")),
+        "interface properties are structural contracts and must be exempt: {ts_dead:?}"
+    );
+    assert!(
+        ts_dead.iter().any(|n| n.ends_with("PrivateBox.unread")),
+        "unread private TS class field remains dead: {ts_dead:?}"
+    );
+    assert!(
+        !ts_dead.iter().any(|n| n.ends_with("PrivateBox.read")),
+        "read private TS class field is live: {ts_dead:?}"
+    );
+}

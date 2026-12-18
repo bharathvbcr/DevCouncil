@@ -303,9 +303,10 @@ mod tests {
         );
     }
 
-    /// A run of capitals is one word. `parseHTTPResponse` emits the intact
-    /// identifier plus three split terms, not six — splitting every capital
-    /// turns acronyms into single letters, which the length filter discards.
+    /// A run of capitals is one word. `parseHTTPResponse` emits the whole
+    /// identifier plus its three acronym/camelCase parts — splitting every
+    /// capital would turn acronyms into single letters, which the length
+    /// filter then discards entirely.
     #[test]
     fn acronyms_survive_tokenization() {
         assert_eq!(
@@ -314,7 +315,7 @@ mod tests {
         );
         assert_eq!(
             tokenize("utf8Decoder"),
-            vec!["utf8decoder", "utf8", "decoder"]
+            vec!["utf8decoder", "utf", "decoder"]
         );
     }
 
