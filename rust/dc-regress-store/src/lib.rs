@@ -44,7 +44,7 @@ use dc_regress::{
     AffectedTestFile, BlobIdentity, BlobReader, CodeGraph, ConeEntry, GraphSymbol,
     WalkCompleteness, WalkReasonCollector,
 };
-use devmap_query::model::{Request, ResolutionAvailability};
+use devmap_query::model::{BlastBandCursor, Request, ResolutionAvailability};
 use devmap_query::{StackedStore, StoreQueryEngine};
 use devmap_store::Store;
 
@@ -55,6 +55,13 @@ use devmap_store::Store;
 /// avoid, so the budget is set where the walk is bounded by its depth rather
 /// than by its allowance.
 const CONE_BUDGET: u32 = 60_000;
+
+/// Maximum number of blast-band pages `StoreGraph::impacted` will fetch before
+/// stopping and marking the result `WalkCompleteness::Incomplete`.
+///
+/// At 50+ symbols per page this covers 12,800+ symbols, well above
+/// `TRAVERSAL_MAX_NODES = 5_000`, while guaranteeing bounded termination.
+const IMPACT_MAX_PAGES: usize = 256;
 
 /// Token budget for one chunk of the affected-test walk.
 ///
@@ -310,6 +317,132 @@ fn file_of(node_id: &str) -> Option<&str> {
     node_id.split_once("::").map(|(file, _)| file)
 }
 
+impl<'a> StoreGraph<'a> {
+    /// Paginated inbound blast-radius retrieval bounded by `max_pages`.
+    ///
+    /// Loops over [`StoreQueryEngine::impact_layered_many_with_cursor`] until
+    /// `next_cursor` is `None`, accumulating every band into `nearest`. Marks
+    /// [`WalkCompleteness::Incomplete`] if `max_pages` is exhausted while more
+    /// symbols remain, if the underlying walk stopped early, or if a query
+    /// fails (including generation drift between pages).
+    fn impacted_with_max_pages(
+        &self,
+        seeds: &[String],
+        depth: u32,
+        max_pages: usize,
+    ) -> (Vec<ConeEntry>, WalkCompleteness) {
+        if seeds.is_empty() {
+            return (Vec::new(), WalkCompleteness::Complete);
+        }
+        let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
+        let mut nearest: HashMap<String, (String, u32, f32)> = HashMap::new();
+        let mut collector = WalkReasonCollector::default();
+        let mut unmatched: BTreeSet<String> = BTreeSet::new();
+        let mut omitted_nodes: usize = 0;
+
+        let mut cursor: Option<BlastBandCursor> = None;
+        let mut pages_fetched: usize = 0;
+
+        loop {
+            if pages_fetched >= max_pages {
+                collector.push_reason(format!(
+                    "inbound impact pagination stopped at max_pages ({max_pages}) with remaining symbols"
+                ));
+                break;
+            }
+            match engine.impact_layered_many_with_cursor(
+                seeds,
+                CONE_BUDGET,
+                0.0,
+                depth as usize,
+                cursor.as_ref(),
+            ) {
+                Err(err) => {
+                    collector.push_reason(format!("inbound impact query failed: {err}"));
+                    break;
+                }
+                Ok(layered) => {
+                    pages_fetched += 1;
+                    if let ResolutionAvailability::Unavailable { reason } =
+                        &layered.edges.resolution
+                    {
+                        collector.push_reason(reason);
+                    }
+                    if let ResolutionAvailability::Unavailable { reason } =
+                        &layered.blast_radius.layers.resolution
+                    {
+                        collector.push_reason(reason);
+                    }
+                    if let Some(reason) = &layered.edges.walk_incomplete {
+                        collector.push_reason(reason);
+                    }
+                    if let Some(reason) = &layered.blast_radius.layers.walk_incomplete {
+                        collector.push_reason(reason);
+                    }
+                    unmatched.extend(layered.blast_radius.unmatched_targets.iter().cloned());
+                    if layered.edges.truncated {
+                        collector.push_reason("inbound impact edges truncated by token budget");
+                    }
+                    for layer in &layered.blast_radius.layers.items {
+                        fold_band(
+                            &layer.nodes,
+                            layer.depth as u32,
+                            &layer.node_confidences,
+                            layer.lowest_confidence.unwrap_or(1.0),
+                            &mut nearest,
+                        );
+                    }
+                    match layered.blast_radius.next_cursor {
+                        Some(next) => {
+                            cursor = Some(next);
+                        }
+                        None => {
+                            if layered.blast_radius.layers.truncated {
+                                collector
+                                    .push_reason("inbound impact layers truncated by token budget");
+                            }
+                            if layered.blast_radius.nodes_omitted > 0 {
+                                omitted_nodes = omitted_nodes
+                                    .saturating_add(layered.blast_radius.nodes_omitted as usize);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(note) = format_unmatched_targets("inbound walk", &unmatched) {
+            collector.push_reason(note);
+        }
+        if omitted_nodes > 0 {
+            collector.push_reason(format!(
+                "{omitted_nodes} impacted symbol(s) omitted by per-layer sample cap"
+            ));
+        }
+
+        let mut entries: Vec<ConeEntry> = nearest
+            .into_iter()
+            .map(
+                |(qualified_name, (file_path, distance, confidence))| ConeEntry {
+                    qualified_name,
+                    file_path,
+                    distance,
+                    confidence,
+                },
+            )
+            .collect();
+        // A total order, so two runs over one index produce one report.
+        entries.sort_by(|a, b| {
+            a.distance
+                .cmp(&b.distance)
+                .then(a.file_path.cmp(&b.file_path))
+                .then(a.qualified_name.cmp(&b.qualified_name))
+        });
+        (entries, collector.finish())
+    }
+}
+
 /// Fold one distance band of an inbound walk into the nearest-distance map.
 ///
 /// A free function, not an inlined loop, because it is the only place the
@@ -483,98 +616,7 @@ impl CodeGraph for StoreGraph<'_> {
     }
 
     fn impacted(&self, seeds: &[String], depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
-        // **Inbound**, the opposite of `cone` above. A change breaks what
-        // calls it; what it calls is unaffected by it. `impact_layered` is the
-        // inbound walk and — unlike `trace` — it already bands by distance, so
-        // no BFS is re-derived here. Re-deriving it would be a second place
-        // for the banding to drift from the one `explore` and `affected`
-        // publish.
-        if seeds.is_empty() {
-            return (Vec::new(), WalkCompleteness::Complete);
-        }
-        let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
-        let mut nearest: HashMap<String, (String, u32, f32)> = HashMap::new();
-        let mut collector = WalkReasonCollector::default();
-        let mut unmatched: BTreeSet<String> = BTreeSet::new();
-        let mut omitted_nodes: usize = 0;
-
-        // One multi-seed walk. A seed set of hundreds is the normal case for a
-        // change, so `impact_layered_many` walks every seed at once and bands
-        // each symbol by its shortest distance from any seed, rather than one
-        // request per seed unioned here. Note the budget is shared across the
-        // whole seed set, so a large change reports a truncated walk sooner.
-        match engine.impact_layered_many(seeds, CONE_BUDGET, 0.0, depth as usize) {
-            Err(err) => {
-                collector.push_reason(format!("inbound impact query failed: {err}"));
-            }
-            Ok(layered) => {
-                if let ResolutionAvailability::Unavailable { reason } = &layered.edges.resolution {
-                    collector.push_reason(reason);
-                }
-                if let ResolutionAvailability::Unavailable { reason } =
-                    &layered.blast_radius.layers.resolution
-                {
-                    collector.push_reason(reason);
-                }
-                if let Some(reason) = &layered.edges.walk_incomplete {
-                    collector.push_reason(reason);
-                }
-                if let Some(reason) = &layered.blast_radius.layers.walk_incomplete {
-                    collector.push_reason(reason);
-                }
-                // A target the walk could not resolve contributes nothing, and a
-                // silent nothing is the failure this whole crate is built around.
-                unmatched.extend(layered.blast_radius.unmatched_targets.iter().cloned());
-                if layered.blast_radius.layers.truncated {
-                    collector.push_reason("inbound impact layers truncated by token budget");
-                }
-                if layered.edges.truncated {
-                    collector.push_reason("inbound impact edges truncated by token budget");
-                }
-                for layer in &layered.blast_radius.layers.items {
-                    // A band that was trimmed by the per-layer cap is a band
-                    // missing symbols, and nothing downstream could tell. The
-                    // count is right there, so read it rather than trusting the
-                    // list's length.
-                    omitted_nodes = omitted_nodes.saturating_add(layer.nodes_omitted as usize);
-                    fold_band(
-                        &layer.nodes,
-                        layer.depth as u32,
-                        &layer.node_confidences,
-                        layer.lowest_confidence.unwrap_or(1.0),
-                        &mut nearest,
-                    );
-                }
-            }
-        }
-        if let Some(note) = format_unmatched_targets("inbound walk", &unmatched) {
-            collector.push_reason(note);
-        }
-        if omitted_nodes > 0 {
-            collector.push_reason(format!(
-                "{omitted_nodes} impacted symbol(s) omitted by per-layer sample cap"
-            ));
-        }
-
-        let mut entries: Vec<ConeEntry> = nearest
-            .into_iter()
-            .map(
-                |(qualified_name, (file_path, distance, confidence))| ConeEntry {
-                    qualified_name,
-                    file_path,
-                    distance,
-                    confidence,
-                },
-            )
-            .collect();
-        // A total order, so two runs over one index produce one report.
-        entries.sort_by(|a, b| {
-            a.distance
-                .cmp(&b.distance)
-                .then(a.file_path.cmp(&b.file_path))
-                .then(a.qualified_name.cmp(&b.qualified_name))
-        });
-        (entries, collector.finish())
+        self.impacted_with_max_pages(seeds, depth, IMPACT_MAX_PAGES)
     }
 
     fn affected_tests(
@@ -1585,6 +1627,76 @@ mod tests {
             drop(graph);
             drop(stacked);
             let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn impacted_paginates_100_caller_band_complete_and_marks_interrupted_loop_incomplete() {
+            let root = temp_dir("impacted-100-callers-pagination");
+            fs::create_dir_all(root.join("src")).unwrap();
+
+            fs::write(
+                root.join("src/lib.rs"),
+                "pub fn hub(x: i32) -> i32 {\n    x + 1\n}\n",
+            )
+            .unwrap();
+
+            let mut callers_src = String::from("use crate::lib::hub;\n\n");
+            for i in 0..100 {
+                callers_src.push_str(&format!(
+                    "pub fn caller_{i:03}(x: i32) -> i32 {{\n    hub(x + {i})\n}}\n"
+                ));
+            }
+            fs::write(root.join("src/callers.rs"), &callers_src).unwrap();
+
+            git(&root, &["init"]);
+            git(&root, &["config", "user.email", "test@example.com"]);
+            git(&root, &["config", "user.name", "Test"]);
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-m", "init"]);
+
+            let store = index_repo(&root, &["src/lib.rs", "src/callers.rs"]);
+            let graph = StoreGraph::new(&store, &root).unwrap();
+            let seeds = vec!["src/lib.rs::hub".to_string()];
+
+            // Full pagination fetches all 100 callers across pages and returns Complete.
+            let (impacted, completeness) = graph.impacted(&seeds, 3);
+            assert!(
+                !completeness.is_incomplete(),
+                "expected WalkCompleteness::Complete for 100-caller band, got {completeness:?}"
+            );
+            let names: std::collections::BTreeSet<String> = impacted
+                .iter()
+                .map(|entry| entry.qualified_name.clone())
+                .collect();
+            for i in 0..100 {
+                let expected = format!("src/callers.rs::caller_{i:03}");
+                assert!(
+                    names.contains(&expected),
+                    "missing {expected} from paginated impacted set (len={})",
+                    names.len()
+                );
+            }
+
+            // An interrupted pagination loop (max_pages = 1) must fail closed as Incomplete.
+            let (partial, partial_completeness) = graph.impacted_with_max_pages(&seeds, 3, 1);
+            assert!(
+                partial.len() < 100,
+                "single-page interrupted walk should return fewer than 100 callers, got {}",
+                partial.len()
+            );
+            assert!(
+                partial_completeness.is_incomplete(),
+                "interrupted pagination loop must return WalkCompleteness::Incomplete"
+            );
+            let reason = partial_completeness
+                .reason()
+                .expect("incomplete walk must include reason");
+            assert!(
+                reason.contains("max_pages"),
+                "expected max_pages reason, got: {reason}"
+            );
+
+            let _ = fs::remove_dir_all(&root);
         }
     }
 }
