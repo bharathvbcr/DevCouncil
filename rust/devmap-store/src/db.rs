@@ -2793,6 +2793,12 @@ pub(crate) const ASK_FTS_PAYLOAD_SQL: &str = "(ask_fts.rowid >> 24)";
 /// The symbol's place in its payload for `ask_fts`, as SQL.
 pub(crate) const ASK_FTS_ORD_SQL: &str = "(ask_fts.rowid & 16777215)";
 
+/// The payload an `ask_body_fts` rowid names, as SQL.
+pub(crate) const ASK_BODY_FTS_PAYLOAD_SQL: &str = "(ask_body_fts.rowid >> 24)";
+
+/// The symbol's place in its payload for `ask_body_fts`, as SQL.
+pub(crate) const ASK_BODY_FTS_ORD_SQL: &str = "(ask_body_fts.rowid & 16777215)";
+
 /// Options controlling `Store::ask_fts_candidates`.
 #[derive(Debug, Clone, Default)]
 pub struct AskFtsOptions<'a> {
@@ -2842,6 +2848,8 @@ pub struct AskFtsCandidate {
     pub qualified_name_tokens: String,
     /// Pre-tokenized `docstring` terms from `ask_fts`.
     pub docstring_tokens: String,
+    /// Pre-tokenized bounded symbol `body` terms from `ask_body_fts`.
+    pub body_tokens: String,
 }
 
 /// Candidate page and corpus-level term presence returned by `ask_fts`.
@@ -3680,6 +3688,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     ("nodes_fts", &["name", "qualified_name", "path"]),
     ("nodes_fts_map", &["rowid_ref", "generation_id"]),
     ("ask_fts", &["name", "qualified_name", "docstring"]),
+    ("ask_body_fts", &["body"]),
     (
         "build_history",
         &[

@@ -62,6 +62,21 @@ const ASK_FTS_50_SQL: &str = concat!(
 );
 
 #[cfg(feature = "parse")]
+const ASK_BODY_FTS_50_SQL: &str = concat!(
+    "INSERT INTO ask_body_fts (rowid, body) VALUES ",
+    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
+    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
+    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
+    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
+    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
+    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
+    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
+    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
+    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
+    "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?)"
+);
+
+#[cfg(feature = "parse")]
 const LITERAL_INSERT_SQL: &str = "INSERT OR IGNORE INTO payload_literals
     (payload_id, line, span_start, value, qualified_name, symbol_name)
  VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
@@ -620,6 +635,12 @@ impl Store {
             "UPDATE file_payloads SET extraction_json = ?2, entry_wiring_json = ?3
               WHERE payload_id = ?1",
         )?;
+        let has_ask_body_fts = Self::has_ask_body_fts(tx)?;
+        let mut drop_body_fts = if has_ask_body_fts {
+            Some(tx.prepare("DELETE FROM ask_body_fts WHERE rowid >= ?1 AND rowid < ?2")?)
+        } else {
+            None
+        };
         for (id, path) in secret_ids {
             withhold.execute(params![id, WITHHELD_LITERAL_VALUE])?;
             drop_values.execute(params![id, WITHHELD_LITERAL_VALUE])?;
@@ -631,6 +652,11 @@ impl Store {
                 })?
                 .collect::<Result<Vec<_>>>()?;
             for (payload_id, json) in rows {
+                if let Some(ref mut stmt) = drop_body_fts {
+                    let low = payload_id << crate::schema::NODE_ORD_BITS;
+                    let high = low + i64::from(crate::schema::MAX_NODES_PER_PAYLOAD);
+                    stmt.execute(params![low, high])?;
+                }
                 let mut payload: serde_json::Value =
                     serde_json::from_str(&json).map_err(|error| {
                         refusal(format!(
@@ -769,6 +795,13 @@ impl Store {
         let mut fts_chunk: Vec<(i64, &str, &str)> = Vec::with_capacity(FTS_CHUNK_SIZE);
         let mut ask_fts_chunk: Vec<(i64, String, String, String)> =
             Vec::with_capacity(FTS_CHUNK_SIZE);
+        let mut ask_body_fts_chunk: Vec<(i64, String)> = Vec::with_capacity(FTS_CHUNK_SIZE);
+        let source_code = extraction.source_code.as_deref();
+        let is_secret_file = devmap_extract::secret::is_secret_path(&extraction.file_path);
+        let has_non_file_symbols = extraction
+            .symbols
+            .iter()
+            .any(|s| s.kind != devmap_extract::model::SymbolKind::File);
         for (ord_in_file, sym) in extraction.symbols.iter().enumerate() {
             let fts_rowid = Self::fts_rowid(payload_id, ord_in_file)?;
             {
@@ -816,6 +849,24 @@ impl Store {
                 })
                 .unwrap_or_default();
             ask_fts_chunk.push((fts_rowid, ask_name, ask_qname, ask_doc));
+            if !is_secret_file {
+                let ask_body = if sym.kind == devmap_extract::model::SymbolKind::File
+                    && has_non_file_symbols
+                {
+                    String::new()
+                } else {
+                    source_code
+                        .map(|src| {
+                            crate::ask_fts::extract_symbol_body_tokens(
+                                src,
+                                sym.span.start_byte,
+                                sym.span.end_byte,
+                            )
+                        })
+                        .unwrap_or_default()
+                };
+                ask_body_fts_chunk.push((fts_rowid, ask_body));
+            }
             if fts_chunk.len() == FTS_CHUNK_SIZE {
                 let _charge = charge(&mut spent.fts);
                 let mut params_vec: Vec<&dyn ToSql> = Vec::with_capacity(FTS_CHUNK_SIZE * 4);
@@ -839,6 +890,18 @@ impl Store {
                 tx.prepare_cached(ASK_FTS_50_SQL)?
                     .execute(params_from_iter(ask_params.iter()))?;
                 ask_fts_chunk.clear();
+
+                if ask_body_fts_chunk.len() == FTS_CHUNK_SIZE {
+                    let mut ask_body_params: Vec<&dyn ToSql> =
+                        Vec::with_capacity(FTS_CHUNK_SIZE * 2);
+                    for item in &ask_body_fts_chunk {
+                        ask_body_params.push(&item.0);
+                        ask_body_params.push(&item.1);
+                    }
+                    tx.prepare_cached(ASK_BODY_FTS_50_SQL)?
+                        .execute(params_from_iter(ask_body_params.iter()))?;
+                    ask_body_fts_chunk.clear();
+                }
             }
         }
         if !fts_chunk.is_empty() {
@@ -856,6 +919,15 @@ impl Store {
             )?;
             for (rowid, name, qname, doc) in ask_fts_chunk.drain(..) {
                 single_ask_stmt.execute(params![rowid, name, qname, doc])?;
+            }
+            if !ask_body_fts_chunk.is_empty() {
+                let mut single_ask_body_stmt = tx.prepare_cached(
+                    "INSERT INTO ask_body_fts (rowid, body)
+                     VALUES (?1, ?2)",
+                )?;
+                for (rowid, body) in ask_body_fts_chunk.drain(..) {
+                    single_ask_body_stmt.execute(params![rowid, body])?;
+                }
             }
         }
         if !extraction.clone_blocks.is_empty() {

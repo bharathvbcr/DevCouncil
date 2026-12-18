@@ -248,7 +248,9 @@ fn a_scope_weighs_terms_by_the_scoped_corpus() {
 /// The PageRank node set is scoped too: rank must not leave the scope through
 /// a call and come back through code the caller excluded.
 ///
-/// `state_alpha` and `state_beta` are equally relevant to "state". Unscoped,
+/// `state_alpha` and `state_beta` are equally relevant to "state". Their bodies
+/// hold the same words (beta names `relay` without calling it), so the body
+/// index scores them level too. Unscoped,
 /// alpha calls `relay` in `lib/`, which calls beta, so beta collects graph
 /// mass alpha sends round through `lib/`. Scoped to `app/`, that path does not
 /// exist and the two stay level.
@@ -259,7 +261,7 @@ fn a_scope_keeps_rank_from_flowing_through_excluded_code() {
             "app/x.py",
             "from lib.hub import relay\n\n\
              def state_alpha():\n    return relay()\n\n\
-             def state_beta():\n    return 2\n",
+             def state_beta():\n    return relay\n",
         ),
         (
             "lib/hub.py",
