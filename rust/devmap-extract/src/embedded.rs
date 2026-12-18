@@ -522,24 +522,47 @@ fn absorb_template_expressions(
                     let EachHeader {
                         collection,
                         parameter,
+                        has_as,
                     } = split_each_header(start, source);
-                    let (names, key) = match parameter {
+                    let collection_shape = has_as
+                        .then(|| {
+                            collection
+                                .as_ref()
+                                .and_then(|(expr, _)| each_collection_shape(&expr.body))
+                        })
+                        .flatten();
+                    let (bound_names, key) = match parameter {
                         Some((raw, offset)) => {
                             let (list, key) = split_each_parameter_str(&raw, offset);
+                            let item_ident = collection_shape
+                                .as_ref()
+                                .and_then(|_| each_plain_item_identifier(&list));
                             let names = walk.bind_list(extraction, &list, offset, at, true);
-                            (names, key)
+                            let bound_names = names
+                                .into_iter()
+                                .map(|name| {
+                                    let bound = match (&collection_shape, item_ident) {
+                                        (Some(coll), Some(item)) if name == item => {
+                                            Bound::EachItem(coll.clone())
+                                        }
+                                        _ => Bound::Local,
+                                    };
+                                    (name, bound)
+                                })
+                                .collect();
+                            (bound_names, key)
                         }
                         None => (Vec::new(), None),
                     };
                     if let Some((expr, span)) = collection {
                         take_expression(expr, span, extraction, &mut walk, at);
                     }
-                    let inside = push_block(
+                    let inside = push_block_bound(
                         &mut walk,
                         extraction,
                         node,
                         at,
-                        names,
+                        bound_names,
                         &mut stack,
                         &["each_start"],
                     );
@@ -677,8 +700,11 @@ fn absorb_template_expressions(
 /// What a template binds a name to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Bound {
-    /// A value the block opened: an `{#each}` item, a `{@const}`, a `let:`.
+    /// A value the block opened: an `{#each}` index/destructured binding, a `{@const}`, a `let:`.
     Local,
+    /// A plain-identifier `{#each}` item binding iterating over a collection
+    /// expression (`element_of` shape, e.g. `"items"`).
+    EachItem(String),
     /// A `{#snippet}` of the block, under the name the file declares it by
     /// (`name`, or `name#2` for the second snippet of one name).
     Snippet(String),
@@ -765,7 +791,7 @@ impl TemplateWalk<'_> {
         extraction: &mut Extraction,
         nodes: &[Node],
         parent: usize,
-        names: Vec<String>,
+        names: Vec<(String, Bound)>,
     ) -> usize {
         let svelte = extraction.language == "svelte";
         let binds = svelte
@@ -776,8 +802,8 @@ impl TemplateWalk<'_> {
             return parent;
         }
         let frame = self.scopes.open(parent);
-        for name in names {
-            self.scopes.bind(frame, name, Bound::Local);
+        for (name, bound) in names {
+            self.scopes.bind(frame, name, bound);
         }
         if svelte {
             for node in nodes
@@ -900,6 +926,19 @@ fn push_block<'t>(
     stack: &mut Vec<(Node<'t>, usize)>,
     skip: &[&str],
 ) -> usize {
+    let bound_names = names.into_iter().map(|name| (name, Bound::Local)).collect();
+    push_block_bound(walk, extraction, node, at, bound_names, stack, skip)
+}
+
+fn push_block_bound<'t>(
+    walk: &mut TemplateWalk,
+    extraction: &mut Extraction,
+    node: Node<'t>,
+    at: usize,
+    names: Vec<(String, Bound)>,
+    stack: &mut Vec<(Node<'t>, usize)>,
+    skip: &[&str],
+) -> usize {
     let children = children_of(node);
     let (mut content, mut after) = (Vec::new(), Vec::new());
     let mut branched = false;
@@ -970,7 +1009,7 @@ fn take_expression(
         if svelte {
             match walk.scopes.lookup(at, &name) {
                 // The block's own value: nothing outside it is named.
-                Some(Bound::Local) => return,
+                Some(Bound::Local | Bound::EachItem(_)) => return,
                 // `{row}` or `prop={row}` naming a snippet hands it over; it is
                 // not called here. It is a reference to the snippet.
                 Some(Bound::Snippet(declared)) => {
@@ -1349,18 +1388,31 @@ fn apply_template_scope(inner: &mut Extraction, scopes: &Scopes, at: usize) {
     if scopes.is_empty() {
         return;
     }
-    let mut local: Vec<(usize, String)> = Vec::new();
+    let mut local: Vec<(usize, String, Option<String>)> = Vec::new();
     for call in &mut inner.calls {
         match call.receiver_expr.as_deref() {
             None => match scopes.lookup(at, &call.callee_name) {
-                Some(Bound::Local) => local.push((call.span.start_byte, call.callee_name.clone())),
+                Some(Bound::Local) => {
+                    local.push((call.span.start_byte, call.callee_name.clone(), None))
+                }
+                Some(Bound::EachItem(coll)) => local.push((
+                    call.span.start_byte,
+                    call.callee_name.clone(),
+                    Some(coll.clone()),
+                )),
                 Some(Bound::Snippet(declared)) => call.callee_name.clone_from(declared),
                 None => {}
             },
             Some(receiver) => {
                 let root = root_identifier(receiver);
-                if matches!(scopes.lookup(at, root), Some(Bound::Local)) {
-                    local.push((call.span.start_byte, root.to_string()));
+                match scopes.lookup(at, root) {
+                    Some(Bound::Local) => {
+                        local.push((call.span.start_byte, root.to_string(), None))
+                    }
+                    Some(Bound::EachItem(coll)) => {
+                        local.push((call.span.start_byte, root.to_string(), Some(coll.clone())))
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1375,31 +1427,48 @@ fn apply_template_scope(inner: &mut Extraction, scopes: &Scopes, at: usize) {
         match reference.receiver_expr.as_deref() {
             None => match scopes.lookup(at, &reference.name) {
                 Some(Bound::Local) => {
-                    local.push((reference.span.start_byte, reference.name.clone()))
+                    local.push((reference.span.start_byte, reference.name.clone(), None))
                 }
+                Some(Bound::EachItem(coll)) => local.push((
+                    reference.span.start_byte,
+                    reference.name.clone(),
+                    Some(coll.clone()),
+                )),
                 Some(Bound::Snippet(declared)) => reference.name.clone_from(declared),
                 None => {}
             },
             Some(receiver) => {
                 let root = root_identifier(receiver);
-                if matches!(scopes.lookup(at, root), Some(Bound::Local)) {
-                    local.push((reference.span.start_byte, root.to_string()));
+                match scopes.lookup(at, root) {
+                    Some(Bound::Local) => {
+                        local.push((reference.span.start_byte, root.to_string(), None))
+                    }
+                    Some(Bound::EachItem(coll)) => local.push((
+                        reference.span.start_byte,
+                        root.to_string(),
+                        Some(coll.clone()),
+                    )),
+                    _ => {}
                 }
             }
         }
     }
     inner
         .local_bindings
-        .extend(local.into_iter().map(|(start_byte, name)| LocalBinding {
-            start_byte,
-            name,
-            scope: None,
-            declared_type: None,
-            initializer: None,
-            held_by: None,
-            element_of: None,
-            lambda_param_of: None,
-        }));
+        .extend(
+            local
+                .into_iter()
+                .map(|(start_byte, name, element_of)| LocalBinding {
+                    start_byte,
+                    name,
+                    scope: None,
+                    declared_type: None,
+                    initializer: None,
+                    held_by: None,
+                    element_of,
+                    lambda_param_of: None,
+                }),
+        );
 }
 
 /// The identifier an expression starts with: `item` for `item.sub[0]`.
@@ -1825,6 +1894,91 @@ fn trimmed_expression(text: &str, base: usize) -> Option<(JsExpr, Span)> {
 struct EachHeader {
     collection: Option<(JsExpr, Span)>,
     parameter: Option<(String, usize)>,
+    has_as: bool,
+}
+
+/// If the first parameter in an `{#each expr as PATTERN, index}` binding list
+/// is a plain identifier (not a destructuring pattern), return that identifier.
+fn each_plain_item_identifier(list: &str) -> Option<&str> {
+    let first_end = top_level(list)
+        .into_iter()
+        .find(|&(_, c)| c == ',')
+        .map_or(list.len(), |(at, _)| at);
+    let item = list[..first_end].trim();
+    is_identifier(item).then_some(item)
+}
+
+/// Extract a simple collection receiver shape (`items` or `tabState.tabs`) from
+/// an `{#each}` collection expression without re-parsing, peeling outer
+/// parentheses, non-null assertions, `?? []`/`|| []` fallbacks, `[...xs]`
+/// single-spread copies, and element-preserving array methods (`.filter`,
+/// `.slice`, `.sort`, `.reverse`, `.toSorted`, `.toReversed`).
+fn each_collection_shape(expr: &str) -> Option<String> {
+    let mut s = expr.trim();
+    for _ in 0..6 {
+        let before = s;
+        let top = top_level(s);
+        // Peel matching outer parentheses `(items)`.
+        if top.len() == 2 && top[0] == (0, '(') && top[1] == (s.len().saturating_sub(1), ')') {
+            s = s[1..s.len() - 1].trim();
+            continue;
+        }
+        // Peel trailing non-null assertion `items!`.
+        if let Some(stripped) = s.strip_suffix('!') {
+            s = stripped.trim();
+            continue;
+        }
+        // Peel top-level `?? []` or `|| []` fallback.
+        let fallback_at = top.windows(2).find_map(|w| {
+            let ((a, ca), (b, cb)) = (w[0], w[1]);
+            (b == a + 1 && ((ca == '?' && cb == '?') || (ca == '|' && cb == '|'))).then_some(a)
+        });
+        if let Some(at) = fallback_at {
+            if s[at + 2..].trim() == "[]" {
+                s = s[..at].trim();
+                continue;
+            }
+        }
+        // Peel single-spread copy `[...items]`.
+        if top.len() == 2 && top[0] == (0, '[') && top[1] == (s.len().saturating_sub(1), ']') {
+            let inner = s[1..s.len() - 1].trim();
+            if let Some(rest) = inner.strip_prefix("...") {
+                if !top_level(rest).iter().any(|&(_, c)| c == ',') {
+                    s = rest.trim();
+                    continue;
+                }
+            }
+        }
+        // Peel element-preserving trailing call `.filter(...)`, `.slice(...)`, etc.
+        if top.len() >= 2
+            && top[top.len() - 1] == (s.len().saturating_sub(1), ')')
+            && top[top.len() - 2].1 == '('
+        {
+            let open_at = top[top.len() - 2].0;
+            let prefix = s[..open_at].trim_end();
+            if let Some((recv, method)) = prefix.rsplit_once('.') {
+                let method = method.trim();
+                if matches!(
+                    method,
+                    "filter" | "slice" | "sort" | "reverse" | "toSorted" | "toReversed"
+                ) {
+                    s = recv.trim();
+                    continue;
+                }
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    if s.is_empty() {
+        return None;
+    }
+    if is_identifier(s) || s.split('.').all(is_identifier) {
+        Some(s.to_string())
+    } else {
+        None
+    }
 }
 
 /// The collection expression and optional parameter clause of `{#each ...}`.
@@ -1842,9 +1996,11 @@ fn split_each_header(start: Node, source: &str) -> EachHeader {
         let parameter = start
             .child_by_field_name("parameter")
             .map(|node| (text_of(node, source), node.start_byte()));
+        let has_as = parameter.is_some();
         return EachHeader {
             collection,
             parameter,
+            has_as,
         };
     };
     let base = tag.end_byte();
@@ -1858,6 +2014,7 @@ fn split_each_header(start: Node, source: &str) -> EachHeader {
         return EachHeader {
             collection: None,
             parameter: None,
+            has_as: false,
         };
     };
     let top = top_level(header);
@@ -1883,6 +2040,7 @@ fn split_each_header(start: Node, source: &str) -> EachHeader {
                 param_raw[trimmed_lead..].to_string(),
                 base + at + 2 + trimmed_lead,
             )),
+            has_as: true,
         };
     }
     // Svelte 5 `{#each expression, index}` (no `as`): a top-level comma splits
@@ -1896,11 +2054,13 @@ fn split_each_header(start: Node, source: &str) -> EachHeader {
                 param_raw[trimmed_lead..].to_string(),
                 base + comma_at + 1 + trimmed_lead,
             )),
+            has_as: false,
         };
     }
     EachHeader {
         collection: trimmed_expression(header, base),
         parameter: None,
+        has_as: false,
     }
 }
 

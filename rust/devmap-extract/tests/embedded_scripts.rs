@@ -1192,8 +1192,9 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v137 extends Rust binder typing to primitives, slices/arrays, direct vec!/format!/string literals, and preserves std/core/alloc prefixes on associated-call hints (pull request #609, stamped 136 on its branch).
         // v138 skips bare in-scope Rust generic type parameters in Type references and param_type_bindings and stops adding Rust type parameters to value scope_locals.
         // v139 routes standalone HTML <script> blocks through embedded JS/TS/TSX extraction and synthesizes static local <script src> imports.
+        // v140 extracts Svelte 5 rune generic type arguments, unwraps transparent rune initializers, extracts general typed $props() destructuring types, and populates LocalBinding.element_of for Svelte {#each} item bindings.
         EXTRACTION_SCHEMA_VERSION,
-        "139",
+        "140",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );
