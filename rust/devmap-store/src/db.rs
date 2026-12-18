@@ -2221,6 +2221,19 @@ pub struct StoredFile {
     pub engine: ExtractionEngine,
 }
 
+impl StoredFile {
+    /// Whether this file was cleanly parsed by a call-capable extractor
+    /// (neither call-blind nor partial/failed/fallback).
+    pub fn is_clean_call_indexed(&self) -> bool {
+        matches!(self.parse_outcome, ParseOutcome::Clean)
+            && !devmap_extract::model::is_call_blind(
+                &self.language,
+                &self.engine,
+                &self.parse_outcome,
+            )
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct GenerationWriteOpts {
     /// Files whose rows must be rewritten (differential path). Empty = full rewrite of inputs.

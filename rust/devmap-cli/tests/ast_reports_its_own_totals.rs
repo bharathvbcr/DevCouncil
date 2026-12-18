@@ -191,3 +191,81 @@ fn facets_name_the_filters_this_generation_can_answer() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_path_filter_narrows_the_set_before_limit_truncation() {
+    let root = fixture("path-filter");
+    // Add sibling directories to test segment-boundary and repeatable --path.
+    std::fs::create_dir_all(root.join("src2")).unwrap();
+    std::fs::write(
+        root.join("src2/c.py"),
+        "def alpha_sibling():\n    return 9\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("pkg/sub")).unwrap();
+    std::fs::write(
+        root.join("pkg/sub/d.rs"),
+        "pub fn alpha_pkg_one() -> u32 { 1 }\npub fn alpha_pkg_two() -> u32 { 2 }\n",
+    )
+    .unwrap();
+    build(&root);
+
+    let unfiltered = json(&run(&root, &["ast", "alpha", "--json"]));
+    let scoped_all = json(&run(&root, &["ast", "alpha", "--path", "pkg", "--json"]));
+    assert_eq!(scoped_all["total"], 2);
+    assert_eq!(scoped_all["shown"], 2);
+    assert_eq!(scoped_all["truncated"], false);
+    assert!(
+        scoped_all["total"].as_u64().unwrap() < unfiltered["total"].as_u64().unwrap(),
+        "scoped total should be smaller than unfiltered total"
+    );
+    for hit in scoped_all["matches"].as_array().unwrap() {
+        assert!(
+            hit["path"].as_str().unwrap().starts_with("pkg/"),
+            "unexpected out-of-scope hit: {hit}"
+        );
+    }
+
+    // Truncation happens after --path filtering, so total/hidden/truncated reflect pkg only.
+    let scoped_page = json(&run(
+        &root,
+        &["ast", "alpha", "--path", "pkg", "--limit", "1", "--json"],
+    ));
+    assert_eq!(scoped_page["total"], 2);
+    assert_eq!(scoped_page["shown"], 1);
+    assert_eq!(scoped_page["hidden"], 1);
+    assert_eq!(scoped_page["truncated"], true);
+
+    // Segment boundary: `--path src` must not admit `src2/c.py`.
+    let src_only = json(&run(&root, &["ast", "alpha", "--path", "src", "--json"]));
+    assert!(src_only["total"].as_u64().unwrap() >= 4);
+    for hit in src_only["matches"].as_array().unwrap() {
+        let p = hit["path"].as_str().unwrap();
+        assert!(
+            p.starts_with("src/"),
+            "segment boundary violated by hit: {p}"
+        );
+    }
+
+    // Repeatable `--path` unions multiple subtrees.
+    let both = json(&run(
+        &root,
+        &["ast", "alpha", "--path", "pkg", "--path", "src2", "--json"],
+    ));
+    assert_eq!(both["total"], 3);
+    assert_eq!(both["shown"], 3);
+    assert_eq!(both["truncated"], false);
+
+    // Unmatched `--path` is reported in unmatched_filters.
+    let missing = json(&run(
+        &root,
+        &["ast", "alpha", "--path", "nonexistent/dir", "--json"],
+    ));
+    assert_eq!(missing["total"], 0);
+    let named = missing["unmatched_filters"].as_array().unwrap();
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0]["filter"], "path");
+    assert_eq!(named[0]["value"], "nonexistent/dir");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

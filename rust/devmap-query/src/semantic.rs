@@ -279,25 +279,43 @@ mod tests {
 
     #[test]
     fn identifiers_split_on_case_and_separators() {
-        assert_eq!(tokenize("computeFreshness"), vec!["compute", "freshness"]);
+        assert_eq!(
+            tokenize("computeFreshness"),
+            vec!["computefreshness", "compute", "freshness"]
+        );
         assert_eq!(tokenize("compute_freshness"), vec!["compute", "freshness"]);
-        assert_eq!(tokenize("ComputeFreshness"), vec!["compute", "freshness"]);
+        assert_eq!(
+            tokenize("ComputeFreshness"),
+            vec!["computefreshness", "compute", "freshness"]
+        );
         assert_eq!(
             tokenize("src/devcouncil/llm/cache.py::LLMCache"),
-            vec!["src", "devcouncil", "llm", "cache", "py", "llm", "cache"]
+            vec![
+                "src",
+                "devcouncil",
+                "llm",
+                "cache",
+                "py",
+                "llmcache",
+                "llm",
+                "cache"
+            ]
         );
     }
 
-    /// A run of capitals is one word. `parseHTTPResponse` is three terms, not
-    /// six — splitting every capital turns acronyms into single letters, which
-    /// the length filter then discards entirely.
+    /// A run of capitals is one word. `parseHTTPResponse` emits the intact
+    /// identifier plus three split terms, not six — splitting every capital
+    /// turns acronyms into single letters, which the length filter discards.
     #[test]
     fn acronyms_survive_tokenization() {
         assert_eq!(
             tokenize("parseHTTPResponse"),
-            vec!["parse", "http", "response"]
+            vec!["parsehttpresponse", "parse", "http", "response"]
         );
-        assert_eq!(tokenize("utf8Decoder"), vec!["utf8", "decoder"]);
+        assert_eq!(
+            tokenize("utf8Decoder"),
+            vec!["utf8decoder", "utf8", "decoder"]
+        );
     }
 
     #[test]
