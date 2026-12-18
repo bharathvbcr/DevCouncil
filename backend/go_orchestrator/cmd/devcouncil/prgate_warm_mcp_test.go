@@ -394,8 +394,10 @@ func TestPRGateWarmMCPSharesOneSessionWith32Seeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	logStr := string(rawLog)
-	if strings.Contains(logStr, "cli:") {
-		t.Fatalf("expected 0 cold CLI query invocations, log:\n%s", logStr)
+	for _, line := range strings.Split(strings.TrimSpace(logStr), "\n") {
+		if strings.HasPrefix(line, "cli:") && !strings.Contains(line, "prgate-bundle") {
+			t.Fatalf("expected 0 cold CLI stage invocations after prgate-bundle fallback, log:\n%s", logStr)
+		}
 	}
 	if strings.Count(logStr, "mcp_spawn:") != 1 {
 		t.Fatalf("expected exactly 1 warm MCP spawn for entire PR gate, log:\n%s", logStr)

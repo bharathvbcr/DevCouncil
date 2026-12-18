@@ -1361,3 +1361,54 @@ async fn access_batch_targets_preserves_order_and_rejects_invalid_batch_shapes()
         );
     }
 }
+
+#[tokio::test]
+async fn devmap_skeleton_surfaces_walk_incomplete_on_broken_file_and_omits_on_clean_file() {
+    let files = [
+        ("clean.rs", "pub fn good() -> i32 { 42 }\n"),
+        (
+            "broken.rs",
+            "pub fn good() -> i32 { 1 }\npub fn broken( { {{{ let x = ;\n",
+        ),
+    ];
+    let extractions: Vec<_> = files
+        .iter()
+        .map(|(path, source)| devmap_extract::extract_file(path, source))
+        .collect();
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().expect("in-memory store");
+    store
+        .save_generation(&extractions, &resolution, &analysis)
+        .expect("generation");
+    let slot = Arc::new(StoreSlot::ready("in-memory", Arc::new(store)));
+
+    let broken_reply = call(&slot, "devmap_skeleton", json!({"file": "broken.rs"})).await;
+    assert_eq!(
+        broken_reply["result"]["isError"],
+        json!(false),
+        "{broken_reply}"
+    );
+    let broken_content = &broken_reply["result"]["structuredContent"];
+    let incomplete = broken_content["walk_incomplete"]
+        .as_str()
+        .expect("broken file MCP skeleton must surface walk_incomplete");
+    assert!(
+        incomplete.contains("partial parse"),
+        "expected partial parse reason, got: {broken_reply}"
+    );
+
+    let clean_reply = call(&slot, "devmap_skeleton", json!({"file": "clean.rs"})).await;
+    assert_eq!(
+        clean_reply["result"]["isError"],
+        json!(false),
+        "{clean_reply}"
+    );
+    let clean_content = &clean_reply["result"]["structuredContent"];
+    assert!(
+        clean_content.get("walk_incomplete").is_none(),
+        "clean file MCP skeleton must omit walk_incomplete: {clean_reply}"
+    );
+}
