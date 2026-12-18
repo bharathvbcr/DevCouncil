@@ -2586,7 +2586,7 @@ impl Store {
     /// Check whether v44 precomputed graph-intelligence tables are populated
     /// and clean for `generation`.
     ///
-    /// Returns `Ok(None)` on pre-v43 stores, when `generation` has no
+    /// Returns `Ok(None)` on pre-v44 stores, when `generation` has no
     /// `generation_intel_meta` row, or when out-of-band `edge_rows` mutations
     /// are detected via [`Self::has_live_edge_anomaly`].
     pub fn precomputed_intel_meta(&self, generation: u32) -> Result<Option<PrecomputedIntelMeta>> {
