@@ -1211,7 +1211,12 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// carries those generic `ReferenceKind::Type` entries and type-parameter
 /// `scope_locals` rows, which would remain in warm caches as `LocalBinding`
 /// noise without a bump.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "138";
+/// v139 routes standalone HTML `<script>` blocks through `embedded::merge_embedded_scripts_from_text`
+/// (JS/TS/TSX grammars) and synthesizes `ExtractedImport` records for static
+/// repository-local `<script src="...">` attributes (filtering external URLs,
+/// data URIs, virtual paths, and template interpolations). A v138 HTML payload
+/// omits all embedded script symbols, calls, and `src` imports.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "139";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

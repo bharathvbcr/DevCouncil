@@ -48,7 +48,7 @@ fn swift_and_kotlin_do_not_share_a_resolution_bucket() {
     // file exists to catch, reproduced in the test that guards against it. So
     // membership is now *derived* rather than asserted: a language may sit in
     // the shared bucket only if nothing claims it emits calls.
-    for quiet in ["cobol", "html", "css", "json", "yaml", "toml", "markdown"] {
+    for quiet in ["cobol", "css", "json", "yaml", "toml", "markdown"] {
         assert!(
             !devmap_extract::languages::capabilities_for_language(quiet)
                 .contains(devmap_extract::languages::Capability::Calls),
@@ -61,6 +61,11 @@ fn swift_and_kotlin_do_not_share_a_resolution_bucket() {
             "{quiet} extracts no calls, so the shared bucket is where it belongs"
         );
     }
+    assert_eq!(
+        LangFamily::from_lang("html"),
+        LangFamily::JsTs,
+        "HTML extracts embedded JS/TS scripts and belongs in JsTs"
+    );
 
     // And the bucket is inert regardless, which is what makes the staleness
     // above survivable: two languages that share `Generic` cannot resolve into

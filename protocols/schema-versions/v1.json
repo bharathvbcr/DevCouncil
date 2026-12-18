@@ -5,11 +5,11 @@
     "min_reader_schema_version": 30
   },
   "devmap_formats": {
-    "extraction_schema_version": "138",
+    "extraction_schema_version": "139",
     "code_graph_schema_version": 2,
-    "resolution_reuse_epoch": "27",
+    "resolution_reuse_epoch": "29",
     "stack_lease_format": 2,
-    "host_contract_version": 2
+    "host_contract_version": 3
   },
   "dc_store": {
     "schema_version": 11,
@@ -25,9 +25,9 @@
   },
   "dc_grep": {
     "schema_version": 1,
-    "cache_schema": 4,
-    "lexical_schema": 4,
-    "lexical_store_schema": 4,
+    "cache_schema": 5,
+    "lexical_schema": 5,
+    "lexical_store_schema": 5,
     "lexical_encoded_schema": 1
   }
 }

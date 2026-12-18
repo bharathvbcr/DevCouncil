@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
@@ -816,10 +817,15 @@ func execSandboxedProcess(
 // classified at StrengthDerived (never StrengthProven), and incomplete walks or
 // partial parses fail closed into DegradedReasons rather than passing as clean.
 type DevMapConeEvidence struct {
-	WalkIncomplete    bool
-	PartialParseFiles []string
-	Truncated         bool
-	OutOfConeTouches  []string
+	WalkIncomplete       bool                              `json:"walk_incomplete"`
+	PartialParseFiles    []string                          `json:"partial_parse_files,omitempty"`
+	Truncated            bool                              `json:"truncated"`
+	OutOfConeTouches     []string                          `json:"out_of_cone_touches,omitempty"`
+	CompletenessEnvelope devmap.DevMapCompletenessEnvelope `json:"completeness_envelope"`
+	// LexicalFallback carries optional bounded dcgrep reference annotations
+	// recorded at StrengthDerived when CompletenessEnvelope.WalkIncomplete is
+	// true. It never clears WalkIncomplete or marks Complete=true.
+	LexicalFallback []devmap.LexicalFallbackHit `json:"lexical_fallback,omitempty"`
 }
 
 // DevMapConeVerdict is the result of evaluating a DevMapConeEvidence envelope.
@@ -830,20 +836,36 @@ type DevMapConeVerdict struct {
 }
 
 // VerifyDevMapCone evaluates DevMap symbol-cone evidence with fail-closed
-// handling of incomplete walks, partial parses, and truncated traversals.
+// handling of incomplete walks, partial parses, truncated traversals, and the
+// embedded DevMapCompletenessEnvelope.
 func VerifyDevMapCone(taskID string, ev DevMapConeEvidence) DevMapConeVerdict {
 	verdict := DevMapConeVerdict{Strength: dcverify.StrengthDerived}
-	if ev.WalkIncomplete {
+	walkIncomplete := ev.WalkIncomplete || ev.CompletenessEnvelope.WalkIncomplete
+	truncated := ev.Truncated || ev.CompletenessEnvelope.Truncated
+	if walkIncomplete {
 		verdict.DegradedReasons = append(verdict.DegradedReasons,
 			"devmap symbol-cone traversal reported walk_incomplete=true; incomplete graph cannot prove scope containment")
 	}
-	if ev.Truncated {
+	if truncated {
 		verdict.DegradedReasons = append(verdict.DegradedReasons,
 			"devmap symbol-cone traversal reported truncated=true; capped graph sample cannot prove scope containment")
 	}
 	if len(ev.PartialParseFiles) > 0 {
 		verdict.DegradedReasons = append(verdict.DegradedReasons,
 			"devmap reported partial_parse on "+itoa(len(ev.PartialParseFiles))+" file(s): "+strings.Join(ev.PartialParseFiles, ", "))
+	}
+	if ev.CompletenessEnvelope.Stale && !walkIncomplete {
+		verdict.DegradedReasons = append(verdict.DegradedReasons,
+			"devmap completeness envelope reported stale=true; stale index cannot prove scope containment")
+	}
+	if ev.CompletenessEnvelope.SchemaVersion > 0 && !ev.CompletenessEnvelope.Complete && len(verdict.DegradedReasons) == 0 {
+		if len(ev.CompletenessEnvelope.DegradedReasons) > 0 {
+			verdict.DegradedReasons = append(verdict.DegradedReasons,
+				"devmap completeness envelope reported incomplete: "+strings.Join(ev.CompletenessEnvelope.DegradedReasons, ", "))
+		} else {
+			verdict.DegradedReasons = append(verdict.DegradedReasons,
+				"devmap completeness envelope reported complete=false; incomplete graph cannot prove scope containment")
+		}
 	}
 	for _, sym := range ev.OutOfConeTouches {
 		verdict.Gaps = append(verdict.Gaps, Gap{

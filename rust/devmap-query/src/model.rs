@@ -1008,6 +1008,48 @@ pub struct LayeredImpact {
     pub blast_radius: BlastRadius,
 }
 
+/// One unsampled distance band from an inbound blast walk.
+///
+/// Unlike [`BlastLayer`], `members` is never sliced to `BLAST_LAYER_NODE_SAMPLE`
+/// or trimmed to a token budget, so programmatic consumers such as regression
+/// analysis see every symbol reached by the walk.
+#[derive(Debug, Clone)]
+pub struct UnsampledBlastBand {
+    pub depth: usize,
+    /// Every `(symbol, file)` pair first reached at `depth`, in deterministic order.
+    pub members: std::collections::BTreeSet<(String, String)>,
+    /// Per-symbol path confidence for every symbol in this band, in `0.0..=1.0`.
+    pub node_confidences: BTreeMap<String, f32>,
+    /// Weakest edge confidence that reached this band, or `None` if empty.
+    pub lowest_confidence: Option<f32>,
+    /// Exact count of distinct symbols first reached at this depth.
+    pub node_count: u32,
+}
+
+/// Complete, unsampled result of a multi-seed inbound blast walk.
+///
+/// Mirrors the internal `BlastWalk` used by `affected_tests_inner`, plus the
+/// unresolved-namesake and failed-parse honesty notes that `impact_layered_many`
+/// attaches.
+#[derive(Debug, Clone)]
+pub struct UnsampledBlastWalk {
+    /// Resolved `(symbol, file)` start pairs the walk seeded from.
+    pub seeds: Vec<(String, String)>,
+    /// Targets that matched no indexed traversal start.
+    pub unmatched_targets: Vec<String>,
+    /// Every distance band in ascending depth order, unsampled and unbudgeted.
+    pub bands: Vec<UnsampledBlastBand>,
+    /// Distinct nodes reached across all bands, excluding the seeds themselves.
+    pub total_impacted: u32,
+    /// Availability of the walk (`Unavailable` when no targets were given, no
+    /// persisted generation exists, or no target matched a traversal start).
+    pub resolution: ResolutionAvailability,
+    /// Combined fail-closed incompleteness reason: walk caps (`max_depth`,
+    /// `TRAVERSAL_MAX_NODES`, `starts_dropped`), partial unmatched targets,
+    /// coverage gaps, unresolved namesakes, and failed parses.
+    pub walk_incomplete: Option<String>,
+}
+
 /// One matched definition, with its source and both call-graph directions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExploreDefinition {

@@ -7215,6 +7215,43 @@ pub(crate) fn collect_target_dirty_nodes(
     })
 }
 
+/// Verifies that `store`'s latest indexed generation matches the resolved `base_sha`.
+///
+/// Returns `Ok(())` only when the store records a concrete commit SHA equal to `base_sha`.
+/// Otherwise returns an explanatory degradation reason naming the expected base commit (and
+/// the mismatched indexed commit when present) so callers fail closed instead of intersecting
+/// base diff hunks against shifted symbol byte spans from another commit.
+pub(crate) fn verify_store_matches_base_sha(
+    store: &Store,
+    base_sha: &str,
+) -> std::result::Result<(), String> {
+    let indexed_raw = match store.latest_generation_head_sha() {
+        Ok(val) => val,
+        Err(err) => {
+            return Err(format!(
+                "failed to read indexed commit SHA from DevMap store while verifying base commit '{base_sha}': {err}"
+            ));
+        }
+    };
+    let Some(raw) = indexed_raw else {
+        return Err(format!(
+            "DevMap store has no recorded indexed commit SHA; rebuild index at base commit '{base_sha}' with `devmap build`"
+        ));
+    };
+    let indexed_sha = raw.trim();
+    if indexed_sha.is_empty() || indexed_sha == "unknown" || indexed_sha == "unavailable" {
+        return Err(format!(
+            "DevMap store indexed commit SHA is missing or unavailable ('{indexed_sha}'); rebuild index at base commit '{base_sha}' with `devmap build`"
+        ));
+    }
+    if indexed_sha != base_sha {
+        return Err(format!(
+            "DevMap store is indexed at commit '{indexed_sha}', which does not match base commit '{base_sha}'; rebuild index at '{base_sha}' with `devmap build`"
+        ));
+    }
+    Ok(())
+}
+
 /// Cross-branch and multi-worktree semantic conflict query against the shared base CSR graph.
 ///
 /// Each target (`target_a`, `target_b`) may be either a git branch/revision name or a
@@ -7328,6 +7365,23 @@ pub(crate) fn query_semantic_conflicts_inner(
         apply_head_drift(&mut report);
         return Ok(report);
     };
+
+    if let Err(reason) = verify_store_matches_base_sha(store, &base_sha) {
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
+            target_a,
+            target_b,
+            Some(base_sha),
+            reason,
+        );
+        // A built store indexed at another commit cannot answer for this base:
+        // stamp it Stale with the rebuild command, like the HEAD-drift path.
+        if has_built_generation {
+            report.index_state = crate::model::IndexState::Stale;
+            report.recovery_action = Some(engine.index_recovery_action_for(repo_root));
+        }
+        apply_head_drift(&mut report);
+        return Ok(report);
+    }
 
     let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
     let col_a = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a)?;
@@ -15479,6 +15533,94 @@ pub fn existing_independent() -> i32 {
                 .as_ref()
                 .is_some_and(|r| !r.command.is_empty()),
             "degraded CSR sidecar must attach recovery_action: {degraded:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn semantic_conflicts_degrades_when_store_indexed_at_different_commit() {
+        let root = temp_repo_dir("sem-base-sha-mismatch");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "\
+pub fn alpha() -> i32 {
+    let x = 1;
+    x + 1
+}
+
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "base"]);
+        let base_sha = git_head(&anchor);
+
+        // PR branch A prepends a large block, shifting symbol byte offsets relative to base.
+        run_git_ok(&anchor, &["checkout", "-b", "pr-a"]);
+        let head_src = format!(
+            "pub fn spacer() -> i32 {{\n    let a = 100;\n    let b = 200;\n    a + b\n}}\n\n{}",
+            base_src.replace("let x = 1;", "let x = 10;")
+        );
+        fs::write(anchor.join("src/shared.rs"), head_src).unwrap();
+        run_git_ok(
+            &anchor,
+            &["commit", "-am", "pr-a shifts offsets and edits alpha"],
+        );
+        let head_sha = git_head(&anchor);
+
+        // Sibling PR branch B edits alpha() from base.
+        run_git_ok(&anchor, &["checkout", &base_sha]);
+        run_git_ok(&anchor, &["checkout", "-b", "pr-b"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("let x = 1;", "let x = 99;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "pr-b edits alpha"]);
+
+        // Index the store at PR-A's head commit (mismatched vs base_sha).
+        run_git_ok(&anchor, &["checkout", &head_sha]);
+        index_tree(&anchor, &["src/shared.rs"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report =
+            query_semantic_conflicts(&anchor, &store, "pr-a", "pr-b", Some(&base_sha), 16).unwrap();
+
+        assert_eq!(
+            report.status, "degraded",
+            "expected degraded report: {report:?}"
+        );
+        assert!(
+            !report.verified,
+            "mismatched store must never report verified"
+        );
+        assert_eq!(report.has_conflicts, None);
+        assert_eq!(report.base_head_sha.as_deref(), Some(base_sha.as_str()));
+        assert_eq!(
+            report.index_state,
+            crate::model::IndexState::Stale,
+            "a built store indexed at another commit must stamp IndexState::Stale: {report:?}"
+        );
+        assert!(
+            report
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "a base-SHA mismatch must attach recovery_action: {report:?}"
+        );
+        let reason = report
+            .degraded_reason
+            .as_deref()
+            .expect("degraded_reason must be set");
+        assert!(
+            reason.contains(&head_sha) && reason.contains(&base_sha),
+            "degraded_reason must name both indexed head ({head_sha}) and base ({base_sha}): {reason}"
         );
 
         let _ = remove_readonly_tree(&root);

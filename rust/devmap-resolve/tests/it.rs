@@ -108,6 +108,8 @@ mod heritage_resolution;
 #[cfg(feature = "parse")]
 mod host_global_objects;
 #[cfg(feature = "parse")]
+mod html_script_resolution;
+#[cfg(feature = "parse")]
 mod implicit_receiver_dispatch;
 #[cfg(feature = "parse")]
 mod implicit_receiver_reference;
@@ -216,6 +218,10 @@ mod ruby_attributes_are_methods;
 mod rust_accuracy_core;
 #[cfg(feature = "parse")]
 mod rust_call_result_unwrap_try_propagation;
+#[cfg(feature = "parse")]
+mod rust_cargo_external_crate_roots;
+#[cfg(feature = "parse")]
+mod rust_cargo_external_roots;
 #[cfg(feature = "parse")]
 mod rust_deref_fields_and_weak_upgrades;
 #[cfg(feature = "parse")]

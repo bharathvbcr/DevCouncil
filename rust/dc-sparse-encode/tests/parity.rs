@@ -109,6 +109,7 @@ fn the_encoder_jsonl_imports_through_dcgrep() {
         root: corpus,
         max_files: 0,
         sparse: Some(out),
+        ..Default::default()
     })
     .unwrap_or_else(|err| panic!("{err}"));
     assert!(built.ok);
