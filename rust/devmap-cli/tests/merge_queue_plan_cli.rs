@@ -218,3 +218,210 @@ pub fn beta() -> i32 {
         .expect("run degraded merge-queue-plan --allow-degraded");
     assert_eq!(allowed.status.code(), Some(0));
 }
+
+#[test]
+fn devmap_merge_queue_plan_stacked_worktree_uses_active_head_emits_envelope_and_logs_honesty() {
+    let scratch = ScratchArea::new("stacked-worktree");
+    let donor = scratch.0.join("donor");
+    let home = scratch.0.join("home");
+    fs::create_dir_all(donor.join("src")).expect("mkdir src");
+    fs::create_dir_all(&home).expect("mkdir home");
+
+    let base_src = "\
+pub fn alpha() -> i32 {
+    1
+}
+
+pub fn beta() -> i32 {
+    2
+}
+";
+    fs::write(donor.join("src/shared.rs"), base_src).unwrap();
+    run_git(&donor, &["init", "-b", "main"]);
+    run_git(&donor, &["add", "."]);
+    run_git(&donor, &["commit", "-m", "init"]);
+
+    let bin = env!("CARGO_BIN_EXE_devmap");
+    let donor_str = donor.to_str().unwrap();
+
+    let build = Command::new(bin)
+        .current_dir(&donor)
+        .args(["--root", donor_str, "build", donor_str, "--json"])
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("DEVMAP_LOG_DIR", home.join("logs"))
+        .env("DEVMAP_AUTOSPAWN", "0")
+        .output()
+        .expect("run devmap build");
+    assert!(
+        build.status.success(),
+        "devmap build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // Sibling branch `feature-b` edits alpha(); donor stays on clean `main`.
+    run_git(&donor, &["checkout", "-b", "feature-b"]);
+    fs::write(
+        donor.join("src/shared.rs"),
+        base_src.replace("    1\n", "    99\n"),
+    )
+    .unwrap();
+    run_git(&donor, &["commit", "-am", "feature-b edits alpha"]);
+    run_git(&donor, &["checkout", "main"]);
+
+    // Create a stacked worktree on `feature-a` and seed a stacked lane.
+    run_git(
+        &donor,
+        &["worktree", "add", "-b", "feature-a", "../lane", "main"],
+    );
+    let lane = scratch.0.join("lane").canonicalize().expect("lane path");
+    let lane_str = lane.to_str().unwrap();
+
+    let seed = Command::new(bin)
+        .current_dir(&lane)
+        .args(["--root", lane_str, "seed", "--stacked", "--json"])
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("DEVMAP_LOG_DIR", home.join("logs"))
+        .env("DEVMAP_AUTOSPAWN", "0")
+        .output()
+        .expect("run devmap seed --stacked");
+    assert!(
+        seed.status.success(),
+        "devmap seed --stacked failed: {}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+    let seed_json: serde_json::Value =
+        serde_json::from_slice(&seed.stdout).expect("parse seed --stacked json");
+    assert_eq!(
+        seed_json["mode"], "stacked",
+        "expected stacked lane mode: {seed_json}"
+    );
+    assert!(
+        !devmap_extract::paths::store_path(&lane).exists(),
+        "stacked lane must not have a standalone devmap.sqlite"
+    );
+
+    // Edit alpha() in the stacked worktree and commit on `feature-a` so lane HEAD
+    // conflicts with `feature-b` while donor HEAD (`main`) does not.
+    fs::write(
+        lane.join("src/shared.rs"),
+        base_src.replace("    1\n", "    10\n"),
+    )
+    .unwrap();
+    run_git(&lane, &["commit", "-am", "feature-a edits alpha"]);
+
+    let sync = Command::new(bin)
+        .args(["--root", lane_str, "seed", "--sync-delta", "--json"])
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("DEVMAP_LOG_DIR", home.join("logs"))
+        .env("DEVMAP_AUTOSPAWN", "0")
+        .output()
+        .expect("run devmap seed --sync-delta");
+    assert!(
+        sync.status.success(),
+        "devmap seed --sync-delta failed: {}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+
+    let sid = "sess-mq-stacked-01";
+    let out = Command::new(bin)
+        .current_dir(&lane)
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("DEVMAP_LOG_DIR", home.join("logs"))
+        .env("DEVMAP_AUTOSPAWN", "0")
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
+        .env(devmap_serve::session_log::HOST_SESSION_ENV, sid)
+        .args([
+            "--root",
+            lane_str,
+            "merge-queue-plan",
+            "HEAD",
+            "feature-b",
+            "--base-ref",
+            "main",
+            "--json",
+        ])
+        .output()
+        .expect("run stacked merge-queue-plan --json");
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected exit 1 for conflicting stacked worktree HEAD, stdout={}, stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse stacked merge-queue-plan json");
+    assert_eq!(report["status"], "conflicts", "report={report}");
+    assert_eq!(report["verified"], true, "report={report}");
+    assert_eq!(report["has_conflicts"], true, "report={report}");
+    assert!(
+        report["repository"].is_object(),
+        "expected repository object in JSON envelope: {report}"
+    );
+    assert!(
+        report["repository"]["root"].is_string(),
+        "expected repository.root string in JSON envelope: {report}"
+    );
+
+    // Session log must record structured honesty fields from `remember_answer()`
+    // (non-null boolean `truncated` / `empty` rather than null).
+    let lane_db = devmap_extract::paths::store_path(&lane);
+    let ledger = devmap_serve::session_log::read_live(&lane_db).expect("read live session log");
+    assert_eq!(ledger.malformed, 0);
+    let row = ledger
+        .records
+        .iter()
+        .find(|r| r["session_id"] == sid)
+        .unwrap_or_else(|| {
+            panic!(
+                "expected session log row for stacked merge-queue-plan in {:?}",
+                ledger.records
+            )
+        });
+    assert_eq!(row["origin"], "cli", "row={row:?}");
+    assert_eq!(
+        row["truncated"], false,
+        "expected populated honesty: {row:?}"
+    );
+    assert_eq!(row["empty"], false, "expected populated honesty: {row:?}");
+
+    // Text mode: must exit 1 and emit freshness/stacked-lane footer.
+    let text_out = Command::new(bin)
+        .current_dir(&lane)
+        .env("HOME", &home)
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env("DEVMAP_LOG_DIR", home.join("logs"))
+        .env("DEVMAP_AUTOSPAWN", "0")
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
+        .args([
+            "--root",
+            lane_str,
+            "merge-queue-plan",
+            "HEAD",
+            "feature-b",
+            "--base-ref",
+            "main",
+        ])
+        .output()
+        .expect("run stacked merge-queue-plan text");
+    assert_eq!(
+        text_out.status.code(),
+        Some(1),
+        "expected exit 1 in text mode, stdout={}, stderr={}",
+        String::from_utf8_lossy(&text_out.stdout),
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let text_stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(
+        text_stdout.contains("status=conflicts"),
+        "expected conflict status in text output:\n{text_stdout}"
+    );
+    assert!(
+        text_stdout.contains("warning:"),
+        "expected emit_text_footer warning in stacked text output:\n{text_stdout}"
+    );
+}
