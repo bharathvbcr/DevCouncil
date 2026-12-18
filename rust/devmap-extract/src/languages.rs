@@ -1766,7 +1766,7 @@ pub const PAYLOAD_GRAMMAR_IDENTITIES: &[(&str, &str)] = &[
     ("erlang", "tree-sitter-erlang@0.20.0:erlang:abi14"),
     ("go", "tree-sitter-go@0.23.4:go:abi14"),
     ("hcl", "tree-sitter-hcl@1.1.0:hcl:abi15"),
-    ("html", "unavailable:html+embedded[tree-sitter-javascript@0.23.1:javascript:abi14,tree-sitter-typescript@0.23.2:typescript:abi14]"),
+    ("html", "unavailable:html+embedded[tree-sitter-javascript@0.23.1:javascript:abi14,tree-sitter-typescript@0.23.2:typescript:abi14,tree-sitter-typescript@0.23.2:tsx:abi14]"),
     ("java", "tree-sitter-java@0.23.5:java:abi14"),
     ("javascript", "tree-sitter-javascript@0.23.1:javascript:abi14"),
     ("kotlin", "tree-sitter-kotlin-ng@1.1.0:kotlin:abi14"),

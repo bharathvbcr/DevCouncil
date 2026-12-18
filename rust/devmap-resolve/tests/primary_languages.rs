@@ -61,6 +61,11 @@ fn swift_and_kotlin_do_not_share_a_resolution_bucket() {
             "{quiet} extracts no calls, so the shared bucket is where it belongs"
         );
     }
+    assert_eq!(
+        LangFamily::from_lang("html"),
+        LangFamily::JsTs,
+        "HTML extracts embedded JS/TS scripts and belongs in JsTs"
+    );
 
     // And the bucket is inert regardless, which is what makes the staleness
     // above survivable: two languages that share `Generic` cannot resolve into
