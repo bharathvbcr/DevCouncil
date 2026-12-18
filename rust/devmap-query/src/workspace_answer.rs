@@ -325,12 +325,13 @@ pub fn answer_within(
 
     let canonical_manifest = std::fs::canonicalize(&registry)?;
     let mode = WorkspaceLockMode::for_question(&question);
+    let queue_started = Instant::now();
     let _turn = workspace_locks().acquire(&canonical_manifest, mode, cancel, deadline)?;
     // Part of the budget: the call timeout runs from the request, so time spent
     // waiting for another workspace call is time this one does not have. Said
     // in the answer, so "the time budget ran out" is not read as "this
     // workspace is too slow" when it queued behind another call.
-    let queued_ms = entered.elapsed().as_millis() as u64;
+    let queued_ms = queue_started.elapsed().as_millis() as u64;
 
     let workspace = workspace.with_bound(WorkspaceBound {
         deadline: Some(deadline),
