@@ -1203,7 +1203,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// primitive/slice types untyped). A v136 Rust payload omits those local and
 /// parameter types and stdlib constructor prefixes.
 /// (Pull request #609 stamped 136 on its branch; the wave 17 merge takes 137.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "137";
+/// v138 populates `LocalBinding.element_of` for Rust loops and iterator
+/// closures over struct fields or chains when `declared_type` is absent, and
+/// extends Rust iterator/closure extraction to Rayon `par_iter`,
+/// `par_iter_mut`, and `into_par_iter`. A v137 Rust payload omits `element_of`
+/// and Rayon closure element types, leaving iterated field receivers in
+/// `uninferred_receiver`.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "138";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

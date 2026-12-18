@@ -221,6 +221,8 @@ mod rust_deref_fields_and_weak_upgrades;
 #[cfg(feature = "parse")]
 mod rust_direct_value_and_prelude_guard;
 #[cfg(feature = "parse")]
+mod rust_element_of_rayon_default_self;
+#[cfg(feature = "parse")]
 mod rust_glob_publication;
 #[cfg(feature = "parse")]
 mod rust_macro_and_glob_scope;

@@ -19,6 +19,7 @@ impl Resolver {
         self.rust_declared_roots.clear();
         self.rust_declared_libs.clear();
         self.rust_signatures.clear();
+        self.rust_local_bindings.clear();
         self.unexported_symbols.clear();
         self.reexport_chains.clear();
         self.reexport_glob_cutoff.set(None);
@@ -2498,6 +2499,62 @@ impl Resolver {
                         &prop_type,
                     );
                 }
+            }
+        }
+        for ext in extractions {
+            if LangFamily::from_lang(&ext.language) != LangFamily::Rust {
+                continue;
+            }
+            let callables: Vec<(usize, usize, &str)> = ext
+                .symbols
+                .iter()
+                .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+                .map(|s| {
+                    (
+                        s.span.start_byte,
+                        s.span.end_byte,
+                        s.qualified_name.as_str(),
+                    )
+                })
+                .collect();
+            let mut per_key: BTreeMap<(String, String), Vec<(usize, RustLocalSummary)>> =
+                BTreeMap::new();
+            for binding in &ext.local_bindings {
+                let scope = binding.scope.as_deref().or_else(|| {
+                    callables
+                        .iter()
+                        .filter(|(start, end, _)| {
+                            *start <= binding.start_byte && binding.start_byte <= *end
+                        })
+                        .min_by_key(|(start, end, _)| end.saturating_sub(*start))
+                        .map(|(_, _, qname)| *qname)
+                });
+                let Some(scope) = scope else {
+                    continue;
+                };
+                let summary = (
+                    binding.declared_type.clone(),
+                    binding.initializer.clone(),
+                    binding.element_of.clone(),
+                );
+                per_key
+                    .entry((scope.to_string(), binding.name.clone()))
+                    .or_default()
+                    .push((binding.start_byte, summary));
+            }
+            for ((scope, name), mut entries) in per_key {
+                entries.sort_by_key(|(start_byte, _)| *start_byte);
+                let mut compressed: Vec<(usize, RustLocalSummary)> = Vec::new();
+                for (start_byte, summary) in entries {
+                    if let Some((_, last)) = compressed.last() {
+                        if *last == summary {
+                            continue;
+                        }
+                    }
+                    compressed.push((start_byte, summary));
+                }
+                self.rust_local_bindings
+                    .insert((ext.file_path.clone(), scope, name), compressed);
             }
         }
         self.rust_slice_impl_types.set(rust_slice_impl_types);
