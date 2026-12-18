@@ -166,7 +166,11 @@ use super::*;
 /// `unresolved_inherited` entries), so direct Rust 2018+ external crate calls
 /// and qualified type references without file-level `use` statements classify
 /// as `External` and stored Rust unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "28";
+/// 29: standalone HTML joins `LangFamily::JsTs` and resolves root-relative
+/// `/...` `<script src>` specifiers alongside embedded JS/TS/TSX script calls
+/// and imports (extraction v139), so stored HTML edges and unresolved rows are
+/// stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "29";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
