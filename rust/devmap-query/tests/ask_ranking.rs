@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use devmap_extract::extract_file;
 use devmap_extract::model::{Confidence, Extraction};
-use devmap_query::ask::{call_adjacency, confidence_withheld_reason};
+use devmap_query::ask::{call_adjacency, confidence_fallback_reason};
 use devmap_query::{Cancel, StoreQueryEngine, ASK_DEFAULT_MIN_CONFIDENCE};
 use devmap_resolve::Resolver;
 use devmap_store::{GenerationWriteOpts, Store};
@@ -203,26 +203,25 @@ fn speculative_only_seeds_are_withheld_at_the_default_floor() {
     let at_default = ask(&store, "cache", ASK_DEFAULT_MIN_CONFIDENCE);
     assert!(
         at_default.total >= 2,
-        "default floor must fall back to lexical BM25 matches instead of withholding all results: {at_default:?}"
+        "default floor must return lexical seed hits instead of withholding the full response: {at_default:?}"
+    );
+    let names_at_default: HashSet<&str> = at_default
+        .items
+        .iter()
+        .map(|hit| hit.symbol_name.as_str())
+        .collect();
+    assert!(
+        names_at_default.contains("cache_alpha") && names_at_default.contains("cache_beta"),
+        "lexical seeds must be returned: {names_at_default:?}"
     );
     assert!(
-        at_default
-            .items
-            .iter()
-            .any(|h| h.symbol_name == "cache_alpha"),
-        "lexical seed cache_alpha must be returned: {at_default:?}"
-    );
-    assert!(
-        at_default
-            .items
-            .iter()
-            .any(|h| h.symbol_name == "cache_beta"),
-        "lexical seed cache_beta must be returned: {at_default:?}"
+        !names_at_default.contains("shared"),
+        "speculative sub-1.0 callees must remain excluded from PPR: {names_at_default:?}"
     );
     let gap = at_default.walk_incomplete.as_deref().unwrap_or("");
     assert!(
-        gap.contains(&confidence_withheld_reason()),
-        "must carry an explicit honesty caveat when call-graph re-ranking is skipped: {gap:?}"
+        gap.contains("below the confidence floor") || gap.contains(&confidence_fallback_reason()),
+        "must attach a confidence fallback honesty caveat: {gap:?}"
     );
 
     // Lowering the floor re-admits the edges and returns the seeds without the fallback caveat.
@@ -231,13 +230,10 @@ fn speculative_only_seeds_are_withheld_at_the_default_floor() {
         lowered.total >= 2,
         "lowering min_confidence must return the seeds: {lowered:?}"
     );
+    let lowered_gap = lowered.walk_incomplete.as_deref().unwrap_or("");
     assert!(
-        !lowered
-            .walk_incomplete
-            .as_deref()
-            .unwrap_or("")
-            .contains(&confidence_withheld_reason()),
-        "admitted edges must not emit the skipped-rerank caveat: {lowered:?}"
+        !lowered_gap.contains(&confidence_fallback_reason()),
+        "lowering min_confidence should run PPR without confidence fallback caveat: {lowered_gap:?}"
     );
 }
 
@@ -975,6 +971,51 @@ fn bidirectional_ppr_promotes_deterministic_callers_and_callees_without_speculat
 }
 
 #[test]
+fn bidirectional_ppr_promotes_deterministic_callers_and_callees_and_excludes_speculative() {
+    // `quokka_seed` is the ONLY symbol matching query "quokka".
+    // - `inbound_orchestrator` deterministically calls `quokka_seed` (inbound edge).
+    // - `quokka_seed` deterministically calls `outbound_worker` (outbound edge).
+    // - `quokka_seed` also calls ambiguous `ambig_target` (speculative < 1.0 edge).
+    // Neither `inbound_orchestrator` nor `outbound_worker` shares any query term
+    // with "quokka", so they can only enter the ranked output via bidirectional
+    // deterministic PPR promotion.
+    let store = store_of(&[
+        (
+            "flow.py",
+            "def inbound_orchestrator():\n    return quokka_seed()\n\n\
+             def quokka_seed():\n    outbound_worker()\n    ambig_target()\n\n\
+             def outbound_worker():\n    return 42\n",
+        ),
+        ("ambig1.py", "def ambig_target():\n    return 1\n"),
+        ("ambig2.py", "def ambig_target():\n    return 2\n"),
+    ]);
+
+    let resp = ask(&store, "quokka", ASK_DEFAULT_MIN_CONFIDENCE);
+    let names: Vec<&str> = resp
+        .items
+        .iter()
+        .map(|hit| hit.symbol_name.as_str())
+        .collect();
+    assert_eq!(
+        names.first().copied(),
+        Some("quokka_seed"),
+        "direct lexical seed must remain rank 1: {names:?}"
+    );
+    assert!(
+        names.contains(&"inbound_orchestrator"),
+        "deterministic inbound caller must be promoted via bidirectional PPR: {names:?}"
+    );
+    assert!(
+        names.contains(&"outbound_worker"),
+        "deterministic outbound callee must be promoted via bidirectional PPR: {names:?}"
+    );
+    assert!(
+        !names.contains(&"ambig_target"),
+        "speculative sub-1.0 callee must stay excluded at default floor: {names:?}"
+    );
+}
+
+#[test]
 fn ask_evidence_emits_untruncated_ranked_files_while_keeping_snippets_within_budget() {
     let mut files: Vec<(String, String)> = Vec::new();
     for i in 0..12 {
@@ -1037,4 +1078,138 @@ fn ask_evidence_emits_untruncated_ranked_files_while_keeping_snippets_within_bud
         .map(|f| f.file_path.as_str())
         .collect();
     assert_eq!(shown_paths, ranked_prefix);
+}
+
+#[test]
+fn runtime_hybrid_fusion_surfaces_body_text_honors_scope_and_degrades_when_lexical_missing() {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "devmap-hybrid-ask-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join("src")).unwrap();
+    fs::create_dir_all(tmp.join("config")).unwrap();
+
+    let py_src =
+        "def handle_request():\n    msg = \"upstream_gateway_timeout_error\"\n    return msg\n";
+    let rs_src = "pub fn compute_freshness() -> u32 {\n    42\n}\n";
+    let yaml_src = "clouds:\n  prod:\n    region: us-west-2\n    endpoint: clouds_yaml_sentinel\n";
+    fs::write(tmp.join("src/client.py"), py_src).unwrap();
+    fs::write(tmp.join("src/freshness.rs"), rs_src).unwrap();
+    fs::write(tmp.join("config/clouds.yaml"), yaml_src).unwrap();
+
+    // Build a devmap store with `repo_root` pointing at `tmp` (NO lexical.bin yet).
+    let extractions = vec![
+        extract_file("src/client.py", py_src),
+        extract_file("src/freshness.rs", rs_src),
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().unwrap();
+    let repo_root_str = tmp.to_string_lossy().into_owned();
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts {
+                repo_root: Some(repo_root_str),
+                ..GenerationWriteOpts::default()
+            },
+        )
+        .unwrap();
+
+    let engine = StoreQueryEngine::new(&store);
+
+    // 1. Without lexical.bin, `ask` degrades cleanly to standalone symbol ranking
+    //    and attaches an explicit honesty caveat.
+    let without_lex = engine
+        .ask("computeFreshness", 10_000, ASK_DEFAULT_MIN_CONFIDENCE)
+        .unwrap();
+    assert!(
+        without_lex
+            .items
+            .iter()
+            .any(|h| h.symbol_name == "compute_freshness"),
+        "standalone ask must still find compute_freshness: {without_lex:?}"
+    );
+    let caveat = without_lex.walk_incomplete.as_deref().unwrap_or("");
+    assert!(
+        caveat.contains("lexical.bin"),
+        "missing lexical.bin must attach an honesty caveat: {caveat:?}"
+    );
+
+    // 2. Build dc-grep's `lexical.bin` index for `tmp`.
+    let index_resp = dc_grep::build_index(&dc_grep::IndexRequest {
+        root: PathBuf::from(&tmp),
+        ..dc_grep::IndexRequest::default()
+    })
+    .expect("dc_grep::build_index");
+    assert!(index_resp.ok, "{index_resp:?}");
+
+    // 3. Body-text error string in function body now surfaces in both `ask`
+    //    and `ask --evidence`.
+    let body_hit = engine
+        .ask(
+            "upstream_gateway_timeout_error",
+            10_000,
+            ASK_DEFAULT_MIN_CONFIDENCE,
+        )
+        .unwrap();
+    assert!(
+        body_hit
+            .items
+            .iter()
+            .any(|h| h.file_path == "src/client.py"),
+        "hybrid ask must surface body-text error string match: {body_hit:?}"
+    );
+    let body_ev = engine
+        .ask_evidence(
+            "upstream_gateway_timeout_error",
+            10_000,
+            ASK_DEFAULT_MIN_CONFIDENCE,
+        )
+        .unwrap();
+    assert!(
+        body_ev.files.iter().any(|f| f.file_path == "src/client.py"),
+        "hybrid ask --evidence must surface body-text error string match: {body_ev:?}"
+    );
+
+    // 4. Config file (`config/clouds.yaml`) not in devmap.sqlite surfaces via hybrid fusion.
+    let config_hit = engine
+        .ask("clouds_yaml_sentinel", 10_000, ASK_DEFAULT_MIN_CONFIDENCE)
+        .unwrap();
+    assert!(
+        config_hit
+            .items
+            .iter()
+            .any(|h| h.file_path == "config/clouds.yaml"),
+        "hybrid ask must surface config file match: {config_hit:?}"
+    );
+
+    // 5. `--language` SymbolScope filter is honored on dc-grep results before fusion.
+    let rust_scope = devmap_query::SymbolScope::new(&[], &["rust".to_string()]).unwrap();
+    let scoped_out = engine
+        .ask_scoped(
+            "upstream_gateway_timeout_error",
+            10_000,
+            ASK_DEFAULT_MIN_CONFIDENCE,
+            rust_scope.as_ref(),
+        )
+        .unwrap();
+    assert!(
+        scoped_out.items.is_empty(),
+        "python body-text hit must be filtered out by --language rust scope: {scoped_out:?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
 }

@@ -163,9 +163,11 @@ fn a_test_that_reaches_a_hit_indirectly_is_named() {
     let tests = &pack.related_tests.items;
     assert_eq!(tests.len(), 1, "{pack:#?}");
     assert_eq!(tests[0].path, "tests/test_cache.py");
-    assert!(
-        tests[0].depth >= 1,
-        "test reaches the implementation hits via call edges: {tests:?}"
+    // Bidirectional PPR promotes deterministic inbound caller `cache_lookup`
+    // into `pack.files`, so `tests/test_cache.py` reaches the pack at depth 1.
+    assert_eq!(
+        tests[0].depth, 1,
+        "test -> cache_lookup (promoted) -> cache_store"
     );
 }
 

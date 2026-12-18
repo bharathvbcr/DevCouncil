@@ -17,7 +17,8 @@ fn rate_of(extractions: &[Extraction]) -> ResolutionRate {
 const PY: &str = "def helper():\n    return 1\n\n\ndef main():\n    return helper()\n";
 const HTML: &str =
     "<html><body><div id=\"main\" class=\"box\"><span class=\"box\"></span></div></body></html>\n";
-const CSS: &str = "#main { color: red; }\n.box { margin: 0; }\n";
+const CSS: &str =
+    ":root { --accent: #336699; }\n#main { color: var(--accent); }\n.box { margin: 0; }\n";
 
 fn misses(n: usize) -> String {
     // A bare call whose only namesake is a method: a namesake exists, so the
@@ -33,7 +34,7 @@ fn misses(n: usize) -> String {
 }
 
 #[test]
-fn p1_html_is_not_scored_and_does_not_move_the_headline() {
+fn p1_call_blind_css_is_not_scored_and_does_not_move_the_headline() {
     let ex = vec![
         extract_file("lib.py", PY),
         extract_file("index.html", HTML),
@@ -41,12 +42,12 @@ fn p1_html_is_not_scored_and_does_not_move_the_headline() {
     ];
     let rate = rate_of(&ex);
     eprintln!("{rate:#?}");
-    let html = rate.by_language.get("html").expect("html row");
+    let css = rate.by_language.get("css").expect("css row");
     assert_eq!(
-        html.net_permille, None,
-        "call-blind html must not be scored: {html:?}"
+        css.net_permille, None,
+        "call-blind css must not be scored: {css:?}"
     );
-    assert_eq!(html.gross_permille, None, "{html:?}");
+    assert_eq!(css.gross_permille, None, "{css:?}");
     let py = rate.by_language.get("python").unwrap();
     assert_eq!(
         rate.net_permille, py.net_permille,
