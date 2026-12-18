@@ -176,6 +176,7 @@ func plantArchives(t *testing.T, dir string) {
 	t.Helper()
 	for _, name := range []string{
 		"devmap-cli-x86_64-unknown-linux-gnu.tar.xz",
+		"devmap-cli-aarch64-unknown-linux-gnu.tar.xz",
 		"devmap-cli-aarch64-apple-darwin.tar.xz",
 		"devmap-cli-x86_64-apple-darwin.tar.xz",
 		"devmap-cli-x86_64-pc-windows-msvc.zip",
@@ -452,8 +453,8 @@ func TestTagWithArtifactsRequiresStandaloneBundlesAndChecksums(t *testing.T) {
 		t.Fatalf("expected missing standalone bundles failure, got exit %d, stderr %q", code, stderr)
 	}
 
-	// Planting all 3 tarballs and all 3 .sha256 files must pass.
-	for _, target := range []string{"linux_amd64", "darwin_arm64", "darwin_amd64"} {
+	// Planting all 4 tarballs and all 4 .sha256 files must pass.
+	for _, target := range []string{"linux_amd64", "linux_arm64", "darwin_arm64", "darwin_amd64"} {
 		base := "devcouncil_" + tag + "_" + target + ".tar.gz"
 		for _, name := range []string{base, base + ".sha256"} {
 			if err := os.WriteFile(filepath.Join(art, name), []byte("x"), 0o644); err != nil {
