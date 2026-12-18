@@ -4843,6 +4843,8 @@ path, or `file::symbol` for both `from` and `to`"
                 });
             };
 
+            let walk_incomplete = skeleton_walk_incomplete(&extraction);
+
             if extraction.symbols.is_empty() {
                 return Ok(SkeletonReport {
                     index_state: IndexState::Ready,
@@ -4854,7 +4856,7 @@ path, or `file::symbol` for both `from` and `to`"
                     hidden: 0,
                     total: 0,
                     truncated: false,
-                    walk_incomplete: None,
+                    walk_incomplete,
                     source_freshness: freshness,
                     resolution: ResolutionAvailability::Available,
                     recovery: None,
@@ -4938,7 +4940,7 @@ path, or `file::symbol` for both `from` and `to`"
                 hidden: packed.hidden,
                 total: packed.total,
                 truncated: packed.truncated,
-                walk_incomplete: None,
+                walk_incomplete,
                 source_freshness: freshness,
                 resolution: ResolutionAvailability::Available,
                 recovery: None,
@@ -7376,6 +7378,76 @@ fn stored_edge_to_resolved(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {
         details: None,
         access_mode: None,
     })
+}
+
+/// Compute the `walk_incomplete` reason for a file's skeleton from its
+/// persisted [`Extraction`].
+///
+/// Returns `Some` whenever `parse_outcome.may_have_lost_declarations()` is
+/// true (`Partial` with named nonzero-width error regions, `Failed`,
+/// `Fallback`, or `Skipped`) or `decl_gaps` is non-empty, and `None`
+/// otherwise so cleanly parsed files omit `walk_incomplete` from JSON.
+fn skeleton_walk_incomplete(extraction: &Extraction) -> Option<String> {
+    let parse_reason = if extraction.parse_outcome.may_have_lost_declarations() {
+        match &extraction.parse_outcome {
+            ParseOutcome::Clean => None,
+            ParseOutcome::Partial {
+                error_ranges,
+                nameless_ranges,
+            } => {
+                let named_errors = error_ranges
+                    .iter()
+                    .filter(|range| {
+                        range.end_byte > range.start_byte && !nameless_ranges.contains(range)
+                    })
+                    .count();
+                Some(format!(
+                    "partial parse ({named_errors} error region(s)); declarations inside error regions may be missing"
+                ))
+            }
+            ParseOutcome::Failed { reason } => {
+                let detail = reason.trim();
+                if detail.is_empty() {
+                    Some("parse failed; declarations could not be extracted".to_string())
+                } else {
+                    Some(format!(
+                        "parse failed ({detail}); declarations could not be extracted"
+                    ))
+                }
+            }
+            ParseOutcome::Fallback { reason } => {
+                let detail = reason.trim();
+                if detail.is_empty() {
+                    Some("fallback extraction; declarations may be incomplete".to_string())
+                } else {
+                    Some(format!(
+                        "fallback extraction ({detail}); declarations may be incomplete"
+                    ))
+                }
+            }
+            ParseOutcome::Skipped { reason } => {
+                let detail = reason.trim();
+                if detail.is_empty() {
+                    Some("parse skipped; declarations were not extracted".to_string())
+                } else {
+                    Some(format!(
+                        "parse skipped ({detail}); declarations were not extracted"
+                    ))
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    let gap_reason = (!extraction.decl_gaps.is_empty()).then(|| {
+        format!(
+            "{} declaration gap(s); some declarations may be missing",
+            extraction.decl_gaps.len()
+        )
+    });
+
+    devmap_analyze::combine_reasons(parse_reason, gap_reason)
 }
 
 /// What a keyword read found.
