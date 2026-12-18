@@ -8666,7 +8666,9 @@ mod cache_open_stat_and_poison_tests {
         ];
         // Non-StoreVerdict single-repo tools (status reports store readiness
         // directly; architecture/routes/api_impact/cypher/suspects/blast use
-        // dedicated availability/complete contracts).
+        // dedicated availability/complete contracts; diff_check, breaking_check
+        // and shape_check report git-range/scan completeness through
+        // `complete`, `degraded` and `scan` instead).
         const NON_VERDICT_SINGLE_REPO_TOOLS: &[&str] = &[
             "status",
             "architecture",
@@ -8675,6 +8677,9 @@ mod cache_open_stat_and_poison_tests {
             "cypher",
             "suspects",
             "blast",
+            "diff_check",
+            "breaking_check",
+            "shape_check",
         ];
 
         let mut checked = Vec::new();
