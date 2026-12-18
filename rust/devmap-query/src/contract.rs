@@ -95,19 +95,19 @@ pub const CANONICAL_PREVIEW_DELTA_FIELDS: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepositoryAttribution {
     pub root: String,
-    pub store: String,
+    pub store: Option<String>,
     pub resolved_from: String,
 }
 
 impl RepositoryAttribution {
     pub fn new(
         root: impl Into<String>,
-        store: impl Into<String>,
+        store: Option<String>,
         resolved_from: impl Into<String>,
     ) -> Self {
         Self {
             root: root.into(),
-            store: store.into(),
+            store,
             resolved_from: resolved_from.into(),
         }
     }
@@ -197,10 +197,10 @@ pub fn source_freshness_schema() -> Value {
 pub fn repository_output_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Which repository this answer was read from. Check `root` before trusting the payload — one MCP process is shared across workspace tabs.",
+        "description": "Which repository or workspace root this answer was read from. Check `root` before trusting the payload — one MCP process is shared across workspace tabs. `store` is null when a workspace tool answers from an unindexed workspace root holding `.devmap/workspace.json` without a root SQLite database.",
         "properties": {
             "root": {"type": "string"},
-            "store": {"type": "string"},
+            "store": {"type": ["string", "null"]},
             "resolved_from": {"type": "string"}
         },
         "required": ["root", "store", "resolved_from"]

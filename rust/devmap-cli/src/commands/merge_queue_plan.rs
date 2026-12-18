@@ -3,8 +3,7 @@
 //! lowest-risk-first ordering, and zero-conflict compatible batches.
 
 use crate::cli::Cli;
-use crate::commands::routes::repo_root_for;
-use crate::output::{emit_json, open_for_read, ReadStore};
+use crate::output::{emit_text_footer, open_for_read, ReadStore, TextFooter};
 
 /// Sentinel error carrying a structured non-zero exit code (`1` for conflicts,
 /// `2` for degraded) after the report has already been emitted to stdout.
@@ -50,7 +49,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         ReadStore::Plain(s) => s.as_ref(),
         ReadStore::Stacked(st) => st.base_store(),
     };
-    let root = repo_root_for(store, &cli.root_hint())?;
+    let root = opened.repo_root(&cli.root_hint())?;
     let opts = devmap_query::MergeQueuePlanOptions {
         base_ref: args.base_ref.clone(),
         limit: args.limit,
@@ -60,10 +59,13 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let report = devmap_query::plan_merge_queue(&root, store, &args.targets, &opts)?;
 
     if cli.json {
-        let value = serde_json::to_value(&report)?;
-        emit_json(cli, &value)?;
+        opened.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
         emit_human(&report);
+        emit_text_footer(
+            &TextFooter::freshness_and_lane(None, Some(&opened)),
+            cli.verbose,
+        )?;
     }
 
     match report.status.as_str() {

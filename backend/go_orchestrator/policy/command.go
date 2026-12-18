@@ -1022,20 +1022,26 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 			}
 		}
 	}
+	helperInputs := []string{normalized}
+	if stripped := withoutRedirections(normalized); stripped != normalized {
+		helperInputs = append(helperInputs, stripped)
+	}
+	for _, input := range helperInputs {
+		if gitCommitShortNoVerify(input) {
+			return deny(RuleCommandBypassFlag, "Skipping verification hooks (`git commit -n`) is not allowed.", normalized, taskID), true
+		}
+		if gitConfigWrite(input) {
+			return deny(RuleCommandBypassFlag, "Modifying git configuration (`git config`) is not allowed.", normalized, taskID), true
+		}
+		if envClearsGitHooks(input) {
+			return deny(RuleCommandBypassFlag, "Clearing the environment before running git (`env -i`) bypasses managed hooks and is not allowed.", normalized, taskID), true
+		}
+		if sub, blocked := gitPlumbingBypass(input); blocked {
+			return deny(RuleCommandBypassFlag, fmt.Sprintf("Raw git plumbing (`git %s`) bypasses verification hooks and is not allowed.", sub), normalized, taskID), true
+		}
+	}
 	if warned != nil {
 		return *warned, true
-	}
-	if gitCommitShortNoVerify(normalized) {
-		return deny(RuleCommandBypassFlag, "Skipping verification hooks (`git commit -n`) is not allowed.", normalized, taskID), true
-	}
-	if gitConfigWrite(normalized) {
-		return deny(RuleCommandBypassFlag, "Modifying git configuration (`git config`) is not allowed.", normalized, taskID), true
-	}
-	if envClearsGitHooks(normalized) {
-		return deny(RuleCommandBypassFlag, "Clearing the environment before running git (`env -i`) bypasses managed hooks and is not allowed.", normalized, taskID), true
-	}
-	if sub, blocked := gitPlumbingBypass(normalized); blocked {
-		return deny(RuleCommandBypassFlag, fmt.Sprintf("Raw git plumbing (`git %s`) bypasses verification hooks and is not allowed.", sub), normalized, taskID), true
 	}
 	return Decision{}, false
 }
@@ -1119,11 +1125,23 @@ func stripGitGlobalOptions(command string) string {
 	return strings.Join(out, " ")
 }
 
+func hasLongOptionPrefix(lowered, full string, minLen int) bool {
+	for _, tok := range strings.FieldsFunc(lowered, func(r rune) bool {
+		return unicode.IsSpace(r) || r == ';' || r == '&' || r == '|' || r == '(' || r == ')'
+	}) {
+		name, _, _ := strings.Cut(tok, "=")
+		if len(name) >= minLen && strings.HasPrefix(full, name) {
+			return true
+		}
+	}
+	return false
+}
+
 func gitSafetyVariant(lowered, taskID string, pushIsDryRun bool) (Decision, bool) {
-	if strings.Contains(lowered, "--no-gpg-sign") {
+	if strings.Contains(lowered, "--no-gpg-sign") || hasLongOptionPrefix(lowered, "--no-gpg-sign", len("--no-")+1) {
 		return deny(RuleCommandBypassFlag, "Skipping commit signing (--no-gpg-sign) is not allowed.", lowered, taskID), true
 	}
-	if strings.Contains(lowered, "--no-verify") {
+	if strings.Contains(lowered, "--no-verify") || hasLongOptionPrefix(lowered, "--no-verify", len("--no-veri")) {
 		return deny(RuleCommandBypassFlag, "Skipping verification hooks (--no-verify) is not allowed.", lowered, taskID), true
 	}
 	if strings.Contains(lowered, "core.hookspath") {
@@ -1156,6 +1174,21 @@ func gitSafetyVariant(lowered, taskID string, pushIsDryRun bool) (Decision, bool
 	return Decision{}, false
 }
 
+// redirectionWord reports whether w is an unquoted shell redirection token
+// (including bash's `&>` / `&>>`) and whether its target is the next word.
+func redirectionWord(w shellWord) (targetNext, isRedirect bool) {
+	if w.quotedHead {
+		return false, false
+	}
+	if w.text == "&>" || w.text == "&>>" {
+		return true, true
+	}
+	if strings.HasPrefix(w.text, "&>") {
+		return false, true
+	}
+	return redirectionPrefix(w.text)
+}
+
 // gitSubcommandArgs finds each git invocation in command and calls fn with the
 // lowercased subcommand name and the arguments following it.
 func eachGitInvocation(command string, fn func(sub string, args []shellWord) bool) bool {
@@ -1165,7 +1198,17 @@ func eachGitInvocation(command string, fn func(sub string, args []shellWord) boo
 			continue
 		}
 		j := i + 1
-		for j < len(words) && strings.HasPrefix(words[j].text, "-") {
+		for j < len(words) {
+			if targetNext, isRedirect := redirectionWord(words[j]); isRedirect {
+				j++
+				if targetNext && j < len(words) {
+					j++
+				}
+				continue
+			}
+			if !strings.HasPrefix(words[j].text, "-") {
+				break
+			}
 			_, _, _, next := stepGitGlobalOption(words, j)
 			j = next
 		}
@@ -1186,8 +1229,8 @@ func gitCommitShortNoVerify(command string) bool {
 	commitOptionsWithValue := map[string]bool{
 		"--message": true, "--file": true, "--reuse-message": true, "--reedit-message": true,
 		"--author": true, "--date": true, "--cleanup": true, "--fixup": true, "--squash": true,
-		"--untracked-files": true, "--pathspec-from-file": true, "--trailer": true,
-		"--template": true, "--gpg-sign": true,
+		"--pathspec-from-file": true, "--trailer": true,
+		"--template": true,
 	}
 	return eachGitInvocation(command, func(sub string, args []shellWord) bool {
 		if sub != "commit" {
@@ -1214,11 +1257,16 @@ func gitCommitShortNoVerify(command string) bool {
 					switch arg[k] {
 					case 'n':
 						return true
-					case 'm', 'F', 'C', 'c', 't', 'u', 'S':
+					case 'm', 'F', 'C', 'c', 't':
 						if k == len(arg)-1 {
 							skipNext = true
 						}
 						k = len(arg) // rest of cluster is the option's value
+					case 'u', 'S':
+						// Optional-argument flags: attached text (e.g. -uno, -Skey)
+						// is the option's value, but bare -u or -S does not consume
+						// the next word.
+						k = len(arg)
 					}
 				}
 			}
@@ -1309,17 +1357,46 @@ func envClearsGitHooks(command string) bool {
 			continue
 		}
 		clears := false
+		endOfOpts := false
 		for j := i + 1; j < len(words); j++ {
-			w := words[j].text
-			if w == "-i" || w == "--ignore-environment" || w == "-" {
-				clears = true
-				continue
-			}
-			if strings.HasPrefix(w, "-") {
-				if w == "-u" || w == "--unset" || w == "-C" || w == "--chdir" || w == "-S" || w == "--split-string" {
+			if targetNext, isRedirect := redirectionWord(words[j]); isRedirect {
+				if targetNext {
 					j++
 				}
 				continue
+			}
+			w := words[j].text
+			if !endOfOpts {
+				if w == "--" {
+					endOfOpts = true
+					continue
+				}
+				if w == "-" || w == "--ignore-environment" {
+					clears = true
+					continue
+				}
+				if strings.HasPrefix(w, "--") {
+					if w == "--unset" || w == "--chdir" || w == "--split-string" {
+						j++
+					}
+					continue
+				}
+				if strings.HasPrefix(w, "-") && len(w) > 1 {
+					runes := []rune(w[1:])
+				cluster:
+					for idx, r := range runes {
+						switch r {
+						case 'i':
+							clears = true
+						case 'u', 'C', 'S':
+							if idx == len(runes)-1 {
+								j++
+							}
+							break cluster // rest of cluster is this option's value
+						}
+					}
+					continue
+				}
 			}
 			if strings.Contains(w, "=") {
 				continue
@@ -1328,7 +1405,17 @@ func envClearsGitHooks(command string) bool {
 				// Read-only git subcommands (show, diff, log, status, whatchanged)
 				// do not execute hooks and have their own argument checks.
 				k := j + 1
-				for k < len(words) && strings.HasPrefix(words[k].text, "-") {
+				for k < len(words) {
+					if targetNext, isRedirect := redirectionWord(words[k]); isRedirect {
+						k++
+						if targetNext && k < len(words) {
+							k++
+						}
+						continue
+					}
+					if !strings.HasPrefix(words[k].text, "-") {
+						break
+					}
 					_, _, _, next := stepGitGlobalOption(words, k)
 					k = next
 				}

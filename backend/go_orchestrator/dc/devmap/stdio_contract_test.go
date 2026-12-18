@@ -407,6 +407,24 @@ func TestStdioContractConformsDetectsDrift(t *testing.T) {
 	if problems := conforms(statusRetypedNested, statusWant); len(problems) == 0 {
 		t.Fatal("expected retyped nested source_freshness.fresh to fail conforms")
 	}
+
+	// Union types (e.g. ["string", "null"]) unmarshal cleanly and reject booleans or missing keys.
+	var unionWant contractDoc
+	if err := json.Unmarshal([]byte(`{"required":{"walk_incomplete":["string","null"],"target":"string"}}`), &unionWant); err != nil {
+		t.Fatalf("unmarshal union contractDoc: %v", err)
+	}
+	if problems := conforms(map[string]any{"target": "Alpha", "walk_incomplete": nil}, unionWant); len(problems) != 0 {
+		t.Fatalf("expected null walk_incomplete to conform, got %v", problems)
+	}
+	if problems := conforms(map[string]any{"target": "Alpha", "walk_incomplete": "stopped at depth 2"}, unionWant); len(problems) != 0 {
+		t.Fatalf("expected string walk_incomplete to conform, got %v", problems)
+	}
+	if problems := conforms(map[string]any{"target": "Alpha", "walk_incomplete": false}, unionWant); len(problems) == 0 {
+		t.Fatal("expected boolean walk_incomplete to fail conforms")
+	}
+	if problems := conforms(map[string]any{"target": "Alpha"}, unionWant); len(problems) == 0 {
+		t.Fatal("expected missing walk_incomplete to fail conforms")
+	}
 }
 
 // TestTheLiveStdioContractReplay replays protocols/devmap/stdio.v3.json against

@@ -30,18 +30,15 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     } = args;
     let read_store = open_for_read(cli)?;
     let budget = scan_budget(*max_files, *max_file_bytes);
+    let root = read_store.repo_root(path)?;
     let mapped = match &read_store {
-        ReadStore::Plain(store) => {
-            let root = repo_root_for(store, path)?;
-            devmap_query::api_routes::route_map_from_store(
-                &root,
-                store,
-                &budget,
-                filter.as_deref(),
-            )?
-        }
+        ReadStore::Plain(store) => devmap_query::api_routes::route_map_from_store(
+            &root,
+            store,
+            &budget,
+            filter.as_deref(),
+        )?,
         ReadStore::Stacked(stacked) => {
-            let root = stacked.worktree_root().to_path_buf();
             let graph = devmap_query::graph_core_for_stacked(stacked)?;
             let mut mapped = devmap_query::api_routes::route_map(&root, &graph, &budget);
             if let Some(filter) = filter {
