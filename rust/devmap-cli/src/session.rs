@@ -26,9 +26,8 @@ use devmap_serve::session_log;
 /// What is still CLI-only, and why it stays so (decided 2026-10-06 with
 /// `GAP-P7-DEVMAP-MCP-CLI`): `pdg` reads one Python file from disk rather than
 /// the index and its sinks are a heuristic list — a security review's
-/// question, not graph navigation; `shape-check` sweeps every route, which is
-/// an audit pass, while the per-route answer an agent changing a route needs
-/// is already in `devmap_api_impact`.
+/// question, not graph navigation. `shape_check` left the list when the PR gate's
+/// warm MCP session (23d9f47) began serving `devmap_shape_check`.
 const MISSING_CAPABILITIES: &[(&str, &str, &str)] = &[
     (
         "rename",
@@ -44,12 +43,6 @@ const MISSING_CAPABILITIES: &[(&str, &str, &str)] = &[
         "taint_explain",
         "devmap_pdg",
         "statements reaching a known sink; CLI-only: `devmap pdg FILE --taint` (Python, heuristic sinks)",
-    ),
-    (
-        "shape_check",
-        "devmap_shape_check",
-        "repo-wide handler-vs-consumer key comparison; CLI-only: `devmap shape-check`; per route, \
-         `devmap_api_impact` carries the mismatches",
     ),
     (
         "clusters_processes",
@@ -840,6 +833,7 @@ mod tests {
             ("cypher", "devmap_cypher"),
             ("route_map", "devmap_routes"),
             ("api_impact", "devmap_api_impact"),
+            ("shape_check", "devmap_shape_check"),
         ] {
             assert!(
                 served.contains(&tool),
